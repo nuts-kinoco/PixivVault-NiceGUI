@@ -102,6 +102,7 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
                     except HTTPStatusRejected as error:
                         status = error.status_code
                         if status in (403, 429):
+                            shared._record_observed_stop(intent, error)
                             try:
                                 shared._advance_401_locked(status)
                             except ManagedNetworkGateStorageError as failure:

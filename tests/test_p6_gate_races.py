@@ -73,18 +73,26 @@ def test_first_account_gate_busy_consumes_no_failure_or_wait(tmp_path, monkeypat
         vault.close()
 
 
-@pytest.mark.parametrize('reply', [VaultError('transport-failed'), VaultResponse(103, {}), VaultResponse(600, {})])
-def test_borrowed_pixiv_get_without_final_reply_preserves_shared_record(tmp_path, reply):
+@pytest.mark.parametrize(('reply', 'preserves_record'), [
+    (VaultError('transport-failed'), False),
+    (VaultResponse(103, {}), True),
+    (VaultResponse(600, {}), True),
+])
+def test_borrowed_pixiv_get_without_final_reply_preserves_shared_record(tmp_path, reply, preserves_record):
     vault, wire, scope = make_vault(tmp_path, [reply])
     try:
         with vault.transport.session_guard(lambda: True):
             with pytest.raises(VaultError, match='pixiv-outcome-uncertain'):
                 vault.transport._request('GET', RANKING, {})
         assert wire.calls == [RANKING]
-        with pytest.raises(SharedGetOutcomeUncertain):
+        if preserves_record:
+            with pytest.raises(SharedGetOutcomeUncertain):
+                scope.require_allowed()
+            plan = scope.preview_uncertain_get_recovery()
+            assert plan is not None and scope.gate.inflight_path.is_file()
+        else:
+            assert not scope.gate.inflight_path.exists()
             scope.require_allowed()
-        plan = scope.preview_uncertain_get_recovery()
-        assert plan is not None and scope.gate.inflight_path.is_file()
     finally:
         vault.close()
 

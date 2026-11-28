@@ -653,8 +653,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             except PixivReadError as rejected:
                 if self.revocation_unverified:
                     rejected.cleanup_failed = True
-                rejected.get_outcome_known = (
-                    response_status_seen or owner is None or not getattr(owner, 'send_started', True))
+                if (fatal_status_seen is None and not response_status_seen
+                        and getattr(owner, 'response_started', False)):
+                    rejected.stop_status_unverified = True
                 raise
 
     def _raise_read_error(self, error, owner, fatal_status_seen, effective_deadline):

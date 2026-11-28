@@ -35,11 +35,13 @@ from .managed_network_stop_gate import (
     _carry_gate_cleanup,
     _attach_gate_cleanup,
     STOP_STATUSES,
+    _byte_lock_contended,
     _file_identity,
     _reject_links,
+    _set_stop_byte_lock,
 )
 from .managed_network_stop_transport import StaleCredentialReader, _GatedReadTransport
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError, _PeerRateStopped
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError
 from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
 from .request_policy import durable_stop_status, record_request_rate_stop
 
@@ -52,6 +54,14 @@ _INFLIGHT_FILE = ".pixivvault-user-stop-inflight.v1"
 _INFLIGHT_BYTES = b"pixivvault-user-pixiv-get-inflight-v1\n"
 _PENDING_GET_BYTES = b"pixivvault-user-pixiv-get-pending-v2\n"
 _UNANSWERED_GET_BYTES = b"pixivvault-user-pixiv-get-unanswered-v2\n"
+_RECOVERABLE_GET_RECORDS = (_INFLIGHT_BYTES, _PENDING_GET_BYTES, _UNANSWERED_GET_BYTES)
+_OBSERVED_STOP_RECORDS = {
+    _PENDING_GET_BYTES + f"observed-stop={status}\n".encode('ascii'): status
+    for status in STOP_STATUSES
+}
+_MAX_GET_RECORD_BYTES = max(map(len, (*_RECOVERABLE_GET_RECORDS, *_OBSERVED_STOP_RECORDS)))
+# An unverified teardown keeps its marker locked for the life of the process.
+_LIVE_GET_LEASES = {}
 
 
 class SharedGetOutcomeUncertain(ManagedNetworkGateStorageError):
@@ -73,14 +83,8 @@ class SharedGetRecoveryPlan:
     stop_status: int | None = None
 
 
-def _get_completion_known(error):
-    if getattr(error, 'gate_cleanup_errors', ()) or getattr(error, 'cleanup_failed', False):
-        return False
-    if isinstance(error, (StaleCredentialReader, _PeerRateStopped)):
-        return True
-    if isinstance(error, ManagedNetworkGateStorageError):
-        return False
-    return getattr(error, 'get_outcome_known', isinstance(error, HTTPStatusRejected)) is True
+def _cleanup_unverified(error):
+    return bool(getattr(error, 'gate_cleanup_errors', ()) or getattr(error, 'cleanup_failed', False))
 
 
 class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
@@ -90,8 +94,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
     Before EVERY guarded GET, persist a no-secret in-flight marker under the
     same process/thread lock. A failed commit or interrupted GET preserves the
     marker, and every later CLI/Native admission refuses it after restart.
-    Completed harmless requests remove their own markers. A separate explicit,
-    owner-checked recovery may archive an abandoned intent without clearing STOP.
+    Ordinary failures remove their own markers. An observed STOP is recorded
+    before the SQLite write, so recovery can distinguish it from abandonment.
     """
 
     _prioritize_terminal_stop = True
@@ -155,16 +159,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
             self._no_inflight()
         return state
 
-    def _record_unanswered_get(self, identity, error):
-        # A terminal response, interrupted process or failed cleanup must
-        # leave its pending record unacknowledgeable. Only the returning
-        # transport can prove that no final response was observed.
-        if (getattr(error, 'status_code', None) in STOP_STATUSES
-                or getattr(error, 'get_outcome_known', None) is not False
-                or getattr(error, 'gate_cleanup_errors', ())
-                or getattr(error, 'cleanup_failed', False)):
-            return
-        with _gate_storage_io('shared GET outcome record unavailable'):
+    def _record_observed_stop(self, identity, error):
+        def record():
             if _file_identity(self.inflight_path) != identity:
                 raise ManagedNetworkGateStorageError('shared GET intent replaced')
             with self.inflight_path.open('r+b') as stream:
@@ -172,58 +168,85 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 if ((info.st_dev, info.st_ino) != identity
                         or stream.read(len(_PENDING_GET_BYTES) + 1) != _PENDING_GET_BYTES):
                     raise ManagedNetworkGateStorageError('shared GET intent not recognized')
-                stream.seek(0)
-                if stream.write(_UNANSWERED_GET_BYTES) != len(_UNANSWERED_GET_BYTES):
-                    raise OSError('shared GET outcome short write')
-                stream.truncate()
+                observed = f'observed-stop={error.status_code}\n'.encode('ascii')
+                stream.seek(len(_PENDING_GET_BYTES))
+                if stream.write(observed) != len(observed):
+                    raise OSError('observed STOP record short write')
                 stream.flush()
                 os.fsync(stream.fileno())
+        # Still attempt SQLite when updating the marker itself fails.
+        _run_gate_cleanup(record, 'observed shared STOP record unavailable', primary=error)
+        self._fence_unverified_cleanup(identity, error)
+
+    def _fence_unverified_cleanup(self, identity, error):
+        if not _cleanup_unverified(error) or identity in _LIVE_GET_LEASES:
+            return
+
+        def hold_lease():
+            stream = self.inflight_path.open('rb')
+            try:
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != identity or _file_identity(self.inflight_path) != identity:
+                    raise ManagedNetworkGateStorageError('shared GET intent changed')
+                _set_stop_byte_lock(stream, lock=True)
+                _LIVE_GET_LEASES[identity] = stream
+            except BaseException:
+                stream.close()
+                raise
+
+        _run_gate_cleanup(hold_lease, 'shared GET cleanup could not be fenced', primary=error,
+                          recheckable=False)
 
     def _finish_failed_get(self, identity, error):
         _run_gate_cleanup(lambda: self._finish_inflight(identity),
                           'shared GET completion not durable', primary=error)
 
     def _settle_failed_get(self, identity, error):
-        if _get_completion_known(error):
-            self._finish_failed_get(identity, error)
-        elif (not isinstance(error, ManagedNetworkGateStorageError)
-              and not getattr(error, 'gate_cleanup_errors', ())):
+        if _cleanup_unverified(error):
+            self._fence_unverified_cleanup(identity, error)
+        elif isinstance(error, ManagedNetworkGateStorageError) and not isinstance(error, StaleCredentialReader):
+            return None
+        elif (getattr(error, 'stop_status_unverified', False)
+              or (isinstance(error, HTTPStatusRejected) and not 200 <= error.status_code <= 599)):
             uncertain = SharedGetOutcomeUncertain()
-            _run_gate_cleanup(lambda: self._record_unanswered_get(identity, error),
-                              'shared GET outcome record unavailable', primary=uncertain)
-            # Preserve the primary exception and suppress another admission.
             _attach_gate_cleanup(error, uncertain)
             return uncertain
+        else:
+            self._finish_failed_get(identity, error)
         return None
 
     @contextmanager
     def request(self):
         def settled_stop(error):
             # Keep the intent until the observed STOP has been committed.
-            if error.status_code == 401 and _get_completion_known(error):
+            if error.status_code == 401 and not _cleanup_unverified(error):
                 self._finish_failed_get(identity, error)
+
+        def settle_http_error(error):
+            if isinstance(error, HTTPStatusRejected):
+                record_request_rate_stop(error.status_code, cleanup_failed=_cleanup_unverified(error))
+                if durable_stop_status(error.status_code):
+                    self._record_observed_stop(identity, error)
+                    return
+            self._settle_failed_get(identity, error)
 
         with super().request(after_stop=settled_stop):
             identity = self._begin_inflight()
             try:
                 yield
             except HTTPStatusRejected as error:
-                record_request_rate_stop(error.status_code, cleanup_failed=bool(getattr(error, 'gate_cleanup_errors', ())))
-                if not durable_stop_status(error.status_code):
-                    self._settle_failed_get(identity, error)
+                settle_http_error(error)
                 raise
             except HTTPError as error:
                 rejected = _http_gate_rejection(error)
-                if isinstance(rejected, HTTPStatusRejected):
-                    record_request_rate_stop(rejected.status_code,
-                                             cleanup_failed=bool(getattr(rejected, 'gate_cleanup_errors', ())))
-                if not isinstance(rejected, HTTPStatusRejected) or not durable_stop_status(rejected.status_code):
-                    self._settle_failed_get(identity, rejected)
+                settle_http_error(rejected)
                 raise rejected from None
             except ManagedNetworkStopped as stopped:
                 if stopped.status_code not in STOP_STATUSES:
                     raise ManagedNetworkGateStorageError("unknown raw shared STOP") from None
-                raise _carry_gate_cleanup(stopped, HTTPStatusRejected(stopped.status_code)) from None
+                rejected = _carry_gate_cleanup(stopped, HTTPStatusRejected(stopped.status_code))
+                self._record_observed_stop(identity, rejected)
+                raise rejected from None
             except PixivReadError as error:
                 self._settle_failed_get(identity, error)
                 raise
@@ -366,17 +389,25 @@ class ManagedUserNetworkStopScope:
         try:
             identity = _file_identity(path)
             with path.open('rb') as stream:
+                try:
+                    _set_stop_byte_lock(stream, lock=True)
+                except OSError as error:
+                    if _byte_lock_contended(error):
+                        raise ManagedNetworkGateBusy('shared GET cleanup still owned by a live process') from None
+                    raise
                 info = os.fstat(stream.fileno())
-                marker = stream.read(len(_UNANSWERED_GET_BYTES) + 1)
+                marker = stream.read(_MAX_GET_RECORD_BYTES + 1)
                 if (info.st_dev, info.st_ino) != identity:
                     raise ManagedNetworkGateStorageError('shared GET intent changed')
-                if state.blocked and marker == _INFLIGHT_BYTES:
-                    raise stopped()
-                if marker not in (_INFLIGHT_BYTES, _UNANSWERED_GET_BYTES):
+                observed = _OBSERVED_STOP_RECORDS.get(marker)
+                if observed in (403, 429):
+                    raise ManagedNetworkStopped(observed, authority='shared')
+                if observed is None and marker not in _RECOVERABLE_GET_RECORDS:
                     raise ManagedNetworkGateStorageError('shared GET outcome was not classified')
             if (_file_identity(path) != identity or path.stat().st_mtime_ns != info.st_mtime_ns):
                 raise ManagedNetworkGateStorageError('shared GET intent changed')
-            return SharedGetRecoveryPlan(identity, info.st_mtime_ns, state.revision, state.status_code)
+            return SharedGetRecoveryPlan(identity, info.st_mtime_ns, state.revision,
+                                         state.status_code or observed)
         except OSError:
             raise ManagedNetworkGateStorageError('shared GET intent unavailable') from None
 
@@ -393,8 +424,12 @@ class ManagedUserNetworkStopScope:
             if self._recovery_plan_locked() != plan:
                 raise ManagedNetworkGateStorageError('shared GET recovery preview changed')
             self._check_owner()
+            if plan.stop_status == 401:
+                # The marker can be the only durable evidence of a failed 401
+                # commit. Restore that STOP before allowing its H2 workflow.
+                self.gate._trip_locked(401)
             # Retain the no-secret evidence rather than deleting history.
-            # Never update the STOP row, recreate its DB, send, or retry here.
+            # No sends and no clearing STOP here.
             archive = self.root / ('acknowledged-get-' + uuid4().hex + '.v1')
             _reject_links(archive)
             with _gate_storage_io('shared GET recovery destination unavailable'):

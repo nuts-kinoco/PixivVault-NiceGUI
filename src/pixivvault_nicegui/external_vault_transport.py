@@ -274,6 +274,7 @@ class ShaftTransport:
         status_seen=None
         status_complete=False
         send_attempted=False
+        unverified_reply=False
 
         def observe_status(status, *, complete=True):
             nonlocal status_seen, status_complete
@@ -288,8 +289,9 @@ class ShaftTransport:
 
         class _NonfatalCarrier(PixivReadError):
             """A Vault result handled by the separate Vault outcome policy."""
-            def __init__(self, vault_error, *, known=True):
-                self.get_outcome_known=known
+            def __init__(self, vault_error, *, stop_status_unverified=False, cleanup_failed=False):
+                self.stop_status_unverified=stop_status_unverified
+                self.cleanup_failed=cleanup_failed
                 self.original=vault_error
                 Exception.__init__(self,'bounded Pixiv response nonfatal')
 
@@ -303,6 +305,7 @@ class ShaftTransport:
                     if not direct_pixiv:
                         return result
                     if method == 'GET' and not 200 <= result.status <= 599:
+                        unverified_reply=True
                         raise VaultError('pixiv-outcome-uncertain')
                     # A complete 408/425/5xx HTTP response does not establish
                     # whether the already-sent Pixiv operation took effect.
@@ -321,7 +324,6 @@ class ShaftTransport:
                         # Header status always overrides body, timeout and
                         # even cleanup faults, before the durable gate unlock.
                         rejected = HTTPStatusRejected(status_seen)
-                        rejected.get_outcome_known = status_complete
                         rejected.cleanup_failed = self.revocation_unverified
                         raise rejected from None
                     # Preserve the Vault caller's uncertainty policy: never send
@@ -330,14 +332,16 @@ class ShaftTransport:
                     # original code and existing retry policy.
                     # A failed socket shutdown/close has *not* proven that
                     # the owner stopped, so keep that uncertainty durable.
+                    if self.revocation_unverified:
+                        raise _NonfatalCarrier(error, cleanup_failed=True) from None
                     if (isinstance(self.request,UrlopenVaultRequest)
-                            and not self.revocation_unverified):
+                            or method == 'GET'):
                         if (send_attempted
                                 and error.code!='stale-session'):
                             error=VaultError('pixiv-outcome-uncertain')
-                        known = method != 'GET' or not send_attempted or (
-                            status_complete and status_seen >= 200)
-                        raise _NonfatalCarrier(error, known=known) from None
+                        unverified = method == 'GET' and (unverified_reply or (
+                            status_seen is not None and (not status_complete or status_seen < 200)))
+                        raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                     raise
                 if route==OAUTH and result.status in (401,429):
                     self._oauth_result_known()
