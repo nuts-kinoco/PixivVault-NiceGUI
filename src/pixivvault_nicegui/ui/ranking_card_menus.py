@@ -270,10 +270,15 @@ class RankingCardMenus:
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or ''
         url = pixiv_url(art.work_id)
+        from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+        bm_reason = (None if actions.can_write() and bool(author_id) else
+                     pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
+                     '作者IDが不明なためブックマークできません。')
         entries = [
             MenuEntry('bookmark', 'ブックマークする', 'bookmark_add',
                       lambda: self._guarded(actions.bookmark(art.work_id, author_id, art.author)),
-                      enabled=actions.can_write() and bool(author_id)),
+                      enabled=actions.can_write() and bool(author_id),
+                      disabled_reason=bm_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
                       lambda: self._guarded(actions.enqueue(art.work_id)),
                       enabled=actions.can_enqueue()),

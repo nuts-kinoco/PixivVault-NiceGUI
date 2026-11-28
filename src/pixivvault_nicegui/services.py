@@ -865,7 +865,7 @@ class ApplicationServices:
             # an owner with pending/indeterminate operations in this app.
             actions_enabled = pixiv_actions_mode == 'enabled'
             if pixiv_actions_mode == 'preferences' and self.preferences is not None:
-                actions_enabled = self.preferences.get_setting('pixiv_actions_enabled', '0') == '1'
+                actions_enabled = self.preferences.get_setting('pixiv_actions_enabled', '1') == '1'
             if actions_enabled:
                 from .pixiv_read_client import LivePixivReadClient
                 if isinstance(self.live_client, LivePixivReadClient):

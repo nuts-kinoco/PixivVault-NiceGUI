@@ -149,10 +149,15 @@ export default {
                 :data-testid="session.card.menu_id" @hide="onMenuHide(session)">
           <q-item v-for="entry in session.card.menu" :key="entry.key" clickable
                   :data-testid="entry.testid" :disable="!entry.enabled || !grid_active" role="menuitem"
+                  :title="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
+                  :data-disabled-reason="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
                   :href="entry.enabled && grid_active && session.epoch === render_epoch ? entry.href : undefined"
                   :target="entry.href ? '_blank' : undefined" :rel="entry.href ? 'noopener noreferrer' : undefined"
                   @click="menuAction($event, entry, session)">
-            <q-item-section>{{ entry.label }}</q-item-section>
+            <q-item-section>
+              <q-item-label>{{ entry.label }}</q-item-label>
+              <q-item-label v-if="!entry.enabled && entry.disabled_reason" caption>{{ entry.disabled_reason }}</q-item-label>
+            </q-item-section>
             <q-icon v-if="entry.icon" :name="entry.icon" class="pv-menu-icon" />
           </q-item>
         </q-menu>

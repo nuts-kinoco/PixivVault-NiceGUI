@@ -84,7 +84,8 @@ class GalleryView(ViewerController):
         return dict(work_id=art.work_id, rank=f'#{rank}', src=source, title=art.title,
                     author=art.author, author_id=art.author_id, heart=self._card_heart(art), menu_id=menu_id,
                     menu=[dict(key=e.key, label=e.label, icon=e.icon, enabled=e.enabled,
-                               href=e.href, testid=e.testid or f'{menu_id}-{e.key}')
+                               href=e.href, testid=e.testid or f'{menu_id}-{e.key}',
+                               disabled_reason=e.disabled_reason)
                           for e in entries])
 
     async def _grid_event(self, event):

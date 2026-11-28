@@ -9,7 +9,7 @@ from nicegui import ui
 from .management_dialog import managed_dialog
 from ..unfollowed_authors import fetch_unfollowed_authors
 from .action_controls import dialog_actions, outlined_select, primary_button, secondary_button
-from .pixiv_action_buttons import PixivActionButtons
+from .pixiv_action_buttons import PixivActionButtons, pixiv_actions_unavailable_reason
 
 
 def _thumbnail(reader,url):
@@ -42,6 +42,9 @@ class UnfollowedAuthorsView:
                     self.fetch_button = primary_button('取得して確認', self.refresh, testid='unfollowed-fetch')
                 self.notice = ui.label('未取得です。').classes('pv-subtitle pv-empty').props(
                     'role=status data-testid=unfollowed-status')
+                self.actions_hint = ui.label('').classes('pv-subtitle').props(
+                    'role=status data-testid=unfollowed-actions-hint')
+                self.actions_hint.set_visibility(False)
                 self.rows = ui.column().classes('pv-tone-b-unfollowed-list pv-tone-b-list w-full gap-2')
                 with dialog_actions():
                     self.more = secondary_button('次の50作者を表示', self.show_more).classes('mr-auto')
@@ -55,9 +58,17 @@ class UnfollowedAuthorsView:
         self.notice.classes(add='pv-empty' if empty else None, remove=None if empty else 'pv-empty')
         self.notice.classes(add='pv-tone-b-error' if error else None, remove=None if error else 'pv-tone-b-error')
 
+    def _sync_actions_hint(self):
+        if getattr(self.services, 'pixiv_actions', None) is None:
+            self.actions_hint.set_text(pixiv_actions_unavailable_reason(self.services))
+            self.actions_hint.set_visibility(True)
+        else:
+            self.actions_hint.set_text('')
+            self.actions_hint.set_visibility(False)
+
     def show(self):
         if self.closed:return
-        self.visible=True;self.dialog.open()
+        self.visible=True;self._sync_actions_hint();self.dialog.open()
 
     def hide(self):
         self._cancel.set();self.epoch+=1;self.visible=False;self.busy=False

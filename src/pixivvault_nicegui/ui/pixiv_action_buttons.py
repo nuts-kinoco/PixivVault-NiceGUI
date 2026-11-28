@@ -24,6 +24,29 @@ def _id(value):
     return type(value) is str and re.fullmatch(r'[1-9][0-9]{0,19}', value) is not None
 
 
+def pixiv_actions_unavailable_reason(services) -> str:
+    """pixiv_actions が利用できない理由を画面表示用の日本語で返す。"""
+    if getattr(services, 'closing', False):
+        return '終了処理中のため操作できません。'
+    mode = getattr(services, 'pixiv_actions_mode', 'readonly')
+    if mode == 'readonly':
+        return '読取専用起動のため、Pixivへのブクマ・フォローは押せません。'
+    preferences = getattr(services, 'preferences', None)
+    if mode == 'preferences' and preferences is not None:
+        try:
+            if preferences.get_setting('pixiv_actions_enabled', '1') != '1':
+                return '設定「Pixiv操作（ブクマ・フォロー）」がオフのため押せません。'
+        except Exception:
+            pass
+    from ..pixiv_read_client import LivePixivReadClient
+    live_client = getattr(services, 'live_client', None)
+    if not isinstance(live_client, LivePixivReadClient):
+        return 'PixivのCookie読取接続がないため押せません。'
+    if mode == 'preferences' and getattr(services, 'pixiv_actions', None) is None:
+        return '設定を有効にした後はアプリを再起動すると押せます。'
+    return '現在はPixiv操作（ブクマ・フォロー）を利用できません。'
+
+
 @dataclass(frozen=True)
 class _Selection:
     token: str
@@ -121,6 +144,13 @@ class PixivActionButtons:
         self._selections = {}
         self._signatures = {}
         self._last_account = _UNKNOWN
+        self._tooltips = {}
+        for kind, button in (('bookmark', self.bookmark), ('follow', self.follow)):
+            existing = next((c for c in button.default_slot.children if isinstance(c, ui.tooltip)), None)
+            if existing is None:
+                with button:
+                    existing = ui.tooltip('')
+            self._tooltips[kind] = existing
         for kind, button, handler in (
                 ('bookmark', self.bookmark, self._bookmark_clicked),
                 ('follow', self.follow, self._follow_clicked)):
@@ -177,6 +207,7 @@ class PixivActionButtons:
             selection = None
             enabled = False
             state = None
+            disabled_reason = ''
             if valid and target is not None:
                 work_id, author_id, author_name, work_kind = target
                 metadata_ok = (_id(author_id) and work_kind in ('illust', 'novel')
@@ -206,6 +237,11 @@ class PixivActionButtons:
                         label = '確認中…' if pending and unknown else '処理中…'
                     enabled = (not pending and self._busy is None
                                and (not unknown or prior is not None))
+                    if not enabled:
+                        if pending or self._busy is not None:
+                            disabled_reason = '処理中です。完了をお待ちください。'
+                        elif unknown and prior is None:
+                            disabled_reason = '別の操作結果が未確認のため押せません。'
                     signature = (self._epoch, account, action, target_id, work_kind,
                                  author_id, author_name, state, enabled)
                     if signature == self._signatures.get(kind):
@@ -214,6 +250,22 @@ class PixivActionButtons:
                         selection = _Selection(uuid4().hex, self._epoch, account, action,
                             target_id, work_kind, author_id, author_name, prior)
                         self._signatures[kind] = signature
+                else:
+                    if kind == 'bookmark' and not _id(work_id):
+                        disabled_reason = '作品IDが不明なためブクマできません。'
+                    elif not _id(author_id):
+                        disabled_reason = '作者IDが不明なため操作できません。'
+                    else:
+                        disabled_reason = 'この作品種別では操作できません。'
+            else:
+                if self.actions is None:
+                    disabled_reason = pixiv_actions_unavailable_reason(self.services)
+                elif target is None:
+                    disabled_reason = '作品または作者を表示すると押せます。'
+                elif getattr(self.services, 'closing', False):
+                    disabled_reason = '終了処理中のため操作できません。'
+                else:
+                    disabled_reason = '認証済みアカウントの一致を確認できないため押せません。'
             if selection is None:
                 self._selections.pop(kind, None)
                 self._signatures.pop(kind, None)
@@ -226,8 +278,31 @@ class PixivActionButtons:
                 button.set_text(label)
             if button.enabled != enabled:
                 button.set_enabled(enabled)
+            changed = False
             if button.props.get('data-action-token') != token:
                 button.props['data-action-token'] = token
+                changed = True
+            if enabled:
+                if 'data-disabled-reason' in button.props:
+                    button.props.pop('data-disabled-reason', None)
+                    changed = True
+                if 'title' in button.props:
+                    button.props.pop('title', None)
+                    changed = True
+                tip_text = ('表示中の作品をPixivでブックマークします' if kind == 'bookmark'
+                            else '表示中の作者をPixivでフォローします')
+            else:
+                if button.props.get('data-disabled-reason') != disabled_reason:
+                    button.props['data-disabled-reason'] = disabled_reason
+                    changed = True
+                if button.props.get('title') != disabled_reason:
+                    button.props['title'] = disabled_reason
+                    changed = True
+                tip_text = disabled_reason
+            tip = self._tooltips.get(kind)
+            if tip is not None and tip.text != tip_text:
+                tip.set_text(tip_text)
+            if changed:
                 button.update()
 
     async def _bookmark_clicked(self, event):

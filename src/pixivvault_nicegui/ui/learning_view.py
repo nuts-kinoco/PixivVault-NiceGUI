@@ -1354,10 +1354,29 @@ class LearningView:
         account = getattr(actions, 'cached_verified_account_id', None) if actions is not None else None
         marked = bool(item and account and (account, item.work_id) in self._bookmark_confirmed)
         self.bookmark_button.props('icon=favorite' if marked else 'icon=favorite_border')
-        self.bookmark_button.set_enabled(bool(available and self.state.ready and item is not None
-                                               and actions is not None and not self._bookmark_busy))
-        self.bookmark_tip.set_text('pixivでブックマーク（pixiv側に書き込みます）' if self.state.ready
-                                   else '絵が表示されてから押せます')
+        bm_enabled = bool(available and self.state.ready and item is not None
+                          and actions is not None and not self._bookmark_busy)
+        self.bookmark_button.set_enabled(bm_enabled)
+        if bm_enabled:
+            self.bookmark_tip.set_text('pixivでブックマーク（pixiv側に書き込みます）')
+            self.bookmark_button.props.pop('data-disabled-reason', None)
+            self.bookmark_button.props.pop('title', None)
+        else:
+            from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+            if actions is None:
+                bm_reason = pixiv_actions_unavailable_reason(self.services)
+            elif not self.state.ready:
+                bm_reason = '絵が表示されてから押せます'
+            elif item is None:
+                bm_reason = '表示中の作品がありません'
+            elif self._bookmark_busy:
+                bm_reason = 'ブックマーク処理中です'
+            else:
+                bm_reason = '現在この操作は利用できません'
+            self.bookmark_tip.set_text(bm_reason)
+            self.bookmark_button.props['data-disabled-reason'] = bm_reason
+            self.bookmark_button.props['title'] = bm_reason
+        self.bookmark_button.update()
         self.toast.set_undo_props(props)
         self.undo_button.set_enabled(available and self.state.can_undo)
         self.retry_button.set_enabled(available and item is not None)

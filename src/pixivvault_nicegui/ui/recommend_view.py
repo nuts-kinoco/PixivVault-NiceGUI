@@ -817,9 +817,13 @@ class RecommendView:
         def open_author():
             if card_current is not None:return self._show_author_page(aid,name)
             return self.open_author_page(wid,generation=generation)
+        from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+        write_reason=(None if actions.can_write() and bool(aid) else
+                      pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
+                      '作者IDが不明なため操作できません。')
         entries=[
             MenuEntry('bookmark','ブックマークする','bookmark_add',guard(lambda:actions.bookmark(wid,aid,name)),
-                      enabled=actions.can_write() and bool(aid)),
+                      enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
             MenuEntry('prefer','好み（保存する）','favorite_border',guard(lambda:self.save_preferred(wid,kind,card_current=card_current)),
                       enabled=self.on_enqueue is not None),
         ]
@@ -842,7 +846,7 @@ class RecommendView:
                       guard(open_author),enabled=bool(aid),
                       testid=f'recommend-author-{kind}-{wid}'),
             MenuEntry('follow','pixivでフォローする','person_add_alt_1',guard(lambda:actions.follow(aid,name)),
-                      enabled=actions.can_write() and bool(aid)),
+                      enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
             MenuEntry('pixiv','pixivで作品ページを開く','open_in_new',href=target,enabled=target is not None,
                       testid=f'recommend-pixiv-link-{kind}-{wid}'),
         ]
