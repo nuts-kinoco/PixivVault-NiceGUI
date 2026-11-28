@@ -184,6 +184,8 @@ class ViewerController:
             self._quality_available = False
             self.viewer_image.set_source('', retain_previous=False)
             self.viewer_image.props['aria-busy'] = 'false'
+            self.viewer.root.props['data-viewer-pending'] = 'false'
+            self.viewer.root.update()
             self.viewer.set_quality_mode('view', supported=False, ready=False)
             self.viewer.set_status('画像を準備できませんでした。画像を再読込してください', error=True)
             self.dialog.open()
@@ -197,10 +199,14 @@ class ViewerController:
             self.viewer_image.set_source('', retain_previous=False)
             self._image_url = 'viewer-gif-'+str(self._request_serial)
             self.viewer_image.props['aria-busy'] = 'true'
+            self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
+            self.viewer.root.update()
             self.viewer.set_status('うごイラ読込中')
             self._animation_task=asyncio.create_task(self._load_viewer_gif(provider,art,self._request_serial))
             return
         self._image_url = url + f"#request-{self._image_token.generation}-{self._request_serial}"
+        self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
+        self.viewer.root.update()
         self.viewer_image.set_source(
             self._image_url,
             retain_previous=self._decoded_identity == (art.work_id, state.selected_page),
@@ -242,6 +248,7 @@ class ViewerController:
                 self._decoded_quality = self._quality
                 self.viewer_image.style("opacity:1")
                 self.viewer_image.props["aria-busy"] = "false"
+                self.viewer.root.props["data-viewer-pending"] = "false"
                 self.viewer.set_zoom_ready(True)
                 self.viewer.set_quality_mode(self._quality, supported=self._quality_available, ready=True)
                 self.viewer.set_status("")
@@ -311,6 +318,7 @@ class ViewerController:
                                            else '画像を読み込めませんでした', error=True)
                 self.viewer.set_zoom_ready(retained)
                 self.viewer_image.props["aria-busy"] = "false"
+                self.viewer.root.props["data-viewer-pending"] = "false"
                 self.dialog.open()
 
     def _quality_clicked(self, event) -> bool:
@@ -573,6 +581,7 @@ class ViewerController:
         self.viewer.download_button.set_enabled(False)
         self._viewer_state.close_viewer()
         self.dialog.close(restore_focus=restore_focus)
+        self.viewer.root.props["data-viewer-pending"] = "false"
         self._image_token = None
         self._image_url = ""
         self.viewer_image.set_source("")

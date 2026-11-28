@@ -1140,6 +1140,7 @@ class LearningView:
                 or (self._review_mutating and review_queue is None)):
             return False
         self._stop_candidate_refill()
+        self.view_history.viewer.close_viewer(restore_focus=False)
         self._storage_busy = True
         self._render_review()
         self._storage_ready = False

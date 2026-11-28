@@ -35,7 +35,7 @@ class ArtworkViewer:
         self._zoom_generation = 0
         with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").props(
             "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=false aria-hidden=true "
-            f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false"
+            f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false data-viewer-pending=false"
         ) as self.root:
                 with ui.row().classes("pv-viewer-header w-full items-center"):
                     ui.label("画集ビューア").classes("pv-viewer-heading")
@@ -66,7 +66,7 @@ class ArtworkViewer:
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
                         with ui.element("div").classes("pv-viewer-zoom-plane") as self.zoom_plane:
-                            self.image = PageImage(alt="作品画像", retain_previous=True).props(
+                            self.image = PageImage(alt="作品画像", retain_previous=True, auto_reveal=True).props(
                                 f"data-testid={image_test_id}"
                             ).classes("pv-view-art")
                             self.image.on("click", lambda _: self._close_details_on_image_click(on_details))
@@ -404,10 +404,11 @@ class ArtworkViewer:
         self._is_open = True
         self.has_opened = True
         self.root.classes(remove="hidden")
-        self.root.props("aria-hidden=false")
+        self.root.props("aria-hidden=false data-viewer-pending=false")
         self.page.after_state(f"""(() => {{
             const node = document.getElementById('{self.root.html_id}');
             if (!node) return;
+            delete node.dataset.pvAutoRevealed;
             const generation = (node.__pvFocusGeneration || 0) + 1;
             node.__pvFocusGeneration = generation;
             node.pvFocusOrigin = document.activeElement;
@@ -422,23 +423,25 @@ class ArtworkViewer:
 
     def close(self, *, restore_focus: bool = True) -> None:
         # A tab departure also invalidates a queued focus restoration from a prior close.
-        if not self.has_opened:
+        pending = self.root.props.get("data-viewer-pending") == "true"
+        if not self.has_opened and not pending:
             return
         was_open = self._is_open
         self._is_open = False
         self.reset_zoom()
-        self.root.props("aria-hidden=true")
+        self.root.props("aria-hidden=true data-viewer-pending=false")
         self.root.classes(add="hidden")
-        if was_open or self.client._response_built:
+        if was_open or pending or self.client._response_built:
             self.page.after_state(f"""(() => {{
                 const node = document.getElementById('{self.root.html_id}');
                 if (!node) return;
+                delete node.dataset.pvAutoRevealed;
                 const generation = (node.__pvFocusGeneration || 0) + 1;
                 node.__pvFocusGeneration = generation;
                 const previous = node.pvFocusOrigin;
                 node.pvFocusOrigin = null;
                 const atViewport = window.pvFocus.viewportVersion();
-                if ({str(restore_focus).lower()}) requestAnimationFrame(() => {{
+                if ({str(restore_focus and was_open).lower()}) requestAnimationFrame(() => {{
                     if (node.__pvFocusGeneration === generation &&
                         node.getAttribute('aria-hidden') === 'true' && previous)
                         window.pvFocus.restore({{origin: previous, excluded: node, replaceFallback: node, atViewport}});

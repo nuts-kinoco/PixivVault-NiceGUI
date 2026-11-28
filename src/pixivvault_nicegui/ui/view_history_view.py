@@ -195,7 +195,11 @@ class ViewHistoryView:
                     and self.parent._can_open_learning_work()):
                 self.parent.status.set_text('閲覧履歴を記録できませんでした。')
         else:
-            await self.refresh()
+            if self.opened:
+                await self.refresh()
+            else:
+                from nicegui import background_tasks
+                background_tasks.create(self.refresh(), name='view history refresh')
 
     async def open_work(self, wid, record=False):
         if self.closed or not self.parent.active:return
@@ -207,17 +211,20 @@ class ViewHistoryView:
                     and (not record or (self.parent.state.generation == work_generation
                                         and self.parent._can_open_learning_work())))
 
-        if record:
-            await self.record_open(wid)
-            if not current():
-                return
+        if not current():
+            return
         pin = None
+        opened = False
         try:
             if self.parent.discovery is not None:
                 source = self.parent.discovery
-                await source.resolve_history_candidate(wid)
-                def resolve():return source._record_for(source._candidates[wid])
-                candidate = await source._wait(source._submit(resolve))
+                cached = getattr(source, '_candidates', {}).get(wid)
+                if cached is not None:
+                    candidate = source._record_for(cached)
+                else:
+                    await source.resolve_history_candidate(wid)
+                    def resolve():return source._record_for(source._candidates[wid])
+                    candidate = await source._wait(source._submit(resolve))
                 pin = self.parent.services.acquire_ranking_images((candidate,))
                 artwork = candidate.as_artwork()
             else:
@@ -229,11 +236,14 @@ class ViewHistoryView:
             selection = SimpleNamespace(closed=False, artwork=artwork, images=pin,
                 close=(lambda:None) if pin is self.parent.services.images else pin.close)
             self.viewer.show(selection,card_size='large')
+            opened = True
             if getattr(self.parent,'close_dialog_on_open',False):self.dialog.close()
         except Exception:
             if pin is not None and pin is not self.parent.services.images:pin.close()
             if current():
                 self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
+        if record and opened and current():
+            await self.record_open(wid)
 
     def close(self):
         self.closed = True

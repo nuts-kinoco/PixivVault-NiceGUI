@@ -48,6 +48,7 @@ class RecommendView:
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
         self._action_bindings=[];self._render_generation=0
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
+        self._resolved_details={}
         self._visual_display=None;self._visual_shadow=None
         self._author_browser=None
         self.client=ui.context.client
@@ -524,9 +525,12 @@ class RecommendView:
         try:
             resolved=None
             if media.needs_detail(work_id):
-                self.notice.set_text('作品のページ情報を確認しています…')
-                resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
-                if not current():return
+                resolved=self._resolved_details.get(work_id)
+                if resolved is None:
+                    self.notice.set_text('作品のページ情報を確認しています…')
+                    resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
+                    if not current():return
+                    self._resolved_details[work_id]=resolved
             selection=media.select(work_id,resolved)
             if selection.images.needs_metadata(work_id):
                 self.notice.set_text('作品のページ情報を確認しています…')
@@ -587,6 +591,8 @@ class RecommendView:
             notify_shadow(media.bind_view_observer,observer,route='recommendation_image_binding')
         if old_media is not None and old_media is not self._media and old_media is not self._selection_media:
             old_media.close()
+        if old_media is not self._media:
+            self._resolved_details.clear()
         for controls in self._action_bindings:controls.close()
         self._action_bindings.clear()
         self._render_generation+=1
@@ -897,6 +903,7 @@ class RecommendView:
         self._recommend_viewer.close()
         if self._author_browser is not None:self._author_browser.close()
         if self._media is not None:self._media.close();self._media=None
+        self._resolved_details.clear()
         for controls in self._action_bindings:controls.close()
         self._action_bindings.clear()
         self.hide_dialog.close()

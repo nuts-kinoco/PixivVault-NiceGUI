@@ -24,6 +24,7 @@ export default {
     retain_previous: { type: Boolean, default: false },
     preload_src: { type: String, default: '' },
     use_preload: { type: Boolean, default: false },
+    auto_reveal: { type: Boolean, default: false },
   },
   data() {
     return { frames: [], imageNodes: new Map(), displayVersion: 0, version: 0,
@@ -100,7 +101,17 @@ export default {
         ? this.frames.find(frame => frame.id === this.displayVersion) : null;
       this.frames = source && front ? [front] : [];
       if (!source || !front) this.displayVersion = 0;
-      if (!source) return;
+      if (!source) {
+        if (this.auto_reveal) {
+          const overlay = this.$el?.closest?.('.pv-viewer-overlay');
+          if (overlay && overlay.dataset.pvAutoRevealed === 'true' && overlay.dataset.viewerPending !== 'true') {
+            overlay.classList.add('hidden');
+            overlay.setAttribute('aria-hidden', 'true');
+            delete overlay.dataset.pvAutoRevealed;
+          }
+        }
+        return;
+      }
       const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
@@ -129,7 +140,19 @@ export default {
         this.displayVersion = candidate.id;
         this.frames = [candidate];
         await this.$nextTick();
-        await new Promise(resolve => requestAnimationFrame(resolve));
+        let revealed = false;
+        if (this.auto_reveal && version === this.version && image === this.imageNodes.get(candidate.id)) {
+          const overlay = this.$el?.closest?.('.pv-viewer-overlay');
+          if (overlay && overlay.dataset.viewerPending === 'true' && overlay.classList.contains('hidden')) {
+            overlay.classList.remove('hidden');
+            overlay.setAttribute('aria-hidden', 'false');
+            overlay.dataset.pvAutoRevealed = 'true';
+            revealed = true;
+          }
+        }
+        if (!revealed) {
+          await new Promise(resolve => requestAnimationFrame(resolve));
+        }
         if (version === this.version && image === this.imageNodes.get(candidate.id))
           this.$emit('load', reportedSource);
       } catch (_) {

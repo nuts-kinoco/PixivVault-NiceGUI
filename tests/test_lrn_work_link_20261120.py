@@ -202,36 +202,36 @@ async def test_late_expired_toast_undo_releases_browser_guard_without_doing_undo
 
 async def test_open_picture_does_not_publish_after_failed_reload(tmp_path, monkeypatch):
     view, _, service, cleanup = await open_discovery_view(tmp_path, monkeypatch)
-    recorded, release = asyncio.Event(), asyncio.Event()
+    resolving, release = asyncio.Event(), asyncio.Event()
     opened = []
     pending = None
     try:
-        original_record = view.view_history.record_open
+        wid = view.state.current_artwork.work_id
+        saved_candidate = service._candidates.pop(wid)
 
-        async def record(wid):
-            await original_record(wid)
-            recorded.set()
+        async def slow_resolve(work_id):
+            resolving.set()
             await release.wait()
+            service._candidates[work_id] = saved_candidate
 
         async def broken_session():
             raise OSError('fixture reload failed')
 
-        monkeypatch.setattr(view.view_history, 'record_open', record)
+        monkeypatch.setattr(service, 'resolve_history_candidate', slow_resolve)
         monkeypatch.setattr(view.view_history.viewer, 'show', lambda *args, **kw: opened.append(args))
         monkeypatch.setattr(service, 'open_session', broken_session)
-        event = SimpleNamespace(args=dict(work_id=view.state.current_artwork.work_id,
-                                          generation=view.state.generation))
+        event = SimpleNamespace(args=dict(work_id=wid, generation=view.state.generation))
         with view.client:
             pending = asyncio.create_task(view._open_learning_picture(event))
             async with asyncio.timeout(3):
-                await recorded.wait()
+                await resolving.wait()
                 view.reload_storage()
                 while view._storage_busy:
                     await asyncio.sleep(.01)
                 release.set()
                 await pending
         assert not opened
-        assert (await service.view_history())[0]['open_count'] == 1
+        assert await service.view_history() == []
     finally:
         release.set()
         if pending is not None:

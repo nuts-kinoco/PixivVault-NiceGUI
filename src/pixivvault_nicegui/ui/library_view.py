@@ -102,6 +102,7 @@ class LibraryView(ViewerController):
         self.author_cards = {}
         self.page_cards = {}
         self._rendered_source = None
+        self._viewer_state_key = None
         # Old cards may still have queued client events after a full reload.
         # LibraryState generation starts at zero again, so also compare identity.
         self._page_session = object()
@@ -917,13 +918,23 @@ class LibraryView(ViewerController):
     def _build_viewer_state(self) -> None:
         # Local data wins for downloaded works; remote-only entries must also
         # exist in the viewer instead of being silently ignored on click.
-        artwork = {work.work_id: work.artwork for work in self.state.snapshot.works}
-        for card in self.bookmark_state.items if self.bookmark_state is not None else ():
+        snapshot = self.state.snapshot
+        bookmark_items = self.bookmark_state.items if self.bookmark_state is not None else ()
+        resolved_key = tuple(sorted(self._resolved_bookmark_artwork.items()))
+        provider = self._image_provider
+        cached = self._viewer_state_key
+        if (cached is not None and not self._viewer_state.closed
+                and cached[0] is snapshot and cached[1] is bookmark_items
+                and cached[2] == resolved_key and cached[3] is provider):
+            return
+        artwork = {work.work_id: work.artwork for work in snapshot.works}
+        for card in bookmark_items:
             artwork.setdefault(card.work_id,
-                self._image_provider.artwork_for(card.work_id) or
+                provider.artwork_for(card.work_id) or
                 self._resolved_bookmark_artwork.get(card.work_id, card.artwork))
         self._viewer_state.close()
         self._viewer_state = GalleryState(artwork.values())
+        self._viewer_state_key = (snapshot, bookmark_items, resolved_key, provider)
 
     def open_bookmark(self, work_id: str) -> None:
         if (self.closed or not self.active or self.subview != "bookmarks"
@@ -1039,6 +1050,7 @@ class LibraryView(ViewerController):
         self.recovery_notice.set_text(legacy.recovery_notice() if legacy is not None else '')
         self.state = state
         self._viewer_state = viewer_state
+        self._viewer_state_key = None
         previous = self._image_provider
         local = self.services.acquire_library_images()
         if self.search_scope == 'pixiv' and self._pixiv_records:
@@ -1704,4 +1716,5 @@ class LibraryView(ViewerController):
             self.bookmark_state.close()
             self.bookmarks.close()
         self._close_viewer_controller()
+        self._viewer_state_key = None
         self._image_provider.close()
