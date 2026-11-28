@@ -70,20 +70,33 @@ class _ClientActions:
         # Shelf contents can be cleared/rebuilt while this client-wide hub
         # survives. Its timer belongs to the client layout, never a card slot.
         self.timer = None
-        if self.actions is not None:
-            with client.layout:
-                self.timer = ui.timer(.5, self.refresh, active=False)
+        self._sync_timer()
         client.on_delete(self.close)
+
+    def _sync_timer(self):
+        if self.closed:
+            return
+        self.actions = getattr(self.services, 'pixiv_actions', None)
+        if self.actions is not None:
+            if self.timer is None:
+                with self.client.layout:
+                    self.timer = ui.timer(.5, self.refresh, active=False)
+            if self.bindings:
+                self.timer.activate()
+            else:
+                self.timer.deactivate()
+        elif self.timer is not None:
+            self.timer.deactivate()
 
     def refresh(self):
         if not self.closed:
+            self._sync_timer()
             for binding in tuple(self.bindings):
                 binding.refresh()
 
     def add(self, binding):
         self.bindings.add(binding)
-        if self.timer is not None:
-            self.timer.activate()
+        self._sync_timer()
 
     def remove(self, binding):
         self.bindings.discard(binding)
@@ -102,21 +115,34 @@ class _ClientActions:
         self.bindings.clear()
         hubs = _HUBS.get(self.client)
         if hubs is not None:
-            hubs.pop(id(self.actions), None)
+            hubs.pop(id(self.services), None)
             if not hubs:
                 _HUBS.pop(self.client, None)
         # The app owns in-flight results, writer, reader and following store.
 
 
 def _client_hub(services, client):
-    actions = getattr(services, 'pixiv_actions', None)
     hubs = _HUBS.setdefault(client, {})
-    key = id(actions)
+    key = id(services)
     hub = hubs.get(key)
     if hub is None or hub.closed:
         hub = _ClientActions(services, client)
         hubs[key] = hub
     return hub
+
+
+def refresh_client_pixiv_actions(services, client=None):
+    """Refresh PixivActionButtons bound to *services* immediately after preference changes."""
+    if client is not None:
+        hubs = _HUBS.get(client)
+        hub = hubs.get(id(services)) if hubs is not None else None
+        if hub is not None and not hub.closed:
+            hub.refresh()
+        return
+    for hubs in tuple(_HUBS.values()):
+        hub = hubs.get(id(services))
+        if hub is not None and not hub.closed:
+            hub.refresh()
 
 
 class PixivActionButtons:
@@ -196,6 +222,7 @@ class PixivActionButtons:
     def refresh(self):
         if self._closed:
             return
+        self.actions = getattr(self.services, 'pixiv_actions', None)
         account = self.actions.cached_verified_account_id if self.actions is not None else None
         if self._last_account is not _UNKNOWN and account != self._last_account:
             self._message('')
@@ -313,16 +340,18 @@ class PixivActionButtons:
 
     async def click(self, kind, token):
         self.refresh()
+        actions = self.actions
         selection = self._selections.get(kind)
         button = self.bookmark if kind == 'bookmark' else self.follow
-        if (type(token) is not str or selection is None or token != selection.token
+        if (actions is None or type(token) is not str or selection is None or token != selection.token
                 or not button.enabled or not self._visible(selection.epoch) or self._busy is not None):
             return False
 
         def cancelled():
-            return (not self._visible(selection.epoch)
+            return (getattr(self.services, 'pixiv_actions', None) is not actions
+                    or not self._visible(selection.epoch)
                     or (selection.account is not None
-                        and self.actions.cached_verified_account_id != selection.account))
+                        and actions.cached_verified_account_id != selection.account))
 
         self._busy = kind
         self._message('Pixivの状態を確認しています…')
@@ -330,16 +359,16 @@ class PixivActionButtons:
         try:
             account = selection.account
             if account is None:
-                account = await self.actions.verify_account(cancelled=cancelled)
+                account = await actions.verify_account(cancelled=cancelled)
             if cancelled():
                 return False
             if selection.prior_intent is not None:
-                outcome = await self.actions.reconcile(selection.prior_intent,
+                outcome = await actions.reconcile(selection.prior_intent,
                     author_name=selection.author_name, cancelled=cancelled)
             else:
                 request = WriteIntent(uuid4().hex, account, selection.target, selection.action,
                     selection.work_kind, selection.author, 0)
-                outcome = await self.actions.execute(request,
+                outcome = await actions.execute(request,
                     author_name=selection.author_name, cancelled=cancelled)
             if not cancelled():
                 messages = {

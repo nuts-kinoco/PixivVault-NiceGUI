@@ -235,6 +235,9 @@ class ApplicationServices:
         self.following_sync = None
         self.pixiv_actions_mode = pixiv_actions_mode
         self.pixiv_actions = None
+        self._pixiv_actions_owner = None
+        self._pixiv_actions_stop_scopes = (managed_network_stop_scope, shared_network_stop_scope)
+        self._pixiv_actions_lock = RLock()
         self.external_vault_root = external_vault_root
         self.image_cache_root = image_cache_root
         self.preferences = None
@@ -861,23 +864,9 @@ class ApplicationServices:
                 self.images.bind_shared_cache(self.shared_image_cache)
             self._configure_request_preferences()
             # The legacy Cookie CLI remains GET-only. Normal native startup
-            # reads the explicit preference once; changing it never replaces
-            # an owner with pending/indeterminate operations in this app.
-            actions_enabled = pixiv_actions_mode == 'enabled'
-            if pixiv_actions_mode == 'preferences' and self.preferences is not None:
-                actions_enabled = self.preferences.get_setting('pixiv_actions_enabled', '1') == '1'
-            if actions_enabled:
-                from .pixiv_read_client import LivePixivReadClient
-                if isinstance(self.live_client, LivePixivReadClient):
-                    from .pixiv_actions import PixivActions
-                    log_root = self.preferences_root
-                    if log_root is None and self.managed_downloads is not None:
-                        log_root = self.managed_downloads.root
-                    self.pixiv_actions = PixivActions(self.live_client, following_store=self.following_sync,
-                                                     response_log_root=log_root)
-                    from .managed_network_stop_write import write_admission
-                    self.pixiv_actions._writer._post_admission = lambda: write_admission(
-                        self.live_client, managed_network_stop_scope, shared_network_stop_scope)
+            # follows pixiv_actions_enabled without replacing an existing owner
+            # that may hold pending/indeterminate operations.
+            self._sync_pixiv_actions()
             if discovery_root is not None:
                 from .discovery_learning import DiscoveryLearningService
                 self.discovery = DiscoveryLearningService(discovery_root, self.live_client,
@@ -1333,9 +1322,58 @@ class ApplicationServices:
         if self.tray is not None and self.tray.available:enabled.add('minimize_to_tray')
         return enabled
 
+    def _ensure_pixiv_actions_owner(self):
+        with self._pixiv_actions_lock:
+            if self.closing or self.closed:
+                return None
+            if self._pixiv_actions_owner is not None:
+                return self._pixiv_actions_owner
+            from .pixiv_read_client import LivePixivReadClient
+            if not isinstance(self.live_client, LivePixivReadClient):
+                return None
+            from .pixiv_actions import PixivActions
+            from .managed_network_stop_write import write_admission
+            log_root = self.preferences_root
+            if log_root is None and self.managed_downloads is not None:
+                log_root = self.managed_downloads.root
+            managed_scope, shared_scope = self._pixiv_actions_stop_scopes
+            owner = PixivActions(self.live_client, following_store=self.following_sync,
+                                 response_log_root=log_root)
+            owner._writer._post_admission = lambda: write_admission(
+                self.live_client, managed_scope, shared_scope)
+            self._pixiv_actions_owner = owner
+            return owner
+
+    def _sync_pixiv_actions(self, snapshot=None):
+        with self._pixiv_actions_lock:
+            if self.closing or self.closed:
+                return
+            mode = self.pixiv_actions_mode
+            if mode == 'readonly':
+                self.pixiv_actions = None
+                return
+            if mode == 'enabled':
+                self.pixiv_actions = self._ensure_pixiv_actions_owner()
+                return
+            if mode != 'preferences' or self.preferences is None:
+                return
+            try:
+                enabled = (snapshot.get_setting('pixiv_actions_enabled', '1') == '1'
+                           if snapshot is not None
+                           else self.preferences.get_setting('pixiv_actions_enabled', '1') == '1')
+            except Exception:
+                return
+            if enabled:
+                self.pixiv_actions = self._ensure_pixiv_actions_owner()
+            else:
+                # 既存の所有者（進行中・未確定操作の台帳）は破棄・置換せず保持し、
+                # 新規操作の入口だけを即座に閉じる。
+                self.pixiv_actions = None
+
     def apply_preferences(self, snapshot=None):
         if self.closing or self.preferences is None:
             return
+        self._sync_pixiv_actions(snapshot)
         self._sync_metadata_auto()
         self._sync_similarity_auto()
         self.sync_visual_preference(snapshot)
@@ -3501,7 +3539,8 @@ class ApplicationServices:
         return True
 
     def _close_pixiv_actions(self):
-        actions = self.pixiv_actions
+        with self._pixiv_actions_lock:
+            actions = self._pixiv_actions_owner or self.pixiv_actions
         if actions is None:
             return
         try:
@@ -3513,6 +3552,9 @@ class ApplicationServices:
             # close can finish draining. Never close borrowed owners first.
             self.closed = False
             raise RuntimeError('Pixiv action shutdown unverified') from None
+        with self._pixiv_actions_lock:
+            self.pixiv_actions = None
+            self._pixiv_actions_owner = None
 
     def _close_resources(self):
         if self.batch_runs is not None and not self.batch_runs._shutdown(60.0):

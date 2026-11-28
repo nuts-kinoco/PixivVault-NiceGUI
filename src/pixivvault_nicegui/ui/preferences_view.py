@@ -288,10 +288,7 @@ class PreferencesView:
         self.dialog.open()
 
     def _build_settings(self, epoch):
-        application_notice = (
-            'Pixiv操作の設定は次回起動から、その他の設定は次の操作から使われます。'
-            if 'pixiv_actions_enabled' in self.enabled_keys else
-            '変更は専用設定に保存され、次の操作から使われます。')
+        application_notice = '変更は専用設定に保存され、次の操作から使われます。'
         ui.label(application_notice + '実行中のジョブは変更しません。').classes('pv-field-hint')
         groups = {}
         for spec in SPECS:
@@ -431,7 +428,7 @@ class PreferencesView:
                         if spec.key == 'visual_preference_thumb_prefetch':
                             ui.label('追加取得はまだ利用できません。現在の解析に使うのは取得済みの画像です。').classes('pv-field-hint')
                         if spec.key == 'pixiv_actions_enabled':
-                            notice=('変更は次回の通常起動から適用されます。Cookieの参照先が必要です。'
+                            notice=('変更は保存直後から適用されます。Cookieの参照先が必要です。'
                                     if spec.key in self.enabled_keys else self.reasons[spec.key])
                             ui.label(notice).classes('pv-field-hint').props('data-testid=preference-pixiv-actions-mode')
                         elif spec.key == 'extension_bridge_enabled' and spec.key in self.enabled_keys:
@@ -695,10 +692,7 @@ class PreferencesView:
         except Exception:
             self.status.set_text('設定は保存されましたが、適用を確認できません。再読込してください。')
             return False
-        if 'pixiv_actions_enabled' in changes:
-            self.status.set_text('設定を保存しました。Pixiv操作の変更は次回起動から適用されます。')
-        else:
-            self.status.set_text('設定を保存しました。' if changes else '設定の変更はありません。')
+        self.status.set_text('設定を保存しました。' if changes else '設定の変更はありません。')
         return True
 
     def _clear_cache(self,epoch):

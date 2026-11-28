@@ -536,9 +536,12 @@ class DemoShell:
             self.personal_view.open_with_tag(word.strip())
     def apply_preferences(self,snapshot=None):
         self.services.apply_preferences(snapshot)
+        from .pixiv_action_buttons import refresh_client_pixiv_actions
+        refresh_client_pixiv_actions(self.services)
         if self.learning is not None:
             self.learning.refresh_prefetch()
             self.learning.watch_local_seeds()
+            self.learning._update_buttons()
         refresh = getattr(self.job_views.get('download'), 'refresh_bookmark_layout', None)
         if callable(refresh):refresh()
 
