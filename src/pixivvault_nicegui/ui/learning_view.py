@@ -386,8 +386,10 @@ class LearningView:
         self._local_revision_task = None
 
         # NiceGUI 3.18: js_handler は emit(...) へ送る値を組み立てられる。
-        # root 配下にフォーカスがある場合だけ拾い、入力中とIME中は除外する。
-        self.root.props(f"tabindex=0 data-storage-mode={'sandbox' if self.storage is not None else 'memory'}")
+        # root 配下に加え、document レベルのキー中継（global_shortcuts）でフォーカス外れ時も拾う。
+        from .global_shortcuts import install_global_shortcuts
+        self.root.props(f"tabindex=0 data-pv-learning-shortcuts=true data-storage-mode={'sandbox' if self.storage is not None else 'memory'}")
+        install_global_shortcuts(self.root.client)
         self.root.on("keydown", self._on_key, js_handler=self._key_js())
         self.root.on('summary-resize', self._on_summary_resize, js_handler="""(event) => {
             const el=event.currentTarget.querySelector('[data-testid="learning-summary-toggle"]');

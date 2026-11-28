@@ -8,6 +8,7 @@ from ..image_events import source_matches
 from ..services import ApplicationServices
 from ..state import GalleryState
 from .artwork_viewer import ArtworkViewer
+from .global_shortcuts import install_global_shortcuts
 
 
 class ViewerController:
@@ -78,6 +79,8 @@ class ViewerController:
         self.retry_button = self.viewer.retry_button
         self.previous_page = self.viewer.previous_page
         self.next_page = self.viewer.next_page
+        self.viewer.root.props["data-pv-viewer-shortcuts"] = "true"
+        install_global_shortcuts(self.viewer.root.client)
         self.viewer.root.on("keydown", self._on_key, js_handler="""(event) => {
             const tag = event.target?.tagName?.toLowerCase();
             if (event.repeat || event.isComposing || event.keyCode === 229 ||
