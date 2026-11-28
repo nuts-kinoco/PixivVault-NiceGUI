@@ -1482,12 +1482,10 @@ class LearningView:
             self._render_candidate_status()
         self.title.props['title'] = item.title if item else None
         self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else "初回候補を読み込んでいます") if self.discovery is not None else "判定が完了しました")
-        for label, text, full_text in (
-            (self.candidate_author, item.author if item else '', item.author if item else ''),
-            (self.candidate_tags, '・'.join(item.tags[:4]) if item else '', '・'.join(item.tags) if item else ''),
-        ):
+        for label, text in ((self.candidate_author, item.author if item else ''),
+                            (self.candidate_tags, '・'.join(item.tags[:4]) if item else '')):
             label.set_text(text or '')
-            label.props['title'] = full_text or ''
+            label.props['title'] = text or ''
             label.set_visibility(bool(text))
         self.progress.set_text(f"{self._baseline_count + self.state.index} / {len(self._artworks)} 件判定済み")
         if item is None:

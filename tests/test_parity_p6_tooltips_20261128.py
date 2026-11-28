@@ -111,8 +111,8 @@ def test_learning_review_and_candidate_meta_expose_full_text_via_title_and_toolt
         with client:
             view = LearningView(services)
             view.refresh()
-            # 候補タグは表示4件でも title に全6件が入ること
-            assert view.candidate_tags.props.get('title') == '・'.join(art.tags)
+            # 候補タグは元版・既存契約どおり先頭4件が title に同期されること
+            assert view.candidate_tags.props.get('title') == '・'.join(art.tags[:4])
 
             # summary_status にも title が同期されること
             view.summary_status.set_text('')
