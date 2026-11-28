@@ -104,6 +104,7 @@ class ReadonlyLocalMediaCatalog:
         self._indexed = False
         self._indexed_authors: set[str] = set()
         self._discovered_stores: tuple[dict[str, list[Path]], list[Path]] | None = None
+        self._active_index_generation: int | None = None
         self._generation = 0
         self._cache: OrderedDict[tuple[str, int, str], ImageBlob] = OrderedDict()
         self._cache_bytes = 0
@@ -285,7 +286,7 @@ class ReadonlyLocalMediaCatalog:
                 return match.group(1)
         return None
 
-    def _index(self, works, generation: int | None = None) -> tuple[dict, set, set, set, dict]:
+    def _index(self, works) -> tuple[dict, set, set, set, dict]:
         locations = defaultdict(list)
         covers = defaultdict(list)
         failed_authors: set[str] = set()
@@ -295,7 +296,7 @@ class ReadonlyLocalMediaCatalog:
         novels = defaultdict(dict)
         unique_titles = {}
         examined = 0
-        stores_by_author, wrappers = self._discover_stores_cached(generation)
+        stores_by_author, wrappers = self._discover_stores_cached()
         for work in works.values():
             if work.work_type not in {"ugoira", "novel"}:
                 grouped[work.author_id][work.work_id] = work
@@ -441,7 +442,8 @@ class ReadonlyLocalMediaCatalog:
                 failed_authors, ambiguous, uncertain_authors,
                 {key: tuple(items) for key, items in covers.items()})
 
-    def _discover_stores_cached(self, generation: int | None = None) -> tuple[dict[str, list[Path]], list[Path]]:
+    def _discover_stores_cached(self) -> tuple[dict[str, list[Path]], list[Path]]:
+        generation = self._active_index_generation
         with self._lock:
             if self._closed or (generation is not None and self._generation != generation):
                 raise MediaUnavailable("obsolete library index")
@@ -478,7 +480,11 @@ class ReadonlyLocalMediaCatalog:
                 else:
                     works = {wid: w for wid, w in self.works.items()
                              if w.author_id not in self._indexed_authors}
-            locations, failures, ambiguous, uncertain_authors, covers = self._index(works, generation)
+            self._active_index_generation = generation
+            try:
+                locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
+            finally:
+                self._active_index_generation = None
             self._analysis_checkpoint()
             with self._lock:
                 if self._closed or self._generation != generation:
