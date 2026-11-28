@@ -285,7 +285,7 @@ class ReadonlyLocalMediaCatalog:
                 return match.group(1)
         return None
 
-    def _index(self, works) -> tuple[dict, set, set, set, dict]:
+    def _index(self, works, generation: int | None = None) -> tuple[dict, set, set, set, dict]:
         locations = defaultdict(list)
         covers = defaultdict(list)
         failed_authors: set[str] = set()
@@ -295,7 +295,7 @@ class ReadonlyLocalMediaCatalog:
         novels = defaultdict(dict)
         unique_titles = {}
         examined = 0
-        stores_by_author, wrappers = self._discover_stores_cached()
+        stores_by_author, wrappers = self._discover_stores_cached(generation)
         for work in works.values():
             if work.work_type not in {"ugoira", "novel"}:
                 grouped[work.author_id][work.work_id] = work
@@ -441,13 +441,19 @@ class ReadonlyLocalMediaCatalog:
                 failed_authors, ambiguous, uncertain_authors,
                 {key: tuple(items) for key, items in covers.items()})
 
-    def _discover_stores_cached(self) -> tuple[dict[str, list[Path]], list[Path]]:
-        cached = self._discovered_stores
-        if cached is not None:
-            return cached
+    def _discover_stores_cached(self, generation: int | None = None) -> tuple[dict[str, list[Path]], list[Path]]:
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                raise MediaUnavailable("obsolete library index")
+            cached = self._discovered_stores
+            if cached is not None:
+                return cached
         discovered = self._discover_stores()
-        self._discovered_stores = discovered
-        return discovered
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                raise MediaUnavailable("obsolete library index")
+            self._discovered_stores = discovered
+            return discovered
 
     def _ensure_index(self, author_id: str | None = None) -> None:
         self._analysis_checkpoint()
@@ -472,7 +478,7 @@ class ReadonlyLocalMediaCatalog:
                 else:
                     works = {wid: w for wid, w in self.works.items()
                              if w.author_id not in self._indexed_authors}
-            locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
+            locations, failures, ambiguous, uncertain_authors, covers = self._index(works, generation)
             self._analysis_checkpoint()
             with self._lock:
                 if self._closed or self._generation != generation:

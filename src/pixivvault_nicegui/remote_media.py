@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
 from io import BytesIO
@@ -39,6 +40,7 @@ class RemoteBookmarkImages:
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
+        self._thumb_fetch_slots = BoundedSemaphore(4)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None
@@ -269,6 +271,7 @@ class RemoteBookmarkImages:
                     raise ValueError('remote original page set changed')
                 for original_url in pages:
                     thumbnail_url(original_url)
+                with self._lock:self._record(work_id,page_no,variant)
                 raw=self.client.get_image_bytes(pages[page_no])
                 blob=verified_original_blob(raw)
             except Exception:
@@ -278,10 +281,13 @@ class RemoteBookmarkImages:
                 return self._remember(key, blob, 'original')
         if variant == 'view' and record.illustration_type == 2:
             from .ugoira_gif import render_ugoira_gif
+            with self._lock:self._record(work_id,page_no,variant)
             manifest=self.client.get_ugoira_manifest(record.remote_id)
             if manifest.work_id!=record.remote_id:raise ValueError('animation identity changed')
+            with self._lock:self._record(work_id,page_no,variant)
             archive=self.client.get_ugoira_archive(manifest)
             with self._decode_slots:
+                with self._lock:self._record(work_id,page_no,variant)
                 rendered=render_ugoira_gif(archive,manifest)
             blob=ImageBlob(rendered.data,'image/gif','"'+rendered.sha256+'"')
             with self._lock:
@@ -318,22 +324,29 @@ class RemoteBookmarkImages:
                         self._remember_shared_pages(record.remote_id, pages)
                 url = pages[page_no]
                 actual = 'regular_view'
-            with self._lock:
-                self._record(work_id, page_no, variant)
-                shared_key = self._shared_blob_key(record.remote_id, page_no, variant, url)
-                if self._shared_cache is not None and shared_key is not None:
-                    cached = self._cached_variant(
-                        self._shared_cache.get(key, disk_key=disk_key, shared_key=shared_key),
-                        variant,
-                    )
-                    if cached is not None:
-                        return cached
-            self._before_image_fetch()
-            data = self.client.get_image_bytes(thumbnail_url(url))
+            fetch_slot = self._thumb_fetch_slots if variant == "thumb" else nullcontext()
+            with fetch_slot:
+                with self._lock:
+                    self._record(work_id, page_no, variant)
+                    shared_key = self._shared_blob_key(record.remote_id, page_no, variant, url)
+                    if self._shared_cache is not None and shared_key is not None:
+                        cached = self._cached_variant(
+                            self._shared_cache.get(key, disk_key=disk_key, shared_key=shared_key),
+                            variant,
+                        )
+                        if cached is not None:
+                            return cached
+                    elif key in self._cache:
+                        self._cache.move_to_end(key)
+                        return self._cache[key]
+                self._before_image_fetch()
+                data = self.client.get_image_bytes(thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
             if variant == "thumb":
                 with self._decode_slots:
+                    with self._lock:
+                        self._record(work_id, page_no, variant)
                     with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as image:
                         if image.width * image.height > 28_000_000:
                             raise RuntimeError("remote image exceeds pixel limit")
@@ -401,6 +414,7 @@ class LegacyNovelPreviewImages(RemoteBookmarkImages):
                          thumbnail=url, page_count=1, kind='novel', illustration_type=None)
                         for wid, url in self._urls.items())
         super().__init__(client, records)
+        self._thumb_fetch_slots = BoundedSemaphore(2)
 
     def clone(self, client):
         with self._lock:

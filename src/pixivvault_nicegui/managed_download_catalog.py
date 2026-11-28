@@ -244,6 +244,8 @@ class ManagedDownloadCatalog:
             except ValueError:
                 raise MediaUnavailable('saved original image could not be verified') from None
         with _DECODE:
+            with self._lock:
+                self._check(receipt["work_id"], page_no, variant)
             disk_key=("managed-thumbnail-v1:"+receipt["work_id"]+":"+str(source_page)+":"+entry["sha256"]+":"+digest) if variant=="thumb" else None
             key=(receipt["work_id"],page_no,variant)
             if self._shared_cache is not None and disk_key is not None:
