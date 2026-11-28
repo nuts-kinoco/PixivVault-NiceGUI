@@ -96,6 +96,8 @@ class ReadonlyLocalMediaCatalog:
         self._ambiguous: set[tuple[str, int]] = set()
         self._presence_uncertain_authors: set[str] = set()
         self._indexed = False
+        self._indexed_authors: set[str] = set()
+        self._discovered_stores: tuple[dict[str, list[Path]], list[Path]] | None = None
         self._generation = 0
         self._cache: OrderedDict[tuple[str, int, str], ImageBlob] = OrderedDict()
         self._cache_bytes = 0
@@ -280,7 +282,7 @@ class ReadonlyLocalMediaCatalog:
         novels = defaultdict(dict)
         unique_titles = {}
         examined = 0
-        stores_by_author, wrappers = self._discover_stores()
+        stores_by_author, wrappers = self._discover_stores_cached()
         for work in works.values():
             if work.work_type not in {"ugoira", "novel"}:
                 grouped[work.author_id][work.work_id] = work
@@ -396,12 +398,20 @@ class ReadonlyLocalMediaCatalog:
                 failed_authors, ambiguous, uncertain_authors,
                 {key: tuple(items) for key, items in covers.items()})
 
-    def _ensure_index(self) -> None:
+    def _discover_stores_cached(self) -> tuple[dict[str, list[Path]], list[Path]]:
+        cached = self._discovered_stores
+        if cached is not None:
+            return cached
+        discovered = self._discover_stores()
+        self._discovered_stores = discovered
+        return discovered
+
+    def _ensure_index(self, author_id: str | None = None) -> None:
         self._analysis_checkpoint()
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            if self._indexed:
+            if self._indexed or (author_id is not None and author_id in self._indexed_authors):
                 return
         # Exclusive construction, but never hold the UI-facing catalog lock
         # while scanning the filesystem or ZIP central directories.
@@ -411,21 +421,29 @@ class ReadonlyLocalMediaCatalog:
             with self._lock:
                 if self._closed:
                     raise MediaUnavailable("catalog closed")
-                if self._indexed:
+                if self._indexed or (author_id is not None and author_id in self._indexed_authors):
                     return
                 generation = self._generation
-                works = dict(self.works)
+                if author_id is not None:
+                    works = {wid: w for wid, w in self.works.items() if w.author_id == author_id}
+                else:
+                    works = {wid: w for wid, w in self.works.items()
+                             if w.author_id not in self._indexed_authors}
             locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
             self._analysis_checkpoint()
             with self._lock:
                 if self._closed or self._generation != generation:
                     raise MediaUnavailable("obsolete library index")
-                self._locations = locations
-                self._novel_covers = covers
-                self._failed_authors = failures
-                self._ambiguous = ambiguous
-                self._presence_uncertain_authors = uncertain_authors
-                self._indexed = True
+                self._locations.update(locations)
+                self._novel_covers.update(covers)
+                self._failed_authors.update(failures)
+                self._ambiguous.update(ambiguous)
+                self._presence_uncertain_authors.update(uncertain_authors)
+                if author_id is not None:
+                    self._indexed_authors.add(author_id)
+                else:
+                    self._indexed_authors.update(w.author_id for w in works.values())
+                    self._indexed = True
         finally:
             self._index_lock.release()
 
@@ -446,7 +464,8 @@ class ReadonlyLocalMediaCatalog:
                 return None
             if not work.page_count_known or not work.author_id:
                 return None
-        self._ensure_index()
+            author_id = work.author_id
+        self._ensure_index(author_id)
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
@@ -514,7 +533,7 @@ class ReadonlyLocalMediaCatalog:
             raise MediaMissing("unsupported media type")
         if variant == "cover":
             raise MediaMissing("unsupported media type")
-        if not self._indexed:
+        if not self._indexed and work.author_id not in self._indexed_authors:
             raise MediaUnavailable("library index not yet prepared")
         if work.author_id in self._failed_authors:
             raise MediaUnavailable("author storage unreadable")
@@ -544,7 +563,10 @@ class ReadonlyLocalMediaCatalog:
         The caller stores a digest, never the private locator itself.
         """
         self.url(work_id, page_no, 'original')
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path, member = self._source(work_id, page_no, 'original')
             generation = self._generation
@@ -572,7 +594,10 @@ class ReadonlyLocalMediaCatalog:
     def external_target(self, work_id, page_no=0):
         """Resolve only indexed saved content; ZIP stays an archive, never extracted."""
         self.url(work_id,page_no,'view')
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path,member=self._source(work_id,page_no,'view')
             generation=self._generation
@@ -623,7 +648,8 @@ class ReadonlyLocalMediaCatalog:
                     or (work.work_type == "novel" and (variant not in {"thumb", "cover"} or page_no != 0))
                     or (work.work_type != "novel" and variant == "cover")):
                 raise MediaMissing("image not found")
-        self._ensure_index()
+            author_id = work.author_id
+        self._ensure_index(author_id)
         with self._lock:
             key = (work_id, page_no, variant)
             if self._closed:
@@ -742,7 +768,10 @@ class ReadonlyLocalMediaCatalog:
             return blob
 
     def image_token(self, work_id, page_no=0, variant='view'):
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path, member = self._source(work_id, page_no, variant)
         return self._image_path_token(path, member)
@@ -774,6 +803,8 @@ class ReadonlyLocalMediaCatalog:
             self._failed_authors.clear()
             self._ambiguous.clear()
             self._presence_uncertain_authors.clear()
+            self._indexed_authors.clear()
+            self._discovered_stores = None
             self._cache.clear()
             self._cache_bytes = 0
             if self._shared_cache is not None:self._shared_cache.clear()
@@ -791,6 +822,8 @@ class ReadonlyLocalMediaCatalog:
             self._ambiguous.clear()
             self._presence_uncertain_authors.clear()
             self._indexed = False
+            self._indexed_authors.clear()
+            self._discovered_stores = None
             self._cache.clear()
             self._cache_bytes = 0
             if self._shared_cache is not None:
