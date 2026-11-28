@@ -653,57 +653,65 @@ class ReadonlyLocalMediaCatalog:
         # I/O and decoding are deliberately outside the catalog lock: concurrent
         # requests for different pages must not serialize behind a large image.
         try:
-            # A few large originals may consume hundreds of MiB when decoded.
-            # Bound the number of concurrent image decoders across clients.
-            with _DECODE_SLOTS:
-                with self._lock:
-                    if self._closed or generation != self._generation:
-                        raise MediaUnavailable("obsolete image request")
-                with self._checked_open(path) as source:
-                    if member is None:
-                        if source.seek(0, 2) > _MAX_FILE:
-                            raise MediaUnavailable("image exceeds limits")
-                        source.seek(0)
-                        data = source.read(_MAX_FILE + 1)
-                    else:
-                        with ZipFile(source) as archive:
-                            info = archive.getinfo(member)
-                            if (not _safe_entry(info.filename) or info.is_dir() or
-                                    info.file_size > _MAX_FILE or
-                                    (info.file_size and info.compress_size == 0) or
-                                    (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
-                                    stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
-                                raise MediaUnavailable("unsafe archive member")
-                            with archive.open(info) as stream:
-                                data = stream.read(_MAX_FILE + 1)
-                if len(data) > _MAX_FILE:
-                    raise MediaUnavailable("image exceeds limits")
-                if copy_path is not None:
-                    with self._checked_open(copy_path) as copy:
-                        if copy.read(len(data) + 1) != data:
-                            raise MediaAmbiguous("multiple images for same work/page")
-                disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
-                cached=request_cache.get(key,disk_key=disk_key) if request_cache is not None and disk_key is not None else None
-                if cached is not None:
-                    blob=cached
-                    png=cached.data
-                elif variant == 'original':
-                    # Exact legacy folder/ZIP bytes. Reuse the same verified
-                    # path and ZIP-member checks as the ordinary thumbnail.
-                    from .image_original import verified_original_blob
-                    blob=verified_original_blob(data)
-                    png=blob.data
+            with self._lock:
+                if self._closed or generation != self._generation:
+                    raise MediaUnavailable("obsolete image request")
+            with self._checked_open(path) as source:
+                if member is None:
+                    if source.seek(0, 2) > _MAX_FILE:
+                        raise MediaUnavailable("image exceeds limits")
+                    source.seek(0)
+                    data = source.read(_MAX_FILE + 1)
                 else:
+                    with ZipFile(source) as archive:
+                        info = archive.getinfo(member)
+                        if (not _safe_entry(info.filename) or info.is_dir() or
+                                info.file_size > _MAX_FILE or
+                                (info.file_size and info.compress_size == 0) or
+                                (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
+                                stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
+                            raise MediaUnavailable("unsafe archive member")
+                        with archive.open(info) as stream:
+                            data = stream.read(_MAX_FILE + 1)
+            if len(data) > _MAX_FILE:
+                raise MediaUnavailable("image exceeds limits")
+            if copy_path is not None:
+                with self._checked_open(copy_path) as copy:
+                    if copy.read(len(data) + 1) != data:
+                        raise MediaAmbiguous("multiple images for same work/page")
+            disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
+            cached=request_cache.get(key,disk_key=disk_key) if request_cache is not None and disk_key is not None else None
+            if cached is not None:
+                blob=cached
+                png=cached.data
+            elif variant in ('view', 'original'):
+                # Serve verified browser-safe source bytes directly (BMP is
+                # losslessly converted to PNG) without destructive downscaling
+                # or expensive PNG re-encoding.
+                from .image_original import verified_original_blob
+                try:
+                    blob = verified_original_blob(data, max_pixels=_MAX_PIXELS)
+                except ValueError as exc:
+                    if "dimension" in str(exc):
+                        raise MediaUnavailable("image dimension limit") from exc
+                    raise
+                png = blob.data
+            else:
+                # Bound concurrent full-pixel thumbnail decoders across clients.
+                with _DECODE_SLOTS:
+                    with self._lock:
+                        if self._closed or generation != self._generation:
+                            raise MediaUnavailable("obsolete image request")
                     with Image.open(BytesIO(data)) as img:
                         if img.width * img.height > _MAX_PIXELS:
                             raise MediaUnavailable("image dimension limit")
-                        img.draft("RGB", (192, 192) if variant in {"thumb", "cover"} else (640, 640))
-                        img.thumbnail((192, 192) if variant in {"thumb", "cover"} else (640, 640))
+                        img.draft("RGB", (192, 192))
+                        img.thumbnail((192, 192))
                         output = BytesIO()
                         img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info
-                                    else "RGB").save(output, format="PNG")
-                    png = output.getvalue()
-                    blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
+                                    else "RGB").save(output, format="PNG", compress_level=1)
+                png = output.getvalue()
+                blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
         except MediaAmbiguous:
             raise
         except (OSError, BadZipFile, UnidentifiedImageError, Image.DecompressionBombError,

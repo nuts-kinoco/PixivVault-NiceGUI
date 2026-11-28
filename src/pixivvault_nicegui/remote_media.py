@@ -38,7 +38,7 @@ class RemoteBookmarkImages:
         self.client = client
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
-        self._decode_slots = BoundedSemaphore(2)
+        self._decode_slots = BoundedSemaphore(4)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None
@@ -112,27 +112,26 @@ class RemoteBookmarkImages:
 
     def prepare_artwork(self, work_id: str, *, allow_thumbnail_fallback=False):
         """Resolve the unknown count, or return None to use the listing image on a 404."""
-        with self._decode_slots:
-            with self._lock:
-                record = self._record(work_id, 0, "view")
-                if record.kind == "novel" or record.illustration_type == 2 or record.page_count_known:
-                    return record.as_artwork()
-            try:
-                pages = tuple(self.client.get_artwork_pages(record.remote_id))
-                if not 1 <= len(pages) <= 1000:
-                    raise RuntimeError("invalid page count")
-                for url in pages:
-                    thumbnail_url(url)
-            except Exception as error:
-                if allow_thumbnail_fallback and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
-                    return None
-                raise RuntimeError("remote page metadata unavailable") from None
-            with self._lock:
-                self._record(work_id, 0, "view")
-                known = replace(record, page_count=len(pages), page_count_known=True)
-                self.works[work_id] = known
-                self._pages[work_id] = pages
-                return known.as_artwork()
+        with self._lock:
+            record = self._record(work_id, 0, "view")
+            if record.kind == "novel" or record.illustration_type == 2 or record.page_count_known:
+                return record.as_artwork()
+        try:
+            pages = tuple(self.client.get_artwork_pages(record.remote_id))
+            if not 1 <= len(pages) <= 1000:
+                raise RuntimeError("invalid page count")
+            for url in pages:
+                thumbnail_url(url)
+        except Exception as error:
+            if allow_thumbnail_fallback and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+                return None
+            raise RuntimeError("remote page metadata unavailable") from None
+        with self._lock:
+            self._record(work_id, 0, "view")
+            known = replace(record, page_count=len(pages), page_count_known=True)
+            self.works[work_id] = known
+            self._pages[work_id] = pages
+            return known.as_artwork()
 
     def url(self, work_id: str, page_no: int = 0, variant: str = "view") -> str:
         with self._lock:
@@ -225,76 +224,81 @@ class RemoteBookmarkImages:
             from .image_original import verified_original_blob
             if not self.supports_original(work_id):
                 raise RuntimeError('original image unavailable')
-            with self._decode_slots:
-                try:
-                    with self._lock:self._record(work_id,page_no,variant)
-                    pages=tuple(self.client.get_artwork_original_pages(record.remote_id))
-                    if len(pages)!=record.page_count:
-                        raise ValueError('remote original page set changed')
-                    for original_url in pages:
-                        thumbnail_url(original_url)
-                    raw=self.client.get_image_bytes(pages[page_no])
-                    blob=verified_original_blob(raw)
-                except Exception:
-                    raise RuntimeError('remote original image unavailable') from None
+            try:
+                with self._lock:self._record(work_id,page_no,variant)
+                pages=tuple(self.client.get_artwork_original_pages(record.remote_id))
+                if len(pages)!=record.page_count:
+                    raise ValueError('remote original page set changed')
+                for original_url in pages:
+                    thumbnail_url(original_url)
+                raw=self.client.get_image_bytes(pages[page_no])
+                blob=verified_original_blob(raw)
+            except Exception:
+                raise RuntimeError('remote original image unavailable') from None
             with self._lock:
                 self._record(work_id,page_no,variant)
                 return self._remember(key, blob, 'original')
         if variant == 'view' and record.illustration_type == 2:
             from .ugoira_gif import render_ugoira_gif
+            manifest=self.client.get_ugoira_manifest(record.remote_id)
+            if manifest.work_id!=record.remote_id:raise ValueError('animation identity changed')
+            archive=self.client.get_ugoira_archive(manifest)
             with self._decode_slots:
-                manifest=self.client.get_ugoira_manifest(record.remote_id)
-                if manifest.work_id!=record.remote_id:raise ValueError('animation identity changed')
-                rendered=render_ugoira_gif(self.client.get_ugoira_archive(manifest),manifest)
+                rendered=render_ugoira_gif(archive,manifest)
             blob=ImageBlob(rendered.data,'image/gif','"'+rendered.sha256+'"')
             with self._lock:
                 self._record(work_id,page_no,variant)
                 return self._remember(key, blob, 'ugoira_gif')
-        with self._decode_slots:
-            try:
+        try:
+            with self._lock:
+                self._record(work_id, page_no, variant)
+            if use_listing_thumbnail or variant == "thumb" or record.kind == "novel":
+                url = record.thumbnail
+                actual = 'thumb_192' if variant == 'thumb' else (
+                    'listing_thumb_fallback' if use_listing_thumbnail else 'novel_cover')
+            else:
                 with self._lock:
-                    self._record(work_id, page_no, variant)
-                if use_listing_thumbnail or variant == "thumb" or record.kind == "novel":
-                    url = record.thumbnail
-                    actual = 'thumb_192' if variant == 'thumb' else (
-                        'listing_thumb_fallback' if use_listing_thumbnail else 'novel_cover')
-                else:
+                    pages = self._pages.get(work_id)
+                if pages is None:
                     with self._lock:
-                        pages = self._pages.get(work_id)
-                    if pages is None:
-                        with self._lock:
-                            self._record(work_id, page_no, variant)
-                        pages = tuple(self.client.get_artwork_pages(record.remote_id))
-                        if not pages or len(pages) != record.page_count:
-                            raise RuntimeError("remote page metadata changed; reload bookmarks")
-                        for candidate in pages:
-                            thumbnail_url(candidate)
-                        with self._lock:
-                            if self._closed:
-                                raise RuntimeError("image catalog closed")
-                            self._pages[work_id] = pages
-                    url = pages[page_no]
-                    actual = 'regular_view'
-                with self._lock:
-                    self._record(work_id, page_no, variant)
-                self._before_image_fetch()
-                data = self.client.get_image_bytes(thumbnail_url(url))
-                if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
-                    raise RuntimeError("remote image exceeds limit")
-                with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as image:
-                    if image.width * image.height > 28_000_000:
-                        raise RuntimeError("remote image exceeds pixel limit")
-                    image.thumbnail((192, 192) if variant == "thumb" else (1920, 1920))
-                    out = BytesIO()
-                    image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info
-                                  else "RGB").save(out, format="PNG")
+                        self._record(work_id, page_no, variant)
+                    pages = tuple(self.client.get_artwork_pages(record.remote_id))
+                    if not pages or len(pages) != record.page_count:
+                        raise RuntimeError("remote page metadata changed; reload bookmarks")
+                    for candidate in pages:
+                        thumbnail_url(candidate)
+                    with self._lock:
+                        if self._closed:
+                            raise RuntimeError("image catalog closed")
+                        self._pages[work_id] = pages
+                url = pages[page_no]
+                actual = 'regular_view'
+            with self._lock:
+                self._record(work_id, page_no, variant)
+            self._before_image_fetch()
+            data = self.client.get_image_bytes(thumbnail_url(url))
+            if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
+                raise RuntimeError("remote image exceeds limit")
+            if variant == "thumb":
+                with self._decode_slots:
+                    with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as image:
+                        if image.width * image.height > 28_000_000:
+                            raise RuntimeError("remote image exceeds pixel limit")
+                        image.draft("RGB", (192, 192))
+                        image.thumbnail((192, 192))
+                        out = BytesIO()
+                        image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info
+                                      else "RGB").save(out, format="PNG", compress_level=1)
                 png = out.getvalue()
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
-            except Exception as error:
-                # HTTP exception strings and Pillow messages may contain external data.
-                if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
-                    raise RemoteImageNotFound("remote image unavailable") from None
-                raise RuntimeError("remote image unavailable") from None
+            else:
+                from .image_original import verified_original_blob
+                blob = verified_original_blob(data)
+        except Exception as error:
+            # HTTP exception strings and Pillow messages may contain external data.
+            if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+                raise RemoteImageNotFound("remote image unavailable") from None
+            raise RuntimeError("remote image unavailable") from None
         with self._lock:
             if self._closed:
                 raise RuntimeError("image catalog closed")
