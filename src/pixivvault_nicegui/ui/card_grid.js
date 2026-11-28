@@ -67,8 +67,11 @@ export default {
       <template v-else-if="layout === 'library-page'">
         <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card pv-library-page-card"
              role="button" :tabindex="grid_active && !card.disabled ? 0 : -1"
-             :aria-disabled="!grid_active || card.disabled || undefined" :data-work-id="card.artwork_id"
-             :data-page-no="card.page_no" @click="openCard(card)" @keydown="onKey($event, card)">
+             :aria-disabled="!grid_active || card.disabled || undefined"
+             :aria-haspopup="card.menu?.length ? 'menu' : undefined"
+             :data-work-id="card.artwork_id"
+             :data-page-no="card.page_no" @click="openCard(card)" @keydown="onKey($event, card)"
+             @contextmenu="contextMenu($event, card)">
           <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
                              :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
           <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>

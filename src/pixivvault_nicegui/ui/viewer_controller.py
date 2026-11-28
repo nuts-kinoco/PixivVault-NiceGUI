@@ -32,12 +32,15 @@ class ViewerController:
         self.detail_open = False
         self._viewer_host = host
         self._folder_request = self._folder_target = None
+        self._page_saved = None
         self._author_browser = None
         self._detail_cache = {}
         self._detail_pending = set()
         self.viewer = ArtworkViewer(
             lambda: self.move_page(-1), lambda: self.move_page(1),
             self.close_viewer, self.toggle_details, self.request_image,
+            on_previous_work=lambda: self.move_work(-1),
+            on_next_work=lambda: self.move_work(1),
             test_id=test_id, image_test_id=image_test_id,
         )
         from ..viewer_save import ViewerSave
@@ -81,7 +84,7 @@ class ViewerController:
                 event.ctrlKey || event.altKey || event.metaKey ||
                 ['input','textarea','select'].includes(tag) || event.target?.isContentEditable) return;
             const key = event.key.toLowerCase();
-            if (!['arrowleft','arrowright','i','tab','escape'].includes(key)) return;
+            if (!['arrowleft','arrowright','pageup','pagedown','i','tab','escape'].includes(key)) return;
             event.preventDefault(); event.stopPropagation(); emit(key);
         }""")
         host.on("keydown.escape", lambda _: self.close_viewer()
@@ -108,7 +111,24 @@ class ViewerController:
         if self._viewer_active and self._viewer_state.move_viewer(delta):
             self._open_serial += 1
             self._quality = 'view'
+            self.detail_open = False
+            self.viewer.set_details_open(False)
             self.update_viewer()
+
+    def _sync_work_navigation(self) -> None:
+        state = self._viewer_state
+        matches = state.matching_items
+        index = state.viewer_index
+        visible = len(matches) > 1 and index is not None
+        self.viewer.set_work_navigation(
+            visible=visible,
+            has_previous=bool(visible and index > 0),
+            has_next=bool(visible and index + 1 < len(matches)),
+        )
+
+    def _set_page_saved(self, saved: bool | None) -> None:
+        self._page_saved = saved
+        self.viewer.set_saved_status(saved)
 
     def move_page(self, delta: int) -> None:
         if self._viewer_active and self._viewer_state.move_page(delta):
@@ -123,6 +143,17 @@ class ViewerController:
         if art is None or state.closed or not self._viewer_active:
             return
         self.viewer.set_metadata(art, state.selected_page)
+        self._sync_work_navigation()
+        provider = getattr(self, '_image_provider', self.services.images)
+        remote_ids = getattr(provider, 'remote_ids', None)
+        can_external = getattr(provider, 'can_open_external', None)
+        if remote_ids is not None:
+            initial_saved = art.work_id not in remote_ids
+        elif callable(can_external) and getattr(provider, 'token', None) is not None:
+            initial_saved = bool(can_external(art.work_id))
+        else:
+            initial_saved = False
+        self._set_page_saved(initial_saved)
         from ..viewer_metadata import pixiv_url
         self.viewer.author_button.set_enabled(self._viewer_reader() is not None and pixiv_url(art.author_id,author=True) is not None)
         self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
@@ -377,6 +408,9 @@ class ViewerController:
                     art.work_id,page,art.page_count,art.author_id or None,current,
                     source_identity=identity)
             if current():
+                if saved is not None:
+                    self._folder_request = object()
+                    self._set_page_saved(True)
                 self.viewer.download_button.set_text("保存済" if saved is not None else "個別DL")
                 self.viewer.set_status(('このうごイラをGIFで保存しました' if self._displayed_gif is not None else 'このページを保存しました')
                                        if saved is not None else '表示が変わりました。作品を確認してください')
@@ -423,7 +457,7 @@ class ViewerController:
 
     def _show_detail(self, data):
         self.viewer.set_detail_values(data['description'],data['tags'],data['create_date'],
-            data['bookmarkCount'],data['viewCount'],data['width'],data['height'])
+            data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
 
     async def _load_detail(self, art, generation):
         from ..viewer_metadata import read_details
@@ -457,13 +491,13 @@ class ViewerController:
         self._folder_request = request = object()
         self._folder_target = None
         desktop = getattr(self.services, 'desktop', None)
-        if getattr(desktop, 'launcher', None) is None:
+        can_open_desktop = getattr(desktop, 'launcher', None) is not None
+        if not callable(getattr(self.services, 'acquire_library_images', None)):
             return
 
         def current():
             return (self._folder_request is request and self._viewer_active
                     and self._viewer_state is state and state.viewer_open and not state.closed
-                    and getattr(self.services, 'desktop', None) is desktop
                     and not getattr(self.services, 'closing', False))
 
         async def resolve():
@@ -472,9 +506,11 @@ class ViewerController:
                 folder = await asyncio.to_thread(viewer_work_folder, self.services, art, page_no)
             except Exception:
                 return
-            if folder is not None and current():
-                self._folder_target = (folder, art, page_no, desktop, current)
-                self.viewer.context_items['folder'].enable()
+            if current():
+                self._set_page_saved(folder is not None)
+                if folder is not None and can_open_desktop and getattr(self.services, 'desktop', None) is desktop:
+                    self._folder_target = (folder, art, page_no, desktop, current)
+                    self.viewer.context_items['folder'].enable()
 
         try:
             loop = asyncio.get_running_loop()
@@ -557,6 +593,10 @@ class ViewerController:
             self.move_page(-1)
         elif event.args == "arrowright":
             self.move_page(1)
+        elif event.args == "pageup":
+            self.move_work(-1)
+        elif event.args == "pagedown":
+            self.move_work(1)
         elif event.args in {"i", "tab"}:
             self.toggle_details()
         elif event.args == "escape":

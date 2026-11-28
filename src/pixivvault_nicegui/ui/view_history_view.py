@@ -54,6 +54,7 @@ class ViewHistoryView:
         self.rows = []
         self.shown = 50
         self.generation = 0
+        self._open_serial = 0
         self._pin_cache = OrderedDict()
         # 入口はヘッダー右端の VISIBILITY ボタン（shell.open_view_history）。ヘッダー側は HeaderHistoryHost を親に
         # この部品を単独で持ち、学習タブは開かない。学習タブの部品は記録（record_view）と件数の更新に使う。
@@ -206,10 +207,13 @@ class ViewHistoryView:
     async def open_work(self, wid, record=False):
         if self.closed or not self.parent.active:return
         epoch = self.generation
+        self._open_serial += 1
+        open_serial = self._open_serial
         work_generation = self.parent.state.generation
 
         def current():
             return (not self.closed and self.parent.active and epoch == self.generation
+                    and open_serial == self._open_serial
                     and (not record or (self.parent.state.generation == work_generation
                                         and self.parent._can_open_learning_work())))
 
@@ -238,7 +242,13 @@ class ViewHistoryView:
                 return
             selection = SimpleNamespace(closed=False, artwork=artwork, images=pin,
                 close=(lambda:None))
-            self.viewer.show(selection,card_size='large')
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows if row.get('work_id')))
+            nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
+            self.viewer.show(
+                selection, card_size='large',
+                work_ids=nav_ids,
+                on_select_work=(lambda target: self.open_work(target, record=False)) if nav_ids else None,
+            )
             opened = True
             if getattr(self.parent,'close_dialog_on_open',False):self.dialog.close()
         except Exception:

@@ -1234,6 +1234,20 @@ class LibraryView(ViewerController):
                    and cover(work.work_id) else 'thumb')
         saved = work.last_backup[:10] if work.last_backup else '保存日 不明'
         count = work.artwork.bookmark_count
+        can_external = (getattr(self.services, 'desktop', None) is not None
+                        and self._image_provider.can_open_external(work.work_id))
+        can_similar = self.similarity is not None
+        from ..viewer_metadata import pixiv_url
+        url = pixiv_url(work.work_id)
+        menu_id = f'library-page-ctx-{work.work_id}-{page.page_no}'
+        menu = [
+            dict(key='similar', label='似た絵を探す', icon='image_search',
+                 enabled=can_similar, href=None, testid=f'{menu_id}-similar'),
+            dict(key='external', label='外部ビューアで開く', icon='open_in_new',
+                 enabled=can_external, href=None, testid=f'{menu_id}-external'),
+            dict(key='pixiv', label='pixivで作品ページを開く', icon='open_in_new',
+                 enabled=url is not None, href=url, testid=f'{menu_id}-pixiv'),
+        ]
         return dict(work_id=f'{work.work_id}/{page.page_no}', artwork_id=work.work_id,
                     page_no=page.page_no, title=work.artwork.title,
                     src=self._image_provider.url(work.work_id, page.page_no, variant),
@@ -1241,9 +1255,10 @@ class LibraryView(ViewerController):
                     info=f'p.{page.page_no + 1} ／ {saved}',
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
                     count=f'★ {count:,}' if count is not None else None,
-                    external=(getattr(self.services, 'desktop', None) is not None
-                              and self._image_provider.can_open_external(work.work_id)),
-                    similar=self.similarity is not None)
+                    external=can_external,
+                    similar=can_similar,
+                    menu_id=menu_id,
+                    menu=menu)
 
     async def _on_page_grid_event(self, event):
         await self._page_grid_event(event.args)
@@ -1373,7 +1388,7 @@ class LibraryView(ViewerController):
             cards[page.key] = previous if previous == data else data
         self.page_cards = cards
         if self.page_grid.publish(list(self.page_cards.values()),
-                                   action_fields=('src', 'disabled', 'external', 'similar')):
+                                   action_fields=('src', 'disabled', 'external', 'similar', 'menu')):
             self._page_session = self._more_session = object()
         self.more_cell.set_visibility(self.state.has_more_pages)
         detail_heading = (

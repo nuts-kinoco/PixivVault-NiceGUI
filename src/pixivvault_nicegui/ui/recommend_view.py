@@ -544,7 +544,12 @@ class RecommendView:
                 selection.artwork=replace(artwork,x_restrict=selection.artwork.x_restrict)
             if not current():return
             media.ensure_source(work_id)
-            self._recommend_viewer.show(selection,card_size=self.card_size)
+            nav_work_ids=tuple(dict.fromkeys(w.work_id for w in self._visible_works() if not w.deleted))
+            self._recommend_viewer.show(
+                selection, card_size=self.card_size,
+                work_ids=nav_work_ids if len(nav_work_ids)>1 and work_id in nav_work_ids else (),
+                on_select_work=(lambda target,g=generation:self.open_work(target,generation=g)) if len(nav_work_ids)>1 else None,
+            )
             self._selection_media=media
             selection=None  # Viewer owns this lease until close/replacement.
             self.notice.set_text('')

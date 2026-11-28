@@ -24,6 +24,8 @@ class ArtworkViewer:
         on_details: Callable[[], None],
         on_retry: Callable[[], None],
         *,
+        on_previous_work: Callable[[], None] | None = None,
+        on_next_work: Callable[[], None] | None = None,
         test_id: str = "gallery-viewer",
         image_test_id: str = "viewer-image",
         context_hide: bool = True,
@@ -39,6 +41,22 @@ class ArtworkViewer:
         ) as self.root:
                 with ui.row().classes("pv-viewer-header w-full items-center"):
                     ui.label("画集ビューア").classes("pv-viewer-heading")
+                    self.previous_work = PageButton(
+                        "前の作品", icon="skip_previous",
+                        on_click=on_previous_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=前の作品 data-testid=viewer-prev-work")
+                    self.previous_work.tooltip("前の作品（PageUp）")
+                    self.previous_work.set_visibility(False)
+                    self.previous_work.set_enabled(False)
+                    self.next_work = PageButton(
+                        "次の作品", icon="skip_next",
+                        on_click=on_next_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=次の作品 data-testid=viewer-next-work")
+                    self.next_work.tooltip("次の作品（PageDown）")
+                    self.next_work.set_visibility(False)
+                    self.next_work.set_enabled(False)
                     ui.space()
                     self.counter = PageLabel().classes("pv-counter")
                     self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
@@ -133,6 +151,7 @@ class ArtworkViewer:
                     self.action_status.set_visibility(False)
         self._detail_tags = ()
         self._details_open = False
+        self._detail_numbers = dict(date=None, bookmarks=None, views=None, width=None, height=None, saved=None)
         self._detail_loading = False
         self.set_zoom_ready(False)
         self.set_details_open(False)
@@ -490,15 +509,38 @@ class ArtworkViewer:
         self.previous_page.set_enabled(page_no > 0)
         self.next_page.set_enabled(page_no + 1 < artwork.page_count)
 
-    def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None):
+    def set_work_navigation(self, *, visible: bool, has_previous: bool, has_next: bool) -> None:
+        self.previous_work.set_visibility(visible)
+        self.next_work.set_visibility(visible)
+        self.previous_work.set_enabled(visible and has_previous)
+        self.next_work.set_enabled(visible and has_next)
+
+    def _render_detail_numbers(self) -> None:
+        info = self._detail_numbers
+        def known(value): return str(value) if value is not None else '不明'
+        resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
+        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        if info['saved'] is True:
+            text += ' · 保存済み'
+        elif info['saved'] is False:
+            text += ' · 未保存'
+        self.numbers.set_text(text)
+
+    def set_saved_status(self, saved: bool | None) -> None:
+        self._detail_numbers['saved'] = saved
+        self._render_detail_numbers()
+
+    def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None, saved=None):
         self.description.set_text(description)
         tags = tuple(tags)
         if tags != self._detail_tags:
             self._detail_tags = tags
             self.tags.props['tags'] = list(tags)
-        def known(value): return str(value) if value is not None else '不明'
-        resolution=f'{width} × {height}' if width is not None and height is not None else '不明'
-        self.numbers.set_text(f'投稿日 {known(date or None)} · ブクマ {known(bookmarks)} · 閲覧 {known(views)} · 解像度 {resolution}')
+        self._detail_numbers.update(
+            date=date, bookmarks=bookmarks, views=views, width=width, height=height,
+            saved=self._detail_numbers['saved'] if saved is None else saved,
+        )
+        self._render_detail_numbers()
         self.detail_status.set_text('')
         self.set_detail_loading(False)
 

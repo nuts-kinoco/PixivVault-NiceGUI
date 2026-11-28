@@ -3,11 +3,13 @@ import asyncio
 from nicegui import ui
 
 from .management_dialog import dismiss_focus_js, remember_focus
-from ..viewer_metadata import read_author
+from ..viewer_metadata import pixiv_url, read_author
 from ..state import GalleryState
+from .card_actions import CardActions
+from .card_context_menu import MenuEntry
 from .gallery import GalleryView
 from ..author_download import AuthorTarget
-from .pixiv_action_buttons import PixivActionButtons
+from .pixiv_action_buttons import PixivActionButtons, pixiv_actions_unavailable_reason
 
 
 class _DownloadOwner:
@@ -40,7 +42,7 @@ class _Gallery(GalleryView):
     def _card_menu(self, art):
         if self.owner.build_card_menu is not None:
             return self.owner.build_card_menu(art, self.owner)
-        return None, ()
+        return self.owner._default_card_menu(art)
 
     def _card_source(self, art):
         if art.work_id in self.owner.missing_previews:
@@ -75,10 +77,12 @@ class AuthorBrowseView:
         self.open_request = 0
         self.visible = self.closed = False
         self.pin = self.author_id = None
+        self.author_name = ''
         self.cache, self.pending = {}, {}
         self._rendered_author_id = self._rendered_records = None
         self.missing_previews = set()
         self.author_download = None
+        self._card_actions = CardActions(services, self._say_action, lambda: self.visible and not self.closed)
         with ui.column().classes('pv-viewer pv-viewer-overlay hidden').props(
                 'data-testid=author-browse-overlay') as self.root:
             with ui.row().classes('w-full items-center'):
@@ -225,6 +229,136 @@ class AuthorBrowseView:
                 or request != self.open_request or provider is not self.pin):
             return
         self.gallery.open_resolved_artwork(art)
+
+    def _say_action(self, message: str) -> None:
+        if self.visible and not self.closed:
+            self.status.set_text(message)
+
+    def _usable(self, epoch: int) -> bool:
+        return (self.visible and not self.closed and self.epoch == epoch
+                and not getattr(self.services, 'closing', False))
+
+    async def _guarded(self, epoch: int, coroutine):
+        if not self._usable(epoch):
+            coroutine.close()
+            return None
+        return await coroutine
+
+    async def _hide_work(self, work_id: str, title: str, epoch: int) -> bool:
+        recommendations = getattr(self.services, 'recommendations', None)
+        if not self._usable(epoch) or recommendations is None:
+            return False
+
+        def work():
+            try:
+                state = recommendations.snapshot()
+            except Exception:
+                state = recommendations.refresh()
+            if not state.get('writable'):
+                return False
+            recommendations.hide('work', work_id, True, state['revision'])
+            return True
+
+        try:
+            ok = await asyncio.to_thread(work)
+        except Exception:
+            self._say_action('出さないへ登録できませんでした。')
+            return False
+        if self._usable(epoch):
+            self._say_action(
+                f'「{title or work_id}」を出さないへ登録しました。' if ok
+                else '出さない登録の保存先が未指定のため、変更できません。'
+            )
+        return ok
+
+    async def _boost_author(self, author_id: str, author_name: str, epoch: int) -> bool:
+        recommendations = getattr(self.services, 'recommendations', None)
+        if not self._usable(epoch) or recommendations is None or not author_id:
+            return False
+
+        def work():
+            try:
+                state = recommendations.snapshot()
+            except Exception:
+                state = recommendations.refresh()
+            if not state.get('writable'):
+                return False
+            recommendations.boost(author_id, author_name, True, state['revision'])
+            return True
+
+        try:
+            ok = await asyncio.to_thread(work)
+        except Exception:
+            self._say_action('もっと見るに追加できませんでした。')
+            return False
+        if self._usable(epoch):
+            self._say_action(
+                f'「{author_name or author_id}」をもっと見るに追加しました。' if ok
+                else 'もっと見る登録の保存先が未指定のため、追加できません。'
+            )
+        return ok
+
+    async def _hide_author(self, author_id: str, author_name: str, epoch: int) -> bool:
+        recommendations = getattr(self.services, 'recommendations', None)
+        if not self._usable(epoch) or recommendations is None or not author_id:
+            return False
+
+        def work():
+            try:
+                state = recommendations.snapshot()
+            except Exception:
+                state = recommendations.refresh()
+            if not state.get('writable'):
+                return False
+            recommendations.hide('author', author_id, True, state['revision'])
+            return True
+
+        try:
+            ok = await asyncio.to_thread(work)
+        except Exception:
+            self._say_action('この作者を出さないへ登録できませんでした。')
+            return False
+        if self._usable(epoch):
+            self._say_action(
+                f'「{author_name or author_id}」を出さないへ登録しました。' if ok
+                else '出さない登録の保存先が未指定のため、変更できません。'
+            )
+        return ok
+
+    def _default_card_menu(self, art):
+        epoch = self.epoch
+        actions = self._card_actions
+        recommendations = getattr(self.services, 'recommendations', None)
+        author_id = art.author_id or self.author_id or ''
+        author_name = art.author or self.author_name or ''
+        url = pixiv_url(art.work_id)
+        write_reason = (None if actions.can_write() and bool(author_id) else
+                        pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
+                        '作者IDが不明なため操作できません。')
+        entries = [
+            MenuEntry('bookmark', 'ブックマークする', 'bookmark_add',
+                      lambda: self._guarded(epoch, actions.bookmark(art.work_id, author_id, author_name)),
+                      enabled=actions.can_write() and bool(author_id),
+                      disabled_reason=write_reason),
+            MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
+                      lambda: self._guarded(epoch, actions.enqueue(art.work_id)),
+                      enabled=actions.can_enqueue()),
+            MenuEntry('hide', '出さない', 'visibility_off',
+                      lambda: self._hide_work(art.work_id, art.title, epoch),
+                      enabled=recommendations is not None),
+            MenuEntry('boost', 'この作者をもっと見る', 'person_add_alt',
+                      lambda: self._boost_author(author_id, author_name, epoch),
+                      enabled=recommendations is not None and bool(author_id)),
+            MenuEntry('hide-author', 'この作者を出さない', 'person_off',
+                      lambda: self._hide_author(author_id, author_name, epoch),
+                      enabled=recommendations is not None and bool(author_id)),
+            MenuEntry('follow', 'pixivでフォローする', 'person_add_alt_1',
+                      lambda: self._guarded(epoch, actions.follow(author_id, author_name)),
+                      enabled=actions.can_write() and bool(author_id),
+                      disabled_reason=write_reason),
+            MenuEntry('pixiv', 'pixivで作品ページを開く', 'open_in_new', href=url, enabled=url is not None),
+        ]
+        return f'author-browse-ctx-{art.work_id}', entries
 
     def hide(self):
         self.epoch += 1
