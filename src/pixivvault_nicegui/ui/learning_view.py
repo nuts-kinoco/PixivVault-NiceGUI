@@ -360,7 +360,7 @@ class LearningView:
             self.swipe_button.set_visibility(self.storage is not None)
         with self.root, ui.column().classes('w-full gap-3').props('data-testid=learning-review-dialog') as self.review_panel:
             self.review_dialog = _ReviewSection(self, self.review_panel)
-            with ui.card().classes('w-full').style('max-width:1000px'):
+            with ui.card().classes('w-full'):
                 ui.label('学習の振り返り').classes('pv-view-title')
                 ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
                 with ui.row().classes('w-full'):
@@ -611,10 +611,14 @@ class LearningView:
                     'failed':'説明文を確認できませんでした。押すと明示的に取り直します',
                     'retrying':'概要本文を再確認しています'}
         self.summary_button.props(f"aria-label={tooltips[state]}")
-        self.summary_status.set_text(
+        self._set_summary_status(
             '説明文の表示に失敗しました。再試行できます。' if state == 'failed'
             else '選択した作品の概要を取得しています。' if state == 'retrying'
             else '')
+
+    def _set_summary_status(self, text: str) -> None:
+        self.summary_status.set_text(text)
+        self.summary_status.props['title'] = text or None
 
     def _summary_click_token(self):
         item = self.state.current_artwork
@@ -1476,10 +1480,12 @@ class LearningView:
             self._render_candidate_status()
         self.title.props['title'] = item.title if item else None
         self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else "初回候補を読み込んでいます") if self.discovery is not None else "判定が完了しました")
-        for label, text in ((self.candidate_author, item.author if item else ''),
-                            (self.candidate_tags, '・'.join(item.tags[:4]) if item else '')):
+        for label, text, full_text in (
+            (self.candidate_author, item.author if item else '', item.author if item else ''),
+            (self.candidate_tags, '・'.join(item.tags[:4]) if item else '', '・'.join(item.tags) if item else ''),
+        ):
             label.set_text(text or '')
-            label.props['title'] = text or ''
+            label.props['title'] = full_text or ''
             label.set_visibility(bool(text))
         self.progress.set_text(f"{self._baseline_count + self.state.index} / {len(self._artworks)} 件判定済み")
         if item is None:
@@ -1755,18 +1761,18 @@ class LearningView:
                             button=ui.button('元に戻す',on_click=lambda _,row=row,operation=operation:self._review_change(row,operation)).props(f'flat data-testid=learning-review-restore-{wid}')
                             button.set_enabled(not self._review_busy and not self._review_refresh_busy and not self._storage_busy and not self.state.saving)
                         continue
-                    with ui.row().classes('w-full items-center').style('padding:6px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-surface)'):
+                    with ui.row().classes('w-full items-center no-wrap').style('padding:6px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-surface)'):
                         wid = row['work_id']
-                        ui.label({'like':'→','superLike':'↑','skip':'↓','hate':'←'}.get(row['verdict'], '')).classes('pv-subtitle').style('width:16px')
+                        ui.label({'like':'→','superLike':'↑','skip':'↓','hate':'←'}.get(row['verdict'], '')).classes('pv-subtitle shrink-0').style('width:16px')
                         thumb_size = 80 if positive else 60
                         detail = self._review_details.get(wid)
                         if self.discovery is None or wid in self._discovery_image_ids:
-                            ui.image(self._images.url(wid,0,'thumb')).style(f'width:{thumb_size}px;height:{thumb_size}px')
+                            ui.image(self._images.url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px')
                             if (self.discovery is not None and row.get('title') in (None, '', wid)
                                     and wid not in self._review_detail_titles):
                                 self._review_schedule_detail(wid)
                         elif detail is not None:
-                            ui.image(detail[1].url(wid,0,'thumb')).style(f'width:{thumb_size}px;height:{thumb_size}px').on(
+                            ui.image(detail[1].url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px').on(
                                 'error', lambda _,w=wid,p=detail[1]:self._review_detail_image_failed(w,p))
                         elif wid in self._review_detail_failed:
                             ui.button('取得失敗（タップで再取得）',
@@ -1774,8 +1780,12 @@ class LearningView:
                         else:
                             ui.label('読み込み中…').classes('pv-subtitle')
                             self._review_schedule_detail(wid)
-                        with ui.column().classes('flex-1 gap-0').style('min-width:100px'):
-                            ui.label(row.get('title') or wid).classes('truncate w-full')
+                        with ui.column().classes('flex-1 min-w-0 gap-0'):
+                            review_title = row.get('title') or wid
+                            title_label = ui.label(review_title).classes('truncate w-full')
+                            title_label.props['title'] = review_title
+                            with title_label:
+                                ui.tooltip(review_title)
                             ui.label(row.get('judged_at','')).classes('pv-subtitle').style('font-size:9.5px')
                             if wid in self._review_detail_failed and (detail is not None or wid in self._discovery_image_ids):
                                 ui.button('取得失敗（タップで再取得）',
@@ -2321,9 +2331,12 @@ class LearningView:
             with self.trend_content:
                 ui.label('いまはあなたの保存から出しています').classes('pv-subtitle')
                 for row in trend.get('local_seed_rows', ())[:6]:
-                    with ui.row().classes('w-full items-center justify-between'):
-                        ui.label(row['display']).classes('truncate')
-                        ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle')
+                    with ui.row().classes('w-full items-center justify-between no-wrap gap-2'):
+                        seed_label = ui.label(row['display']).classes('truncate flex-1 min-w-0')
+                        seed_label.props['title'] = row['display']
+                        with seed_label:
+                            ui.tooltip(row['display'])
+                        ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle shrink-0')
             self._trend_visible_rows = len(trend.get('local_seed_rows', ())[:6])
             return
         shown = displayed_rows(trend['rows'], self._trend_mode, getattr(self, '_trend_rail_rows', 1))
@@ -2335,10 +2348,13 @@ class LearningView:
                     f'grid-template-rows:repeat({max(1, (len(shown)+2)//3)},minmax(0,1fr));'):
                 for row, ratio in shown:
                     with ui.row().classes('pv-trend-item w-full items-center no-wrap'):
-                        ui.label(row['display']).classes('truncate').style('width:84px')
-                        ui.label('MAX' if row.get('at_cap') else '').style('width:24px;font-size:8px')
-                        ui.linear_progress(value=ratio,show_value=False).classes('flex-1')
-                        ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle').style('width:96px;font-size:10.5px')
+                        tag_label = ui.label(row['display']).classes('pv-trend-tag truncate')
+                        tag_label.props['title'] = row['display']
+                        with tag_label:
+                            ui.tooltip(row['display'])
+                        ui.label('MAX' if row.get('at_cap') else '').classes('pv-trend-cap')
+                        ui.linear_progress(value=ratio,show_value=False).classes('pv-trend-bar flex-1')
+                        ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle pv-trend-count')
 
     def _initial_current(self,epoch):
         return (self.discovery is not None and self.active and not self.state.closed

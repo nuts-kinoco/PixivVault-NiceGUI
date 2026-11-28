@@ -196,7 +196,8 @@ class DownloadView:
                     choice.set_enabled(not self.busy and self.active)
                     self._choices[art.work_id] = choice
                     with ui.column().classes("gap-0 flex-1 min-w-0"):
-                        ui.label(art.title).classes("pv-job-title")
+                        title_label = ui.label(art.title).classes("pv-job-title")
+                        title_label.props["title"] = art.title
                         ui.label(f"{art.author} · {art.work_id}").classes("pv-subtitle")
                     ui.label(f"{art.page_count}頁").classes("pv-counter")
             if len(matching) > self.shown:
@@ -216,7 +217,8 @@ class DownloadView:
         with self.targets:
             for item in self.artworks.values():
                 if item.work_id in self.selected:
-                    ui.label(item.title).classes("pv-job-title")
+                    target_label = ui.label(item.title).classes("pv-job-title")
+                    target_label.props["title"] = item.title
         self.submit_button.set_enabled(bool(self.selected) and self.services.jobs is not None
                                        and not self.busy and self.active and not self.closed)
         self.details.refresh()

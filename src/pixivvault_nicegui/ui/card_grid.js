@@ -55,11 +55,11 @@ export default {
               <q-tooltip>{{ card.profile ? 'pixivの作者ページを開く' : 'Pixivの作者IDを確認できません' }}</q-tooltip>
             </q-btn>
           </div>
-          <div class="pv-library-card-title">{{ card.title }}</div>
-          <div class="row pv-library-card-info">
+          <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
+          <div class="row pv-library-card-info" :title="card.work_count + '点 閲覧 ' + card.view_count + '回 ' + card.capacity">
             <div>{{ card.work_count }}点</div><div>閲覧 {{ card.view_count }}回</div><div>{{ card.capacity }}</div>
           </div>
-          <div v-if="card.managed" class="pv-library-card-info" data-testid="library-managed-capacity">
+          <div v-if="card.managed" class="pv-library-card-info" :title="card.managed" data-testid="library-managed-capacity">
             {{ card.managed }}
           </div>
         </div>
@@ -71,9 +71,9 @@ export default {
              :data-page-no="card.page_no" @click="openCard(card)" @keydown="onKey($event, card)">
           <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
                              :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
-          <div class="pv-library-card-title">{{ card.title }}</div>
-          <div class="pv-library-card-info">{{ card.info }} ／ {{ card.downloaded ? '保存済み' : '未保存' }}</div>
-          <div v-if="card.count !== null" class="pv-library-card-info" data-testid="library-page-bookmark-count">
+          <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
+          <div class="pv-library-card-info" :title="card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }} ／ {{ card.downloaded ? '保存済み' : '未保存' }}</div>
+          <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="library-page-bookmark-count">
             {{ card.count }}
           </div>
           <q-btn v-if="card.external" label="外部ビューアで開く" :disable="!grid_active" flat dense data-testid="library-external-open"
@@ -104,9 +104,9 @@ export default {
                         aria-label="選択" data-testid="bookmark-select" :disable="!grid_active"
                         @update:model-value="value => send(card, 'select', render_epoch, value)" />
           </div>
-          <div class="pv-card-title">{{ card.title }}</div>
-          <div class="pv-card-author">{{ card.author }}</div>
-          <div v-if="card.count !== null" class="pv-library-card-info" data-testid="bookmark-card-count">
+          <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
+          <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
+          <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="bookmark-card-count">
             {{ card.count }}
           </div>
         </div>
@@ -130,8 +130,8 @@ export default {
                            :eager="index < columns * 3" :first="index === 0" :retry="retry_epoch" />
         <div v-else class="pv-thumb pv-subtitle">画像を取得できません</div>
         <div class="pv-card-meta">
-          <div class="pv-card-title">{{ card.title }}</div>
-          <div class="pv-card-author">{{ card.author }}</div>
+          <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
+          <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
         </div>
       </div>
       </template>

@@ -424,7 +424,8 @@ class ManagedDownloadView:
                     choice.set_enabled(self.active and not self.busy)
                     self._choices[record.work_id] = choice
                     with ui.column().classes("gap-0 flex-1 min-w-0"):
-                        ui.label(record.title).classes("pv-job-title")
+                        title_label = ui.label(record.title).classes("pv-job-title")
+                        title_label.props["title"] = record.title
                         ui.label(f"{record.author_name} · {record.remote_id}").classes("pv-subtitle")
                     ui.label(f"{record.page_count}頁").classes("pv-counter")
             if len(matches) > self.shown:
@@ -448,7 +449,8 @@ class ManagedDownloadView:
         with self.targets:
             for record in self.selected.values():
                 with ui.row().classes("w-full items-center"):
-                    ui.label(record.title).classes("pv-job-title")
+                    target_label = ui.label(record.title).classes("pv-job-title")
+                    target_label.props["title"] = record.title
                     button = ui.button("解除", color=None).props("flat dense no-caps")
                     button.on("click", lambda e, wid=record.work_id: self._remove_target_event(e, wid),
                         js_handler=f"""() => {{const d=document.getElementById('{self.root.html_id}').dataset;

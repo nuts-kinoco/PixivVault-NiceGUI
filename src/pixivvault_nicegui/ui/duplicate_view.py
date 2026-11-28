@@ -654,7 +654,9 @@ class DuplicateView:
                 with ui.card().classes('pv-dedup-card w-full').props('data-testid=duplicate-near-group') as card:
                     card.props['data-author-id'] = str(group.author_id)
                     with ui.column().classes('pv-dedup-card-heading gap-1'):
-                        ui.label(f'{group.author_name or group.author_id} · {len(group.items)}枚').classes('pv-card-title')
+                        group_heading = f'{group.author_name or group.author_id} · {len(group.items)}枚'
+                        heading_label = ui.label(group_heading).classes('pv-card-title')
+                        heading_label.props['title'] = group_heading
                         ui.label('距離 '+ '/'.join(str(d) for _,_,d in group.edges)).classes('pv-subtitle')
                     with ui.row().classes('pv-dedup-card-thumbnails gap-2'):
                         for item in group.items[:5]:

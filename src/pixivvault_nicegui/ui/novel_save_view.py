@@ -371,7 +371,8 @@ class NovelLibraryView:
                 for entry in entries:
                     with ui.row().classes("pv-job-row w-full items-center"):
                         with ui.column().classes("pv-job-description gap-1"):
-                            ui.label(entry.title).classes("pv-job-title")
+                            title_label = ui.label(entry.title).classes("pv-job-title")
+                            title_label.props["title"] = entry.title
                             ui.label(f"{entry.author} · 小説 {entry.work_id} · {entry.output_format}").classes("pv-subtitle")
                             ui.label("整合性確認済み · " + " / ".join(entry.saved.output_names)).classes("pv-subtitle")
                         suffix = ("-series-" + entry.saved.receipt_sha256[:8]) if len((entry.saved.metadata or {}).get("chapters", [])) > 1 else ""

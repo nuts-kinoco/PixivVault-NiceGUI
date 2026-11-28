@@ -241,6 +241,10 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-trend-layout[data-mode=band] .pv-trend-rows { display:grid; grid-auto-flow:column; grid-template-rows:repeat(2,minmax(0,1fr)); grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px 24px; }
 .pv-trend-layout[data-mode=fold] .pv-trend-viewport { position:fixed; top:auto; z-index:24; height:auto; overflow:auto; background:var(--pv-overlay); border:1px solid var(--pv-border); border-radius:8px; }
 .pv-trend-item { height:17px; min-width:0; gap:8px; }
+.pv-trend-tag { flex:0 1 auto; min-width:84px; max-width:calc(100% - 196px); }
+.pv-trend-cap { flex:0 0 24px; width:24px; font-size:8px; }
+.pv-trend-bar { flex:1 1 52px; min-width:52px; }
+.pv-trend-count { flex:0 0 auto; min-width:96px; font-size:10.5px; text-align:right; white-space:nowrap; }
 .pv-view-title { font-size:20px; }
 .pv-description { color:var(--pv-text); font-size:13px; white-space:pre-wrap; }
 .pv-card-size { font-size:9px; line-height:1.2; min-width:32px; padding:3px 5px !important; }

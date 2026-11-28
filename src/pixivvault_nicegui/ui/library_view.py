@@ -1376,9 +1376,12 @@ class LibraryView(ViewerController):
                                    action_fields=('src', 'disabled', 'external', 'similar')):
             self._page_session = self._more_session = object()
         self.more_cell.set_visibility(self.state.has_more_pages)
-        self.detail_title.set_text(
+        detail_heading = (
             f"{author.name} の作品 {author.work_count} 件・画像 {self.state.total_page_count} 枚"
-            "（絞り込みは作者一覧にのみ効きます）")
+            "（絞り込みは作者一覧にのみ効きます）"
+        )
+        self.detail_title.set_text(detail_heading)
+        self.detail_title.props['title'] = detail_heading
         self.unknown_note.set_text(
             f"うち{self.state.unknown_page_work_count}件はページ数が分からないため1枚だけ表示しています")
         self.unknown_note.set_visibility(bool(self.state.unknown_page_work_count))

@@ -191,8 +191,12 @@ class PersonalRankingView(RankingView):
         for host in (self.trend_row, self.candidates_menu):
             with host:
                 for index, (tag, label) in enumerate(tags):
-                    ui.button(str(label), color=None, on_click=lambda _, tag=tag: self.add_tag(tag)).classes(
+                    label_text = str(label)
+                    button = ui.button(label_text, color=None, on_click=lambda _, tag=tag: self.add_tag(tag)).classes(
                         'pv-hit28 pv-focus-ring').props(f'flat dense no-caps data-candidate-index={index}')
+                    button.props['title'] = f'{label_text} — クリックでタグへ追加'
+                    with button:
+                        ui.tooltip('クリックでタグへ追加')
         self._apply_candidates_open()
 
     def _submit_tag(self, event):

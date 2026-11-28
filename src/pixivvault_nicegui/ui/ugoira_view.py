@@ -128,7 +128,9 @@ class UgoiraLibraryView:
                     actual=entry['actual_output']
                     format_label = FORMATS[actual] if actual == spec['output'] else FORMATS[spec['output']] + ' → ' + FORMATS[actual]
                     with ui.row().classes('pv-job-row w-full items-center'):
-                        ui.label(f"{spec['title']} · {format_label} · ID {spec['work_id']}").classes('pv-job-title grow')
+                        row_title = f"{spec['title']} · {format_label} · ID {spec['work_id']}"
+                        title_label = ui.label(row_title).classes('pv-job-title grow')
+                        title_label.props['title'] = row_title
                         button=ui.button('再生').props(f"flat data-testid=ugoira-read-{spec['work_id']}-{spec['output']}")
                         button.on_click(lambda e,entry=entry,button=button:self.read(entry,button.html_id))
             self.notice.set_text(f'保存済み {len(entries)} 件')

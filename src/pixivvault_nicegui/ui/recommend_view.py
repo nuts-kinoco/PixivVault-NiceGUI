@@ -106,7 +106,9 @@ class RecommendView:
         self.root.props['data-busy']='true' if value else 'false'
         self.root.update()
         self.busy_notice.set_visibility(value)
-        if value:self.busy_notice.set_text(text)
+        if value:
+            self.busy_notice.set_text(text)
+            self.busy_notice.props['title'] = text
         if value:
             self._lock_rendered_buttons()
             self.update_button.disable()

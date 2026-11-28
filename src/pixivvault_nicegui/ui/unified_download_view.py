@@ -79,11 +79,11 @@ CSS = """
 .pv-ud-star { position:relative; flex:0 0 22px; width:22px; height:22px; display:flex; align-items:center; justify-content:center; color:var(--pv-muted); cursor:pointer; }
 .pv-ud-star .q-icon { font-size:15px; }
 .pv-ud-star[data-on=true] { color:var(--pv-download-accent-text); }
-.pv-ud-c-name { flex:0 0 210px; width:210px; font-size:13px; color:var(--pv-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pv-ud-c-name { flex:1 1 210px; min-width:0; font-size:13px; color:var(--pv-text); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-running .pv-ud-row[data-picked=false] .pv-ud-c-name { color:var(--pv-muted); }
 .pv-ud-c-id { flex:0 0 96px; width:96px; font-size:11.5px; font-family:Consolas, monospace; color:var(--pv-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-c-count { flex:0 0 86px; width:86px; text-align:right; font-size:11.5px; font-family:Consolas, monospace; color:var(--pv-muted); }
-.pv-ud-c-last { flex:1 1 0; min-width:0; text-align:right; font-size:11.5px; font-family:Consolas, monospace; color:var(--pv-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.pv-ud-c-last { flex:0 1 132px; min-width:84px; text-align:right; font-size:11.5px; font-family:Consolas, monospace; color:var(--pv-muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-thead .pv-ud-c-name, .pv-ud-thead .pv-ud-c-id, .pv-ud-thead .pv-ud-c-count, .pv-ud-thead .pv-ud-c-last { font-family:inherit; font-size:11px; color:var(--pv-muted); }
 .pv-ud-empty { padding:8px 12px; font-size:11.5px; color:var(--pv-muted); }
 .pv-ud-bm { flex:1 1 0; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
@@ -1390,10 +1390,13 @@ class UnifiedDownloadView:
             }}""")
             row.on("blur", js_handler=f"() => runMethod({name_tip.id}, 'hide', [])")
             row.on("keydown.escape", js_handler=f"() => runMethod({name_tip.id}, 'hide', [])")
-            ui.label(uid).classes("pv-ud-c-id")
+            id_label = ui.label(uid).classes("pv-ud-c-id")
+            id_label.props["title"] = uid
             ui.label(str(self.work_counts.get(uid, 0))).classes("pv-ud-c-count").props("data-testid=unified-row-count")
-            ui.label(U.format_last_downloaded(local_stamp(author.get("last_downloaded")))).classes("pv-ud-c-last").props(
+            last_text = U.format_last_downloaded(local_stamp(author.get("last_downloaded")))
+            last_label = ui.label(last_text).classes("pv-ud-c-last").props(
                 "data-testid=unified-row-last")
+            last_label.props["title"] = last_text
         row.on("click", lambda _e, u=uid: self.toggle_pick(u))
         for key in ("space", "enter"):
             row.on(f"keydown.{key}.prevent.stop", lambda _e, u=uid: self.toggle_pick(u))
@@ -1609,12 +1612,19 @@ class UnifiedDownloadView:
             now_value = f"{progress.done}/{progress.total}人"
         if failed > 0:
             now_value += f" ・失敗{failed}"
-        self.box_values["start"].set_text(U.format_hms(start))
+        start_text = U.format_hms(start)
+        eta_display = eta_text or "算出中…"
+        elapsed_display = elapsed_text if start is not None else ""
+        self.box_values["start"].set_text(start_text)
+        self.box_values["start"].props["title"] = start_text
         self.box_values["now"].set_text(now_value)
+        self.box_values["now"].props["title"] = now_value
         self.box_values["now"].props["data-danger"] = "true" if failed > 0 else "false"
         self.box_values["now"].update()
-        self.box_values["eta"].set_text(eta_text or "算出中…")
-        self.box_values["elapsed"].set_text(elapsed_text if start is not None else "")
+        self.box_values["eta"].set_text(eta_display)
+        self.box_values["eta"].props["title"] = eta_display
+        self.box_values["elapsed"].set_text(elapsed_display)
+        self.box_values["elapsed"].props["title"] = elapsed_display
 
     def _bookmark_text(self):
         """元の「公開ブックマーク: c / t 件」。"""
@@ -1663,6 +1673,7 @@ class UnifiedDownloadView:
         if self.notice_text:
             summary = self.notice_text
         self.band_summary.set_text(summary)
+        self.band_summary.props["title"] = summary
         mode, width = "hidden", 0
         if self.band_state in ("running", "paused", "stopping") and progress.total:
             if progress.done <= 0:
