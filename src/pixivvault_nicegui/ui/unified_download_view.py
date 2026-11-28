@@ -1673,7 +1673,9 @@ class UnifiedDownloadView:
         if self.notice_text:
             summary = self.notice_text
         self.band_summary.set_text(summary)
-        self.band_summary.props["title"] = summary
+        if isinstance(getattr(self.band_summary, "props", None), dict):
+            self.band_summary.props["title"] = summary
+            self.band_summary.update()
         mode, width = "hidden", 0
         if self.band_state in ("running", "paused", "stopping") and progress.total:
             if progress.done <= 0:

@@ -245,6 +245,28 @@ def test_other_views_truncating_labels_expose_full_text_titles():
             lib.render_pages()
             assert lib.detail_title.props.get('title') == lib.detail_title.text
             assert first_author.name in lib.detail_title.props.get('title', '')
+
+            # 5. UnifiedDownloadView _render_band が実要素 band_summary に title を設定すること
+            from pixivvault_nicegui.ui.unified_download_view import UnifiedDownloadView
+            from pixivvault_nicegui.unified_download_state import RunProgress
+            ud = UnifiedDownloadView.__new__(UnifiedDownloadView)
+            ud.closed = False
+            ud.progress = RunProgress(())
+            ud.run_state = ud.band_state = 'idle'
+            ud.resumable = None
+            ud.band_error = ''
+            ud.band_status = ui.label('')
+            ud.resume_button = ui.button('再開')
+            ud.discard_button = ui.button('破棄')
+            ud.mode, ud.bm_hierarchical = 'bookmark', False
+            ud._save_label = lambda: 'isolated-root'
+            ud.notice_text = '長い通知テキストがサマリーへ反映される'
+            ud.band_summary = ui.label('')
+            ud.bar = ui.element('div')
+            ud.bar_fill = ui.element('div')
+            ud.render_band_boxes = lambda: None
+            ud._render_band()
+            assert ud.band_summary.props.get('title') == ud.notice_text
     finally:
         client.delete()
         services.close()
