@@ -56,25 +56,35 @@ async def test_persisted_stop_notice_never_recovers_or_dispatches(tmp_path, stat
             await view.inspect_summary()
             await view.open()
             assert view.summary.visible
-            assert f'過去のHTTP {status}' in view.summary.text
-            assert view.notice.text == view.summary.text
-            assert view.plan is None and not view.confirm_button.enabled
-            assert not view.acknowledge.enabled
-            view.acknowledge.set_value(True)  # Even a forged acknowledgement cannot recover.
-            await view.recover()
-            if status == 429:
-                assert '今回の429の設定待機・再試行とは別' in view.notice.text
-                assert '再起動しても残ります' in view.notice.text
-                assert '停止履歴・所有情報を削除せず' in view.notice.text
-                assert '停止履歴の確認と移行手順を開く' in view.notice.text
-                assert '正式移行でもSTOPは維持' in view.notice.text
+            if status == 401:
+                assert view.plan is not None and view.plan.stop_status == 401
+                assert view.acknowledge.enabled and not view.confirm_button.enabled
+                view.acknowledge.set_value(True)
+                await view.recover()
+                assert '認証エラーによる停止は続いています' in view.notice.text
+                assert '過去のHTTP 401' in view.summary.text
+                assert not scope.gate.inflight_path.exists()
+                assert len(list(root.glob('acknowledged-get-*.v1'))) == 1
+            else:
+                assert f'過去のHTTP {status}' in view.summary.text
+                assert view.notice.text == view.summary.text
+                assert view.plan is None and not view.confirm_button.enabled
+                assert not view.acknowledge.enabled
+                view.acknowledge.set_value(True)  # Even a forged acknowledgement cannot recover.
+                await view.recover()
+                if status == 429:
+                    assert '今回の429の設定待機・再試行とは別' in view.notice.text
+                    assert '再起動しても残ります' in view.notice.text
+                    assert '停止履歴・所有情報を削除せず' in view.notice.text
+                    assert '停止履歴の確認と移行手順を開く' in view.notice.text
+                    assert '正式移行でもSTOPは維持' in view.notice.text
+                assert fingerprint(tmp_path) == before
+                assert not list(root.glob('acknowledged-get-*.v1'))
             with pytest.raises(ManagedNetworkStopped):
                 reader.get_ranking()
             assert calls == []
             assert scope.gate.snapshot() == state
             assert ManagedUserNetworkStopScope(root).gate.snapshot() == state
-            assert fingerprint(tmp_path) == before
-            assert not list(root.glob('acknowledged-get-*.v1'))
     finally:
         if view: view.close()
         client.delete()
