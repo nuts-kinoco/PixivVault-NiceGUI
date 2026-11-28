@@ -183,6 +183,7 @@ class RecommendationMediaSnapshot:
         self.local_pin = None
         self.local_token = None
         self.remote_pin = None
+        self._resolved_pins = {}
         self._view_observer = view_observer
         self.remote_reader = None
         self.saved = {}
@@ -441,7 +442,12 @@ class RecommendationMediaSnapshot:
                 or (work.author_id and chosen.author_id != work.author_id)):
             raise RecommendationMediaUnavailable()
         owned = resolved is not None or self.remote_pin is None
-        if owned:
+        cache_key = (work_id, chosen) if resolved is not None else None
+        cached_pin = self._resolved_pins.get(cache_key) if cache_key is not None else None
+        if cached_pin is not None and not getattr(cached_pin, 'closed', False):
+            pin = cached_pin
+            owned = False
+        elif owned:
             acquire = getattr(self.services, 'acquire_recommendation_images', None)
             if not callable(acquire):
                 raise RecommendationMediaUnavailable()
@@ -457,6 +463,9 @@ class RecommendationMediaSnapshot:
             # The transport record uses the existing remote-media convention;
             # the displayed metadata keeps unknown access restriction unknown.
             art = replace(art, x_restrict=chosen.x_restrict)
+            if cache_key is not None and owned and len(self._resolved_pins) < 32:
+                self._resolved_pins[cache_key] = pin
+                owned = False
             return RecommendationSelection(art, pin, owns_pin=owned)
         except BaseException:
             if owned:
@@ -467,9 +476,10 @@ class RecommendationMediaSnapshot:
         if self.closed:
             return
         self.closed = True
-        for pin in (self.remote_pin, self.local_pin):
-            if pin is not None:
+        for pin in (*self._resolved_pins.values(), self.remote_pin, self.local_pin):
+            if pin is not None and not getattr(pin, 'closed', False):
                 pin.close()
+        self._resolved_pins.clear()
         self.remote_pin = self.local_pin = None
 
 

@@ -1,5 +1,6 @@
 """Learning-only view history; verdict badges always come from the current DB join."""
 import asyncio
+from collections import OrderedDict
 import csv
 from io import StringIO
 from types import SimpleNamespace
@@ -53,6 +54,7 @@ class ViewHistoryView:
         self.rows = []
         self.shown = 50
         self.generation = 0
+        self._pin_cache = OrderedDict()
         # 入口はヘッダー右端の VISIBILITY ボタン（shell.open_view_history）。ヘッダー側は HeaderHistoryHost を親に
         # この部品を単独で持ち、学習タブは開かない。学習タブの部品は記録（record_view）と件数の更新に使う。
         self.on_count = None
@@ -214,6 +216,7 @@ class ViewHistoryView:
         if not current():
             return
         pin = None
+        owns_pin = False
         opened = False
         try:
             if self.parent.discovery is not None:
@@ -225,25 +228,50 @@ class ViewHistoryView:
                     await source.resolve_history_candidate(wid)
                     def resolve():return source._record_for(source._candidates[wid])
                     candidate = await source._wait(source._submit(resolve))
-                pin = self.parent.services.acquire_ranking_images((candidate,))
+                pin = self._reuse_or_acquire_pin(wid, candidate)
                 artwork = candidate.as_artwork()
             else:
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
                 pin = self.parent.services.images
             if not current():
-                if pin is not self.parent.services.images:pin.close()
+                if owns_pin and pin is not self.parent.services.images:pin.close()
                 return
             selection = SimpleNamespace(closed=False, artwork=artwork, images=pin,
-                close=(lambda:None) if pin is self.parent.services.images else pin.close)
+                close=(lambda:None))
             self.viewer.show(selection,card_size='large')
             opened = True
             if getattr(self.parent,'close_dialog_on_open',False):self.dialog.close()
         except Exception:
-            if pin is not None and pin is not self.parent.services.images:pin.close()
+            if owns_pin and pin is not None and pin is not self.parent.services.images:pin.close()
             if current():
                 self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
         if record and opened and current():
             await self.record_open(wid)
+
+    def _reuse_or_acquire_pin(self, wid, candidate):
+        reader = getattr(self.parent.services, 'live_client', None)
+        entry = self._pin_cache.get(wid)
+        if entry is not None:
+            cached_reader, cached_candidate, cached_pin = entry
+            if (cached_reader is reader and cached_candidate == candidate
+                    and not getattr(cached_pin, 'closed', False)):
+                self._pin_cache.move_to_end(wid)
+                return cached_pin
+            self._pin_cache.pop(wid, None)
+            active_pin = getattr(getattr(self.viewer, 'selection', None), 'images', None)
+            if cached_pin is not active_pin and not getattr(cached_pin, 'closed', False):
+                cached_pin.close()
+        pin = self.parent.services.acquire_ranking_images((candidate,))
+        self._pin_cache[wid] = (reader, candidate, pin)
+        if len(self._pin_cache) > 16:
+            active_pin = getattr(getattr(self.viewer, 'selection', None), 'images', None)
+            for old_wid, (_, _, old_pin) in list(self._pin_cache.items()):
+                if old_wid != wid and old_pin is not active_pin:
+                    self._pin_cache.pop(old_wid, None)
+                    if not getattr(old_pin, 'closed', False):
+                        old_pin.close()
+                    break
+        return pin
 
     def close(self):
         self.closed = True
@@ -251,4 +279,8 @@ class ViewHistoryView:
         self.timer.cancel()
         self.initial.cancel()
         self.viewer.close()
+        for _, _, pin in self._pin_cache.values():
+            if not getattr(pin, 'closed', False):
+                pin.close()
+        self._pin_cache.clear()
         self.dialog.close()

@@ -106,6 +106,8 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
     monkeypatch.setattr(core, "loop", asyncio.get_running_loop())
     detail_calls = []
     shown = []
+    shown_pins = []
+    created_pins = []
 
     class FakeReader:
         def get_discovery_work(self, wid):
@@ -117,8 +119,9 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
             }
 
     class FakePin:
-        closed = False
-        token = "a" * 32
+        def __init__(self):
+            self.closed = False
+            self.token = "a" * 32
         def can_open(self, wid): return True
         def needs_metadata(self, wid): return False
         def artwork_for(self, wid):
@@ -126,12 +129,17 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
         def url(self, wid, page=0, variant="view"): return f"/media/{wid}/{page}/{variant}.png"
         def close(self): self.closed = True
 
+    def make_rec_pin(_records):
+        p = FakePin()
+        created_pins.append(p)
+        return p
+
     services = SimpleNamespace(
         images=SimpleNamespace(library=SimpleNamespace(works={}, source_pages={})),
         live_client=FakeReader(), ranking_source=None, managed_downloads=None,
         recommendations=None, desktop=None, pixiv_actions=None, closing=False,
         acquire_library_images=lambda: FakePin(),
-        acquire_recommendation_images=lambda records: FakePin(),
+        acquire_recommendation_images=make_rec_pin,
     )
     client = Client(ui.page("/_speed_recommend_cache"))
     try:
@@ -152,13 +160,94 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
                 "sections": {"certain": (RecommendationGroup("certain", "棚", (work,)),)},
             }
             rv.render()
-            monkeypatch.setattr(rv._recommend_viewer, "show", lambda sel, **kw: shown.append(sel.artwork.work_id))
+            monkeypatch.setattr(
+                rv._recommend_viewer,
+                "show",
+                lambda sel, **kw: (shown.append(sel.artwork.work_id), shown_pins.append(sel.images)),
+            )
             gen = rv._render_generation
             await rv.open_work("720002", generation=gen)
             await rv.open_work("720002", generation=gen)
             assert shown == ["720002", "720002"]
             assert detail_calls == ["720002"]
+            assert shown_pins[0] is shown_pins[1]
             rv.close()
+            assert shown_pins[0].closed
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_recommend_and_history_reuse_pin_and_close_on_teardown(monkeypatch):
+    """おすすめ解決済み作品・学習閲覧履歴で2回目クリック時に同一ピン(URL)を再利用し終了時に閉じる。"""
+    monkeypatch.setattr(core, "loop", asyncio.get_running_loop())
+    created_pins = []
+
+    class FakePin:
+        def __init__(self, idx):
+            self.idx = idx
+            self.closed = False
+            self.token = f"{idx:032x}"
+        def can_open(self, wid): return True
+        def needs_metadata(self, wid): return False
+        def artwork_for(self, wid):
+            return Artwork(wid, f"Work {wid}", "Author", page_count=1, author_id="88")
+        def url(self, wid, page=0, variant="view"):
+            return f"/media/{wid}/{page}/{variant}.png?catalog={self.token}"
+        def close(self):
+            self.closed = True
+
+    def make_pin(*_args):
+        pin = FakePin(len(created_pins) + 1)
+        created_pins.append(pin)
+        return pin
+
+    class StubDiscovery:
+        def __init__(self):
+            self._candidates = {"750001": {"work_id": "750001"}}
+        async def resolve_history_candidate(self, wid): return None
+        def _record_for(self, cand):
+            return RemoteBookmark(
+                "750001", "illustration", "show", "HistWork", "75", "HistAuthor", ("t",),
+                "https://i.pximg.net/c/250x250_80_a2/750001.jpg", "2026-11-01",
+                1, 0, 0, page_count_known=True,
+            )
+        def _submit(self, fn): return fn()
+        async def _wait(self, value): return value
+
+    class StubStorage:
+        async def view_history(self): return []
+        async def record_view(self, wid): return None
+
+    services = SimpleNamespace(
+        images=FakePin(0), artworks=(), closing=False, managed_downloads=None,
+        recommendations=None, desktop=None, pixiv_actions=None, live_client=object(),
+        ranking_source=None, acquire_ranking_images=make_pin,
+    )
+    client = Client(ui.page("/_speed_pin_reuse"))
+    shown_pins = []
+    try:
+        with client:
+            root = ui.column()
+            parent = SimpleNamespace(
+                services=services, root=root, _images=services.images, active=True,
+                state=SimpleNamespace(generation=1), discovery=StubDiscovery(),
+                status=SimpleNamespace(set_text=lambda *_: None),
+                _can_open_learning_work=lambda: True,
+                close_dialog_on_open=True,
+            )
+            vh = ViewHistoryView(parent, StubStorage())
+            vh.timer.cancel()
+            vh.initial.cancel()
+            monkeypatch.setattr(vh.viewer, "show", lambda sel, **kw: shown_pins.append(sel.images))
+            await vh.open_work("750001", record=False)
+            await vh.open_work("750001", record=False)
+            assert len(shown_pins) == 2
+            assert shown_pins[0] is shown_pins[1]
+            assert len(created_pins) == 1
+            assert not created_pins[0].closed
+            vh.close()
+            assert created_pins[0].closed
     finally:
         client.delete()
 

@@ -36,6 +36,12 @@ _MAX_STORES = 20_000
 _DECODE_SLOTS = BoundedSemaphore(2)
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|]+')
 _PAGE_SUFFIX = re.compile(r'^(.*)_(\d{1,5})$')
+_STORE_AUTHOR_ID = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)(?:\.zip)?\Z")
+_DIRECT_AUTHOR_MARKER = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)_")
+
+
+def _safe_stat(info: os.stat_result) -> bool:
+    return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 class MediaMissing(ValueError):
@@ -176,30 +182,37 @@ class ReadonlyLocalMediaCatalog:
         stores: dict[str, list[Path]] = defaultdict(list)
         wrappers: list[Path] = []
         count = 0
+        if not _safe_file(self.root, self.root):
+            return stores, wrappers
 
-        def inspect(candidate: Path, *, nested: bool = False) -> None:
+        def scan_parent(parent: Path, *, nested: bool = False) -> None:
             nonlocal count
-            self._analysis_checkpoint()
-            count += 1
-            if count > _MAX_STORES:
-                raise MediaUnavailable("too many storage entries")
-            if not _safe_file(candidate, self.root):
-                return
-            if candidate.is_dir() and candidate.name.startswith("☆ブックマーク(") and not nested:
-                wrappers.append(candidate)
-                return
-            if not (candidate.is_dir() or
-                    (candidate.is_file() and candidate.suffix.lower() == ".zip")):
-                return
-            match = re.search(r"\(([A-Za-z0-9_-]{1,128})\)(?:\.zip)?\Z", candidate.name)
-            if match:
-                stores[match.group(1)].append(candidate)
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    self._analysis_checkpoint()
+                    count += 1
+                    if count > _MAX_STORES:
+                        raise MediaUnavailable("too many storage entries")
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not _safe_stat(info):
+                        continue
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    name = entry.name
+                    if is_dir and name.startswith("☆ブックマーク(") and not nested:
+                        wrappers.append(Path(entry.path))
+                        continue
+                    if not (is_dir or (stat.S_ISREG(info.st_mode) and name.lower().endswith(".zip"))):
+                        continue
+                    match = _STORE_AUTHOR_ID.search(name)
+                    if match:
+                        stores[match.group(1)].append(Path(entry.path))
 
-        for candidate in self.root.iterdir():
-            inspect(candidate)
+        scan_parent(self.root)
         for wrapper in wrappers:
-            for candidate in wrapper.iterdir():
-                inspect(candidate, nested=True)
+            scan_parent(wrapper, nested=True)
         return stores, wrappers
 
     @staticmethod
@@ -361,39 +374,69 @@ class ReadonlyLocalMediaCatalog:
                         failed_authors.add(author_id)
                         continue
                 else:
-                    for path in store.rglob("*"):
+                    if not _safe_file(store, self.root):
+                        continue
+                    stack: list[tuple[Path, str]] = [(store, "")]
+                    while stack:
+                        current_dir, prefix = stack.pop()
+                        try:
+                            with os.scandir(current_dir) as entries:
+                                for entry in entries:
+                                    self._analysis_checkpoint()
+                                    examined += 1
+                                    if examined > _MAX_FILES:
+                                        raise MediaUnavailable("too many media entries")
+                                    try:
+                                        info = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    if not _safe_stat(info):
+                                        continue
+                                    rel_name = f"{prefix}/{entry.name}" if prefix else entry.name
+                                    if stat.S_ISDIR(info.st_mode):
+                                        stack.append((Path(entry.path), rel_name))
+                                        continue
+                                    if not stat.S_ISREG(info.st_mode):
+                                        continue
+                                    path = Path(entry.path)
+                                    if path.suffix.lower() in _COVER_IMAGE and path.stem.startswith("cover_"):
+                                        novel_id = novels[author_id].get(path.stem[6:])
+                                        if novel_id is not None:
+                                            covers[(novel_id, 0)].append((path, None))
+                                    append((path, None), resolve(rel_name, author_id, author_works,
+                                                                 unique_titles[author_id]))
+                        except OSError:
+                            continue
+        # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
+        for wrapper in wrappers:
+            if not _safe_file(wrapper, self.root):
+                continue
+            try:
+                with os.scandir(wrapper) as entries:
+                    for entry in entries:
                         self._analysis_checkpoint()
                         examined += 1
                         if examined > _MAX_FILES:
                             raise MediaUnavailable("too many media entries")
-                        if not path.is_file() or not _safe_file(path, self.root):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
                             continue
-                        if path.suffix.lower() in _COVER_IMAGE and path.stem.startswith("cover_"):
-                            novel_id = novels[author_id].get(path.stem[6:])
-                            if novel_id is not None:
-                                covers[(novel_id, 0)].append((path, None))
-                        name = path.relative_to(store).as_posix()
-                        append((path, None), resolve(name, author_id, author_works,
-                                                     unique_titles[author_id]))
-        # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
-        for wrapper in wrappers:
-            for path in wrapper.iterdir():
-                self._analysis_checkpoint()
-                examined += 1
-                if examined > _MAX_FILES:
-                    raise MediaUnavailable("too many media entries")
-                if not path.is_file() or not _safe_file(path, self.root):
-                    continue
-                # Parse the embedded author ID once per possible marker rather
-                # than searching every author for every direct-mode image.
-                for match in re.finditer(r"\(([A-Za-z0-9_-]{1,128})\)_", path.stem):
-                    author_id = match.group(1)
-                    author_works = grouped.get(author_id)
-                    if not author_works or match.start() == 0:
-                        continue
-                    suffix_name = path.stem[match.end():] + path.suffix
-                    append((path, None), resolve(suffix_name, author_id, author_works,
-                                                 unique_titles[author_id]))
+                        if not _safe_stat(info) or not stat.S_ISREG(info.st_mode):
+                            continue
+                        path = Path(entry.path)
+                        # Parse the embedded author ID once per possible marker rather
+                        # than searching every author for every direct-mode image.
+                        for match in _DIRECT_AUTHOR_MARKER.finditer(path.stem):
+                            author_id = match.group(1)
+                            author_works = grouped.get(author_id)
+                            if not author_works or match.start() == 0:
+                                continue
+                            suffix_name = path.stem[match.end():] + path.suffix
+                            append((path, None), resolve(suffix_name, author_id, author_works,
+                                                         unique_titles[author_id]))
+            except OSError:
+                continue
         return ({key: tuple(items) for key, items in locations.items()},
                 failed_authors, ambiguous, uncertain_authors,
                 {key: tuple(items) for key, items in covers.items()})
