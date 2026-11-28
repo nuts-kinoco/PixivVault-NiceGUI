@@ -709,7 +709,7 @@ class ReadonlyLocalMediaCatalog:
                         img.thumbnail((192, 192))
                         output = BytesIO()
                         img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info
-                                    else "RGB").save(output, format="PNG", compress_level=1)
+                                    else "RGB").save(output, format="PNG")
                 png = output.getvalue()
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
         except MediaAmbiguous:

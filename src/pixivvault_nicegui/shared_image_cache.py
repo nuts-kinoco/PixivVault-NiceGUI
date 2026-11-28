@@ -4,6 +4,7 @@ from collections import OrderedDict
 from pathlib import Path
 from threading import RLock
 from uuid import uuid4
+from weakref import WeakKeyDictionary
 import hashlib
 import os
 import re
@@ -137,7 +138,7 @@ class DiskThumbnailCache:
             temporary=self.root/(uuid4().hex+'.tmp')
             try:
                 with temporary.open('xb') as stream:
-                    stream.write(payload);stream.flush();os.fsync(stream.fileno())
+                    stream.write(payload);stream.flush()
                 os.replace(temporary,path)
                 self._entries[name]=(len(payload),path.stat().st_mtime_ns)
             finally:
@@ -164,10 +165,63 @@ class DiskThumbnailCache:
 
 
 class SharedImageCache:
+    _RETIRED_NAMESPACE = '__retired__'
+    _MAX_META_ENTRIES = 4096
+
     def __init__(self,*,max_bytes,disk=None):
         self.max_bytes=_budget(max_bytes);self.disk=disk
         self._lock=RLock();self._entries=OrderedDict();self._bytes=0;self._closed=False
         self._namespaces=set()
+        self._shared_index={}
+        self._key_shared={}
+        self._meta=OrderedDict()
+        self._client_scopes=WeakKeyDictionary()
+
+    def client_scope(self, client):
+        """Return a stable, non-reused token bound to one client instance."""
+        if client is None:
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            try:
+                token = self._client_scopes.get(client)
+                if token is None:
+                    token = uuid4().hex
+                    self._client_scopes[client] = token
+                return token
+            except TypeError:
+                return None
+
+    def get_meta(self, key):
+        with self._lock:
+            if self._closed:
+                return None
+            value = self._meta.get(key)
+            if value is not None:
+                self._meta.move_to_end(key)
+            return value
+
+    def put_meta(self, key, value):
+        with self._lock:
+            if self._closed:
+                return
+            self._meta[key] = value
+            self._meta.move_to_end(key)
+            while len(self._meta) > self._MAX_META_ENTRIES:
+                self._meta.popitem(last=False)
+
+    def _unlink_shared(self, full):
+        sk = self._key_shared.pop(full, None)
+        if sk is not None and self._shared_index.get(sk) == full:
+            self._shared_index.pop(sk, None)
+
+    def _drop_entry(self, full):
+        old = self._entries.pop(full, None)
+        if old is not None:
+            self._bytes -= len(old.data)
+            self._unlink_shared(full)
+        return old
 
     def namespace(self):
         with self._lock:
@@ -177,7 +231,8 @@ class SharedImageCache:
 
     def _evict(self,extra=0):
         while self._entries and self._bytes+extra>self.max_bytes:
-            _,blob=self._entries.popitem(last=False);self._bytes-=len(blob.data)
+            full,blob=self._entries.popitem(last=False);self._bytes-=len(blob.data)
+            self._unlink_shared(full)
 
     def configure(self,max_bytes):
         with self._lock:
@@ -188,6 +243,7 @@ class SharedImageCache:
         with self._lock:
             if self._closed:raise ImageCacheError('image cache closed')
             self._entries.clear();self._bytes=0
+            self._shared_index.clear();self._key_shared.clear();self._meta.clear()
             if self.disk is not None:self.disk.clear()
 
     def stats(self):
@@ -196,6 +252,7 @@ class SharedImageCache:
     def close(self):
         with self._lock:
             self._closed=True;self._entries.clear();self._namespaces.clear();self._bytes=0
+            self._shared_index.clear();self._key_shared.clear();self._meta.clear()
         if self.disk is not None:self.disk.close()
 
 
@@ -203,6 +260,7 @@ class ImageCacheNamespace:
     def __init__(self,owner,identity):
         self.owner=owner;self.identity=identity;self.closed=False
         self._fifo=OrderedDict();self._fifo_mode=None;self._fifo_limit=None
+        self._aliases={}
 
     def _trim_fifo(self):
         for key in tuple(self._fifo):
@@ -213,7 +271,7 @@ class ImageCacheNamespace:
             return sum(len(self.owner._entries[(self.identity,key)].data) for key in self._fifo)>self._fifo_limit
         while self._fifo and over():
             key,_=self._fifo.popitem(last=False)
-            self.owner._bytes-=len(self.owner._entries.pop((self.identity,key)).data)
+            self.owner._drop_entry((self.identity,key))
 
     def configure_fifo(self,mode,limit):
         if mode not in {'bytes','count'}:raise ValueError('invalid prefetch mode')
@@ -233,38 +291,74 @@ class ImageCacheNamespace:
             return {'mode':self._fifo_mode,'limit':self._fifo_limit,'entries':len(self._fifo),'bytes':size,
                     'full':self._fifo_mode is not None and (len(self._fifo) if self._fifo_mode=='count' else size)>=self._fifo_limit}
 
-
     def peek_memory(self, key):
         """Read only the current memory entry without promoting its recency."""
         with self.owner._lock:
             if self.closed or self.owner._closed:
                 return None
-            return self.owner._entries.get((self.identity, key))
+            blob = self.owner._entries.get((self.identity, key))
+            if blob is not None:
+                return blob
+            sk = self._aliases.get(key)
+            if sk is not None:
+                owner_full = self.owner._shared_index.get(sk)
+                if owner_full is not None:
+                    blob = self.owner._entries.get(owner_full)
+                    if blob is not None:
+                        return blob
+                self._aliases.pop(key, None)
+            return None
 
-    def get(self,key,*,disk_key=None):
+    def get(self,key,*,disk_key=None,shared_key=None):
         with self.owner._lock:
             if self.closed or self.owner._closed:return None
             full=(self.identity,key)
             blob=self.owner._entries.get(full)
             if blob is not None:self.owner._entries.move_to_end(full);return blob
+            if shared_key is not None:
+                owner_full=self.owner._shared_index.get(shared_key)
+                if owner_full is not None and owner_full in self.owner._entries:
+                    blob=self.owner._entries[owner_full]
+                    if owner_full[0]==SharedImageCache._RETIRED_NAMESPACE:
+                        # Adopt retired shared entry into this namespace without duplicating bytes.
+                        self.owner._entries.pop(owner_full)
+                        self.owner._key_shared.pop(owner_full, None)
+                        self.owner._entries[full]=blob
+                        self.owner._shared_index[shared_key]=full
+                        self.owner._key_shared[full]=shared_key
+                        self._aliases.pop(key, None)
+                        if self._fifo_mode is not None and isinstance(key,tuple) and len(key)==3 and key[2]=='view':
+                            self._fifo.setdefault(key,None)
+                            self._trim_fifo()
+                    else:
+                        self.owner._entries.move_to_end(owner_full)
+                        self._aliases[key]=shared_key
+                    return blob
         if disk_key is not None and self.owner.disk is not None:
             try:blob=self.owner.disk.get(disk_key)
             except (OSError,ImageCacheError):blob=None
             if blob is not None:
                 with self.owner._lock:
                     if self.closed or self.owner._closed:return None
-                    self.put(key,blob)
+                    self.put(key,blob,shared_key=shared_key)
                     return blob
         return None
 
-    def put(self,key,blob,*,disk_key=None):
+    def put(self,key,blob,*,disk_key=None,shared_key=None):
         with self.owner._lock:
             if self.closed or self.owner._closed:return
             full=(self.identity,key)
-            old=self.owner._entries.pop(full,None)
-            if old is not None:self.owner._bytes-=len(old.data)
+            self._aliases.pop(key, None)
+            self.owner._drop_entry(full)
+            if shared_key is not None:
+                prior=self.owner._shared_index.get(shared_key)
+                if prior is not None and prior[0]==SharedImageCache._RETIRED_NAMESPACE:
+                    self.owner._drop_entry(prior)
             if len(blob.data)<=self.owner.max_bytes:
                 self.owner._evict(len(blob.data));self.owner._entries[full]=blob;self.owner._bytes+=len(blob.data)
+                if shared_key is not None:
+                    self.owner._shared_index[shared_key]=full
+                    self.owner._key_shared[full]=shared_key
             if self._fifo_mode is not None and isinstance(key,tuple) and len(key)==3 and key[2]=='view':
                 self._fifo.setdefault(key,None)
                 self._trim_fifo()
@@ -274,12 +368,25 @@ class ImageCacheNamespace:
                 try:self.owner.disk.put(disk_key,blob)
                 except (OSError,ImageCacheError):pass
 
-    def clear(self):
+    def clear(self, *, retain_shared=False):
         with self.owner._lock:
             keys=[key for key in self.owner._entries if key[0]==self.identity]
-            for key in keys:self.owner._bytes-=len(self.owner._entries.pop(key).data)
+            for full in keys:
+                sk = self.owner._key_shared.get(full) if retain_shared else None
+                if sk is not None and self.owner._shared_index.get(sk) == full:
+                    blob = self.owner._entries.pop(full)
+                    self.owner._key_shared.pop(full, None)
+                    retired = (SharedImageCache._RETIRED_NAMESPACE, sk)
+                    if retired in self.owner._entries:
+                        self.owner._drop_entry(retired)
+                    self.owner._entries[retired] = blob
+                    self.owner._shared_index[sk] = retired
+                    self.owner._key_shared[retired] = sk
+                else:
+                    self.owner._drop_entry(full)
             self._fifo.clear()
+            self._aliases.clear()
 
     def close(self):
         with self.owner._lock:
-            self.clear();self.closed=True;self.owner._namespaces.discard(self.identity)
+            self.clear(retain_shared=True);self.closed=True;self.owner._namespaces.discard(self.identity)

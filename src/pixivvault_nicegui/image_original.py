@@ -50,7 +50,7 @@ def verified_original_blob(
                 # BMP is present in legacy folders/ZIPs but is not a dependable
                 # browser media type. Preserve pixels/dimensions, never resize.
                 converted = BytesIO()
-                image.save(converted, format='PNG', compress_level=1)
+                image.save(converted, format='PNG')
                 browser_data = converted.getvalue()
                 if not 0 < len(browser_data) <= MAX_ORIGINAL_BYTES:
                     raise ValueError('converted original image exceeds limit')

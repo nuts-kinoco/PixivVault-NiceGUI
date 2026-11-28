@@ -110,12 +110,45 @@ class RemoteBookmarkImages:
             # is unsupported; one animation must not break all other cards.
             return self._record(work_id, 0, "thumb").as_artwork()
 
+    def _allow_shared_cache(self) -> bool:
+        return True
+
+    def _client_scope(self):
+        if not self._allow_shared_cache() or self._shared_owner is None:
+            return None
+        return self._shared_owner.client_scope(self.client)
+
+    def _shared_pages(self, remote_id: str):
+        scope = self._client_scope()
+        if scope is None:
+            return None
+        return self._shared_owner.get_meta(('remote-pages', scope, remote_id))
+
+    def _remember_shared_pages(self, remote_id: str, pages: tuple[str, ...]) -> None:
+        scope = self._client_scope()
+        if scope is not None:
+            self._shared_owner.put_meta(('remote-pages', scope, remote_id), pages)
+
+    def _shared_blob_key(self, remote_id: str, page_no: int, variant: str, url: str):
+        scope = self._client_scope()
+        if scope is None:
+            return None
+        return ('remote-blob', scope, remote_id, page_no, variant, url)
+
     def prepare_artwork(self, work_id: str, *, allow_thumbnail_fallback=False):
         """Resolve the unknown count, or return None to use the listing image on a 404."""
         with self._lock:
             record = self._record(work_id, 0, "view")
             if record.kind == "novel" or record.illustration_type == 2 or record.page_count_known:
                 return record.as_artwork()
+            cached_pages = self._shared_pages(record.remote_id)
+        if cached_pages is not None and 1 <= len(cached_pages) <= 1000:
+            with self._lock:
+                self._record(work_id, 0, "view")
+                known = replace(record, page_count=len(cached_pages), page_count_known=True)
+                self.works[work_id] = known
+                self._pages[work_id] = cached_pages
+                return known.as_artwork()
         try:
             pages = tuple(self.client.get_artwork_pages(record.remote_id))
             if not 1 <= len(pages) <= 1000:
@@ -131,6 +164,7 @@ class RemoteBookmarkImages:
             known = replace(record, page_count=len(pages), page_count_known=True)
             self.works[work_id] = known
             self._pages[work_id] = pages
+            self._remember_shared_pages(record.remote_id, pages)
             return known.as_artwork()
 
     def url(self, work_id: str, page_no: int = 0, variant: str = "view") -> str:
@@ -178,10 +212,10 @@ class RemoteBookmarkImages:
             return RemoteImageWithVariant(cached, 'thumb_192')
         return None
 
-    def _remember(self, key, blob, actual, *, disk_key=None):
+    def _remember(self, key, blob, actual, *, disk_key=None, shared_key=None):
         entry = RemoteImageWithVariant(blob, actual)
         if self._shared_cache is not None:
-            self._shared_cache.put(key, entry, disk_key=disk_key)
+            self._shared_cache.put(key, entry, disk_key=disk_key, shared_key=shared_key)
         else:
             previous = self._cache.pop(key, None)
             if previous is not None:
@@ -200,8 +234,12 @@ class RemoteBookmarkImages:
         with self._lock:
             record = self._record(work_id, page_no, variant)
             disk_key=("remote-thumbnail-v1:"+work_id+":"+str(page_no)+":"+thumbnail_url(record.thumbnail)) if variant=="thumb" else None
+            thumb_shared_key = self._shared_blob_key(record.remote_id, page_no, variant, record.thumbnail) if variant == "thumb" else None
             if self._shared_cache is not None:
-                cached = self._cached_variant(self._shared_cache.get(key, disk_key=disk_key), variant)
+                cached = self._cached_variant(
+                    self._shared_cache.get(key, disk_key=disk_key, shared_key=thumb_shared_key),
+                    variant,
+                )
                 if cached is not None:
                     return cached
             elif key in self._cache:
@@ -249,6 +287,7 @@ class RemoteBookmarkImages:
             with self._lock:
                 self._record(work_id,page_no,variant)
                 return self._remember(key, blob, 'ugoira_gif')
+        shared_key = None
         try:
             with self._lock:
                 self._record(work_id, page_no, variant)
@@ -259,6 +298,11 @@ class RemoteBookmarkImages:
             else:
                 with self._lock:
                     pages = self._pages.get(work_id)
+                    if pages is None:
+                        shared_pages = self._shared_pages(record.remote_id)
+                        if shared_pages is not None and len(shared_pages) == record.page_count:
+                            pages = shared_pages
+                            self._pages[work_id] = pages
                 if pages is None:
                     with self._lock:
                         self._record(work_id, page_no, variant)
@@ -271,10 +315,19 @@ class RemoteBookmarkImages:
                         if self._closed:
                             raise RuntimeError("image catalog closed")
                         self._pages[work_id] = pages
+                        self._remember_shared_pages(record.remote_id, pages)
                 url = pages[page_no]
                 actual = 'regular_view'
             with self._lock:
                 self._record(work_id, page_no, variant)
+                shared_key = self._shared_blob_key(record.remote_id, page_no, variant, url)
+                if self._shared_cache is not None and shared_key is not None:
+                    cached = self._cached_variant(
+                        self._shared_cache.get(key, disk_key=disk_key, shared_key=shared_key),
+                        variant,
+                    )
+                    if cached is not None:
+                        return cached
             self._before_image_fetch()
             data = self.client.get_image_bytes(thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
@@ -288,7 +341,7 @@ class RemoteBookmarkImages:
                         image.thumbnail((192, 192))
                         out = BytesIO()
                         image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info
-                                      else "RGB").save(out, format="PNG", compress_level=1)
+                                      else "RGB").save(out, format="PNG")
                 png = out.getvalue()
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
             else:
@@ -302,7 +355,7 @@ class RemoteBookmarkImages:
         with self._lock:
             if self._closed:
                 raise RuntimeError("image catalog closed")
-            return self._remember(key, blob, actual, disk_key=disk_key)
+            return self._remember(key, blob, actual, disk_key=disk_key, shared_key=shared_key)
 
     def _before_image_fetch(self):
         pass
@@ -336,6 +389,9 @@ class RemoteBookmarkImages:
 
 class LegacyNovelPreviewImages(RemoteBookmarkImages):
     """Version-owned legacy metadata URLs, used only for author thumbnails."""
+
+    def _allow_shared_cache(self) -> bool:
+        return False
 
     def __init__(self, client, urls, enabled):
         from types import SimpleNamespace

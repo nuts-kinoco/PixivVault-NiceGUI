@@ -260,7 +260,7 @@ class ManagedDownloadCatalog:
                     img.draft("RGB", size)
                     img.thumbnail(size)
                     out = BytesIO()
-                    img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB").save(out, format="PNG", compress_level=1)
+                    img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB").save(out, format="PNG")
             except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
                 raise MediaUnavailable("saved image decode failed") from exc
             data = out.getvalue()
