@@ -612,7 +612,10 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 or type(limit) is not int or limit <= 0):
             raise ResponseRejected()
         effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
-        from .request_policy import _FRESH_GET, record_request_rate_stop, request_checkpoint, request_send_checkpoint
+        from .request_policy import (
+            _FRESH_GET, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
+            serial_get_checkpoint, serial_get_is_managed,
+        )
         api = parsed.netloc == "www.pixiv.net" and port == 443
         keep_alive = api and not _FRESH_GET.get()
         if api and limit == JSON_LIMIT:
@@ -630,8 +633,11 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 record_request_rate_stop(status)
 
         def before_send():
-            request_checkpoint()
-            request_send_checkpoint()
+            if serial_get_is_managed():
+                serial_get_checkpoint(effective_deadline)
+            else:
+                request_checkpoint()
+                request_send_checkpoint()
 
         try:
             with self.session(
@@ -690,6 +696,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             # Timeout during DNS/connect/TLS/fence checks is likewise
             # bounded by this owner's absolute request deadline.
             raise _carry_gate_cleanup(error, ReadDeadlineExceeded()) from None
+        from .request_policy import _SerialGetNotSent
+        if isinstance(error, _SerialGetNotSent):
+            raise error
         if isinstance(error, PixivReadError) and not isinstance(error, TransportFailed):
             raise error
         if getattr(owner, "reused_disconnect", False):
@@ -923,6 +932,20 @@ class LivePixivReadClient:
             return None
 
     def _get(self, kind: str, url: str, *, deadline: float, capture_cookies=False, display_cdn=False):
+        from .job_service import JobRequestPaused
+        from .request_policy import request_checkpoint
+
+        while True:
+            try:
+                return LivePixivReadClient._get_with_policy(
+                    self, kind, url, deadline=deadline, capture_cookies=capture_cookies, display_cdn=display_cdn)
+            except JobRequestPaused as error:
+                if getattr(error, 'gate_cleanup_errors', ()):
+                    raise
+                # Wait only after admission and its GET intent were released.
+                request_checkpoint()
+
+    def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
         from .gate_refusal_state import gate_request_route
         from .request_policy import execute_single_get, request_scope
         scoped_deadline = _READ_DEADLINE.get()
@@ -954,7 +977,8 @@ class LivePixivReadClient:
     def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
                   display_cdn=False, display_transport=None):
         from .request_policy import (
-            _DEFAULT_SAVED_IMAGE_ADMISSION, request_checkpoint, request_send_checkpoint,
+            _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
+            request_send_checkpoint, serial_get_wait,
         )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
@@ -1005,7 +1029,13 @@ class LivePixivReadClient:
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
         request_send_checkpoint()
         try:
-            response = transport(request, timeout, limit, per_request_deadline)
+            with serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext():
+                response = transport(request, timeout, limit, per_request_deadline)
+        except _SerialGetNotSent as refusal:
+            from .managed_network_stop_gate import _carry_gate_cleanup
+            error = _carry_gate_cleanup(refusal, refusal.error)
+            error._serial_get_unsent = True
+            raise error from None
         except PixivReadError:
             raise
         except HTTPError as error:

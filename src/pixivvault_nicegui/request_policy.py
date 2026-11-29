@@ -14,6 +14,7 @@ import math
 import random
 from threading import Lock, RLock
 import time
+from typing import Callable
 from weakref import WeakKeyDictionary
 
 from .gate_refusal_state import (
@@ -25,7 +26,7 @@ from .request_notice_gates import GateNoticeState, GateObservationSnapshot, chec
 
 @dataclass(frozen=True)
 class _Scope:
-    callbacks: tuple=()
+    checkpoints: tuple=()
     allow_retry: bool=True
     sends: tuple=()
 
@@ -34,6 +35,7 @@ _BOUNDED_GET_RETRY=ContextVar('pixivvault_bounded_get_retry',default=False)
 _FRESH_GET=ContextVar('pixivvault_fresh_get',default=False)
 _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
 _LANE=ContextVar('pixivvault_request_lane',default='background')
+_SERIAL_GET_WAIT = ContextVar('pixivvault_serial_get_wait', default=None)
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
 MAX_BACKGROUND_DEFER_SECONDS=2.0
@@ -187,21 +189,26 @@ def durable_stop_status(status):
 
 
 @contextmanager
-def request_scope(*,checkpoint=None,allow_retry=True,before_send=None):
+def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None):
     """Compose pause/stop guards; a nested scope cannot override no-retry."""
     if checkpoint is not None and not callable(checkpoint):raise TypeError('checkpoint must be callable')
     if before_send is not None and not callable(before_send):raise TypeError('before_send must be callable')
     if type(allow_retry) is not bool:raise TypeError('allow_retry must be boolean')
+    if wait_checkpoint is not None and (checkpoint is None or not callable(wait_checkpoint)):
+        raise TypeError('wait checkpoint requires a normal checkpoint')
     parent=_SCOPE.get()
-    callbacks=parent.callbacks+((checkpoint,) if checkpoint is not None else ())
+    checkpoints = parent.checkpoints
+    if checkpoint is not None:
+        checkpoints += ((checkpoint, checkpoint if wait_checkpoint is None else wait_checkpoint),)
     sends=parent.sends+((before_send,) if before_send is not None else ())
-    token=_SCOPE.set(_Scope(callbacks,parent.allow_retry and allow_retry,sends))
+    token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends))
     try:yield
     finally:_SCOPE.reset(token)
 
 
 def request_checkpoint():
-    for callback in _SCOPE.get().callbacks:callback()
+    for checkpoint, _ in _SCOPE.get().checkpoints:
+        checkpoint()
 
 
 def job_request_runner(runner):
@@ -209,7 +216,8 @@ def job_request_runner(runner):
     if not callable(runner):raise TypeError('runner must be callable')
     @wraps(runner)
     def run(job,context):
-        with request_scope(checkpoint=context.checkpoint):return runner(job,context)
+        with request_scope(checkpoint=context.checkpoint, wait_checkpoint=context.request_wait_checkpoint):
+            return runner(job,context)
     return run
 
 
@@ -242,6 +250,62 @@ def request_send_checkpoint():
     for callback in _SCOPE.get().sends:callback()
 
 
+class _SerialGetNotSent(Exception):
+    """A checkpoint failed before the raw transport was entered."""
+
+    def __init__(self, error):
+        super().__init__('serial GET cancelled before dispatch')
+        self.error = error
+
+
+@dataclass
+class _SerialGetAdmission:
+    deadline: float
+    ensure_open: Callable[[], None]
+    waiting: bool = True
+
+
+@contextmanager
+def serial_get_wait(deadline, ensure_open):
+    token = _SERIAL_GET_WAIT.set(_SerialGetAdmission(deadline, ensure_open))
+    try:
+        yield
+    finally:
+        _SERIAL_GET_WAIT.reset(token)
+
+
+def serial_get_is_waiting():
+    admission = _SERIAL_GET_WAIT.get()
+    return admission is not None and admission.waiting
+
+
+def serial_get_is_managed():
+    return _SERIAL_GET_WAIT.get() is not None
+
+
+def serial_get_checkpoint(deadline=None):
+    """Poll during gate waits, and recheck send permission at actual dispatch."""
+    admission = _SERIAL_GET_WAIT.get()
+    if deadline is None and (admission is None or not admission.waiting):
+        return
+    try:
+        if admission is not None:
+            _check_deadline(admission.deadline, time.monotonic)
+        for _, wait_checkpoint in _SCOPE.get().checkpoints:
+            wait_checkpoint()
+        if deadline is not None:
+            request_send_checkpoint()
+        if admission is not None:
+            admission.ensure_open()
+        _check_deadline(admission.deadline if deadline is None else deadline, time.monotonic)
+        if deadline is not None and admission is not None:
+            # Response handling and STOP publication must finish independently.
+            admission.waiting = False
+    except Exception as error:
+        from .managed_network_stop_gate import _carry_gate_cleanup
+        raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
+
+
 def record_request_rate_stop(status, *, cleanup_failed=False):
     """Record confirmed stops at the protected response or cleanup boundary."""
     active = _SEND_ATTEMPT.get()
@@ -269,7 +333,7 @@ def _wait(seconds,deadline,*,clock,sleep):
     if end>=deadline:
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
-    if not _SCOPE.get().callbacks:
+    if not _SCOPE.get().checkpoints:
         if seconds:sleep(seconds)
         _check_deadline(deadline,clock)
         return
@@ -392,6 +456,8 @@ def execute_single_get(operation, *, deadline):
     try:
         return operation()
     except _PooledConnectionLost as error:
+        if getattr(error, '_serial_get_unsent', False):
+            raise
         if not _SCOPE.get().allow_retry or getattr(error, 'gate_cleanup_errors', ()):
             raise
         return _recover_on_fresh_connection(operation, deadline)
@@ -818,6 +884,8 @@ class RequestRetryPolicy:
                 attempt = value['attempt'] if value else 1
                 if isinstance(error, _PeerRateStopped):
                     self._publish_peer_rate_stop(token, attempt, count)
+                elif getattr(error, '_serial_get_unsent', False):
+                    self._records.pop(token, None)
                 elif value and value['phase'] in ('requesting','waiting'):
                     if not self._publish_gate_failure(token, error, attempt, count,
                                                       notice_gates=notice_gates, checks_selection=checks_selection):
@@ -855,6 +923,8 @@ class RequestRetryPolicy:
                 self._finish_success(token)
                 return result
             except _PooledConnectionLost as error:
+                if getattr(error, '_serial_get_unsent', False):
+                    raise
                 if attempt+1>=count or getattr(error, 'gate_cleanup_errors', ()):
                     self._publish(token,'failed',attempt+1,count)
                     raise
@@ -883,6 +953,8 @@ class RequestRetryPolicy:
                 self._finish_success(token)
                 return result
             except (HTTPStatusRejected,TransportFailed) as error:
+                if getattr(error, '_serial_get_unsent', False):
+                    raise
                 if isinstance(error,HTTPStatusRejected):
                     status=error.status_code
                     if status not in (408,425,429) and status<500:

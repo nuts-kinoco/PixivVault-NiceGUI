@@ -185,6 +185,8 @@ def _stop_file_turn(stream, *, wait_for_cdn=True):
     if os.name != 'nt' or not wait_for_cdn:
         yield False
         return
+    from .request_policy import serial_get_checkpoint
+
     # Neither range intersects the original sentinel or a buffered read of it.
     active, priority = 1 << 30, (1 << 30) + 1
     display = getattr(_STOP_TURN_LOCAL, 'kind', None) == 'display'
@@ -196,6 +198,7 @@ def _stop_file_turn(stream, *, wait_for_cdn=True):
                 if not display:
                     while not _set_cdn_turn_byte(stream, active, lock=True, shared=True):
                         waited = True
+                        serial_get_checkpoint()
                         sleep(.01)
                     with _gate_cleanup(lambda: _set_cdn_turn_byte(stream, active, lock=False),
                                        'managed gate admission unlock failed', recheckable=False):
@@ -208,14 +211,19 @@ def _stop_file_turn(stream, *, wait_for_cdn=True):
                     return
                 # Let a serial contender register while this display batch waits.
         waited = True
+        if not display:
+            serial_get_checkpoint()
         sleep(.01)
 
 
 def _acquire_stop_byte_after_turn(stream, waited):
     if waited:
+        from .request_policy import serial_get_checkpoint
+
         # A peer that queued during the same display batch may already be
         # completing a serial GET. Retain priority so a new batch cannot cut in.
         while not _set_cdn_turn_byte(stream, 0, lock=True):
+            serial_get_checkpoint()
             sleep(.01)
     else:
         _set_stop_byte_lock(stream, lock=True)
@@ -371,6 +379,8 @@ def _byte_lock_contended(error: OSError) -> bool:
 @contextmanager
 def _serial_stop_turn():
     """Queue before taking any gate lock that a display batch might hold."""
+    from .request_policy import serial_get_checkpoint, serial_get_is_waiting
+
     global _SERIAL_STOP_ENTRIES
     if getattr(_STOP_TURN_LOCAL, 'kind', None) is not None:
         yield
@@ -378,9 +388,15 @@ def _serial_stop_turn():
     with _STOP_TURN:
         _SERIAL_STOP_ENTRIES += 1
     try:
-        with _STOP_TURN:
-            waited = _DISPLAY_STOP_ACTIVE
-            _STOP_TURN.wait_for(lambda: not _DISPLAY_STOP_ACTIVE)
+        waited = False
+        poll = .05 if serial_get_is_waiting() else None
+        while True:
+            with _STOP_TURN:
+                if not _DISPLAY_STOP_ACTIVE:
+                    break
+                waited = True
+                _STOP_TURN.wait(poll)
+            serial_get_checkpoint()
         _STOP_TURN_LOCAL.kind = 'drained' if waited else 'serial'
         yield
     finally:
@@ -418,13 +434,18 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
     A fatal HTTP result remains serialized and durable before a later request
     can enter. Temporary contention never clears or changes the stored latch.
     """
+    from .request_policy import serial_get_checkpoint, serial_get_is_waiting
+
     with _serial_stop_turn() if wait_for_cdn else nullcontext():
         with pending_refusal_check():
             # Every operation already waiting on this batch gets its serial
             # turn. Keep the existing refusal bound for ordinary contention.
             drained = wait_for_cdn and getattr(_STOP_TURN_LOCAL, 'kind', None) == 'drained'
             timeout = -1 if drained else _THREAD_LOCK_TIMEOUT_SECONDS
-            if not _THREAD_LOCK.acquire(timeout=timeout):
+            if drained and serial_get_is_waiting():
+                while not _THREAD_LOCK.acquire(timeout=.05):
+                    serial_get_checkpoint()
+            elif not _THREAD_LOCK.acquire(timeout=timeout):
                 raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
         with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
             yield

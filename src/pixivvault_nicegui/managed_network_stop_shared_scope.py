@@ -325,7 +325,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     self._record_observed_stop(identity, rejected)
                 else:
                     from .pixiv_write_client import WriteValidationError
-                    if (isinstance(rejected, (PixivReadError, TimeoutError, WriteValidationError))
+                    from .request_policy import _SerialGetNotSent
+                    if (isinstance(rejected, (PixivReadError, TimeoutError, WriteValidationError, _SerialGetNotSent))
                             or _cleanup_unverified(rejected)):
                         self._settle_failed_get(identity, rejected)
                 if rejected is error:
