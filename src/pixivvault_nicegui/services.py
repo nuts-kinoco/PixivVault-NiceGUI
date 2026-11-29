@@ -2183,6 +2183,18 @@ class ApplicationServices:
     def personal_ranking_context_base(self):
         return self.personal_ranking_context(include_local=False)
 
+    def personal_ranking_contexts(self):
+        """Build both views of the same exclusion snapshot."""
+        context = self.personal_ranking_context()
+        base = dict(context)
+        if self.discovery is not None:
+            base.pop('trend_rows', None)
+            try:
+                base['trend_rows'] = self.discovery.trend_rows_base()
+            except Exception:
+                _LOG.exception('自分のランキング: よく効くタグを読めませんでした。')
+        return base, context
+
     def personal_ranking_context(self, *, include_local=True):
         # 元 ranking_tab.py:1436-1456: 読めなかった集合だけ欠かし（「除外しない」側へ倒す）、読めた分は使う。
         # 欠けた集合は画面が「⚠️一部の除外条件を適用できませんでした」と出す（FL-Y04）。
