@@ -33,10 +33,17 @@ CDN_CONCURRENCY = 8
 _BATCH_MAX_AGE = 15.0
 
 
+class _OwnerCheck:
+    def __init__(self):
+        self.done = Event()
+        self.verified = False
+
+
 class _Exchange:
     def __init__(self, batch, *, joined):
         self.batch = batch
         self.joined = joined
+        self.owner_check = None
         self.owner = None
         self.observed = None
 
@@ -71,6 +78,32 @@ class _Batch:
         self.start_until = monotonic() + _BATCH_MAX_AGE
         self.identity = None
         self.retain = False
+
+    def check_joined_owner(self, exchange, validate, deadline):
+        with self.changed:
+            self.require_open()
+            check = exchange.owner_check
+            if check is None:
+                check = _OwnerCheck()
+                for peer in self.exchanges:
+                    if peer.joined and peer.owner_check is None:
+                        peer.owner_check = check
+                leader = True
+            else:
+                leader = False
+        if leader:
+            try:
+                validate()
+                check.verified = True
+            finally:
+                check.done.set()
+        else:
+            if not check.done.wait(max(0, deadline - monotonic())):
+                raise ReadDeadlineExceeded()
+            if not check.verified:
+                # Recheck a denial in this request's context so its refusal
+                # provenance and cleanup evidence reach the right caller.
+                validate()
 
     def require_open(self):
         self.require_storage()
@@ -264,7 +297,7 @@ class ParallelCdnRequests:
             if not batch.ready.wait(max(0, deadline - monotonic())):
                 raise ReadDeadlineExceeded()
             if exchange.joined and self.validate_owner is not None:
-                self.validate_owner()
+                batch.check_joined_owner(exchange, self.validate_owner, deadline)
             with exchange.send_guard():
                 request_checkpoint()
                 request_send_checkpoint()

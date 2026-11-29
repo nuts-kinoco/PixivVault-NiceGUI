@@ -113,6 +113,69 @@ def test_cdn_disconnect_leaves_no_recovery(tmp_path):
     assert shared.preview_uncertain_get_recovery() is None
 
 
+def test_cdn_owner_check_covers_only_already_joined_requests(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from pixivvault_nicegui.managed_network_stop_cdn_batch import ParallelCdnRequests
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError
+
+    local, shared, credential = linked_owners(tmp_path)
+    joined = Event()
+    primary_ready = Event()
+    peers_ready = Event()
+    finish = Event()
+    checks = []
+    sent = []
+    owner_valid = True
+    original_join = ParallelCdnRequests._join
+    original_context = ParallelCdnRequests.owner_context
+
+    def join(self, deadline):
+        exchange = original_join(self, deadline)
+        with self.changed:
+            if len(exchange.batch.exchanges) == 4:
+                joined.set()
+        return exchange
+
+    @contextmanager
+    def hold(self, batch):
+        assert joined.wait(3)
+        with original_context(self, batch):
+            yield
+
+    def validate():
+        checks.append(owner_valid)
+        if not owner_valid:
+            raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+        assert primary_ready.wait(3)
+
+    def transport(request, *_):
+        sent.append(request.full_url)
+        primary_ready.set()
+        if len(sent) == 4:
+            peers_ready.set()
+        assert finish.wait(4)
+        return b'image'
+
+    monkeypatch.setattr(ParallelCdnRequests, '_join', join)
+    monkeypatch.setattr(ParallelCdnRequests, 'owner_context', hold)
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        reader._transport.cdn.validate_owner = validate
+        with ThreadPoolExecutor(max_workers=5) as workers:
+            pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(4)]
+            try:
+                assert peers_ready.wait(3)
+                owner_valid = False
+                late = workers.submit(reader.get_display_image_bytes, image(4))
+                with pytest.raises(ManagedNetworkGateStorageError):
+                    late.result(3)
+                assert checks == [True, False]
+            finally:
+                finish.set()
+            assert all(item.result(4) == b'image' for item in pending)
+    assert sorted(sent) == [image(i) for i in range(4)]
+
+
 @pytest.mark.parametrize("status", [None, 401, 403, 429])
 @pytest.mark.asyncio
 async def test_dead_display_batch_uses_existing_recovery_screen(tmp_path, status):

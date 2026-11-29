@@ -154,6 +154,22 @@ class RemoteBookmarkImages:
                 self._shared_owner.put_meta(('remote-pages', scope, record.remote_id), pages,
                                             generation=generation)
 
+    def _verified_view_pages(self, record, generation):
+        if record.kind != 'illustration' or record.illustration_type == 2 or not record.page_count_known:
+            return None
+        pages = (self._pages.get(record.work_id) if self._shared_owner is None
+                 else self._shared_pages(record.remote_id, generation))
+        return pages if pages is not None and len(pages) == record.page_count else None
+
+    def has_verified_view_page(self, work_id, page_no):
+        with self._lock:
+            record = self._record(work_id, page_no, 'view')
+            generation = self._shared_owner.generation if self._shared_owner is not None else None
+            return self._verified_view_pages(record, generation) is not None
+
+    def get_verified_view_page(self, work_id, page_no):
+        return self.get_with_variant(work_id, page_no, 'view', verified_only=True).blob
+
     def _shared_blob_key(self, remote_id: str, page_no: int, variant: str, url: str):
         scope = self._client_scope()
         if scope is None:
@@ -210,11 +226,14 @@ class RemoteBookmarkImages:
         return self.get_with_variant(work_id, page_no, variant).blob
 
     def get_with_variant(self, work_id: str, page_no: int = 0,
-                         variant: str = "view") -> RemoteImageWithVariant:
+                         variant: str = "view", *, verified_only=False) -> RemoteImageWithVariant:
         """Foreground and learning-prefetch requests share one in-flight read."""
         with self._lock:
-            self._record(work_id,page_no,variant)
+            record = self._record(work_id, page_no, variant)
             generation = self._shared_owner.generation if self._shared_owner is not None else None
+            pages = self._verified_view_pages(record, generation) if verified_only else None
+            if verified_only and pages is None:
+                raise ValueError('verified viewer pages unavailable')
             key = (work_id, page_no, variant, generation)
             future=self._flights.get(key)
             owner=future is None
@@ -225,7 +244,7 @@ class RemoteBookmarkImages:
             with self._lock:self._record(work_id,page_no,variant)
             return result
         try:
-            result=self._get_uncached(work_id,page_no,variant,generation)
+            result=self._get_uncached(work_id,page_no,variant,generation, pages)
             with self._lock:
                 self._record(work_id,page_no,variant)
                 future.set_result(result)
@@ -265,7 +284,8 @@ class RemoteBookmarkImages:
                 self._bytes += size
         return entry
 
-    def _get_uncached(self, work_id: str, page_no: int, variant: str, generation) -> RemoteImageWithVariant:
+    def _get_uncached(self, work_id: str, page_no: int, variant: str, generation,
+                      verified_pages=None) -> RemoteImageWithVariant:
         key = (work_id, page_no, variant)
         with self._lock:
             record = self._record(work_id, page_no, variant)
@@ -336,11 +356,10 @@ class RemoteBookmarkImages:
                 actual = 'thumb_192' if variant == 'thumb' else (
                     'listing_thumb_fallback' if use_listing_thumbnail else 'novel_cover')
             else:
-                with self._lock:
-                    pages = (self._pages.get(work_id) if self._shared_owner is None
-                             else self._shared_pages(record.remote_id, generation))
-                    if pages is not None and len(pages) != record.page_count:
-                        pages = None
+                pages = verified_pages
+                if pages is None:
+                    with self._lock:
+                        pages = self._verified_view_pages(record, generation)
                 if pages is None:
                     with self._lock:
                         self._record(work_id, page_no, variant)

@@ -75,6 +75,12 @@ class RecommendationRemoteImages:
     def url(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.url, page_no, variant)
 
+    def has_verified_view_page(self, work_id, page_no):
+        return self._checked(work_id, self._remote.has_verified_view_page, page_no)
+
+    def get_verified_view_page(self, work_id, page_no):
+        return self._checked(work_id, self._remote.get_verified_view_page, page_no)
+
     def get(self, work_id, page_no=0, variant='view'):
         observer = self.view_observer
         if observer is not None and page_no == 0 and variant == 'view':

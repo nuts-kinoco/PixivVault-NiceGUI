@@ -99,6 +99,11 @@ class PinnedLibraryImages:
     def cached_artwork(self, work_id: str):
         return None if self.closed else self.registry.cached_artwork(self.token, work_id)
 
+    def prefetch_view_url(self, work_id, page_no, *, before_decode):
+        if self.closed:
+            return None
+        return self.registry.prefetch_view_url_for(self.token, work_id, page_no, before_decode=before_decode)
+
     def prepare_artwork(self, work_id: str):
         if self.closed:
             raise RuntimeError("image snapshot closed")
@@ -437,6 +442,16 @@ class LibraryImageRegistry:
             url_token = version.thumbnail_tokens.get(work_id, token) if variant == 'thumb' and page_no == 0 else token
             return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
 
+    def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id, 'view')
+            verified = getattr(provider, 'has_verified_view_page', None)
+            if verified is None:
+                return None if before_decode else self.url_for(token, work_id, page_no, 'view')
+            if verified(work_id, page_no):
+                return self.url_for(token, work_id, page_no, 'view') + '&verified_view=1'
+            return None
+
     def bookmark_url_for(self, token: str, work_id: str) -> str:
         with self._lock:
             version = self._version(token)
@@ -513,7 +528,10 @@ class LibraryImageRegistry:
             token = self._current
         return self.get_versioned(token, work_id, page_no, variant)
 
-    def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str) -> ImageBlob:
+    def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str,
+                      *, verified_view=False) -> ImageBlob:
+        if verified_view and (token is None or variant != 'view'):
+            raise ValueError('verified view snapshot required')
         if token is None:
             return self.demo.get(work_id, page_no, variant)
         if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
@@ -533,6 +551,11 @@ class LibraryImageRegistry:
                 actual_variant = variant
             version.refs += 1  # Own the resource while a response is decoded.
         try:
+            if verified_view:
+                read = getattr(provider, 'get_verified_view_page', None)
+                if read is None:
+                    raise ValueError('verified viewer pages unavailable')
+                return read(work_id, page_no)
             guard = getattr(version.local, 'check_novel_preview', None)
             covers = getattr(version.local, 'supports_novel_cover', None)
             guarded = (actual_variant == 'thumb' and provider in (version.remote, version.preview)
