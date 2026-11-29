@@ -45,7 +45,8 @@ class RemoteBookmarkImages:
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
-        self._thumb_fetch_slots = BoundedSemaphore(CDN_CONCURRENCY)
+        display_reader = getattr(client, 'get_display_image_bytes', None)
+        self._thumb_fetch_slots = BoundedSemaphore(CDN_CONCURRENCY if callable(display_reader) else 4)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None
