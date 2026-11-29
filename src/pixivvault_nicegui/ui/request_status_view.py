@@ -104,6 +104,12 @@ def _storage_authority_text(record):
     return {('local',): '（この端末側）', ('shared',): '（共有側）'}.get(record.get('gate_owners'), '')
 
 
+def _set_prop(element, key, value):
+    # Assigning an equal NiceGUI prop still sends an element update.
+    if element.props.get(key) != value:
+        element.props[key] = value
+
+
 class RequestStatusView:
     def __init__(self, policy, *, prefix="request-retry", compact=False):
         self.policy = policy
@@ -209,13 +215,14 @@ class RequestStatusView:
         self._has_controls = has_controls
         self._shown_important, self._shown_pinned = shown_important, shown_pinned
         tone = 'pv-alert-banner' if important or any(map(is_pinned_notice, overflow)) else 'pv-warning-banner'
-        self.label.classes(remove='pv-alert-banner pv-warning-banner', add=tone)
+        if tone not in self.label.classes:
+            self.label.classes(remove='pv-alert-banner pv-warning-banner', add=tone)
         rate_stop = self.compact and any(is_rate_stop_notice(record) for record in displayed)
         if self.compact:
             self.stop_details.set_visibility(rate_stop)
-            self.label.props['data-rate-stop'] = str(rate_stop).lower()
+            _set_prop(self.label, 'data-rate-stop', str(rate_stop).lower())
             if rate_stop:
-                self.label.props['tabindex'] = '0'
+                _set_prop(self.label, 'tabindex', '0')
                 self.label.classes(add='pv-focus-ring')
             else:
                 self.label.props.pop('tabindex', None)
@@ -224,7 +231,7 @@ class RequestStatusView:
         pins = sum(is_pinned_notice(record) for record in overflow)
         summary = f'ほか {len(overflow)} 件' + (f'（停止 {pins} 件）' if pins else '')
         self.more_button.set_text('明細を閉じる' if self._expanded else summary)
-        self.more_button.props['aria-expanded'] = str(self._expanded).lower()
+        _set_prop(self.more_button, 'aria-expanded', str(self._expanded).lower())
         self.more_button.set_visibility(bool(overflow))
         announcements += self._render_lines(overflow if self._expanded else [],
                                             self.details, self.detail_progress)
@@ -241,16 +248,16 @@ class RequestStatusView:
         alerts = [record for record in records if _important(record)]
         routine = [record for record in records if not _important(record)]
         countdown = any(record['phase'] == 'waiting' for record in routine)
-        main.props['role'] = notice_role(important=bool(alerts))
+        _set_prop(main, 'role', notice_role(important=bool(alerts)))
         if not alerts and countdown:
-            main.props['aria-live'] = 'off'
+            _set_prop(main, 'aria-live', 'off')
         elif 'aria-live' in main.props:
             main.props.pop('aria-live')
-        progress.props['aria-live'] = 'off' if countdown else 'polite'
+        _set_prop(progress, 'aria-live', 'off' if countdown else 'polite')
         for label, lines in ((main, alerts or routine), (progress, routine if alerts else [])):
             message = retry_status_text(lines, acknowledged=self._acknowledged, limit=None, compact=compact)
             label.set_text(message)
-            label.props['title'] = message
+            _set_prop(label, 'title', message)
             label.set_visibility(bool(message))
         # A lane with a countdown is silent. Announce every routine state
         # in that lane from the separate status, without its ticking seconds.

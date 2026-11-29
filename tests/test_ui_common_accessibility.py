@@ -87,6 +87,30 @@ def test_request_status_reserves_no_space_without_message():
         client.delete()
 
 
+def test_request_status_poll_only_publishes_visible_changes():
+    client = Client(ui.page('/_common_request_status_poll'))
+    records = []
+    try:
+        with client:
+            view = RequestStatusView(SimpleNamespace(progress_snapshot=lambda: records), compact=True)
+            client.outbox.updates.clear()
+            records.append({'phase': 'requesting', 'attempt': 1, 'limit': 3, 'status': None})
+            view.refresh()
+            assert not client.outbox.updates
+
+            records.append({'phase': 'stopped', 'attempt': 3, 'limit': 3, 'status': 429,
+                            'stop_cause': 'own_limit', 'notice_id': 2})
+            view.refresh()
+            assert view.root.id in client.outbox.updates
+            assert view.stop_details.visible and view.dismiss_button.visible
+
+            client.outbox.updates.clear()
+            view.refresh()
+            assert not client.outbox.updates
+    finally:
+        client.delete()
+
+
 def test_shared_log_skips_scroll_when_event_loop_is_closed(monkeypatch):
     import asyncio
     from nicegui import core
