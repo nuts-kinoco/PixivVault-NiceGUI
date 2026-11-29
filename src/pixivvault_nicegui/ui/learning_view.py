@@ -1157,13 +1157,13 @@ class LearningView:
         return True
 
     async def _reload_storage(self, notice: str, review_queue=None) -> None:
+        snapshot = None
         try:
             snapshot = await self.storage.open_session()
             if self.discovery is not None:
                 self._artworks = tuple(self.discovery.artworks)
                 self._discovery_frames = dict(self.discovery.frames)
-                self._summary_descriptions = await self.discovery.description_snapshot()
-                records = await asyncio.to_thread(self.discovery.candidate_records)
+                self._summary_descriptions, records, trend = await self.discovery.restore_display_snapshot()
                 self._discovery_image_ids = frozenset(r.work_id for r in records)
                 if records and not self.state.closed and not self.services.closing:
                     pin = self.services.acquire_ranking_images(records)
@@ -1171,11 +1171,12 @@ class LearningView:
                     old = self._discovery_pin
                     self._discovery_pin = self._images = pin
                     if old is not None: old.close()
-                trend = await self.discovery.trend_snapshot()
                 if not self.state.closed:
                     self._render_trend(trend)
                     self.watch_local_seeds()
         except Exception:
+            if snapshot is not None:
+                self.storage.release_session(snapshot.session_id)
             if self.services.closing:
                 self.close()
             elif not self.state.closed:
@@ -1527,11 +1528,13 @@ class LearningView:
             from ..learning_prefetch import LearningImagePrefetch
             self._stop_prefetch(close=True)
             self._prefetch=LearningImagePrefetch(preferences,pin,on_ready=lambda wid:self._prefetch_ready(wid,pin),
-                image_observer=getattr(self.discovery, 'prefetch_shadow_observer', None))
+                image_observer=getattr(self.discovery, 'prefetch_shadow_observer', None),
+                thumbnail_observer=getattr(self.discovery, 'prefetch_thumbnail_observer', None))
             self._prefetch_pin=pin
         try:self._prefetch.configure()
         except Exception:return
-        self._prefetch.set_queue(item.work_id for item in self.state.artworks[self.state.index:])
+        pending = tuple(item.work_id for item in self.state.artworks[self.state.index:])
+        self._prefetch.set_queue(pending, thumbnail_candidates=pending[1:])
         if self._prefetch_task is None or self._prefetch_task.done():
             worker=self._prefetch
             async def run_prefetch():
@@ -1965,8 +1968,10 @@ class LearningView:
             self._review_detail_failed.discard(wid)
             self._review_detail_pending.add(wid)
         pin = None
+        dirty_column = None
         try:
             row = next(r for r in self._review_rows if r['work_id'] == wid)
+            dirty_column = row.get('verdict') in ('like', 'superLike')
             meta = row.get('work_meta')
             if isinstance(meta, str):
                 try: meta = json.loads(meta)
@@ -1977,10 +1982,24 @@ class LearningView:
             title = row.get('title') if row.get('title') not in (None, '', wid) else None
             raw = {}
             if not title or not known_thumb:
+                from ..request_policy import request_scope
+                reader = self.discovery.reader
+
+                def checkpoint():
+                    if not self._review_valid(epoch) or self.discovery.reader is not reader:
+                        raise RuntimeError('review selection changed')
+
+                def read():
+                    with request_scope(checkpoint=checkpoint):
+                        checkpoint()
+                        return reader.get_discovery_work(wid)
+
                 async with self._review_detail_lock:
                     if not self._review_valid(epoch):
                         return
-                    raw = await asyncio.to_thread(self.discovery.reader.get_discovery_work, wid)   # original: get_work_info, default background lane
+                    raw = await asyncio.to_thread(read)
+                if not self._review_valid(epoch) or self.discovery.reader is not reader:
+                    return
                 if str(raw.get('id')) != wid:
                     raise ValueError('wrong work identity')
             title = title or raw.get('title')
@@ -2011,6 +2030,7 @@ class LearningView:
             self._review_image_pin = pin
             self._review_details = {key:(item.as_artwork(), pin) for key, item in records.items()}
             if old_pin is not None:
+                dirty_column = None  # The old URLs are replaced in both columns.
                 old_pin.close()
             if record.title:
                 self._review_detail_titles[wid] = record.title
@@ -2027,7 +2047,7 @@ class LearningView:
         finally:
             self._review_detail_pending.discard(wid)
             if self._review_valid(self._review_epoch):
-                self._render_review()
+                self._render_review(dirty_column if epoch == self._review_epoch else None)
 
     async def _review_change(self,row,undo_operation=None):
         epoch=self._review_epoch

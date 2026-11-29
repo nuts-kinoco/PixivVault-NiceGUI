@@ -202,6 +202,28 @@ async def test_dom_structure_follows_the_original_layout(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_reloading_one_author_keeps_other_download_rows(tmp_path):
+    rows = author_rows(4)
+    services, client, view = make(tmp_path, rows)
+    try:
+        assert await view.reload(force_counts=True)
+        first = {key: value['row'] for key, value in view._rows.items()}
+        services.counts = {'1002': 42}
+        assert await view.reload(force_counts=True)
+        assert all(first[key] is value['row'] for key, value in view._rows.items())
+        assert any(element.text == '42' for element in by_testid(client)['unified-row-count'])
+        changed = [dict(row) for row in rows]
+        changed[1]['name'] = 'Changed name'
+        services.rows = changed
+        assert await view.reload(force_counts=True)
+        assert view._rows['1001']['row'] is first['1001']
+        assert view._rows['1002']['row'] is not first['1002']
+        assert 'Changed name' in texts(client)
+    finally:
+        finish(services, client)
+
+
+@pytest.mark.asyncio
 async def test_rows_show_name_id_saved_count_and_last_downloaded(tmp_path):
     rows = author_rows(3)
     rows[1]['last_downloaded'] = '2026-11-17T09:30:00+00:00'

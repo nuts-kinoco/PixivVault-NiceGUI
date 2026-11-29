@@ -54,21 +54,60 @@ async def test_learning_bookmark_invalidated_during_verification(tmp_path, monke
         await cleanup()
 
 
-def test_only_shared_ui_action_request_can_call_pixiv_execute():
+def test_only_shared_action_request_can_call_pixiv_execute():
     root = Path(__file__).resolve().parents[1] / 'src' / 'pixivvault_nicegui'
-    # The other execute attributes in the UI belong to local quarantine,
-    # learning reset and migration. Restrict the exception to their receivers.
+    # SQL receivers are allowed only in their current owners. Match the other
+    # references exactly, including methods taken as callbacks before invocation.
+    sql = {
+        'author_media.py': 'db', 'batch_runs.py': 'c connection self._connection',
+        'bookmark_cache_store.py': 'self._db', 'browser_cookie_source.py': 'connection',
+        'capacity_cache.py': 'db self._db', 'discovery_engine.py': 'db.conn',
+        'discovery_learning.py': 'conn db.conn', 'discovery_seed.py': 'conn db.conn target.conn',
+        'discovery_settings.py': 'conn', 'duplicate_inspection.py': 'conn',
+        'extension_application.py': 'db', 'extension_cookie_store.py': 'connection db',
+        'failed_records_repository.py': 'conn', 'failed_record_dismissals.py': 'conn self._conn',
+        'following_sync.py': 'connection self._connection', 'job_service.py': 'connection self.connection',
+        'learning_repository.py': 'self.db.conn', 'learning_service.py': 'connection db.conn',
+        'legacy_author_sync.py': 'conn', 'legacy_ledger_rebuild.py': 'conn',
+        'legacy_library_copies.py': 'checked connection destination marked origin',
+        'legacy_metadata_export.py': 'dest src', 'legacy_similarity_inputs.py': 'db',
+        'library_repository.py': 'self._conn', 'managed_network_stop_gate.py': 'conn',
+        'managed_network_stop_history_readonly.py': 'conn', 'managed_scheduler.py': 'self._db',
+        'managed_similarity.py': 'connection self._conn', 'managed_stop_migration.py': 'c con',
+        'metadata_ledger.py': 'self._db', 'native_profile.py': 'connection self._connection',
+        'preferences.py': 'self._conn', 'recommendation_state.py': 'conn self.db',
+        'services.py': 'conn', 'similar_saved.py': 'connection', 'visual_preference_store.py': 'db',
+        'legacy/database.py': 'conn self.conn',
+    }
+    expected = {
+        'execute': {
+            'duplicate_inspection.py': 'self.legacy self.owner.quarantine',
+            'legacy_quarantine.py': 'self._physical', 'pixiv_actions.py': 'self._writer',
+            'pixiv_read_client.py': 'policy', 'ui/duplicate_view.py': 'self.source self.source',
+            'ui/learning_reset.py': 'self', 'ui/stop_migration_view.py': 'self self.service',
+            'ui/pixiv_action_request.py': 'self.actions',
+        },
+        'reconcile': {
+            'author_media.py': 'self self', 'batch_engine.py': 'media',
+            'managed_novel_jobs.py': 'self.store self.store', 'managed_scheduler.py': 'self self self self',
+            'managed_ugoira.py': 'self.frames', 'services.py': 'self.author_media self.author_media',
+            'ui/pixiv_action_request.py': 'self.actions',
+        },
+        'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},
+    }
     raw_calls = []
-    for path in (root / 'ui').rglob('*.py'):
-        tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-        raw_calls.extend((path.name, ast.unparse(node.value)) for node in ast.walk(tree)
-                         if isinstance(node, ast.Attribute) and node.attr == 'execute')
-    assert sorted(raw_calls) == sorted([
-        ('duplicate_view.py', 'self.source'), ('duplicate_view.py', 'self.source'),
-        ('learning_reset.py', 'self'), ('stop_migration_view.py', 'self'),
-        ('stop_migration_view.py', 'self.service'),
-        ('pixiv_action_request.py', 'self.actions'),
-    ])
+    for path in root.rglob('*.py'):
+        relative = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in expected:
+                receiver = ast.unparse(node.value)
+                if node.attr == 'execute' and receiver in sql.get(relative, '').split():
+                    continue
+                raw_calls.append((node.attr, relative, receiver))
+    assert sorted(raw_calls) == sorted((method, path, receiver)
+        for method, owners in expected.items() for path, receivers in owners.items()
+        for receiver in receivers.split())
 
 
 @pytest.mark.parametrize('invalidate', ['disable', 're-enable', 'close'])

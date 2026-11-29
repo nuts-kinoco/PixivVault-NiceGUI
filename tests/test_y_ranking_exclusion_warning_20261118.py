@@ -104,3 +104,30 @@ def test_one_failing_loader_does_not_discard_the_sets_that_were_read(monkeypatch
         assert context['trend_rows'] == [{'tag': 't'}]
     finally:
         services.close()
+
+
+def test_personal_contexts_read_exclusion_sources_once():
+    from pixivvault_nicegui.services import ApplicationServices
+    from types import SimpleNamespace
+
+    seen = []
+
+    def read(key, value):
+        seen.append(key)
+        return value
+
+    services = ApplicationServices(1)
+    services.saved_discovery_ids = lambda: read('saved', {'42'})
+    services.recommendations = SimpleNamespace(refresh=lambda: read('hidden', {
+        'hidden_works': ('43',), 'hidden_authors': ('44',)}), close=lambda: None)
+    services.discovery = SimpleNamespace(
+        recommendation_snapshot=lambda: read('judged', {'hated_ids': ('45',)}),
+        trend_rows=lambda: [{'tag': 'local'}], trend_rows_base=lambda: [{'tag': 'base'}], close=lambda: None)
+    try:
+        base, full = services.personal_ranking_contexts()
+        assert seen == ['saved', 'hidden', 'judged']
+        assert base['hated_ids'] == full['hated_ids'] == ('45',)
+        assert base['trend_rows'] == [{'tag': 'base'}]
+        assert full['trend_rows'] == [{'tag': 'local'}]
+    finally:
+        services.close()

@@ -307,13 +307,23 @@ class PersonalRankingView(RankingView):
 
     async def _refresh_context(self):
         self._context_request+=1;request=self._context_request;epoch=self.epoch
-        local = getattr(self.services, 'local_tag_view', None) or getattr(getattr(self.services, 'discovery', None), 'local_tag_view', None)
+        discovery = getattr(self.services, 'discovery', None)
+        local = getattr(self.services, 'local_tag_view', None) or getattr(discovery, 'local_tag_view', None)
         base_reader = getattr(self.services, 'personal_ranking_context_base', None)
-        try:
+        paired_reader = getattr(self.services, 'personal_ranking_contexts', None)
+
+        def read():
             before = local.revision() if local is not None else None
-            base = await asyncio.to_thread(base_reader) if local is not None and callable(base_reader) else None
-            context = await asyncio.to_thread(self._read_context)
+            if local is not None and discovery is not None and callable(paired_reader):
+                base, context = paired_reader()
+            else:
+                base = base_reader() if local is not None and callable(base_reader) else None
+                context = self._read_context()
             after = local.revision() if local is not None else None
+            return before, after, base, context
+
+        try:
+            before, after, base, context = await asyncio.to_thread(read)
             if before != after:
                 return None
             revision = after

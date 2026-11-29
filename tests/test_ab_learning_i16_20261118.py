@@ -338,3 +338,19 @@ async def test_review_column_headings_do_not_collapse(tmp_path, monkeypatch):
             assert 'shrink-0' in headings[0].classes
     finally:
         await cleanup()
+async def test_review_detail_title_refreshes_only_its_column(tmp_path, monkeypatch):
+    from z_learning_support_20261118 import open_discovery_view
+
+    view, _, service, cleanup = await open_discovery_view(tmp_path, monkeypatch)
+    try:
+        work_id = view.state.current_artwork.work_id
+        view._review_rows = ({'work_id': work_id, 'title': None, 'verdict': 'like'},)
+        view._review_open = True
+        renders = []
+        monkeypatch.setattr(view, '_render_review', lambda only=None: renders.append(only))
+        monkeypatch.setattr(service.reader, 'get_discovery_work', lambda wid: {'id': wid, 'title': 'Restored title'})
+        await view._review_fetch_detail(work_id)
+        assert view._review_detail_titles[work_id] == 'Restored title'
+        assert renders == [True]
+    finally:
+        await cleanup()

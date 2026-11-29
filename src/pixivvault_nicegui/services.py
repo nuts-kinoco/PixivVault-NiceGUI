@@ -373,7 +373,7 @@ class ApplicationServices:
                      Path(failed_queue_readonly_db).parent if failed_queue_readonly_db else None,
                      legacy_diff_image_root))
         if recommendation_preferences_root is not None:
-            if library_readonly_db is None and discovery_root is None:
+            if library_readonly_db is None and discovery_root is None and preferences_root is None:
                 raise ValueError('recommendation preferences require a readonly library or managed discovery')
             from .media_jobs import validate_media_roots
             validate_readonly_boundaries((recommendation_preferences_root,),
@@ -890,6 +890,10 @@ class ApplicationServices:
                     acquisition=PixivRecommendationAdapter(self.live_client),
                     trend_provider=self.discovery.trend_rows,
                     judged_provider=lambda: self.discovery.recommendation_snapshot()['judged_ids'])
+            elif self.recommendations is None and recommendation_preferences_root is not None:
+                from .recommendation_state import EmptyRecommendationSource, RecommendationController, RecommendationPreferences
+                self.recommendations = RecommendationController(
+                    EmptyRecommendationSource(), RecommendationPreferences(recommendation_preferences_root))
             if external_vault_root is not None:
                 from .external_vault import ExternalVaultService
                 from .external_vault_transport import default_transport
@@ -2178,6 +2182,18 @@ class ApplicationServices:
 
     def personal_ranking_context_base(self):
         return self.personal_ranking_context(include_local=False)
+
+    def personal_ranking_contexts(self):
+        """Build both views of the same exclusion snapshot."""
+        context = self.personal_ranking_context()
+        base = dict(context)
+        if self.discovery is not None:
+            base.pop('trend_rows', None)
+            try:
+                base['trend_rows'] = self.discovery.trend_rows_base()
+            except Exception:
+                _LOG.exception('自分のランキング: よく効くタグを読めませんでした。')
+        return base, context
 
     def personal_ranking_context(self, *, include_local=True):
         # 元 ranking_tab.py:1436-1456: 読めなかった集合だけ欠かし（「除外しない」側へ倒す）、読めた分は使う。

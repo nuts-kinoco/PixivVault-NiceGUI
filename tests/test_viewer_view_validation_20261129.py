@@ -4,8 +4,10 @@ from zipfile import ZipFile
 
 import pytest
 from PIL import Image
+from PIL.JpegImagePlugin import JpegImageFile
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+from pixivvault_nicegui.image_original import verified_view_blob
 from pixivvault_nicegui.legacy_quarantine import LegacyQuarantineCatalog
 from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
 from pixivvault_nicegui.local_media_adapter import MediaUnavailable, ReadonlyLocalMediaCatalog
@@ -13,6 +15,27 @@ from pixivvault_nicegui.models import Artwork
 from pixivvault_nicegui.remote_media import RemoteBookmarkImages
 
 from test_viewer_speed_media_20261128 import _make_jpeg, _managed_catalog
+
+
+@pytest.mark.parametrize('progressive', [False, True])
+def test_view_checks_jpeg_at_reduced_resolution_without_changing_served_bytes(monkeypatch, progressive):
+    size = (1201, 903)
+    source = BytesIO()
+    Image.effect_noise(size, 60).save(source, format='JPEG', progressive=progressive)
+    raw = source.getvalue()
+    original_load = JpegImageFile.load
+    decoded = []
+
+    def count_load(image):
+        decoded.append(image.size)
+        return original_load(image)
+
+    monkeypatch.setattr(JpegImageFile, 'load', count_load)
+    assert verified_view_blob(raw, expected_size=size).data == raw
+    assert decoded == [(151, 113)]
+    for end in (len(raw) // 2, len(raw) - 2):
+        with pytest.raises(ValueError, match='could not be verified'):
+            verified_view_blob(raw[:end], expected_size=size)
 
 
 @pytest.mark.parametrize('entry', ['local', 'remote', 'zip', 'managed'])

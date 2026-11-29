@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+from threading import Event
 from .shared_log_view import render_log_entries
 
 from uuid import uuid4
@@ -606,19 +607,30 @@ class QueueView:
         self.bulk_busy = True
         self.busy.update(job_id for job_id, _ in targets)
         self.refresh()
-        accepted = rejected = failed = 0
-        try:
+        cancelled = Event()
+        results = []
+
+        def apply_controls():
             for job_id, revision in targets:
+                if cancelled.is_set():
+                    return
                 try:
-                    if await _accepted_call(service.control, job_id, action,
-                                            expected_control_revision=revision):
-                        accepted += 1
-                    else:
-                        rejected += 1
+                    accepted = service.control(job_id, action, expected_control_revision=revision)
+                    results.append('accepted' if accepted else 'rejected')
                 except Exception:
-                    failed += 1
-            return rejected == failed == 0
+                    results.append('failed')
+
+        try:
+            await _accepted_call(apply_controls)
+            return all(result == 'accepted' for result in results)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         finally:
+            observed = tuple(results)
+            accepted = observed.count('accepted')
+            rejected = observed.count('rejected')
+            failed = observed.count('failed')
             if failed:
                 from ..shared_events import emit_shared
                 emit_shared(self.services, f'キュー一括操作で{failed}件失敗しました。', level='error')

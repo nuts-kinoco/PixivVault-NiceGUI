@@ -187,3 +187,49 @@ async def test_learning_view_builds_the_empty_card_hidden_by_default(tmp_path):
     finally:
         client.delete()
         services.close()
+
+
+def test_failed_records_same_visible_rows_keep_their_elements():
+    client = Client(ui.page('/_failed_rows_reuse'))
+    try:
+        with client:
+            services = SimpleNamespace(data_mode='synthetic', failed_records_available=True)
+            view = FailedRecordsView(services)
+            rows = tuple(view.rows.default_slot.children)
+            assert rows
+            view.render()
+            assert tuple(view.rows.default_slot.children) == rows
+    finally:
+        client.delete()
+
+
+async def test_queue_bulk_uses_one_worker_turn_with_per_job_revisions(monkeypatch):
+    from pixivvault_nicegui.ui import job_views
+
+    jobs = tuple(JobSnapshot(str(i), 'candidate', str(i), f'work {i}', control_revision=i)
+                 for i in range(1, 4))
+    controlled = []
+    submitted = []
+    accepted = job_views._accepted_call
+
+    async def observe(function, *args, **kwargs):
+        submitted.append(function)
+        return await accepted(function, *args, **kwargs)
+
+    def control(job_id, action, *, expected_control_revision):
+        controlled.append((job_id, action, expected_control_revision))
+        return job_id != '2'
+
+    monkeypatch.setattr(job_views, '_accepted_call', observe)
+    client = Client(ui.page('/_queue_bulk_submission'))
+    try:
+        with client:
+            view, _ = _queue(False, snapshots=jobs)
+            view.services.jobs.control = control
+            view.enter_selection()
+            view.select_all_filtered()
+            assert await view.bulk('pause') is False
+            assert controlled == [(str(i), 'pause', i) for i in range(1, 4)]
+            assert len(submitted) == 1
+    finally:
+        client.delete()

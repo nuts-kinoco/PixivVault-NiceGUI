@@ -44,10 +44,11 @@ def verified_view_blob(
     expected_size=None,
     known_sha256: str | None = None,
     max_pixels: int = MAX_ORIGINAL_PIXELS,
+    already_decoded: bool = False,
 ) -> ImageBlob:
-    """Decode a normal viewer frame before serving its original encoded bytes."""
+    """Validate a viewer frame, reusing a full decode proof for identical bytes."""
     formats = INPUT_FORMATS if allow_bmp else tuple(MIME_TYPES)
-    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=True)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=not already_decoded)
 
 
 def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):
@@ -78,8 +79,11 @@ def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, de
                 if media_type is None:
                     raise ValueError('unsupported browser image format')
                 if decode:
-                    # verify() alone checks headers for JPEG. Decode to reject
-                    # truncated pixel data without resizing or encoding it.
+                    # JPEG draft scales the decoded pixels but still consumes
+                    # the compressed stream, including progressive scans.
+                    # Serve the original bytes and keep the full-size limits above.
+                    if image.format == 'JPEG':
+                        image.draft(None, (max(1, width // 8), max(1, height // 8)))
                     image.load()
                 else:
                     image.verify()

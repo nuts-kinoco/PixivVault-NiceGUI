@@ -252,7 +252,8 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
                      args.library_image_root))
     except ValueError as error:parser.error(str(error))
     if args.recommendation_preferences_root is not None:
-        if args.library_readonly_db is None and args.discovery_root is None: parser.error('recommendation preferences require readonly library or managed discovery')
+        if args.profile_root is None and args.library_readonly_db is None and args.discovery_root is None:
+            parser.error('recommendation preferences require readonly library or managed discovery')
         from .media_jobs import validate_media_roots
         try: validate_readonly_boundaries((args.recommendation_preferences_root,),
             (args.library_readonly_db.parent if args.library_readonly_db else None,args.library_image_root))

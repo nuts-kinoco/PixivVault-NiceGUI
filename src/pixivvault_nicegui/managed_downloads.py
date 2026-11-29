@@ -296,6 +296,11 @@ class ManagedPixivDownloads:
     def close(self) -> None:
         self.closed = True
 
+    def has_decoded_receipt(self, relative: str, digest: str) -> bool:
+        """Check the process-local proof created by full receipt verification."""
+        cached = getattr(self, '_receipt_cache', {}).get(relative)
+        return cached is not None and cached[2] == digest and cached[3]
+
     def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None):
         pieces = relative.split("/")
         if (len(pieces) != 3 or pieces[0] not in ("outputs", "generations")

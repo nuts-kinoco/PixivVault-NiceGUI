@@ -15,6 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
 from .pixiv_read_client import HTTPStatusRejected
+from .request_policy import request_checkpoint
 
 
 _CURRENT_GENERATION = object()
@@ -145,22 +146,30 @@ class RemoteBookmarkImages:
             return None
         return ('remote-blob', scope, remote_id, page_no, variant, url)
 
+    def cached_artwork(self, work_id: str, *, generation=_CURRENT_GENERATION):
+        with self._lock:
+            if generation is _CURRENT_GENERATION:
+                generation = self._shared_owner.generation if self._shared_owner is not None else None
+            record = self._record(work_id, 0, 'view')
+            if record.kind == 'novel' or record.illustration_type == 2 or record.page_count_known:
+                return record.as_artwork()
+            pages = self._shared_pages(record.remote_id, generation)
+            if pages is None or not 1 <= len(pages) <= 1000:
+                return None
+            known = replace(record, page_count=len(pages), page_count_known=True)
+            self.works[work_id] = known
+            return known.as_artwork()
+
     def prepare_artwork(self, work_id: str, *, allow_thumbnail_fallback=False,
                         generation=_CURRENT_GENERATION):
         """Resolve the unknown count, or return None to use the listing image on a 404."""
         with self._lock:
             if generation is _CURRENT_GENERATION:
                 generation = self._shared_owner.generation if self._shared_owner is not None else None
+            cached = self.cached_artwork(work_id, generation=generation)
+            if cached is not None:
+                return cached
             record = self._record(work_id, 0, "view")
-            if record.kind == "novel" or record.illustration_type == 2 or record.page_count_known:
-                return record.as_artwork()
-            cached_pages = self._shared_pages(record.remote_id, generation)
-        if cached_pages is not None and 1 <= len(cached_pages) <= 1000:
-            with self._lock:
-                self._record(work_id, 0, "view")
-                known = replace(record, page_count=len(cached_pages), page_count_known=True)
-                self.works[work_id] = known
-                return known.as_artwork()
         try:
             pages = tuple(self.client.get_artwork_pages(record.remote_id))
             if not 1 <= len(pages) <= 1000:
@@ -348,6 +357,7 @@ class RemoteBookmarkImages:
                         self._cache.move_to_end(key)
                         return self._cache[key]
                 self._before_image_fetch()
+                request_checkpoint()
                 data = self.client.get_image_bytes(thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
@@ -388,8 +398,25 @@ class RemoteBookmarkImages:
         with self._lock:
             self._record(work_id, page_no, variant)
             key = (work_id, page_no, variant)
-            cached = self._shared_cache.get(key) if self._shared_cache is not None else self._cache.get(key)
+            if self._shared_cache is not None:
+                cached = self._shared_cache.get(key) or self._shared_cache.peek_memory(key)
+            else:
+                cached = self._cache.get(key)
             return cached.blob if isinstance(cached, RemoteImageWithVariant) else cached
+
+    def adopt_prefetched_view(self, work_id: str) -> bool:
+        """Attach a retained page-zero view from another pin of this reader."""
+        with self._lock:
+            record = self._record(work_id, 0, 'view')
+            if self._shared_cache is None or record.kind != 'illustration' or record.illustration_type == 2:
+                return False
+            generation = self._shared_owner.generation
+            pages = self._shared_pages(record.remote_id, generation)
+            if not pages or (record.page_count_known and len(pages) != record.page_count):
+                return False
+            shared_key = self._shared_blob_key(record.remote_id, 0, 'view', pages[0])
+            entry = self._shared_cache.get((work_id, 0, 'view'), shared_key=shared_key, generation=generation)
+            return isinstance(entry, RemoteImageWithVariant) and entry.variant == 'regular_view'
 
     def peek_with_variant(self, work_id: str, page_no: int,
                           variant: str) -> RemoteImageWithVariant | None:

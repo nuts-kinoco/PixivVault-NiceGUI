@@ -194,6 +194,11 @@ class ReadonlyLocalMediaCatalog:
                     count += 1
                     if count > _MAX_STORES:
                         raise MediaUnavailable("too many storage entries")
+                    name = entry.name
+                    wrapper = not nested and name.startswith("☆ブックマーク(")
+                    match = _STORE_AUTHOR_ID.search(name)
+                    if not wrapper and match is None:
+                        continue
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -201,13 +206,11 @@ class ReadonlyLocalMediaCatalog:
                     if not _safe_stat(info):
                         continue
                     is_dir = stat.S_ISDIR(info.st_mode)
-                    name = entry.name
-                    if is_dir and name.startswith("☆ブックマーク(") and not nested:
+                    if is_dir and wrapper:
                         wrappers.append(Path(entry.path))
                         continue
                     if not (is_dir or (stat.S_ISREG(info.st_mode) and name.lower().endswith(".zip"))):
                         continue
-                    match = _STORE_AUTHOR_ID.search(name)
                     if match:
                         stores[match.group(1)].append(Path(entry.path))
 

@@ -55,3 +55,39 @@ def test_local_media_get_indexes_only_requested_author_until_full_index(tmp_path
         assert ("100020", 0) in cat._locations
     finally:
         cat.close()
+
+
+def test_storage_discovery_skips_stat_for_unrelated_root_names(tmp_path, monkeypatch):
+    from pixivvault_nicegui import local_media_adapter as media
+
+    folder = tmp_path / 'Author(1001)'
+    folder.mkdir()
+    (tmp_path / 'unrelated.txt').write_bytes(b'data')
+    (folder / 'Work(100001)_1.jpg').write_bytes(_jpg())
+    catalog = ReadonlyLocalMediaCatalog(tmp_path, LibrarySnapshot((
+        LibraryWork(Artwork('100001', 'Work', 'Author', page_count=1, author_id='1001'), '1001'),)))
+    scandir = media.os.scandir
+    called = []
+
+    class Entry:
+        def __init__(self, entry):
+            self.name, self.path, self._entry = entry.name, entry.path, entry
+
+        def stat(self, **kwargs):
+            called.append(self.name)
+            return self._entry.stat(**kwargs)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def observed(path):
+        with scandir(path) as source:
+            yield (Entry(entry) for entry in source)
+
+    monkeypatch.setattr(media.os, 'scandir', observed)
+    try:
+        assert catalog.get('100001', 0, 'view').data == _jpg()
+        assert 'unrelated.txt' not in called
+        assert 'Author(1001)' in called
+    finally:
+        catalog.close()

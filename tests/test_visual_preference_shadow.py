@@ -236,6 +236,113 @@ def test_prefetch_passes_existing_result_without_extra_dispatch_or_lru_touches()
         ('first', 0, 'regular_view'), ('first', 0, 'listing_thumb_fallback')]
 
 
+@pytest.mark.parametrize('retired', [False, True])
+async def test_refill_prefetch_keeps_already_prepared_frames_on_replacement_pin(retired):
+    from z_learning_support_20261118 import candidate
+
+    prefs = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={
+        'discovery_cache_limit_mode': 'count', 'discovery_cache_size_count': '5'}))
+    client = Client()
+    cache = SharedImageCache(max_bytes=4096)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    first, second = (DiscoveryLearningService._record_for(candidate(i)) for i in (1, 2))
+    old = registry.acquire_catalog(RemoteBookmarkImages(client, (first,)))
+    new = registry.acquire_catalog(RemoteBookmarkImages(client, (first, second)))
+    try:
+        old.get(first.work_id)
+        if retired:
+            old.close()
+        assert client.calls == ['pages', 'regular']
+        ready = []
+        worker = LearningImagePrefetch(prefs, new, on_ready=ready.append)
+        worker.set_queue((first.work_id, second.work_id))
+        assert (await worker.run()).fetched == 1
+        assert ready == [second.work_id]
+        assert new.peek(first.work_id, 0, 'view') is not None
+        assert client.calls == ['pages', 'regular', 'pages', 'regular']
+    finally:
+        old.close()
+        new.close()
+        registry.close()
+        cache.close()
+
+
+@pytest.mark.parametrize('invalidate', ['never', 'setting', 'queue', 'account'])
+async def test_visual_thumbnail_rechecks_admission_after_waiting_for_slot(invalidate):
+    entered = Event()
+    release = Event()
+    settings = {'discovery_cache_limit_mode': 'count', 'discovery_cache_size_count': '5',
+                'visual_preference_thumb_prefetch': '1'}
+    preferences = SimpleNamespace(snapshot=lambda: SimpleNamespace(values=settings.copy()))
+    client = Client()
+    pin = RemoteBookmarkImages(client, (record('first'), record('second')))
+    cache = SharedImageCache(max_bytes=4096)
+    pin.configure_cache(cache)
+    received = []
+    account = '7'
+
+    class Slot:
+        def __enter__(self):
+            entered.set()
+            assert release.wait(5)
+
+        def __exit__(self, *_):
+            pass
+
+    pin._thumb_fetch_slots = Slot()
+    worker = LearningImagePrefetch(preferences, pin, thumbnail_observer=lambda: (
+        (lambda: account == '7', lambda *args: received.append(args))))
+    worker.set_queue(('first', 'second'), thumbnail_candidates=('second',))
+    task = asyncio.create_task(worker.run())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        if invalidate == 'setting':
+            settings['visual_preference_thumb_prefetch'] = '0'
+        elif invalidate == 'queue':
+            worker.set_queue(('first',))
+        elif invalidate == 'account':
+            account = '9'
+        release.set()
+        await asyncio.wait_for(task, 3)
+        assert client.calls.count('thumbnail') == (invalidate == 'never')
+        assert [(work, image.variant) for work, _, image in received] == (
+            [('second', 'thumb_192')] if invalidate == 'never' else [])
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        pin.close()
+        cache.close()
+
+
+async def test_visual_thumbnail_uses_the_live_reader_stop_gate(tmp_path):
+    calls = []
+
+    def transport(request, *_):
+        calls.append(request.full_url)
+        raise HTTPStatusRejected(403)
+
+    gate = ManagedNetworkStopGate(tmp_path / 'stop.sqlite')
+    client = _client(gate, transport)
+    pin = RemoteBookmarkImages(client, (record('first'), record('second')))
+    cache = SharedImageCache(max_bytes=4096)
+    pin.configure_cache(cache)
+    received = []
+    preferences = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={
+        'discovery_cache_limit_mode': 'count', 'discovery_cache_size_count': '5',
+        'visual_preference_thumb_prefetch': '1'}))
+    worker = LearningImagePrefetch(preferences, pin, thumbnail_observer=lambda: (
+        (lambda: True, lambda *args: received.append(args))))
+    worker.set_queue(('first', 'second'), thumbnail_candidates=('first', 'second'))
+    try:
+        assert (await worker.run()).status == 'failed'
+        assert calls == ['https://i.pximg.net/synthetic-thumbnail.png']
+        assert gate.snapshot().status_code == 403
+        assert received == []
+    finally:
+        pin.close()
+        cache.close()
+
+
 @pytest.mark.parametrize('missing', [False, True])
 async def test_real_learning_load_and_prefetch_share_transport_with_observer_off(tmp_path, monkeypatch, missing):
     from pixivvault_nicegui.visual_preference_worker import VisualPreferenceWorker

@@ -65,6 +65,7 @@ class FailedRecordsView:
         self._retry_results = {}
         self._retry_batch_summary = None
         self._retry_state_labels = {}
+        self._visible_row_signature = None
         self._pending_accepts = set()
         self._retry_owner_released = False
         self._failure_snapshot = None
@@ -279,6 +280,13 @@ class FailedRecordsView:
         self.recovery.set_visibility(self._loaded and bool(state.records) and not matched)
         self.clear_search.set_visibility(bool(state.query))
         self.clear_category.set_visibility(state.category != "all")
+        signature = (visible, can_retry, can_remove, tuple(excluded.get(record) for record in visible))
+        if signature != self._visible_row_signature:
+            self._render_rows(visible, can_retry, can_remove, excluded)
+            self._visible_row_signature = signature
+        self._refresh_retry_states()
+
+    def _render_rows(self, visible, can_retry, can_remove, excluded):
         self.rows.clear()
         self._retry_state_labels.clear()
         with self.rows:
@@ -307,7 +315,6 @@ class FailedRecordsView:
                             'data-testid=failed-row-retry-exclusion')
                     self._retry_state_labels[self._retry_key(record)] = ui.label().classes(
                         'pv-failure-meta').props('role=status data-testid=failed-row-retry-state')
-        self._refresh_retry_states()
 
     @staticmethod
     def _retry_key(row):

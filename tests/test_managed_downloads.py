@@ -88,6 +88,33 @@ def test_original_two_pages_and_reuse(tmp_path):
     runner.close()
 
 
+def test_view_reuses_full_receipt_decode_and_checks_fresh_bytes(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_download_catalog import build_managed_library
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+
+    runner, client = create(tmp_path)
+    relative = runner.run(Job(), Context())
+    _, catalog, *_ = build_managed_library(runner)
+    original_load = Image.Image.load
+    decoded = []
+
+    def count_load(image):
+        decoded.append(image.size)
+        return original_load(image)
+
+    monkeypatch.setattr(Image.Image, 'load', count_load)
+    try:
+        assert catalog.get_fresh('123', 0, 'view').data == client.payload
+        assert decoded == []
+        page = runner.root / relative.replace('receipt.json', 'page-1.png')
+        page.write_bytes(client.payload[:-1] + bytes([client.payload[-1] ^ 1]))
+        with pytest.raises((ManagedDownloadError, MediaUnavailable)):
+            catalog.get_fresh('123', 0, 'view')
+    finally:
+        catalog.close()
+        runner.close()
+
+
 def test_work_lock_is_shared_and_serializes_same_work(tmp_path):
     runner, _ = create(tmp_path)
     entered = Event()

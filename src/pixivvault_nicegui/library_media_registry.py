@@ -96,6 +96,9 @@ class PinnedLibraryImages:
     def needs_metadata(self, work_id: str) -> bool:
         return not self.closed and self.registry.needs_metadata(self.token, work_id)
 
+    def cached_artwork(self, work_id: str):
+        return None if self.closed else self.registry.cached_artwork(self.token, work_id)
+
     def prepare_artwork(self, work_id: str):
         if self.closed:
             raise RuntimeError("image snapshot closed")
@@ -439,6 +442,12 @@ class LibraryImageRegistry:
         with self._lock:
             provider = self._provider(self._version(token), work_id)
             retrieve = getattr(provider, "artwork_for", None)
+            return retrieve(work_id) if retrieve is not None else None
+
+    def cached_artwork(self, token: str, work_id: str):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id)
+            retrieve = getattr(provider, 'cached_artwork', None)
             return retrieve(work_id) if retrieve is not None else None
 
     def prepare_artwork(self, token: str, work_id: str):
