@@ -8,7 +8,7 @@ unblock workflow require a separate owner-reviewed implementation.
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +17,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from threading import RLock
+from threading import Condition, RLock, local
+from time import sleep
 from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
@@ -36,6 +37,10 @@ _GATE_SCHEMA = (
 )
 _THREAD_LOCK = RLock()
 _THREAD_LOCK_TIMEOUT_SECONDS = 0.5
+_STOP_TURN = Condition()
+_STOP_TURN_LOCAL = local()
+_SERIAL_STOP_ENTRIES = 0
+_DISPLAY_STOP_ACTIVE = False
 _RESOURCE_AUTHORITY = ContextVar('gate_resource_authority', default=None)
 
 
@@ -154,6 +159,66 @@ def _set_stop_byte_lock(stream, *, lock):
         except OSError:
             record_gate_refusal()
             raise
+
+
+def _set_cdn_turn_byte(stream, offset, *, lock, shared=False):
+    """Use Windows byte ranges beyond the sentinel without changing the file."""
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    position = ctypes.byref(_Overlapped(offset=offset))
+    if lock:
+        if _lock_file(handle, 1 if shared else 3, 0, 1, 0, position):
+            return True
+        error = ctypes.WinError(ctypes.get_last_error())
+        if _byte_lock_contended(error):
+            return False
+    else:
+        if _unlock_file(handle, 0, 1, 0, position):
+            return True
+        error = ctypes.WinError(ctypes.get_last_error())
+    record_gate_refusal()
+    raise error
+
+
+@contextmanager
+def _stop_file_turn(stream, *, wait_for_cdn=True):
+    """Prefer queued serial opens over the next Windows display batch."""
+    if os.name != 'nt' or not wait_for_cdn:
+        yield False
+        return
+    # Neither range intersects the original sentinel or a buffered read of it.
+    active, priority = 1 << 30, (1 << 30) + 1
+    display = getattr(_STOP_TURN_LOCAL, 'kind', None) == 'display'
+    waited = False
+    while True:
+        if _set_cdn_turn_byte(stream, priority, lock=True, shared=not display):
+            with _gate_cleanup(lambda: _set_cdn_turn_byte(stream, priority, lock=False),
+                               'managed gate turn unlock failed', recheckable=False):
+                if not display:
+                    while not _set_cdn_turn_byte(stream, active, lock=True, shared=True):
+                        waited = True
+                        sleep(.01)
+                    with _gate_cleanup(lambda: _set_cdn_turn_byte(stream, active, lock=False),
+                                       'managed gate admission unlock failed', recheckable=False):
+                        yield waited
+                    return
+                if _set_cdn_turn_byte(stream, active, lock=True):
+                    # The checked handle close drops the marker after durable
+                    # intent cleanup, including on process exit.
+                    yield waited
+                    return
+                # Let a serial contender register while this display batch waits.
+        waited = True
+        sleep(.01)
+
+
+def _acquire_stop_byte_after_turn(stream, waited):
+    if waited:
+        # A peer that queued during the same display batch may already be
+        # completing a serial GET. Retain priority so a new batch cannot cut in.
+        while not _set_cdn_turn_byte(stream, 0, lock=True):
+            sleep(.01)
+    else:
+        _set_stop_byte_lock(stream, lock=True)
 
 
 class ManagedNetworkStopped(PixivReadError):
@@ -304,18 +369,65 @@ def _byte_lock_contended(error: OSError) -> bool:
 
 
 @contextmanager
-def _bounded_thread_lock():
+def _serial_stop_turn():
+    """Queue before taking any gate lock that a display batch might hold."""
+    global _SERIAL_STOP_ENTRIES
+    if getattr(_STOP_TURN_LOCAL, 'kind', None) is not None:
+        yield
+        return
+    with _STOP_TURN:
+        _SERIAL_STOP_ENTRIES += 1
+    try:
+        with _STOP_TURN:
+            waited = _DISPLAY_STOP_ACTIVE
+            _STOP_TURN.wait_for(lambda: not _DISPLAY_STOP_ACTIVE)
+        _STOP_TURN_LOCAL.kind = 'drained' if waited else 'serial'
+        yield
+    finally:
+        _STOP_TURN_LOCAL.kind = None
+        with _STOP_TURN:
+            _SERIAL_STOP_ENTRIES -= 1
+            _STOP_TURN.notify_all()
+
+
+def _serial_stop_pending():
+    with _STOP_TURN:
+        return _SERIAL_STOP_ENTRIES != 0
+
+
+@contextmanager
+def _display_stop_turn():
+    global _DISPLAY_STOP_ACTIVE
+    with _STOP_TURN:
+        _STOP_TURN.wait_for(lambda: not (_DISPLAY_STOP_ACTIVE or _SERIAL_STOP_ENTRIES))
+        _DISPLAY_STOP_ACTIVE = True
+    _STOP_TURN_LOCAL.kind = 'display'
+    try:
+        yield
+    finally:
+        _STOP_TURN_LOCAL.kind = None
+        with _STOP_TURN:
+            _DISPLAY_STOP_ACTIVE = False
+            _STOP_TURN.notify_all()
+
+
+@contextmanager
+def _bounded_thread_lock(*, wait_for_cdn=True):
     """Fail closed rather than freezing a job/control lock behind a slow GET.
 
     A fatal HTTP result remains serialized and durable before a later request
     can enter. Temporary contention never clears or changes the stored latch.
     """
-    with pending_refusal_check():
-        acquired = _THREAD_LOCK.acquire(timeout=_THREAD_LOCK_TIMEOUT_SECONDS)
-        if not acquired:
-            raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
-    with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
-        yield
+    with _serial_stop_turn() if wait_for_cdn else nullcontext():
+        with pending_refusal_check():
+            # Every operation already waiting on this batch gets its serial
+            # turn. Keep the existing refusal bound for ordinary contention.
+            drained = wait_for_cdn and getattr(_STOP_TURN_LOCAL, 'kind', None) == 'drained'
+            timeout = -1 if drained else _THREAD_LOCK_TIMEOUT_SECONDS
+            if not _THREAD_LOCK.acquire(timeout=timeout):
+                raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
+        with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
+            yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -464,8 +576,8 @@ class ManagedNetworkStopGate:
             self._acquisition_sql = _ACQUISITION_SQL_PROOFS.setdefault(physical_gate, self._acquisition_sql)
 
     @contextmanager
-    def _exclusive(self, *, initializing: bool = False):
-        with gate_refusal_scope(self), _bounded_thread_lock(), ExitStack() as cleanup:
+    def _exclusive(self, *, initializing: bool = False, wait_for_cdn: bool = True):
+        with gate_refusal_scope(self), _bounded_thread_lock(wait_for_cdn=wait_for_cdn), ExitStack() as cleanup:
             with pending_refusal_check():
                 _reject_links(self.path)
                 _reject_links(self.lock_path)
@@ -497,20 +609,21 @@ class ManagedNetworkStopGate:
                         lock_file.flush()
                         os.fsync(lock_file.fileno())
                     lock_file.seek(0)
-                    try:
-                        _set_stop_byte_lock(lock_file, lock=True)
-                    except OSError as error:
-                        record_gate_refusal()
-                        if _byte_lock_contended(error):
-                            raise ManagedNetworkGateBusy("managed gate lock busy") from None
-                        raise
+                    with _stop_file_turn(lock_file, wait_for_cdn=wait_for_cdn) as waited:
+                        try:
+                            _acquire_stop_byte_after_turn(lock_file, waited)
+                        except OSError as error:
+                            record_gate_refusal()
+                            if _byte_lock_contended(error):
+                                raise ManagedNetworkGateBusy("managed gate lock busy") from None
+                            raise
+                        cleanup.enter_context(_gate_cleanup(
+                            lambda: _set_stop_byte_lock(lock_file, lock=False), 'managed gate unlock failed',
+                            recheckable=False,
+                        ))
                 except (OSError, ValueError):
                     record_gate_refusal()
                     raise ManagedNetworkGateStorageError("managed gate lock unavailable") from None
-                cleanup.enter_context(_gate_cleanup(
-                    lambda: _set_stop_byte_lock(lock_file, lock=False), 'managed gate unlock failed',
-                    recheckable=False,
-                ))
                 with _gate_storage_io("managed gate lock unavailable"):
                     _verify_open_stop_lock(self.lock_path, lock_file, self._lock_identity)
             yield

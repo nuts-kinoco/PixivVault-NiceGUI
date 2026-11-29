@@ -10,7 +10,7 @@ root. No secrets, URLs, account IDs or Cookie contents are written here.
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 import ctypes
 from ctypes import wintypes
@@ -501,13 +501,13 @@ class ManagedUserNetworkStopScope:
     def preview_uncertain_get_recovery(self):
         # An active GET holds this same cross-process lock: it cannot be
         # mistaken for an abandoned intent, even by a second app instance.
-        with self.gate._exclusive():
+        with self.gate._exclusive(wait_for_cdn=False):
             return self._recovery_plan_locked()
 
     def recover_uncertain_get(self, plan, *, confirmed=False):
         if type(plan) is not SharedGetRecoveryPlan or confirmed is not True:
             raise ValueError('explicit shared GET recovery confirmation required')
-        with self.gate._exclusive():
+        with self.gate._exclusive(wait_for_cdn=False):
             if self._recovery_plan_locked() != plan:
                 raise ManagedNetworkGateStorageError('shared GET recovery preview changed')
             self._check_owner()
@@ -563,8 +563,9 @@ class _SealedOwnerTransport(_GatedReadTransport):
         self.transport._require_generation(local_revision, shared_revision)
 
     def __call__(self, request, timeout, limit, deadline):
-        turn = self.cdn.serial_turn(deadline) if self.cdn is not None else nullcontext()
-        with turn, self._admission_owner_checks():
+        from .managed_network_stop_gate import _serial_stop_turn
+
+        with _serial_stop_turn(), self._admission_owner_checks():
             return self.transport(request, timeout, limit, deadline)
 
 

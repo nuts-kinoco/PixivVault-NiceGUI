@@ -994,14 +994,17 @@ class LivePixivReadClient:
             raise DestinationRejected()
         if kind in ("image", "ugoira_zip") and request.has_header("Cookie"):
             raise DestinationRejected()
-        per_request_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
+        transport = self._transport if display_transport is None else display_transport
+        # Managed serial admission can drain a live display batch first. The
+        # owned wire starts its per-request clock after the gate is acquired.
+        managed_serial = display_transport is None and getattr(transport, '_notice_gates', None) is not None
+        per_request_deadline = deadline if managed_serial else min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         timeout = max(0.001, min(MAX_REQUEST_SECONDS, per_request_deadline - time.monotonic()))
         from .ugoira_archive import MAX_ARCHIVE_BYTES
         limit = (MAX_ARCHIVE_BYTES if kind == "ugoira_zip" else IMAGE_LIMIT if kind == "image" else
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
         request_send_checkpoint()
         try:
-            transport = self._transport if display_transport is None else display_transport
             response = transport(request, timeout, limit, per_request_deadline)
         except PixivReadError:
             raise
