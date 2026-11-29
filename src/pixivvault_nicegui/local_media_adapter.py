@@ -770,9 +770,16 @@ class ReadonlyLocalMediaCatalog:
                 # Serve verified browser-safe source bytes directly (BMP is
                 # losslessly converted to PNG) without destructive downscaling
                 # or expensive PNG re-encoding.
-                from .image_original import verified_original_blob
+                from .image_original import verified_original_blob, verified_view_blob
                 try:
-                    blob = verified_original_blob(data, max_pixels=_MAX_PIXELS)
+                    if variant == 'view':
+                        with _DECODE_SLOTS:
+                            with self._lock:
+                                if self._closed or generation != self._generation:
+                                    raise MediaUnavailable("obsolete image request")
+                            blob = verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS)
+                    else:
+                        blob = verified_original_blob(data, max_pixels=_MAX_PIXELS)
                 except ValueError as exc:
                     if "dimension" in str(exc):
                         raise MediaUnavailable("image dimension limit") from exc

@@ -1,4 +1,4 @@
-"""Validate an explicitly requested original frame without resampling pixels.
+"""Validate viewer and original frames without resampling pixels.
 
 All callers must already have validated their own work/page identity, source
 permissions and filesystem/URL boundaries. This is a bounded image validator,
@@ -37,9 +37,17 @@ def verified_original_blob(
     return _verified_blob(data, expected_size, known_sha256, max_pixels, INPUT_FORMATS, decode=False)
 
 
-def verified_remote_view_blob(data: bytes) -> ImageBlob:
-    """Decode one browser-supported remote frame before serving its original bytes."""
-    return _verified_blob(data, None, None, MAX_ORIGINAL_PIXELS, tuple(MIME_TYPES), decode=True)
+def verified_view_blob(
+    data: bytes,
+    *,
+    allow_bmp: bool = False,
+    expected_size=None,
+    known_sha256: str | None = None,
+    max_pixels: int = MAX_ORIGINAL_PIXELS,
+) -> ImageBlob:
+    """Decode a normal viewer frame before serving its original encoded bytes."""
+    formats = INPUT_FORMATS if allow_bmp else tuple(MIME_TYPES)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=True)
 
 
 def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):

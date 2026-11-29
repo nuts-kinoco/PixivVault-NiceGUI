@@ -157,8 +157,7 @@ def test_local_view_serves_verified_jpeg_and_converts_bmp(tmp_path):
         cat.close()
 
 
-def test_managed_view_serves_verified_jpeg_without_png_reencode():
-    raw_jpg = _make_jpeg(2000, 1500)
+def _managed_catalog(raw_jpg, width, height):
     digest = hashlib.sha256(raw_jpg).hexdigest()
 
     class Writer:
@@ -170,7 +169,7 @@ def test_managed_view_serves_verified_jpeg_without_png_reencode():
                 "saved_at": "2026-10-01T00:00:00+00:00", "illustration_type": 0, "x_restrict": 0,
                 "page_count": 1, "files": [{
                     "name": "page-1.jpg", "bytes": len(raw_jpg),
-                    "sha256": digest, "format": "jpeg", "width": 2000, "height": 1500,
+                    "sha256": digest, "format": "jpeg", "width": width, "height": height,
                 }],
             }
             self.rows = [("outputs/work-1-" + "1".zfill(32) + "/receipt.json", rec,
@@ -180,7 +179,13 @@ def test_managed_view_serves_verified_jpeg_without_png_reencode():
             return raw_jpg
 
     writer = Writer()
-    cat = ManagedDownloadCatalog(writer, writer.rows)
+    return ManagedDownloadCatalog(writer, writer.rows)
+
+
+def test_managed_view_serves_verified_jpeg_without_png_reencode():
+    raw_jpg = _make_jpeg(2000, 1500)
+    digest = hashlib.sha256(raw_jpg).hexdigest()
+    cat = _managed_catalog(raw_jpg, 2000, 1500)
     try:
         blob = cat.get("1", 0, "view")
         assert blob.media_type == "image/jpeg"

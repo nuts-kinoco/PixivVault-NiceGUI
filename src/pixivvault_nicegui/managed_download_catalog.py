@@ -226,15 +226,17 @@ class ManagedDownloadCatalog:
         if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
             raise MediaUnavailable("saved image has changed")
         if variant in ('view', 'original'):
-            # The managed receipt already pins the exact verified bytes and SHA-256.
-            # Validate dimensions/format/structure and serve directly without PNG re-encoding.
-            from .image_original import verified_original_blob
+            # Keep the managed receipt's exact size, format and SHA-256 checks.
+            from .image_original import verified_original_blob, verified_view_blob
+            expected_size = (entry['width'], entry['height'])
             try:
-                blob = verified_original_blob(
-                    raw,
-                    expected_size=(entry['width'], entry['height']),
-                    known_sha256=entry['sha256'],
-                )
+                if variant == 'view':
+                    with _DECODE:
+                        with self._lock:
+                            self._check(receipt['work_id'], page_no, variant)
+                        blob = verified_view_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
+                else:
+                    blob = verified_original_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
                 suffix = str(entry['format']).lower()
                 expected_mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                                  'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}.get(suffix)

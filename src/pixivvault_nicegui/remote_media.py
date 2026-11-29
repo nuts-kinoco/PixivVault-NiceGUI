@@ -366,11 +366,11 @@ class RemoteBookmarkImages:
                 png = out.getvalue()
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
             else:
-                from .image_original import verified_remote_view_blob
+                from .image_original import verified_view_blob
                 with self._decode_slots:
                     with self._lock:
                         self._record(work_id, page_no, variant)
-                    blob = verified_remote_view_blob(data)
+                    blob = verified_view_blob(data)
         except Exception as error:
             # HTTP exception strings and Pillow messages may contain external data.
             if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
