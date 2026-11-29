@@ -1820,7 +1820,7 @@ class LearningView:
         await self._bookmark_current(payload)
 
     async def _bookmark_current(self, payload):
-        from .pixiv_action_request import PixivActionRequest
+        from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message
 
         item = self.state.current_artwork
         actions = getattr(self.services, 'pixiv_actions', None)
@@ -1883,7 +1883,8 @@ class LearningView:
                 if outcome.status == 'indeterminate':
                     self._bookmark_uncertain[key] = intent
                     if not cancelled():
-                        self.status.set_text('ブックマークの結果を確認できません。もう一度押すと状態を確認します。')
+                        self.status.set_text(pixiv_action_failure_message(
+                            outcome, 'ブックマークの結果を確認できません。もう一度押すと状態を確認します。'))
                     return False
             desired = intent.action == 'bookmark_add'
             if outcome.status in ('confirmed', 'already', 'observed') and outcome.remote_state is desired:
@@ -1908,7 +1909,7 @@ class LearningView:
                     self._bookmark_confirmed.discard(key)
                     self._bookmark_new.discard(key)
             if not cancelled():
-                self.status.set_text('pixivのブックマーク切替に失敗しました')
+                self.status.set_text(pixiv_action_failure_message(outcome, 'pixivのブックマーク切替に失敗しました'))
                 self.toast.show_gave_up('pixivのブックマーク切替に失敗しました', 'もう一度♥を押すとやり直せます', heavy=False)
             return False
         except asyncio.CancelledError:
@@ -1926,9 +1927,9 @@ class LearningView:
                         self._bookmark_confirmed.discard(key)
                         self._bookmark_new.discard(key)
             raise
-        except Exception:
+        except Exception as error:
             if not cancelled():
-                self.status.set_text('pixivのブックマーク切替に失敗しました')
+                self.status.set_text(pixiv_action_failure_message(error, 'pixivのブックマーク切替に失敗しました'))
                 self.toast.show_gave_up('pixivのブックマーク切替に失敗しました', 'もう一度♥を押すとやり直せます', heavy=False)
             return False
         finally:

@@ -23,11 +23,11 @@ import time
 from .account_scope import AccountScope
 from .bookmark_write_evidence import positive_id
 from .pixiv_read_client import (
-    LivePixivReadClient, MAX_FOLLOWED_AUTHORS, ReadDeadlineExceeded, read_deadline_scope,
+    InvalidPayload, LivePixivReadClient, MAX_FOLLOWED_AUTHORS, ReadDeadlineExceeded, read_deadline_scope,
 )
 from .pixiv_write_client import (
     PixivWriteClient, WriteIntent, WriteResult, WriteBusy, WriteOperationConflict,
-    _validate as _validate_write_intent,
+    _validate as _validate_write_intent, pixiv_failure_reason,
 )
 from .request_policy import request_scope
 
@@ -38,7 +38,8 @@ DEFAULT_CLOSE_SECONDS = MAX_ACTION_SECONDS + 15.0
 
 class ActionError(RuntimeError):
     code = 'pixiv_action_failed'
-    def __init__(self):
+    def __init__(self, code=None):
+        self.code = code or self.code
         super().__init__(self.code)
 
 
@@ -452,7 +453,7 @@ class PixivActions:
             if (type(body) is not dict or positive_id(body.get('id')) != intent.target_id
                     or positive_id(body.get('userId')) != intent.author_id
                     or 'bookmarkData' not in body):
-                raise ActionError()
+                raise InvalidPayload()
             bookmark = body['bookmarkData']
             if bookmark is None:
                 observation = _Observation(False)
@@ -461,7 +462,7 @@ class PixivActions:
                 private = bookmark.get('private')
                 observation = _Observation(True, int(private) if type(private) is bool else None)
             else:
-                raise ActionError()
+                raise InvalidPayload()
         self._identity(control, intent.account_id)
         control.observation = observation
         return observation
@@ -592,8 +593,18 @@ class PixivActions:
             warning = self._local_follow(intent, final, author_name, control)
             return ActionOutcome(intent, 'confirmed', desired, 'write_confirmed', result, warning)
         if result.status == 'rejected':
-            return ActionOutcome(intent, 'rejected', observed.present, 'write_rejected', result)
-        return ActionOutcome(intent, 'indeterminate', None, 'unknown_outcome', result)
+            return ActionOutcome(intent, 'rejected', observed.present, result.reason, result)
+        if result.reason == 'missing_or_ambiguous_bookmark_id':
+            try:
+                after = self._observe(intent, control)
+                self._checkpoint(control)
+                if (after.present and after.restrict == intent.restrict
+                        and self._writer._reconcile_observed(*key, read_state=lambda *_: True)):
+                    return ActionOutcome(intent, 'observed', True, 'post_state_verified', result)
+            except Exception:
+                # The original POST remains uncertain if the bounded GET fails.
+                pass
+        return ActionOutcome(intent, 'indeterminate', None, result.reason, result)
 
     def _reconcile(self, intent, author_name, control):
         key = _intent_key(intent)
@@ -667,7 +678,7 @@ class PixivActions:
                 if mode == 'verify':
                     if isinstance(error, ActionError):
                         raise error from None
-                    raise ActionError() from None
+                    raise ActionError(pixiv_failure_reason(error, 'pixiv_action_failed')) from None
                 if isinstance(error, ActionCancelled) and not control.dispatched:
                     status = 'cancelled'
                 elif (mode == 'reconcile' or control.dispatched
@@ -675,8 +686,8 @@ class PixivActions:
                     status = 'indeterminate'
                 else:
                     status = 'rejected'
-                reason = error.code if isinstance(error, ActionError) else (
-                    'unknown_outcome' if status == 'indeterminate' else 'preflight_failed')
+                reason = error.code if isinstance(error, ActionError) else pixiv_failure_reason(
+                    error, 'unknown_outcome' if status == 'indeterminate' else 'preflight_failed')
                 observed = control.observation
                 state = (observed.present if observed is not None
                          and status not in ('indeterminate',) and mode != 'reconcile' else None)
