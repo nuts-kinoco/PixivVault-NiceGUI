@@ -156,16 +156,7 @@ class ViewerController:
             return
         self.viewer.set_metadata(art, state.selected_page)
         self._sync_work_navigation()
-        provider = getattr(self, '_image_provider', self.services.images)
-        remote_ids = getattr(provider, 'remote_ids', None)
-        can_external = getattr(provider, 'can_open_external', None)
-        if remote_ids is not None:
-            initial_saved = art.work_id not in remote_ids
-        elif callable(can_external) and getattr(provider, 'token', None) is not None:
-            initial_saved = bool(can_external(art.work_id))
-        else:
-            initial_saved = False
-        self._set_page_saved(initial_saved)
+        self._set_page_saved(None)
         from ..viewer_metadata import pixiv_url
         self.viewer.author_button.set_enabled(self._viewer_reader() is not None and pixiv_url(art.author_id,author=True) is not None)
         self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
@@ -512,16 +503,26 @@ class ViewerController:
                     and self._viewer_state is state and state.viewer_open and not state.closed
                     and not getattr(self.services, 'closing', False))
 
+        provider = getattr(self, '_image_provider', self.services.images)
+
         async def resolve():
-            from ..viewer_folders import viewer_work_folder
+            from ..viewer_folders import viewer_work_storage
+            if not current():
+                return
             try:
-                folder = await asyncio.to_thread(viewer_work_folder, self.services, art, page_no)
+                # A remote viewer uses original Pixiv page numbers. A local
+                # pin may instead present a compact list of saved source pages.
+                can_external = getattr(provider, 'can_open_external', None)
+                source_order = (getattr(provider, 'token', None) is not None
+                                and callable(can_external) and not can_external(art.work_id))
+                saved, folder = await asyncio.to_thread(
+                    viewer_work_storage, self.services, art, page_no, source_order=source_order)
             except Exception:
                 return
             if current():
-                self._set_page_saved(folder is not None)
+                self._set_page_saved(saved)
                 if folder is not None and can_open_desktop and getattr(self.services, 'desktop', None) is desktop:
-                    self._folder_target = (folder, art, page_no, desktop, current)
+                    self._folder_target = (folder, art, page_no, source_order, desktop, current)
                     self.viewer.context_items['folder'].enable()
 
         try:
@@ -572,7 +573,7 @@ class ViewerController:
         generation = self._request_serial
         if event.args != str(generation) or self._folder_target is None:
             return
-        folder, art, page_no, desktop, current = self._folder_target
+        folder, art, page_no, source_order, desktop, current = self._folder_target
 
         def current_request():
             return current() and generation == self._request_serial
@@ -580,7 +581,7 @@ class ViewerController:
         def open_folder():
             if not current_request():
                 return
-            if viewer_work_folder(self.services, art, page_no) != folder:
+            if viewer_work_folder(self.services, art, page_no, source_order=source_order) != folder:
                 raise ValueError('saved folder changed')
             if current_request():
                 desktop.open_saved(folder)

@@ -243,3 +243,51 @@ async def test_history_navigation_cannot_reopen_after_escape():
         release.set()
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_label_checks_exact_page_and_keeps_work_folder(tmp_path, monkeypatch):
+    from pixivvault_nicegui.ui.gallery import GalleryView
+
+    services = ApplicationServices(count=4)
+    art = next(art for art in services.artworks if art.page_count >= 2)
+    folder = tmp_path / 'saved'
+    folder.mkdir()
+    first = folder / 'page1.jpg'
+    first.touch()
+    checked = []
+
+    def external_target(work_id, page):
+        checked.append((work_id, page))
+        if page != 0:
+            raise MediaMissing('test page missing')
+        return first
+
+    pin = SimpleNamespace(can_open_external=lambda wid: True, external_target=external_target,
+                          close=lambda: None)
+    monkeypatch.setattr(services, 'acquire_library_images', lambda: pin)
+    monkeypatch.setattr(services, 'managed_downloads', SimpleNamespace(root=tmp_path))
+    client = Client(ui.page('/_audit_saved_page'))
+    try:
+        with client:
+            view = GalleryView(services)
+            complete = asyncio.Event()
+            set_saved = view._set_page_saved
+
+            def observe(saved):
+                set_saved(saved)
+                if checked:
+                    complete.set()
+
+            view._set_page_saved = observe
+            view.open(art.work_id, 1)
+            await asyncio.wait_for(complete.wait(), timeout=3)
+            assert view._page_saved is False
+            from pixivvault_nicegui.viewer_folders import viewer_work_folder
+
+            assert viewer_work_folder(services, art, 1) == folder
+            view.close()
+    finally:
+        client.delete()
+        monkeypatch.setattr(services, 'managed_downloads', None)
+        services.close()
