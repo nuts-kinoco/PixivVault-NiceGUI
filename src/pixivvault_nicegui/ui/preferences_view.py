@@ -426,7 +426,7 @@ class PreferencesView:
                             self._refresh_similarity_status()
                             self._similarity_timer=ui.timer(1.0, self._refresh_similarity_status)
                         if spec.key == 'visual_preference_thumb_prefetch':
-                            ui.label('追加取得はまだ利用できません。現在の解析に使うのは取得済みの画像です。').classes('pv-field-hint')
+                            ui.label('解析中に、まだ表示していない候補のサムネイルを追加取得します。').classes('pv-field-hint')
                         if spec.key == 'pixiv_actions_enabled':
                             notice=('変更は保存直後から適用されます。Cookieの参照先が必要です。'
                                     if spec.key in self.enabled_keys else self.reasons[spec.key])

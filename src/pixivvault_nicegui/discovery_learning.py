@@ -167,6 +167,17 @@ class DiscoveryLearningService(LearningService):
 
         return captured
 
+    def prefetch_thumbnail_observer(self):
+        observer = self.shadow_observer
+        if observer is None or not observer.can_analyze_prefetch_thumbnail():
+            return None
+
+        def current():
+            return (self.shadow_observer is observer
+                    and observer.can_analyze_prefetch_thumbnail())
+
+        return current, observer.submit_prefetch_thumbnail
+
     def shadow_exposure(self, session_id, token, artworks, index, frames, pin):
         observer = self.shadow_observer
         if (observer is None or not 0 <= index < len(artworks)

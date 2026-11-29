@@ -1526,11 +1526,13 @@ class LearningView:
             from ..learning_prefetch import LearningImagePrefetch
             self._stop_prefetch(close=True)
             self._prefetch=LearningImagePrefetch(preferences,pin,on_ready=lambda wid:self._prefetch_ready(wid,pin),
-                image_observer=getattr(self.discovery, 'prefetch_shadow_observer', None))
+                image_observer=getattr(self.discovery, 'prefetch_shadow_observer', None),
+                thumbnail_observer=getattr(self.discovery, 'prefetch_thumbnail_observer', None))
             self._prefetch_pin=pin
         try:self._prefetch.configure()
         except Exception:return
-        self._prefetch.set_queue(item.work_id for item in self.state.artworks[self.state.index:])
+        pending = tuple(item.work_id for item in self.state.artworks[self.state.index:])
+        self._prefetch.set_queue(pending, thumbnail_candidates=pending[1:])
         if self._prefetch_task is None or self._prefetch_task.done():
             worker=self._prefetch
             async def run_prefetch():

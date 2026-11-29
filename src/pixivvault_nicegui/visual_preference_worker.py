@@ -371,7 +371,16 @@ class VisualPreferenceWorker:
         self._record_event('exposure', lambda _: dict(snapshot(), image_available=True,
                            image_variant=_VARIANTS.get(actual_variant)))
 
-    def submit_image(self, work_id, page, image):
+    def can_analyze_prefetch_thumbnail(self):
+        with self._condition:
+            return self._phase == 'running' and self.scope_is_current()
+
+    def submit_prefetch_thumbnail(self, work_id, page, image):
+        if image.variant != 'thumb_192':
+            return False
+        return self.submit_image(work_id, page, image, analysis_thumbnail=True)
+
+    def submit_image(self, work_id, page, image, *, analysis_thumbnail=False):
         """Capture the delivered bytes, using the returned variant as lineage."""
         variant = _VARIANTS.get(image.variant)
         data = image.data
@@ -390,7 +399,10 @@ class VisualPreferenceWorker:
             self._observed.move_to_end((work_id, page))
             if len(self._observed) > _MAX_OBSERVED_WORKS:
                 self._observed.popitem(last=False)
-            if variant != 'view' or (self._phase != 'running' and not (
+            if analysis_thumbnail:
+                if variant != 'thumb' or self._phase != 'running':
+                    return False
+            elif variant != 'view' or (self._phase != 'running' and not (
                     self._scope_current is not None and self._phase == 'disabled' and self._model_path is not None)):
                 return False
             if self._phase == 'running' and self._gpu_released():

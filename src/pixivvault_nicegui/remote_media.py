@@ -15,6 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
 from .pixiv_read_client import HTTPStatusRejected
+from .request_policy import request_checkpoint
 
 
 _CURRENT_GENERATION = object()
@@ -348,6 +349,7 @@ class RemoteBookmarkImages:
                         self._cache.move_to_end(key)
                         return self._cache[key]
                 self._before_image_fetch()
+                request_checkpoint()
                 data = self.client.get_image_bytes(thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
