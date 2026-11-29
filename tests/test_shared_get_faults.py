@@ -13,6 +13,7 @@ from threading import Event
 
 import pytest
 
+from pixivvault_nicegui import owned_https
 from d6_api_tls_fixture import write_cookie
 from stage5_generated_shared_owner import generated_shared_scope
 from test_external_vault import profile
@@ -66,6 +67,8 @@ def fake_wire(patch, reply, *, before_headers=None, before_body=None):
     patch.setattr(socket, 'getaddrinfo', lambda *_: [(2, 1, 6, '', ('fixture.invalid', 443))])
     patch.setattr(socket, 'socket', lambda *_: Socket(state))
     patch.setattr(ssl, 'create_default_context', TLS)
+    # The owned route can already have a cached context from an earlier test.
+    patch.setattr(owned_https, '_default_context', lambda _epoch: TLS())
     return state
 
 

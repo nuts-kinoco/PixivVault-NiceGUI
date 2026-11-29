@@ -551,15 +551,14 @@ def register_pages(learning_sandbox: Path | None = None,
     from pixivvault_nicegui.ui.shell import build_demo_page
     from pixivvault_nicegui.media_routes import register_media_routes
     from pixivvault_nicegui.services import get_services
+    services_app = app
     if _runtime_startups is None:
-        service_factory = get_services
         add_startup = app.on_startup
     else:
-        from .services import ApplicationServices
-
-        def service_factory(_app, **settings):
-            return ApplicationServices(**settings)
-
+        from types import SimpleNamespace
+        # Use the same constructor and ownership checks. Publish the new
+        # application state only after the profile is ready to switch.
+        services_app = SimpleNamespace(state=SimpleNamespace())
         add_startup = _runtime_startups.append
 
     from .similarity_configuration import validate_similarity_configuration
@@ -728,7 +727,7 @@ def register_pages(learning_sandbox: Path | None = None,
             and managed_network_stop_scope is not None
             and getattr(native_profile, 'cookie_store_factory', None) is not None else None))
     try:
-        services = service_factory(app, learning_sandbox=learning_sandbox,
+        services = get_services(services_app, learning_sandbox=learning_sandbox,
             library_readonly_db=library_readonly_db, library_image_root=library_image_root,
             live_client=live_client, download_sandbox=download_sandbox,
             pixiv_download_root=pixiv_download_root,
