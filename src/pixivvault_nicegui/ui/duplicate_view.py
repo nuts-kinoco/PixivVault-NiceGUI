@@ -33,6 +33,7 @@ class DuplicateView:
         self.thumb_size='medium';self.thumbnails=[]
         self.group_move_buttons={};self._confirmation=None;self._last_result=None
         self.group_low_buttons={}
+        self.selection_boxes={};self._updating_selection_boxes=False
         self._confirm_opener=None;self._restore_opener=None
         self._pending_quarantines=set()
         self._open_trash_callback=open_trash
@@ -641,7 +642,7 @@ class DuplicateView:
         self.selection_revision+=1;revision=self.selection_revision
         groups=visible_groups(self.scan_result,self.query) if self.scan_result is not None else ()
         self.selections={g.group_id:self.selections.get(g.group_id,set()) for g in groups}
-        self.rows.clear();self.thumbnails=[];self.group_move_buttons={};self.group_low_buttons={}
+        self.rows.clear();self.thumbnails=[];self.group_move_buttons={};self.group_low_buttons={};self.selection_boxes={}
         with self.rows:
             if not groups:
                 if self.scan_result is None:
@@ -672,6 +673,7 @@ class DuplicateView:
                                     cb=ui.checkbox(value=item.key in self.selections[group.group_id]).classes('pv-dedup-candidate pv-hit28').props(
                                         f'dense size=xs aria-label=隔離候補 data-testid=duplicate-select-{group.author_id}-{item.work_id}-{item.page}')
                                     cb.tooltip('隔離候補')
+                                    self.selection_boxes[(group.group_id,item.key)]=cb
                                     cb.on_value_change(lambda e,gid=group.group_id,key=item.key,revision=revision:self.toggle(gid,key,e.value,revision))
                                     title=ui.label(filename).classes('pv-card-title')
                                     title.props['title'] = filename
@@ -726,6 +728,7 @@ class DuplicateView:
             if not self.closed:self.notice.set_text('復旧を確認できません。退避を保持しています。保存先の状態を確認してください。')
         finally:self.busy=False;self.sync()
     def toggle(self,gid,key,value,revision):
+        if self._updating_selection_boxes:return
         if self.closed or not self.active or self.busy or revision!=self.selection_revision or self.scan_result is None:return
         changed={g:set(v) for g,v in self.selections.items()};chosen=changed.setdefault(gid,set())
         chosen.add(key) if value else chosen.discard(key)
@@ -734,12 +737,21 @@ class DuplicateView:
         self.selections=changed;self.update_summary()
     def select_low(self):
         if self.closed or not self.active or self.busy or self.scan_result is None:return
-        self.selections={g.group_id:set(low_quality_keys(g)) for g in visible_groups(self.scan_result,self.query)};self.render()
+        self.selections={g.group_id:set(low_quality_keys(g)) for g in visible_groups(self.scan_result,self.query)}
+        self._refresh_selection_boxes()
     def select_group_low(self,gid,revision):
         if self.closed or not self.active or self.busy or revision!=self.selection_revision or self.scan_result is None:return
         group=next((g for g in visible_groups(self.scan_result,self.query) if g.group_id==gid),None)
         if group is None:return
-        self.selections[gid]=set(low_quality_keys(group));self.render()
+        self.selections[gid]=set(low_quality_keys(group));self._refresh_selection_boxes()
+    def _refresh_selection_boxes(self):
+        self._updating_selection_boxes=True
+        try:
+            for (gid,key),box in self.selection_boxes.items():
+                box.set_value(key in self.selections.get(gid,()))
+        finally:
+            self._updating_selection_boxes=False
+        self.update_summary()
     async def plan(self):
         if self.closed or not self.active or self.busy or self.scan_result is None:return
         self.busy=True;generation=self.generation;revision=self.selection_revision;self.sync()

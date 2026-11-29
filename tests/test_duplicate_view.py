@@ -55,6 +55,28 @@ async def loaded(view):
 
 
 @pytest.mark.asyncio
+async def test_low_selection_updates_existing_checkboxes_without_rebuilding_groups():
+    source = StubSource()
+    client = Client(ui.page('/_duplicate_incremental_low'))
+    try:
+        with client:
+            view = DuplicateView(source)
+            view.set_active(True)
+            await view.scan()
+            view.set_mode('near')
+            before = [node.id for node in view.rows.descendants()]
+            view.select_group_low(source.near.groups[0].group_id, view.selection_revision)
+            assert [node.id for node in view.rows.descendants()] == before
+            view.select_low()
+            assert [node.id for node in view.rows.descendants()] == before
+            boxes = [node for node in view.rows.descendants() if isinstance(node, ui.checkbox)]
+            assert sum(bool(box.value) for box in boxes) == 2
+            assert '2組・2枚' in view.summary.text
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
 async def test_two_original_modes_read_distinct_evidence_keep_size_and_near_selection():
     source=StubSource()
     client=Client(ui.page('/_x02_dual_modes'))
