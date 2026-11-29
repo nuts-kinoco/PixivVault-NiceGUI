@@ -234,7 +234,13 @@ class ManagedDownloadCatalog:
                     with _DECODE:
                         with self._lock:
                             self._check(receipt['work_id'], page_no, variant)
-                        blob = verified_view_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
+                        # The reader has checked these bytes against the exact
+                        # receipt, and the catalog verified the page digest above.
+                        from .managed_downloads import ManagedPixivDownloads
+                        already_decoded = (isinstance(self._writer, ManagedPixivDownloads)
+                                           and self._writer.has_decoded_receipt(relative, digest))
+                        blob = verified_view_blob(raw, expected_size=expected_size,
+                                                  known_sha256=entry['sha256'], already_decoded=already_decoded)
                 else:
                     blob = verified_original_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
                 suffix = str(entry['format']).lower()

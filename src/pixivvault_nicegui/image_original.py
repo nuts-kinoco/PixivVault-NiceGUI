@@ -44,10 +44,11 @@ def verified_view_blob(
     expected_size=None,
     known_sha256: str | None = None,
     max_pixels: int = MAX_ORIGINAL_PIXELS,
+    already_decoded: bool = False,
 ) -> ImageBlob:
-    """Decode a normal viewer frame before serving its original encoded bytes."""
+    """Validate a viewer frame, reusing a full decode proof for identical bytes."""
     formats = INPUT_FORMATS if allow_bmp else tuple(MIME_TYPES)
-    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=True)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=not already_decoded)
 
 
 def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):
