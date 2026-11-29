@@ -107,6 +107,9 @@ class Wire:
         self.counts = Counter()
         self.starts = Counter()
         self.active = self.peak = 0
+        self.case_active = Counter()
+        self.case_peak = Counter()
+        self.api_timing = []
         self.images = set()
         self.image_started = {}
         self.image_completed = {}
@@ -117,6 +120,7 @@ class Wire:
         with self.lock:
             return dict(counts=dict(self.counts), starts=dict(self.starts), peak=self.peak,
                         active=self.active, images=sorted(self.images), saved_images=sorted(self.saved_images),
+                        case_peak=dict(self.case_peak), api_timing=list(self.api_timing),
                         unknown=dict(self.unknown), image_started=dict(self.image_started),
                         image_completed=dict(self.image_completed))
 
@@ -180,12 +184,26 @@ class Wire:
 
     def call(self, address, params=None):
         kind, data, work_id = self.payload(address, params)
+        started = time.perf_counter()
+        case = None
+        if work_id is not None:
+            wid = int(work_id)
+            for first, count, group in (
+                (RANK_FIRST, RANK, 'ranking'), (AUTHOR_FIRST, AUTHOR, 'author'),
+                (BOOKMARK_FIRST, BOOKMARKS, 'bookmarks'), (RECOMMEND_FIRST, 40100, 'recommend'),
+            ):
+                if first <= wid < first + count:
+                    case = group
+                    break
         with self.lock:
             self.starts[kind] += 1
             if work_id is not None:
                 self.image_started.setdefault(work_id, time.perf_counter())
                 self.active += 1
                 self.peak = max(self.peak, self.active)
+                if case is not None:
+                    self.case_active[case] += 1
+                    self.case_peak[case] = max(self.case_peak[case], self.case_active[case])
         time.sleep(self.delay)
         with self.lock:
             self.counts[kind] += 1
@@ -193,6 +211,10 @@ class Wire:
                 self.image_completed.setdefault(work_id, time.perf_counter())
                 self.images.add(work_id)
                 self.active -= 1
+                if case is not None:
+                    self.case_active[case] -= 1
+            else:
+                self.api_timing.append((kind, started, time.perf_counter()))
         return data if isinstance(data, bytes) else json.dumps(data).encode('utf-8')
 
     def nice(self, request, *_):

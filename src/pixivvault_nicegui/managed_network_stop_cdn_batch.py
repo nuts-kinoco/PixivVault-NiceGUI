@@ -8,11 +8,12 @@ durable batch record is never settled by an individual successful request.
 
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
-from threading import Condition, Event, RLock, Thread
+from threading import Event, Thread
 from time import monotonic
 from urllib.error import HTTPError
 
 from .gate_refusal_state import gate_refusal_scope
+from .image_concurrency import CDN_PREPARATION_SLOTS, DisplayImageConcurrency
 from .managed_network_stop_gate import (
     ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
     STOP_STATUSES, _attach_gate_cleanup, _carry_gate_cleanup, _http_gate_rejection,
@@ -23,15 +24,17 @@ from .managed_network_stop_shared_scope import (
 )
 from .owned_https import _HTTP_STOP_OBSERVER
 from .pixiv_read_client import (
-    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _validate_destination,
+    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _OwnedReadTransport, _validate_destination,
 )
 from .request_policy import request_checkpoint, request_send_checkpoint
 
 
 _ACTIVE_CDN_EXCHANGE = ContextVar('pixivvault_cdn_exchange', default=None)
-CDN_CONCURRENCY = 8
-CDN_PREPARATION_SLOTS = 4
 _BATCH_MAX_AGE = 15.0
+
+
+class _DisplayCapacityChanged(PixivReadError):
+    """An admitted exchange lost capacity before sending any HTTP bytes."""
 
 
 class _OwnerCheck:
@@ -47,18 +50,28 @@ class _Exchange:
         self.owner_check = None
         self.owner = None
         self.observed = None
+        self.sending = False
 
     def attach(self, owner):
         with self.batch.changed:
             self.batch.require_open()
             self.owner = owner
-            owner._send_guard = self.send_guard
+            owner._send_guard = self.wire_guard
 
     @contextmanager
-    def send_guard(self):
-        with self.batch.changed:
-            self.batch.require_open()
+    def send_guard(self, *, claim=False):
+        batch = self.batch
+        with batch.changed:
+            batch.require_open()
+            if claim and not self.sending:
+                if batch.sending >= batch.admission.concurrency.limit:
+                    raise _DisplayCapacityChanged()
+                batch.sending += 1
+                self.sending = True
             yield
+
+    def wire_guard(self):
+        return self.send_guard(claim=True)
 
     def observe(self, status, *, deferred=False):
         # Every CDN 401/403/429 is terminal, including a bounded job's 429.
@@ -74,6 +87,7 @@ class _Batch:
         self.ready, self.empty, self.done = Event(), Event(), Event()
         self.exchanges = set()
         self.preparing = set()
+        self.sending = 0
         self.owner_check = None
         self.stop = None
         self.failure = None
@@ -223,8 +237,10 @@ class ParallelCdnRequests:
         self.shared, self.local = shared, local
         self.validate_owner = validate_owner
         self.authority = 'both' if local is not None else 'shared'
-        self.changed = Condition(RLock())
+        self.concurrency = DisplayImageConcurrency()
+        self.changed = self.concurrency.changed
         self.batch = None
+        self._owned_wire = isinstance(transport, _OwnedReadTransport)
 
     @contextmanager
     def owner_context(self, batch):
@@ -273,7 +289,7 @@ class ParallelCdnRequests:
                         return self._start_batch()
                     available = (not batch.empty.is_set() and now < batch.start_until
                                  and not (batch.ready.is_set() and _serial_stop_pending()))
-                    if available and len(batch.exchanges) < CDN_CONCURRENCY:
+                    if available and len(batch.exchanges) < self.concurrency.limit:
                         exchange = prepared or _Exchange(batch, joined=True)
                         batch.exchanges.add(exchange)
                         return exchange
@@ -284,7 +300,7 @@ class ParallelCdnRequests:
                     else:
                         self.changed.wait(deadline - now)
                         continue
-                # Check a waiting request while all eight slots are busy. It
+                # Check a waiting request while all wire slots are busy. It
                 # cannot send or keep the batch open. A new batch requires
                 # its own proof and serial contenders keep admission priority.
                 batch.check_joined_owner(prepared, self.validate_owner, deadline)
@@ -310,6 +326,7 @@ class ParallelCdnRequests:
         batch = exchange.batch
         with self.changed:
             batch.exchanges.remove(exchange)
+            batch.sending -= exchange.sending
             last = not batch.exchanges
             if last:
                 batch.empty.set()
@@ -328,6 +345,16 @@ class ParallelCdnRequests:
         if (request.get_method() != 'GET' or request.data is not None
                 or request.has_header('Cookie') or request.has_header('Authorization')):
             raise ValueError('parallel CDN accepts only Cookie-free image GET')
+        while True:
+            try:
+                return self._dispatch(request, timeout, limit, deadline)
+            except _DisplayCapacityChanged as error:
+                if _cleanup_unverified(error):
+                    raise _carry_gate_cleanup(error, SharedGetOutcomeUncertain()) from None
+                # Rejoin with a fresh owner check. An unsent exchange cannot
+                # keep the current batch open ahead of a waiting serial GET.
+
+    def _dispatch(self, request, timeout, limit, deadline):
         exchange = self._join(deadline)
         batch = exchange.batch
         primary = None
@@ -336,7 +363,7 @@ class ParallelCdnRequests:
                 raise ReadDeadlineExceeded()
             if exchange.joined and self.validate_owner is not None:
                 batch.check_joined_owner(exchange, self.validate_owner, deadline)
-            with exchange.send_guard():
+            with exchange.send_guard(claim=not self._owned_wire):
                 request_checkpoint()
                 request_send_checkpoint()
             observe_token = _HTTP_STOP_OBSERVER.set(exchange.observe)

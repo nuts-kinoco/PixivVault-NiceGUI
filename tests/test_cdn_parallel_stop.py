@@ -14,10 +14,11 @@ def image(number):
     return f"https://i.pximg.net/generated/{number}.png"
 
 
-def test_eight_cdn_requests_overlap_and_ninth_waits(tmp_path):
+@pytest.mark.parametrize('limit', (8, 10))
+def test_display_cdn_limit_plus_one_waits(tmp_path, limit):
     local, shared, credential = linked_owners(tmp_path)
-    eight_started = Event()
-    ninth_started = Event()
+    limit_started = Event()
+    extra_started = Event()
     release = Event()
     lock = Lock()
     started = []
@@ -26,29 +27,88 @@ def test_eight_cdn_requests_overlap_and_ninth_waits(tmp_path):
         assert not request.has_header("Cookie")
         with lock:
             started.append(request.full_url)
-            if len(started) == 8:
-                eight_started.set()
-            if len(started) == 9:
-                ninth_started.set()
+            if len(started) == limit:
+                limit_started.set()
+            if len(started) == limit + 1:
+                extra_started.set()
         assert release.wait(5)
         return b"synthetic image"
 
     with create_shared_profile_reader(local, credential, shared.gate,
                                       shared_owner_check=shared._check_owner, transport=transport) as reader:
-        with ThreadPoolExecutor(max_workers=9) as workers:
+        reader.set_display_image_concurrency(limit)
+        with ThreadPoolExecutor(max_workers=limit + 1) as workers:
             try:
-                pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(9)]
-                assert eight_started.wait(2)
-                assert not ninth_started.wait(.1)
+                pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(limit + 1)]
+                assert limit_started.wait(4)
+                assert not extra_started.wait(.1)
             finally:
                 release.set()
             assert all(item.result(5) == b"synthetic image" for item in pending)
-    assert len(started) == 9
+    assert len(started) == len(set(started)) == limit + 1
+    assert shared.preview_uncertain_get_recovery() is None
+
+
+def test_lower_limit_rechecks_an_admitted_image_before_sending(tmp_path, monkeypatch):
+    from threading import current_thread
+
+    from pixivvault_nicegui.managed_network_stop_cdn_batch import _Batch
+
+    local, shared, credential = linked_owners(tmp_path)
+    nine_sent, joined, validate, sent_last = (Event() for _ in range(4))
+    release = [Event() for _ in range(9)]
+    started = set()
+    lock = Lock()
+    check = _Batch.check_joined_owner
+
+    def delay_last_join(batch, exchange, owner_check, deadline):
+        check(batch, exchange, owner_check, deadline)
+        if current_thread().name.startswith('last-display'):
+            joined.set()
+            assert validate.wait(10)
+
+    def wire(request, *_):
+        number = int(request.full_url.rsplit('/', 1)[-1].removesuffix('.png'))
+        with lock:
+            started.add(number)
+            if len(started) == 9:
+                nine_sent.set()
+        if number == 9:
+            sent_last.set()
+        else:
+            assert release[number].wait(10)
+        return b'fixture'
+
+    monkeypatch.setattr(_Batch, 'check_joined_owner', delay_last_join)
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=wire) as reader, \
+            ThreadPoolExecutor(9) as pool, ThreadPoolExecutor(1, thread_name_prefix='last-display') as last:
+        reader.set_display_image_concurrency(10)
+        try:
+            first = [pool.submit(reader.get_display_image_bytes, image(i)) for i in range(9)]
+            assert nine_sent.wait(5)
+            extra = last.submit(reader.get_display_image_bytes, image(9))
+            assert joined.wait(5)
+            reader.set_display_image_concurrency(8)
+            validate.set()
+            assert not sent_last.wait(.15)
+            release[0].set()
+            assert first[0].result(5) == b'fixture'
+            assert not sent_last.wait(.15)
+            release[1].set()
+            assert sent_last.wait(5)
+            assert extra.result(5) == b'fixture'
+        finally:
+            validate.set()
+            for event in release:
+                event.set()
+        assert all(future.result(5) == b'fixture' for future in first)
     assert shared.preview_uncertain_get_recovery() is None
 
 
 @pytest.mark.parametrize('status', (None, 401, 403, 429))
-def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkeypatch, status):
+@pytest.mark.parametrize('limit', (8, 9, 10))
+def test_prepared_image_keeps_serial_priority_and_observed_stop(tmp_path, monkeypatch, status, limit):
     from threading import current_thread
     from time import monotonic
 
@@ -64,9 +124,9 @@ def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkey
         address = request.full_url
         with lock:
             sent.append(address)
-            if len(sent) == 8:
+            if len(sent) == limit:
                 full.set()
-        if address != home and address != image(8):
+        if address != home and address != image(limit):
             assert release.wait(8)
         if status is not None and address == image(0):
             _HTTP_STOP_OBSERVER.get()(status, deferred=False)
@@ -83,9 +143,10 @@ def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkey
     monkeypatch.setattr(gates._STOP_TURN, 'wait', wait)
     with create_shared_profile_reader(local, credential, shared.gate,
                                       shared_owner_check=shared._check_owner, transport=wire) as reader, \
-            ThreadPoolExecutor(9) as images, ThreadPoolExecutor(1, thread_name_prefix='test-cdn-serial') as reads:
+            ThreadPoolExecutor(limit + 1) as images, ThreadPoolExecutor(1, thread_name_prefix='test-cdn-serial') as reads:
+        reader.set_display_image_concurrency(limit)
         cdn = reader._transport.cdn
-        entries = [images.submit(reader.get_display_image_bytes, image(i)) for i in range(8)]
+        entries = [images.submit(reader.get_display_image_bytes, image(i)) for i in range(limit)]
         try:
             assert full.wait(4)
             first_batch = cdn.batch
@@ -107,16 +168,16 @@ def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkey
 
             monkeypatch.setattr(cdn, 'validate_owner', validate)
             monkeypatch.setattr(cdn, 'owner_context', tracked_owner_context)
-            ninth = images.submit(reader.get_display_image_bytes, image(8))
+            extra = images.submit(reader.get_display_image_bytes, image(limit))
             assert prepared.wait(4)
-            assert not ninth.done() and image(8) not in sent
+            assert not extra.done() and image(limit) not in sent
             serial = reads.submit(reader._get, 'home', home, deadline=monotonic() + 20)
             assert serial_waiting.wait(4)
         finally:
             release.set()
         if status is None:
-            assert all(entry.result(6) == b'fixture' for entry in (*entries, serial, ninth))
-            assert sent[8:] == [home, image(8)]
+            assert all(entry.result(6) == b'fixture' for entry in (*entries, serial, extra))
+            assert sent[limit:] == [home, image(limit)]
             assert len(validated_batches) == 1 and validated_batches[0] is not first_batch
             assert shared.preview_uncertain_get_recovery() is None
         else:
@@ -127,11 +188,11 @@ def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkey
                     entry.result(6)
                 except ManagedNetworkStopped:
                     pass
-            for entry in (serial, ninth):
+            for entry in (serial, extra):
                 with pytest.raises(ManagedNetworkStopped) as stopped:
                     entry.result(6)
                 assert stopped.value.status_code == status
-            assert len(sent) == 8
+            assert len(sent) == limit
             assert shared.gate.snapshot().status_code == local.gate.snapshot().status_code == status
         assert not first_batch.preparing and not gates._serial_stop_pending()
 

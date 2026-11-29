@@ -10,6 +10,7 @@ import re
 from threading import Event, Lock, RLock
 
 from .fixtures import generate_demo_artworks
+from .image_concurrency import DisplayImageConcurrency
 from .media import DemoImageCatalog
 from .library_fixtures import build_library_fixture
 from .library_models import LibrarySnapshot
@@ -536,7 +537,9 @@ class ApplicationServices:
         self.download_writer = None
         self.artworks = generate_demo_artworks(count)
         self.library = build_library_fixture(self.artworks)
-        self.images = LibraryImageRegistry(DemoImageCatalog(self.artworks))
+        self._display_image_concurrency = DisplayImageConcurrency()
+        self.images = LibraryImageRegistry(DemoImageCatalog(self.artworks),
+                                           display_concurrency=self._display_image_concurrency)
         self.library_repository = None
         self.live_client = live_client
         self._remote_records = ()
@@ -840,6 +843,7 @@ class ApplicationServices:
             if preferences_root is not None:
                 from .preferences import PreferencesStore
                 self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3')
+                self._apply_display_image_concurrency(self.preferences.snapshot())
                 from .local_tagger import TaggerManager
                 self.local_tagger = TaggerManager(self.preferences, provider=lambda: self._egara_provider)
                 if self.live_client is not None:
@@ -921,6 +925,7 @@ class ApplicationServices:
                 from .managed_network_stop_public_cdn import bind_public_cdn_shared_stop
                 self._public_images = PublicImageReadClient()
                 bind_public_cdn_shared_stop(self._public_images, shared_network_stop_scope)
+                self._public_images.set_display_image_concurrency(self._display_image_concurrency.limit)
                 self._vault_images = VaultImageReader(self.external_vault, self._public_images)
                 if self.preferences is not None:
                     self._public_images.set_request_admission(self._request_admission)
@@ -1285,6 +1290,8 @@ class ApplicationServices:
         enabled = set()
         if self.preferences is not None:
             enabled.add('bookmark_auto_refresh')
+            if self.live_client is not None or self._public_images is not None:
+                enabled.add('display_image_concurrency')
             if self.library_repository is not None and self.live_client is not None:
                 enabled.add('legacy_novel_thumbnail_auto')
         if self.pixiv_actions_mode == 'preferences' and self.preferences is not None:
@@ -1372,9 +1379,24 @@ class ApplicationServices:
                 self.pixiv_actions_revision += 1
                 self.pixiv_actions = actions
 
+    def _apply_display_image_concurrency(self, snapshot):
+        concurrency = self._display_image_concurrency
+        limit = int(snapshot.get_setting('display_image_concurrency'))
+        # Wire admission changes before offering additional work to producers.
+        # Already admitted exchanges settle under the existing STOP batch.
+        for reader in (self.live_client, self._public_images):
+            configure = getattr(reader, 'set_display_image_concurrency', None)
+            if callable(configure):
+                configure(limit)
+        if limit != concurrency.limit:
+            concurrency.resize(limit)
+            self.images.refresh_thumbnail_prefetch_limit()
+
     def apply_preferences(self, snapshot=None):
         if self.closing or self.preferences is None:
             return
+        snapshot = self.preferences.snapshot() if snapshot is None else snapshot
+        self._apply_display_image_concurrency(snapshot)
         self._sync_pixiv_actions(snapshot)
         self._sync_metadata_auto()
         self._sync_similarity_auto()
@@ -2895,7 +2917,7 @@ class ApplicationServices:
         if reader is None or not records:
             return None
         from .remote_media import RemoteBookmarkImages
-        return RemoteBookmarkImages(reader, tuple(records))
+        return RemoteBookmarkImages(reader, tuple(records), display_concurrency=self._display_image_concurrency)
 
     def _legacy_preview_images(self, urls, *, reader=_CURRENT_IMAGE_READER):
         if reader is _CURRENT_IMAGE_READER:
@@ -2947,7 +2969,8 @@ class ApplicationServices:
         if self.closing or (self.live_client is None and self._vault_images is None):
             raise RuntimeError("ranking image source unavailable")
         from .remote_media import RemoteBookmarkImages
-        remote = RemoteBookmarkImages(self.live_client or self._vault_images, tuple(records))
+        remote = RemoteBookmarkImages(self.live_client or self._vault_images, tuple(records),
+                                      display_concurrency=self._display_image_concurrency)
         try:
             return self.images.acquire_catalog(remote)
         except BaseException:
@@ -2961,7 +2984,8 @@ class ApplicationServices:
         from .remote_media import RemoteBookmarkImages
         from .recommendation_media import RecommendationRemoteImages
         remote = RecommendationRemoteImages(
-            RemoteBookmarkImages(self.live_client or self._vault_images, tuple(records)),
+            RemoteBookmarkImages(self.live_client or self._vault_images, tuple(records),
+                                 display_concurrency=self._display_image_concurrency),
             self.images)
         try:
             return self.images.acquire_catalog(remote)

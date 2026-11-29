@@ -7,6 +7,7 @@ from uuid import uuid4
 import re
 
 from .media import ImageBlob
+from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
 
 _ID = re.compile(r"(?:novel:)?[A-Za-z0-9_-]{1,128}\Z")
@@ -132,7 +133,7 @@ class LibraryImageRegistry:
     The catalog query identifies immutable content, not a per-request cache
     buster. Viewer request identity remains exclusively in the URL fragment.
     """
-    def __init__(self, demo, *, max_versions: int = 16, shared_cache=None):
+    def __init__(self, demo, *, max_versions: int = 16, shared_cache=None, display_concurrency=None):
         self.demo = demo
         self.shared_cache=shared_cache
         if shared_cache is not None:demo.configure_cache(shared_cache)
@@ -142,11 +143,14 @@ class LibraryImageRegistry:
         self._current: str | None = None
         self._closed = False
         self._max_versions = max_versions
-        self._thumbnail_prefetch = ListThumbnailPrefetch(self)
+        self._thumbnail_prefetch = ListThumbnailPrefetch(self, display_concurrency or DisplayImageConcurrency())
         self.publish(None, None)
 
     def cancel_thumbnail_prefetch(self, owner):
         self._thumbnail_prefetch.cancel(owner)
+
+    def refresh_thumbnail_prefetch_limit(self):
+        self._thumbnail_prefetch.refresh_limit()
 
     def bind_shared_cache(self, shared_cache):
         """Bind existing and future pins once, after service resources initialize."""

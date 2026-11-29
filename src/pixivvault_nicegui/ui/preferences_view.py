@@ -43,6 +43,7 @@ UNAVAILABLE_REASONS = {
 }
 # 元 gui.py の _settings_item_desc 相当（項目の下に出す説明）。
 DESCRIPTIONS = {
+    'display_image_concurrency': '保存すると表示用の画像にすぐ反映します。数を増やすと、アクセス制限（429）がかかりやすくなります。',
     'meta_backfill_enabled': (
         'ブックマーク数・いいね数・閲覧数などは、作品ごとに詳細を1回ずつ取りに行かないと分かりません。'
         'ダウンロード中・取得停止中は動かず、終わるまで待ちます。'),
@@ -66,7 +67,6 @@ KEY_CHOICE_LABELS = {
 PREFERENCE_GROUP_TITLES = {
     '保存': '保存ポリシー・通知',
     'enable_notifications': '保存ポリシー・通知',
-    '通信': '詳細設定',
     'Windows': '詳細設定',
 }
 CACHE_LIMIT_FIELDS = {

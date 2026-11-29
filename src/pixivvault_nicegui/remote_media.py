@@ -13,9 +13,9 @@ from typing import NamedTuple
 from PIL import Image, UnidentifiedImageError
 
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
+from .image_concurrency import CDN_PREPARATION_SLOTS, DisplayImageConcurrency
 from .media import ImageBlob
 from .list_thumbnail_prefetch import ListThumbnailCancelled
-from .managed_network_stop_cdn_batch import CDN_CONCURRENCY, CDN_PREPARATION_SLOTS
 from .pixiv_read_client import HTTPStatusRejected, read_display_image
 from .request_policy import request_checkpoint, request_send_checkpoint
 
@@ -40,17 +40,39 @@ class RemoteImageWithVariant(NamedTuple):
         return self.blob.media_type
 
 
+class _ThumbnailFetchSlots:
+    def __init__(self, concurrency, preparation):
+        self.concurrency = concurrency
+        self.preparation = preparation
+        self.active = 0
+
+    def __enter__(self):
+        with self.concurrency.changed:
+            self.concurrency.changed.wait_for(
+                lambda: self.active < self.concurrency.limit + self.preparation)
+            self.active += 1
+
+    def __exit__(self, *_):
+        with self.concurrency.changed:
+            self.active -= 1
+            self.concurrency.changed.notify_all()
+
+
 class RemoteBookmarkImages:
-    def __init__(self, client, records: tuple[RemoteBookmark, ...], *, max_bytes: int = 32 * 1024 * 1024):
+    def __init__(self, client, records: tuple[RemoteBookmark, ...], *,
+                 max_bytes: int = 32 * 1024 * 1024, display_concurrency=None):
         self.client = client
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
         display_reader = getattr(client, 'get_display_image_bytes', None)
-        fetch_slots = CDN_CONCURRENCY if callable(display_reader) else 4
         if getattr(getattr(client, '_transport', None), 'cdn', None) is not None:
-            fetch_slots += CDN_PREPARATION_SLOTS
-        self._thumb_fetch_slots = BoundedSemaphore(fetch_slots)
+            preparation = CDN_PREPARATION_SLOTS
+        else:
+            preparation = 0
+        self._thumb_fetch_slots = (
+            _ThumbnailFetchSlots(display_concurrency or DisplayImageConcurrency(), preparation)
+            if callable(display_reader) else BoundedSemaphore(4))
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None

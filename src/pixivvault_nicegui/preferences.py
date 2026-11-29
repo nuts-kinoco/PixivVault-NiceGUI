@@ -13,6 +13,8 @@ from threading import RLock
 import sqlite3
 import json
 
+from .image_concurrency import DEFAULT_DISPLAY_IMAGE_CONCURRENCY, DISPLAY_IMAGE_CONCURRENCY
+
 
 @dataclass(frozen=True)
 class PreferenceSpec:
@@ -42,6 +44,8 @@ SPECS = (
     PreferenceSpec('download_interval', 'ダウンロード待機時間（秒）', '0.6', ('0.3','0.4','0.5','0.6','1.0','1.5'), '通信'),
     PreferenceSpec('api_retry_count', '通信エラー時リトライ上限回数', '3', ('1','3','5','10'), '通信'),
     PreferenceSpec('api_retry_wait', '429レート制限時待機時間（秒）', '5.0', ('3.0','5.0','10.0','30.0'), '通信'),
+    PreferenceSpec('display_image_concurrency', '画像の同時取得数', str(DEFAULT_DISPLAY_IMAGE_CONCURRENCY),
+                   tuple(map(str, DISPLAY_IMAGE_CONCURRENCY)), '通信'),
     # 既定は ON（本人の裁定）。元 gui.py:1789 の meta_backfill_enabled は既定 OFF だった。
     PreferenceSpec('meta_backfill_enabled', 'メタデータ（ブックマーク数など）をバックグラウンドで自動的に埋める', '1', ('0','1'), '作品メタデータ'),
     # 既定は ON（元 gui.py:2032 の embed_auto_on_download も既定 ON）。通信はしない。
@@ -128,7 +132,8 @@ class PreferencesStore:
                     raise PreferencesError('設定世代が不正です。')
                 values = {s.key:s.default for s in SPECS}
                 for key,value in self._conn.execute('SELECT key,value FROM preferences_values'):
-                    if key == 'grid_card_size_mode' and value not in SPEC_BY_KEY[key].choices:
+                    if (key in ('grid_card_size_mode', 'display_image_concurrency')
+                            and value not in SPEC_BY_KEY[key].choices):
                         continue
                     self._validate(key,value)
                     values[key] = value
