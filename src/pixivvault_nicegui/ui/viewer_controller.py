@@ -451,14 +451,19 @@ class ViewerController:
                 if reader is not self._detail_reader:
                     self._detail_reader = reader
                     self._detail_cache.clear()
-                if key in self._detail_cache:self._show_detail(self._detail_cache[key])
+                cached = self._detail_cache.get(key)
+                details = cached.result() if cached is not None and cached.done() and not cached.cancelled() else None
+                if details is not None:
+                    self._show_detail(details)
                 elif reader is not None and art.author_id and not (art.description and art.tags):
                     self.viewer.set_detail_loading(True)
                     self.viewer.detail_status.set_text('詳細を取得しています…')
                     request = (self._open_serial, id(reader), key)
                     if request not in self._detail_pending:
                         self._detail_pending.add(request)
-                        asyncio.create_task(self._load_detail(art, reader, request))
+                        # Retain the read before it starts. An explicit later
+                        # open can reuse its result without any late UI update.
+                        self._detail_cache[key] = asyncio.create_task(self._load_detail(art, reader, request))
 
     def _viewer_reader(self):
         return getattr(self.services,'live_client',None) or getattr(getattr(self.services,'ranking_source',None),'reader',None)
@@ -476,19 +481,23 @@ class ViewerController:
                     and self.detail_open and self._viewer_state.selected_artwork == art
                     and self._open_serial == serial and self._viewer_reader() is reader)
 
+        completed = False
         try:
             if not current():
                 return
             data = await asyncio.to_thread(read_details, reader, art.work_id, art.author_id)
             if current():
-                self._detail_cache[key] = data
                 self._show_detail(data)
+            completed = True
+            return data
         except Exception:
             if current():
                 self.viewer.set_detail_loading(False)
                 self.viewer.detail_status.set_text('詳細を取得できませんでした。詳細を開き直すと再試行します。')
         finally:
             self._detail_pending.discard(request)
+            if not completed and self._detail_cache.get(key) is asyncio.current_task():
+                self._detail_cache.pop(key)
 
     def _prepare_viewer_folder(self, state, art, page_no):
         self._folder_request = request = object()
