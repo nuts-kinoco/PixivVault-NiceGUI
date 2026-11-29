@@ -423,11 +423,13 @@ class RecommendView:
         changed = self._changed_shelves(data)
         shelves = tuple(dict.fromkeys((*changed, *(shelves or ())))) if changed is not None else None
         self.data=data
+        render_options = {'preserve_viewer': preserve_viewer}
+        if shelves:
+            render_options['shelves'] = shelves
         if (prepared is not None and prepared[0] == self._render_generation
                 and prepared[1][0] is visual and prepared[1][1] is media):
-            self.render(preserve_viewer=preserve_viewer,visual_preparation=prepared[1],shelves=shelves or None)
-        else:
-            self.render(preserve_viewer=preserve_viewer,shelves=shelves or None)
+            render_options['visual_preparation'] = prepared[1]
+        self.render(**render_options)
         return True
 
     def _visual_slots(self, visual, groups, old_media, protected, preparation, stamp):
@@ -667,7 +669,7 @@ class RecommendView:
         return tuple(changed)
 
     def _cancel_shelf_prefetch(self, shelves):
-        cancel = getattr(self.services.images, 'cancel_thumbnail_prefetch', None)
+        cancel = getattr(getattr(self.services, 'images', None), 'cancel_thumbnail_prefetch', None)
         if cancel is not None:
             for kind in shelves:
                 cancel((self, kind))

@@ -577,7 +577,8 @@ class ManagedNetworkStopGate:
 
     @contextmanager
     def _exclusive(self, *, initializing: bool = False, wait_for_cdn: bool = True):
-        with gate_refusal_scope(self), _bounded_thread_lock(wait_for_cdn=wait_for_cdn), ExitStack() as cleanup:
+        thread_lock = _bounded_thread_lock() if wait_for_cdn else _bounded_thread_lock(wait_for_cdn=False)
+        with gate_refusal_scope(self), thread_lock, ExitStack() as cleanup:
             with pending_refusal_check():
                 _reject_links(self.path)
                 _reject_links(self.lock_path)
