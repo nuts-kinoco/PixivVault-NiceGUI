@@ -182,6 +182,8 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-grid-image-empty .q-icon { font-size:32px; }
 .pv-image-skeleton { position:absolute; inset:0; display:grid; place-content:center; justify-items:center;
   gap:4px; overflow:hidden; pointer-events:none; isolation:isolate; background:var(--pv-raised); color:var(--pv-text); }
+.q-img__loading:has(> .pv-image-skeleton) { transition:none; }
+.q-img__loading.q-transition--fade-enter-from:has(> .pv-image-skeleton) { opacity:1; }
 .pv-image-skeleton::before { content:''; position:absolute; z-index:-1; inset:0;
   background:linear-gradient(105deg, transparent 16%, var(--pv-surface) 50%, transparent 84%);
   animation:pv-image-glide 2.4s ease-in-out infinite; }

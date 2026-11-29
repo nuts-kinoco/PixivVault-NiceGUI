@@ -34,7 +34,6 @@ const CardThumbnail = {
       this.near = near;
       this.updateLoading();
     });
-    this.updateLoading();
   },
   beforeUnmount() {
     this.tracking?.dispose();
@@ -42,7 +41,6 @@ const CardThumbnail = {
   },
   watch: {
     src: {flush: 'post', handler() { this.updateLoading(); }},
-    eager: {flush: 'post', handler() { this.updateLoading(); }},
     retry() {
       if (this.failed) {
         this.failed = false;
@@ -54,6 +52,14 @@ const CardThumbnail = {
   },
   methods: {
     updateLoading() {
+      if (!this.near) {
+        if (this.loadingTimer) {
+          clearTimeout(this.loadingTimer);
+          this.loadingTimer = null;
+        }
+        if (this.loading) this.loading = false;
+        return;
+      }
       const image = this.$refs.image;
       if (!this.src || !image) {
         this.tracking?.update(null);
@@ -66,13 +72,7 @@ const CardThumbnail = {
       }
       // These native lazy images are inside Chromium's loading range once
       // they intersect the viewport or its immediate scroll margin.
-      if (this.near || this.eager) this.tracking?.update('pending');
-      if (!this.near) {
-        clearTimeout(this.loadingTimer);
-        this.loadingTimer = null;
-        this.loading = false;
-        return;
-      }
+      this.tracking?.update('pending');
       if (this.loading || this.loadingTimer) return;
       this.loadingTimer = setTimeout(() => {
         this.loadingTimer = null;
