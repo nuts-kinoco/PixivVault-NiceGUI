@@ -179,13 +179,23 @@ class RecommendView:
             if self.active and self.epoch==epoch:self.notice.set_text('保存済み結果を確認できません。前の一覧を保持しました。')
         finally:
             self._finish_operation()
-    async def _change(self,callback, *, busy_text='処理中…', show_count=False):
+    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None):
         if not self.active or self.busy or self.controller is None:return
         epoch=self.epoch
+
+        def current():
+            return (self.active and not self.closed and self.epoch == epoch
+                    and (is_current is None or is_current()))
+
+        def apply():
+            return callback() if current() else None
+
+        if not current():
+            return False
         try:
             self._set_busy(True, text=busy_text)
-            data=await asyncio.to_thread(callback)
-            if self.active and self.epoch==epoch:
+            data=await asyncio.to_thread(apply)
+            if data is not None and current():
                 if not await self._publish(data,epoch):return False
                 message = '一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。' if data.get('errors') else '専用設定に保存しました。'
                 if show_count:
@@ -195,10 +205,10 @@ class RecommendView:
                 return True
             return False
         except Exception:
-            if self.active and self.epoch==epoch:
+            if current():
                 try:
                     data=await asyncio.to_thread(self.controller.snapshot)
-                    if self.active and not self.closed and self.epoch==epoch:
+                    if current():
                         await self._publish(data,epoch)
                 except Exception:pass
                 if self.active and not self.closed and self.epoch==epoch:
@@ -243,10 +253,11 @@ class RecommendView:
         revision=self.data['revision']
         await self._change(lambda:self.controller.more_author(author_id,count,revision), show_count=True)
         self.visible[('boosted',author_id)]=count;self.render()
-    async def boost(self,author_id,name,enabled):
+    async def boost(self,author_id,name,enabled,*,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision))
+        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision),
+                           is_current=is_current)
     def ask_hide_reason(self,work_id,*,card_current=None):
         if not self.active or self.closed or self.busy or self.data is None:return
         if not self._has_action_card(work_id,card_current):return
@@ -260,12 +271,13 @@ class RecommendView:
         self.hide_dialog.close()
         if pending is None or not self.active or self.closed or self.epoch!=pending[1]:return
         if pending[2] is not None and not pending[2]():return
-        await self.hide('work',pending[0],True,reason=reason)
-    async def hide(self,kind,target,hidden=True,*,reason=None):
+        await self.hide('work',pending[0],True,reason=reason,is_current=pending[2])
+    async def hide(self,kind,target,hidden=True,*,reason=None,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason))
-        if self.data is not None and self.data['revision']!=revision and hidden:
+        accepted = await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason),
+                                      is_current=is_current)
+        if accepted and self.data is not None and self.data['revision']!=revision and hidden:
             self.undo=(kind,target,self.data['revision'])
             self.undo_button.set_text('出さないを取り消す')
             self.undo_button.set_visibility(True)
@@ -871,13 +883,13 @@ class RecommendView:
                 lambda:self.dismiss_superlike(wid,generation=generation),enabled=writable,
                 testid=f'recommend-ctx-dismiss-superlike-{wid}'))
         entries+=[
-            MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid)),enabled=writable),
-            MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=card_current)),enabled=writable),
+            MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid,is_current=current)),enabled=writable),
+            MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=current)),enabled=writable),
             MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current)),
                       enabled=self.on_enqueue is not None),
-            MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True)),
+            MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True,is_current=current)),
                       enabled=writable and bool(aid)),
-            MenuEntry('hide-author','この作者を出さない','person_off',guard(lambda:self.hide('author',aid)),
+            MenuEntry('hide-author','この作者を出さない','person_off',guard(lambda:self.hide('author',aid,is_current=current)),
                       enabled=writable and bool(aid)),
             MenuEntry('tag','このタグで検索','search',guard(lambda:self._search_tag(tag)),
                       enabled=bool(tag) and self._on_search_tag is not None),

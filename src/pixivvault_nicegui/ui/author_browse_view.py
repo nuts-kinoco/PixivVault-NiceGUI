@@ -76,6 +76,7 @@ class _Gallery(GalleryView):
 class AuthorBrowseView:
     def __init__(self, services, reader, *, card_size='large', build_card_menu=None):
         self.services, self.reader = services, reader
+        self._bound_live_reader = getattr(services, 'live_client', None)
         self.build_card_menu = build_card_menu
         self.proxy = _Services(services)
         self.epoch = 0
@@ -133,7 +134,8 @@ class AuthorBrowseView:
                 self.pending.pop(author_id)
 
     async def show(self, author_id, name):
-        if self.closed or getattr(self.services, 'closing', False):
+        if (self.closed or getattr(self.services, 'closing', False)
+                or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
             return
         cached = self.cache.get(author_id)
         reuse = (author_id == self._rendered_author_id
@@ -145,8 +147,7 @@ class AuthorBrowseView:
         epoch = self.epoch
         self.author_id, self.author_name, self.visible = author_id, name, True
         self.follow_actions.bind(None, author_id, author_name=name,
-            is_current=lambda: self.visible and not self.closed and self.epoch == epoch
-                and getattr(self.services, 'live_client', self.reader) is self.reader)
+            is_current=lambda: self._usable(epoch))
         self.root.props['data-epoch']=str(self.epoch)
         if self.author_download is not None:
             self.author_download._changed()
@@ -171,8 +172,7 @@ class AuthorBrowseView:
         candidate, previous = None, self.pin
         try:
             records = await self._records(author_id)
-            if (self.closed or not self.visible or epoch != self.epoch
-                    or getattr(self.services, 'closing', False)):
+            if not self._usable(epoch):
                 return
             candidate = self.services.acquire_ranking_images(tuple(r for r in records if r.thumbnail))
             self.proxy.images = candidate
@@ -189,13 +189,13 @@ class AuthorBrowseView:
             self.status.set_text('')
             self._rendered_author_id, self._rendered_records = author_id, records
         except Exception:
-            if self.visible and not self.closed and epoch == self.epoch:
+            if self._usable(epoch):
                 self.proxy.images = previous or self.services.images
                 self.gallery.set_viewer_active(False)
                 self.status.set_text('作者の作品を取得できませんでした。再取得できます。')
                 self.retry.set_visibility(True)
         finally:
-            if self.visible and not self.closed and self.epoch == epoch:
+            if self._usable(epoch):
                 self.follow_actions.refresh()
             if candidate is not None:
                 candidate.close()
@@ -245,7 +245,8 @@ class AuthorBrowseView:
 
     def _usable(self, epoch: int) -> bool:
         return (self.visible and not self.closed and self.epoch == epoch
-                and not getattr(self.services, 'closing', False))
+                and not getattr(self.services, 'closing', False)
+                and getattr(self.services, 'live_client', None) is self._bound_live_reader)
 
     async def _guarded(self, epoch: int, coroutine):
         if not self._usable(epoch):
@@ -342,10 +343,8 @@ class AuthorBrowseView:
         render_epoch = self.gallery.grid.render_epoch
 
         def current():
-            return (self._usable(epoch) and self.gallery.grid.render_epoch == render_epoch
-                    and getattr(self.services, 'live_client', self.reader) is reader)
+            return self._usable(epoch) and self.gallery.grid.render_epoch == render_epoch
 
-        reader = getattr(self.services, 'live_client', self.reader)
         actions = self._card_actions
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or self.author_id or ''

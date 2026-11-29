@@ -317,3 +317,87 @@ async def test_failed_learning_viewer_preparation_still_records_the_click():
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_recommendation_navigation_keeps_escape_available_during_read():
+    from pixivvault_nicegui.recommendation_media import RecommendationSelection
+    from pixivvault_nicegui.ui.recommend_view import RecommendView
+
+    services = ApplicationServices(count=2)
+    first, second = services.artworks
+    entered, release = Event(), Event()
+
+    def read_detail(work_id):
+        entered.set()
+        assert release.wait(5)
+        return work_id
+
+    media = SimpleNamespace(
+        needs_detail=lambda work_id: work_id == second.work_id,
+        read_detail=read_detail,
+        select=lambda work_id, _: RecommendationSelection(
+            first if work_id == first.work_id else second, images),
+        ensure_source=lambda _: None, close=lambda: None,
+    )
+    images = SimpleNamespace(url=services.images.url, needs_metadata=lambda _: False)
+    ids = (first.work_id, second.work_id)
+    client = Client(ui.page('/_audit_recommend_close'))
+    tasks = ()
+    try:
+        with client:
+            view = RecommendView(services)
+            view.active = True
+            view._media = media
+            view._viewer_lists = {('certain', 'fixture'): ids}
+            await view.open_work(first.work_id, generation=view._render_generation)
+            viewer = view._recommend_viewer
+            before = asyncio.all_tasks()
+            viewer._on_key(SimpleNamespace(args='pagedown'))
+            tasks = tuple(asyncio.all_tasks() - before)
+            assert await asyncio.to_thread(entered.wait, 3)
+            assert viewer._viewer_state.selected_id == first.work_id
+            viewer._on_key(SimpleNamespace(args='escape'))
+            release.set()
+            await asyncio.gather(*tasks)
+            assert viewer.selection is None
+            assert view._opening is None
+            view.close()
+    finally:
+        release.set()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_viewer_save_does_not_enter_writer_after_viewer_closes_in_lock_wait():
+    entered, release = Event(), Event()
+    saves = []
+    visible = True
+
+    class HeldBarrier:
+        def __enter__(self):
+            entered.set()
+            assert release.wait(5)
+
+        def __exit__(self, *args):
+            pass
+
+    services = SimpleNamespace(
+        closing=False, live_client=object(), _viewer_page_lock=HeldBarrier(),
+        managed_downloads=SimpleNamespace(save_viewer_page=lambda *args: saves.append(args)),
+        _export_viewer_saved=lambda result: result,
+    )
+    pending = asyncio.create_task(ApplicationServices.save_viewer_page(
+        services, '800001', 0, 1, '10', is_current=lambda: visible))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        visible = False
+        release.set()
+        assert await pending is None
+        assert saves == []
+    finally:
+        release.set()
+        await pending

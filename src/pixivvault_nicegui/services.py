@@ -1798,9 +1798,9 @@ class ApplicationServices:
                                source_identity=None):
         """Explicit current-page save; never enqueue a complete-work job.
 
-        Acceptance freezes this selection on the UI loop. Once accepted, the
-        worker drains even if the view leaves; only its late UI result is dropped.
-        Shutdown joins the I/O barrier before closing the owner/HTTP client.
+        Admit this selection after the worker acquires the I/O barrier. Once
+        admitted, the save drains even if the viewer leaves.
+        Shutdown joins the barrier before closing the owner/HTTP client.
         """
         from .managed_viewer_page import selection
         selection(work_id, page_no, page_count, author_id)
@@ -1814,14 +1814,19 @@ class ApplicationServices:
         if self.closing or self.managed_downloads is None or self.live_client is None:
             raise RuntimeError('managed downloads unavailable')
         if is_current is not None and not is_current():return None
+        reader, owner = self.live_client, self.managed_downloads
+
         def save():
             with self._viewer_page_lock:
                 if self.closing:raise RuntimeError('application closing')
+                if (self.live_client is not reader or self.managed_downloads is not owner
+                        or (is_current is not None and not is_current())):
+                    return None
                 def record():
-                    return self.live_client.get_artwork_download_record(work_id)
-                saved=(self.managed_downloads.save_pinned_page(source_identity)
+                    return reader.get_artwork_download_record(work_id)
+                saved=(owner.save_pinned_page(source_identity)
                        if source_identity is not None else
-                       self.managed_downloads.save_viewer_page(
+                       owner.save_viewer_page(
                            work_id, page_no, page_count, author_id, record))
                 return self._export_viewer_saved(saved)
         accepted = asyncio.create_task(asyncio.to_thread(save))
@@ -1853,10 +1858,15 @@ class ApplicationServices:
         if type(display) is not DisplayedGif or self.closing or self.managed_downloads is None:
             raise RuntimeError('displayed GIF unavailable')
         if is_current is not None and not is_current():return None
+        reader, owner = self.live_client, self.managed_downloads
+
         def save():
             with self._viewer_page_lock:
                 if self.closing:raise RuntimeError('application closing')
-                return self._export_viewer_saved(save_gif(self.managed_downloads,display))
+                if (self.live_client is not reader or self.managed_downloads is not owner
+                        or (is_current is not None and not is_current())):
+                    return None
+                return self._export_viewer_saved(save_gif(owner,display))
         accepted=asyncio.create_task(asyncio.to_thread(save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:

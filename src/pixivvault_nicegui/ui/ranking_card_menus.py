@@ -164,23 +164,33 @@ class RankingCardMenus:
     def _usable(self) -> bool:
         return self.active and not self.closed
 
+    def _action_current(self):
+        epoch = self.epoch
+        reader = getattr(self.services, 'live_client', None)
+        return lambda: (self._usable() and self.epoch == epoch
+                        and getattr(self.services, 'live_client', None) is reader
+                        and not getattr(self.services, 'closing', False))
+
     async def hide_work(self, work_id: str, title: str = '') -> bool:
         state = self._hm()
-        if not self._usable() or state.busy:
+        current = self._action_current()
+        if not current() or state.busy:
             return False
         state.busy = True
         state.titles[work_id] = title
         try:
-            hidden = await asyncio.to_thread(set_hidden, self.services, work_id, True)
+            hidden = await asyncio.to_thread(set_hidden, self.services, work_id, True, is_current=current)
         except HideUnavailable:
-            self._say_action(HIDE_UNAVAILABLE)
+            if current():
+                self._say_action(HIDE_UNAVAILABLE)
             return False
         except Exception:
-            self._say_action(HIDE_ERROR)
+            if current():
+                self._say_action(HIDE_ERROR)
             return False
         finally:
             state.busy = False
-        if self.closed:
+        if not current() or hidden is None:
             return False
         state.hidden, state.writable, state.loaded = hidden, True, True
         state.undo = work_id
@@ -203,20 +213,23 @@ class RankingCardMenus:
 
     async def undo_hide(self, work_id: str) -> bool:
         state = self._hm()
-        if not self._usable() or state.busy:
+        current = self._action_current()
+        if not current() or state.busy:
             return False
         state.busy = True
         try:
-            hidden = await asyncio.to_thread(set_hidden, self.services, work_id, False)
+            hidden = await asyncio.to_thread(set_hidden, self.services, work_id, False, is_current=current)
         except HideUnavailable:
-            self._say_action(HIDE_UNAVAILABLE)
+            if current():
+                self._say_action(HIDE_UNAVAILABLE)
             return False
         except Exception:
-            self._say_action(HIDE_ERROR)
+            if current():
+                self._say_action(HIDE_ERROR)
             return False
         finally:
             state.busy = False
-        if self.closed:
+        if not current() or hidden is None:
             return False
         state.hidden, state.writable = hidden, True
         if state.undo == work_id:
@@ -240,7 +253,8 @@ class RankingCardMenus:
     async def boost_author(self, author_id: str, author_name: str) -> bool:
         """この作者をもっと見る。おすすめの「もっと見る」登録と同じ設定へ追加する。"""
         recommendations = getattr(self.services, 'recommendations', None)
-        if not self._usable() or recommendations is None or not author_id:
+        current = self._action_current()
+        if not current() or recommendations is None or not author_id:
             return False
 
         def work():
@@ -248,17 +262,24 @@ class RankingCardMenus:
                 state = recommendations.snapshot()
             except Exception:
                 state = recommendations.refresh()
+            if not current():
+                return False
             if not state.get('writable'):
                 raise HideUnavailable()
-            return recommendations.boost(author_id, author_name, True, state['revision'])
+            recommendations.boost(author_id, author_name, True, state['revision'])
+            return True
 
         try:
-            await asyncio.to_thread(work)
+            ok = await asyncio.to_thread(work)
         except HideUnavailable:
-            self._say_action('もっと見る登録の保存先が未指定のため、追加できません。')
+            if current():
+                self._say_action('もっと見る登録の保存先が未指定のため、追加できません。')
             return False
         except Exception:
-            self._say_action('もっと見るに追加できませんでした。')
+            if current():
+                self._say_action('もっと見るに追加できませんでした。')
+            return False
+        if not ok or not current():
             return False
         self._say_action(f'「{author_name or author_id}」をもっと見るに追加しました。')
         return True
@@ -270,10 +291,7 @@ class RankingCardMenus:
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or ''
         url = pixiv_url(art.work_id)
-        epoch = self.epoch
-
-        def current():
-            return self._usable() and self.epoch == epoch
+        current = self._action_current()
 
         from .pixiv_action_buttons import pixiv_actions_unavailable_reason
         bm_reason = (None if actions.can_write() and bool(author_id) else
