@@ -150,6 +150,7 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
             assert not policy._records
             assert display.get_display_image_bytes(LATE) == b'fixture'
         assert not gates._serial_stop_pending()
+        assert not local.gate.snapshot().blocked
         assert shared.preview_uncertain_get_recovery() is None
 
 
@@ -200,13 +201,17 @@ def test_final_get_checkpoint_runs_inside_owned_gate_after_generation(tmp_path, 
         with pytest.raises(expected[mode]):
             read.result(5)
     assert not sent
+    assert not local.gate.snapshot().blocked
     assert shared.preview_uncertain_get_recovery() is None
     assert not gates._serial_stop_pending()
 
 
-def test_paused_job_releases_the_cdn_turn_until_explicit_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize('operation', ('home', 'saved', 'ugoira'))
+@pytest.mark.parametrize('pause_point', ('waiting', 'after-generation'))
+def test_paused_job_releases_the_cdn_turn_until_explicit_resume(tmp_path, monkeypatch, operation, pause_point):
     local, shared, credential = linked_owners(tmp_path)
     entered, release, paused = Event(), Event(), Event()
+    checked, finish_check = Event(), Event()
     queued = observe_serial_wait(monkeypatch, 'pixivvault-jobs')
     sent = []
 
@@ -228,9 +233,29 @@ def test_paused_job_releases_the_cdn_turn_until_explicit_resume(tmp_path, monkey
     with guarded_reader(local, shared, credential, wire) as reader, ThreadPoolExecutor(2) as pool:
         policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5))
         reader.set_retry_policy(policy)
+        reader._verified_identity = '55'
+        transport = type(reader._transport)
+        original_generation = transport._require_generation
+
+        def generation(self, *revisions):
+            original_generation(self, *revisions)
+            if pause_point == 'after-generation' and current_thread().name == 'pixivvault-jobs':
+                checked.set()
+                assert finish_check.wait(6)
+
+        monkeypatch.setattr(transport, '_require_generation', generation)
+        manifest = parse_ugoira_manifest({
+            'originalSrc': 'https://i.pximg.net/img-zip-ugoira/offline/1_ugoira.zip',
+            'frames': [{'file': '000000.jpg', 'delay': 100}], 'work_id': '1'}, work_id='1')
 
         def run(_job, _context):
-            assert reader._get('home', HOME, deadline=monotonic() + 20) == b'fixture'
+            if operation == 'saved':
+                body = reader.get_image_bytes(SAVED)
+            elif operation == 'ugoira':
+                body = reader.get_ugoira_archive(manifest)
+            else:
+                body = reader._get('home', HOME, deadline=monotonic() + 20)
+            assert body == b'fixture'
             return 'success'
 
         service = JobService(job_request_runner(run))
@@ -239,7 +264,12 @@ def test_paused_job_releases_the_cdn_turn_until_explicit_resume(tmp_path, monkey
             assert entered.wait(3)
             job = service.enqueue('fixture', 'attempt')
             assert queued.wait(3)
+            if pause_point == 'after-generation':
+                release.set()
+                assert checked.wait(4)
+                assert shared.gate.inflight_path.is_file()
             assert service.control(job.job_id, 'pause')
+            finish_check.set()
             assert paused.wait(3)
             release.set()
             assert first.result(4) == b'fixture'
@@ -251,13 +281,15 @@ def test_paused_job_releases_the_cdn_turn_until_explicit_resume(tmp_path, monkey
             assert service.control(job.job_id, 'resume')
             with service._condition:
                 assert service._condition.wait_for(lambda: service.snapshot()[0].state == 'done', 5)
-            assert sent == [FIRST, LATE, HOME]
+            expected = {'home': HOME, 'saved': SAVED, 'ugoira': manifest.archive_url}
+            assert sent == [FIRST, LATE, expected[operation]]
         finally:
             release.set()
+            finish_check.set()
             service.close()
 
 
-@pytest.mark.parametrize('mode', ('cancel', 'deadline', 'healthy'))
+@pytest.mark.parametrize('mode', ('cancel', 'deadline', 'close', 'healthy'))
 def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatch, mode):
     from pixivvault_nicegui.request_policy import _FRESH_GET
 
@@ -275,7 +307,8 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
             raise _PooledConnectionLost()
         return b'fixture'
 
-    with guarded_reader(local, shared, credential, wire) as reader, ThreadPoolExecutor(2) as images, \
+    with guarded_reader(local, shared, credential, wire) as reader, \
+            guarded_reader(local, shared, credential, wire) as display, ThreadPoolExecutor(2) as images, \
             ThreadPoolExecutor(1, thread_name_prefix='serial-contender') as reads:
         reader.set_retry_policy(RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5)))
         cls = type(reader._transport)
@@ -299,7 +332,7 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
         work = reads.submit(contender, deadline)
         try:
             assert reconnect.wait(3)
-            first = images.submit(reader.get_display_image_bytes, FIRST)
+            first = images.submit(display.get_display_image_bytes, FIRST)
             assert image_entered.wait(3)
             allow_reconnect.set()
             assert queued.wait(3)
@@ -310,8 +343,12 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
             elif mode == 'deadline':
                 with pytest.raises(ReadDeadlineExceeded):
                     work.result(4)
+            elif mode == 'close':
+                reader.close()
+                with pytest.raises(ClientClosed):
+                    work.result(4)
             else:
-                late = images.submit(reader.get_display_image_bytes, LATE)
+                late = images.submit(display.get_display_image_bytes, LATE)
         finally:
             allow_reconnect.set()
             release_image.set()
