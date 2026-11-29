@@ -1061,7 +1061,8 @@ class LibraryView(ViewerController):
                 if saved_author is not None and state.open_author(saved_author):
                     while state.shown_page_count < saved_page_limit and state.has_more_pages:
                         state.load_more_pages()
-            viewer_state = GalleryState(work.artwork for work in snapshot.works)
+            viewer_state = (GalleryState(()) if self.navigation_view == 'bookmarks'
+                            else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
             if self.author_grid.publish([]):
@@ -1092,7 +1093,9 @@ class LibraryView(ViewerController):
         previous.close()
         if self.bookmarks is not None:
             self.bookmarks.refresh(reset_controls=not after_viewer)
-        self._build_viewer_state()
+        # The dedicated bookmark tab constructs its viewer state on open.
+        if self.navigation_view != 'bookmarks':
+            self._build_viewer_state()
         self.load_error = False
         self.refresh_error = False
         self.search_input.set_value(state.query)
@@ -1243,6 +1246,8 @@ class LibraryView(ViewerController):
         await self._open_author_art(author.representative.artwork)
 
     def render_authors(self, *, changed_author_ids=None) -> None:
+        if self.navigation_view == 'bookmarks':
+            return
         visible = self.state.visible_authors
         previous = self.author_cards
         self.author_cards = {
@@ -1765,7 +1770,6 @@ class LibraryView(ViewerController):
             if self.subview == 'bookmarks':
                 if self.navigation_view == 'bookmarks':
                     self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                    self.bookmark_state.replace_known(work.artwork for work in self.services.library_snapshot().works)
                     self._refresh_bookmark_projection()
                 self._maybe_auto_refresh_bookmarks()
             elif (self.search_scope == 'pixiv' and self.state.query

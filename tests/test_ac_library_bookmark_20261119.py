@@ -44,6 +44,32 @@ async def test_bookmark_text_and_paging():
 
 
 @pytest.mark.asyncio
+async def test_standalone_bookmarks_build_viewer_state_only_when_opened(monkeypatch):
+    from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = ApplicationServices(live_client=FakeSource())
+    client = Client(ui.page('/_standalone_bookmark'))
+    try:
+        await services.refresh_bookmark_cache()
+        saved = Artwork('101', 'saved work', 'saved author')
+        services.library = LibrarySnapshot((LibraryWork(saved, '17'),))
+        with client:
+            view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
+            view.set_active(True)
+            assert '202' in view.bookmarks.cards
+            assert not view.author_cards
+            assert not view._viewer_state.artworks
+
+            view.open_bookmark('202')
+            assert view._viewer_state.selected_id == '202'
+            assert saved in view._viewer_state.artworks
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_revisit_refresh_respects_setting():
     services = ApplicationServices()
     client = Client(ui.page('/_ac_bookmark_revisit'))

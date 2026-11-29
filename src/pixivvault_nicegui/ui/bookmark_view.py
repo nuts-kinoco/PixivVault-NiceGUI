@@ -206,7 +206,8 @@ class BookmarkView:
             self._session = object()
         if reset_controls or (active_changed and self.state.active):
             self.grid.retry_failed_images()
-        self.more_cell.set_visibility(self.state.has_more)
+        has_more = len(visible) < len(matches)
+        self.more_cell.set_visibility(has_more)
         status = self.state.status
         persistence_unconfirmed = (self.cache_persistence_unconfirmed is not None
                                    and self.cache_persistence_unconfirmed())
@@ -226,14 +227,14 @@ class BookmarkView:
                     messages["fetch_failed"] = "取得に失敗しました。現在の一覧を表示しています。再読込できます"
                 else:
                     messages["fetch_failed"] = "取得に失敗しました。保存済みのブックマークを表示しています。再読込できます"
-            elif self.state.items and not self.state.matched_items:
+            elif self.state.items and not matches:
                 messages["fetch_failed"] = "取得に失敗しました。条件に合うブックマークがありません。再読込できます"
         self.message.set_text(messages.get(status, ""))
         self.message.set_visibility(status != "ready")
         self.retry.set_visibility(status != "loading")
-        matched, total = len(self.state.matched_items), len(self.state.items)
+        matched, total = len(matches), len(self.state.items)
         count = (f"{matched} 件中 {len(visible)} 件を表示 / 全 {total} 件"
-                 if self.state.has_more else f"{matched} 件 / 全 {total} 件")
+                 if has_more else f"{matched} 件 / 全 {total} 件")
         self.counter.set_text(count if self.state.has_remote_cache else "ブックマークは未読込です")
         try:
             freshness = datetime.fromisoformat(self.state.loaded_at).strftime('%Y-%m-%d %H:%M')
