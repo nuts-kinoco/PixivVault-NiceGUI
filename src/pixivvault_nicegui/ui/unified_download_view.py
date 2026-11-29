@@ -213,6 +213,7 @@ class UnifiedDownloadView:
         self._counts_at = float("-inf")
         self._unsubscribe = None
         self._rows: dict[str, dict] = {}
+        self._empty_author_row = None
         self._loaded = False
         self.engine_error = ""
         self._provision_engine()
@@ -674,8 +675,7 @@ class UnifiedDownloadView:
             account, rows = None, ()
         if self.closed:
             return False
-        self.author_snapshot_account = account
-        self.authors = [dict(row) for row in rows]
+        self._replace_authors(rows, account)
         identify = getattr(self.services, "_confirm_bookmark_run_account", None)
         if callable(identify):
             try:
@@ -702,11 +702,19 @@ class UnifiedDownloadView:
         return True
 
     def apply_authors(self, rows):
-        self.author_snapshot_account = None
-        self.authors = [dict(row) for row in rows]
+        self._replace_authors(rows, None)
         self._loaded = True
         self.page = 0
         self.render_all()
+
+    def _replace_authors(self, rows, account):
+        previous = ({str(row['user_id']): row for row in self.authors}
+                    if getattr(self, 'author_snapshot_account', None) == account else {})
+        self.author_snapshot_account = account
+        self.authors = []
+        for row in rows:
+            old = previous.get(str(row['user_id']))
+            self.authors.append(old if old == row else dict(row))
 
     # ------------------------------------------------------------------ state queries
     def shown_authors(self):
@@ -1332,15 +1340,31 @@ class UnifiedDownloadView:
             return
         shown, window, pages = self.window()
         chosen = set(self.target_ids())
-        self.author_list.clear()
-        self._rows = {}
+        visible = {str(author['user_id']): author for author in window}
+        for uid, entry in tuple(self._rows.items()):
+            if visible.get(uid) is not entry['author']:
+                entry['row'].delete()
+                del self._rows[uid]
         with self.author_list:
             if not window and self._loaded:
-                ui.label("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
-                         if not self.authors else "条件に合う作者はいません。").classes("pv-ud-empty").props(
-                    "data-testid=unified-empty")
-            for author in window:
-                self._row(author, str(author["user_id"]) in chosen)
+                message = ("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
+                           if not self.authors else "条件に合う作者はいません。")
+                if self._empty_author_row is None:
+                    self._empty_author_row = ui.label(message).classes("pv-ud-empty").props("data-testid=unified-empty")
+                else:
+                    self._empty_author_row.set_text(message)
+            elif self._empty_author_row is not None:
+                self._empty_author_row.delete()
+                self._empty_author_row = None
+            children = self.author_list.default_slot.children
+            for index, (uid, author) in enumerate(visible.items()):
+                if uid not in self._rows:
+                    self._row(author, uid in chosen)
+                entry = self._rows[uid]
+                if children[index] is not entry['row']:
+                    entry['row'].move(target_index=index)
+                entry['count'].set_text(str(self.work_counts.get(uid, 0)))
+        self._rows = {uid: self._rows[uid] for uid in visible}
         total = len(shown)
         if total == 0:
             note = f"0 / {len(self.authors)} 人"
@@ -1355,7 +1379,7 @@ class UnifiedDownloadView:
         for button, disabled in ((self.prev_button, self.page <= 0), (self.next_button, self.page >= pages - 1)):
             button.set_visibility(pages > 1)
             self._set_disabled(button, disabled)
-        self._sync_header_check()
+        self._sync_marks()
 
     def _row(self, author, picked):
         uid = str(author["user_id"])
@@ -1392,7 +1416,7 @@ class UnifiedDownloadView:
             row.on("keydown.escape", js_handler=f"() => runMethod({name_tip.id}, 'hide', [])")
             id_label = ui.label(uid).classes("pv-ud-c-id")
             id_label.props["title"] = uid
-            ui.label(str(self.work_counts.get(uid, 0))).classes("pv-ud-c-count").props("data-testid=unified-row-count")
+            count = ui.label(str(self.work_counts.get(uid, 0))).classes("pv-ud-c-count").props("data-testid=unified-row-count")
             last_text = U.format_last_downloaded(local_stamp(author.get("last_downloaded")))
             last_label = ui.label(last_text).classes("pv-ud-c-last").props(
                 "data-testid=unified-row-last")
@@ -1400,7 +1424,7 @@ class UnifiedDownloadView:
         row.on("click", lambda _e, u=uid: self.toggle_pick(u))
         for key in ("space", "enter"):
             row.on(f"keydown.{key}.prevent.stop", lambda _e, u=uid: self.toggle_pick(u))
-        self._rows[uid] = dict(row=row, icon=icon, star=star, star_icon=star_icon)
+        self._rows[uid] = dict(row=row, icon=icon, star=star, star_icon=star_icon, author=author, count=count)
 
     def _update_row(self, uid):
         entry = self._rows.get(uid)
@@ -1419,8 +1443,11 @@ class UnifiedDownloadView:
         chosen = set(self.target_ids())
         for uid, entry in self._rows.items():
             picked = uid in chosen
-            entry["row"].props["data-picked"] = "true" if picked else "false"
-            entry["row"].props["aria-checked"] = "true" if picked else "false"
+            flag = "true" if picked else "false"
+            if entry["row"].props["data-picked"] == flag:
+                continue
+            entry["row"].props["data-picked"] = flag
+            entry["row"].props["aria-checked"] = flag
             entry["row"].update()
             entry["icon"].set_visibility(picked)
         self._sync_header_check()
