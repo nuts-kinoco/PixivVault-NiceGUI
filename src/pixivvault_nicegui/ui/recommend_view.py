@@ -164,9 +164,9 @@ class RecommendView:
         epoch=self.epoch
         try:
             self._set_busy(True, text='保存済み結果を読み込んでいます…')
-            data=await asyncio.to_thread(self.controller.refresh)
+            data, preparation = await self._read_publication(self.controller.refresh)
             if self.active and self.epoch==epoch:
-                if not await self._publish(data,epoch,preserve_viewer=preserve_viewer):return
+                if not self._publish(data,epoch,preparation,preserve_viewer=preserve_viewer):return
                 unavailable=data.get('unavailable', ())
                 if unavailable:
                     message = '保存結果を確認できない項目があります：' + '・'.join(LABELS.get(k,k) for k in unavailable)
@@ -194,9 +194,9 @@ class RecommendView:
             return False
         try:
             self._set_busy(True, text=busy_text)
-            data=await asyncio.to_thread(apply)
+            data, preparation = await self._read_publication(apply)
             if data is not None and current():
-                if not await self._publish(data,epoch):return False
+                if not self._publish(data,epoch,preparation):return False
                 message = '一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。' if data.get('errors') else '専用設定に保存しました。'
                 if show_count:
                     groups = [group for rows in data['sections'].values() for group in rows]
@@ -207,9 +207,9 @@ class RecommendView:
         except Exception:
             if current():
                 try:
-                    data=await asyncio.to_thread(self.controller.snapshot)
+                    data, preparation = await self._read_publication(self.controller.snapshot)
                     if current():
-                        await self._publish(data,epoch)
+                        self._publish(data,epoch,preparation)
                 except Exception:pass
                 if self.active and not self.closed and self.epoch==epoch:
                     self.notice.set_text('取得または保存に失敗しました。前の結果とページを保持しています。再読込後に再試行できます。')
@@ -341,14 +341,15 @@ class RecommendView:
         self._selection_media=None
         if media is not None and media is not self._media:media.close()
 
-    def _visible_groups(self, data):
+    def _visible_groups(self, data, *, visible=None):
         if data is None:return ()
+        visible = self.visible if visible is None else visible
         result=[]
         for kind in data['order']:
             if kind=='trend' or kind in data['collapsed'] or kind in data['unavailable']:continue
             for group in data['sections'].get(kind,()):
                 if kind=='certain' and group.key in data.get('certain_group_collapsed',()):continue
-                count=self.visible.get((kind,group.key),self.step)
+                count=visible.get((kind,group.key),self.step)
                 if group.works:
                     result.append(RecommendationDisplayGroup(kind,group.key,group.works[:count]))
         return tuple(result)
@@ -370,7 +371,33 @@ class RecommendView:
                                  else RecommendationVisual(observer))
         return self._visual_shadow
 
-    async def _publish(self,data,epoch,*,preserve_viewer=False):
+    async def _read_publication(self, callback):
+        visual = self._visual_binding()
+        media = self._media
+        generation = self._render_generation
+        visible = dict(self.visible)
+
+        def read():
+            data = callback()
+            if (data is None or visual is None or media is None
+                    or not notify_shadow(visual.enabled, route='recommendation_enabled')):
+                return data, None
+            groups = self._visible_groups(data, visible=visible)
+            works = tuple(work for group in groups for work in group.works)
+            if not notify_shadow(media.matches, works, route='recommendation_media'):
+                return data, None
+
+            def prepare_display():
+                exposure_epoch = visual.exposure_epoch()
+                captured = media.capture_display(groups, view_lookup=visual.observed_view_sha)
+                return exposure_epoch, captured, visual.prepare(captured)
+
+            result = notify_shadow(prepare_display, route='recommendation_prepare')
+            return data, (generation, (visual, media, groups, *result)) if result is not None else None
+
+        return await asyncio.to_thread(read)
+
+    def _publish(self,data,epoch,prepared,*,preserve_viewer=False):
         if self.closed or not self.active or self.epoch != epoch:
             return False
         visual=self._visual_binding()
@@ -380,27 +407,12 @@ class RecommendView:
             if not preserve_viewer:
                 self._recommend_viewer.close_viewer(restore_focus=False)
             return True
-        generation=self._render_generation
-        preparation=None
-        if visual is not None and media is not None and notify_shadow(visual.enabled,route='recommendation_enabled'):
-            groups=self._visible_groups(data)
-            works=tuple(work for group in groups for work in group.works)
-            if notify_shadow(media.matches,works,route='recommendation_media'):
-                def prepare_display():
-                    exposure_epoch=visual.exposure_epoch()
-                    captured=media.capture_display(groups,view_lookup=visual.observed_view_sha)
-                    return exposure_epoch,captured,visual.prepare(captured)
-                result=await asyncio.to_thread(notify_shadow,prepare_display,route='recommendation_prepare')
-                if (result is not None and generation==self._render_generation and self._media is media
-                        and self._visual_binding() is visual):
-                    preparation=(visual,media,groups,*result)
-        if self.closed or not self.active or self.epoch!=epoch:
-            return False
         self.data=data
-        if preparation is None:
-            self.render(preserve_viewer=preserve_viewer)
+        if (prepared is not None and prepared[0] == self._render_generation
+                and prepared[1][0] is visual and prepared[1][1] is media):
+            self.render(preserve_viewer=preserve_viewer,visual_preparation=prepared[1])
         else:
-            self.render(preserve_viewer=preserve_viewer,visual_preparation=preparation)
+            self.render(preserve_viewer=preserve_viewer)
         return True
 
     def _visual_slots(self, visual, groups, old_media, protected, preparation, stamp):

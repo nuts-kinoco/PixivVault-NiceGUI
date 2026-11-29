@@ -138,6 +138,40 @@ async def test_unchanged_recommendation_refresh_keeps_current_controls(client, t
         services.close()
 
 
+async def test_recommendation_refresh_prepares_unchanged_media_in_one_worker(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _ = make_recommendations(tmp_path)
+    try:
+        with client:
+            view = RecommendView(services)
+            view.active = True
+            await view.refresh()
+            observed = []
+            jobs = []
+            to_thread = asyncio.to_thread
+
+            async def observe(function, *args, **kwargs):
+                jobs.append(function)
+                return await to_thread(function, *args, **kwargs)
+
+            class Visual:
+                def enabled(self): return True
+                def exposure_epoch(self): return 1
+                def observed_view_sha(self, *_): return None
+                def prepare(self, captured): return captured
+
+            visual = Visual()
+            monkeypatch.setattr(asyncio, 'to_thread', observe)
+            monkeypatch.setattr(view, '_visual_binding', lambda: visual)
+            monkeypatch.setattr(view, 'render', lambda **kw: observed.append(kw['visual_preparation']))
+            await view.refresh()
+            assert len(jobs) == 1
+            assert observed[0][0] is visual
+            view.close()
+    finally:
+        services.close()
+
+
 async def test_ranking_opens_with_cached_pages_without_scheduling_metadata_read(client, monkeypatch):
     from pixivvault_nicegui.shared_image_cache import SharedImageCache
 
