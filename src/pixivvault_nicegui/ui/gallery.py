@@ -84,7 +84,8 @@ class GalleryView(ViewerController):
         return dict(work_id=art.work_id, rank=f'#{rank}', src=source, title=art.title,
                     author=art.author, author_id=art.author_id, heart=self._card_heart(art), menu_id=menu_id,
                     menu=[dict(key=e.key, label=e.label, icon=e.icon, enabled=e.enabled,
-                               href=e.href, testid=e.testid or f'{menu_id}-{e.key}')
+                               href=e.href, testid=e.testid or f'{menu_id}-{e.key}',
+                               disabled_reason=e.disabled_reason)
                           for e in entries])
 
     async def _grid_event(self, event):
@@ -114,6 +115,11 @@ class GalleryView(ViewerController):
                 if isawaitable(result):
                     await result
                 return
+
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self._viewer_state is not self.state:
+            return ()
+        return tuple(work_id for work_id, card in self.cards.items() if card.data['src'])
 
     async def open_card_author(self,art,state,menu=None):
         if (state is not self.state or self.state.closed or not self._viewer_active

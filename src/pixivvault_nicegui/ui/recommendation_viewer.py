@@ -1,13 +1,16 @@
 """Recommendation selection over the shared ArtworkViewer/controller."""
 from __future__ import annotations
 
+import asyncio
+from inspect import isawaitable
+
 from ..state import GalleryState
 from .viewer_controller import ViewerController
 
 
 class _ViewerServices:
     def __init__(self, services):
-        self.parent = services
+        self.parent = self._pixiv_action_services = services
         self.images = getattr(services, 'images', None)
 
     def __getattr__(self, name):
@@ -22,11 +25,14 @@ class RecommendationViewer(ViewerController):
         self._on_author = on_author
         self.selection = None
         self.closed = False
+        self._work_ids: tuple[str, ...] = ()
+        self._on_select_work = None
+        self._nav_serial = 0
         self._init_viewer(_ViewerServices(services), GalleryState(()), host,
                           test_id=test_id, image_test_id='recommend-viewer-image')
         self.set_viewer_active(False)
 
-    def show(self, selection, *, card_size):
+    def show(self, selection, *, card_size, work_ids=None, on_select_work=None):
         if self.closed or selection.closed:
             raise RuntimeError('recommendation viewer closed')
         # Do not call the public close callback while adopting this request.
@@ -41,8 +47,55 @@ class RecommendationViewer(ViewerController):
         self._viewer_state = state
         self._image_provider = selection.images
         self.selection = selection
+        self._work_ids = tuple(dict.fromkeys(str(w) for w in (work_ids or ()) if w))
+        self._on_select_work = on_select_work
+        self._nav_serial += 1
         self.set_viewer_active(True)
         super().open(selection.artwork.work_id)
+
+    def has_selection(self, work_id, work_ids) -> bool:
+        return (self.selection is not None and not self.selection.closed
+                and self._viewer_state.selected_id == work_id and self._work_ids == work_ids)
+
+    def _sync_work_navigation(self) -> None:
+        art = self._viewer_state.selected_artwork
+        if (self._work_ids and self._on_select_work is not None
+                and art is not None and art.work_id in self._work_ids):
+            index = self._work_ids.index(art.work_id)
+            visible = len(self._work_ids) > 1
+            self.viewer.set_work_navigation(
+                visible=visible,
+                has_previous=bool(visible and index > 0),
+                has_next=bool(visible and index + 1 < len(self._work_ids)),
+            )
+            return
+        super()._sync_work_navigation()
+
+    def move_work(self, delta: int) -> None:
+        if not self._viewer_active or self.closed or self._viewer_state.closed:
+            return
+        art = self._viewer_state.selected_artwork
+        if (self._work_ids and self._on_select_work is not None
+                and art is not None and art.work_id in self._work_ids):
+            index = self._work_ids.index(art.work_id)
+            target = index + delta
+            if not 0 <= target < len(self._work_ids) or target == index:
+                return
+            target_id = self._work_ids[target]
+            callback = self._on_select_work
+            self._nav_serial += 1
+            serial = self._nav_serial
+
+            async def select():
+                if serial != self._nav_serial:
+                    return
+                result = callback(target_id)
+                if isawaitable(result):
+                    await result
+
+            asyncio.create_task(select())
+            return
+        super().move_work(delta)
 
     async def _open_author(self, event=None):
         if self._on_author is None:
@@ -59,6 +112,9 @@ class RecommendationViewer(ViewerController):
         if self._on_hidden is not None:self._on_hidden(art.work_id)
 
     def close_viewer(self, *, restore_focus=True):
+        self._work_ids = ()
+        self._on_select_work = None
+        self._nav_serial += 1
         self._on_selection_close()
         super().close_viewer(restore_focus=restore_focus)
         if self.selection is not None:

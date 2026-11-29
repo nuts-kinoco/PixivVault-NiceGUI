@@ -161,7 +161,8 @@ async def test_record_open_does_not_report_unavailable_or_closed_ui(tmp_path, mo
         history = view.view_history
         calls = []
 
-        async def fail(wid):
+        async def fail(wid, *, is_current):
+            assert is_current()
             calls.append(wid)
             history.close()
             raise OSError('fixture record failed')
@@ -202,36 +203,36 @@ async def test_late_expired_toast_undo_releases_browser_guard_without_doing_undo
 
 async def test_open_picture_does_not_publish_after_failed_reload(tmp_path, monkeypatch):
     view, _, service, cleanup = await open_discovery_view(tmp_path, monkeypatch)
-    recorded, release = asyncio.Event(), asyncio.Event()
+    resolving, release = asyncio.Event(), asyncio.Event()
     opened = []
     pending = None
     try:
-        original_record = view.view_history.record_open
+        wid = view.state.current_artwork.work_id
+        saved_candidate = service._candidates.pop(wid)
 
-        async def record(wid):
-            await original_record(wid)
-            recorded.set()
+        async def slow_resolve(work_id, *, is_current=None):
+            resolving.set()
             await release.wait()
+            service._candidates[work_id] = saved_candidate
 
         async def broken_session():
             raise OSError('fixture reload failed')
 
-        monkeypatch.setattr(view.view_history, 'record_open', record)
+        monkeypatch.setattr(service, 'resolve_history_candidate', slow_resolve)
         monkeypatch.setattr(view.view_history.viewer, 'show', lambda *args, **kw: opened.append(args))
         monkeypatch.setattr(service, 'open_session', broken_session)
-        event = SimpleNamespace(args=dict(work_id=view.state.current_artwork.work_id,
-                                          generation=view.state.generation))
+        event = SimpleNamespace(args=dict(work_id=wid, generation=view.state.generation))
         with view.client:
             pending = asyncio.create_task(view._open_learning_picture(event))
             async with asyncio.timeout(3):
-                await recorded.wait()
+                await resolving.wait()
                 view.reload_storage()
                 while view._storage_busy:
                     await asyncio.sleep(.01)
                 release.set()
                 await pending
         assert not opened
-        assert (await service.view_history())[0]['open_count'] == 1
+        assert await service.view_history() == []
     finally:
         release.set()
         if pending is not None:
@@ -244,7 +245,7 @@ async def test_late_history_write_error_preserves_reload_recovery_message(tmp_pa
     entered, release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
-        async def broken_record(wid):
+        async def broken_record(wid, *, is_current=None):
             entered.set()
             await release.wait()
             raise OSError('fixture history failed')

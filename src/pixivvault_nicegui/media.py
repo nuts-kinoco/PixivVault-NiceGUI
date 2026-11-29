@@ -116,8 +116,9 @@ class DemoImageCatalog:
                 raise RuntimeError("catalog closed")
             artwork = self._validate(work_id, page_no, variant)
             key = (work_id, page_no, variant)
+            cache_generation = self._shared_cache.generation if self._shared_cache is not None else None
             if self._shared_cache is not None:
-                cached=self._shared_cache.get(key)
+                cached=self._shared_cache.get(key,generation=cache_generation)
                 if cached is not None:
                     self._hits+=1
                     return cached
@@ -129,7 +130,7 @@ class DemoImageCatalog:
             data = _png(work_id, page_no, variant, artwork.aspect_ratio)
             blob = ImageBlob(data, "image/png", '"' + hashlib.sha256(data).hexdigest() + '"')
             if self._shared_cache is not None:
-                self._shared_cache.put(key,blob)
+                self._shared_cache.put(key,blob,generation=cache_generation)
                 return blob
             if len(data) <= self._max_bytes:
                 while self._cache and self._bytes + len(data) > self._max_bytes:

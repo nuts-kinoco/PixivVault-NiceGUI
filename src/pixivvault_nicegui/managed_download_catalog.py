@@ -219,31 +219,39 @@ class ManagedDownloadCatalog:
             self._check(work_id, page_no, variant)
             return self._shared_cache.get((work_id,page_no,variant)) if self._shared_cache is not None else self._cache.get((work_id, page_no, variant))
 
-    def _decode(self, relative, receipt, digest, page_no, variant):
+    def _decode(self, relative, receipt, digest, page_no, variant, cache, generation):
+        source_page = self.source_pages[receipt['work_id']][page_no]
+        raw = self._writer.read_saved_page(relative, source_page, digest)
+        entry = receipt["files"][source_page]
+        if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+            raise MediaUnavailable("saved image has changed")
+        if variant in ('view', 'original'):
+            # Keep the managed receipt's exact size, format and SHA-256 checks.
+            from .image_original import verified_original_blob, verified_view_blob
+            expected_size = (entry['width'], entry['height'])
+            try:
+                if variant == 'view':
+                    with _DECODE:
+                        with self._lock:
+                            self._check(receipt['work_id'], page_no, variant)
+                        blob = verified_view_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
+                else:
+                    blob = verified_original_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
+                suffix = str(entry['format']).lower()
+                expected_mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+                                 'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}.get(suffix)
+                if blob.media_type != expected_mime:
+                    raise ValueError('original format changed')
+                return blob
+            except ValueError:
+                raise MediaUnavailable('saved original image could not be verified') from None
         with _DECODE:
-            source_page = self.source_pages[receipt['work_id']][page_no]
-            raw = self._writer.read_saved_page(relative, source_page, digest)
-            entry = receipt["files"][source_page]
-            if not isinstance(raw, bytes) or len(raw) != entry["bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
-                raise MediaUnavailable("saved image has changed")
-            if variant == 'original':
-                # The managed receipt already pins the exact original-size
-                # bytes. Do not decode/resize, change the receipt or re-fetch.
-                from .image_original import verified_original_blob
-                try:
-                    blob=verified_original_blob(raw, expected_size=(entry['width'],entry['height']))
-                    suffix=str(entry['format']).lower()
-                    expected_mime={'jpg':'image/jpeg','jpeg':'image/jpeg',
-                                   'png':'image/png','webp':'image/webp','gif':'image/gif'}.get(suffix)
-                    if blob.media_type != expected_mime:
-                        raise ValueError('original format changed')
-                    return blob
-                except ValueError:
-                    raise MediaUnavailable('saved original image could not be verified') from None
+            with self._lock:
+                self._check(receipt["work_id"], page_no, variant)
             disk_key=("managed-thumbnail-v1:"+receipt["work_id"]+":"+str(source_page)+":"+entry["sha256"]+":"+digest) if variant=="thumb" else None
             key=(receipt["work_id"],page_no,variant)
-            if self._shared_cache is not None and disk_key is not None:
-                cached=self._shared_cache.get(key,disk_key=disk_key)
+            if cache is not None and disk_key is not None:
+                cached=cache.get(key,disk_key=disk_key,generation=generation)
                 if cached is not None:return cached
             try:
                 with Image.open(BytesIO(raw)) as img:
@@ -252,7 +260,7 @@ class ManagedDownloadCatalog:
                     expected_format = "JPEG" if entry["format"].lower() in ("jpg", "jpeg") else entry["format"].upper()
                     if img.format != expected_format:
                         raise MediaUnavailable("saved image format changed")
-                    size = (192, 192) if variant == "thumb" else (1920, 1920)
+                    size = (192, 192)
                     img.draft("RGB", size)
                     img.thumbnail(size)
                     out = BytesIO()
@@ -261,7 +269,8 @@ class ManagedDownloadCatalog:
                 raise MediaUnavailable("saved image decode failed") from exc
             data = out.getvalue()
             blob=ImageBlob(data, "image/png", '"' + hashlib.sha256(data).hexdigest() + '"')
-            if self._shared_cache is not None and disk_key is not None:self._shared_cache.put(key,blob,disk_key=disk_key)
+            if cache is not None and disk_key is not None:
+                cache.put(key,blob,disk_key=disk_key,generation=generation)
             return blob
 
     def image_token(self, work_id, page_no=0, variant='view'):
@@ -273,8 +282,10 @@ class ManagedDownloadCatalog:
     def get_fresh(self, work_id, page_no=0, variant='view'):
         with self._lock:
             relative, receipt, digest = self._check(work_id, page_no, variant)
+            cache = self._shared_cache
+            generation = cache.generation if cache is not None else None
         try:
-            blob = self._decode(relative, receipt, digest, page_no, variant)
+            blob = self._decode(relative, receipt, digest, page_no, variant, cache, generation)
         except (OSError, ValueError, KeyError) as exc:
             raise MediaUnavailable('saved image read failed') from exc
         with self._lock:
@@ -286,22 +297,25 @@ class ManagedDownloadCatalog:
         with self._lock:
             relative, receipt, digest = self._check(work_id, page_no, variant)
             key = (work_id, page_no, variant)
-            cached = self._shared_cache.get(key) if self._shared_cache is not None else self._cache.get(key)
+            cache = self._shared_cache
+            generation = cache.generation if cache is not None else None
+            cached = cache.get(key,generation=generation) if cache is not None else self._cache.get(key)
             if cached is not None:
                 if self._shared_cache is None:self._cache.move_to_end(key)
                 return cached
         try:
-            blob = self._decode(relative, receipt, digest, page_no, variant)
+            blob = self._decode(relative, receipt, digest, page_no, variant, cache, generation)
         except (OSError, ValueError, KeyError) as exc:
             raise MediaUnavailable("saved image read failed") from exc
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            existing = self._shared_cache.get(key) if self._shared_cache is not None else self._cache.get(key)
+            existing = cache.get(key,generation=generation) if cache is not None else self._cache.get(key)
             if existing is not None:
                 return existing
             if self._shared_cache is not None:
-                self._shared_cache.put(key,blob)
+                if self._shared_cache is cache:
+                    cache.put(key,blob,generation=generation)
                 return blob
             if len(blob.data) <= _CACHE_LIMIT:
                 while self._cache and self._cache_bytes + len(blob.data) > _CACHE_LIMIT:

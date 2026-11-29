@@ -102,6 +102,7 @@ class LibraryView(ViewerController):
         self.author_cards = {}
         self.page_cards = {}
         self._rendered_source = None
+        self._viewer_state_key = None
         # Old cards may still have queued client events after a full reload.
         # LibraryState generation starts at zero again, so also compare identity.
         self._page_session = object()
@@ -495,7 +496,7 @@ class LibraryView(ViewerController):
         state._by_author = {author.author_id: author for author in state._all_authors}
         state._refresh_matches()
         state._invalidate()
-        self.render_authors()
+        self.render_authors(changed_author_ids=changed)
         self._sync_panels()
 
     def _legacy_current(self,state,generation,epoch):
@@ -800,6 +801,7 @@ class LibraryView(ViewerController):
             self.bookmarks.refresh()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
+        self._bookmark_open_epoch += 1
         was_open = self._viewer_state.viewer_open
         returns_to_redraw = (was_open and restore_focus and self.active and not self.closed
                              and (self._bookmark_projection_pending
@@ -914,16 +916,40 @@ class LibraryView(ViewerController):
             with self.client:
                 self.bookmarks.refresh()
 
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self.subview == 'bookmarks':
+            return tuple(wid for wid, card in self.bookmarks.cards.items() if not card['disabled'])
+        if self._viewer_focus_page is not None:
+            return tuple(dict.fromkeys(wid for (wid, _), card in self.page_cards.items()
+                                       if not card['disabled']))
+        return ()
+
+    def _open_viewer_work(self, work_id: str) -> None:
+        if self.subview == 'bookmarks':
+            self.open_bookmark(work_id)
+        else:
+            self.open_page(work_id, 0)
+
     def _build_viewer_state(self) -> None:
         # Local data wins for downloaded works; remote-only entries must also
         # exist in the viewer instead of being silently ignored on click.
-        artwork = {work.work_id: work.artwork for work in self.state.snapshot.works}
-        for card in self.bookmark_state.items if self.bookmark_state is not None else ():
+        snapshot = self.state.snapshot
+        bookmark_items = self.bookmark_state.items if self.bookmark_state is not None else ()
+        resolved_key = tuple(sorted(self._resolved_bookmark_artwork.items()))
+        provider = self._image_provider
+        cached = self._viewer_state_key
+        if (cached is not None and not self._viewer_state.closed
+                and cached[0] is snapshot and cached[1] is bookmark_items
+                and cached[2] == resolved_key and cached[3] is provider):
+            return
+        artwork = {work.work_id: work.artwork for work in snapshot.works}
+        for card in bookmark_items:
             artwork.setdefault(card.work_id,
-                self._image_provider.artwork_for(card.work_id) or
+                provider.artwork_for(card.work_id) or
                 self._resolved_bookmark_artwork.get(card.work_id, card.artwork))
         self._viewer_state.close()
         self._viewer_state = GalleryState(artwork.values())
+        self._viewer_state_key = (snapshot, bookmark_items, resolved_key, provider)
 
     def open_bookmark(self, work_id: str) -> None:
         if (self.closed or not self.active or self.subview != "bookmarks"
@@ -942,17 +968,21 @@ class LibraryView(ViewerController):
         super().open(work_id, 0)
 
     async def _open_unknown_bookmark(self, work_id, epoch, provider):
+        def current():
+            return (not self.closed and self.active and self.subview == "bookmarks"
+                    and epoch == self._bookmark_open_epoch and self._image_provider is provider
+                    and work_id in self.bookmarks.cards)
+
+        if not current():
+            return
         try:
             artwork = await asyncio.to_thread(provider.prepare_artwork, work_id)
         except Exception:
-            if (not self.closed and self.active and self.subview == "bookmarks"
-                    and epoch == self._bookmark_open_epoch and self._image_provider is provider):
+            if current():
                 self.bookmarks.message.set_text("作品情報を取得できませんでした。もう一度作品を選択してください")
                 self.bookmarks.message.set_visibility(True)
             return
-        if (self.closed or not self.active or self.subview != "bookmarks"
-                or epoch != self._bookmark_open_epoch or self._image_provider is not provider
-                or not any(card.work_id == work_id for card in self.bookmark_state.items)):
+        if not current():
             return
         self._resolved_bookmark_artwork[work_id] = artwork
         with self.client:
@@ -1039,6 +1069,7 @@ class LibraryView(ViewerController):
         self.recovery_notice.set_text(legacy.recovery_notice() if legacy is not None else '')
         self.state = state
         self._viewer_state = viewer_state
+        self._viewer_state_key = None
         previous = self._image_provider
         local = self.services.acquire_library_images()
         if self.search_scope == 'pixiv' and self._pixiv_records:
@@ -1183,9 +1214,17 @@ class LibraryView(ViewerController):
         if menu is not None:menu.close()
         await self._open_author_art(author.representative.artwork)
 
-    def render_authors(self) -> None:
+    def render_authors(self, *, changed_author_ids=None) -> None:
         visible = self.state.visible_authors
-        self.author_cards = {author.author_id: self._make_author_card(author) for author in visible}
+        previous = self.author_cards
+        self.author_cards = {
+            author.author_id: (previous[author.author_id]
+                               if changed_author_ids is not None
+                               and author.author_id not in changed_author_ids
+                               and author.author_id in previous
+                               else self._make_author_card(author))
+            for author in visible
+        }
         if self.author_grid.publish(list(self.author_cards.values()),
                                     action_fields=('representative_id', 'src', 'profile', 'menu'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
@@ -1222,6 +1261,20 @@ class LibraryView(ViewerController):
                    and cover(work.work_id) else 'thumb')
         saved = work.last_backup[:10] if work.last_backup else '保存日 不明'
         count = work.artwork.bookmark_count
+        can_external = (getattr(self.services, 'desktop', None) is not None
+                        and self._image_provider.can_open_external(work.work_id))
+        can_similar = self.similarity is not None
+        from ..viewer_metadata import pixiv_url
+        url = pixiv_url(work.work_id)
+        menu_id = f'library-page-ctx-{work.work_id}-{page.page_no}'
+        menu = [
+            dict(key='similar', label='似た絵を探す', icon='image_search',
+                 enabled=can_similar, href=None, testid=f'{menu_id}-similar'),
+            dict(key='external', label='外部ビューアで開く', icon='open_in_new',
+                 enabled=can_external, href=None, testid=f'{menu_id}-external'),
+            dict(key='pixiv', label='pixivで作品ページを開く', icon='open_in_new',
+                 enabled=url is not None, href=url, testid=f'{menu_id}-pixiv'),
+        ]
         return dict(work_id=f'{work.work_id}/{page.page_no}', artwork_id=work.work_id,
                     page_no=page.page_no, title=work.artwork.title,
                     src=self._image_provider.url(work.work_id, page.page_no, variant),
@@ -1229,9 +1282,10 @@ class LibraryView(ViewerController):
                     info=f'p.{page.page_no + 1} ／ {saved}',
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
                     count=f'★ {count:,}' if count is not None else None,
-                    external=(getattr(self.services, 'desktop', None) is not None
-                              and self._image_provider.can_open_external(work.work_id)),
-                    similar=self.similarity is not None)
+                    external=can_external,
+                    similar=can_similar,
+                    menu_id=menu_id,
+                    menu=menu)
 
     async def _on_page_grid_event(self, event):
         await self._page_grid_event(event.args)
@@ -1340,6 +1394,7 @@ class LibraryView(ViewerController):
         if self.closed or not self.active or self.load_error:return False
         if self._similar_work(work_id,page) is None:return False
         self.show_subview('downloaded')
+        self._viewer_focus_page = None
         self._build_viewer_state()
         super().open(work_id,page-1)
         return True
@@ -1361,12 +1416,15 @@ class LibraryView(ViewerController):
             cards[page.key] = previous if previous == data else data
         self.page_cards = cards
         if self.page_grid.publish(list(self.page_cards.values()),
-                                   action_fields=('src', 'disabled', 'external', 'similar')):
+                                   action_fields=('src', 'disabled', 'external', 'similar', 'menu')):
             self._page_session = self._more_session = object()
         self.more_cell.set_visibility(self.state.has_more_pages)
-        self.detail_title.set_text(
+        detail_heading = (
             f"{author.name} の作品 {author.work_count} 件・画像 {self.state.total_page_count} 枚"
-            "（絞り込みは作者一覧にのみ効きます）")
+            "（絞り込みは作者一覧にのみ効きます）"
+        )
+        self.detail_title.set_text(detail_heading)
+        self.detail_title.props['title'] = detail_heading
         self.unknown_note.set_text(
             f"うち{self.state.unknown_page_work_count}件はページ数が分からないため1枚だけ表示しています")
         self.unknown_note.set_visibility(bool(self.state.unknown_page_work_count))
@@ -1612,7 +1670,8 @@ class LibraryView(ViewerController):
             return
         if not self._image_provider.can_open(work_id):
             return
-        self._viewer_focus_page = (work_id, page_no)
+        if self._viewer_focus_page is None or not self._viewer_state.viewer_open:
+            self._viewer_focus_page = (work_id, page_no)
         super().open(work_id, page_no)
 
     def more(self, session: object | None = None) -> None:
@@ -1704,4 +1763,5 @@ class LibraryView(ViewerController):
             self.bookmark_state.close()
             self.bookmarks.close()
         self._close_viewer_controller()
+        self._viewer_state_key = None
         self._image_provider.close()

@@ -47,7 +47,9 @@ class RecommendView:
         self._pending_hide=None
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
         self._action_bindings=[];self._render_generation=0
+        self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
+        self._resolved_details={}
         self._visual_display=None;self._visual_shadow=None
         self._author_browser=None
         self.client=ui.context.client
@@ -105,7 +107,9 @@ class RecommendView:
         self.root.props['data-busy']='true' if value else 'false'
         self.root.update()
         self.busy_notice.set_visibility(value)
-        if value:self.busy_notice.set_text(text)
+        if value:
+            self.busy_notice.set_text(text)
+            self.busy_notice.props['title'] = text
         if value:
             self._lock_rendered_buttons()
             self.update_button.disable()
@@ -175,13 +179,23 @@ class RecommendView:
             if self.active and self.epoch==epoch:self.notice.set_text('保存済み結果を確認できません。前の一覧を保持しました。')
         finally:
             self._finish_operation()
-    async def _change(self,callback, *, busy_text='処理中…', show_count=False):
+    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None):
         if not self.active or self.busy or self.controller is None:return
         epoch=self.epoch
+
+        def current():
+            return (self.active and not self.closed and self.epoch == epoch
+                    and (is_current is None or is_current()))
+
+        def apply():
+            return callback() if current() else None
+
+        if not current():
+            return False
         try:
             self._set_busy(True, text=busy_text)
-            data=await asyncio.to_thread(callback)
-            if self.active and self.epoch==epoch:
+            data=await asyncio.to_thread(apply)
+            if data is not None and current():
                 if not await self._publish(data,epoch):return False
                 message = '一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。' if data.get('errors') else '専用設定に保存しました。'
                 if show_count:
@@ -191,10 +205,10 @@ class RecommendView:
                 return True
             return False
         except Exception:
-            if self.active and self.epoch==epoch:
+            if current():
                 try:
                     data=await asyncio.to_thread(self.controller.snapshot)
-                    if self.active and not self.closed and self.epoch==epoch:
+                    if current():
                         await self._publish(data,epoch)
                 except Exception:pass
                 if self.active and not self.closed and self.epoch==epoch:
@@ -239,10 +253,11 @@ class RecommendView:
         revision=self.data['revision']
         await self._change(lambda:self.controller.more_author(author_id,count,revision), show_count=True)
         self.visible[('boosted',author_id)]=count;self.render()
-    async def boost(self,author_id,name,enabled):
+    async def boost(self,author_id,name,enabled,*,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision))
+        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision),
+                           is_current=is_current)
     def ask_hide_reason(self,work_id,*,card_current=None):
         if not self.active or self.closed or self.busy or self.data is None:return
         if not self._has_action_card(work_id,card_current):return
@@ -256,12 +271,13 @@ class RecommendView:
         self.hide_dialog.close()
         if pending is None or not self.active or self.closed or self.epoch!=pending[1]:return
         if pending[2] is not None and not pending[2]():return
-        await self.hide('work',pending[0],True,reason=reason)
-    async def hide(self,kind,target,hidden=True,*,reason=None):
+        await self.hide('work',pending[0],True,reason=reason,is_current=pending[2])
+    async def hide(self,kind,target,hidden=True,*,reason=None,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason))
-        if self.data is not None and self.data['revision']!=revision and hidden:
+        accepted = await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason),
+                                      is_current=is_current)
+        if accepted and self.data is not None and self.data['revision']!=revision and hidden:
             self.undo=(kind,target,self.data['revision'])
             self.undo_button.set_text('出さないを取り消す')
             self.undo_button.set_visibility(True)
@@ -506,27 +522,44 @@ class RecommendView:
         work=RecommendationWork(art.work_id,art.title,art.author_id,art.author,tags=art.tags)
         return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current)
 
-    async def open_work(self,work_id,*,generation):
+    async def open_work(self,work_id,*,generation,work_ids=None,navigating=False):
         if (self.closed or not self.active or self.busy
-                or generation!=self._render_generation or self._media is None
-                or not any(w.work_id==work_id for w in self._visible_works())):return
+                or generation!=self._render_generation or self._media is None):return
+        if work_ids is None:
+            work_ids = next((ids for ids in self._viewer_lists.values() if work_id in ids), ())
+        if work_id not in work_ids:
+            return
+        viewer = self._recommend_viewer
+        if (self._opening is None and self._selection_media is self._media
+                and viewer.has_selection(work_id, work_ids)):
+            return
         opening=(work_id,generation,self.epoch)
         if self._opening==opening:return
-        self._recommend_viewer.close_viewer(restore_focus=False)
+        if navigating:
+            # Keep the old selection open so Esc can cancel a pending move.
+            self._invalidate_open()
+        else:
+            viewer.close_viewer(restore_focus=False)
         self._opening=opening
         request=self._open_generation
         epoch=self.epoch;media=self._media
+        reader = getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)
+
         def current():
             return (self.active and not self.closed and epoch==self.epoch
                 and generation==self._render_generation and request==self._open_generation
-                and self._media is media)
+                and not getattr(self.services, 'closing', False) and self._media is media
+                and reader is (getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)))
         selection=None
         try:
             resolved=None
             if media.needs_detail(work_id):
-                self.notice.set_text('作品のページ情報を確認しています…')
-                resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
-                if not current():return
+                resolved=self._resolved_details.get(work_id)
+                if resolved is None:
+                    self.notice.set_text('作品のページ情報を確認しています…')
+                    resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
+                    if not current():return
+                    self._resolved_details[work_id]=resolved
             selection=media.select(work_id,resolved)
             if selection.images.needs_metadata(work_id):
                 self.notice.set_text('作品のページ情報を確認しています…')
@@ -538,8 +571,14 @@ class RecommendView:
                 selection.artwork=replace(artwork,x_restrict=selection.artwork.x_restrict)
             if not current():return
             media.ensure_source(work_id)
-            self._recommend_viewer.show(selection,card_size=self.card_size)
-            self._selection_media=media
+            self._recommend_viewer.show(
+                selection, card_size=self.card_size, work_ids=work_ids,
+                on_select_work=lambda target: self.open_work(
+                    target, generation=generation, work_ids=work_ids, navigating=True),
+            )
+            old_media, self._selection_media = self._selection_media, media
+            if old_media is not None and old_media is not media:
+                old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
             self.notice.set_text('')
         except Exception:
@@ -587,12 +626,15 @@ class RecommendView:
             notify_shadow(media.bind_view_observer,observer,route='recommendation_image_binding')
         if old_media is not None and old_media is not self._media and old_media is not self._selection_media:
             old_media.close()
+        if old_media is not self._media:
+            self._resolved_details.clear()
         for controls in self._action_bindings:controls.close()
         self._action_bindings.clear()
         self._render_generation+=1
         generation=self._render_generation
         slots,slate=self._visual_slots(visual,groups,old_media,protected,visual_preparation,stamp)
         data=self.data;self.body.clear();self.empty_shelves.clear();self._certain_buttons={}
+        self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
         with self.body:
@@ -694,6 +736,9 @@ class RecommendView:
                         key=(kind,group.key);count=self.visible.get(key,self.step)
                         visible_works=group.works[:count]
                         unit=slots.get((*key,visible_works))
+                        displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
+                        work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
+                        self._viewer_lists[key] = work_ids
                         with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
                             for rank,base in enumerate(visible_works):
                                 slot=unit[rank] if unit is not None else None
@@ -703,8 +748,10 @@ class RecommendView:
                                             f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
                                         if not work.deleted:
                                             preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                            preview.on('click',lambda e,w=work.work_id,g=generation:self.open_work(w,generation=g))
-                                            preview.on('keydown.enter',lambda e,w=work.work_id,g=generation:self.open_work(w,generation=g),
+                                            def open_card(e, w=work.work_id, g=generation, ids=work_ids):
+                                                return self.open_work(w, generation=g, work_ids=ids)
+                                            preview.on('click', open_card)
+                                            preview.on('keydown.enter', open_card,
                                                 js_handler='event => {event.preventDefault();emit();}')
                                         else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
                                         thumbnail=None
@@ -806,21 +853,29 @@ class RecommendView:
         writable=bool(data['writable']);actions=self._card_actions
         tag=work.tags[0] if work.tags else None
         target=pixiv_url(wid)
+        epoch = self.epoch
+
+        def current():
+            return (not self.closed and self.active and self.epoch == epoch
+                    and (card_current() if card_current is not None
+                         else generation == self._render_generation))
+
         def guard(action):
             def invoke():
-                if self.closed or not self.active:return None
-                if card_current is not None:
-                    if not card_current():return None
-                elif generation!=self._render_generation:return None
-                return action()
+                if current():
+                    return action()
             return invoke
         def open_author():
             if card_current is not None:return self._show_author_page(aid,name)
             return self.open_author_page(wid,generation=generation)
+        from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+        write_reason=(None if actions.can_write() and bool(aid) else
+                      pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
+                      '作者IDが不明なため操作できません。')
         entries=[
-            MenuEntry('bookmark','ブックマークする','bookmark_add',guard(lambda:actions.bookmark(wid,aid,name)),
-                      enabled=actions.can_write() and bool(aid)),
-            MenuEntry('prefer','好み（保存する）','favorite_border',guard(lambda:self.save_preferred(wid,kind,card_current=card_current)),
+            MenuEntry('bookmark','ブックマークする','bookmark_add',guard(lambda:actions.bookmark(wid,aid,name,is_current=current)),
+                      enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
+            MenuEntry('prefer','好み（保存する）','favorite_border',guard(lambda:self.save_preferred(wid,kind,card_current=current)),
                       enabled=self.on_enqueue is not None),
         ]
         if kind=='superlike':
@@ -828,21 +883,21 @@ class RecommendView:
                 lambda:self.dismiss_superlike(wid,generation=generation),enabled=writable,
                 testid=f'recommend-ctx-dismiss-superlike-{wid}'))
         entries+=[
-            MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid)),enabled=writable),
-            MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=card_current)),enabled=writable),
-            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=card_current)),
+            MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid,is_current=current)),enabled=writable),
+            MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=current)),enabled=writable),
+            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current)),
                       enabled=self.on_enqueue is not None),
-            MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True)),
+            MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True,is_current=current)),
                       enabled=writable and bool(aid)),
-            MenuEntry('hide-author','この作者を出さない','person_off',guard(lambda:self.hide('author',aid)),
+            MenuEntry('hide-author','この作者を出さない','person_off',guard(lambda:self.hide('author',aid,is_current=current)),
                       enabled=writable and bool(aid)),
             MenuEntry('tag','このタグで検索','search',guard(lambda:self._search_tag(tag)),
                       enabled=bool(tag) and self._on_search_tag is not None),
             MenuEntry('author','作者の作品一覧へ飛ぶ','person_outline',
                       guard(open_author),enabled=bool(aid),
                       testid=f'recommend-author-{kind}-{wid}'),
-            MenuEntry('follow','pixivでフォローする','person_add_alt_1',guard(lambda:actions.follow(aid,name)),
-                      enabled=actions.can_write() and bool(aid)),
+            MenuEntry('follow','pixivでフォローする','person_add_alt_1',guard(lambda:actions.follow(aid,name,is_current=current)),
+                      enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
             MenuEntry('pixiv','pixivで作品ページを開く','open_in_new',href=target,enabled=target is not None,
                       testid=f'recommend-pixiv-link-{kind}-{wid}'),
         ]
@@ -865,15 +920,20 @@ class RecommendView:
         if not self._has_action_card(work_id,card_current):return False
         operation=self._save_operations.setdefault(work_id,uuid4().hex)
         epoch=self.epoch;self._saving.add(work_id)
-        try:
-            job=await self.on_enqueue(work_id,operation,
-                is_current=lambda:self.active and not self.closed and self.epoch==epoch
+        reader = getattr(self.services, 'live_client', None)
+
+        def current():
+            return (self.active and not self.closed and self.epoch == epoch
+                    and getattr(self.services, 'live_client', None) is reader
                     and (card_current is None or card_current()))
-            if job is not None and self.active and not self.closed and self.epoch==epoch:
+
+        try:
+            job=await self.on_enqueue(work_id,operation,is_current=current)
+            if job is not None and current():
                 self.notice.set_text('保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。')
                 return True
         except Exception:
-            if self.active and not self.closed and self.epoch==epoch:
+            if current():
                 self.notice.set_text('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
         finally:self._saving.discard(work_id)
         return False
@@ -893,6 +953,7 @@ class RecommendView:
         self._recommend_viewer.close()
         if self._author_browser is not None:self._author_browser.close()
         if self._media is not None:self._media.close();self._media=None
+        self._resolved_details.clear()
         for controls in self._action_bindings:controls.close()
         self._action_bindings.clear()
         self.hide_dialog.close()

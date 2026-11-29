@@ -266,7 +266,8 @@ class DemoShell:
             path = PureWindowsPath(text.split(': ', 1)[1])
             compact = str(path) if len(str(path)) <= 48 else f'{path.anchor}…\\{path.name}'
             with ui.element('div').classes('pv-db-compact'):
-                ui.label(f'本番DBを使用中：{compact}').props('role=status')
+                compact_label = ui.label(f'本番DBを使用中：{compact}').props('role=status')
+                compact_label.props['title'] = text
                 entry = ui.button('詳細', color=None).classes('pv-hit28 pv-focus-ring').props(
                     'flat dense no-caps aria-haspopup=dialog data-testid=db-warning-details')
                 with managed_dialog(return_focus=entry).props('data-testid=db-warning-dialog') as dialog, ui.card():
@@ -535,9 +536,12 @@ class DemoShell:
             self.personal_view.open_with_tag(word.strip())
     def apply_preferences(self,snapshot=None):
         self.services.apply_preferences(snapshot)
+        from .pixiv_action_buttons import refresh_client_pixiv_actions
+        refresh_client_pixiv_actions(self.services)
         if self.learning is not None:
             self.learning.refresh_prefetch()
             self.learning.watch_local_seeds()
+            self.learning._update_buttons()
         refresh = getattr(self.job_views.get('download'), 'refresh_bookmark_layout', None)
         if callable(refresh):refresh()
 

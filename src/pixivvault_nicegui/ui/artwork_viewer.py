@@ -24,6 +24,8 @@ class ArtworkViewer:
         on_details: Callable[[], None],
         on_retry: Callable[[], None],
         *,
+        on_previous_work: Callable[[], None] | None = None,
+        on_next_work: Callable[[], None] | None = None,
         test_id: str = "gallery-viewer",
         image_test_id: str = "viewer-image",
         context_hide: bool = True,
@@ -35,10 +37,26 @@ class ArtworkViewer:
         self._zoom_generation = 0
         with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").props(
             "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=false aria-hidden=true "
-            f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false"
+            f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false data-viewer-pending=false"
         ) as self.root:
                 with ui.row().classes("pv-viewer-header w-full items-center"):
                     ui.label("画集ビューア").classes("pv-viewer-heading")
+                    self.previous_work = PageButton(
+                        "前の作品", icon="skip_previous",
+                        on_click=on_previous_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=前の作品 data-testid=viewer-prev-work")
+                    self.previous_work.tooltip("前の作品（PageUp）")
+                    self.previous_work.set_visibility(False)
+                    self.previous_work.set_enabled(False)
+                    self.next_work = PageButton(
+                        "次の作品", icon="skip_next",
+                        on_click=on_next_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=次の作品 data-testid=viewer-next-work")
+                    self.next_work.tooltip("次の作品（PageDown）")
+                    self.next_work.set_visibility(False)
+                    self.next_work.set_enabled(False)
                     ui.space()
                     self.counter = PageLabel().classes("pv-counter")
                     self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
@@ -66,7 +84,7 @@ class ArtworkViewer:
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
                         with ui.element("div").classes("pv-viewer-zoom-plane") as self.zoom_plane:
-                            self.image = PageImage(alt="作品画像", retain_previous=True).props(
+                            self.image = PageImage(alt="作品画像", retain_previous=True, auto_reveal=True).props(
                                 f"data-testid={image_test_id}"
                             ).classes("pv-view-art")
                             self.image.on("click", lambda _: self._close_details_on_image_click(on_details))
@@ -133,6 +151,7 @@ class ArtworkViewer:
                     self.action_status.set_visibility(False)
         self._detail_tags = ()
         self._details_open = False
+        self._detail_numbers = dict(date=None, bookmarks=None, views=None, width=None, height=None, saved=None)
         self._detail_loading = False
         self.set_zoom_ready(False)
         self.set_details_open(False)
@@ -143,7 +162,7 @@ class ArtworkViewer:
         self.page.bind(
             self.root, self.counter, self.quality_button, self.download_button,
             self.bookmark_button, self.follow_button, self.image, self.image_status,
-            self.retry_button, self.previous_page, self.next_page, self.zoom_out,
+            self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
             self.description_skeleton, self.description, self.tags_skeleton, self.tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,
@@ -404,10 +423,11 @@ class ArtworkViewer:
         self._is_open = True
         self.has_opened = True
         self.root.classes(remove="hidden")
-        self.root.props("aria-hidden=false")
+        self.root.props("aria-hidden=false data-viewer-pending=false")
         self.page.after_state(f"""(() => {{
             const node = document.getElementById('{self.root.html_id}');
             if (!node) return;
+            delete node.dataset.pvAutoRevealed;
             const generation = (node.__pvFocusGeneration || 0) + 1;
             node.__pvFocusGeneration = generation;
             node.pvFocusOrigin = document.activeElement;
@@ -422,23 +442,25 @@ class ArtworkViewer:
 
     def close(self, *, restore_focus: bool = True) -> None:
         # A tab departure also invalidates a queued focus restoration from a prior close.
-        if not self.has_opened:
+        pending = self.root.props.get("data-viewer-pending") == "true"
+        if not self.has_opened and not pending:
             return
         was_open = self._is_open
         self._is_open = False
         self.reset_zoom()
-        self.root.props("aria-hidden=true")
+        self.root.props("aria-hidden=true data-viewer-pending=false")
         self.root.classes(add="hidden")
-        if was_open or self.client._response_built:
+        if was_open or pending or self.client._response_built:
             self.page.after_state(f"""(() => {{
                 const node = document.getElementById('{self.root.html_id}');
                 if (!node) return;
+                delete node.dataset.pvAutoRevealed;
                 const generation = (node.__pvFocusGeneration || 0) + 1;
                 node.__pvFocusGeneration = generation;
                 const previous = node.pvFocusOrigin;
                 node.pvFocusOrigin = null;
                 const atViewport = window.pvFocus.viewportVersion();
-                if ({str(restore_focus).lower()}) requestAnimationFrame(() => {{
+                if ({str(restore_focus and was_open).lower()}) requestAnimationFrame(() => {{
                     if (node.__pvFocusGeneration === generation &&
                         node.getAttribute('aria-hidden') === 'true' && previous)
                         window.pvFocus.restore({{origin: previous, excluded: node, replaceFallback: node, atViewport}});
@@ -487,15 +509,38 @@ class ArtworkViewer:
         self.previous_page.set_enabled(page_no > 0)
         self.next_page.set_enabled(page_no + 1 < artwork.page_count)
 
-    def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None):
+    def set_work_navigation(self, *, visible: bool, has_previous: bool, has_next: bool) -> None:
+        self.previous_work.set_visibility(visible)
+        self.next_work.set_visibility(visible)
+        self.previous_work.set_enabled(visible and has_previous)
+        self.next_work.set_enabled(visible and has_next)
+
+    def _render_detail_numbers(self) -> None:
+        info = self._detail_numbers
+        def known(value): return str(value) if value is not None else '不明'
+        resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
+        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        if info['saved'] is True:
+            text += ' · 保存済み'
+        elif info['saved'] is False:
+            text += ' · 未保存'
+        self.numbers.set_text(text)
+
+    def set_saved_status(self, saved: bool | None) -> None:
+        self._detail_numbers['saved'] = saved
+        self._render_detail_numbers()
+
+    def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None, saved=None):
         self.description.set_text(description)
         tags = tuple(tags)
         if tags != self._detail_tags:
             self._detail_tags = tags
             self.tags.props['tags'] = list(tags)
-        def known(value): return str(value) if value is not None else '不明'
-        resolution=f'{width} × {height}' if width is not None and height is not None else '不明'
-        self.numbers.set_text(f'投稿日 {known(date or None)} · ブクマ {known(bookmarks)} · 閲覧 {known(views)} · 解像度 {resolution}')
+        self._detail_numbers.update(
+            date=date, bookmarks=bookmarks, views=views, width=width, height=height,
+            saved=self._detail_numbers['saved'] if saved is None else saved,
+        )
+        self._render_detail_numbers()
         self.detail_status.set_text('')
         self.set_detail_loading(False)
 

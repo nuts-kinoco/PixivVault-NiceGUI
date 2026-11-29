@@ -468,7 +468,7 @@ class RecommendationMediaSnapshot:
             return
         self.closed = True
         for pin in (self.remote_pin, self.local_pin):
-            if pin is not None:
+            if pin is not None and not getattr(pin, 'closed', False):
                 pin.close()
         self.remote_pin = self.local_pin = None
 

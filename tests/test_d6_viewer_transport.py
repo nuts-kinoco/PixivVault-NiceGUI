@@ -134,7 +134,12 @@ async def test_stale_hide_event_does_not_write_a_new_work(library, monkeypatch):
     from pixivvault_nicegui import hidden_works
 
     hidden = []
-    monkeypatch.setattr(hidden_works, 'set_hidden', lambda _, work_id, value: hidden.append((work_id, value)))
+    def set_hidden(_, work_id, value, *, is_current):
+        if is_current():
+            hidden.append((work_id, value))
+            return frozenset({work_id})
+
+    monkeypatch.setattr(hidden_works, 'set_hidden', set_hidden)
     view.open_author('demo-author-01')
     view.open_page('demo-0060', 0)
     prior = str(view._request_serial)

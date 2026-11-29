@@ -28,6 +28,7 @@ class MenuEntry:
     enabled: bool = True
     href: str | None = None  # 指定時は新しいタブで開くリンク項目
     testid: str | None = None  # 既存の data-testid を保つとき（既定は <menu>-<key>）
+    disabled_reason: str | None = None  # 無効時に画面で示す理由
 
 
 def build_context_menu(entries, *, testid: str, item_type=ui.menu_item) -> tuple[ui.context_menu, dict[str, ui.menu_item]]:
@@ -45,6 +46,11 @@ def build_context_menu(entries, *, testid: str, item_type=ui.menu_item) -> tuple
             if entry.icon:
                 with item:
                     ui.icon(entry.icon).classes('pv-menu-icon')
+            if not entry.enabled and entry.disabled_reason:
+                item.props['title'] = entry.disabled_reason
+                item.props['data-disabled-reason'] = entry.disabled_reason
+                with item:
+                    ui.tooltip(entry.disabled_reason)
             item.set_enabled(bool(entry.enabled))
             items[entry.key] = item
     return menu, items

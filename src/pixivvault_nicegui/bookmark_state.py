@@ -56,6 +56,7 @@ class BookmarkState:
         self.closed = False
         self.epoch = next(_epochs)
         self._pending: int | None = None
+        self._items_cache: tuple[tuple, tuple[BookmarkCard, ...]] | None = None
 
     @staticmethod
     def _unique(items: Iterable[Artwork]) -> tuple[Artwork, ...]:
@@ -76,6 +77,9 @@ class BookmarkState:
 
     @property
     def items(self) -> tuple[BookmarkCard, ...]:
+        cache_key = (self._local, self._remote, self._known)
+        if self._items_cache is not None and self._items_cache[0] == cache_key:
+            return self._items_cache[1]
         # Original _merge_bookmarks iterates remote only; local marks downloaded.
         local = {item.work_id: item for item in self._local}
         known = {item.work_id: item for item in self._known}
@@ -93,7 +97,9 @@ class BookmarkState:
                 if count is not None:
                     artwork = replace(artwork, bookmark_count=count)
             cards.append(BookmarkCard(artwork, item.work_id in local))
-        return tuple(cards)
+        result = tuple(cards)
+        self._items_cache = (cache_key, result)
+        return result
 
     @property
     def visible_items(self) -> tuple[BookmarkCard, ...]:

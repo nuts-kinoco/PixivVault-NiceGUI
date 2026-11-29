@@ -1,4 +1,4 @@
-"""Validate an explicitly requested original frame without resampling pixels.
+"""Validate viewer and original frames without resampling pixels.
 
 All callers must already have validated their own work/page identity, source
 permissions and filesystem/URL boundaries. This is a bounded image validator,
@@ -21,21 +21,45 @@ MIME_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png',
 INPUT_FORMATS = (*MIME_TYPES, 'BMP')
 
 
-def verified_original_blob(data: bytes, *, expected_size=None) -> ImageBlob:
+def verified_original_blob(
+    data: bytes,
+    *,
+    expected_size=None,
+    known_sha256: str | None = None,
+    max_pixels: int = MAX_ORIGINAL_PIXELS,
+) -> ImageBlob:
     """Full source pixels and actual image dimensions, no resampling.
 
     Browser-safe formats retain exact encoded source bytes. BMP is losslessly
     converted to PNG, never described as the same encoded source. No user bytes
     enter logs.
     """
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, INPUT_FORMATS, decode=False)
+
+
+def verified_view_blob(
+    data: bytes,
+    *,
+    allow_bmp: bool = False,
+    expected_size=None,
+    known_sha256: str | None = None,
+    max_pixels: int = MAX_ORIGINAL_PIXELS,
+) -> ImageBlob:
+    """Decode a normal viewer frame before serving its original encoded bytes."""
+    formats = INPUT_FORMATS if allow_bmp else tuple(MIME_TYPES)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=True)
+
+
+def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):
     if type(data) is not bytes or not 0 < len(data) <= MAX_ORIGINAL_BYTES:
         raise ValueError('original image exceeds bounded source size')
+    converted_bytes = False
     try:
-        with Image.open(BytesIO(data), formats=INPUT_FORMATS) as image:
+        with Image.open(BytesIO(data), formats=formats) as image:
             width, height = image.size
-            if (not 0 < width <= MAX_ORIGINAL_PIXELS
-                    or not 0 < height <= MAX_ORIGINAL_PIXELS
-                    or width * height > MAX_ORIGINAL_PIXELS):
+            if (not 0 < width <= max_pixels
+                    or not 0 < height <= max_pixels
+                    or width * height > max_pixels):
                 raise ValueError('original image dimensions rejected')
             if expected_size is not None and image.size != tuple(expected_size):
                 raise ValueError('original image dimensions changed')
@@ -48,12 +72,19 @@ def verified_original_blob(data: bytes, *, expected_size=None) -> ImageBlob:
                 if not 0 < len(browser_data) <= MAX_ORIGINAL_BYTES:
                     raise ValueError('converted original image exceeds limit')
                 media_type = 'image/png'
+                converted_bytes = True
             else:
                 media_type = MIME_TYPES.get(image.format)
                 if media_type is None:
                     raise ValueError('unsupported browser image format')
-                image.verify()
+                if decode:
+                    # verify() alone checks headers for JPEG. Decode to reject
+                    # truncated pixel data without resizing or encoding it.
+                    image.load()
+                else:
+                    image.verify()
                 browser_data = data
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise ValueError('original image could not be verified') from exc
-    return ImageBlob(browser_data, media_type, '"' + hashlib.sha256(browser_data).hexdigest() + '"')
+    digest = known_sha256 if (known_sha256 and not converted_bytes) else hashlib.sha256(browser_data).hexdigest()
+    return ImageBlob(browser_data, media_type, '"' + digest + '"')

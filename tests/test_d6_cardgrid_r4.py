@@ -45,8 +45,8 @@ async def test_personal_context_replays_changes_arriving_during_read(client, mon
             reads.append(snapshot['hidden_work_ids'])
         return snapshot
 
-    def hide(services, work_id, enabled):
-        assert enabled
+    def hide(services, work_id, enabled, *, is_current):
+        assert enabled and is_current()
         hidden.add(work_id)
         return frozenset(hidden)
 

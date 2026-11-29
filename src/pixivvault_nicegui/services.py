@@ -235,6 +235,10 @@ class ApplicationServices:
         self.following_sync = None
         self.pixiv_actions_mode = pixiv_actions_mode
         self.pixiv_actions = None
+        self.pixiv_actions_revision = 0
+        self._pixiv_actions_owner = None
+        self._pixiv_actions_stop_scopes = (managed_network_stop_scope, shared_network_stop_scope)
+        self._pixiv_actions_lock = RLock()
         self.external_vault_root = external_vault_root
         self.image_cache_root = image_cache_root
         self.preferences = None
@@ -861,23 +865,9 @@ class ApplicationServices:
                 self.images.bind_shared_cache(self.shared_image_cache)
             self._configure_request_preferences()
             # The legacy Cookie CLI remains GET-only. Normal native startup
-            # reads the explicit preference once; changing it never replaces
-            # an owner with pending/indeterminate operations in this app.
-            actions_enabled = pixiv_actions_mode == 'enabled'
-            if pixiv_actions_mode == 'preferences' and self.preferences is not None:
-                actions_enabled = self.preferences.get_setting('pixiv_actions_enabled', '0') == '1'
-            if actions_enabled:
-                from .pixiv_read_client import LivePixivReadClient
-                if isinstance(self.live_client, LivePixivReadClient):
-                    from .pixiv_actions import PixivActions
-                    log_root = self.preferences_root
-                    if log_root is None and self.managed_downloads is not None:
-                        log_root = self.managed_downloads.root
-                    self.pixiv_actions = PixivActions(self.live_client, following_store=self.following_sync,
-                                                     response_log_root=log_root)
-                    from .managed_network_stop_write import write_admission
-                    self.pixiv_actions._writer._post_admission = lambda: write_admission(
-                        self.live_client, managed_network_stop_scope, shared_network_stop_scope)
+            # follows pixiv_actions_enabled without replacing an existing owner
+            # that may hold pending/indeterminate operations.
+            self._sync_pixiv_actions()
             if discovery_root is not None:
                 from .discovery_learning import DiscoveryLearningService
                 self.discovery = DiscoveryLearningService(discovery_root, self.live_client,
@@ -1333,9 +1323,55 @@ class ApplicationServices:
         if self.tray is not None and self.tray.available:enabled.add('minimize_to_tray')
         return enabled
 
+    def _ensure_pixiv_actions_owner(self):
+        with self._pixiv_actions_lock:
+            if self.closing or self.closed:
+                return None
+            if self._pixiv_actions_owner is not None:
+                return self._pixiv_actions_owner
+            from .pixiv_read_client import LivePixivReadClient
+            if not isinstance(self.live_client, LivePixivReadClient):
+                return None
+            from .pixiv_actions import PixivActions
+            from .managed_network_stop_write import write_admission
+            log_root = self.preferences_root
+            if log_root is None and self.managed_downloads is not None:
+                log_root = self.managed_downloads.root
+            managed_scope, shared_scope = self._pixiv_actions_stop_scopes
+            owner = PixivActions(self.live_client, following_store=self.following_sync,
+                                 response_log_root=log_root)
+            owner._writer._post_admission = lambda: write_admission(
+                self.live_client, managed_scope, shared_scope)
+            self._pixiv_actions_owner = owner
+            return owner
+
+    def _sync_pixiv_actions(self, snapshot=None):
+        with self._pixiv_actions_lock:
+            if self.closing or self.closed:
+                return
+            mode = self.pixiv_actions_mode
+            if mode == 'readonly':
+                actions = None
+            elif mode == 'enabled':
+                actions = self._ensure_pixiv_actions_owner()
+            elif mode == 'preferences' and self.preferences is not None:
+                try:
+                    prefs = snapshot if snapshot is not None else self.preferences
+                    enabled = prefs.get_setting('pixiv_actions_enabled', '1') == '1'
+                except Exception:
+                    return
+                actions = self._ensure_pixiv_actions_owner() if enabled else None
+            else:
+                return
+            if self.pixiv_actions is not actions:
+                # Re-enabling the same owner must not revive an older request.
+                self.pixiv_actions_revision += 1
+                self.pixiv_actions = actions
+
     def apply_preferences(self, snapshot=None):
         if self.closing or self.preferences is None:
             return
+        self._sync_pixiv_actions(snapshot)
         self._sync_metadata_auto()
         self._sync_similarity_auto()
         self.sync_visual_preference(snapshot)
@@ -1760,9 +1796,9 @@ class ApplicationServices:
                                source_identity=None):
         """Explicit current-page save; never enqueue a complete-work job.
 
-        Acceptance freezes this selection on the UI loop. Once accepted, the
-        worker drains even if the view leaves; only its late UI result is dropped.
-        Shutdown joins the I/O barrier before closing the owner/HTTP client.
+        Admit this selection after the worker acquires the I/O barrier. Once
+        admitted, the save drains even if the viewer leaves.
+        Shutdown joins the barrier before closing the owner/HTTP client.
         """
         from .managed_viewer_page import selection
         selection(work_id, page_no, page_count, author_id)
@@ -1776,14 +1812,19 @@ class ApplicationServices:
         if self.closing or self.managed_downloads is None or self.live_client is None:
             raise RuntimeError('managed downloads unavailable')
         if is_current is not None and not is_current():return None
+        reader, owner = self.live_client, self.managed_downloads
+
         def save():
             with self._viewer_page_lock:
                 if self.closing:raise RuntimeError('application closing')
+                if (self.live_client is not reader or self.managed_downloads is not owner
+                        or (is_current is not None and not is_current())):
+                    return None
                 def record():
-                    return self.live_client.get_artwork_download_record(work_id)
-                saved=(self.managed_downloads.save_pinned_page(source_identity)
+                    return reader.get_artwork_download_record(work_id)
+                saved=(owner.save_pinned_page(source_identity)
                        if source_identity is not None else
-                       self.managed_downloads.save_viewer_page(
+                       owner.save_viewer_page(
                            work_id, page_no, page_count, author_id, record))
                 return self._export_viewer_saved(saved)
         accepted = asyncio.create_task(asyncio.to_thread(save))
@@ -1815,10 +1856,15 @@ class ApplicationServices:
         if type(display) is not DisplayedGif or self.closing or self.managed_downloads is None:
             raise RuntimeError('displayed GIF unavailable')
         if is_current is not None and not is_current():return None
+        reader, owner = self.live_client, self.managed_downloads
+
         def save():
             with self._viewer_page_lock:
                 if self.closing:raise RuntimeError('application closing')
-                return self._export_viewer_saved(save_gif(self.managed_downloads,display))
+                if (self.live_client is not reader or self.managed_downloads is not owner
+                        or (is_current is not None and not is_current())):
+                    return None
+                return self._export_viewer_saved(save_gif(owner,display))
         accepted=asyncio.create_task(asyncio.to_thread(save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
@@ -1927,8 +1973,15 @@ class ApplicationServices:
             raise RuntimeError('managed downloads unavailable')
         if type(operation) is not str or not 1 <= len(operation) <= 128 or any(ord(c)<32 for c in operation):
             raise ValueError('invalid operation ID')
+        reader = self.live_client
+
         def current():
-            return not self.closing and (is_current is None or is_current())
+            return (not self.closing and self.live_client is reader
+                    and (is_current is None or is_current()))
+
+        def enqueue(callback, *args, **kwargs):
+            if current():
+                return callback(*args, **kwargs)
         # Repeated acceptance (including after restart) returns the original job
         # before a changed default format or receipt predecessor can alter it.
         def replay():
@@ -1954,7 +2007,7 @@ class ApplicationServices:
                 output='frames' if output=='folder' else output
                 selection=await asyncio.to_thread(self.ugoira.preview,wid,_identifier(info.get('user_id')),output)
                 if not current():return None
-                accepted=asyncio.create_task(asyncio.to_thread(self.enqueue_ugoira_selection,selection,operation))
+                accepted=asyncio.create_task(asyncio.to_thread(enqueue,self.enqueue_ugoira_selection,selection,operation))
                 try:return await asyncio.shield(accepted)
                 except asyncio.CancelledError:
                     await accepted
@@ -1968,7 +2021,7 @@ class ApplicationServices:
             # metadata and must not shadow the freshly verified candidate.
             self.remember_managed_author_batch(owner, (record,))
             accepted = asyncio.create_task(asyncio.to_thread(
-                self.enqueue_managed_download, record, operation, owner=owner))
+                enqueue, self.enqueue_managed_download, record, operation, owner=owner))
             try:
                 return await asyncio.shield(accepted)
             except asyncio.CancelledError:
@@ -3501,7 +3554,8 @@ class ApplicationServices:
         return True
 
     def _close_pixiv_actions(self):
-        actions = self.pixiv_actions
+        with self._pixiv_actions_lock:
+            actions = self._pixiv_actions_owner or self.pixiv_actions
         if actions is None:
             return
         try:
@@ -3513,6 +3567,9 @@ class ApplicationServices:
             # close can finish draining. Never close borrowed owners first.
             self.closed = False
             raise RuntimeError('Pixiv action shutdown unverified') from None
+        with self._pixiv_actions_lock:
+            self.pixiv_actions = None
+            self._pixiv_actions_owner = None
 
     def _close_resources(self):
         if self.batch_runs is not None and not self.batch_runs._shutdown(60.0):

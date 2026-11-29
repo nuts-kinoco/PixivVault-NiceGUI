@@ -360,7 +360,7 @@ class LearningView:
             self.swipe_button.set_visibility(self.storage is not None)
         with self.root, ui.column().classes('w-full gap-3').props('data-testid=learning-review-dialog') as self.review_panel:
             self.review_dialog = _ReviewSection(self, self.review_panel)
-            with ui.card().classes('w-full').style('max-width:1000px'):
+            with ui.card().classes('w-full'):
                 ui.label('学習の振り返り').classes('pv-view-title')
                 ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
                 with ui.row().classes('w-full'):
@@ -386,8 +386,10 @@ class LearningView:
         self._local_revision_task = None
 
         # NiceGUI 3.18: js_handler は emit(...) へ送る値を組み立てられる。
-        # root 配下にフォーカスがある場合だけ拾い、入力中とIME中は除外する。
-        self.root.props(f"tabindex=0 data-storage-mode={'sandbox' if self.storage is not None else 'memory'}")
+        # root 配下に加え、document レベルのキー中継（global_shortcuts）でフォーカス外れ時も拾う。
+        from .global_shortcuts import install_global_shortcuts
+        self.root.props(f"tabindex=0 data-pv-learning-shortcuts=true data-storage-mode={'sandbox' if self.storage is not None else 'memory'}")
+        install_global_shortcuts(self.root.client)
         self.root.on("keydown", self._on_key, js_handler=self._key_js())
         self.root.on('summary-resize', self._on_summary_resize, js_handler="""(event) => {
             const el=event.currentTarget.querySelector('[data-testid="learning-summary-toggle"]');
@@ -611,10 +613,14 @@ class LearningView:
                     'failed':'説明文を確認できませんでした。押すと明示的に取り直します',
                     'retrying':'概要本文を再確認しています'}
         self.summary_button.props(f"aria-label={tooltips[state]}")
-        self.summary_status.set_text(
+        self._set_summary_status(
             '説明文の表示に失敗しました。再試行できます。' if state == 'failed'
             else '選択した作品の概要を取得しています。' if state == 'retrying'
             else '')
+
+    def _set_summary_status(self, text: str) -> None:
+        self.summary_status.set_text(text)
+        self.summary_status.props['title'] = text or None
 
     def _summary_click_token(self):
         item = self.state.current_artwork
@@ -1141,6 +1147,7 @@ class LearningView:
                 or (self._review_mutating and review_queue is None)):
             return False
         self._stop_candidate_refill()
+        self.view_history.viewer.close_viewer(restore_focus=False)
         self._storage_busy = True
         self._render_review()
         self._storage_ready = False
@@ -1355,10 +1362,29 @@ class LearningView:
         account = getattr(actions, 'cached_verified_account_id', None) if actions is not None else None
         marked = bool(item and account and (account, item.work_id) in self._bookmark_confirmed)
         self.bookmark_button.props('icon=favorite' if marked else 'icon=favorite_border')
-        self.bookmark_button.set_enabled(bool(available and self.state.ready and item is not None
-                                               and actions is not None and not self._bookmark_busy))
-        self.bookmark_tip.set_text('pixivでブックマーク（pixiv側に書き込みます）' if self.state.ready
-                                   else '絵が表示されてから押せます')
+        bm_enabled = bool(available and self.state.ready and item is not None
+                          and actions is not None and not self._bookmark_busy)
+        self.bookmark_button.set_enabled(bm_enabled)
+        if bm_enabled:
+            self.bookmark_tip.set_text('pixivでブックマーク（pixiv側に書き込みます）')
+            self.bookmark_button.props.pop('data-disabled-reason', None)
+            self.bookmark_button.props.pop('title', None)
+        else:
+            from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+            if actions is None:
+                bm_reason = pixiv_actions_unavailable_reason(self.services)
+            elif not self.state.ready:
+                bm_reason = '絵が表示されてから押せます'
+            elif item is None:
+                bm_reason = '表示中の作品がありません'
+            elif self._bookmark_busy:
+                bm_reason = 'ブックマーク処理中です'
+            else:
+                bm_reason = '現在この操作は利用できません'
+            self.bookmark_tip.set_text(bm_reason)
+            self.bookmark_button.props['data-disabled-reason'] = bm_reason
+            self.bookmark_button.props['title'] = bm_reason
+        self.bookmark_button.update()
         self.toast.set_undo_props(props)
         self.undo_button.set_enabled(available and self.state.can_undo)
         self.retry_button.set_enabled(available and item is not None)
@@ -1736,18 +1762,18 @@ class LearningView:
                             button=ui.button('元に戻す',on_click=lambda _,row=row,operation=operation:self._review_change(row,operation)).props(f'flat data-testid=learning-review-restore-{wid}')
                             button.set_enabled(not self._review_busy and not self._review_refresh_busy and not self._storage_busy and not self.state.saving)
                         continue
-                    with ui.row().classes('w-full items-center').style('padding:6px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-surface)'):
+                    with ui.row().classes('w-full items-center no-wrap').style('padding:6px;border:1px solid var(--pv-border);border-radius:8px;background:var(--pv-surface)'):
                         wid = row['work_id']
-                        ui.label({'like':'→','superLike':'↑','skip':'↓','hate':'←'}.get(row['verdict'], '')).classes('pv-subtitle').style('width:16px')
+                        ui.label({'like':'→','superLike':'↑','skip':'↓','hate':'←'}.get(row['verdict'], '')).classes('pv-subtitle shrink-0').style('width:16px')
                         thumb_size = 80 if positive else 60
                         detail = self._review_details.get(wid)
                         if self.discovery is None or wid in self._discovery_image_ids:
-                            ui.image(self._images.url(wid,0,'thumb')).style(f'width:{thumb_size}px;height:{thumb_size}px')
+                            ui.image(self._images.url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px')
                             if (self.discovery is not None and row.get('title') in (None, '', wid)
                                     and wid not in self._review_detail_titles):
                                 self._review_schedule_detail(wid)
                         elif detail is not None:
-                            ui.image(detail[1].url(wid,0,'thumb')).style(f'width:{thumb_size}px;height:{thumb_size}px').on(
+                            ui.image(detail[1].url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px').on(
                                 'error', lambda _,w=wid,p=detail[1]:self._review_detail_image_failed(w,p))
                         elif wid in self._review_detail_failed:
                             ui.button('取得失敗（タップで再取得）',
@@ -1755,8 +1781,12 @@ class LearningView:
                         else:
                             ui.label('読み込み中…').classes('pv-subtitle')
                             self._review_schedule_detail(wid)
-                        with ui.column().classes('flex-1 gap-0').style('min-width:100px'):
-                            ui.label(row.get('title') or wid).classes('truncate w-full')
+                        with ui.column().classes('flex-1 min-w-0 gap-0'):
+                            review_title = row.get('title') or wid
+                            title_label = ui.label(review_title).classes('truncate w-full')
+                            title_label.props['title'] = review_title
+                            with title_label:
+                                ui.tooltip(review_title)
                             ui.label(row.get('judged_at','')).classes('pv-subtitle').style('font-size:9.5px')
                             if wid in self._review_detail_failed and (detail is not None or wid in self._discovery_image_ids):
                                 ui.button('取得失敗（タップで再取得）',
@@ -1787,6 +1817,8 @@ class LearningView:
         await self._bookmark_current(payload)
 
     async def _bookmark_current(self, payload):
+        from .pixiv_action_request import PixivActionRequest
+
         item = self.state.current_artwork
         actions = getattr(self.services, 'pixiv_actions', None)
         if (not self.active or self.state.closed or self.services.closing or self._storage_busy
@@ -1796,19 +1828,18 @@ class LearningView:
                 or type(payload.get('generation')) is not int or payload['generation'] != self.state.generation):
             return False
         generation = self.state.generation
-        def cancelled():
-            return (self.state.closed or self.services.closing or not self.active
-                    or self.state.generation != generation or self.state.current_artwork is not item)
+        def current():
+            return (not self.state.closed and self.active and self.state.generation == generation
+                    and self.state.current_artwork is item)
+
+        request = PixivActionRequest(self.services, current)
+        cancelled = request.cancelled
         self._bookmark_busy = True
         self._update_buttons()
         intent = None
         key = None
         try:
-            account = actions.cached_verified_account_id
-            if account is None:
-                account = await actions.verify_account(cancelled=cancelled)
-            if cancelled():
-                return False
+            account = await request.verify_account()
             key = (account, item.work_id)
             prior = self._bookmark_uncertain.get(key)
             state = getattr(actions, 'state', None)
@@ -1831,21 +1862,21 @@ class LearningView:
                 reconcile = getattr(actions, 'reconcile', None)
                 if not callable(reconcile):
                     return False
-                outcome = await reconcile(prior, author_name=item.author, cancelled=cancelled)
+                outcome = await request.submit(prior, author_name=item.author, reconcile=True)
                 intent = prior
             else:
                 from ..pixiv_write_client import WriteIntent
                 action = 'bookmark_delete' if key in self._bookmark_confirmed else 'bookmark_add'
                 intent = WriteIntent(uuid4().hex, account, item.work_id, action,
                                      'illust', item.author_id, 0)
-                outcome = await actions.execute(intent, author_name=item.author, cancelled=cancelled)
+                outcome = await request.submit(intent, author_name=item.author)
                 if action == 'bookmark_add' and outcome.status == 'already' and outcome.remote_state is True:
                     self._bookmark_confirmed.add(key)
                     if cancelled():
                         return False
                     intent = WriteIntent(uuid4().hex, account, item.work_id, 'bookmark_delete',
                                          'illust', item.author_id, 0)
-                    outcome = await actions.execute(intent, author_name=item.author, cancelled=cancelled)
+                    outcome = await request.submit(intent, author_name=item.author)
                 if outcome.status == 'indeterminate':
                     self._bookmark_uncertain[key] = intent
                     if not cancelled():
@@ -2302,8 +2333,11 @@ class LearningView:
             with self.trend_content:
                 ui.label('いまはあなたの保存から出しています').classes('pv-subtitle')
                 for row in trend.get('local_seed_rows', ())[:6]:
-                    with ui.row().classes('w-full items-center no-wrap'):
-                        ui.label(row['display']).classes('truncate min-w-0 grow').tooltip(row['display'])
+                    with ui.row().classes('w-full items-center justify-between no-wrap gap-2'):
+                        seed_label = ui.label(row['display']).classes('truncate flex-1 min-w-0')
+                        seed_label.props['title'] = row['display']
+                        with seed_label:
+                            ui.tooltip(row['display']).props(f'target=#{seed_label.html_id}')
                         ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle shrink-0')
             self._trend_visible_rows = len(trend.get('local_seed_rows', ())[:6])
             return
@@ -2316,10 +2350,13 @@ class LearningView:
                     f'grid-template-rows:repeat({max(1, (len(shown)+2)//3)},minmax(0,1fr));'):
                 for row, ratio in shown:
                     with ui.row().classes('pv-trend-item w-full items-center no-wrap'):
-                        ui.label(row['display']).classes('pv-trend-name truncate').tooltip(row['display'])
-                        ui.label('MAX' if row.get('at_cap') else '').style('flex:0 0 24px;font-size:8px')
-                        ui.linear_progress(value=ratio,show_value=False).classes('flex-1 min-w-0')
-                        ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle').style('flex:0 0 96px;font-size:10.5px;text-align:right')
+                        tag_label = ui.label(row['display']).classes('pv-trend-tag pv-trend-name truncate')
+                        tag_label.props['title'] = row['display']
+                        with tag_label:
+                            ui.tooltip(row['display']).props(f'target=#{tag_label.html_id}')
+                        ui.label('MAX' if row.get('at_cap') else '').classes('pv-trend-cap')
+                        ui.linear_progress(value=ratio,show_value=False).classes('pv-trend-bar flex-1')
+                        ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle pv-trend-count')
 
     def _initial_current(self,epoch):
         return (self.discovery is not None and self.active and not self.state.closed

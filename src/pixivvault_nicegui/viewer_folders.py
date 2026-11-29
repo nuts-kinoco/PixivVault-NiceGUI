@@ -4,21 +4,36 @@ from .legacy_backup_history import author_storage_target
 from .local_media_adapter import MediaMissing
 
 
-def viewer_work_folder(services, art, page_no):
-    """Return a physical folder for a verified saved page of the current work."""
+def viewer_work_folder(services, art, page_no, *, source_order=False):
+    """Return the saved work's folder, even if only another page is saved."""
+    return viewer_work_storage(services, art, page_no, source_order=source_order)[1]
+
+
+def viewer_work_storage(services, art, page_no, *, source_order=False):
+    """Check the exact page and independently resolve the work folder."""
     images = services.acquire_library_images()
     try:
         if not images.can_open_external(art.work_id):
-            return None
+            return False, None
+        if source_order:
+            page_no = images.visible_saved_page(art.work_id, page_no)
         try:
-            source = images.external_target(art.work_id, page_no)
+            source = images.external_target(art.work_id, page_no) if page_no is not None else None
         except MediaMissing:
-            if page_no == 0:
-                return None
-            source = images.external_target(art.work_id, 0)
+            source = None
+        saved = source is not None
+        if source is None and page_no != 0:
+            try:
+                source = images.external_target(art.work_id, 0)
+            except MediaMissing:
+                pass
     finally:
         images.close()
 
+    return saved, _work_folder(services, art, source) if source is not None else None
+
+
+def _work_folder(services, art, source):
     source = logical_path(source)
     legacy_root = getattr(services, 'library_image_root', None)
     owner = getattr(services, 'managed_downloads', None)

@@ -15,6 +15,7 @@ from nicegui import ui
 
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
+from .pixiv_action_request import PixivActionRequest, pixiv_action_services
 
 _HUBS = WeakKeyDictionary()
 _UNKNOWN = object()
@@ -22,6 +23,29 @@ _UNKNOWN = object()
 
 def _id(value):
     return type(value) is str and re.fullmatch(r'[1-9][0-9]{0,19}', value) is not None
+
+
+def pixiv_actions_unavailable_reason(services) -> str:
+    """pixiv_actions が利用できない理由を画面表示用の日本語で返す。"""
+    if getattr(services, 'closing', False):
+        return '終了処理中のため操作できません。'
+    mode = getattr(services, 'pixiv_actions_mode', 'readonly')
+    if mode == 'readonly':
+        return '読取専用起動のため、Pixivへのブクマ・フォローは押せません。'
+    preferences = getattr(services, 'preferences', None)
+    if mode == 'preferences' and preferences is not None:
+        try:
+            if preferences.get_setting('pixiv_actions_enabled', '1') != '1':
+                return '設定「Pixiv操作（ブクマ・フォロー）」がオフのため押せません。'
+        except Exception:
+            pass
+    from ..pixiv_read_client import LivePixivReadClient
+    live_client = getattr(services, 'live_client', None)
+    if not isinstance(live_client, LivePixivReadClient):
+        return 'PixivのCookie読取接続がないため押せません。'
+    if mode == 'preferences' and getattr(services, 'pixiv_actions', None) is None:
+        return 'Pixiv操作の準備ができていないため押せません。'
+    return '現在はPixiv操作（ブクマ・フォロー）を利用できません。'
 
 
 @dataclass(frozen=True)
@@ -47,20 +71,33 @@ class _ClientActions:
         # Shelf contents can be cleared/rebuilt while this client-wide hub
         # survives. Its timer belongs to the client layout, never a card slot.
         self.timer = None
-        if self.actions is not None:
-            with client.layout:
-                self.timer = ui.timer(.5, self.refresh, active=False)
+        self._sync_timer()
         client.on_delete(self.close)
+
+    def _sync_timer(self):
+        if self.closed:
+            return
+        self.actions = getattr(self.services, 'pixiv_actions', None)
+        if self.actions is not None:
+            if self.timer is None:
+                with self.client.layout:
+                    self.timer = ui.timer(.5, self.refresh, active=False)
+            if self.bindings:
+                self.timer.activate()
+            else:
+                self.timer.deactivate()
+        elif self.timer is not None:
+            self.timer.deactivate()
 
     def refresh(self):
         if not self.closed:
+            self._sync_timer()
             for binding in tuple(self.bindings):
                 binding.refresh()
 
     def add(self, binding):
         self.bindings.add(binding)
-        if self.timer is not None:
-            self.timer.activate()
+        self._sync_timer()
 
     def remove(self, binding):
         self.bindings.discard(binding)
@@ -79,16 +116,16 @@ class _ClientActions:
         self.bindings.clear()
         hubs = _HUBS.get(self.client)
         if hubs is not None:
-            hubs.pop(id(self.actions), None)
+            hubs.pop(id(self.services), None)
             if not hubs:
                 _HUBS.pop(self.client, None)
         # The app owns in-flight results, writer, reader and following store.
 
 
 def _client_hub(services, client):
-    actions = getattr(services, 'pixiv_actions', None)
+    services = pixiv_action_services(services)
     hubs = _HUBS.setdefault(client, {})
-    key = id(actions)
+    key = id(services)
     hub = hubs.get(key)
     if hub is None or hub.closed:
         hub = _ClientActions(services, client)
@@ -96,10 +133,26 @@ def _client_hub(services, client):
     return hub
 
 
+def refresh_client_pixiv_actions(services, client=None):
+    """Refresh PixivActionButtons bound to *services* immediately after preference changes."""
+    key = id(pixiv_action_services(services))
+    if client is not None:
+        hubs = _HUBS.get(client)
+        hub = hubs.get(key) if hubs is not None else None
+        if hub is not None and not hub.closed:
+            hub.refresh()
+        return
+    for hubs in tuple(_HUBS.values()):
+        hub = hubs.get(key)
+        if hub is not None and not hub.closed:
+            hub.refresh()
+
+
 class PixivActionButtons:
     """Reusable viewer/card controls borrowing one app-wide coordinator."""
     def __init__(self, services, *, bookmark_button=None, follow_button=None,
                  notice=None, prefix='pixiv-action'):
+        services = pixiv_action_services(services)
         self.services = services
         self.client = ui.context.client
         self.actions = getattr(services, 'pixiv_actions', None)
@@ -121,6 +174,13 @@ class PixivActionButtons:
         self._selections = {}
         self._signatures = {}
         self._last_account = _UNKNOWN
+        self._tooltips = {}
+        for kind, button in (('bookmark', self.bookmark), ('follow', self.follow)):
+            existing = next((c for c in button.default_slot.children if isinstance(c, ui.tooltip)), None)
+            if existing is None:
+                with button:
+                    existing = ui.tooltip('')
+            self._tooltips[kind] = existing
         for kind, button, handler in (
                 ('bookmark', self.bookmark, self._bookmark_clicked),
                 ('follow', self.follow, self._follow_clicked)):
@@ -166,6 +226,7 @@ class PixivActionButtons:
     def refresh(self):
         if self._closed:
             return
+        self.actions = getattr(self.services, 'pixiv_actions', None)
         account = self.actions.cached_verified_account_id if self.actions is not None else None
         if self._last_account is not _UNKNOWN and account != self._last_account:
             self._message('')
@@ -177,6 +238,7 @@ class PixivActionButtons:
             selection = None
             enabled = False
             state = None
+            disabled_reason = ''
             if valid and target is not None:
                 work_id, author_id, author_name, work_kind = target
                 metadata_ok = (_id(author_id) and work_kind in ('illust', 'novel')
@@ -206,7 +268,13 @@ class PixivActionButtons:
                         label = '確認中…' if pending and unknown else '処理中…'
                     enabled = (not pending and self._busy is None
                                and (not unknown or prior is not None))
-                    signature = (self._epoch, account, action, target_id, work_kind,
+                    if not enabled:
+                        if pending or self._busy is not None:
+                            disabled_reason = '処理中です。完了をお待ちください。'
+                        elif unknown and prior is None:
+                            disabled_reason = '別の操作結果が未確認のため押せません。'
+                    signature = (self._epoch, getattr(self.services, 'pixiv_actions_revision', None),
+                                 account, action, target_id, work_kind,
                                  author_id, author_name, state, enabled)
                     if signature == self._signatures.get(kind):
                         selection = self._selections.get(kind)
@@ -214,6 +282,22 @@ class PixivActionButtons:
                         selection = _Selection(uuid4().hex, self._epoch, account, action,
                             target_id, work_kind, author_id, author_name, prior)
                         self._signatures[kind] = signature
+                else:
+                    if kind == 'bookmark' and not _id(work_id):
+                        disabled_reason = '作品IDが不明なためブクマできません。'
+                    elif not _id(author_id):
+                        disabled_reason = '作者IDが不明なため操作できません。'
+                    else:
+                        disabled_reason = 'この作品種別では操作できません。'
+            else:
+                if self.actions is None:
+                    disabled_reason = pixiv_actions_unavailable_reason(self.services)
+                elif target is None:
+                    disabled_reason = '作品または作者を表示すると押せます。'
+                elif getattr(self.services, 'closing', False):
+                    disabled_reason = '終了処理中のため操作できません。'
+                else:
+                    disabled_reason = '認証済みアカウントの一致を確認できないため押せません。'
             if selection is None:
                 self._selections.pop(kind, None)
                 self._signatures.pop(kind, None)
@@ -226,8 +310,31 @@ class PixivActionButtons:
                 button.set_text(label)
             if button.enabled != enabled:
                 button.set_enabled(enabled)
+            changed = False
             if button.props.get('data-action-token') != token:
                 button.props['data-action-token'] = token
+                changed = True
+            if enabled:
+                if 'data-disabled-reason' in button.props:
+                    button.props.pop('data-disabled-reason', None)
+                    changed = True
+                if 'title' in button.props:
+                    button.props.pop('title', None)
+                    changed = True
+                tip_text = ('表示中の作品をPixivでブックマークします' if kind == 'bookmark'
+                            else '表示中の作者をPixivでフォローします')
+            else:
+                if button.props.get('data-disabled-reason') != disabled_reason:
+                    button.props['data-disabled-reason'] = disabled_reason
+                    changed = True
+                if button.props.get('title') != disabled_reason:
+                    button.props['title'] = disabled_reason
+                    changed = True
+                tip_text = disabled_reason
+            tip = self._tooltips.get(kind)
+            if tip is not None and tip.text != tip_text:
+                tip.set_text(tip_text)
+            if changed:
                 button.update()
 
     async def _bookmark_clicked(self, event):
@@ -238,34 +345,30 @@ class PixivActionButtons:
 
     async def click(self, kind, token):
         self.refresh()
+        actions = self.actions
         selection = self._selections.get(kind)
         button = self.bookmark if kind == 'bookmark' else self.follow
-        if (type(token) is not str or selection is None or token != selection.token
+        if (actions is None or type(token) is not str or selection is None or token != selection.token
                 or not button.enabled or not self._visible(selection.epoch) or self._busy is not None):
             return False
 
-        def cancelled():
-            return (not self._visible(selection.epoch)
-                    or (selection.account is not None
-                        and self.actions.cached_verified_account_id != selection.account))
+        request = PixivActionRequest(self.services, lambda: self._visible(selection.epoch))
+        if request.actions is not actions or request.account != selection.account:
+            return False
+        cancelled = request.cancelled
 
         self._busy = kind
         self._message('Pixivの状態を確認しています…')
         self.hub.refresh()
         try:
-            account = selection.account
-            if account is None:
-                account = await self.actions.verify_account(cancelled=cancelled)
-            if cancelled():
-                return False
+            account = await request.verify_account()
             if selection.prior_intent is not None:
-                outcome = await self.actions.reconcile(selection.prior_intent,
-                    author_name=selection.author_name, cancelled=cancelled)
+                outcome = await request.submit(selection.prior_intent,
+                    author_name=selection.author_name, reconcile=True)
             else:
-                request = WriteIntent(uuid4().hex, account, selection.target, selection.action,
+                intent = WriteIntent(uuid4().hex, account, selection.target, selection.action,
                     selection.work_kind, selection.author, 0)
-                outcome = await self.actions.execute(request,
-                    author_name=selection.author_name, cancelled=cancelled)
+                outcome = await request.submit(intent, author_name=selection.author_name)
             if not cancelled():
                 messages = {
                     'confirmed': 'Pixivへの変更を確認しました。',

@@ -15,7 +15,10 @@ from .ranking_card_menus import RankingCardMenus
 from .action_controls import refresh_button
 
 class _ViewServices:
-    def __init__(self,parent):self.parent=parent;self.artworks=();self.images=parent.images
+    def __init__(self,parent):
+        self.parent = self._pixiv_action_services = parent
+        self.artworks = ()
+        self.images = parent.images
     def __getattr__(self,name):return getattr(self.parent,name)
 
 class _RankingGallery(GalleryView):

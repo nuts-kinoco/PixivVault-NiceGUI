@@ -36,6 +36,12 @@ _MAX_STORES = 20_000
 _DECODE_SLOTS = BoundedSemaphore(2)
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|]+')
 _PAGE_SUFFIX = re.compile(r'^(.*)_(\d{1,5})$')
+_STORE_AUTHOR_ID = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)(?:\.zip)?\Z")
+_DIRECT_AUTHOR_MARKER = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)_")
+
+
+def _safe_stat(info: os.stat_result) -> bool:
+    return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
 
 
 class MediaMissing(ValueError):
@@ -96,6 +102,9 @@ class ReadonlyLocalMediaCatalog:
         self._ambiguous: set[tuple[str, int]] = set()
         self._presence_uncertain_authors: set[str] = set()
         self._indexed = False
+        self._indexed_authors: set[str] = set()
+        self._discovered_stores: tuple[dict[str, list[Path]], list[Path]] | None = None
+        self._active_index_generation: int | None = None
         self._generation = 0
         self._cache: OrderedDict[tuple[str, int, str], ImageBlob] = OrderedDict()
         self._cache_bytes = 0
@@ -174,30 +183,37 @@ class ReadonlyLocalMediaCatalog:
         stores: dict[str, list[Path]] = defaultdict(list)
         wrappers: list[Path] = []
         count = 0
+        if not _safe_file(self.root, self.root):
+            return stores, wrappers
 
-        def inspect(candidate: Path, *, nested: bool = False) -> None:
+        def scan_parent(parent: Path, *, nested: bool = False) -> None:
             nonlocal count
-            self._analysis_checkpoint()
-            count += 1
-            if count > _MAX_STORES:
-                raise MediaUnavailable("too many storage entries")
-            if not _safe_file(candidate, self.root):
-                return
-            if candidate.is_dir() and candidate.name.startswith("☆ブックマーク(") and not nested:
-                wrappers.append(candidate)
-                return
-            if not (candidate.is_dir() or
-                    (candidate.is_file() and candidate.suffix.lower() == ".zip")):
-                return
-            match = re.search(r"\(([A-Za-z0-9_-]{1,128})\)(?:\.zip)?\Z", candidate.name)
-            if match:
-                stores[match.group(1)].append(candidate)
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    self._analysis_checkpoint()
+                    count += 1
+                    if count > _MAX_STORES:
+                        raise MediaUnavailable("too many storage entries")
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not _safe_stat(info):
+                        continue
+                    is_dir = stat.S_ISDIR(info.st_mode)
+                    name = entry.name
+                    if is_dir and name.startswith("☆ブックマーク(") and not nested:
+                        wrappers.append(Path(entry.path))
+                        continue
+                    if not (is_dir or (stat.S_ISREG(info.st_mode) and name.lower().endswith(".zip"))):
+                        continue
+                    match = _STORE_AUTHOR_ID.search(name)
+                    if match:
+                        stores[match.group(1)].append(Path(entry.path))
 
-        for candidate in self.root.iterdir():
-            inspect(candidate)
+        scan_parent(self.root)
         for wrapper in wrappers:
-            for candidate in wrapper.iterdir():
-                inspect(candidate, nested=True)
+            scan_parent(wrapper, nested=True)
         return stores, wrappers
 
     @staticmethod
@@ -280,7 +296,7 @@ class ReadonlyLocalMediaCatalog:
         novels = defaultdict(dict)
         unique_titles = {}
         examined = 0
-        stores_by_author, wrappers = self._discover_stores()
+        stores_by_author, wrappers = self._discover_stores_cached()
         for work in works.values():
             if work.work_type not in {"ugoira", "novel"}:
                 grouped[work.author_id][work.work_id] = work
@@ -359,49 +375,94 @@ class ReadonlyLocalMediaCatalog:
                         failed_authors.add(author_id)
                         continue
                 else:
-                    for path in store.rglob("*"):
+                    if not _safe_file(store, self.root):
+                        continue
+                    stack: list[tuple[Path, str]] = [(store, "")]
+                    while stack:
+                        current_dir, prefix = stack.pop()
+                        try:
+                            with os.scandir(current_dir) as entries:
+                                for entry in entries:
+                                    self._analysis_checkpoint()
+                                    examined += 1
+                                    if examined > _MAX_FILES:
+                                        raise MediaUnavailable("too many media entries")
+                                    try:
+                                        info = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    if not _safe_stat(info):
+                                        continue
+                                    rel_name = f"{prefix}/{entry.name}" if prefix else entry.name
+                                    if stat.S_ISDIR(info.st_mode):
+                                        stack.append((Path(entry.path), rel_name))
+                                        continue
+                                    if not stat.S_ISREG(info.st_mode):
+                                        continue
+                                    path = Path(entry.path)
+                                    if path.suffix.lower() in _COVER_IMAGE and path.stem.startswith("cover_"):
+                                        novel_id = novels[author_id].get(path.stem[6:])
+                                        if novel_id is not None:
+                                            covers[(novel_id, 0)].append((path, None))
+                                    append((path, None), resolve(rel_name, author_id, author_works,
+                                                                 unique_titles[author_id]))
+                        except OSError:
+                            continue
+        # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
+        for wrapper in wrappers:
+            if not _safe_file(wrapper, self.root):
+                continue
+            try:
+                with os.scandir(wrapper) as entries:
+                    for entry in entries:
                         self._analysis_checkpoint()
                         examined += 1
                         if examined > _MAX_FILES:
                             raise MediaUnavailable("too many media entries")
-                        if not path.is_file() or not _safe_file(path, self.root):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except OSError:
                             continue
-                        if path.suffix.lower() in _COVER_IMAGE and path.stem.startswith("cover_"):
-                            novel_id = novels[author_id].get(path.stem[6:])
-                            if novel_id is not None:
-                                covers[(novel_id, 0)].append((path, None))
-                        name = path.relative_to(store).as_posix()
-                        append((path, None), resolve(name, author_id, author_works,
-                                                     unique_titles[author_id]))
-        # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
-        for wrapper in wrappers:
-            for path in wrapper.iterdir():
-                self._analysis_checkpoint()
-                examined += 1
-                if examined > _MAX_FILES:
-                    raise MediaUnavailable("too many media entries")
-                if not path.is_file() or not _safe_file(path, self.root):
-                    continue
-                # Parse the embedded author ID once per possible marker rather
-                # than searching every author for every direct-mode image.
-                for match in re.finditer(r"\(([A-Za-z0-9_-]{1,128})\)_", path.stem):
-                    author_id = match.group(1)
-                    author_works = grouped.get(author_id)
-                    if not author_works or match.start() == 0:
-                        continue
-                    suffix_name = path.stem[match.end():] + path.suffix
-                    append((path, None), resolve(suffix_name, author_id, author_works,
-                                                 unique_titles[author_id]))
+                        if not _safe_stat(info) or not stat.S_ISREG(info.st_mode):
+                            continue
+                        path = Path(entry.path)
+                        # Parse the embedded author ID once per possible marker rather
+                        # than searching every author for every direct-mode image.
+                        for match in _DIRECT_AUTHOR_MARKER.finditer(path.stem):
+                            author_id = match.group(1)
+                            author_works = grouped.get(author_id)
+                            if not author_works or match.start() == 0:
+                                continue
+                            suffix_name = path.stem[match.end():] + path.suffix
+                            append((path, None), resolve(suffix_name, author_id, author_works,
+                                                         unique_titles[author_id]))
+            except OSError:
+                continue
         return ({key: tuple(items) for key, items in locations.items()},
                 failed_authors, ambiguous, uncertain_authors,
                 {key: tuple(items) for key, items in covers.items()})
 
-    def _ensure_index(self) -> None:
+    def _discover_stores_cached(self) -> tuple[dict[str, list[Path]], list[Path]]:
+        generation = self._active_index_generation
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                raise MediaUnavailable("obsolete library index")
+            cached = self._discovered_stores
+            if cached is not None:
+                return cached
+        discovered = self._discover_stores()
+        with self._lock:
+            if self._closed or (generation is not None and self._generation != generation):
+                raise MediaUnavailable("obsolete library index")
+            self._discovered_stores = discovered
+            return discovered
+
+    def _ensure_index(self, author_id: str | None = None) -> None:
         self._analysis_checkpoint()
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            if self._indexed:
+            if self._indexed or (author_id is not None and author_id in self._indexed_authors):
                 return
         # Exclusive construction, but never hold the UI-facing catalog lock
         # while scanning the filesystem or ZIP central directories.
@@ -411,21 +472,33 @@ class ReadonlyLocalMediaCatalog:
             with self._lock:
                 if self._closed:
                     raise MediaUnavailable("catalog closed")
-                if self._indexed:
+                if self._indexed or (author_id is not None and author_id in self._indexed_authors):
                     return
                 generation = self._generation
-                works = dict(self.works)
-            locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
+                if author_id is not None:
+                    works = {wid: w for wid, w in self.works.items() if w.author_id == author_id}
+                else:
+                    works = {wid: w for wid, w in self.works.items()
+                             if w.author_id not in self._indexed_authors}
+            self._active_index_generation = generation
+            try:
+                locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
+            finally:
+                self._active_index_generation = None
             self._analysis_checkpoint()
             with self._lock:
                 if self._closed or self._generation != generation:
                     raise MediaUnavailable("obsolete library index")
-                self._locations = locations
-                self._novel_covers = covers
-                self._failed_authors = failures
-                self._ambiguous = ambiguous
-                self._presence_uncertain_authors = uncertain_authors
-                self._indexed = True
+                self._locations.update(locations)
+                self._novel_covers.update(covers)
+                self._failed_authors.update(failures)
+                self._ambiguous.update(ambiguous)
+                self._presence_uncertain_authors.update(uncertain_authors)
+                if author_id is not None:
+                    self._indexed_authors.add(author_id)
+                else:
+                    self._indexed_authors.update(w.author_id for w in works.values())
+                    self._indexed = True
         finally:
             self._index_lock.release()
 
@@ -446,7 +519,8 @@ class ReadonlyLocalMediaCatalog:
                 return None
             if not work.page_count_known or not work.author_id:
                 return None
-        self._ensure_index()
+            author_id = work.author_id
+        self._ensure_index(author_id)
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
@@ -514,7 +588,7 @@ class ReadonlyLocalMediaCatalog:
             raise MediaMissing("unsupported media type")
         if variant == "cover":
             raise MediaMissing("unsupported media type")
-        if not self._indexed:
+        if not self._indexed and work.author_id not in self._indexed_authors:
             raise MediaUnavailable("library index not yet prepared")
         if work.author_id in self._failed_authors:
             raise MediaUnavailable("author storage unreadable")
@@ -544,7 +618,10 @@ class ReadonlyLocalMediaCatalog:
         The caller stores a digest, never the private locator itself.
         """
         self.url(work_id, page_no, 'original')
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path, member = self._source(work_id, page_no, 'original')
             generation = self._generation
@@ -572,7 +649,10 @@ class ReadonlyLocalMediaCatalog:
     def external_target(self, work_id, page_no=0):
         """Resolve only indexed saved content; ZIP stays an archive, never extracted."""
         self.url(work_id,page_no,'view')
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path,member=self._source(work_id,page_no,'view')
             generation=self._generation
@@ -623,13 +703,16 @@ class ReadonlyLocalMediaCatalog:
                     or (work.work_type == "novel" and (variant not in {"thumb", "cover"} or page_no != 0))
                     or (work.work_type != "novel" and variant == "cover")):
                 raise MediaMissing("image not found")
-        self._ensure_index()
+            author_id = work.author_id
+            request_cache = self._shared_cache
+            cache_generation = request_cache.generation if request_cache is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             key = (work_id, page_no, variant)
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            if not _fresh and self._shared_cache is not None:
-                cached=self._shared_cache.get(key)
+            if not _fresh and request_cache is not None:
+                cached=request_cache.get(key,generation=cache_generation)
                 if cached is not None:return cached
             elif not _fresh and key in self._cache:
                 self._cache.move_to_end(key)
@@ -649,61 +732,75 @@ class ReadonlyLocalMediaCatalog:
                     raise
                 (path, member), (copy_path, _) = choices
             generation = self._generation
-            request_cache=self._shared_cache
         # I/O and decoding are deliberately outside the catalog lock: concurrent
         # requests for different pages must not serialize behind a large image.
         try:
-            # A few large originals may consume hundreds of MiB when decoded.
-            # Bound the number of concurrent image decoders across clients.
-            with _DECODE_SLOTS:
-                with self._lock:
-                    if self._closed or generation != self._generation:
-                        raise MediaUnavailable("obsolete image request")
-                with self._checked_open(path) as source:
-                    if member is None:
-                        if source.seek(0, 2) > _MAX_FILE:
-                            raise MediaUnavailable("image exceeds limits")
-                        source.seek(0)
-                        data = source.read(_MAX_FILE + 1)
-                    else:
-                        with ZipFile(source) as archive:
-                            info = archive.getinfo(member)
-                            if (not _safe_entry(info.filename) or info.is_dir() or
-                                    info.file_size > _MAX_FILE or
-                                    (info.file_size and info.compress_size == 0) or
-                                    (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
-                                    stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
-                                raise MediaUnavailable("unsafe archive member")
-                            with archive.open(info) as stream:
-                                data = stream.read(_MAX_FILE + 1)
-                if len(data) > _MAX_FILE:
-                    raise MediaUnavailable("image exceeds limits")
-                if copy_path is not None:
-                    with self._checked_open(copy_path) as copy:
-                        if copy.read(len(data) + 1) != data:
-                            raise MediaAmbiguous("multiple images for same work/page")
-                disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
-                cached=request_cache.get(key,disk_key=disk_key) if request_cache is not None and disk_key is not None else None
-                if cached is not None:
-                    blob=cached
-                    png=cached.data
-                elif variant == 'original':
-                    # Exact legacy folder/ZIP bytes. Reuse the same verified
-                    # path and ZIP-member checks as the ordinary thumbnail.
-                    from .image_original import verified_original_blob
-                    blob=verified_original_blob(data)
-                    png=blob.data
+            with self._lock:
+                if self._closed or generation != self._generation:
+                    raise MediaUnavailable("obsolete image request")
+            with self._checked_open(path) as source:
+                if member is None:
+                    if source.seek(0, 2) > _MAX_FILE:
+                        raise MediaUnavailable("image exceeds limits")
+                    source.seek(0)
+                    data = source.read(_MAX_FILE + 1)
                 else:
+                    with ZipFile(source) as archive:
+                        info = archive.getinfo(member)
+                        if (not _safe_entry(info.filename) or info.is_dir() or
+                                info.file_size > _MAX_FILE or
+                                (info.file_size and info.compress_size == 0) or
+                                (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
+                                stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
+                            raise MediaUnavailable("unsafe archive member")
+                        with archive.open(info) as stream:
+                            data = stream.read(_MAX_FILE + 1)
+            if len(data) > _MAX_FILE:
+                raise MediaUnavailable("image exceeds limits")
+            if copy_path is not None:
+                with self._checked_open(copy_path) as copy:
+                    if copy.read(len(data) + 1) != data:
+                        raise MediaAmbiguous("multiple images for same work/page")
+            disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
+            cached=request_cache.get(key,disk_key=disk_key,generation=cache_generation) if request_cache is not None and disk_key is not None else None
+            if cached is not None:
+                blob=cached
+                png=cached.data
+            elif variant in ('view', 'original'):
+                # Serve verified browser-safe source bytes directly (BMP is
+                # losslessly converted to PNG) without destructive downscaling
+                # or expensive PNG re-encoding.
+                from .image_original import verified_original_blob, verified_view_blob
+                try:
+                    if variant == 'view':
+                        with _DECODE_SLOTS:
+                            with self._lock:
+                                if self._closed or generation != self._generation:
+                                    raise MediaUnavailable("obsolete image request")
+                            blob = verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS)
+                    else:
+                        blob = verified_original_blob(data, max_pixels=_MAX_PIXELS)
+                except ValueError as exc:
+                    if "dimension" in str(exc):
+                        raise MediaUnavailable("image dimension limit") from exc
+                    raise
+                png = blob.data
+            else:
+                # Bound concurrent full-pixel thumbnail decoders across clients.
+                with _DECODE_SLOTS:
+                    with self._lock:
+                        if self._closed or generation != self._generation:
+                            raise MediaUnavailable("obsolete image request")
                     with Image.open(BytesIO(data)) as img:
                         if img.width * img.height > _MAX_PIXELS:
                             raise MediaUnavailable("image dimension limit")
-                        img.draft("RGB", (192, 192) if variant in {"thumb", "cover"} else (640, 640))
-                        img.thumbnail((192, 192) if variant in {"thumb", "cover"} else (640, 640))
+                        img.draft("RGB", (192, 192))
+                        img.thumbnail((192, 192))
                         output = BytesIO()
                         img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info
                                     else "RGB").save(output, format="PNG")
-                    png = output.getvalue()
-                    blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
+                png = output.getvalue()
+                blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
         except MediaAmbiguous:
             raise
         except (OSError, BadZipFile, UnidentifiedImageError, Image.DecompressionBombError,
@@ -716,14 +813,15 @@ class ReadonlyLocalMediaCatalog:
                 return blob
             # Two requests may have decoded the same key while the lock was
             # released. Reuse the winner and account for its bytes only once.
-            if self._shared_cache is not None:
-                cached=self._shared_cache.get(key)
+            if request_cache is not None:
+                cached=request_cache.get(key,generation=cache_generation)
                 if cached is not None:return cached
             elif key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
             if self._shared_cache is not None:
-                self._shared_cache.put(key,blob,disk_key=disk_key)
+                if self._shared_cache is request_cache:
+                    request_cache.put(key,blob,disk_key=disk_key,generation=cache_generation)
                 return blob
             if len(png) <= self._cache_limit:
                 while self._cache and self._cache_bytes + len(png) > self._cache_limit:
@@ -734,7 +832,10 @@ class ReadonlyLocalMediaCatalog:
             return blob
 
     def image_token(self, work_id, page_no=0, variant='view'):
-        self._ensure_index()
+        with self._lock:
+            work = self.works.get(work_id)
+            author_id = work.author_id if work is not None else None
+        self._ensure_index(author_id)
         with self._lock:
             path, member = self._source(work_id, page_no, variant)
         return self._image_path_token(path, member)
@@ -766,6 +867,8 @@ class ReadonlyLocalMediaCatalog:
             self._failed_authors.clear()
             self._ambiguous.clear()
             self._presence_uncertain_authors.clear()
+            self._indexed_authors.clear()
+            self._discovered_stores = None
             self._cache.clear()
             self._cache_bytes = 0
             if self._shared_cache is not None:self._shared_cache.clear()
@@ -783,6 +886,8 @@ class ReadonlyLocalMediaCatalog:
             self._ambiguous.clear()
             self._presence_uncertain_authors.clear()
             self._indexed = False
+            self._indexed_authors.clear()
+            self._discovered_stores = None
             self._cache.clear()
             self._cache_bytes = 0
             if self._shared_cache is not None:

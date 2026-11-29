@@ -83,6 +83,11 @@ class PinnedLibraryImages:
         if self.closed:raise RuntimeError('image snapshot closed')
         return self.registry.external_target(self.token,work_id,page_no)
 
+    def visible_saved_page(self, work_id, source_page):
+        if self.closed:
+            raise RuntimeError('image snapshot closed')
+        return self.registry.visible_saved_page(self.token, work_id, source_page)
+
     def source_page_identity(self, work_id, page_no=0):
         if self.closed:
             raise RuntimeError('image snapshot closed')
@@ -368,6 +373,14 @@ class LibraryImageRegistry:
             version.refs+=1
         try:return method(work_id,page_no)
         finally:self.release(token)
+
+    def visible_saved_page(self, token, work_id, source_page):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id)
+            pages = getattr(provider, 'source_pages', {}).get(work_id)
+            if pages is None:
+                return source_page
+            return pages.index(source_page) if source_page in pages else None
 
     def source_page_identity_versioned(self, token, work_id, page_no=0):
         with self._lock:

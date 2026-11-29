@@ -8,6 +8,7 @@ from ..image_events import source_matches
 from ..services import ApplicationServices
 from ..state import GalleryState
 from .artwork_viewer import ArtworkViewer
+from .global_shortcuts import install_global_shortcuts
 
 
 class ViewerController:
@@ -32,12 +33,16 @@ class ViewerController:
         self.detail_open = False
         self._viewer_host = host
         self._folder_request = self._folder_target = None
+        self._page_saved = None
         self._author_browser = None
         self._detail_cache = {}
+        self._detail_reader = None
         self._detail_pending = set()
         self.viewer = ArtworkViewer(
             lambda: self.move_page(-1), lambda: self.move_page(1),
             self.close_viewer, self.toggle_details, self.request_image,
+            on_previous_work=lambda: self.move_work(-1),
+            on_next_work=lambda: self.move_work(1),
             test_id=test_id, image_test_id=image_test_id,
         )
         from ..viewer_save import ViewerSave
@@ -75,13 +80,15 @@ class ViewerController:
         self.retry_button = self.viewer.retry_button
         self.previous_page = self.viewer.previous_page
         self.next_page = self.viewer.next_page
+        self.viewer.root.props["data-pv-viewer-shortcuts"] = "true"
+        install_global_shortcuts(self.viewer.root.client)
         self.viewer.root.on("keydown", self._on_key, js_handler="""(event) => {
             const tag = event.target?.tagName?.toLowerCase();
             if (event.repeat || event.isComposing || event.keyCode === 229 ||
                 event.ctrlKey || event.altKey || event.metaKey ||
                 ['input','textarea','select'].includes(tag) || event.target?.isContentEditable) return;
             const key = event.key.toLowerCase();
-            if (!['arrowleft','arrowright','i','tab','escape'].includes(key)) return;
+            if (!['arrowleft','arrowright','pageup','pagedown','i','tab','escape'].includes(key)) return;
             event.preventDefault(); event.stopPropagation(); emit(key);
         }""")
         host.on("keydown.escape", lambda _: self.close_viewer()
@@ -104,11 +111,36 @@ class ViewerController:
             self.viewer.set_details_open(False)
             self.update_viewer()
 
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        return tuple(art.work_id for art in self._viewer_state.visible_items)
+
+    def _viewer_work_position(self):
+        ids = self._viewer_work_ids()
+        selected = self._viewer_state.selected_id
+        return ids, ids.index(selected) if selected in ids else None
+
+    def _open_viewer_work(self, work_id: str) -> None:
+        self.open(work_id)
+
     def move_work(self, delta: int) -> None:
-        if self._viewer_active and self._viewer_state.move_viewer(delta):
-            self._open_serial += 1
-            self._quality = 'view'
-            self.update_viewer()
+        if not self._viewer_active or self._viewer_state.closed or not delta:
+            return
+        ids, index = self._viewer_work_position()
+        if index is not None and 0 <= index + delta < len(ids):
+            self._open_viewer_work(ids[index + delta])
+
+    def _sync_work_navigation(self) -> None:
+        ids, index = self._viewer_work_position()
+        visible = len(ids) > 1 and index is not None
+        self.viewer.set_work_navigation(
+            visible=visible,
+            has_previous=bool(visible and index > 0),
+            has_next=bool(visible and index + 1 < len(ids)),
+        )
+
+    def _set_page_saved(self, saved: bool | None) -> None:
+        self._page_saved = saved
+        self.viewer.set_saved_status(saved)
 
     def move_page(self, delta: int) -> None:
         if self._viewer_active and self._viewer_state.move_page(delta):
@@ -123,6 +155,8 @@ class ViewerController:
         if art is None or state.closed or not self._viewer_active:
             return
         self.viewer.set_metadata(art, state.selected_page)
+        self._sync_work_navigation()
+        self._set_page_saved(None)
         from ..viewer_metadata import pixiv_url
         self.viewer.author_button.set_enabled(self._viewer_reader() is not None and pixiv_url(art.author_id,author=True) is not None)
         self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
@@ -184,6 +218,8 @@ class ViewerController:
             self._quality_available = False
             self.viewer_image.set_source('', retain_previous=False)
             self.viewer_image.props['aria-busy'] = 'false'
+            self.viewer.root.props['data-viewer-pending'] = 'false'
+            self.viewer.root.update()
             self.viewer.set_quality_mode('view', supported=False, ready=False)
             self.viewer.set_status('画像を準備できませんでした。画像を再読込してください', error=True)
             self.dialog.open()
@@ -197,10 +233,14 @@ class ViewerController:
             self.viewer_image.set_source('', retain_previous=False)
             self._image_url = 'viewer-gif-'+str(self._request_serial)
             self.viewer_image.props['aria-busy'] = 'true'
+            self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
+            self.viewer.root.update()
             self.viewer.set_status('うごイラ読込中')
             self._animation_task=asyncio.create_task(self._load_viewer_gif(provider,art,self._request_serial))
             return
         self._image_url = url + f"#request-{self._image_token.generation}-{self._request_serial}"
+        self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
+        self.viewer.root.update()
         self.viewer_image.set_source(
             self._image_url,
             retain_previous=self._decoded_identity == (art.work_id, state.selected_page),
@@ -242,6 +282,7 @@ class ViewerController:
                 self._decoded_quality = self._quality
                 self.viewer_image.style("opacity:1")
                 self.viewer_image.props["aria-busy"] = "false"
+                self.viewer.root.props["data-viewer-pending"] = "false"
                 self.viewer.set_zoom_ready(True)
                 self.viewer.set_quality_mode(self._quality, supported=self._quality_available, ready=True)
                 self.viewer.set_status("")
@@ -311,6 +352,7 @@ class ViewerController:
                                            else '画像を読み込めませんでした', error=True)
                 self.viewer.set_zoom_ready(retained)
                 self.viewer_image.props["aria-busy"] = "false"
+                self.viewer.root.props["data-viewer-pending"] = "false"
                 self.dialog.open()
 
     def _quality_clicked(self, event) -> bool:
@@ -369,6 +411,9 @@ class ViewerController:
                     art.work_id,page,art.page_count,art.author_id or None,current,
                     source_identity=identity)
             if current():
+                if saved is not None:
+                    self._folder_request = object()
+                    self._set_page_saved(True)
                 self.viewer.download_button.set_text("保存済" if saved is not None else "個別DL")
                 self.viewer.set_status(('このうごイラをGIFで保存しました' if self._displayed_gif is not None else 'このページを保存しました')
                                        if saved is not None else '表示が変わりました。作品を確認してください')
@@ -402,71 +447,92 @@ class ViewerController:
             if self.detail_open:
                 art=self._viewer_state.selected_artwork
                 key=(art.work_id,art.author_id)
-                if key in self._detail_cache:self._show_detail(self._detail_cache[key])
-                elif self._viewer_reader() is not None and art.author_id and not (art.description and art.tags):
+                reader = self._viewer_reader()
+                if reader is not self._detail_reader:
+                    self._detail_reader = reader
+                    self._detail_cache.clear()
+                cached = self._detail_cache.get(key)
+                details = cached.result() if cached is not None and cached.done() and not cached.cancelled() else None
+                if details is not None:
+                    self._show_detail(details)
+                elif reader is not None and art.author_id and not (art.description and art.tags):
                     self.viewer.set_detail_loading(True)
                     self.viewer.detail_status.set_text('詳細を取得しています…')
-                    if key not in self._detail_pending:
-                        self._detail_pending.add(key)
-                        asyncio.create_task(self._load_detail(art,self._request_serial))
+                    request = (self._open_serial, id(reader), key)
+                    if request not in self._detail_pending:
+                        self._detail_pending.add(request)
+                        # Retain the read before it starts. An explicit later
+                        # open can reuse its result without any late UI update.
+                        self._detail_cache[key] = asyncio.create_task(self._load_detail(art, reader, request))
 
     def _viewer_reader(self):
         return getattr(self.services,'live_client',None) or getattr(getattr(self.services,'ranking_source',None),'reader',None)
 
     def _show_detail(self, data):
         self.viewer.set_detail_values(data['description'],data['tags'],data['create_date'],
-            data['bookmarkCount'],data['viewCount'],data['width'],data['height'])
+            data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
 
-    async def _load_detail(self, art, generation):
+    async def _load_detail(self, art, reader, request):
         from ..viewer_metadata import read_details
-        key=(art.work_id,art.author_id)
-        def selected():
-            return (self._viewer_active and not self._viewer_state.closed and self._viewer_state.viewer_open
-                    and self.detail_open and self._viewer_state.selected_artwork==art)
+        serial, _, key = request
+
         def current():
-            return selected() and self._request_serial==generation
+            return (self._viewer_active and not self._viewer_state.closed and self._viewer_state.viewer_open
+                    and self.detail_open and self._viewer_state.selected_artwork == art
+                    and self._open_serial == serial and self._viewer_reader() is reader)
+
+        completed = False
         try:
-            data=await asyncio.to_thread(read_details,self._viewer_reader(),art.work_id,art.author_id)
-            self._detail_cache[key]=data
-            if current():self._show_detail(data)
+            if not current():
+                return
+            data = await asyncio.to_thread(read_details, reader, art.work_id, art.author_id)
+            if current():
+                self._show_detail(data)
+            completed = True
+            return data
         except Exception:
-            # Details belong to a work, not an image page. A same-work page
-            # change/reopen must also finish the pending loading indication.
-            if selected():
+            if current():
                 self.viewer.set_detail_loading(False)
                 self.viewer.detail_status.set_text('詳細を取得できませんでした。詳細を開き直すと再試行します。')
         finally:
-            self._detail_pending.discard(key)
-            # A same-work reopen/page change may have occurred while this read was
-            # pending. Re-render from the identity-checked cache only for the new
-            # current selection, never into a different work or a closed viewer.
-            if (generation!=self._request_serial and self._viewer_active and not self._viewer_state.closed
-                    and self._viewer_state.viewer_open and self.detail_open
-                    and self._viewer_state.selected_artwork==art and key in self._detail_cache):
-                self._show_detail(self._detail_cache[key])
+            self._detail_pending.discard(request)
+            if not completed and self._detail_cache.get(key) is asyncio.current_task():
+                self._detail_cache.pop(key)
 
     def _prepare_viewer_folder(self, state, art, page_no):
         self._folder_request = request = object()
         self._folder_target = None
         desktop = getattr(self.services, 'desktop', None)
-        if getattr(desktop, 'launcher', None) is None:
+        can_open_desktop = getattr(desktop, 'launcher', None) is not None
+        if not callable(getattr(self.services, 'acquire_library_images', None)):
             return
 
         def current():
             return (self._folder_request is request and self._viewer_active
                     and self._viewer_state is state and state.viewer_open and not state.closed
-                    and getattr(self.services, 'desktop', None) is desktop
                     and not getattr(self.services, 'closing', False))
 
+        provider = getattr(self, '_image_provider', self.services.images)
+
         async def resolve():
-            from ..viewer_folders import viewer_work_folder
+            from ..viewer_folders import viewer_work_storage
+            if not current():
+                return
             try:
-                folder = await asyncio.to_thread(viewer_work_folder, self.services, art, page_no)
+                # A remote viewer uses original Pixiv page numbers. A local
+                # pin may instead present a compact list of saved source pages.
+                can_external = getattr(provider, 'can_open_external', None)
+                source_order = (getattr(provider, 'token', None) is not None
+                                and callable(can_external) and not can_external(art.work_id))
+                saved, folder = await asyncio.to_thread(
+                    viewer_work_storage, self.services, art, page_no, source_order=source_order)
             except Exception:
                 return
-            if folder is not None and current():
-                self._folder_target = (folder, art, page_no, desktop, current)
-                self.viewer.context_items['folder'].enable()
+            if current():
+                self._set_page_saved(saved)
+                if folder is not None and can_open_desktop and getattr(self.services, 'desktop', None) is desktop:
+                    self._folder_target = (folder, art, page_no, source_order, desktop, current)
+                    self.viewer.context_items['folder'].enable()
 
         try:
             loop = asyncio.get_running_loop()
@@ -482,16 +548,28 @@ class ViewerController:
         """右クリックの「出さない」。おすすめ・ランキングと同じ非表示データへ 1 件書く。"""
         state = self._viewer_state
         art = state.selected_artwork
-        if (event.args != str(self._request_serial) or art is None or state.closed
-                or not self._viewer_active or not state.viewer_open):
+        serial = self._request_serial
+
+        def current():
+            return (self._viewer_active and self._viewer_state is state and state.viewer_open
+                    and not state.closed and self._request_serial == serial
+                    and not getattr(self.services, 'closing', False))
+
+        if event.args != str(serial) or art is None or not current():
             return
         from ..hidden_works import HideUnavailable, set_hidden
-        try:hidden = await asyncio.to_thread(set_hidden, self.services, art.work_id, True)
+        try:
+            hidden = await asyncio.to_thread(set_hidden, self.services, art.work_id, True, is_current=current)
         except HideUnavailable:
-            self._viewer_say('出さない設定の保存先が未指定のため、変更できません。');return
+            if current():
+                self._viewer_say('出さない設定の保存先が未指定のため、変更できません。')
+            return
         except Exception:
-            self._viewer_say('出さない設定を保存できませんでした。再読込してから再試行してください。');return
-        if state.closed or not self._viewer_active:return
+            if current():
+                self._viewer_say('出さない設定を保存できませんでした。再読込してから再試行してください。')
+            return
+        if not current() or hidden is None:
+            return
         self._viewer_say('次回から表示しません。')
         self._after_viewer_hide(art, hidden)
 
@@ -504,7 +582,7 @@ class ViewerController:
         generation = self._request_serial
         if event.args != str(generation) or self._folder_target is None:
             return
-        folder, art, page_no, desktop, current = self._folder_target
+        folder, art, page_no, source_order, desktop, current = self._folder_target
 
         def current_request():
             return current() and generation == self._request_serial
@@ -512,7 +590,7 @@ class ViewerController:
         def open_folder():
             if not current_request():
                 return
-            if viewer_work_folder(self.services, art, page_no) != folder:
+            if viewer_work_folder(self.services, art, page_no, source_order=source_order) != folder:
                 raise ValueError('saved folder changed')
             if current_request():
                 desktop.open_saved(folder)
@@ -549,6 +627,10 @@ class ViewerController:
             self.move_page(-1)
         elif event.args == "arrowright":
             self.move_page(1)
+        elif event.args == "pageup":
+            self.move_work(-1)
+        elif event.args == "pagedown":
+            self.move_work(1)
         elif event.args in {"i", "tab"}:
             self.toggle_details()
         elif event.args == "escape":
@@ -573,6 +655,7 @@ class ViewerController:
         self.viewer.download_button.set_enabled(False)
         self._viewer_state.close_viewer()
         self.dialog.close(restore_focus=restore_focus)
+        self.viewer.root.props["data-viewer-pending"] = "false"
         self._image_token = None
         self._image_url = ""
         self.viewer_image.set_source("")
