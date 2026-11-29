@@ -8,7 +8,7 @@ from pixivvault_nicegui.services import ApplicationServices
 
 
 @pytest.mark.parametrize('fail_vault', (False, True))
-def test_shutdown_preserves_owner_close_order_after_unverified_vault_lock(fail_vault):
+def test_shutdown_preserves_owner_close_order_after_unverified_vault_lock(fail_vault, monkeypatch):
     events = []
     services = ApplicationServices(1)
 
@@ -20,7 +20,13 @@ def test_shutdown_preserves_owner_close_order_after_unverified_vault_lock(fail_v
     services.external_vault = SimpleNamespace(close=close_vault)
     services.static_jobs = SimpleNamespace(close=lambda *, timeout: events.append('jobs'))
     services.managed_downloads = SimpleNamespace(close=lambda: events.append('downloads'))
-    services.images = SimpleNamespace(close=lambda: events.append('images'))
+    close_images = services.images.close
+
+    def record_images_close():
+        events.append('images')
+        close_images()
+
+    monkeypatch.setattr(services.images, 'close', record_images_close)
     services.live_client = SimpleNamespace(close=lambda: events.append('reader'))
     if fail_vault:
         with pytest.raises(VaultError, match='socket-shutdown-unverified'):
