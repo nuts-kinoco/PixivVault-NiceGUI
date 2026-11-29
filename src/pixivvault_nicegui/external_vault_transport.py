@@ -344,8 +344,8 @@ class ShaftTransport:
                         if (send_attempted
                                 and error.code!='stale-session'):
                             error=VaultError('pixiv-outcome-uncertain')
-                        unverified = method == 'GET' and (unverified_reply or (
-                            status_seen is not None and (not status_complete or status_seen < 200)))
+                        unverified = unverified_reply or (
+                            status_seen is not None and (not status_complete or status_seen < 200))
                         raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                     raise
                 if route==OAUTH and result.status in (401,429):
@@ -660,7 +660,7 @@ class UrlopenVaultRequest:
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
                        observe_status=None,observe_send=None,account_429=False):
         import socket, ssl
-        from .owned_https import ObservedHTTPSConnection
+        from .owned_https import ObservedHTTPSConnection, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
         route=url.split('?',1)[0]
@@ -748,7 +748,7 @@ class UrlopenVaultRequest:
             try:
                 response=connection.getresponse()
             except Exception:
-                if method == 'GET' and owner.response_started and observe_status is not None:
+                if status_line_unverified(owner) and observe_status is not None:
                     observe_status(None, complete=False)
                 raise
             if method == 'GET' and not 200 <= response.status <= 599:

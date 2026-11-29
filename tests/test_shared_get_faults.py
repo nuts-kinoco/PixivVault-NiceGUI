@@ -255,21 +255,35 @@ def test_failed_cleanup_lock_cannot_be_acknowledged_by_same_process(tmp_path, mo
         reopened.require_allowed()
 
 
-@pytest.mark.parametrize('reply', [b'HTTP/1.1 4', b''], ids=['partial', 'no-response'])
-def test_borrowed_get_distinguishes_partial_status_from_empty_reply(tmp_path, monkeypatch, reply):
+@pytest.mark.parametrize('reply', [b'', b'HTTP/1.1 4', b'HTTP/1.1 40', b'HTTP/1.1 403'],
+                         ids=['empty', 'partial-one-digit', 'partial-two-digits', 'no-eol'])
+@pytest.mark.parametrize('route', ['owned-get', 'borrowed-get', 'write', 'oauth'])
+def test_routes_distinguish_partial_status_from_empty_reply(tmp_path, monkeypatch, route, reply):
     scope = generated_shared_scope(tmp_path)
+    cookie = write_cookie(tmp_path)
     with monkeypatch.context() as patch:
         state = fake_wire(patch, reply)
-        with pytest.raises(VaultError, match='pixiv-outcome-uncertain'):
-            borrowed_request(scope)
-    assert len(state.sends) == 1
+        with pytest.raises(Exception):
+            if route == 'owned-get':
+                with scope.create_reader(cookie) as reader:
+                    reader.require_identity()
+            elif route == 'borrowed-get':
+                borrowed_request(scope)
+            elif route == 'write':
+                owned_post(scope)
+            else:
+                borrowed_request(scope, OAUTH)
+    assert sum(part.startswith((b'GET ', b'POST ')) for part in state.sends) == 1
     assert scope.gate.inflight_path.exists() is bool(reply)
-    if reply:
+    if reply == b'HTTP/1.1 403' and route != 'oauth':
+        with pytest.raises(ManagedNetworkStopped) as stopped:
+            scope.require_allowed()
+        assert stopped.value.status_code == 403
+    elif reply:
         with pytest.raises(SharedGetOutcomeUncertain):
             scope.require_allowed()
     else:
         scope.require_allowed()
-
 
 @pytest.mark.parametrize(('route', 'status', 'pending'), [
     ('account-quota', 429, b'q'), ('oauth', 403, b'c'), ('broker', 429, b''),

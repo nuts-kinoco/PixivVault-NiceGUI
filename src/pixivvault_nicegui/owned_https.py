@@ -31,6 +31,12 @@ _TRUST_REFRESH_SECONDS = 300
 _IDLE_SECONDS = 30
 
 
+def status_line_unverified(owner):
+    """Response bytes arrived without a complete, usable status line."""
+    return (getattr(owner, 'response_started', False)
+            and not getattr(owner, 'status_line_complete', False))
+
+
 def _trust_epoch():
     return int(_trust_clock() // _TRUST_REFRESH_SECONDS)
 
@@ -224,7 +230,8 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
 
     def _read_status(self):
         owner = self._status_owner
-        if self._method == "GET" and not owner.response_started:
+        owner.status_line_complete = False
+        if not owner.response_started:
             # A single buffered read distinguishes empty EOF/reset from a
             # partial status line whose later recv may fail.
             if not self.fp.peek(1):
@@ -238,6 +245,7 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         finally:
             self.fp = stream
         complete = line.endswith(b'\n') and version in ('HTTP/1.0', 'HTTP/1.1')
+        owner.status_line_complete = complete and 200 <= status <= 599
         if 100 <= status <= 599 and version.startswith('HTTP/1.'):
             owner.status_line_status = status
             try:

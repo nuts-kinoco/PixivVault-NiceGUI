@@ -33,7 +33,7 @@ from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
 from .vault_socket_fence import SocketFence, SocketFenceError
-from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler
+from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     _identity_from_home,
@@ -305,6 +305,7 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     _attach_gate_cleanup(rejected, error)
             else:
                 rejected = _carry_gate_cleanup(error, TimeoutError('write outcome unknown'))
+                rejected.stop_status_unverified = status_line_unverified(owner)
             if self.revocation_unverified:
                 rejected.cleanup_failed = True
             raise rejected from None
