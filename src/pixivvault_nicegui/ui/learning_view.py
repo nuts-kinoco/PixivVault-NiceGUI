@@ -1816,6 +1816,8 @@ class LearningView:
         await self._bookmark_current(payload)
 
     async def _bookmark_current(self, payload):
+        from .pixiv_action_request import PixivActionRequest
+
         item = self.state.current_artwork
         actions = getattr(self.services, 'pixiv_actions', None)
         if (not self.active or self.state.closed or self.services.closing or self._storage_busy
@@ -1825,19 +1827,18 @@ class LearningView:
                 or type(payload.get('generation')) is not int or payload['generation'] != self.state.generation):
             return False
         generation = self.state.generation
-        def cancelled():
-            return (self.state.closed or self.services.closing or not self.active
-                    or self.state.generation != generation or self.state.current_artwork is not item)
+        def current():
+            return (not self.state.closed and self.active and self.state.generation == generation
+                    and self.state.current_artwork is item)
+
+        request = PixivActionRequest(self.services, current)
+        cancelled = request.cancelled
         self._bookmark_busy = True
         self._update_buttons()
         intent = None
         key = None
         try:
-            account = actions.cached_verified_account_id
-            if account is None:
-                account = await actions.verify_account(cancelled=cancelled)
-            if cancelled():
-                return False
+            account = await request.verify_account()
             key = (account, item.work_id)
             prior = self._bookmark_uncertain.get(key)
             state = getattr(actions, 'state', None)
@@ -1860,21 +1861,21 @@ class LearningView:
                 reconcile = getattr(actions, 'reconcile', None)
                 if not callable(reconcile):
                     return False
-                outcome = await reconcile(prior, author_name=item.author, cancelled=cancelled)
+                outcome = await request.submit(prior, author_name=item.author, reconcile=True)
                 intent = prior
             else:
                 from ..pixiv_write_client import WriteIntent
                 action = 'bookmark_delete' if key in self._bookmark_confirmed else 'bookmark_add'
                 intent = WriteIntent(uuid4().hex, account, item.work_id, action,
                                      'illust', item.author_id, 0)
-                outcome = await actions.execute(intent, author_name=item.author, cancelled=cancelled)
+                outcome = await request.submit(intent, author_name=item.author)
                 if action == 'bookmark_add' and outcome.status == 'already' and outcome.remote_state is True:
                     self._bookmark_confirmed.add(key)
                     if cancelled():
                         return False
                     intent = WriteIntent(uuid4().hex, account, item.work_id, 'bookmark_delete',
                                          'illust', item.author_id, 0)
-                    outcome = await actions.execute(intent, author_name=item.author, cancelled=cancelled)
+                    outcome = await request.submit(intent, author_name=item.author)
                 if outcome.status == 'indeterminate':
                     self._bookmark_uncertain[key] = intent
                     if not cancelled():

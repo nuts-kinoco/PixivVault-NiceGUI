@@ -104,6 +104,7 @@ async def test_author_card_write_cannot_resume_after_author_switch(wait_at):
         if wait_at == 'verify':
             entered.set()
             await release.wait()
+        services.pixiv_actions.cached_verified_account_id = '99'
         return '99'
 
     async def execute(intent, *, author_name, cancelled):
@@ -115,7 +116,7 @@ async def test_author_card_write_cannot_resume_after_author_switch(wait_at):
         return SimpleNamespace(status='cancelled' if cancelled() else 'confirmed')
 
     services.pixiv_actions = SimpleNamespace(cached_verified_account_id=None, verify_account=verify,
-                                              execute=execute, close=lambda: None)
+                                              execute=execute, state=lambda *_: None, close=lambda: None)
     client = Client(ui.page('/_audit_author_write'))
     pending = None
     try:

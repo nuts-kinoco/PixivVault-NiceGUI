@@ -15,6 +15,7 @@ from nicegui import ui
 
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
+from .pixiv_action_request import PixivActionRequest, pixiv_action_services
 
 _HUBS = WeakKeyDictionary()
 _UNKNOWN = object()
@@ -270,7 +271,8 @@ class PixivActionButtons:
                             disabled_reason = '処理中です。完了をお待ちください。'
                         elif unknown and prior is None:
                             disabled_reason = '別の操作結果が未確認のため押せません。'
-                    signature = (self._epoch, account, action, target_id, work_kind,
+                    signature = (self._epoch, getattr(self.services, 'pixiv_actions_revision', None),
+                                 account, action, target_id, work_kind,
                                  author_id, author_name, state, enabled)
                     if signature == self._signatures.get(kind):
                         selection = self._selections.get(kind)
@@ -348,29 +350,23 @@ class PixivActionButtons:
                 or not button.enabled or not self._visible(selection.epoch) or self._busy is not None):
             return False
 
-        def cancelled():
-            return (getattr(self.services, 'pixiv_actions', None) is not actions
-                    or not self._visible(selection.epoch)
-                    or (selection.account is not None
-                        and actions.cached_verified_account_id != selection.account))
+        request = PixivActionRequest(self.services, lambda: self._visible(selection.epoch))
+        if request.actions is not actions or request.account != selection.account:
+            return False
+        cancelled = request.cancelled
 
         self._busy = kind
         self._message('Pixivの状態を確認しています…')
         self.hub.refresh()
         try:
-            account = selection.account
-            if account is None:
-                account = await actions.verify_account(cancelled=cancelled)
-            if cancelled():
-                return False
+            account = await request.verify_account()
             if selection.prior_intent is not None:
-                outcome = await actions.reconcile(selection.prior_intent,
-                    author_name=selection.author_name, cancelled=cancelled)
+                outcome = await request.submit(selection.prior_intent,
+                    author_name=selection.author_name, reconcile=True)
             else:
-                request = WriteIntent(uuid4().hex, account, selection.target, selection.action,
+                intent = WriteIntent(uuid4().hex, account, selection.target, selection.action,
                     selection.work_kind, selection.author, 0)
-                outcome = await actions.execute(request,
-                    author_name=selection.author_name, cancelled=cancelled)
+                outcome = await request.submit(intent, author_name=selection.author_name)
             if not cancelled():
                 messages = {
                     'confirmed': 'Pixivへの変更を確認しました。',

@@ -11,6 +11,7 @@ from nicegui import Client, ui
 from pixivvault_nicegui.preferences import PreferencesStore
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.pixiv_action_buttons import PixivActionButtons
+from pixivvault_nicegui.ui.pixiv_action_request import PixivActionRequest
 from pixivvault_nicegui.ui.preferences_view import PreferencesView
 from stage5_generated_shared_owner import generated_shared_scope
 
@@ -58,6 +59,8 @@ def test_pixiv_actions_toggle_applies_without_restart_and_preserves_owner(tmp_pa
         owner = services.pixiv_actions
         assert owner is not None
         assert callable(owner._writer._post_admission)
+        request = PixivActionRequest(services, lambda: True)
+        assert not request.cancelled()
 
         # 1 -> 0: 無効化されるが、内部所有者は破棄・置換されない
         snap = services.preferences.update({'pixiv_actions_enabled': '0'}, expected_revision=snap.revision)
@@ -68,6 +71,7 @@ def test_pixiv_actions_toggle_applies_without_restart_and_preserves_owner(tmp_pa
         snap = services.preferences.update({'pixiv_actions_enabled': '1'}, expected_revision=snap.revision)
         services.apply_preferences(snap)
         assert services.pixiv_actions is owner
+        assert request.cancelled()
 
         # 再び 0 にしてから close() しても内部所有者が確実に閉じられる
         snap = services.preferences.update({'pixiv_actions_enabled': '0'}, expected_revision=snap.revision)

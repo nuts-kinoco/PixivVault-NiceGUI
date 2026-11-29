@@ -235,6 +235,7 @@ class ApplicationServices:
         self.following_sync = None
         self.pixiv_actions_mode = pixiv_actions_mode
         self.pixiv_actions = None
+        self.pixiv_actions_revision = 0
         self._pixiv_actions_owner = None
         self._pixiv_actions_stop_scopes = (managed_network_stop_scope, shared_network_stop_scope)
         self._pixiv_actions_lock = RLock()
@@ -1350,25 +1351,22 @@ class ApplicationServices:
                 return
             mode = self.pixiv_actions_mode
             if mode == 'readonly':
-                self.pixiv_actions = None
-                return
-            if mode == 'enabled':
-                self.pixiv_actions = self._ensure_pixiv_actions_owner()
-                return
-            if mode != 'preferences' or self.preferences is None:
-                return
-            try:
-                enabled = (snapshot.get_setting('pixiv_actions_enabled', '1') == '1'
-                           if snapshot is not None
-                           else self.preferences.get_setting('pixiv_actions_enabled', '1') == '1')
-            except Exception:
-                return
-            if enabled:
-                self.pixiv_actions = self._ensure_pixiv_actions_owner()
+                actions = None
+            elif mode == 'enabled':
+                actions = self._ensure_pixiv_actions_owner()
+            elif mode == 'preferences' and self.preferences is not None:
+                try:
+                    prefs = snapshot if snapshot is not None else self.preferences
+                    enabled = prefs.get_setting('pixiv_actions_enabled', '1') == '1'
+                except Exception:
+                    return
+                actions = self._ensure_pixiv_actions_owner() if enabled else None
             else:
-                # 既存の所有者（進行中・未確定操作の台帳）は破棄・置換せず保持し、
-                # 新規操作の入口だけを即座に閉じる。
-                self.pixiv_actions = None
+                return
+            if self.pixiv_actions is not actions:
+                # Re-enabling the same owner must not revive an older request.
+                self.pixiv_actions_revision += 1
+                self.pixiv_actions = actions
 
     def apply_preferences(self, snapshot=None):
         if self.closing or self.preferences is None:

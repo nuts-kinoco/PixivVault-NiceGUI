@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
+from .pixiv_action_request import PixivActionRequest
 
 
 def _id(value) -> bool:
@@ -57,21 +58,15 @@ class CardActions:
         return await self._write('follow', author_id, author_id, author_name, is_current)
 
     async def _write(self, kind: str, target: str, author_id: str, author_name: str, is_current) -> bool:
-        actions = self.actions
-        current = self._operation_current(is_current)
-        account = actions.cached_verified_account_id if actions is not None else None
-
-        def cancelled():
-            if not current() or self.actions is not actions:
-                return True
-            verified = actions.cached_verified_account_id if actions is not None else None
-            return verified is not None and account is not None and verified != account
+        request = PixivActionRequest(self.services, lambda: self._current() and (
+            is_current is None or is_current()))
+        actions, account = request.actions, request.account
 
         def notify(message):
-            if not cancelled():
+            if not request.cancelled():
                 self._say(message)
 
-        if cancelled():
+        if request.cancelled():
             return False
         noun = 'ブックマーク' if kind == 'bookmark' else 'フォロー'
         if actions is None or not _id(target) or not _id(author_id):
@@ -95,14 +90,11 @@ class CardActions:
                 notify(f'Pixivでは既に{noun}済みです。')
                 return True
             notify('Pixivの状態を確認しています…')
-            if account is None:
-                account = await actions.verify_account(cancelled=cancelled)
-            if cancelled():
-                return False
+            account = await request.verify_account()
             intent = WriteIntent(uuid4().hex, account, target,
                                  'bookmark_add' if kind == 'bookmark' else 'follow',
                                  'illust', author_id, 0)
-            outcome = await actions.execute(intent, author_name=author_name, cancelled=cancelled)
+            outcome = await request.submit(intent, author_name=author_name)
             messages = {
                 'confirmed': f'{noun}しました。',
                 'already': f'Pixivでは既に{noun}済みです。',
