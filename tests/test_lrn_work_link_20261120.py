@@ -161,7 +161,8 @@ async def test_record_open_does_not_report_unavailable_or_closed_ui(tmp_path, mo
         history = view.view_history
         calls = []
 
-        async def fail(wid):
+        async def fail(wid, *, is_current):
+            assert is_current()
             calls.append(wid)
             history.close()
             raise OSError('fixture record failed')
@@ -244,7 +245,7 @@ async def test_late_history_write_error_preserves_reload_recovery_message(tmp_pa
     entered, release = asyncio.Event(), asyncio.Event()
     pending = None
     try:
-        async def broken_record(wid):
+        async def broken_record(wid, *, is_current=None):
             entered.set()
             await release.wait()
             raise OSError('fixture history failed')

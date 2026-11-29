@@ -30,7 +30,7 @@ async def test_learning_open_work_does_not_wait_for_view_history_write(monkeypat
         async def view_history(self):
             return []
 
-        async def record_view(self, wid):
+        async def record_view(self, wid, *, is_current=None):
             write_started.set()
             await release_write.wait()
 
@@ -216,7 +216,7 @@ async def test_recommend_and_history_reuse_pin_and_close_on_teardown(monkeypatch
 
     class StubStorage:
         async def view_history(self): return []
-        async def record_view(self, wid): return None
+        async def record_view(self, wid, *, is_current=None): return None
 
     services = SimpleNamespace(
         images=FakePin(0), artworks=(), closing=False, managed_downloads=None,
@@ -402,8 +402,8 @@ async def test_learning_reload_closes_viewer_opened_before_history_write_finishe
     try:
         original_record = view.view_history.record_open
 
-        async def record(wid):
-            await original_record(wid)
+        async def record(wid, *, is_current=None):
+            await original_record(wid, is_current=is_current)
             recorded.set()
             await release.wait()
 

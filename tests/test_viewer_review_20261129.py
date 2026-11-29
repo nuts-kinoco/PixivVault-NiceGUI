@@ -291,3 +291,29 @@ async def test_saved_label_checks_exact_page_and_keeps_work_folder(tmp_path, mon
         client.delete()
         monkeypatch.setattr(services, 'managed_downloads', None)
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_learning_viewer_preparation_still_records_the_click():
+    services = ApplicationServices(count=1)
+    recorded = []
+
+    async def resolve(_, *, is_current=None):
+        raise RuntimeError('synthetic metadata failure')
+
+    async def record(work_id, *, is_current):
+        assert is_current()
+        recorded.append(work_id)
+
+    client = Client(ui.page('/_audit_learning_record'))
+    try:
+        with client:
+            history = _history(services, SimpleNamespace(resolve_history_candidate=resolve))
+            history.record_open = record
+            await history.open_work('800001', record=True)
+            assert recorded == ['800001']
+            assert not history.viewer._viewer_state.viewer_open
+            history.close()
+    finally:
+        client.delete()
+        services.close()

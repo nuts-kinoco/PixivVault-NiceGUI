@@ -54,6 +54,7 @@ class ViewHistoryView:
         self.shown = 50
         self.generation = 0
         self._open_serial = 0
+        self._close_serial = 0
         self._selected_record = None
         # 入口はヘッダー右端の VISIBILITY ボタン（shell.open_view_history）。ヘッダー側は HeaderHistoryHost を親に
         # この部品を単独で持ち、学習タブは開かない。学習タブの部品は記録（record_view）と件数の更新に使う。
@@ -91,6 +92,7 @@ class ViewHistoryView:
 
     def _viewer_closed(self):
         self._open_serial += 1
+        self._close_serial += 1
         self._selected_record = None
 
     def hide(self):
@@ -190,17 +192,24 @@ class ViewHistoryView:
         if self.error:
             self._show_notice(self.error, error=True)
 
-    async def record_open(self, wid):
-        if self.closed or self.storage is None:
-            return
+    async def record_open(self, wid, *, is_current=None):
         work_generation = self.parent.state.generation
+
+        def current():
+            return (not self.closed and self.parent.state.generation == work_generation
+                    and self.parent._can_open_learning_work()
+                    and (is_current is None or is_current()))
+
+        if self.storage is None or not current():
+            return
         try:
-            await self.storage.record_view(wid)
+            await self.storage.record_view(wid, is_current=current)
         except Exception:
-            if (not self.closed and self.parent.state.generation == work_generation
-                    and self.parent._can_open_learning_work()):
+            if current():
                 self.parent.status.set_text('閲覧履歴を記録できませんでした。')
         else:
+            if not current():
+                return
             if self.opened:
                 await self.refresh()
             else:
@@ -212,18 +221,22 @@ class ViewHistoryView:
         epoch = self.generation
         self._open_serial += 1
         open_serial = self._open_serial
+        close_serial = self._close_serial
         work_generation = self.parent.state.generation
         services = self.parent.services
         source = self.parent.discovery
         reader = getattr(services, 'live_client', None) or getattr(services, '_vault_images', None)
 
-        def current():
+        def origin_current():
             return (not self.closed and self.parent.active and not getattr(services, 'closing', False)
-                    and (work_ids is not None or epoch == self.generation)
-                    and open_serial == self._open_serial and self.parent.discovery is source
+                    and close_serial == self._close_serial and self.parent.discovery is source
                     and reader is (getattr(services, 'live_client', None) or getattr(services, '_vault_images', None))
                     and (not record or (self.parent.state.generation == work_generation
                                         and self.parent._can_open_learning_work())))
+
+        def current():
+            return (origin_current() and (work_ids is not None or epoch == self.generation)
+                    and open_serial == self._open_serial)
 
         if not current():
             return
@@ -236,7 +249,6 @@ class ViewHistoryView:
         else:
             nav_ids = work_ids
         selection = None
-        opened = False
         try:
             if source is not None:
                 cached = getattr(source, '_candidates', {}).get(wid)
@@ -267,7 +279,6 @@ class ViewHistoryView:
                 )
                 self._selected_record = selected_record
                 selection = None  # The viewer owns the pin.
-            opened = True
             if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 self.dialog.close()
         except Exception:
@@ -276,8 +287,10 @@ class ViewHistoryView:
         finally:
             if selection is not None:
                 selection.close()
-        if record and opened and current():
-            await self.record_open(wid)
+            # A valid click is an interaction even when media preparation
+            # fails. Retired tabs/viewers cannot start a late DB write.
+            if record and origin_current():
+                await self.record_open(wid, is_current=origin_current)
 
     def close(self):
         self.closed = True

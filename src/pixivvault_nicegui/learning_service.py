@@ -365,11 +365,15 @@ class LearningService:
         finally:
             self._executor.shutdown(wait=True, cancel_futures=False)
 
-    async def record_view(self, work_id):
+    async def record_view(self, work_id, *, is_current=None):
         def write():
+            if is_current is not None and not is_current():
+                return
             if work_id not in self._metadata or work_id.startswith('mock-'):
                 raise ValueError('unknown learning work')
-            self._database().record_discovery_open(work_id, self._metadata[work_id].get('thumbnail_url'))
+            db = self._database()
+            if is_current is None or is_current():
+                db.record_discovery_open(work_id, self._metadata[work_id].get('thumbnail_url'))
         return await self._wait(self._submit(write))
 
     def _view_rows(self):
