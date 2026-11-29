@@ -224,3 +224,74 @@ async def test_real_ranking_notice_and_confirmed_ui_recovery(tmp_path, marker):
         client.delete()
         reader.close()
         services.close()
+
+
+
+@pytest.mark.parametrize('sqlite_status', [None, 401])
+@pytest.mark.parametrize('legacy_ending', [b'', b'\n'])
+@pytest.mark.parametrize('status', [401, 403, 429])
+def test_previous_observed_stop_format(tmp_path, status, legacy_ending, sqlite_status):
+    scope = generated_shared_scope(tmp_path)
+    if sqlite_status:
+        scope.gate.trip(sqlite_status)
+    marker = _PENDING_GET_BYTES + f'observed-stop={status}'.encode() + legacy_ending
+    scope.gate.inflight_path.write_bytes(marker)
+    if status == 401:
+        plan = scope.preview_uncertain_get_recovery()
+        assert plan.stop_status == 401
+        scope.recover_uncertain_get(plan, confirmed=True)
+        assert next(scope.root.glob('acknowledged-get-*.v1')).read_bytes() == marker
+        with pytest.raises(ManagedNetworkStopped) as stopped:
+            scope.require_allowed()
+    else:
+        with pytest.raises(ManagedNetworkStopped) as stopped:
+            scope.preview_uncertain_get_recovery()
+        assert scope.gate.inflight_path.read_bytes() == marker
+    assert stopped.value.status_code == status
+
+
+@pytest.mark.parametrize('status', [None, 401, 403, 429])
+def test_no_marker_preview_protects_sqlite_stop(tmp_path, status):
+    scope = generated_shared_scope(tmp_path)
+    if status is None:
+        assert scope.preview_uncertain_get_recovery() is None
+    else:
+        scope.gate.trip(status)
+        with pytest.raises(ManagedNetworkStopped) as stopped:
+            scope.preview_uncertain_get_recovery()
+        assert stopped.value.status_code == status
+
+
+def test_lock_probe_error_cannot_authorize_recovery(tmp_path, monkeypatch):
+    from pixivvault_nicegui import managed_network_stop_shared_scope as shared
+    scope = generated_shared_scope(tmp_path)
+    scope.gate.inflight_path.write_bytes(_INFLIGHT_BYTES)
+    plan = scope.preview_uncertain_get_recovery()
+
+    def unavailable(*args, **kwargs):
+        raise OSError('fixture lock unavailable')
+
+    monkeypatch.setattr(shared, '_set_stop_byte_lock', unavailable)
+    with pytest.raises(ManagedNetworkGateStorageError):
+        scope.recover_uncertain_get(plan, confirmed=True)
+    assert scope.gate.inflight_path.read_bytes() == _INFLIGHT_BYTES
+
+
+def test_failed_401_restore_keeps_marker_for_retry(tmp_path, monkeypatch):
+    scope = generated_shared_scope(tmp_path)
+    marker = _PENDING_GET_BYTES + b'1'
+    scope.gate.inflight_path.write_bytes(marker)
+    plan = scope.preview_uncertain_get_recovery()
+
+    def unavailable(_status):
+        raise ManagedNetworkGateStorageError('fixture restore unavailable')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scope.gate, '_trip_locked', unavailable)
+        with pytest.raises(ManagedNetworkGateStorageError):
+            scope.recover_uncertain_get(plan, confirmed=True)
+    assert scope.gate.inflight_path.read_bytes() == marker
+    scope.recover_uncertain_get(plan, confirmed=True)
+    with pytest.raises(ManagedNetworkStopped) as stopped:
+        scope.require_allowed()
+    assert stopped.value.status_code == 401

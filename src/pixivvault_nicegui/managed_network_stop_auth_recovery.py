@@ -87,8 +87,7 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
                     raise ManagedNetworkGateStorageError('unexpected authentication request')
                 checkpoint()
                 check_cookie()
-                with _report_stop_authority('shared'):
-                    intent = shared._begin_inflight()
+                with _report_stop_authority('shared'), shared._inflight(confirming=True) as intent:
                     try:
                         checkpoint()
                     except ClientClosed:
@@ -96,14 +95,13 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
                         raise
                     try:
                         try:
-                            with shared._capture_observed_get_stop(intent, confirming=True):
-                                response = raw_transport(request, timeout, limit, deadline)
+                            response = raw_transport(request, timeout, limit, deadline)
                         except HTTPError as error:
                             raise _http_gate_rejection(error) from None
                     except HTTPStatusRejected as error:
                         status = error.status_code
                         if status in (403, 429):
-                            shared._settle_observed_stop(intent, error)
+                            shared._record_observed_stop(intent, error)
                             try:
                                 shared._advance_401_locked(status)
                             except ManagedNetworkGateStorageError as failure:

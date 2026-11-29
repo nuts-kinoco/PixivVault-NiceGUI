@@ -2,6 +2,7 @@ import pytest
 from types import SimpleNamespace
 from nicegui import Client, ui
 from pixivvault_nicegui.ui.external_vault_view import ExternalVaultView
+from pixivvault_nicegui.managed_network_stop_shared_scope import _PENDING_GET_BYTES
 from test_oauth_send_boundary import make_vault
 
 
@@ -61,7 +62,7 @@ def test_unknown_shared_history_is_not_reported_as_clear(tmp_path):
     v, wire, scope = make_vault(tmp_path, [])
     try:
         # A generated durable intent, with no response evidence.
-        scope.gate._begin_inflight()
+        scope.gate.inflight_path.write_bytes(_PENDING_GET_BYTES)
         result = v.inspect_recovery()
         assert result['shared_stop']['state'] == 'unavailable'
         assert wire.calls == []

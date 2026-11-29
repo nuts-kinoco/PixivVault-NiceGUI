@@ -6,6 +6,7 @@ import threading
 from datetime import datetime,timezone
 import pytest
 
+from pixivvault_nicegui import owned_https
 from pixivvault_nicegui.vault_socket_fence import SocketFence,SocketFenceError
 from pixivvault_nicegui.external_vault_transport import UrlopenVaultRequest,ShaftTransport,OAuthProfile,VaultError,ACCOUNT
 
@@ -163,7 +164,7 @@ def test_old_session_cannot_be_rebound_after_unlock():
 
 @pytest.mark.parametrize('pause', ['created-before-register','registered-before-tls','tls-midway','blocked-send'])
 def test_connect_tls_and_send_are_fenced_without_real_network(monkeypatch,pause):
-    import http.client,ssl
+    import ssl
     entered=threading.Event();release=threading.Event();state=State();calls=[];errors=[]
     fence=SocketFence();epoch=fence.snapshot();raw=FakeSocket(state)
     def create_socket(*args,**kwargs):
@@ -194,7 +195,7 @@ def test_connect_tls_and_send_are_fenced_without_real_network(monkeypatch,pause)
     monkeypatch.setattr(socket,'getaddrinfo',lambda *a,**k:[(2,1,6,'',('fixture',443))])
     monkeypatch.setattr(socket,'socket',create_socket)
     monkeypatch.setattr(ssl,'create_default_context',lambda:SSLContext())
-    monkeypatch.setattr(http.client,'HTTPSConnection',Connection)
+    monkeypatch.setattr(owned_https,'ObservedHTTPSConnection',Connection)
     request=UrlopenVaultRequest()
     def run():
         try:request.fenced_request('POST',ACCOUNT,headers={},body=b'{}',timeout=2,
@@ -210,7 +211,7 @@ def test_connect_tls_and_send_are_fenced_without_real_network(monkeypatch,pause)
 
 
 def test_redirect_response_is_not_followed_or_reconnected(monkeypatch):
-    import http.client,ssl
+    import ssl
     state=State();calls=[]
     class SSLContext:
         def wrap_socket(self,sock,server_hostname):return sock
@@ -227,7 +228,7 @@ def test_redirect_response_is_not_followed_or_reconnected(monkeypatch):
     monkeypatch.setattr(socket,'getaddrinfo',lambda *a,**k:[(2,1,6,'',('fixture',443))])
     monkeypatch.setattr(socket,'socket',lambda *a,**k:FakeSocket(state))
     monkeypatch.setattr(ssl,'create_default_context',lambda:SSLContext())
-    monkeypatch.setattr(http.client,'HTTPSConnection',Connection)
+    monkeypatch.setattr(owned_https,'ObservedHTTPSConnection',Connection)
     fence=SocketFence();result=UrlopenVaultRequest().fenced_request('POST',ACCOUNT,headers={},body=b'{}',timeout=2,
         fence=fence,epoch=fence.snapshot(),validate=lambda:None)
     assert result.status==302 and len(calls)==1 and calls[0][2]==0 and state.sends==[b'one']
@@ -246,7 +247,7 @@ def test_windows_duplicate_shutdown_blocks_original_loopback_send():
 
 
 def test_registered_socket_blocks_reconnect_after_close(monkeypatch):
-    import http.client,ssl
+    import ssl
     state=State();opens=[]
     class SSLContext:
         def wrap_socket(self,sock,server_hostname):return sock
@@ -261,7 +262,7 @@ def test_registered_socket_blocks_reconnect_after_close(monkeypatch):
     monkeypatch.setattr(socket,'getaddrinfo',lambda *a,**k:[(2,1,6,'',('fixture',443))])
     monkeypatch.setattr(socket,'socket',connect)
     monkeypatch.setattr(ssl,'create_default_context',lambda:SSLContext())
-    monkeypatch.setattr(http.client,'HTTPSConnection',Connection)
+    monkeypatch.setattr(owned_https,'ObservedHTTPSConnection',Connection)
     fence=SocketFence()
     with pytest.raises(VaultError,match='transport-failed'):
         UrlopenVaultRequest().fenced_request('POST',ACCOUNT,headers={},body=b'{}',timeout=2,
@@ -438,7 +439,6 @@ def test_activate_dup_failure_cleanup_and_lock_are_serialized(monkeypatch):
 def test_connected_owner_close_failure_cannot_report_confirmed_lock(monkeypatch):
     """A failed owner close must stay visible to later revocation status."""
     import gc
-    import http.client
     import ssl
 
     state = State()
@@ -483,7 +483,7 @@ def test_connected_owner_close_failure_cannot_report_confirmed_lock(monkeypatch)
     monkeypatch.setattr(socket, 'getaddrinfo', lambda *a, **k: [(2, 1, 6, '', ('fixture', 443))])
     monkeypatch.setattr(socket, 'socket', lambda *a, **k: owner)
     monkeypatch.setattr(ssl, 'create_default_context', lambda: FixtureSSLContext())
-    monkeypatch.setattr(http.client, 'HTTPSConnection', FixtureConnection)
+    monkeypatch.setattr(owned_https, 'ObservedHTTPSConnection', FixtureConnection)
     fence = SocketFence()
     epoch = fence.snapshot()
 

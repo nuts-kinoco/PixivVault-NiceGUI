@@ -19,6 +19,7 @@ ROUTE = '/ui-fix2-browser'
 
 def serve(scratch, port):
     from nicegui import app, ui
+    from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetRecoveryPlan
     from pixivvault_nicegui.native_profile import NativeProfileStore
     from pixivvault_nicegui.preferences import PreferencesStore
     from pixivvault_nicegui.ui.native_profile_view import NativeProfileView
@@ -96,7 +97,8 @@ def serve(scratch, port):
                                       export_metadata=export_metadata,
                                       native_profile=profile if stops else None,
                                       enabled_keys={'meta_backfill_enabled', 'novel_save_format'})
-        SharedGetRecoveryView(SimpleNamespace(preview_uncertain_get_recovery=lambda: object()))
+        plan = SharedGetRecoveryPlan(marker_identity=(1, 1), marker_mtime_ns=1, gate_revision=0)
+        SharedGetRecoveryView(SimpleNamespace(preview_uncertain_get_recovery=lambda: plan))
         StopRecoveryPanel(SimpleNamespace(create_migration_view=lambda: migration))
         ui.button('借用プレミアム', on_click=premium.request_enable).props('data-testid=ui-fix2-open-premium')
         ui.button('通信結果', on_click=premium.open_recovery).props('data-testid=ui-fix2-open-communication')

@@ -102,13 +102,6 @@ class ReadDeadlineExceeded(PixivReadError):
 
 _READ_DEADLINE = ContextVar('pixivvault_read_deadline', default=None)
 _CAPTURE_COOKIE_RESPONSE = ContextVar('pixivvault_capture_cookie_response', default=False)
-_GET_STOP_OBSERVER = ContextVar('pixivvault_get_stop_observer', default=None)
-
-
-def _observe_get_stop(status):
-    observer = _GET_STOP_OBSERVER.get()
-    if observer is not None:
-        observer(status)
 
 
 @contextmanager
@@ -635,7 +628,6 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             if type(status) is int and status in (401, 403, 429):
                 fatal_status_seen = status
                 record_request_rate_stop(status)
-                _observe_get_stop(status)
 
         def before_send():
             request_checkpoint()

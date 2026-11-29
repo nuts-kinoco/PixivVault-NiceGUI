@@ -22,10 +22,10 @@ from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
 from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
+from .owned_https import STOP_STATUSES
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ResponseRejected
 
 
-STOP_STATUSES = frozenset({401, 403, 429})
 _APP_ID = 0x50564E53
 _VERSION = 1
 _RECOVERABLE_VERSION = 2

@@ -215,7 +215,7 @@ def test_explicit_confirmation_cannot_clear_current_acquisition_refusal(tmp_path
             opened = Path.open
 
             def deny_intent(path, mode='r', *args, **kwargs):
-                if path == shared.gate.inflight_path and mode == 'xb':
+                if path == shared.gate.inflight_path and mode.startswith('x'):
                     raise windows_io_error(5)
                 return opened(path, mode, *args, **kwargs)
 

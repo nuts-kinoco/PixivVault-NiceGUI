@@ -275,7 +275,7 @@ def test_parent_add_file_denial_is_observed_without_creating_intent(tmp_path, mo
     probe = gate._probe_inflight_parent
 
     def deny_open(path, mode='r', *args, **kwargs):
-        if path == marker and mode == 'xb':
+        if path == marker and mode.startswith('x'):
             raise windows_io_error(5)
         return create(path, mode, *args, **kwargs)
 
@@ -391,6 +391,9 @@ def test_shared_file_rejection_preserves_secondary_close_failure(tmp_path, monke
     class FailedFile:
         def __init__(self, stream):
             self.stream = stream
+
+        def fileno(self):
+            return self.stream.fileno()
 
         def read(self, *_):
             raise windows_io_error(5)
