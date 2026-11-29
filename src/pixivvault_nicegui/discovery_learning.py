@@ -76,6 +76,7 @@ class DiscoveryLearningService(LearningService):
         self._seed_population_size = 0
         self._legacy_history = {}
         self._candidates = {}
+        self._candidate_media = {}
         self._loaded = False
         self.frames = {}
         self._candidate_fetch_future = None
@@ -240,10 +241,15 @@ class DiscoveryLearningService(LearningService):
 
     def _accept_metadata(self, candidate):
         record = self._record_for(candidate)
+        artwork = record.as_artwork()
+        description = self._description_for(candidate)
+        if description is not None:
+            artwork = replace(artwork, description=description)
         self._candidates[record.work_id] = deepcopy(candidate)
+        self._candidate_media[record.work_id] = (record, artwork)
         self._metadata[record.work_id] = {'tags':record.tags,'author_id':record.author_id,
                 'author_name':record.author_name,'source':candidate['source'], 'thumbnail_url':record.thumbnail}
-        self.artworks = tuple(self._artwork_for(c) for c in self._candidates.values())
+        self.artworks = tuple(artwork for _, artwork in self._candidate_media.values())
         for session in self._sessions.values():
             session.repository.artwork_metadata[record.work_id] = deepcopy(self._metadata[record.work_id])
 
@@ -389,10 +395,21 @@ class DiscoveryLearningService(LearningService):
 
     async def description_snapshot(self):
         """Re-read cached candidate text only; never asks the network reader."""
+        return await self._wait(self._submit(self._candidate_descriptions))
+
+    def _candidate_descriptions(self):
+        self._database()
+        return {wid: self._description_for(candidate) for wid, candidate in self._candidates.items()}
+
+    async def restore_display_snapshot(self):
+        """Read the three local display inputs on the same storage worker turn."""
+        snapshot = self.local_tag_view.snapshot() if self.local_tag_view else None
+
         def read():
-            self._database()
-            return {wid:self._description_for(candidate)
-                    for wid,candidate in self._candidates.items()}
+            descriptions = self._candidate_descriptions()
+            records = tuple(record for record, _ in self._candidate_media.values())
+            return descriptions, records, self._trend_snapshot(snapshot)
+
         return await self._wait(self._submit(read))
 
     def candidate_records(self):

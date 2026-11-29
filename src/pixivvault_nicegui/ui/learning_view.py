@@ -1156,13 +1156,13 @@ class LearningView:
         return True
 
     async def _reload_storage(self, notice: str, review_queue=None) -> None:
+        snapshot = None
         try:
             snapshot = await self.storage.open_session()
             if self.discovery is not None:
                 self._artworks = tuple(self.discovery.artworks)
                 self._discovery_frames = dict(self.discovery.frames)
-                self._summary_descriptions = await self.discovery.description_snapshot()
-                records = await asyncio.to_thread(self.discovery.candidate_records)
+                self._summary_descriptions, records, trend = await self.discovery.restore_display_snapshot()
                 self._discovery_image_ids = frozenset(r.work_id for r in records)
                 if records and not self.state.closed and not self.services.closing:
                     pin = self.services.acquire_ranking_images(records)
@@ -1170,11 +1170,12 @@ class LearningView:
                     old = self._discovery_pin
                     self._discovery_pin = self._images = pin
                     if old is not None: old.close()
-                trend = await self.discovery.trend_snapshot()
                 if not self.state.closed:
                     self._render_trend(trend)
                     self.watch_local_seeds()
         except Exception:
+            if snapshot is not None:
+                self.storage.release_session(snapshot.session_id)
             if self.services.closing:
                 self.close()
             elif not self.state.closed:
