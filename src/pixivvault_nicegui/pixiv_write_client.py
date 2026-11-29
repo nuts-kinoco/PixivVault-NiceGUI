@@ -36,7 +36,8 @@ from .vault_socket_fence import SocketFence, SocketFenceError
 from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
-    _identity_from_home,
+    ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
+    InvalidPayload, ResponseRejected, TransportFailed, _identity_from_home,
 )
 
 
@@ -47,7 +48,7 @@ _OP_ID = re.compile(r'[A-Za-z0-9._:-]{1,128}\Z')
 _TOKEN = re.compile(r'[A-Za-z0-9_-]{32,128}\Z')
 _NEXT = re.compile(r'<script\s+id="__NEXT_DATA__"\s+type="application/json">(.*?)</script>', re.S)
 _DIRECT_TOKEN = re.compile(r'<meta\s+name="csrf-token"\s+content="([A-Za-z0-9_-]{32,128})"\s*/?>')
-_GLOBAL_META = re.compile(r'<meta\s+id="meta-global-data"\s+content="([^\"]{1,131072})"\s*/?>')
+_GLOBAL_META = re.compile(r"""<meta\s+id="meta-global-data"\s+content=(['"])([^'"]{1,131072})\1\s*/?>""")
 _LEGACY_JSON_TOKEN = re.compile(r'"token"\s*:\s*"([a-f0-9]{32,64})"')
 
 
@@ -191,38 +192,80 @@ def _follow_response_summary(body):
     return {'format': 'json', 'type': type(value).__name__, 'body': '[redacted]'}, False
 
 
+class CsrfFormatChanged(WriteValidationError):
+    pass
+
+
+class WriteAccountChanged(WriteValidationError):
+    pass
+
+
+def pixiv_failure_reason(error, default):
+    """Return only fixed codes. Exceptions can contain private request details."""
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+    from .managed_network_stop_transport import StaleCredentialReader
+
+    if isinstance(error, ManagedNetworkStopped):
+        return 'network_stopped'
+    if isinstance(error, StaleCredentialReader):
+        return 'pixiv_action_account_changed'
+    if isinstance(error, ManagedNetworkGateStorageError):
+        return 'stop_state_unavailable'
+    if isinstance(error, (AuthenticationMissing, CookieSourceRejected)):
+        return 'cookie_authentication_failed'
+    if isinstance(error, HTTPStatusRejected):
+        if error.status_code == 401:
+            return 'cookie_authentication_failed'
+        if error.status_code == 429:
+            return 'rate_limited'
+        return 'api_rejected'
+    if isinstance(error, ApiRejected):
+        return 'api_rejected'
+    if isinstance(error, WriteAccountChanged):
+        return 'pixiv_action_account_changed'
+    if isinstance(error, CsrfFormatChanged):
+        return 'csrf_format_changed'
+    if isinstance(error, (InvalidPayload, ResponseRejected)):
+        return 'response_format_changed'
+    if isinstance(error, TransportFailed):
+        return 'connection_failed'
+    return default
+
+
 def _csrf_from_home(html):
     if type(html) is not bytes or not 0<len(html)<=MAX_CSRF_HTML:
-        raise WriteValidationError()
+        raise CsrfFormatChanged()
     try:
-        text=html.decode('utf-8')
-        matches=list(_NEXT.finditer(text))
-        if len(matches)==1:
-            outer=_json_packet(matches[0].group(1).encode('utf-8'),limit=MAX_CSRF_HTML)
-            inner=((outer or {}).get('props') or {}).get('pageProps') or {}
-            serialized=inner.get('serverSerializedPreloadedState')
-            if type(serialized) is str and len(serialized)<=MAX_CSRF_HTML:
-                decoded=_json_packet(serialized.encode(),limit=MAX_CSRF_HTML)
-                api=(decoded or {}).get('api')
-                token=api.get('token') if type(api) is dict else None
-                if type(token) is str and _TOKEN.fullmatch(token):return token
-        if matches:
-            raise WriteValidationError()
-        # Original Flet fallback variants, only after the GET reader separately
-        # verifies the same authenticated account in this exact homepage.
-        tokens=set()
-        meta=_GLOBAL_META.findall(text)
-        if len(meta)==1:
-            loaded=_json_packet(unescape(meta[0]).encode('utf-8'),limit=MAX_CSRF_HTML)
-            token=(loaded or {}).get('token')
-            if type(token) is str and _TOKEN.fullmatch(token):tokens.add(token)
-        tokens.update(_LEGACY_JSON_TOKEN.findall(text))
-        found=_DIRECT_TOKEN.findall(text)
-        tokens.update(found)
-        if len(tokens)==1:return next(iter(tokens))
-    except (ValueError,TypeError,UnicodeError,RecursionError):
-        pass
-    raise WriteValidationError()
+        text = html.decode('utf-8')
+    except UnicodeError:
+        raise CsrfFormatChanged() from None
+    match = _NEXT.search(text)
+    if match:
+        outer = _json_packet(match[1].encode(), limit=MAX_CSRF_HTML)
+        props = (outer or {}).get('props')
+        page = props.get('pageProps') if isinstance(props, dict) else None
+        state = page.get('serverSerializedPreloadedState') if isinstance(page, dict) else None
+        if isinstance(state, str):
+            decoded = _json_packet(state.encode(errors='surrogatepass'), limit=MAX_CSRF_HTML)
+            api = (decoded or {}).get('api')
+            token = api.get('token') if isinstance(api, dict) else None
+            if isinstance(token, str) and _TOKEN.fullmatch(token):
+                return token
+
+    # Use the original precedence after the reader has verified this homepage's account.
+    match = _LEGACY_JSON_TOKEN.search(text)
+    if match:
+        return match[1]
+    match = _GLOBAL_META.search(text)
+    if match:
+        loaded = _json_packet(unescape(match[2]).encode(), limit=MAX_CSRF_HTML)
+        token = (loaded or {}).get('token')
+        if isinstance(token, str) and _TOKEN.fullmatch(token):
+            return token
+    match = _DIRECT_TOKEN.search(text)
+    if match:
+        return match[1]
+    raise CsrfFormatChanged()
 
 
 def _write_response_body(response, owner, limit):
@@ -398,27 +441,30 @@ class PixivWriteClient:
         from .request_policy import interactive_lane
         with interactive_lane():homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline)   # original pixiv_client.py:1756: interactive
         if _identity_from_home(homepage)!=expected_account_id:
-            raise WriteValidationError()
+            raise WriteAccountChanged()
         return _csrf_from_home(homepage)
 
     def _bookmark_receipt(self,intent):
         # A verified work+author pair is mandatory, not a caller-provided
         # bookmarkData ID that could belong to another account/artwork.
-        try:
-            body=(self._reader.get_artwork_metadata_raw(intent.target_id,intent.author_id)
-                  if intent.work_kind=='illust'
-                  else self._reader.get_novel_payload(intent.target_id,intent.author_id))
-            if (type(body) is not dict or str(body.get('id')) != intent.target_id
-                    or str(body.get('userId'))!=intent.author_id):return None
-            bookmark=body.get('bookmarkData')
-            if type(bookmark) is not dict:return None
-            return _safe_id(bookmark.get('id'))
-        except Exception:
+        body = (self._reader.get_artwork_metadata_raw(intent.target_id, intent.author_id)
+                if intent.work_kind == 'illust' else
+                self._reader.get_novel_payload(intent.target_id, intent.author_id))
+        if (type(body) is not dict or str(body.get('id')) != intent.target_id
+                or str(body.get('userId')) != intent.author_id):
             return None
+        bookmark = body.get('bookmarkData')
+        return _safe_id(bookmark.get('id')) if isinstance(bookmark, dict) else None
 
     def _request(self,intent,csrf,bookmark_id):
         headers=dict(_JSON_HEADERS)
-        headers.update({'X-CSRF-Token':csrf,'Origin':API_ORIGIN,'X-Requested-With':'XMLHttpRequest'})
+        headers.update({
+            'X-CSRF-Token': csrf,
+            'Origin': API_ORIGIN,
+            'X-Requested-With': 'XMLHttpRequest',
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                           '(KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36'),
+        })
         if intent.action.startswith('bookmark'):
             kind='illusts' if intent.work_kind=='illust' else 'novels'
             operation='add' if intent.action=='bookmark_add' else 'delete'
@@ -427,6 +473,8 @@ class PixivWriteClient:
                      else f'{API_ORIGIN}/novel/show.php?id={intent.target_id}')
             headers['Referer']=referer
             if operation=='add':
+                headers.pop('X-Requested-With')
+                headers['Accept'] = '*/*'
                 headers['Content-Type']='application/json; charset=utf-8'
                 field='illust_id' if intent.work_kind=='illust' else 'novel_id'
                 data=json.dumps({field:intent.target_id,'restrict':intent.restrict,
@@ -641,9 +689,9 @@ class PixivWriteClient:
                     request=self._request(intent,csrf,bookmark_id)
                     if coordinator is not None:
                         generation = coordinator.generation_token(self._reader)
-            except Exception:
-                status,reason='rejected','preflight_not_sent'
-                return self._finish(intent,target_key,status,reason,created,epoch)
+            except Exception as error:
+                reason = pixiv_failure_reason(error, 'preflight_not_sent')
+                return self._finish(intent,target_key,'rejected',reason,created,epoch)
 
             # A tab/window may have gone away during bounded credential/CSRF
             # GETs. Do not dispatch a POST after an observed close/cancel.
@@ -658,9 +706,9 @@ class PixivWriteClient:
                         if inspect.iscoroutine(acknowledged):
                             acknowledged.close()
                         raise WriteValidationError()
-                except Exception:
-                    return self._finish(intent,target_key,
-                        'rejected','preflight_not_sent',None,epoch)
+                except Exception as error:
+                    return self._finish(intent,target_key, 'rejected',
+                        pixiv_failure_reason(error, 'preflight_not_sent'), None, epoch)
                 # Callback may itself observe app shutdown. Never call foreign
                 # callbacks under our lock, and recheck our lifecycle afterwards.
                 with self._lock:
@@ -706,11 +754,14 @@ class PixivWriteClient:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
                 if response is None or response.status != error.status_code:
-                    return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
-            except Exception:
+                    reason = pixiv_failure_reason(error, 'transport_unknown')
+                    return self._finish(intent,target_key,'indeterminate',reason,None,epoch,
+                                        error.status_code)
+            except Exception as error:
+                reason = ('transport_unknown' if dispatched else
+                          pixiv_failure_reason(error, 'preflight_not_sent'))
                 return self._finish(intent,target_key,
-                    'indeterminate' if dispatched else 'rejected',
-                    'transport_unknown' if dispatched else 'preflight_not_sent',None,epoch)
+                    'indeterminate' if dispatched else 'rejected',reason,None,epoch)
             payload=_json_packet(response.body)
             readback_allowed = False
             if intent.action in ('follow', 'unfollow'):
@@ -724,7 +775,11 @@ class PixivWriteClient:
                         _append_follow_response(self._response_log_root, intent.action, response.status, safe_body)
                     except Exception:
                         logging.getLogger(__name__).warning('pixiv_follow_response_log_unavailable')
-            if response.status==200 and payload is not None and payload.get('error') is True:
+            if response.status in (401, 403, 429):
+                status = ('rejected' if payload is not None and payload.get('error') is True
+                          else 'indeterminate')
+                reason = pixiv_failure_reason(HTTPStatusRejected(response.status), 'api_rejected')
+            elif response.status==200 and payload is not None and payload.get('error') is True:
                 status,reason='rejected','api_rejected'
             elif response.status in (400,401,403,404,422) and payload is not None and payload.get('error') is True:
                 status,reason='rejected','api_rejected'

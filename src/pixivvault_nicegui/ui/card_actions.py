@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
-from .pixiv_action_request import PixivActionRequest
+from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message
 
 
 def _id(value) -> bool:
@@ -69,11 +69,16 @@ class CardActions:
         if request.cancelled():
             return False
         noun = 'ブックマーク' if kind == 'bookmark' else 'フォロー'
-        if actions is None or not _id(target) or not _id(author_id):
-            notify(f'{noun}に失敗しました。')
+        if actions is None:
+            from .pixiv_action_buttons import pixiv_actions_unavailable_reason
+            notify(pixiv_actions_unavailable_reason(request.services))
+            return False
+        if not _id(target) or not _id(author_id):
+            notify(f'{noun}の対象を特定できません。作品や作者を開き直してください。')
             return False
         key = (kind, target)
         if key in self._busy:
+            notify('この対象は処理中です。完了を待ってください。')
             return False
         self._busy.add(key)
         entity = 'illust' if kind == 'bookmark' else 'user'
@@ -103,14 +108,17 @@ class CardActions:
                 'rejected': f'{noun}に失敗しました。',
                 'cancelled': '送信前に操作を取り消しました。',
             }
-            notify(messages.get(outcome.status, '結果を確認できませんでした。'))
+            message = messages.get(outcome.status, '結果を確認できませんでした。')
+            if outcome.status in ('rejected', 'indeterminate'):
+                message = pixiv_action_failure_message(outcome, message)
+            notify(message)
             return outcome.status in ('confirmed', 'already', 'observed')
         except ActionNeedsReconciliation:
             notify('先の送信結果が未確認です。ビューアで結果を確認してください。')
         except ActionBusy:
             notify('この対象は別の画面で処理中です。完了を待ってください。')
-        except ActionError:
-            notify('認証または接続を確認できませんでした。再操作できます。')
+        except ActionError as error:
+            notify(pixiv_action_failure_message(error, '認証または接続を確認できませんでした。再操作できます。'))
         finally:
             self._busy.discard(key)
         return False
@@ -130,6 +138,7 @@ class CardActions:
             return False
         key = ('queue', work_id)
         if key in self._busy:
+            notify('この対象は処理中です。完了を待ってください。')
             return False
         self._busy.add(key)
         operation = self._save_operations.setdefault(work_id, uuid4().hex)

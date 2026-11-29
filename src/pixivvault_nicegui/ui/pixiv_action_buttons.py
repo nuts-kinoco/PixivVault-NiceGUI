@@ -15,7 +15,7 @@ from nicegui import ui
 
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
-from .pixiv_action_request import PixivActionRequest, pixiv_action_services
+from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message, pixiv_action_services
 
 _HUBS = WeakKeyDictionary()
 _UNKNOWN = object()
@@ -31,18 +31,18 @@ def pixiv_actions_unavailable_reason(services) -> str:
         return '終了処理中のため操作できません。'
     mode = getattr(services, 'pixiv_actions_mode', 'readonly')
     if mode == 'readonly':
-        return '読取専用起動のため、Pixivへのブクマ・フォローは押せません。'
+        return '読取専用起動のため押せません。通常のプロファイルで起動してください。'
     preferences = getattr(services, 'preferences', None)
     if mode == 'preferences' and preferences is not None:
         try:
             if preferences.get_setting('pixiv_actions_enabled', '1') != '1':
-                return '設定「Pixiv操作（ブクマ・フォロー）」がオフのため押せません。'
+                return '設定「Pixiv操作（ブクマ・フォロー）」がオフです。オンにすると操作できます。'
         except Exception:
             pass
     from ..pixiv_read_client import LivePixivReadClient
     live_client = getattr(services, 'live_client', None)
     if not isinstance(live_client, LivePixivReadClient):
-        return 'PixivのCookie読取接続がないため押せません。'
+        return 'PixivのCookieを読み込めません。設定でログイン済みのCookieを選んでください。'
     if mode == 'preferences' and getattr(services, 'pixiv_actions', None) is None:
         return 'Pixiv操作の準備ができていないため押せません。'
     return '現在はPixiv操作（ブクマ・フォロー）を利用できません。'
@@ -228,7 +228,7 @@ class PixivActionButtons:
             return
         self.actions = getattr(self.services, 'pixiv_actions', None)
         account = self.actions.cached_verified_account_id if self.actions is not None else None
-        if self._last_account is not _UNKNOWN and account != self._last_account:
+        if self._last_account is not _UNKNOWN and self._last_account is not None and account != self._last_account:
             self._message('')
         self._last_account = account
         target = self._target
@@ -241,8 +241,8 @@ class PixivActionButtons:
             disabled_reason = ''
             if valid and target is not None:
                 work_id, author_id, author_name, work_kind = target
-                metadata_ok = (_id(author_id) and work_kind in ('illust', 'novel')
-                               and (kind == 'follow' or _id(work_id)))
+                metadata_ok = (_id(author_id) and (kind == 'follow'
+                               or (_id(work_id) and work_kind in ('illust', 'novel'))))
                 if metadata_ok:
                     entity_kind = 'user' if kind == 'follow' else work_kind
                     target_id = author_id if kind == 'follow' else work_id
@@ -272,21 +272,22 @@ class PixivActionButtons:
                         if pending or self._busy is not None:
                             disabled_reason = '処理中です。完了をお待ちください。'
                         elif unknown and prior is None:
-                            disabled_reason = '別の操作結果が未確認のため押せません。'
+                            disabled_reason = '先の送信結果が未確認です。Pixivで対象の状態を確認してください。'
                     signature = (self._epoch, getattr(self.services, 'pixiv_actions_revision', None),
                                  account, action, target_id, work_kind,
                                  author_id, author_name, state, enabled)
                     if signature == self._signatures.get(kind):
                         selection = self._selections.get(kind)
                     else:
+                        intent_kind = work_kind if kind == 'bookmark' else 'illust'
                         selection = _Selection(uuid4().hex, self._epoch, account, action,
-                            target_id, work_kind, author_id, author_name, prior)
+                            target_id, intent_kind, author_id, author_name, prior)
                         self._signatures[kind] = signature
                 else:
                     if kind == 'bookmark' and not _id(work_id):
-                        disabled_reason = '作品IDが不明なためブクマできません。'
+                        disabled_reason = '作品IDが不明です。作品一覧から開き直してください。'
                     elif not _id(author_id):
-                        disabled_reason = '作者IDが不明なため操作できません。'
+                        disabled_reason = '作者IDが不明です。作者が確認できる作品一覧から開き直してください。'
                     else:
                         disabled_reason = 'この作品種別では操作できません。'
             else:
@@ -386,6 +387,8 @@ class PixivActionButtons:
                                '「結果を確認」で確認してから次の操作を行ってください。')
                 if outcome.local_warning:
                     message += ' ローカルのフォロー記録は更新できませんでした。設定からフォローを同期してください。'
+                if outcome.status in ('rejected', 'indeterminate'):
+                    message = pixiv_action_failure_message(outcome, message)
                 self._message(message)
             return outcome.status in ('confirmed', 'already', 'observed')
         except ActionNeedsReconciliation:
@@ -396,9 +399,10 @@ class PixivActionButtons:
             if not cancelled():
                 self._message('この対象は別の画面で処理中です。完了を待ってください。')
             return False
-        except ActionError:
+        except ActionError as error:
             if not cancelled():
-                self._message('認証または接続を確認できませんでした。再操作できます。')
+                self._message(pixiv_action_failure_message(
+                    error, '認証または接続を確認できませんでした。再操作できます。'))
             return False
         finally:
             self._busy = None

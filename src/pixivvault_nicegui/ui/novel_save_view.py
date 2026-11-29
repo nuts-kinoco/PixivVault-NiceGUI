@@ -11,6 +11,7 @@ from .management_dialog import managed_dialog
 
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
 from .job_views import _accepted_call, _browser_event
+from .pixiv_action_buttons import PixivActionButtons
 
 
 class NovelDownloadView:
@@ -71,6 +72,10 @@ class NovelDownloadView:
                 self.preview_author = ui.label().classes("pv-subtitle")
                 self.preview_body = ui.label().classes("pv-novel-text")
                 self.saved_label = ui.label().props("data-testid=novel-saved-status")
+                self.pixiv_actions = None
+                if self.presentation.practical:
+                    with ui.row().classes('items-center'):
+                        self.pixiv_actions = PixivActionButtons(services, prefix='novel-preview-pixiv')
             self.preview_root.set_visibility(False)
         self.client.on_delete(self.close)
         self._sync()
@@ -132,6 +137,8 @@ class NovelDownloadView:
     def _invalidate(self):
         self.selection_revision += 1
         self.selection = None
+        if self.pixiv_actions is not None:
+            self.pixiv_actions.clear()
         self.operation_id = None
         self.submitted = False
         self.root.props["data-selection-revision"] = str(self.selection_revision)
@@ -194,6 +201,10 @@ class NovelDownloadView:
             if not self._valid(captured[0]) or captured[1] != self.selection_revision:
                 return False
             self.selection = selection
+            if self.pixiv_actions is not None:
+                self.pixiv_actions.bind(selection.intent.work_id, selection.intent.author_id,
+                    author_name=selection.author, work_kind='novel',
+                    is_current=lambda: self._valid(captured[0]) and self.selection is selection)
             self.operation_id = uuid4().hex
             self.submitted = False
             self.preview_title.set_text(selection.title)
@@ -206,6 +217,8 @@ class NovelDownloadView:
         except Exception:
             if self._valid(captured[0]) and captured[1] == self.selection_revision:
                 self.selection = None
+                if self.pixiv_actions is not None:
+                    self.pixiv_actions.clear()
                 self.preview_root.set_visibility(False)
                 if self.presentation.practical:
                     self.notice.set_text("作品を確認できません。小説ID・作者ID・形式と接続状態を確認して再度お試しください。")
@@ -273,6 +286,8 @@ class NovelDownloadView:
         self.active = False
         self.epoch += 1
         self.selection = None
+        if self.pixiv_actions is not None:
+            self.pixiv_actions.close()
 
 
 class NovelLibraryView:
@@ -304,6 +319,10 @@ class NovelLibraryView:
             self.reader_title = ui.label().classes("pv-library-heading")
             self.reader_body = ui.label().classes("pv-novel-text pv-novel-reader-text").props("data-testid=novel-reader-text")
             self.reader_images = ui.row().classes("w-full pv-novel-reader-images")
+            self.pixiv_actions = None
+            if self.presentation.practical:
+                with ui.row().classes('items-center'):
+                    self.pixiv_actions = PixivActionButtons(services, prefix='novel-reader-pixiv')
             with ui.row().classes("w-full items-center justify-end"):
                 self.reader_previous = ui.button("前へ", color=None, on_click=lambda: self.move_reader(-1)).props("flat data-testid=novel-reader-previous")
                 self.reader_count = ui.label().props("data-testid=novel-reader-page")
@@ -336,6 +355,8 @@ class NovelLibraryView:
     def _invalidate_reader(self):
         """Do not keep showing a receipt that library verification lost."""
         self.reader_entry = None
+        if self.pixiv_actions is not None:
+            self.pixiv_actions.clear()
         self.reader_text = ""
         self.reader_page = 0
         self.reader_images.clear()
@@ -426,6 +447,12 @@ class NovelLibraryView:
             self.root.props["data-reader-generation"] = str(generation)
             self.root.update()
             self.dialog.open()
+            if self.pixiv_actions is not None:
+                metadata = entry.saved.metadata or {}
+                self.pixiv_actions.bind(entry.work_id, metadata.get('author_id'),
+                    author_name=entry.author, work_kind='novel',
+                    is_current=lambda: (self._valid(epoch) and generation == self.generation
+                                        and self.reader_entry is entry and self.dialog.value))
             return True
         except Exception:
             if self._valid(epoch):
@@ -463,6 +490,8 @@ class NovelLibraryView:
         self.dialog.close()
         self.reader_text = ""
         self.reader_entry = None
+        if self.pixiv_actions is not None:
+            self.pixiv_actions.clear()
         self.list.set_visibility(False)
         if self.active and not self.busy:
             self._loading_task = asyncio.create_task(self.refresh())
@@ -478,4 +507,6 @@ class NovelLibraryView:
         self.epoch += 1
         self.reader_text = ""
         self.entries = ()
+        if self.pixiv_actions is not None:
+            self.pixiv_actions.close()
         self.dialog.close()
