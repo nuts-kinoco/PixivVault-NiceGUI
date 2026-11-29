@@ -98,7 +98,8 @@ class ViewHistoryView:
     def hide(self):
         self.opened = False
         self.generation += 1
-        cancel = getattr(self.parent.services.images, 'cancel_thumbnail_prefetch', None)
+        registry = getattr(self.parent.services, 'images', None)
+        cancel = getattr(registry, 'cancel_thumbnail_prefetch', None)
         if cancel is not None:
             cancel(self)
 
@@ -146,7 +147,7 @@ class ViewHistoryView:
     def render(self):
         from ..library_media_registry import PinnedLibraryImages
 
-        provider = self.parent._images
+        provider = getattr(self.parent, '_images', None)
         if self.opened and self.parent.active and isinstance(provider, PinnedLibraryImages):
             provider.prefetch_thumbnails(self, (row['work_id'] for row in self.rows))
         self.body.clear()
@@ -156,7 +157,7 @@ class ViewHistoryView:
             for row in self.rows[:self.shown]:
                 with ui.row().classes('pv-tone-b-history-row').props(f'data-testid=view-history-row data-work-id={row["work_id"]}'):
                     try:
-                        source = self.parent._images.url(row['work_id'],0,'thumb')
+                        source = provider.url(row['work_id'],0,'thumb')
                     except Exception:
                         ui.icon('image_not_supported').classes('pv-tone-b-thumb pv-tone-b-history-placeholder')
                     else:

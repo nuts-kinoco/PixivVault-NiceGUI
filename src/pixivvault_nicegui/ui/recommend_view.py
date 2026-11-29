@@ -1079,7 +1079,10 @@ class RecommendView:
         self._recommend_viewer.close()
         if self._author_browser is not None:self._author_browser.close()
         self._cancel_shelf_prefetch(self._shelf_media)
-        for media in (set(self._shelf_media.values()) | {self._media}) - {None}:
+        # Several shelves can own the same media object.
+        media_to_close = {id(media): media for media in (*self._shelf_media.values(), self._media)
+                          if media is not None}
+        for media in media_to_close.values():
             media.close()
         self._shelf_media.clear()
         self._media = None
