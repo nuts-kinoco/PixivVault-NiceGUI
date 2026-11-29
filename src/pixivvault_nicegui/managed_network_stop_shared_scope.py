@@ -10,7 +10,7 @@ root. No secrets, URLs, account IDs or Cookie contents are written here.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import ctypes
 from ctypes import wintypes
@@ -563,7 +563,8 @@ class _SealedOwnerTransport(_GatedReadTransport):
         self.transport._require_generation(local_revision, shared_revision)
 
     def __call__(self, request, timeout, limit, deadline):
-        with self._admission_owner_checks():
+        turn = self.cdn.serial_turn(deadline) if self.cdn is not None else nullcontext()
+        with turn, self._admission_owner_checks():
             return self.transport(request, timeout, limit, deadline)
 
 

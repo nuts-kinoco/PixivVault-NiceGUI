@@ -210,6 +210,7 @@ class ParallelCdnRequests:
         self.authority = 'both' if local is not None else 'shared'
         self.changed = Condition(RLock())
         self.batch = None
+        self.serial_readers = 0
 
     @contextmanager
     def owner_context(self, batch):
@@ -242,11 +243,32 @@ class ParallelCdnRequests:
                 _transfer_known_stop(local, shared, stopped)
             raise
 
+    @contextmanager
+    def serial_turn(self, deadline):
+        """Drain this reader's current CDN batch before its serial GET."""
+        with self.changed:
+            self.serial_readers += 1
+        try:
+            while True:
+                with self.changed:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise ReadDeadlineExceeded()
+                    if self.batch is None:
+                        break
+                    self.changed.wait(min(remaining, .05))
+                request_checkpoint()
+            yield
+        finally:
+            with self.changed:
+                self.serial_readers -= 1
+                self.changed.notify_all()
+
     def _join(self, deadline):
         with self.changed:
-            while self.batch is not None and (
+            while self.serial_readers or (self.batch is not None and (
                     self.batch.empty.is_set() or len(self.batch.exchanges) == CDN_CONCURRENCY
-                    or monotonic() >= self.batch.start_until):
+                    or monotonic() >= self.batch.start_until)):
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise ReadDeadlineExceeded()

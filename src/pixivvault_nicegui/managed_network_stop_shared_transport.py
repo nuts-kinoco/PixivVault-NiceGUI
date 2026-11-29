@@ -217,7 +217,8 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
 
     def __call__(self, request, timeout: float, limit: int,
                  deadline: float) -> bytes:
-        with self._admission_owner_checks():
+        turn = self.cdn.serial_turn(deadline) if self.cdn is not None else nullcontext()
+        with turn, self._admission_owner_checks():
             return _dispatch_dual_stop(self.gate, self.shared_gate, self.transport,
                                        request, timeout, limit, deadline,
                                        before_send=self._require_generation)
