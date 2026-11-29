@@ -1,10 +1,12 @@
 from io import BytesIO
+from types import SimpleNamespace as NS
 from zipfile import ZipFile
 
 import pytest
 from PIL import Image
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+from pixivvault_nicegui.legacy_quarantine import LegacyQuarantineCatalog
 from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
 from pixivvault_nicegui.local_media_adapter import MediaUnavailable, ReadonlyLocalMediaCatalog
 from pixivvault_nicegui.models import Artwork
@@ -55,5 +57,39 @@ def test_view_rejects_jpeg_with_valid_header_but_missing_pixels(tmp_path, entry)
         problem = RuntimeError if entry == 'remote' else MediaUnavailable
         with pytest.raises(problem):
             catalog.get(work_id, 0, 'view')
+    finally:
+        catalog.close()
+
+
+@pytest.mark.parametrize('corrupt', [False, True], ids=['source-bytes', 'truncated'])
+def test_rebuilt_legacy_zip_uses_common_view_validation(tmp_path, corrupt):
+    root = tmp_path / 'legacy'
+    root.mkdir()
+    original = root / 'Author(12).zip'
+    active = tmp_path / 'rebuilt.zip'
+    member = 'Art(101)_1.jpg'
+    raw = _make_jpeg()
+    with ZipFile(original, 'w') as archive:
+        archive.writestr(member, raw)
+    with ZipFile(active, 'w') as archive:
+        archive.writestr(member, raw[:len(raw) // 2] if corrupt else raw)
+    snap = LibrarySnapshot((
+        LibraryWork(Artwork('101', 'Art', 'Author', page_count=1, author_id='12'), '12'),
+    ))
+    state = {'exclusions': {}}
+    def active_archive(source, _state):
+        assert source == original
+        return active
+    store = NS(catalog=NS(root=root), state=lambda **_: state,
+               require_available=lambda *_: None, active_archive=active_archive)
+    catalog = LegacyQuarantineCatalog(store, snap, snap, {'101': (0,)}, state)
+    try:
+        if corrupt:
+            with pytest.raises(MediaUnavailable):
+                catalog.get('101', 0, 'view')
+        else:
+            blob = catalog.get('101', 0, 'view')
+            assert blob.data == raw
+            assert blob.media_type == 'image/jpeg'
     finally:
         catalog.close()

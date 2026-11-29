@@ -568,8 +568,14 @@ class LegacyQuarantineCatalog:
         active=self.store.active_archive(path,self.state) if member is not None else path
         if active==path:return self.leaf.get(wid,page,variant)
         _safe_path(active,file=True)
-        with ZipFile(active) as z:raw=z.read(member)
-        from .image_original import verified_original_blob
+        from .image_original import MAX_ORIGINAL_BYTES, verified_original_blob, verified_view_blob
+        with ZipFile(active) as archive, archive.open(member) as stream:
+            raw = stream.read(MAX_ORIGINAL_BYTES + 1)
+        if variant == 'view':
+            try:
+                return verified_view_blob(raw, allow_bmp=True)
+            except ValueError as exc:
+                raise MediaUnavailable('rebuilt archive image could not be verified') from exc
         blob=verified_original_blob(raw)
         if variant=='original':return blob
         with Image.open(BytesIO(raw)) as image:
