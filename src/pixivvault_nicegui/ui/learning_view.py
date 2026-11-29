@@ -1967,8 +1967,10 @@ class LearningView:
             self._review_detail_failed.discard(wid)
             self._review_detail_pending.add(wid)
         pin = None
+        dirty_column = None
         try:
             row = next(r for r in self._review_rows if r['work_id'] == wid)
+            dirty_column = row.get('verdict') in ('like', 'superLike')
             meta = row.get('work_meta')
             if isinstance(meta, str):
                 try: meta = json.loads(meta)
@@ -1979,10 +1981,24 @@ class LearningView:
             title = row.get('title') if row.get('title') not in (None, '', wid) else None
             raw = {}
             if not title or not known_thumb:
+                from ..request_policy import request_scope
+                reader = self.discovery.reader
+
+                def checkpoint():
+                    if not self._review_valid(epoch) or self.discovery.reader is not reader:
+                        raise RuntimeError('review selection changed')
+
+                def read():
+                    with request_scope(checkpoint=checkpoint):
+                        checkpoint()
+                        return reader.get_discovery_work(wid)
+
                 async with self._review_detail_lock:
                     if not self._review_valid(epoch):
                         return
-                    raw = await asyncio.to_thread(self.discovery.reader.get_discovery_work, wid)   # original: get_work_info, default background lane
+                    raw = await asyncio.to_thread(read)
+                if not self._review_valid(epoch) or self.discovery.reader is not reader:
+                    return
                 if str(raw.get('id')) != wid:
                     raise ValueError('wrong work identity')
             title = title or raw.get('title')
@@ -2013,6 +2029,7 @@ class LearningView:
             self._review_image_pin = pin
             self._review_details = {key:(item.as_artwork(), pin) for key, item in records.items()}
             if old_pin is not None:
+                dirty_column = None  # The old URLs are replaced in both columns.
                 old_pin.close()
             if record.title:
                 self._review_detail_titles[wid] = record.title
@@ -2029,7 +2046,7 @@ class LearningView:
         finally:
             self._review_detail_pending.discard(wid)
             if self._review_valid(self._review_epoch):
-                self._render_review()
+                self._render_review(dirty_column if epoch == self._review_epoch else None)
 
     async def _review_change(self,row,undo_operation=None):
         epoch=self._review_epoch

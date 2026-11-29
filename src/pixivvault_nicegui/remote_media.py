@@ -398,8 +398,25 @@ class RemoteBookmarkImages:
         with self._lock:
             self._record(work_id, page_no, variant)
             key = (work_id, page_no, variant)
-            cached = self._shared_cache.get(key) if self._shared_cache is not None else self._cache.get(key)
+            if self._shared_cache is not None:
+                cached = self._shared_cache.get(key) or self._shared_cache.peek_memory(key)
+            else:
+                cached = self._cache.get(key)
             return cached.blob if isinstance(cached, RemoteImageWithVariant) else cached
+
+    def adopt_prefetched_view(self, work_id: str) -> bool:
+        """Attach a retained page-zero view from another pin of this reader."""
+        with self._lock:
+            record = self._record(work_id, 0, 'view')
+            if self._shared_cache is None or record.kind != 'illustration' or record.illustration_type == 2:
+                return False
+            generation = self._shared_owner.generation
+            pages = self._shared_pages(record.remote_id, generation)
+            if not pages or (record.page_count_known and len(pages) != record.page_count):
+                return False
+            shared_key = self._shared_blob_key(record.remote_id, 0, 'view', pages[0])
+            entry = self._shared_cache.get((work_id, 0, 'view'), shared_key=shared_key, generation=generation)
+            return isinstance(entry, RemoteImageWithVariant) and entry.variant == 'regular_view'
 
     def peek_with_variant(self, work_id: str, page_no: int,
                           variant: str) -> RemoteImageWithVariant | None:

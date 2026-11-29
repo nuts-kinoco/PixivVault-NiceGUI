@@ -236,6 +236,37 @@ def test_prefetch_passes_existing_result_without_extra_dispatch_or_lru_touches()
         ('first', 0, 'regular_view'), ('first', 0, 'listing_thumb_fallback')]
 
 
+@pytest.mark.parametrize('retired', [False, True])
+async def test_refill_prefetch_keeps_already_prepared_frames_on_replacement_pin(retired):
+    from z_learning_support_20261118 import candidate
+
+    prefs = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={
+        'discovery_cache_limit_mode': 'count', 'discovery_cache_size_count': '5'}))
+    client = Client()
+    cache = SharedImageCache(max_bytes=4096)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    first, second = (DiscoveryLearningService._record_for(candidate(i)) for i in (1, 2))
+    old = registry.acquire_catalog(RemoteBookmarkImages(client, (first,)))
+    new = registry.acquire_catalog(RemoteBookmarkImages(client, (first, second)))
+    try:
+        old.get(first.work_id)
+        if retired:
+            old.close()
+        assert client.calls == ['pages', 'regular']
+        ready = []
+        worker = LearningImagePrefetch(prefs, new, on_ready=ready.append)
+        worker.set_queue((first.work_id, second.work_id))
+        assert (await worker.run()).fetched == 1
+        assert ready == [second.work_id]
+        assert new.peek(first.work_id, 0, 'view') is not None
+        assert client.calls == ['pages', 'regular', 'pages', 'regular']
+    finally:
+        old.close()
+        new.close()
+        registry.close()
+        cache.close()
+
+
 @pytest.mark.parametrize('invalidate', ['never', 'setting', 'queue', 'account'])
 async def test_visual_thumbnail_rechecks_admission_after_waiting_for_slot(invalidate):
     entered = Event()

@@ -54,6 +54,13 @@ def _fetch_learning_image(pin, work_id):
     return None
 
 
+def _view_ready(pin, work_id):
+    if pin.peek(work_id, 0, 'view') is not None:
+        return True
+    with _ranking_remote(pin, work_id) as remote:
+        return remote is not None and remote.adopt_prefetched_view(work_id)
+
+
 @dataclass(frozen=True)
 class PrefetchResult:
     status: str
@@ -134,9 +141,10 @@ class LearningImagePrefetch:
                 if self.pin.prefetch_stats()['full']:return PrefetchResult('full',fetched,failed)
                 target=None
                 for wid in self.queue:
-                    if wid not in attempted and self.pin.peek(wid,0,'view') is None:
+                    if wid not in attempted and not _view_ready(self.pin, wid):
                         target=wid;break
                 if target is None:return PrefetchResult('done',fetched,failed)
+                if self.pin.prefetch_stats()['full']:return PrefetchResult('full',fetched,failed)
                 attempted.add(target)
                 epoch=self._generation
                 try:
