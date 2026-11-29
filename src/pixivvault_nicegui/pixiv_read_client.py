@@ -940,7 +940,7 @@ class LivePixivReadClient:
                 return policy.execute(attempt, deadline=deadline, notice_gates=gates,
                                       checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
-    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False):
+    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False, csrf_home=False):
         from .request_policy import request_checkpoint, request_send_checkpoint
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
@@ -955,7 +955,15 @@ class LivePixivReadClient:
             request_send_checkpoint()
             self._ensure_open()
             _check_time(deadline)
-        request = Request(url, method="GET", headers=_JSON_HEADERS)
+        headers = _JSON_HEADERS
+        if csrf_home:
+            if kind != "home":
+                raise DestinationRejected()
+            headers = dict(_JSON_HEADERS, **{
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+                "Accept": "*/*",
+            })
+        request = Request(url, method="GET", headers=headers)
         sent_cookies = ()
         if kind in ("image", "ugoira_zip"):
             request.remove_header("Accept")

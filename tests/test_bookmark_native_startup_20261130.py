@@ -143,6 +143,7 @@ class Wire:
         self.bookmarks = {}
         self.followed = False
         self.requests = []
+        self.raw_requests = []
 
     @property
     def posts(self):
@@ -221,6 +222,7 @@ class WireSocket:
         self.sent.extend(chunk)
 
     def makefile(self, *_args, **_kwargs):
+        self.wire.raw_requests.append(bytes(self.sent))
         header, data = self.sent.split(b'\r\n\r\n', 1)
         request_line, *lines = header.decode('latin-1').split('\r\n')
         method, url, _ = request_line.split()
@@ -233,6 +235,31 @@ class WireSocket:
     def close(self):
         pass
 
+
+def test_csrf_home_request_wire_headers(tmp_path, monkeypatch):
+    from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient
+    from pixivvault_nicegui.pixiv_write_client import PixivWriteClient
+
+    wire = Wire()
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda conn: wire.connect(conn))
+    reader = LivePixivReadClient(_cookie(tmp_path))
+    writer = PixivWriteClient(reader)
+    try:
+        assert writer._csrf_token(ACCOUNT) == TOKEN
+        raw = wire.raw_requests[0]
+        assert raw.startswith(b'GET / HTTP/1.1\r\n')
+        for line in (
+            b'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36',
+            b'Accept: */*',
+            b'Referer: https://www.pixiv.net/',
+            b'Accept-Language: ja,en-US;q=0.9,en;q=0.8',
+            b'Accept-Encoding: identity',
+            b'Connection: keep-alive',
+        ):
+            assert line.lower() + b'\r\n' in raw.lower()
+    finally:
+        writer.close()
+        reader.close()
 
 def click(binding, action):
     return binding.click(action, binding._selections[action].token)

@@ -439,7 +439,7 @@ class PixivWriteClient:
         # retry policy. The shared GET-only reader is never changed or closed.
         deadline=time.monotonic()+MAX_MUTATION_SECONDS
         from .request_policy import interactive_lane
-        with interactive_lane():homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline)   # original pixiv_client.py:1756: interactive
+        with interactive_lane():homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline,csrf_home=True)   # original pixiv_client.py:1756: interactive
         if _identity_from_home(homepage)!=expected_account_id:
             raise WriteAccountChanged()
         return _csrf_from_home(homepage)
