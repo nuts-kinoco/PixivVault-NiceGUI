@@ -98,6 +98,9 @@ class ViewHistoryView:
     def hide(self):
         self.opened = False
         self.generation += 1
+        cancel = getattr(self.parent.services.images, 'cancel_thumbnail_prefetch', None)
+        if cancel is not None:
+            cancel(self)
 
     def sync(self):
         self.delete_summary.set_text(f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
@@ -141,6 +144,11 @@ class ViewHistoryView:
             if not self.closed:self.sync()
 
     def render(self):
+        from ..library_media_registry import PinnedLibraryImages
+
+        provider = self.parent._images
+        if self.opened and self.parent.active and isinstance(provider, PinnedLibraryImages):
+            provider.prefetch_thumbnails(self, (row['work_id'] for row in self.rows))
         self.body.clear()
         with self.body:
             if not self.rows:
@@ -294,7 +302,7 @@ class ViewHistoryView:
 
     def close(self):
         self.closed = True
-        self.generation += 1
+        self.hide()
         self.timer.cancel()
         self.initial.cancel()
         self.viewer.close()

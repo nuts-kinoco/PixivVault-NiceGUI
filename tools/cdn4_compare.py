@@ -28,9 +28,10 @@ def serve(args):
     base = args.out
     wire = fixture.Wire(base, args.delay)
     port = PORTS[args.side]
+    bookmark_ready = args.side == 'flet' or not args.bookmark_cache
 
     def evidence():
-        return dict(wire.report(), denied=counts['denied'])
+        return dict(wire.report(), denied=counts['denied'], bookmark_ready=bookmark_ready)
 
     if args.side == 'flet':
         import flet as ft
@@ -121,15 +122,17 @@ def serve(args):
             services = get_services(app)
 
             async def seed_owned_bookmark_cache():
+                nonlocal bookmark_ready
                 await services.refresh_bookmark_cache(expected_account=fixture.IDENTITY)
                 assert len(services.bookmark_remote_snapshot()) == fixture.BOOKMARKS
+                bookmark_ready = True
 
             app.on_startup(seed_owned_bookmark_cache)
         app.get('/__bulk_wire')(evidence)
         ui.run(host='127.0.0.1', port=port, show=False, reload=False, native=False)
 
 
-def measure(page, base, side, case, origin):
+def measure(page, base, side, case, origin, *, decode_all=False):
     flet = side == 'flet'
     labels = {'ranking': 'ランキング', 'recommend': 'おすすめ', 'library': 'ライブラリ',
               'bookmarks': 'マイブックマーク'}
@@ -204,9 +207,9 @@ def measure(page, base, side, case, origin):
                       parent.get_by_role('button', name='もっと見る', exact=True))
         button.click(timeout=8000)
 
-    def drain(scroll, start, amount, *, saved=False):
+    def drain(scroll, start, amount, *, saved=False, decode=False):
         expected = {str(number) for number in range(start, start + amount)}
-        if not flet:
+        if not flet and (saved or decode):
             # Visible rows are lazy. Walk the real scroll viewport to request each row.
             viewport = page.get_by_test_id(scroll).filter(visible=True).last
             viewport.evaluate('e => {e.scrollTop=0;}')
@@ -217,7 +220,7 @@ def measure(page, base, side, case, origin):
                 paint()
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
-            if not flet:
+            if not flet and (saved or decode):
                 seen = viewport.locator('img').evaluate_all("""images => images
                     .filter(e => e.complete && e.naturalWidth)
                     .map(e => e.closest('[data-work-id]')?.dataset.workId?.split('/')[0])""")
@@ -316,7 +319,6 @@ def measure(page, base, side, case, origin):
                 page.get_by_test_id('recommend-trend-pill-0').wait_for(timeout=15000)
                 for kind in shelves:
                     section = page.get_by_test_id(f'recommend-section-{kind}')
-                    section.get_by_test_id('recommend-expand').first.click(timeout=15000)
                     section.locator('.pv-recommend-tile').nth(11).wait_for(timeout=15000)
                     section.locator('.pv-recommend-tile').nth(11).scroll_into_view_if_needed()
                     paint()
@@ -334,6 +336,19 @@ def measure(page, base, side, case, origin):
             result['image_count'] = len(images)
         paint()
         result['complete_ms'] = 1000 * (time.perf_counter() - start_time)
+        if case in ('ranking', 'author', 'bookmarks'):
+            first, amount, viewport = {
+                'ranking': (fixture.RANK_FIRST, fixture.RANK, 'gallery-scroll'),
+                'author': (fixture.AUTHOR_FIRST, fixture.AUTHOR, 'gallery-scroll'),
+                'bookmarks': (fixture.BOOKMARK_FIRST, fixture.BOOKMARKS, 'bookmark-scroll'),
+            }[case]
+            trace = counts()
+            ids = [str(number) for number in range(first, first + amount)]
+            result['first_cdn_send_ms'] = 1000 * (min(trace['image_started'][wid] for wid in ids) - start_time)
+            result['last_cdn_response_ms'] = 1000 * (max(trace['image_completed'][wid] for wid in ids) - start_time)
+            if decode_all and not flet:
+                drain(viewport, first, amount, decode=True)
+                result['decoded_ms'] = 1000 * (time.perf_counter() - start_time)
     except Exception as error:
         result['error'] = str(error).splitlines()[0]
         result['elapsed_at_error_ms'] = 1000 * (time.perf_counter() - start_time)
@@ -353,6 +368,7 @@ def main():
     parser.add_argument('--side', choices=PORTS)
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--bookmark-cache', action='store_true')
+    parser.add_argument('--decode-all', action='store_true')
     parser.add_argument('--nice-source', type=Path, default=ROOT / 'src')
     parser.add_argument('--serve', action='store_true')
     args = parser.parse_args()
@@ -390,6 +406,15 @@ def main():
         if args.bookmark_cache:
             command.append('--bookmark-cache')
         with p6.server(base, side, command, base, env, PORTS[side]) as origin, sync_playwright() as runtime:
+            if side == 'nice' and args.bookmark_cache:
+                deadline = time.monotonic() + 25
+                while True:
+                    with urlopen(origin + '__bulk_wire', timeout=3) as response:
+                        if json.load(response)['bookmark_ready']:
+                            break
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('the generated bookmark cache was not ready')
+                    time.sleep(.05)
             browser = runtime.chromium.launch(headless=True, env=env, args=['--proxy-server=http://127.0.0.1:1',
                 '--disable-background-networking', '--disable-component-update', '--disable-gpu', '--use-angle=swiftshader'])
             try:
@@ -412,7 +437,7 @@ def main():
                             page.locator('flt-semantics-placeholder').evaluate('e => e.click()', timeout=30000)
                         else:
                             page.wait_for_function('window.did_handshake === true', timeout=30000)
-                        result = measure(page, base, side, case, origin)
+                        result = measure(page, base, side, case, origin, decode_all=args.decode_all)
                     except Exception as error:
                         result = {'setup_error': str(error).splitlines()[0]}
                         if not page.is_closed():

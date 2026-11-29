@@ -64,7 +64,8 @@ def format_capacity(value: int | None) -> str:
 
 class LibraryView(ViewerController):
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
-                 on_size_change=None, on_premium_search=None, navigation_view=None) -> None:
+                 on_size_change=None, on_premium_search=None, navigation_view=None,
+                 opening_bookmarks=False) -> None:
         self.services = services
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
@@ -90,9 +91,12 @@ class LibraryView(ViewerController):
         self.bookmark_state = None
         if navigation_view != "downloaded":
             self._bookmark_snapshot_token = services.bookmark_snapshot_token()
+            cached_bookmarks = services.bookmark_remote_snapshot()
+            if opening_bookmarks and cached_bookmarks is not None:
+                self._prefetch_bookmark_thumbnails(work.work_id for work in cached_bookmarks)
             self.bookmark_state = BookmarkState(
                 local=services.bookmark_local_snapshot(),
-                cached_remote=services.bookmark_remote_snapshot(),
+                cached_remote=cached_bookmarks,
                 known_artworks=(work.artwork for work in services.library_snapshot().works),
             )
             self.bookmark_state.fetch_failed = services.bookmark_cache_failed
@@ -269,6 +273,7 @@ class LibraryView(ViewerController):
                     on_similar=(self.search_bookmark_similar
                                 if getattr(services,'similarity_source',None) is not None else None),
                     image_url=lambda work_id: self._image_provider.bookmark_url(work_id),
+                    prefetch_images=self._prefetch_bookmark_thumbnails,
                     can_open=lambda work_id: self._image_provider.can_open(work_id),
                     cache_persistence_unconfirmed=lambda: not services.bookmark_persistence_confirmed(
                         self._bookmark_snapshot_token),
@@ -276,11 +281,11 @@ class LibraryView(ViewerController):
                     standalone=navigation_view == "bookmarks",
                     on_size_change=self.change_size,
                 )
+                self.bookmarks.set_active(opening_bookmarks)
                 self.bookmarks.render()
                 if services.bookmark_cache_persist_failed:
                     self.bookmarks.persistence_status.set_text('キャッシュの保存先を確認できません。')
-                self.bookmarks.root.set_visibility(False)
-                self.bookmarks.set_active(False)
+                self.bookmarks.root.set_visibility(opening_bookmarks)
 
             from .library_filter_panel import LibraryFilterPanel
             with ui.row().classes("pv-library-body w-full no-wrap") as self.body:
@@ -319,7 +324,7 @@ class LibraryView(ViewerController):
         self.client.on_delete(self.close)
         self.apply_card_size(card_size)
         if navigation_view == 'bookmarks':
-            self.active = False
+            self.active = opening_bookmarks
             self._sync_panels()
         else:
             self.reload()
@@ -1178,6 +1183,19 @@ class LibraryView(ViewerController):
                 if author is not None:
                     await self.open_author_saved(author, session, None)
 
+    def _prefetch_bookmark_thumbnails(self, work_ids):
+        from ..library_media_registry import PinnedLibraryImages
+
+        pin = self._image_provider
+        if isinstance(pin, _SearchImages):
+            pin = pin.local
+        if isinstance(pin, PinnedLibraryImages):
+            owner = (self, 'bookmarks')
+            if work_ids is None:
+                pin.registry.cancel_thumbnail_prefetch(owner)
+            else:
+                pin.prefetch_thumbnails(owner, work_ids, bookmark=True)
+
     def _sync_card_grids_active(self):
         active = self.active and not self.closed and self.subview == 'downloaded' and not self.load_error
         has_author = self.state.selected_author_id is not None
@@ -1185,6 +1203,16 @@ class LibraryView(ViewerController):
                               (self.page_grid, active and has_author)):
             if grid.set_active(enabled) and enabled and grid.props['cards']:
                 grid.retry_failed_images()
+        pin = self._image_provider
+        if active and isinstance(pin, _SearchImages):
+            front = (tuple(page.work.work_id for page in self.state.visible_pages) if has_author
+                     else tuple(author.representative.work_id for author in self.state.visible_authors))
+            ids = (*front, *(record.work_id for record in self._pixiv_records))
+            pin.remote.prefetch_thumbnails(self, (wid for wid in ids if wid in pin.remote_ids))
+        else:
+            cancel = getattr(self.services.images, 'cancel_thumbnail_prefetch', None)
+            if cancel is not None:
+                cancel(self)
 
     def _author_opener(self, author_id):
         return (f"[...(document.getElementById('{self.author_grid.html_id}')"
@@ -1712,6 +1740,8 @@ class LibraryView(ViewerController):
                 self.db_refresh_button.enable()
         if bool(active) and not self.active:self._legacy_auto_attempted=set()
         self.active = bool(active)
+        if self.bookmarks is not None:
+            self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         self._sync_card_grids_active()
         if active:
             self.refresh_search_scope()
@@ -1728,8 +1758,6 @@ class LibraryView(ViewerController):
         if self._viewer_active != self.active:
             self.set_viewer_active(active)
         if self.similarity is not None:self.similarity.set_active(self.active and not self.load_error)
-        if self.bookmarks is not None:
-            self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         if active:
             if self._bookmark_projection_pending and not self._viewer_state.viewer_open:
                 self._bookmark_projection_pending = False
@@ -1758,6 +1786,7 @@ class LibraryView(ViewerController):
         self._bookmark_open_epoch += 1
         self._refresh_epoch += 1
         self.active = False
+        self._sync_card_grids_active()
         self.state.close()
         if self.bookmarks is not None:
             self.bookmark_state.close()

@@ -625,7 +625,7 @@ class DemoShell:
             with self.content:
                 self.bookmarks_host = LibraryView(
                     self.services, card_size=self.card_size, on_size_change=self.change_card_size,
-                    navigation_view='bookmarks')
+                    navigation_view='bookmarks', opening_bookmarks=True)
         if tab == 'recommend' and self.recommend_view is None:
             from .recommend_view import RecommendView
             with self.content:

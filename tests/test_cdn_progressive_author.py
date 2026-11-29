@@ -53,7 +53,7 @@ def test_author_reports_each_verified_prefix_before_fetching_the_tail(tmp_path, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('navigate_away', [False, True])
-async def test_author_view_requests_verified_preview_during_pending_tail(navigate_away, monkeypatch):
+async def test_author_view_requests_verified_preview_during_pending_tail(tmp_path, navigate_away, monkeypatch):
     import asyncio
     from io import BytesIO
     from threading import Event
@@ -83,19 +83,21 @@ async def test_author_view_requests_verified_preview_during_pending_tail(navigat
         on_batch(records[1:])
         return records
 
-    def get_preview(url):
-        assert url == records[0]['thumbnail_url']
-        preview_started.set()
+    def get_preview(request, *_):
+        assert request.full_url in {row['thumbnail_url'] for row in records}
+        if request.full_url == records[0]['thumbnail_url']:
+            preview_started.set()
         return payload.getvalue()
 
     reader.get_user_work_batches = read_batches
-    reader.get_image_bytes = get_preview
+    local, shared, credential = linked_owners(tmp_path)
+    image_reader = guarded_reader(local, shared, credential, get_preview)
     svc = services(reader)
     registry = LibraryImageRegistry(svc.images)
     pins = []
 
     def acquire(rows):
-        pin = registry.acquire_catalog(RemoteBookmarkImages(reader, rows))
+        pin = registry.acquire_catalog(RemoteBookmarkImages(image_reader, rows))
         pins.append(pin)
         return pin
 
@@ -123,3 +125,4 @@ async def test_author_view_requests_verified_preview_during_pending_tail(navigat
     finally:
         client.delete()
         registry.close()
+        image_reader.close()

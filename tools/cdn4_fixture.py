@@ -108,6 +108,8 @@ class Wire:
         self.starts = Counter()
         self.active = self.peak = 0
         self.images = set()
+        self.image_started = {}
+        self.image_completed = {}
         self.saved_images = set()
         self.unknown = Counter()
 
@@ -115,7 +117,8 @@ class Wire:
         with self.lock:
             return dict(counts=dict(self.counts), starts=dict(self.starts), peak=self.peak,
                         active=self.active, images=sorted(self.images), saved_images=sorted(self.saved_images),
-                        unknown=dict(self.unknown))
+                        unknown=dict(self.unknown), image_started=dict(self.image_started),
+                        image_completed=dict(self.image_completed))
 
     def payload(self, address, params=None):
         parts = urlsplit(address)
@@ -180,12 +183,14 @@ class Wire:
         with self.lock:
             self.starts[kind] += 1
             if work_id is not None:
+                self.image_started.setdefault(work_id, time.perf_counter())
                 self.active += 1
                 self.peak = max(self.peak, self.active)
         time.sleep(self.delay)
         with self.lock:
             self.counts[kind] += 1
             if work_id is not None:
+                self.image_completed.setdefault(work_id, time.perf_counter())
                 self.images.add(work_id)
                 self.active -= 1
         return data if isinstance(data, bytes) else json.dumps(data).encode('utf-8')

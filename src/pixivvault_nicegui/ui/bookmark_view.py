@@ -46,6 +46,7 @@ class BookmarkView:
                  on_similar: Callable[[str], object] | None = None,
                  on_author: Callable | None = None,
                  image_url: Callable[[str], str] | None = None,
+                 prefetch_images: Callable | None = None,
                  can_open: Callable[[str], bool] | None = None,
                  cache_persistence_unconfirmed: Callable[[], bool] | None = None,
                  with_filter_toggle: bool = False, standalone: bool = False, on_size_change=None) -> None:
@@ -56,6 +57,7 @@ class BookmarkView:
         self.on_similar = on_similar
         self.on_author = on_author
         self.image_url = image_url
+        self.prefetch_images = prefetch_images
         self.can_open = can_open
         self.cache_persistence_unconfirmed = cache_persistence_unconfirmed
         self.with_filter_toggle = with_filter_toggle
@@ -192,7 +194,10 @@ class BookmarkView:
     def refresh(self, *, reset_controls: bool = False) -> None:
         if self.root is None or self.state.closed:
             return
-        visible = self.state.visible_items
+        matches = self.state.matched_items
+        visible = matches[:self.state.shown_count]
+        if self.prefetch_images is not None:
+            self.prefetch_images((item.work_id for item in matches) if self.state.active else None)
         self.cards = {item.work_id: self._make_card(item) for item in visible}
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
@@ -370,5 +375,7 @@ class BookmarkView:
             update_size_buttons(self.size_buttons, size)
 
     def close(self) -> None:
+        if self.prefetch_images is not None:
+            self.prefetch_images(None)
         self.state.close()
         self._session = object()

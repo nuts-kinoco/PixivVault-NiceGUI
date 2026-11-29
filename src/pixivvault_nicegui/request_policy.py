@@ -27,6 +27,7 @@ from .request_notice_gates import GateNoticeState, GateObservationSnapshot, chec
 class _Scope:
     callbacks: tuple=()
     allow_retry: bool=True
+    sends: tuple=()
 
 _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
 _BOUNDED_GET_RETRY=ContextVar('pixivvault_bounded_get_retry',default=False)
@@ -186,13 +187,15 @@ def durable_stop_status(status):
 
 
 @contextmanager
-def request_scope(*,checkpoint=None,allow_retry=True):
+def request_scope(*,checkpoint=None,allow_retry=True,before_send=None):
     """Compose pause/stop guards; a nested scope cannot override no-retry."""
     if checkpoint is not None and not callable(checkpoint):raise TypeError('checkpoint must be callable')
+    if before_send is not None and not callable(before_send):raise TypeError('before_send must be callable')
     if type(allow_retry) is not bool:raise TypeError('allow_retry must be boolean')
     parent=_SCOPE.get()
     callbacks=parent.callbacks+((checkpoint,) if checkpoint is not None else ())
-    token=_SCOPE.set(_Scope(callbacks,parent.allow_retry and allow_retry))
+    sends=parent.sends+((before_send,) if before_send is not None else ())
+    token=_SCOPE.set(_Scope(callbacks,parent.allow_retry and allow_retry,sends))
     try:yield
     finally:_SCOPE.reset(token)
 
@@ -236,6 +239,7 @@ def request_send_checkpoint():
     active = _SEND_ATTEMPT.get()
     if active is not None:
         active.policy._require_rate_open(active.generation)
+    for callback in _SCOPE.get().sends:callback()
 
 
 def record_request_rate_stop(status, *, cleanup_failed=False):

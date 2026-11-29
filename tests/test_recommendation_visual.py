@@ -33,6 +33,46 @@ def _work(number):
                               page_count=1, illust_type=0)
 
 
+@pytest.mark.asyncio
+async def test_twelve_initial_cards_and_only_changed_shelf_rebuilt(tmp_path):
+    services = make(tmp_path)
+    initial = tuple(_work(n) for n in range(1, 14))
+    other = tuple(_work(n) for n in range(21, 34))
+    sections = (
+        ('certain', (RecommendationGroup('tag', 'label', initial),)),
+        ('superlike', (RecommendationGroup('likes', 'likes', other),)),
+    )
+    services.recommendations.source.load = lambda: RecommendationSnapshot(sections=sections, unavailable=())
+    client = Client(ui.page('/_recommend_shelf_refresh'))
+    try:
+        with client:
+            view = await open_view(services)
+
+            def cards(kind):
+                prefix = f'recommend-open-{kind}-'
+                return [el.id for el in view.body.descendants()
+                        if (el.props.get('data-testid') or '').startswith(prefix)]
+
+            certain, superlike = cards('certain'), cards('superlike')
+            assert len(certain) == len(superlike) == 12
+            view.more(('certain', 'tag'))
+            assert len(cards('certain')) == 13
+            assert cards('superlike') == superlike
+            view.fold(('certain', 'tag'))
+            assert len(cards('certain')) == 12
+            assert cards('superlike') == superlike
+            sections = (
+                ('certain', (RecommendationGroup('tag', 'label', initial[1:]),)),
+                sections[1],
+            )
+            await view.refresh()
+            assert cards('superlike') == superlike
+            assert cards('certain') != certain
+    finally:
+        client.delete()
+        services.close()
+
+
 def _visual(root, enabled):
     from pixivvault_nicegui.recommendation_media import RecommendationVisual
 
@@ -217,7 +257,9 @@ async def test_view_projected_order_keeps_normal_thumbnail_urls_and_protected_po
     services.images.bind_shared_cache(cache)
     services.live_client = PublicImageReadClient(transport=transport)
     services.recommendation_visual = visual
-    works = tuple(_work(n) for n in range(1, 8))
+    # This projection fixture has six ranked works; the shelf-size contract
+    # is covered separately with more than twelve works in both shelves.
+    works = tuple(_work(n) for n in range(1, 7))
     services.recommendations.source.load = lambda: RecommendationSnapshot(
         sections=(('certain', (RecommendationGroup('tag', 'label', works),)),
                   ('superlike', (RecommendationGroup('favorites', 'favorites', tuple(reversed(works[:2]))),))),
@@ -490,16 +532,16 @@ async def test_real_view_urls_drive_identical_transport_across_modes(tmp_path, m
         reader = PublicImageReadClient(transport=transport)
         services.live_client = reader
         services.recommendation_visual = visual
-        cache = SharedImageCache(max_bytes=len(image) * 18)
+        cache = SharedImageCache(max_bytes=len(image) * 32)
         services.images.bind_shared_cache(cache)
-        works = tuple(_work(n) for n in range(1, 14))
+        works = tuple(_work(n) for n in range(1, 26))
         services.recommendations.source.load = lambda: RecommendationSnapshot(
             sections=(('certain', (RecommendationGroup('tag', 'label', works),)),), unavailable=())
         client = Client(ui.page('/_gpu_recommend_actual_urls'))
         try:
             with client:
                 view = await open_view(services)
-                assert [_suffix(node) for node in _rendered(view)] == list('123456')
+                assert [_suffix(node) for node in _rendered(view)] == [str(n) for n in range(1, 13)]
                 if scenario != 'cold':
                     for node in _rendered(view):
                         if scenario == 'missing' and _suffix(node) == '3':
@@ -513,9 +555,9 @@ async def test_real_view_urls_drive_identical_transport_across_modes(tmp_path, m
                 if scenario == 'after_hold':
                     cache.configure(len(image) * 2)
                 if scenario == 'expanded':
-                    assert len(sent) == 6
+                    assert len(sent) == 12
                     view.more(('certain', 'tag'))
-                    assert len(_rendered(view)) == 12
+                    assert len(_rendered(view)) == 24
                     _load_rendered(services.images, _rendered(view))
                     await view.refresh()
                 actual = _rendered(view)
@@ -526,7 +568,8 @@ async def test_real_view_urls_drive_identical_transport_across_modes(tmp_path, m
                     else:
                         _load_rendered(services.images, (node,))
                 await asyncio.to_thread(worker.flush_events)
-                assert not any(url.endswith('/13.png') for _, url in sent)
+                first_hidden = 25 if scenario == 'expanded' else 13
+                assert not any(url.endswith(f'/{first_hidden}.png') for _, url in sent)
                 return [_suffix(node) for node in actual], sent
         finally:
             client.delete()

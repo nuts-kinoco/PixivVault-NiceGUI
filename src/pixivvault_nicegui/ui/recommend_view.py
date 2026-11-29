@@ -42,11 +42,12 @@ class RecommendView:
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
         # Original section expansion uses 6 -> 12 -> 18, independently of
         # explicit subsequent remote page acquisition.
-        self.data=None;self.undo=None;self.visible={};self.step=6
+        self.data=None;self.undo=None;self.visible={};self.step=12
         self._certain_buttons={}
         self._pending_hide=None
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
-        self._action_bindings=[];self._render_generation=0
+        self._action_bindings={};self._render_generation=0
+        self._shelf_boxes={};self._shelf_media={};self._shelf_generations={}
         self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
         self._resolved_details={}
@@ -98,7 +99,9 @@ class RecommendView:
         if self.controller is None:self.notice.set_text('おすすめの保存結果が未接続です。')
     def _lock_rendered_buttons(self):
         # Preserve capability restrictions when restoring after a mutation.
-        self._busy_buttons=[(b,b.enabled) for b in self.body.descendants() if isinstance(b,ui.button)]
+        previous = dict(self._busy_buttons)
+        self._busy_buttons = [(b, previous.get(b, b.enabled)) for b in self.body.descendants()
+                              if isinstance(b, ui.button)]
         for button,_ in self._busy_buttons:button.disable()
 
     def _set_busy(self,value, *, text='処理中…'):
@@ -124,7 +127,8 @@ class RecommendView:
             self.update_button.set_enabled(bool(self.data and self.data.get('can_acquire',False)))
             self.reset_button.set_enabled(bool(self.data and self.data.get('writable')
                                                and tuple(self.data['order'])!=ORDER))
-        for controls in self._action_bindings:controls.refresh()
+        for bindings in self._action_bindings.values():
+            for controls in bindings:controls.refresh()
 
     def _finish_operation(self):
         try:self._set_busy(False)
@@ -149,6 +153,7 @@ class RecommendView:
         self.active=active;self.epoch+=1
         self._recommend_viewer.set_viewer_active(active)
         if not active:
+            self._cancel_shelf_prefetch(self._shelf_media)
             self._visual_display=None
             if self._author_browser is not None:self._author_browser.hide()
             self._pending_hide=None
@@ -179,7 +184,7 @@ class RecommendView:
             if self.active and self.epoch==epoch:self.notice.set_text('保存済み結果を確認できません。前の一覧を保持しました。')
         finally:
             self._finish_operation()
-    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None):
+    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None, reveal=None):
         if not self.active or self.busy or self.controller is None:return
         epoch=self.epoch
 
@@ -196,7 +201,12 @@ class RecommendView:
             self._set_busy(True, text=busy_text)
             data, preparation = await self._read_publication(apply)
             if data is not None and current():
-                if not self._publish(data,epoch,preparation):return False
+                shelves = None
+                if reveal is not None and not data.get('errors'):
+                    key, count = reveal
+                    self.visible[key] = count
+                    shelves = (key[0],)
+                if not self._publish(data,epoch,preparation,shelves=shelves):return False
                 message = '一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。' if data.get('errors') else '専用設定に保存しました。'
                 if show_count:
                     groups = [group for rows in data['sections'].values() for group in rows]
@@ -218,7 +228,7 @@ class RecommendView:
             self._finish_operation()
     async def dismiss_superlike(self,work_id,*,generation):
         if (self.closed or not self.active or self.busy or self.data is None
-                or generation!=self._render_generation):return
+                or not self._card_generation_current(generation)):return
         if not any(w.work_id==work_id for g in self.data['sections'].get('superlike',()) for w in g.works):return
         revision=self.data['revision']
         if await self._change(lambda:self.controller.dismiss_superlike(work_id,revision),
@@ -251,8 +261,8 @@ class RecommendView:
     async def more_author(self,author_id,count):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.more_author(author_id,count,revision), show_count=True)
-        self.visible[('boosted',author_id)]=count;self.render()
+        await self._change(lambda:self.controller.more_author(author_id,count,revision), show_count=True,
+                           reveal=(('boosted', author_id), count))
     async def boost(self,author_id,name,enabled,*,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
@@ -325,11 +335,12 @@ class RecommendView:
         await self._change(lambda:self.controller.configure('recommend_section_order',list(ORDER),revision))
     def more(self,key):
         if not self.active:return
-        self.visible[key]=self.visible.get(key,self.step)+self.step;self.render()
+        self.visible[key]=self.visible.get(key,self.step)+self.step
+        self.render(shelves=(key[0],))
     def fold(self,key):
         if not self.active or self.closed:return
         self.visible.pop(key,None)
-        self.render()
+        self.render(shelves=(key[0],))
 
     def _invalidate_open(self):
         self._open_generation+=1
@@ -339,7 +350,8 @@ class RecommendView:
         self._invalidate_open()
         media=self._selection_media
         self._selection_media=None
-        if media is not None and media is not self._media:media.close()
+        if media is not None and media is not self._media and media not in self._shelf_media.values():
+            media.close()
 
     def _visible_groups(self, data, *, visible=None):
         if data is None:return ()
@@ -397,22 +409,25 @@ class RecommendView:
 
         return await asyncio.to_thread(read)
 
-    def _publish(self,data,epoch,prepared,*,preserve_viewer=False):
+    def _publish(self,data,epoch,prepared,*,preserve_viewer=False,shelves=None):
         if self.closed or not self.active or self.epoch != epoch:
             return False
         visual=self._visual_binding()
         media=self._media
-        if (visual is None and self._visual_display is None and data == self.data
+        if (shelves is None and visual is None and self._visual_display is None and data == self.data
                 and media is not None and media.projection_source_current()):
             if not preserve_viewer:
                 self._recommend_viewer.close_viewer(restore_focus=False)
+            self._prefetch_shelves(self._shelf_media)
             return True
+        changed = self._changed_shelves(data)
+        shelves = tuple(dict.fromkeys((*changed, *(shelves or ())))) if changed is not None else None
         self.data=data
         if (prepared is not None and prepared[0] == self._render_generation
                 and prepared[1][0] is visual and prepared[1][1] is media):
-            self.render(preserve_viewer=preserve_viewer,visual_preparation=prepared[1])
+            self.render(preserve_viewer=preserve_viewer,visual_preparation=prepared[1],shelves=shelves or None)
         else:
-            self.render(preserve_viewer=preserve_viewer)
+            self.render(preserve_viewer=preserve_viewer,shelves=shelves or None)
         return True
 
     def _visual_slots(self, visual, groups, old_media, protected, preparation, stamp):
@@ -506,13 +521,13 @@ class RecommendView:
 
     def open_saved_work(self,work_id,*,generation):
         if (self.closed or not self.active or self.busy or self.on_open is None
-                or generation!=self._render_generation
+                or not self._card_generation_current(generation)
                 or not any(w.work_id==work_id for w in self._visible_works())):return
         self.on_open(work_id)
 
     async def open_author_page(self,work_id,*,generation):
         if (self.closed or not self.active or self.busy
-                or generation!=self._render_generation):return
+                or not self._card_generation_current(generation)):return
         work=next((w for w in self._visible_works() if w.work_id==work_id),None)
         if work is None or not work.author_id:return
         await self._show_author_page(work.author_id,work.author_name)
@@ -543,7 +558,7 @@ class RecommendView:
 
     async def open_work(self,work_id,*,generation,work_ids=None,navigating=False):
         if (self.closed or not self.active or self.busy
-                or generation!=self._render_generation or self._media is None):return
+                or not self._card_generation_current(generation) or self._media is None):return
         if work_ids is None:
             work_ids = next((ids for ids in self._viewer_lists.values() if work_id in ids), ())
         if work_id not in work_ids:
@@ -566,7 +581,7 @@ class RecommendView:
 
         def current():
             return (self.active and not self.closed and epoch==self.epoch
-                and generation==self._render_generation and request==self._open_generation
+                and self._card_generation_current(generation) and request==self._open_generation
                 and not getattr(self.services, 'closing', False) and self._media is media
                 and reader is (getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)))
         selection=None
@@ -596,7 +611,8 @@ class RecommendView:
                     target, generation=generation, work_ids=work_ids, navigating=True),
             )
             old_media, self._selection_media = self._selection_media, media
-            if old_media is not None and old_media is not media:
+            if (old_media is not None and old_media is not media
+                    and old_media not in self._shelf_media.values()):
                 old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
             self.notice.set_text('')
@@ -614,7 +630,64 @@ class RecommendView:
         return (not data.get('unavailable') and not data.get('trends') and not data.get('added_tags') and not data.get('boosted')
                 and not any(g.works for groups in data['sections'].values() for g in groups))
 
-    def render(self, *, preserve_viewer=False, visual_preparation=None):
+    def _card_generation_current(self, generation):
+        if isinstance(generation, tuple):
+            kind, revision = generation
+            return self._shelf_generations.get(kind) == revision
+        return generation == self._render_generation
+
+    @staticmethod
+    def _shelf_populated(data, kind):
+        return bool((kind == 'trend' and data.get('trends'))
+                    or any(group.works for group in data['sections'].get(kind, ()))
+                    or kind == 'trend_added' and data.get('added_tags')
+                    or kind == 'boosted' and data.get('boosted'))
+
+    def _changed_shelves(self, data):
+        previous = self.data
+        if previous is None or self._media is None or not self._media.projection_source_current():
+            return None
+        shell = ('order', 'collapsed', 'writable', 'can_acquire', 'hidden_works', 'hidden_authors')
+        if (any(previous.get(field) != data.get(field) for field in shell)
+                or self._all_empty(previous) or self._all_empty(data)):
+            return None
+        if any(self._shelf_populated(previous, k) != self._shelf_populated(data, k) for k in data['order']):
+            return None
+        changed = []
+        for kind in data['order']:
+            extras = {'trend': ('trends', 'added_tags'), 'trend_added': ('added_tags',),
+                      'boosted': ('boosted',), 'certain': ('certain_group_collapsed',)}.get(kind, ())
+            before = {k: v for k, v in previous.get('errors', {}).items() if k.startswith(kind + ':')}
+            after = {k: v for k, v in data.get('errors', {}).items() if k.startswith(kind + ':')}
+            if (previous['sections'].get(kind) != data['sections'].get(kind)
+                    or (kind in previous['unavailable']) != (kind in data['unavailable'])
+                    or any(previous.get(field) != data.get(field) for field in extras)
+                    or before != after):
+                changed.append(kind)
+        return tuple(changed)
+
+    def _cancel_shelf_prefetch(self, shelves):
+        cancel = getattr(self.services.images, 'cancel_thumbnail_prefetch', None)
+        if cancel is not None:
+            for kind in shelves:
+                cancel((self, kind))
+
+    def _prefetch_shelves(self, shelves):
+        from ..library_media_registry import PinnedLibraryImages
+
+        if not self.active:
+            return
+        groups = self._visible_groups(self.data)
+        for kind in reversed(tuple(shelves)):
+            media = self._shelf_media.get(kind)
+            pin = media.remote_pin if media is not None else None
+            if isinstance(pin, PinnedLibraryImages):
+                pin.prefetch_thumbnails((self, kind), (work.work_id for group in groups if group.kind == kind
+                                                       for work in group.works))
+            else:
+                self._cancel_shelf_prefetch((kind,))
+
+    def render(self, *, preserve_viewer=False, visual_preparation=None, shelves=None):
         if self.data is None or self.closed:return
         if not preserve_viewer:self._recommend_viewer.close_viewer(restore_focus=False)
         protected=set(self._saving)
@@ -625,6 +698,8 @@ class RecommendView:
         if selection is not None and not selection.closed:protected.add(selection.artwork.work_id)
         old_media=self._media
         groups=self._visible_groups(self.data)
+        if shelves is not None and any(kind not in self._shelf_boxes for kind in shelves):
+            shelves = None
         visual=self._visual_binding()
         # Bind the exposure before any projection, so a purge during this
         # draw cannot reclassify it as a post-purge event.
@@ -643,16 +718,35 @@ class RecommendView:
             observer=(lambda wid,page,image: visual.observe_view(media,wid,page,image)
                       if not self.closed and media.projection_source_current() and self._visual_binding() is visual else None) if visual is not None else None
             notify_shadow(media.bind_view_observer,observer,route='recommendation_image_binding')
-        if old_media is not None and old_media is not self._media and old_media is not self._selection_media:
-            old_media.close()
+        previous_media = set(self._shelf_media.values()) | {old_media}
         if old_media is not self._media:
             self._resolved_details.clear()
-        for controls in self._action_bindings:controls.close()
-        self._action_bindings.clear()
-        self._render_generation+=1
-        generation=self._render_generation
+        self._render_generation += 1
         slots,slate=self._visual_slots(visual,groups,old_media,protected,visual_preparation,stamp)
-        data=self.data;self.body.clear();self.empty_shelves.clear();self._certain_buttons={}
+        data=self.data
+        if shelves is not None:
+            for kind in shelves:
+                self._shelf_boxes[kind].clear()
+                self._render_shelf(kind, slots)
+            retained = set(self._shelf_media.values()) | {None, self._media, self._selection_media}
+            for media in previous_media - retained:
+                media.close()
+            self._prefetch_shelves(shelves)
+            if self.busy:
+                self._lock_rendered_buttons()
+            self._record_visual(visual, tuple(unit for unit in slate if unit.kind in shelves), stamp)
+            return
+        self._cancel_shelf_prefetch(kind for kind in self._shelf_media if kind not in data['order'] or self._all_empty(data))
+        self._shelf_media.clear()
+        self._shelf_boxes.clear()
+        self._shelf_generations.clear()
+        for bindings in self._action_bindings.values():
+            for controls in bindings:
+                controls.close()
+        self._action_bindings.clear()
+        for media in previous_media - {None, self._media, self._selection_media}:
+            media.close()
+        self.body.clear();self.empty_shelves.clear();self._certain_buttons={}
         self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
@@ -669,182 +763,14 @@ class RecommendView:
                             'outline data-testid=recommend-go-learning')
                 self._record_visual(visual,slate,stamp)
                 return
-            def _shelf_populated(shelf_kind):
-                shelf_groups=data['sections'].get(shelf_kind,())
-                return bool((data.get('trends',()) if shelf_kind=='trend' else ())
-                            or any(group.works for group in shelf_groups)
-                            or shelf_kind == 'trend_added' and data.get('added_tags')
-                            or shelf_kind == 'boosted' and data.get('boosted'))
-            # When nothing is populated the empty-state messages must stay in the page, not only in settings.
-            any_populated = any(_shelf_populated(shelf_kind) for shelf_kind in data['order'])
+            any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
             for kind in data['order']:
-                groups=data['sections'].get(kind,())
-                trends=data.get('trends',()) if kind=='trend' else ()
-                # Keep empty shelf controls available without placing them before the first card.
-                populated = _shelf_populated(kind)
-                shelf_host = self.body if populated or kind in data['collapsed'] or not any_populated else self.empty_shelves
-                with shelf_host, ui.column().classes('pv-recommend-shelf w-full').props(f'data-testid=recommend-section-{kind}'):
-                    with ui.row().classes('pv-recommend-shelf-header items-center w-full gap-1'):
-                        ui.label(LABELS[kind]).classes('pv-library-heading pv-serif-heading')
-                        if kind not in data['collapsed']:
-                            description = _SECTION_DESCRIPTIONS[kind]
-                            ui.label(description).classes('pv-subtitle pv-recommend-description').props['title'] = description
-                            if kind=='trend' and not trends:
-                                ui.label('まだ傾向がありません。').classes('pv-subtitle')
-                            elif kind in data['unavailable']:
-                                ui.label('保存済み結果がありません。').classes('pv-subtitle')
-                            elif kind!='trend' and not any(g.works for g in groups):
-                                ui.label('表示対象がありません。').classes('pv-subtitle')
-                        if kind=='trend' and len(data.get('trends',()))>40:
-                            ui.label(f"+{len(data['trends'])-40}").classes('pv-subtitle')
-                        ui.space()
-                        button=ui.button('展開' if kind in data['collapsed'] else '折りたたむ',on_click=lambda e,k=kind:self.collapse(k)).props('flat dense no-caps')
-                        button.set_enabled(data['writable'])
-                        for label,delta in (('上へ',-1),('下へ',1)):
-                            b=ui.button(label,on_click=lambda e,k=kind,d=delta:self.move(k,d)).props('flat dense no-caps')
-                            b.set_enabled(data['writable'] and 0<=list(data['order']).index(kind)+delta<len(data['order']))
-                    if kind in data['collapsed']:continue
-                    if kind=='trend':
-                        with ui.row().classes('pv-recommend-trends gap-1 w-full') as trend_box:
-                            added={r['tag'] for r in data.get('added_tags',())}
-                            for index,trend in enumerate(trends[:40]):
-                                tag=trend['tag'];display=trend.get('display') or tag
-                                size,border=_TREND_TIERS[min(index,3)]
-                                selected=tag in added
-                                b=ui.button(display,on_click=lambda e,t=tag,d=display:self.toggle_trend(t,d),color=None).props(f'unelevated data-testid=recommend-trend-pill-{index}')
-                                if selected:b.props('icon-right=close')
-                                b.style(f'font-size: {size}px; border: {1.5 if selected else border}px solid var(--pv-pixiv-blue)' if selected else f'font-size: {size}px; border: {border}px solid var(--pv-border-vault)')
-                                b.style('border-radius: 999px; color: var(--pv-text-main) !important; background: var(--pv-pixiv-blue-glow) !important' if selected else 'border-radius: 999px; color: var(--pv-text-main) !important; background: var(--pv-bg-card) !important')
-                                b.set_enabled(data['writable'] if tag in added else data.get('can_acquire',False))
-                        if trends and core.loop is not None:self.client.run_javascript(f"""requestAnimationFrame(() => {{
-                              const box=document.getElementById('{trend_box.html_id}'); if(!box) return;
-                              const update=() => {{ if(!box.isConnected) {{ observer.disconnect(); return; }}
-                                const bottom=box.getBoundingClientRect().bottom;
-                                for(const b of box.querySelectorAll('button'))
-                                  b.tabIndex=b.disabled || b.getBoundingClientRect().bottom > bottom + 0.5 ? -1 : 0;
-                              }};
-                              const observer=new ResizeObserver(update); observer.observe(box); update();
-                            }});""")
-                        continue
-                    if kind=='trend_added':
-                        for row in data.get('added_tags',()):
-                            b=ui.button(row['display']+' を外す',on_click=lambda e,t=row['tag'],d=row['display']:self.toggle_trend(t,d)).props('flat dense no-caps')
-                            b.set_enabled(data['writable'])
-                    if kind=='boosted':
-                        for aid,name in data.get('boosted',()):
-                            b=ui.button((name or aid)+' のもっと見る登録を解除',on_click=lambda e,a=aid,n=name:self.boost(a,n,False)).props('flat dense no-caps')
-                            b.set_enabled(data['writable'])
-                    if kind in data['unavailable']:
-                        continue
-                    for group in groups:
-                        if not group.works and kind == 'superlike':
-                            continue
-                        closed=kind=='certain' and group.key in data.get('certain_group_collapsed',())
-                        with ui.row().classes('items-center gap-1'):
-                            ui.label(group.title).classes('pv-card-title' if kind in ('certain','trend_added','boosted') else 'pv-subtitle')
-                            if kind in ('certain','trend_added','boosted'):
-                                subtitle=(f'あなたが好んで見ている『{group.title}』の作品' if kind=='certain'
-                                          else f'『{group.title}』の作品' if kind=='trend_added'
-                                          else f'「{group.title}」の新着')
-                                ui.label(subtitle).classes('pv-subtitle pv-recommend-description').props['title'] = subtitle
-                            if kind=='certain':
-                                b=ui.button('このタグを開く' if closed else 'このタグを閉じる',on_click=lambda e,t=group.key:self.collapse_certain_group(t)).props('flat dense no-caps').classes('pv-hit28')
-                                self._certain_buttons[group.key]=b
-                                b.set_enabled(data['writable'])
-                        if closed:continue
-                        key=(kind,group.key);count=self.visible.get(key,self.step)
-                        visible_works=group.works[:count]
-                        unit=slots.get((*key,visible_works))
-                        displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
-                        work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
-                        self._viewer_lists[key] = work_ids
-                        with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
-                            for rank,base in enumerate(visible_works):
-                                slot=unit[rank] if unit is not None else None
-                                work=slot.work if slot is not None else base
-                                with ui.column().classes('pv-recommend-tile w-full min-w-0 gap-1').props(f'data-testid=recommend-work-{kind}-{work.work_id}'):
-                                    with ui.element('div').classes('pv-card pv-focus-ring w-full').props(
-                                            f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
-                                        if not work.deleted:
-                                            preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                            def open_card(e, w=work.work_id, g=generation, ids=work_ids):
-                                                return self.open_work(w, generation=g, work_ids=ids)
-                                            preview.on('click', open_card)
-                                            preview.on('keydown.enter', open_card,
-                                                js_handler='event => {event.preventDefault();emit();}')
-                                        else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
-                                        thumbnail=None
-                                        caption='サムネイル未取得'
-                                        try:
-                                            if self._media is not None:
-                                                thumbnail=self._media.thumbnail_url(base.work_id)
-                                        except Exception:
-                                            caption='画像を表示できません'
-                                        if thumbnail:
-                                            image=ui.image(thumbnail).props(
-                                                f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
-                                            if work!=base:
-                                                # Keep the original lazy URL in its original box so
-                                                # image demand and shared LRU recency stay equivalent.
-                                                image.props['img-style']={'opacity':0}
-                                                image.props('no-spinner draggable=false')
-                                                image.on('dragstart', js_handler='event => event.preventDefault()')
-                                                if self._media.saved_display_current(work.work_id):
-                                                    data_url=b64encode(slot.image.data).decode('ascii')
-                                                    image.style('background-size:contain;background-position:center;background-repeat:no-repeat')
-                                                    image.style['background-image']=f'url(data:image/png;base64,{data_url})'
-                                                else:
-                                                    self._visual_display=None
-                                        else:
-                                            with ui.element('div').classes('pv-thumb pv-recommend-thumb-empty'):
-                                                ui.icon('image_not_supported')
-                                                ui.label(caption).classes('pv-subtitle')
-                                        with ui.element('div').classes('pv-card-meta'):
-                                            title = work.title or 'ID '+work.work_id
-                                            author = work.author_name or work.author_id
-                                            ui.label(title).classes('pv-card-title').props['title'] = title
-                                            ui.label(author).classes('pv-card-author').props['title'] = author
-                                            if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
-                                    self._card_menu(kind,work,generation,preview,data)
-                                    with ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
-                                        if self.on_open is not None:ui.button('保存済みを開く',
-                                            on_click=lambda e,w=work.work_id,g=generation:self.open_saved_work(w,generation=g)).props('flat dense no-caps')
-                                        if self.on_enqueue is not None:ui.button('キューに追加',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')
-                                        from .pixiv_action_buttons import PixivActionButtons
-                                        controls=PixivActionButtons(self.services,
-                                            prefix=f'recommend-action-{kind}-{work.work_id}')
-                                        controls.bind(work.work_id,work.author_id,author_name=work.author_name,
-                                            is_current=lambda g=generation: (self.active and not self.closed
-                                                and not self.busy and self._render_generation==g))
-                                        self._action_bindings.append(controls)
-                                        if kind=='superlike':
-                                            dismiss=ui.button('SuperLikeを取り下げる',on_click=lambda e,w=work.work_id,g=generation:
-                                                self.dismiss_superlike(w,generation=g)).props(
-                                                f'flat dense no-caps data-testid=recommend-dismiss-superlike-{work.work_id}')
-                                            dismiss.set_enabled(data['writable'])
-                                        b=ui.button('出さない',on_click=lambda e,w=work:self.ask_hide_reason(w.work_id)).props('flat dense no-caps');b.set_enabled(data['writable'])
-                                        if work.author_id:
-                                            b=ui.button('作者を出さない',on_click=lambda e,w=work:self.hide('author',w.author_id)).props('flat dense no-caps');b.set_enabled(data['writable'])
-                                            registered=work.author_id in dict(data.get('boosted',()))
-                                            b=ui.button('登録解除' if registered else '作者をもっと見る',on_click=lambda e,w=work,v=not registered:self.boost(w.author_id,w.author_name,v)).props('flat dense no-caps');b.set_enabled(data['writable'])
-                                    for action in actions.default_slot.children:
-                                        if isinstance(action, ui.button):
-                                            action.classes('pv-hit28')
-                        if count>self.step:
-                            ui.button('畳む',on_click=lambda e,k=key:self.fold(k)).props(
-                                'flat dense no-caps data-testid=recommend-collapse')
-                        if len(group.works)>count:
-                            ui.button('もっと見る',on_click=lambda e,k=key:self.more(k)).props(
-                                'outline dense no-caps data-testid=recommend-expand')
-                        elif kind=='boosted' and count < self.controller.acquisition.visible_limit*3:
-                            limit=self.controller.acquisition.visible_limit
-                            next_limit=limit*2 if count<limit*2 else limit*3
-                            b=ui.button('もっと見る',on_click=lambda e,a=group.key,n=next_limit:self.more_author(a,n)).props('outline')
-                            b.set_enabled(data.get('can_acquire',False))
-                        elif kind in ('certain','trend_added') and not group.exhausted:
-                            failed=data.get('errors',{}).get(kind+':'+group.key)=='fetch_failed_retry_same_page'
-                            b=ui.button('取得に失敗しました。再試行' if failed else 'もっと見る',on_click=lambda e,k=kind,t=group.key:self.next_page(k,t)).props('outline')
-                            b.set_enabled(data.get('can_acquire',False))
+                populated = self._shelf_populated(data, kind)
+                host = self.body if populated or kind in data['collapsed'] or not any_populated else self.empty_shelves
+                with host:
+                    self._shelf_boxes[kind] = ui.column().classes('pv-recommend-shelf w-full').props(
+                        f'data-testid=recommend-section-{kind}')
+                self._render_shelf(kind, slots)
             with ui.expansion('出さない一覧').classes('w-full'):
                 if not data['hidden_works'] and not data['hidden_authors']:
                     ui.label('出さない登録された作品・作者はありません。').classes('pv-subtitle')
@@ -856,7 +782,186 @@ class RecommendView:
         if self.busy:
             self._lock_rendered_buttons()
             self.update_button.disable()
+        self._prefetch_shelves(data['order'])
         self._record_visual(visual,slate,stamp)
+
+    def _render_shelf(self, kind, slots):
+        data = self.data
+        groups = data['sections'].get(kind, ())
+        trends = data.get('trends', ()) if kind == 'trend' else ()
+        for controls in self._action_bindings.get(kind, ()):
+            controls.close()
+        self._action_bindings[kind] = []
+        self._shelf_generations[kind] = self._render_generation
+        self._shelf_media[kind] = self._media
+        generation = (kind, self._render_generation)
+        for key in tuple(self._viewer_lists):
+            if key[0] == kind:
+                self._viewer_lists.pop(key)
+        if kind == 'certain':
+            self._certain_buttons.clear()
+        with self._shelf_boxes[kind]:
+            with ui.row().classes('pv-recommend-shelf-header items-center w-full gap-1'):
+                ui.label(LABELS[kind]).classes('pv-library-heading pv-serif-heading')
+                if kind not in data['collapsed']:
+                    description = _SECTION_DESCRIPTIONS[kind]
+                    ui.label(description).classes('pv-subtitle pv-recommend-description').props['title'] = description
+                    if kind=='trend' and not trends:
+                        ui.label('まだ傾向がありません。').classes('pv-subtitle')
+                    elif kind in data['unavailable']:
+                        ui.label('保存済み結果がありません。').classes('pv-subtitle')
+                    elif kind!='trend' and not any(g.works for g in groups):
+                        ui.label('表示対象がありません。').classes('pv-subtitle')
+                if kind=='trend' and len(data.get('trends',()))>40:
+                    ui.label(f"+{len(data['trends'])-40}").classes('pv-subtitle')
+                ui.space()
+                button=ui.button('展開' if kind in data['collapsed'] else '折りたたむ',on_click=lambda e,k=kind:self.collapse(k)).props('flat dense no-caps')
+                button.set_enabled(data['writable'])
+                for label,delta in (('上へ',-1),('下へ',1)):
+                    b=ui.button(label,on_click=lambda e,k=kind,d=delta:self.move(k,d)).props('flat dense no-caps')
+                    b.set_enabled(data['writable'] and 0<=list(data['order']).index(kind)+delta<len(data['order']))
+            if kind in data['collapsed']:return
+            if kind=='trend':
+                with ui.row().classes('pv-recommend-trends gap-1 w-full') as trend_box:
+                    added={r['tag'] for r in data.get('added_tags',())}
+                    for index,trend in enumerate(trends[:40]):
+                        tag=trend['tag'];display=trend.get('display') or tag
+                        size,border=_TREND_TIERS[min(index,3)]
+                        selected=tag in added
+                        b=ui.button(display,on_click=lambda e,t=tag,d=display:self.toggle_trend(t,d),color=None).props(f'unelevated data-testid=recommend-trend-pill-{index}')
+                        if selected:b.props('icon-right=close')
+                        b.style(f'font-size: {size}px; border: {1.5 if selected else border}px solid var(--pv-pixiv-blue)' if selected else f'font-size: {size}px; border: {border}px solid var(--pv-border-vault)')
+                        b.style('border-radius: 999px; color: var(--pv-text-main) !important; background: var(--pv-pixiv-blue-glow) !important' if selected else 'border-radius: 999px; color: var(--pv-text-main) !important; background: var(--pv-bg-card) !important')
+                        b.set_enabled(data['writable'] if tag in added else data.get('can_acquire',False))
+                if trends and core.loop is not None:self.client.run_javascript(f"""requestAnimationFrame(() => {{
+                      const box=document.getElementById('{trend_box.html_id}'); if(!box) return;
+                      const update=() => {{ if(!box.isConnected) {{ observer.disconnect(); return; }}
+                        const bottom=box.getBoundingClientRect().bottom;
+                        for(const b of box.querySelectorAll('button'))
+                          b.tabIndex=b.disabled || b.getBoundingClientRect().bottom > bottom + 0.5 ? -1 : 0;
+                      }};
+                      const observer=new ResizeObserver(update); observer.observe(box); update();
+                    }});""")
+                return
+            if kind=='trend_added':
+                for row in data.get('added_tags',()):
+                    b=ui.button(row['display']+' を外す',on_click=lambda e,t=row['tag'],d=row['display']:self.toggle_trend(t,d)).props('flat dense no-caps')
+                    b.set_enabled(data['writable'])
+            if kind=='boosted':
+                for aid,name in data.get('boosted',()):
+                    b=ui.button((name or aid)+' のもっと見る登録を解除',on_click=lambda e,a=aid,n=name:self.boost(a,n,False)).props('flat dense no-caps')
+                    b.set_enabled(data['writable'])
+            if kind in data['unavailable']:
+                return
+            for group in groups:
+                if not group.works and kind == 'superlike':
+                    continue
+                closed=kind=='certain' and group.key in data.get('certain_group_collapsed',())
+                with ui.row().classes('items-center gap-1'):
+                    ui.label(group.title).classes('pv-card-title' if kind in ('certain','trend_added','boosted') else 'pv-subtitle')
+                    if kind in ('certain','trend_added','boosted'):
+                        subtitle=(f'あなたが好んで見ている『{group.title}』の作品' if kind=='certain'
+                                  else f'『{group.title}』の作品' if kind=='trend_added'
+                                  else f'「{group.title}」の新着')
+                        ui.label(subtitle).classes('pv-subtitle pv-recommend-description').props['title'] = subtitle
+                    if kind=='certain':
+                        b=ui.button('このタグを開く' if closed else 'このタグを閉じる',on_click=lambda e,t=group.key:self.collapse_certain_group(t)).props('flat dense no-caps').classes('pv-hit28')
+                        self._certain_buttons[group.key]=b
+                        b.set_enabled(data['writable'])
+                if closed:continue
+                key=(kind,group.key);count=self.visible.get(key,self.step)
+                visible_works=group.works[:count]
+                unit=slots.get((*key,visible_works))
+                displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
+                work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
+                self._viewer_lists[key] = work_ids
+                with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
+                    for rank,base in enumerate(visible_works):
+                        slot=unit[rank] if unit is not None else None
+                        work=slot.work if slot is not None else base
+                        with ui.column().classes('pv-recommend-tile w-full min-w-0 gap-1').props(f'data-testid=recommend-work-{kind}-{work.work_id}'):
+                            with ui.element('div').classes('pv-card pv-focus-ring w-full').props(
+                                    f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
+                                if not work.deleted:
+                                    preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
+                                    def open_card(e, w=work.work_id, g=generation, ids=work_ids):
+                                        return self.open_work(w, generation=g, work_ids=ids)
+                                    preview.on('click', open_card)
+                                    preview.on('keydown.enter', open_card,
+                                        js_handler='event => {event.preventDefault();emit();}')
+                                else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
+                                thumbnail=None
+                                caption='サムネイル未取得'
+                                try:
+                                    if self._media is not None:
+                                        thumbnail=self._media.thumbnail_url(base.work_id)
+                                except Exception:
+                                    caption='画像を表示できません'
+                                if thumbnail:
+                                    image=ui.image(thumbnail).props(
+                                        f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
+                                    if work!=base:
+                                        # Keep the original lazy URL in its original box so
+                                        # image demand and shared LRU recency stay equivalent.
+                                        image.props['img-style']={'opacity':0}
+                                        image.props('no-spinner draggable=false')
+                                        image.on('dragstart', js_handler='event => event.preventDefault()')
+                                        if self._media.saved_display_current(work.work_id):
+                                            data_url=b64encode(slot.image.data).decode('ascii')
+                                            image.style('background-size:contain;background-position:center;background-repeat:no-repeat')
+                                            image.style['background-image']=f'url(data:image/png;base64,{data_url})'
+                                        else:
+                                            self._visual_display=None
+                                else:
+                                    with ui.element('div').classes('pv-thumb pv-recommend-thumb-empty'):
+                                        ui.icon('image_not_supported')
+                                        ui.label(caption).classes('pv-subtitle')
+                                with ui.element('div').classes('pv-card-meta'):
+                                    title = work.title or 'ID '+work.work_id
+                                    author = work.author_name or work.author_id
+                                    ui.label(title).classes('pv-card-title').props['title'] = title
+                                    ui.label(author).classes('pv-card-author').props['title'] = author
+                                    if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
+                            self._card_menu(kind,work,generation,preview,data)
+                            with ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
+                                if self.on_open is not None:ui.button('保存済みを開く',
+                                    on_click=lambda e,w=work.work_id,g=generation:self.open_saved_work(w,generation=g)).props('flat dense no-caps')
+                                if self.on_enqueue is not None:ui.button('キューに追加',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')
+                                from .pixiv_action_buttons import PixivActionButtons
+                                controls=PixivActionButtons(self.services,
+                                    prefix=f'recommend-action-{kind}-{work.work_id}')
+                                controls.bind(work.work_id,work.author_id,author_name=work.author_name,
+                                    is_current=lambda g=generation: (self.active and not self.closed
+                                        and not self.busy and self._card_generation_current(g)))
+                                self._action_bindings[kind].append(controls)
+                                if kind=='superlike':
+                                    dismiss=ui.button('SuperLikeを取り下げる',on_click=lambda e,w=work.work_id,g=generation:
+                                        self.dismiss_superlike(w,generation=g)).props(
+                                        f'flat dense no-caps data-testid=recommend-dismiss-superlike-{work.work_id}')
+                                    dismiss.set_enabled(data['writable'])
+                                b=ui.button('出さない',on_click=lambda e,w=work:self.ask_hide_reason(w.work_id)).props('flat dense no-caps');b.set_enabled(data['writable'])
+                                if work.author_id:
+                                    b=ui.button('作者を出さない',on_click=lambda e,w=work:self.hide('author',w.author_id)).props('flat dense no-caps');b.set_enabled(data['writable'])
+                                    registered=work.author_id in dict(data.get('boosted',()))
+                                    b=ui.button('登録解除' if registered else '作者をもっと見る',on_click=lambda e,w=work,v=not registered:self.boost(w.author_id,w.author_name,v)).props('flat dense no-caps');b.set_enabled(data['writable'])
+                            for action in actions.default_slot.children:
+                                if isinstance(action, ui.button):
+                                    action.classes('pv-hit28')
+                if count>self.step:
+                    ui.button('畳む',on_click=lambda e,k=key:self.fold(k)).props(
+                        'flat dense no-caps data-testid=recommend-collapse')
+                if len(group.works)>count:
+                    ui.button('もっと見る',on_click=lambda e,k=key:self.more(k)).props(
+                        'outline dense no-caps data-testid=recommend-expand')
+                elif kind=='boosted' and count < self.controller.acquisition.visible_limit*3:
+                    limit=self.controller.acquisition.visible_limit
+                    next_limit=limit*2 if count<limit*2 else limit*3
+                    b=ui.button('もっと見る',on_click=lambda e,a=group.key,n=next_limit:self.more_author(a,n)).props('outline')
+                    b.set_enabled(data.get('can_acquire',False))
+                elif kind in ('certain','trend_added') and not group.exhausted:
+                    failed=data.get('errors',{}).get(kind+':'+group.key)=='fetch_failed_retry_same_page'
+                    b=ui.button('取得に失敗しました。再試行' if failed else 'もっと見る',on_click=lambda e,k=kind,t=group.key:self.next_page(k,t)).props('outline')
+                    b.set_enabled(data.get('can_acquire',False))
 
     def _viewer_hidden(self,work_id):
         # ビューアの右クリックで出さないにした。保存済みの結果を読み直して棚から外す。
@@ -877,7 +982,7 @@ class RecommendView:
         def current():
             return (not self.closed and self.active and self.epoch == epoch
                     and (card_current() if card_current is not None
-                         else generation == self._render_generation))
+                         else self._card_generation_current(generation)))
 
         def guard(action):
             def invoke():
@@ -971,8 +1076,13 @@ class RecommendView:
         self._visual_display=self._visual_shadow=None
         self._recommend_viewer.close()
         if self._author_browser is not None:self._author_browser.close()
-        if self._media is not None:self._media.close();self._media=None
+        self._cancel_shelf_prefetch(self._shelf_media)
+        for media in (set(self._shelf_media.values()) | {self._media}) - {None}:
+            media.close()
+        self._shelf_media.clear()
+        self._media = None
         self._resolved_details.clear()
-        for controls in self._action_bindings:controls.close()
+        for bindings in self._action_bindings.values():
+            for controls in bindings:controls.close()
         self._action_bindings.clear()
         self.hide_dialog.close()

@@ -176,6 +176,7 @@ class SharedImageCache:
         self._key_shared={}
         self._meta=OrderedDict()
         self._client_scopes=WeakKeyDictionary()
+        self._thumbnail_flights={}
         self._generation = object()
 
     @property

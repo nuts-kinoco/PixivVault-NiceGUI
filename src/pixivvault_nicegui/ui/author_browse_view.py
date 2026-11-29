@@ -138,32 +138,6 @@ class AuthorBrowseView:
             if task.done() and self.pending.get(author_id) is task:
                 self.pending.pop(author_id)
 
-    async def _warm_author_previews(self, pin, records, epoch):
-        from ..managed_network_stop_cdn_batch import CDN_CONCURRENCY
-        from ..pixiv_read_client import ClientClosed
-        from ..request_policy import request_scope
-
-        def current():
-            if not self._usable(epoch) or pin.closed:
-                raise ClientClosed()
-
-        def load(record):
-            try:
-                with request_scope(checkpoint=current):
-                    current()
-                    pin.get(record.work_id, 0, 'thumb')
-            except (ClientClosed, RuntimeError, ValueError):
-                pass  # The visible card can retry through its normal URL.
-
-        async def fill():
-            for record in pending:
-                if not self._usable(epoch) or pin.closed:
-                    return
-                await asyncio.to_thread(load, record)
-
-        pending = iter(records)
-        await asyncio.gather(*(fill() for _ in range(min(CDN_CONCURRENCY, len(records)))))
-
     async def show(self, author_id, name):
         if (self.closed or getattr(self.services, 'closing', False)
                 or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
@@ -220,7 +194,7 @@ class AuthorBrowseView:
                 pin.close()
                 return
             candidate, early_prefix = pin, batch
-            asyncio.create_task(self._warm_author_previews(pin, previews[:50], epoch))
+            self.gallery.prefetch_thumbnails(pin, (record.work_id for record in previews))
 
         try:
             records = await self._records(author_id, start_previews)
@@ -257,6 +231,7 @@ class AuthorBrowseView:
             if self._usable(epoch):
                 self.follow_actions.refresh()
             if candidate is not None:
+                self.gallery._stop_thumbnail_prefetch(candidate)
                 candidate.close()
             if self.pin is not previous and previous is not None:
                 previous.close()

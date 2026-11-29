@@ -90,6 +90,9 @@ class RecommendationRemoteImages:
             return image.blob
         return self._checked(work_id, self._remote.get, page_no, variant)
 
+    def can_prefetch_thumbnail(self, work_id):
+        return self._remote.can_prefetch_thumbnail(work_id)
+
     def peek(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.peek, page_no, variant)
 

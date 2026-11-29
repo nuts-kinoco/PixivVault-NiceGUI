@@ -7,6 +7,7 @@ from uuid import uuid4
 import re
 
 from .media import ImageBlob
+from .list_thumbnail_prefetch import ListThumbnailPrefetch
 
 _ID = re.compile(r"(?:novel:)?[A-Za-z0-9_-]{1,128}\Z")
 
@@ -118,6 +119,9 @@ class PinnedLibraryImages:
     def reuse_ranking_thumbnails(self, previous=None) -> None:
         self.registry.link_ranking_thumbnails(self, previous)
 
+    def prefetch_thumbnails(self, owner, work_ids, *, bookmark=False):
+        self.registry._thumbnail_prefetch.update(owner, self, work_ids, bookmark=bookmark)
+
     def close(self) -> None:
         self.registry.release_pin(self)
 
@@ -138,7 +142,11 @@ class LibraryImageRegistry:
         self._current: str | None = None
         self._closed = False
         self._max_versions = max_versions
+        self._thumbnail_prefetch = ListThumbnailPrefetch(self)
         self.publish(None, None)
+
+    def cancel_thumbnail_prefetch(self, owner):
+        self._thumbnail_prefetch.cancel(owner)
 
     def bind_shared_cache(self, shared_cache):
         """Bind existing and future pins once, after service resources initialize."""
@@ -529,7 +537,7 @@ class LibraryImageRegistry:
         return self.get_versioned(token, work_id, page_no, variant)
 
     def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str,
-                      *, verified_view=False) -> ImageBlob:
+                      *, verified_view=False, thumbnail_prefetch=False) -> ImageBlob:
         if verified_view and (token is None or variant != 'view'):
             raise ValueError('verified view snapshot required')
         if token is None:
@@ -544,11 +552,17 @@ class LibraryImageRegistry:
                 provider = version.remote
                 if not (callable(covers) and covers(work_id) and provider is not None
                         and work_id in getattr(provider, 'works', {}) and page_no == 0):
-                    raise ValueError('image not found')
+                    if not thumbnail_prefetch:
+                        raise ValueError('image not found')
+                    provider = self._provider(version, work_id, 'thumb')
                 actual_variant = 'thumb'
             else:
                 provider = self._provider(version, work_id, variant)
                 actual_variant = variant
+            if thumbnail_prefetch:
+                eligible = getattr(provider, 'can_prefetch_thumbnail', None)
+                if not callable(eligible) or not eligible(work_id):
+                    raise ValueError('no remote listing thumbnail')
             version.refs += 1  # Own the resource while a response is decoded.
         try:
             if verified_view:
@@ -626,6 +640,7 @@ class LibraryImageRegistry:
             if self._closed:
                 return
             self._closed = True
+            self._thumbnail_prefetch.close()
             for version in self._versions.values():
                 version.close()
             self._versions.clear()

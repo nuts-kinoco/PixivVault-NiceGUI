@@ -8,6 +8,7 @@ from inspect import isawaitable
 from nicegui import ui
 
 from ..models import Artwork
+from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
 from ..state import GalleryState
 from .grid_layout import MAX_COLUMNS
@@ -37,6 +38,7 @@ class GalleryView(ViewerController):
         self.cards: dict[str, GalleryCard] = {}
         self._card_artworks: dict[str, Artwork] = {}
         self._artwork_provider = services.images
+        self._thumbnail_pin = None
         self._resolved_page_counts: dict[str, int] = {}
         self.client = ui.context.client
         self.client.on_delete(self.close)
@@ -193,12 +195,33 @@ class GalleryView(ViewerController):
         self.empty.set_visibility(not cards)
         self.more_cell.set_visibility(self.state.has_more)
         self.counter.set_text(f"{self.state.shown_count} / {self.state.total_count} 件表示")
+        if self._viewer_active:
+            self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.matching_items))
+
+    def prefetch_thumbnails(self, pin, work_ids):
+        if isinstance(pin, PinnedLibraryImages):
+            if self._thumbnail_pin is not None and self._thumbnail_pin.registry is not pin.registry:
+                self._stop_thumbnail_prefetch()
+            self._thumbnail_pin = pin
+            pin.prefetch_thumbnails(self, work_ids)
+        else:
+            self._stop_thumbnail_prefetch()
+
+    def _stop_thumbnail_prefetch(self, expected=None):
+        pin = self._thumbnail_pin
+        if pin is not None and (expected is None or pin is expected):
+            pin.registry.cancel_thumbnail_prefetch(self)
+            self._thumbnail_pin = None
 
     def set_viewer_active(self, active: bool) -> None:
+        if not active:
+            self._stop_thumbnail_prefetch()
         if self.grid.set_active(active):
             if active and self.cards:
                 self.grid.retry_failed_images()
             super().set_viewer_active(active)
+            if active:
+                self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.matching_items))
 
     def search(self, value: str | None = None) -> None:
         if self.state.closed or not self._viewer_active:
@@ -233,4 +256,5 @@ class GalleryView(ViewerController):
         update_size_buttons(self.size_buttons, self.state.card_size)
 
     def close(self) -> None:
+        self._stop_thumbnail_prefetch()
         self._close_viewer_controller()

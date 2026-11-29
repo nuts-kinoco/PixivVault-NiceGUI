@@ -14,9 +14,10 @@ from PIL import Image, UnidentifiedImageError
 
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
+from .list_thumbnail_prefetch import ListThumbnailCancelled
 from .managed_network_stop_cdn_batch import CDN_CONCURRENCY
 from .pixiv_read_client import HTTPStatusRejected, read_display_image
-from .request_policy import request_checkpoint
+from .request_policy import request_checkpoint, request_send_checkpoint
 
 
 _CURRENT_GENERATION = object()
@@ -225,6 +226,12 @@ class RemoteBookmarkImages:
     def get(self, work_id: str, page_no: int = 0, variant: str = "view") -> ImageBlob:
         return self.get_with_variant(work_id, page_no, variant).blob
 
+    def can_prefetch_thumbnail(self, work_id):
+        with self._lock:
+            record = self.works.get(work_id)
+            return (not self._closed and record is not None and bool(record.thumbnail)
+                    and getattr(getattr(self.client, '_transport', None), 'cdn', None) is not None)
+
     def get_with_variant(self, work_id: str, page_no: int = 0,
                          variant: str = "view", *, verified_only=False) -> RemoteImageWithVariant:
         """Foreground and learning-prefetch requests share one in-flight read."""
@@ -234,14 +241,28 @@ class RemoteBookmarkImages:
             pages = self._verified_view_pages(record, generation) if verified_only else None
             if verified_only and pages is None:
                 raise ValueError('verified viewer pages unavailable')
-            key = (work_id, page_no, variant, generation)
-            future=self._flights.get(key)
-            owner=future is None
-            if owner:
-                future=Future();self._flights[key]=future
-        if not owner:
-            result=future.result()
-            with self._lock:self._record(work_id,page_no,variant)
+            shared_key = (self._shared_blob_key(record.remote_id, page_no, variant, record.thumbnail)
+                          if variant == 'thumb' and record.thumbnail else None)
+            if shared_key is None:
+                flights, lock = self._flights, self._lock
+                key = (work_id, page_no, variant, generation)
+            else:
+                flights, lock = self._shared_owner._thumbnail_flights, self._shared_owner._lock
+                key = (shared_key, generation)
+        while True:
+            with lock:
+                future = flights.get(key)
+                if future is None:
+                    future = flights[key] = Future()
+                    break
+            try:
+                result = future.result()
+            except ListThumbnailCancelled:
+                # An active view can take over an image cancelled before send.
+                request_send_checkpoint()
+                continue
+            with self._lock:
+                self._record(work_id, page_no, variant)
             return result
         try:
             result=self._get_uncached(work_id,page_no,variant,generation, pages)
@@ -250,11 +271,15 @@ class RemoteBookmarkImages:
                 future.set_result(result)
             return result
         except BaseException as exc:
+            with lock:
+                if flights.get(key) is future:
+                    flights.pop(key)
             future.set_exception(exc)
             raise
         finally:
-            with self._lock:
-                if self._flights.get(key) is future:self._flights.pop(key)
+            with lock:
+                if flights.get(key) is future:
+                    flights.pop(key)
 
     @staticmethod
     def _cached_variant(cached, requested):
@@ -414,6 +439,8 @@ class RemoteBookmarkImages:
                     with self._lock:
                         self._record(work_id, page_no, variant)
                     blob = verified_view_blob(data)
+        except ListThumbnailCancelled:
+            raise
         except Exception as error:
             # HTTP exception strings and Pillow messages may contain external data.
             if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
