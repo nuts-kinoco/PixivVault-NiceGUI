@@ -123,6 +123,7 @@ class _ClientActions:
 
 
 def _client_hub(services, client):
+    services = pixiv_action_services(services)
     hubs = _HUBS.setdefault(client, {})
     key = id(services)
     hub = hubs.get(key)
@@ -134,14 +135,15 @@ def _client_hub(services, client):
 
 def refresh_client_pixiv_actions(services, client=None):
     """Refresh PixivActionButtons bound to *services* immediately after preference changes."""
+    key = id(pixiv_action_services(services))
     if client is not None:
         hubs = _HUBS.get(client)
-        hub = hubs.get(id(services)) if hubs is not None else None
+        hub = hubs.get(key) if hubs is not None else None
         if hub is not None and not hub.closed:
             hub.refresh()
         return
     for hubs in tuple(_HUBS.values()):
-        hub = hubs.get(id(services))
+        hub = hubs.get(key)
         if hub is not None and not hub.closed:
             hub.refresh()
 
@@ -150,7 +152,7 @@ class PixivActionButtons:
     """Reusable viewer/card controls borrowing one app-wide coordinator."""
     def __init__(self, services, *, bookmark_button=None, follow_button=None,
                  notice=None, prefix='pixiv-action'):
-        services = getattr(services, '_pixiv_action_services', services)
+        services = pixiv_action_services(services)
         self.services = services
         self.client = ui.context.client
         self.actions = getattr(services, 'pixiv_actions', None)

@@ -10,7 +10,7 @@ from .viewer_controller import ViewerController
 
 class _ViewerServices:
     def __init__(self, services):
-        self.parent = services
+        self.parent = self._pixiv_action_services = services
         self.images = getattr(services, 'images', None)
 
     def __getattr__(self, name):
