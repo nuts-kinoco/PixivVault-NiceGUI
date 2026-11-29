@@ -34,11 +34,20 @@ def verified_original_blob(
     converted to PNG, never described as the same encoded source. No user bytes
     enter logs.
     """
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, INPUT_FORMATS, decode=False)
+
+
+def verified_remote_view_blob(data: bytes) -> ImageBlob:
+    """Decode one browser-supported remote frame before serving its original bytes."""
+    return _verified_blob(data, None, None, MAX_ORIGINAL_PIXELS, tuple(MIME_TYPES), decode=True)
+
+
+def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):
     if type(data) is not bytes or not 0 < len(data) <= MAX_ORIGINAL_BYTES:
         raise ValueError('original image exceeds bounded source size')
     converted_bytes = False
     try:
-        with Image.open(BytesIO(data), formats=INPUT_FORMATS) as image:
+        with Image.open(BytesIO(data), formats=formats) as image:
             width, height = image.size
             if (not 0 < width <= max_pixels
                     or not 0 < height <= max_pixels
@@ -60,7 +69,12 @@ def verified_original_blob(
                 media_type = MIME_TYPES.get(image.format)
                 if media_type is None:
                     raise ValueError('unsupported browser image format')
-                image.verify()
+                if decode:
+                    # verify() alone checks headers for JPEG. Decode to reject
+                    # truncated pixel data without resizing or encoding it.
+                    image.load()
+                else:
+                    image.verify()
                 browser_data = data
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise ValueError('original image could not be verified') from exc

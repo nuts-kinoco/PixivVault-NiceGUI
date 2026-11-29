@@ -138,3 +138,22 @@ async def test_author_card_write_cannot_resume_after_author_switch(wait_at):
         client.delete()
         services.pixiv_actions = None
         services.close()
+
+
+@pytest.mark.parametrize('format', ['truncated-jpeg', 'bmp'])
+def test_remote_normal_view_rejects_unsafe_image(format):
+    if format == 'truncated-jpeg':
+        raw = _jpeg()[:-2]
+    else:
+        from io import BytesIO
+        from PIL import Image
+
+        buffer = BytesIO()
+        Image.new('RGB', (20, 20)).save(buffer, 'BMP')
+        raw = buffer.getvalue()
+    pin = RemoteBookmarkImages(CountingClient(raw), (_record(),))
+    try:
+        with pytest.raises(RuntimeError, match='remote image unavailable'):
+            pin.get('800001', 0, 'view')
+    finally:
+        pin.close()
