@@ -376,6 +376,14 @@ def execute_single_get(operation, *, deadline):
         return _recover_on_fresh_connection(operation, deadline)
 
 
+class _ProcessRateStop:
+    def __init__(self):
+        self.lock = RLock()
+        self.generation = 0
+        self.stopped = False
+        self.by_cleanup = False
+
+
 class RequestRetryPolicy:
     """Read configured values once per GET; share no retry counters across calls.
 
@@ -389,12 +397,16 @@ class RequestRetryPolicy:
     typed failure escapes when the configured total HTTP tries are exhausted.
     """
     def __init__(self,settings,*,clock=time.monotonic,sleep=time.sleep,jitter=random.uniform,
-                 check_gate=None, confirm_routes=None):
+                 check_gate=None, confirm_routes=None, share_rate_stop_with=None):
         if not all(callable(x) for x in (settings,clock,sleep,jitter)):raise TypeError('retry inputs must be callable')
         self.settings=settings;self.clock=clock;self.sleep=sleep;self.jitter=jitter
-        self._status_lock=RLock();self._serial=0;self._records={};self._rate_stopped=False
-        self._rate_stopped_by_cleanup = False
-        self._rate_stop_generation = 0
+        # Native auth and service readers have separate settings and notices,
+        # but a terminal GET 429 stops both until process restart.
+        self._rate_stop = (_ProcessRateStop() if share_rate_stop_with is None
+                           else share_rate_stop_with._rate_stop)
+        self._status_lock = self._rate_stop.lock
+        self._serial = 0
+        self._records = {}
         # Optional local observation of the existing owners. Never used to admit a GET.
         self._check_gate = check_gate
         self._gate_watch_context = None
@@ -405,6 +417,26 @@ class RequestRetryPolicy:
         self._confirm_routes = confirm_routes
         self._recheck_running = False
         self._recheck_again = False
+
+    @property
+    def _rate_stopped(self):
+        return self._rate_stop.stopped
+
+    def rebind(self, settings, *, check_gate):
+        """Install the replacement store and observer without resetting request state."""
+        with self._status_lock:
+            self.settings = settings
+            self._check_gate = check_gate
+            self._route_revision += 1
+            self._observation_revision += 1
+
+    def require_rate_open(self):
+        """Apply the process stop before an authentication recovery can send."""
+        from .pixiv_read_client import HTTPStatusRejected
+
+        with self._status_lock:
+            if self._rate_stopped:
+                raise HTTPStatusRejected(429)
 
     def _replace_notice_route(self, old, new, *, completed=False):
         old_owners, new_owners = _route_owners(old), _route_owners(new)
@@ -748,15 +780,15 @@ class RequestRetryPolicy:
     def _require_rate_open(self, generation):
         from .pixiv_read_client import _PeerRateStopped
         with self._status_lock:
-            if self._rate_stopped or generation != self._rate_stop_generation:
+            if self._rate_stopped or generation != self._rate_stop.generation:
                 raise _PeerRateStopped()
 
     def _latch_rate_stop(self, *, by_cleanup):
         with self._status_lock:
             if not self._rate_stopped:
-                self._rate_stopped_by_cleanup = by_cleanup
-                self._rate_stop_generation += 1
-                self._rate_stopped = True
+                self._rate_stop.by_cleanup = by_cleanup
+                self._rate_stop.generation += 1
+                self._rate_stop.stopped = True
 
     def _call_attempt(self, operation, *, attempt, limit, generation):
         token = _SEND_ATTEMPT.set(_SendAttempt(self, attempt, limit, generation))
@@ -817,7 +849,7 @@ class RequestRetryPolicy:
 
     def _publish_peer_rate_stop(self, token, attempt, count):
         self._publish(token, 'stopped', attempt, count, status=429,
-                      stop_cause='shared_cleanup_429' if self._rate_stopped_by_cleanup else 'shared_limit')
+                      stop_cause='shared_cleanup_429' if self._rate_stop.by_cleanup else 'shared_limit')
 
     def _attempts(self, operation, deadline, token, count, rate_wait):
         from .pixiv_read_client import HTTPStatusRejected,TransportFailed,_PooledConnectionLost
@@ -827,7 +859,7 @@ class RequestRetryPolicy:
                 if self._rate_stopped:
                     self._publish_peer_rate_stop(token, attempt+1, count)
                     raise HTTPStatusRejected(429)
-                generation = self._rate_stop_generation
+                generation = self._rate_stop.generation
                 self._publish(token,'requesting',attempt+1,count)
             try:
                 result = self._call_attempt(operation, attempt=attempt+1, limit=count, generation=generation)
@@ -841,7 +873,7 @@ class RequestRetryPolicy:
                     if self._rate_stopped:
                         self._publish_peer_rate_stop(token, attempt+2, count)
                         raise HTTPStatusRejected(429)
-                    generation = self._rate_stop_generation
+                    generation = self._rate_stop.generation
                     self._publish(token,'requesting',attempt+2,count)
                 try:
                     result = self._call_attempt(

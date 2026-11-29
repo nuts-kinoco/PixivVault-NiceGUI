@@ -68,7 +68,7 @@ class NativeProfileActivation:
                     ('ugoira', values.get('ugoira_root')))), deadline=deadline)
         return values
 
-    def _replace(self, snapshot, values):
+    def _replace(self, snapshot, values, previous):
         from .bootstrap import register_pages
         binding = self.binding
         # Launch options stay fixed. All profile-derived options are supplied
@@ -84,7 +84,8 @@ class NativeProfileActivation:
             old_snapshot = binding.launch_snapshot
             binding.launch_snapshot = snapshot
             try:
-                replacement = register_pages(**dict(options, _runtime_startups=startups))
+                options.update(_runtime_startups=startups, _previous_services=previous)
+                replacement = register_pages(**options)
             except BaseException:
                 binding.launch_snapshot = old_snapshot
                 raise
@@ -166,7 +167,7 @@ class NativeProfileActivation:
             if not previous.closed:
                 await asyncio.to_thread(previous.close)
             binding.reset_profile_reader()
-            replacement, startups = await asyncio.to_thread(self._replace, snapshot, values)
+            replacement, startups = await asyncio.to_thread(self._replace, snapshot, values, previous)
             tray = previous.tray
             if tray is not None:
                 tray.rebind(replacement)

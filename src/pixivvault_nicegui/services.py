@@ -143,7 +143,8 @@ class ApplicationServices:
                  external_vault_transport=None, external_vault_crypto=None, desktop=None, notification_backend=None,
                  following_sync_root=None, pixiv_actions_mode='readonly',
                  managed_network_stop_scope=None, shared_network_stop_scope=None, legacy_copy_root=None,
-                 scheduler_wait_for_auth=False, startup_stop_deadline=None) -> None:
+                 scheduler_wait_for_auth=False, startup_stop_deadline=None,
+                 _previous_services=None, _auth_retry_policy=None) -> None:
         failed_queue_source_db = failed_queue_readonly_db
         if (type(pixiv_actions_mode) is not str or
                 pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -863,7 +864,8 @@ class ApplicationServices:
                     max_bytes=int(self.preferences.get_setting('pixiv_shared_image_cache_size_mb','1024'))*1024**2,
                     disk=disk)
                 self.images.bind_shared_cache(self.shared_image_cache)
-            self._configure_request_preferences()
+            self._configure_request_preferences(previous=_previous_services,
+                                                auth_retry_policy=_auth_retry_policy)
             # The legacy Cookie CLI remains GET-only. Normal native startup
             # follows pixiv_actions_enabled without replacing an existing owner
             # that may hold pending/indeterminate operations.
@@ -1254,18 +1256,33 @@ class ApplicationServices:
             from .extension_bridge import PortInUse
             self.extension_bridge_status = 'in_use' if isinstance(error, PortInUse) else 'unavailable'
 
-    def _configure_request_preferences(self):
+    def _configure_request_preferences(self, *, previous=None, auth_retry_policy=None):
         from .request_policy import RequestAdmission, RequestRetryPolicy, check_request_notice_gates
         from .preferences import RequestPreferences
-        admission = RequestAdmission(lambda: float(self.preferences.get_setting('download_interval', '0.6'))
-                                     if self.preferences is not None else 0.6)
-        self._request_admission = admission
+
         scope = self.managed_network_stop
-        self._request_retry = RequestRetryPolicy(
-            lambda: RequestPreferences.from_store(self.preferences)
-            if self.preferences is not None else RequestPreferences(0.6, 3, 5.0),
-            check_gate=(lambda: check_request_notice_gates(scope)) if scope is not None else None,
-        )
+
+        def interval():
+            prefs = self.preferences
+            return float(prefs.get_setting('download_interval', '0.6')) if prefs is not None else 0.6
+
+        def settings():
+            return (RequestPreferences.from_store(self.preferences) if self.preferences is not None
+                    else RequestPreferences(0.6, 3, 5.0))
+
+        check_gate = (lambda: check_request_notice_gates(scope)) if scope is not None else None
+        if previous is None:
+            admission = RequestAdmission(interval)
+            self._request_retry = RequestRetryPolicy(
+                settings, check_gate=check_gate, share_rate_stop_with=auth_retry_policy)
+        else:
+            # Profile activation has drained and closed the previous services.
+            # Keep retry history, STOP and request spacing under their existing locks.
+            admission = previous._request_admission
+            admission.interval = interval
+            self._request_retry = previous._request_retry
+            self._request_retry.rebind(settings, check_gate=check_gate)
+        self._request_admission = admission
         readers = (self.live_client, getattr(self.novel_fixture_source, '_reader', None),
                    getattr(self.ugoira_source, 'reader', None))
         for reader in readers:
@@ -4779,7 +4796,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                  following_sync_root=None, pixiv_actions_mode=None,
                  managed_network_stop_scope=None, shared_network_stop_scope=None,
                  legacy_copy_root=None, scheduler_wait_for_auth=False,
-                 startup_stop_deadline=None) -> ApplicationServices:
+                 startup_stop_deadline=None, _previous_services=None,
+                 _auth_retry_policy=None) -> ApplicationServices:
     """Return resources scoped to the ASGI app; no-argument access is legacy."""
     global _services
     with _lock:
@@ -4805,7 +4823,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     managed_network_stop_scope=managed_network_stop_scope,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
-                    startup_stop_deadline=startup_stop_deadline)
+                    startup_stop_deadline=startup_stop_deadline,
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
             services = _services
         else:
             services = getattr(app.state, _APP_KEY, None)
@@ -4830,7 +4849,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     managed_network_stop_scope=managed_network_stop_scope,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
-                    startup_stop_deadline=startup_stop_deadline)
+                    startup_stop_deadline=startup_stop_deadline,
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
                 setattr(app.state, _APP_KEY, services)
         if services.closing:
             raise RuntimeError("application services are closed")

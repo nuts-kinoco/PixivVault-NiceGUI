@@ -532,7 +532,7 @@ def register_pages(learning_sandbox: Path | None = None,
                    similarity_index_root=None, similarity_model_file=None,
                    similarity_provider='auto', similarity_auto=False, extension_bridge_auto=False,
                    startup_tab=None, startup_automation=None, legacy_copy_root=None, startup_stop_deadline=None,
-                   _runtime_startups=None):
+                   _runtime_startups=None, _previous_services=None):
     """NiceGUIのHTTPルートを登録する。呼ぶだけではサーバーを起動しない。"""
     options = locals().copy()
     global _registered
@@ -742,7 +742,8 @@ def register_pages(learning_sandbox: Path | None = None,
             following_sync_root=following_sync_root, pixiv_actions_mode=pixiv_actions_mode,
             managed_network_stop_scope=managed_network_stop_scope,
             shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
-            startup_stop_deadline=startup_stop_deadline,
+            startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
+            _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
             scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
         if novel_download_root is not None and novel_source is not None:

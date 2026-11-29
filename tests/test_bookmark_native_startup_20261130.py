@@ -88,12 +88,12 @@ def pre_version_off(path):
         db.close()
 
 
-def test_old_and_new_off_survive_reopening(tmp_path):
+def test_old_off_migrates_once_and_new_off_survives(tmp_path):
     path = tmp_path / 'preferences.sqlite3'
     pre_version_off(path)
     store = PreferencesStore(path)
     try:
-        assert store.get_setting('pixiv_actions_enabled') == '0'
+        assert store.get_setting('pixiv_actions_enabled') == '1'
         assert store.get_setting('extension_bridge_enabled') == '0'
         store.set_setting('pixiv_actions_enabled', '0')
         revision = store.snapshot().revision
@@ -107,8 +107,8 @@ def test_old_and_new_off_survive_reopening(tmp_path):
         store.close()
 
 
-@pytest.mark.parametrize('save_new_choice', [None, '1'])
-def test_opening_unversioned_settings_does_not_delete_saved_choice(tmp_path, save_new_choice):
+@pytest.mark.parametrize('save_new_choice', [False, True])
+def test_failed_migration_opens_and_never_overrides_new_choice(tmp_path, caplog, save_new_choice):
     path = tmp_path / 'preferences.sqlite3'
     pre_version_off(path)
     db = sqlite3.connect(path)
@@ -120,8 +120,9 @@ def test_opening_unversioned_settings_does_not_delete_saved_choice(tmp_path, sav
     store = PreferencesStore(path)
     try:
         assert store.get_setting('pixiv_actions_enabled') == '0'
-        if save_new_choice is not None:
-            store.set_setting('pixiv_actions_enabled', save_new_choice)
+        assert 'pixiv_actions_preference_migration_deferred' in caplog.text
+        if save_new_choice:
+            store.set_setting('pixiv_actions_enabled', '0')
     finally:
         store.close()
     db = sqlite3.connect(path)
@@ -131,7 +132,7 @@ def test_opening_unversioned_settings_does_not_delete_saved_choice(tmp_path, sav
         db.close()
     store = PreferencesStore(path)
     try:
-        assert store.get_setting('pixiv_actions_enabled') == (save_new_choice or '0')
+        assert store.get_setting('pixiv_actions_enabled') == ('0' if save_new_choice else '1')
     finally:
         store.close()
 
@@ -391,11 +392,7 @@ def test_native_profile_cold_actions(tmp_path, monkeypatch, failure, message, po
 
     scope, roots = _profile(tmp_path, profile.name, _cookie(tmp_path), save, prepare=True)
     bind_new_native_storage(scope, save)
-    store = PreferencesStore(roots['preferences_root'] / 'preferences.sqlite3')
-    try:
-        store.set_setting('extension_bridge_enabled', '0')
-    finally:
-        store.close()
+    pre_version_off(roots['preferences_root'] / 'preferences.sqlite3')
     if failure == 'stopped':
         generated_shared_scope(tmp_path).gate.trip(429)
     monkeypatch.setattr(native_startup, 'register_profile_recovery',

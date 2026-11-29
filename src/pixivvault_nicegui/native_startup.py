@@ -754,6 +754,7 @@ class NativeProfileBinding:
 
         reader = None
         try:
+            self.auth_retry_policy.require_rate_open()
             with request_gate_preflight(self.auth_retry_policy, self._notice_admission_gates()):
                 with self._reader_lock:
                     if self._closed or stopped.is_set():
