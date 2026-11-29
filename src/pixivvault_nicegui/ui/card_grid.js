@@ -3,8 +3,7 @@ const CardThumbnail = {
     <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
          :aria-busy="loading ? 'true' : undefined">
       <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
-           :fetchpriority="first ? 'high' : undefined" decoding="async"
-           @load="settle(false)" @error="settle(true)" />
+           :fetchpriority="first ? 'high' : undefined" decoding="async" />
       <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
            data-testid="thumbnail-loading">
         <span class="pv-image-ring" aria-hidden="true"></span>
@@ -35,7 +34,7 @@ const CardThumbnail = {
       this.updateLoading();
     }, visible => {
       this.loading = visible && Boolean(this.$refs.image && !this.$refs.image.complete);
-    });
+    }, this.settle);
   },
   beforeUnmount() {
     this.tracking?.dispose();
@@ -109,7 +108,8 @@ export default {
     return {observeThumbnail: (...args) => this.observeThumbnail(...args)};
   },
   template: `
-    <div ref="grid" :data-render-epoch="render_epoch">
+    <div ref="grid" :data-render-epoch="render_epoch"
+         @load.capture="thumbnailSettled($event, false)" @error.capture="thumbnailSettled($event, true)">
       <Teleport v-if="progress_slot" defer :to="'#' + progress_slot">
         <thumbnail-progress ref="progress" />
       </Teleport>
@@ -299,7 +299,10 @@ export default {
     clearTimeout(this.feedbackTimer);
   },
   methods: {
-    observeThumbnail(element, onNear, reveal) {
+    thumbnailSettled(event, failed) {
+      this.thumbnails?.get(event.target.parentElement)?.settle(failed);
+    },
+    observeThumbnail(element, onNear, reveal, settle) {
       if (!this.thumbnailObserver) {
         this.thumbnails = new Map();
         this.nearbyThumbnails = new Set();
@@ -328,7 +331,7 @@ export default {
           }
         }, options);
       }
-      const thumbnail = {near: false, state: null, started: 0, loading: false, onNear, reveal};
+      const thumbnail = {near: false, state: null, started: 0, loading: false, onNear, reveal, settle};
       this.thumbnails.set(element, thumbnail);
       this.thumbnailObserver.observe(element);
       return {
