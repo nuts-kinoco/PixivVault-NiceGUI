@@ -15,6 +15,7 @@ import threading
 from urllib.parse import urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     remaining, normalize_data)
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError, _observe_get_stop
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
 INVALID='https://pixshaft.com/v1/account/nana7mi/invalid'
@@ -242,7 +243,6 @@ class ShaftTransport:
             ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
             ManagedNetworkStopped, STOP_STATUSES,
         )
-        from .pixiv_read_client import HTTPStatusRejected, PixivReadError
         self._check_session()
         route=url.split('?',1)[0]
         direct_pixiv=route in (*APP_READ_ROUTES,OAUTH)
@@ -277,10 +277,21 @@ class ShaftTransport:
         unverified_reply=False
 
         def observe_status(status, *, complete=True):
-            nonlocal status_seen, status_complete
+            nonlocal status_seen, status_complete, unverified_reply
+            if status is None:
+                # Some response bytes arrived, but no status was parsed.
+                unverified_reply = status_seen is None
+                return
             if type(status) is int and 100<=status<=599:
+                first_observation = status != status_seen
                 status_seen=status
                 status_complete=complete
+                # An account-scoped 429 needs its body to distinguish quota
+                # from a shared challenge. Keep the existing result policy.
+                if (first_observation and direct_pixiv and method == 'GET'
+                        and status in STOP_STATUSES
+                        and not (status == 429 and self.borrowed_429_scope == 'account')):
+                    _observe_get_stop(status)
 
         def observe_send():
             nonlocal send_attempted
@@ -385,7 +396,7 @@ class ShaftTransport:
                 response=self.request(method,url,headers=headers,body=body,timeout=10)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
             return response
-        except VaultError:raise
+        except (VaultError, HTTPStatusRejected):raise
         except Exception:raise VaultError('transport-failed') from None
     def _signed(self,url,payload,secret,*,reserve=None):
         body=canonical(payload)
@@ -732,10 +743,14 @@ class UrlopenVaultRequest:
             if parsed.query:path+='?'+parsed.query
             if observe_send is not None:observe_send()
             connection.request(method,path,body=body,headers=headers)
-            response=connection.getresponse()
-            # This is the earliest reliable HTTP status observation. The
-            # response body may be HTML, oversized, empty or unreadable; a
-            # subsequent cleanup failure must not hide 401/403/429.
+            try:
+                response=connection.getresponse()
+            except Exception:
+                if method == 'GET' and owner.response_started and observe_status is not None:
+                    observe_status(None, complete=False)
+                raise
+            # GET already observed its status line. POST keeps its existing
+            # observation point after headers and before body or cleanup I/O.
             if observe_status is not None:observe_status(response.status)
             if method == 'GET' and not 200 <= response.status <= 599:
                 raise VaultError('pixiv-outcome-uncertain')
@@ -745,7 +760,7 @@ class UrlopenVaultRequest:
             if type(decoded) is not dict:raise VaultError('invalid-response')
             return VaultResponse(response.status,decoded,dict(response.getheaders()))
         except SocketFenceError:raise VaultError('stale-session') from None
-        except VaultError:raise
+        except (VaultError, HTTPStatusRejected):raise
         except Exception:
             # Invalidation may shut down the registered socket while
             # getresponse() is pending. Preserve the stale-session signal
