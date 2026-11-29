@@ -48,7 +48,7 @@ def test_reconfirm_uses_real_shared_intent_lifecycle(tmp_path, monkeypatch, phas
         opened, removed = Path.open, Path.unlink
 
         def open_marker(path, mode='r', *args, **kwargs):
-            if path == marker and mode == 'xb':
+            if path == marker and mode.startswith('x'):
                 raise OSError(errno.ENOSPC, 'synthetic full destination')
             return opened(path, mode, *args, **kwargs)
 
@@ -266,7 +266,7 @@ def test_native_draft_reconfirmation_uses_the_draft_route(tmp_path, monkeypatch,
     opener = Path.open
 
     def reject_intent(path, mode='r', *args, **kwargs):
-        if path == shared.gate.inflight_path and mode == 'xb':
+        if path == shared.gate.inflight_path and mode.startswith('x'):
             raise OSError(errno.ENOSPC, 'synthetic intent refusal')
         return opener(path, mode, *args, **kwargs)
 

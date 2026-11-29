@@ -1,12 +1,13 @@
-"""Owned HTTPS resources shared by the bounded GET and opt-in POST clients.
+"""HTTPS response parsing and socket ownership shared by Pixiv transports.
 
-This module performs no URL admission, Cookie handling, HTTP status decisions,
-or retries. Each caller grants a prepared request an absolute deadline.
-An idle connection keeps its original socket fence until disposal.
+The response parser reports STOP evidence before headers or, when needed,
+when the body supplies the classification. The bounded HTTPS pool keeps its
+original socket fence until disposal.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from functools import lru_cache
 import http.client
 import io
@@ -21,10 +22,19 @@ from urllib.request import HTTPSHandler
 from .vault_socket_fence import SocketFence, SocketFenceError
 
 
+STOP_STATUSES = frozenset({401, 403, 429})
+_HTTP_STOP_OBSERVER = ContextVar('pixivvault_http_stop_observer', default=None)
+
 _context_lock = RLock()
 _trust_clock = time.monotonic
 _TRUST_REFRESH_SECONDS = 300
 _IDLE_SECONDS = 30
+
+
+def status_line_unverified(owner):
+    """Response bytes arrived without a complete, usable status line."""
+    return (getattr(owner, 'response_started', False)
+            and not getattr(owner, 'status_line_complete', False))
 
 
 def _trust_epoch():
@@ -44,6 +54,7 @@ class HTTPSOwner:
         self.timeout, self.deadline = timeout, deadline
         self.host, self.port = host, port
         self._http_status_observer = None
+        self.status_line_status = None
         self._before_send = None
         self.keep_alive = False
         self.reused_dispatch = False
@@ -201,10 +212,13 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
     so waiting for getcode() silently loses a received 401/403/429.
     """
 
-    def __init__(self, sock, *args, owner, **kwargs):
+    def __init__(self, sock, *args, owner, pixiv_stop=True, deferred_stop=None, **kwargs):
         super().__init__(sock, *args, **kwargs)
         self._read_socket = sock
         self._status_owner = owner
+        self._pixiv_stop = pixiv_stop
+        self._deferred_stop = deferred_stop
+        self._pending_stop = None
 
     def read1(self, size=-1):
         # The response file can still own the socket after http.client or
@@ -216,7 +230,8 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
 
     def _read_status(self):
         owner = self._status_owner
-        if self._method == "GET" and not owner.response_started:
+        owner.status_line_complete = False
+        if not owner.response_started:
             # A single buffered read distinguishes empty EOF/reset from a
             # partial status line whose later recv may fail.
             if not self.fp.peek(1):
@@ -230,24 +245,58 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         finally:
             self.fp = stream
         complete = line.endswith(b'\n') and version in ('HTTP/1.0', 'HTTP/1.1')
-        observer = owner._http_status_observer
-        if (callable(observer) and 100 <= status <= 599 and version.startswith('HTTP/1.')):
-            observer(status, complete=complete)
+        owner.status_line_complete = complete and 200 <= status <= 599
+        if 100 <= status <= 599 and version.startswith('HTTP/1.'):
+            owner.status_line_status = status
+            try:
+                if self._pixiv_stop and status in STOP_STATUSES:
+                    deferred = status == self._deferred_stop
+                    if deferred:
+                        self._pending_stop = status
+                    self._observe_stop(status, deferred=deferred)
+            finally:
+                # The caller still needs the status to translate I/O errors
+                # if persisting it interrupted the parser.
+                observer = owner._http_status_observer
+                if observer is not None:
+                    observer(status, complete=complete)
         if not complete:
             raise http.client.BadStatusLine('invalid or incomplete HTTPS status line')
         return version, status, reason
 
+    @staticmethod
+    def _observe_stop(status, *, deferred=False):
+        observer = _HTTP_STOP_OBSERVER.get()
+        if observer is not None:
+            observer(status, deferred=deferred)
 
-class OwnedHTTPSConnection(http.client.HTTPSConnection):
+    def resolve_stop_body(self, body, is_challenge):
+        if self._pending_stop is not None and is_challenge(body):
+            self._observe_stop(self._pending_stop)
+
+
+class ObservedHTTPSConnection(http.client.HTTPSConnection):
+    """Every product HTTP client uses the same response type before parsing."""
+
+    def __init__(self, host, *args, owner, track_response=None,
+                 pixiv_stop=True, deferred_stop=None, **kwargs):
+        super().__init__(host, *args, **kwargs)
+
+        def response_factory(*response_args, **options):
+            response = _EarlyObservedHTTPResponse(
+                *response_args, owner=owner, pixiv_stop=pixiv_stop,
+                deferred_stop=deferred_stop, **options)
+            # Register owned responses before begin() can block on headers.
+            return track_response(response) if track_response is not None else response
+
+        self.response_class = response_factory
+
+
+class OwnedHTTPSConnection(ObservedHTTPSConnection):
     def __init__(self, host, *, owner, **kwargs):
-        super().__init__(host, **kwargs)
+        super().__init__(host, owner=owner, track_response=owner.response, **kwargs)
         self.owner = owner
         owner.connections.append(self)
-        def response_factory(*args, **options):
-            # Register before begin() can block on a drip-fed HTTP header.
-            return owner.response(_EarlyObservedHTTPResponse(
-                *args, owner=owner, **options))
-        self.response_class = response_factory
 
     def connect(self):
         owner = self.owner

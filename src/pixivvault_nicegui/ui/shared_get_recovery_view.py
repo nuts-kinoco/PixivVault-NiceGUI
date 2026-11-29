@@ -14,6 +14,10 @@ UNCERTAIN_MESSAGE = ('前の取得の結果が不確かなため、新しい取�
                      '画面上部の「取得停止の確認・回復」を開き、回復手順を確認してください。')
 
 
+
+_UNCLASSIFIED_MESSAGE = '前の通信が停止に該当する応答を受けたか、記録からは確かめられません。時間を置いてから再試行してください。'
+
+
 def shared_get_scope(services):
     scope = getattr(services, 'managed_network_stop', None)
     scope = getattr(scope, 'shared_owner', scope)
@@ -52,6 +56,7 @@ class SharedGetRecoveryView:
                 ui.label('前の送信結果は回復後も不明です。他のPixivVaultで取得が動いていないことを確認してください。'
                          '回復は送信中の記録を退避するだけで、記録済みのHTTP 401・403・429によるSTOPは解除しません。'
                          '今回の429の設定待機・再試行や、試行上限による起動中の停止も、この操作では解除しません。'
+                         '直前の取得が拒否・制限されていた場合は、時間を置いてから再試行してください。'
                          '自動再送は行いません。回復後に元の画面で取得をやり直してください。').classes('pv-subtitle')
                 self.acknowledge = ui.checkbox('他の取得処理が動いていないことと、前の結果が不明なままであることを確認しました',
                     on_change=lambda _: self.sync()).props('dense data-testid=shared-get-recovery-ack').classes('pv-hit28')
@@ -92,7 +97,9 @@ class SharedGetRecoveryView:
         revision = None
         try:
             plan = await asyncio.to_thread(self.scope.preview_uncertain_get_recovery)
-            message = UNCERTAIN_MESSAGE if plan is not None else ''
+            message = ''
+            if plan is not None:
+                message = _UNCLASSIFIED_MESSAGE if plan.deferred_status else UNCERTAIN_MESSAGE
         except ManagedNetworkGateBusy:
             return  # A running GET is not evidence of an abandoned intent.
         except Exception as error:
@@ -157,7 +164,9 @@ class SharedGetRecoveryView:
         self.sync()
         try:
             plan = await asyncio.to_thread(self.scope.preview_uncertain_get_recovery)
-            message = UNCERTAIN_MESSAGE if plan is not None else '中断された取得の記録はありません。回復操作は不要です。'
+            message = '中断された取得の記録はありません。回復操作は不要です。'
+            if plan is not None:
+                message = _UNCLASSIFIED_MESSAGE if plan.deferred_status else UNCERTAIN_MESSAGE
         except Exception as error:
             plan, message = None, self.failure_message(error)
         self.busy = False

@@ -78,3 +78,23 @@ def test_candidate_network_routes():
     review = json.loads((root / 'tools' / 'p6_network_review.json').read_text(encoding='utf-8'))
     issues = p6_network.check(p6_network.inventory(root / 'src'), review)
     assert not issues, '\n'.join(issues)
+
+
+def test_network_inventory_rejects_https_bypasses(tmp_path):
+    (tmp_path / 'new_route.py').write_text(
+        'from http.client import HTTPSConnection as Connection\n'
+        'def send(host):\n'
+        '    conn = Connection(host)\n'
+        '    conn.response_class = lambda sock: None\n'
+        '    return conn.getresponse()\n'
+    )
+    issues = p6_network.check_observed_https(p6_network.inventory(tmp_path))
+    assert any('HTTPSConnection' in issue for issue in issues)
+    assert any('response_class' in issue for issue in issues)
+    assert any('getresponse' in issue for issue in issues)
+
+
+def test_product_https_uses_one_response_parser():
+    root = Path(__file__).resolve().parents[1]
+    sites = p6_network.inventory(root / 'src')
+    assert not p6_network.check_observed_https(sites)

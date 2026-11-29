@@ -464,18 +464,21 @@ def test_other_profile_stop_is_transferred_after_shared_recovery(recovery, tmp_p
         assert sends == [HOME, IDENTITY]
 
 
-@pytest.mark.parametrize(('known', 'interim'), [(True, False), (False, False), (False, True)])
-def test_failed_confirmation_intent_outcome_and_explicit_retry(recovery, known, interim):
+@pytest.mark.parametrize(('unverified', 'interim'), [(False, False), (True, False), (True, True)])
+def test_failed_confirmation_intent_outcome_and_explicit_retry(recovery, unverified, interim):
     from pixivvault_nicegui.pixiv_read_client import ReadDeadlineExceeded
 
     binding, local, shared, saved, chosen, sends, responses, _ = recovery
     shared.gate.trip(401)
     failure = HTTPStatusRejected(103) if interim else ReadDeadlineExceeded()
-    failure.get_outcome_known = known
+    if unverified and not interim:
+        failure.stop_status_unverified = True
     responses[HOME] = failure
-    assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
-    assert shared.gate.inflight_path.exists() is (not known)
-    if not known:
+    result = asyncio.run(binding.check_selected_authentication(chosen))
+    assert not result.ok
+    assert shared.gate.inflight_path.exists() is unverified
+    if unverified:
+        assert result.code == 'uncertain'
         assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
         from nicegui import Client
         from nicegui.page import page as Page
@@ -620,37 +623,43 @@ def test_same_path_recovery_with_other_account_requires_restart(recovery):
     assert binding.cookie_replaced_since_launch()
 
 
-@pytest.mark.parametrize(('sent', 'response_status', 'known'), [
-    (False, None, True), (True, None, False), (True, 100, False), (True, 200, True),
+@pytest.mark.parametrize(('response_started', 'response_status', 'complete', 'unverified'), [
+    (False, None, True, False),
+    (True, None, False, True),
+    (True, 100, True, True),
+    (True, 200, False, True),
+    (True, 200, True, False),
 ])
-def test_owned_transport_classifies_failed_get_without_socket(recovery, monkeypatch, sent, response_status, known):
+def test_owned_transport_classifies_failed_get_without_socket(
+        recovery, monkeypatch, response_started, response_status, complete, unverified):
     from contextlib import nullcontext
     from urllib.request import Request
     from pixivvault_nicegui import pixiv_read_client as client
 
     _, _, shared, _, _, _, _, _ = recovery
     wire = client._OwnedReadTransport()
-    owner = SimpleNamespace(send_started=sent, connections=[], remaining=lambda: 1.0, deadline=time.monotonic() + 2)
+    owner = SimpleNamespace(send_started=True, response_started=response_started,
+                            connections=[], remaining=lambda: 1.0, deadline=time.monotonic() + 2)
     monkeypatch.setattr(wire, 'session', lambda **_: nullcontext(owner))
 
     def fail(*_, observe_status, **__):
         if response_status is not None:
-            observe_status(response_status)
+            observe_status(response_status, complete=complete)
         raise TimeoutError('synthetic read failure')
 
     monkeypatch.setattr(client, '_read_response', fail)
     try:
         with pytest.raises(client.ReadDeadlineExceeded) as rejected, shared.gate.request():
             wire(Request(HOME), 1.0, 100, time.monotonic() + 2)
-        assert rejected.value.get_outcome_known is known
-        assert shared.gate.inflight_path.exists() is (not known)
+        assert getattr(rejected.value, 'stop_status_unverified', False) is unverified
+        assert shared.gate.inflight_path.exists() is unverified
     finally:
         wire.close()
 
 
 @pytest.mark.parametrize('configured', [False, True])
-@pytest.mark.parametrize('known', [False, True])
-def test_ordinary_retry_uses_the_same_outcome_classification(recovery, configured, known):
+@pytest.mark.parametrize('unverified', [True, False])
+def test_ordinary_retry_uses_the_same_outcome_classification(recovery, configured, unverified):
     from pixivvault_nicegui.pixiv_read_client import _PooledConnectionLost
     from pixivvault_nicegui.request_policy import RequestRetryPolicy
     from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
@@ -662,7 +671,8 @@ def test_ordinary_retry_uses_the_same_outcome_classification(recovery, configure
         calls.append(request.full_url)
         if len(calls) == 1:
             error = _PooledConnectionLost()
-            error.get_outcome_known = known
+            if unverified:
+                error.stop_status_unverified = True
             raise error
         return success(request, *args)
 
@@ -670,7 +680,7 @@ def test_ordinary_retry_uses_the_same_outcome_classification(recovery, configure
         if configured:
             reader.set_retry_policy(RequestRetryPolicy(lambda: SimpleNamespace(
                 retry_limit=3, rate_limit_wait_seconds=3.0)))
-        if known:
+        if not unverified:
             assert reader.require_identity() == '55'
             assert calls == [HOME, HOME, IDENTITY]
             assert not shared.gate.inflight_path.exists()
@@ -701,8 +711,9 @@ def test_failed_terminal_commit_cannot_be_acknowledged_as_no_response(recovery, 
 
     assert local.gate.snapshot().status_code == (401 if local_fails else status)
     assert shared.gate.inflight_path.exists()
-    with pytest.raises(ManagedNetworkGateStorageError):
+    with pytest.raises(ManagedNetworkStopped) as stopped:
         shared.preview_uncertain_get_recovery()
+    assert stopped.value.status_code == status
     del responses[HOME]
     assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
     assert sends == [HOME]
@@ -720,10 +731,83 @@ def test_failed_shared_trip_leaves_pending_record_before_open_shared_owner(recov
         assert not asyncio.run(binding.check_authentication(saved)).ok
     assert local.gate.snapshot().status_code == 401
     with pytest.raises(ManagedNetworkGateStorageError):
-        shared.preview_uncertain_get_recovery()
-    with pytest.raises(ManagedNetworkGateStorageError):
         shared.require_allowed()
+    plan = shared.preview_uncertain_get_recovery()
+    assert plan.stop_status == 401
+    shared.recover_uncertain_get(plan, confirmed=True)
+    assert shared.gate.snapshot().status_code == 401
+    assert not shared.gate.inflight_path.exists()
+    with pytest.raises(ManagedNetworkStopped) as stopped:
+        shared.require_allowed()
+    assert stopped.value.status_code == 401
     assert sends == [HOME]
+
+
+@pytest.mark.parametrize('status', [401, 403, 429])
+def test_failed_shared_only_stop_commit_still_fences_new_owner(recovery, monkeypatch, status):
+    _, _, shared, saved, _, sends, responses, transport = recovery
+    responses[HOME] = HTTPStatusRejected(status)
+
+    def fail(_):
+        raise ManagedNetworkGateStorageError('synthetic shared STOP write failure')
+
+    with shared.create_reader(saved, transport=transport) as reader:
+        with monkeypatch.context() as fault:
+            fault.setattr(shared.gate, '_trip_locked', fail)
+            with pytest.raises(ManagedNetworkGateStorageError):
+                reader.require_identity()
+        reopened = type(shared)(shared.root)
+        with pytest.raises(ManagedNetworkGateStorageError):
+            reopened.require_allowed()
+        assert sends == [HOME]
+        if status == 401:
+            plan = reopened.preview_uncertain_get_recovery()
+            assert plan.stop_status == 401
+            reopened.recover_uncertain_get(plan, confirmed=True)
+            assert reopened.gate.snapshot().status_code == 401
+            assert not reopened.gate.inflight_path.exists()
+        else:
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                reopened.preview_uncertain_get_recovery()
+            assert stopped.value.status_code == status
+            assert reopened.gate.inflight_path.exists()
+        assert sends == [HOME]
+
+
+@pytest.mark.parametrize('failure', ['deadline', 'closed', 'destination'])
+def test_ordinary_owned_get_failure_leaves_no_shared_intent(recovery, monkeypatch, failure):
+    from contextlib import nullcontext
+    from urllib.request import Request
+    from pixivvault_nicegui import pixiv_read_client as reads
+
+    _, _, shared, saved, _, sends, _, success = recovery
+    wire = reads._OwnedReadTransport()
+    owner = SimpleNamespace(send_started=True, connections=[], remaining=lambda: 1.0, deadline=time.monotonic() + 2)
+    monkeypatch.setattr(wire, 'session', lambda **_: nullcontext(owner))
+    entered = []
+
+    def no_response(*_, **__):
+        entered.append(True)
+        if failure == 'closed':
+            wire.close()
+        raise TimeoutError('synthetic read failure after send')
+
+    monkeypatch.setattr(reads, '_read_response', no_response)
+    error, url = {
+        'deadline': (reads.ReadDeadlineExceeded, HOME),
+        'closed': (reads.ClientClosed, HOME),
+        'destination': (reads.DestinationRejected, 'http://www.pixiv.net/'),
+    }[failure]
+    try:
+        with pytest.raises(error), shared.gate.request():
+            wire(Request(url), 1.0, 100, time.monotonic() + 2)
+        assert entered == ([] if failure == 'destination' else [True])
+        assert not shared.gate.inflight_path.exists()
+        with shared.create_reader(saved, transport=success) as reader:
+            assert reader.require_identity() == '55'
+        assert sends == [HOME, IDENTITY]
+    finally:
+        wire.close()
 
 
 def test_shared_clear_readback_failure_keeps_restart_guidance(recovery, monkeypatch):
@@ -768,12 +852,16 @@ def test_http_status_requires_a_complete_line(line, complete):
 
 
 def test_failed_401_teardown_preserves_unknown_intent(recovery):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateBusy
+
     binding, local, shared, saved, chosen, sends, responses, _ = recovery
     rejection = HTTPStatusRejected(401)
     rejection.gate_cleanup_errors = (ManagedNetworkGateStorageError('synthetic teardown failure'),)
     responses[HOME] = rejection
     assert not asyncio.run(binding.check_authentication(saved)).ok
     assert shared.gate.inflight_path.exists()
+    with pytest.raises(ManagedNetworkGateBusy):
+        shared.preview_uncertain_get_recovery()
     assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
     assert sends == [HOME]
     assert local.gate.snapshot().status_code == 401

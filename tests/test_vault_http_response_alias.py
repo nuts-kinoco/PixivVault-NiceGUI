@@ -1,11 +1,11 @@
 """Response ownership regressions using synthetic socket, TLS and HTTP aliases."""
 import errno
-import http.client
 import socket
 import ssl
 
 import pytest
 
+from pixivvault_nicegui import owned_https
 from pixivvault_nicegui.external_vault_transport import ACCOUNT, UrlopenVaultRequest, VaultError
 from pixivvault_nicegui.vault_socket_fence import SocketFence, SocketFenceError
 
@@ -65,7 +65,7 @@ def test_oversized_response_fp_alias_closes_before_fence_unregister(monkeypatch,
     monkeypatch.setattr(socket,'getaddrinfo',lookup)
     monkeypatch.setattr(socket,'socket',make_socket)
     monkeypatch.setattr(ssl,'create_default_context',lambda:TLS())
-    monkeypatch.setattr(http.client,'HTTPSConnection',Connection)
+    monkeypatch.setattr(owned_https,'ObservedHTTPSConnection',Connection)
 
     if close_fails:
         with pytest.raises(OSError,match='synthetic response close failure'):

@@ -7,6 +7,7 @@ are never put in a repr, exception, log, UI status, or source defaults.
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from datetime import datetime
+from types import SimpleNamespace
 import hashlib
 import hmac
 import json
@@ -15,6 +16,7 @@ import threading
 from urllib.parse import urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     remaining, normalize_data)
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
 INVALID='https://pixshaft.com/v1/account/nana7mi/invalid'
@@ -242,7 +244,6 @@ class ShaftTransport:
             ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
             ManagedNetworkStopped, STOP_STATUSES,
         )
-        from .pixiv_read_client import HTTPStatusRejected, PixivReadError
         self._check_session()
         route=url.split('?',1)[0]
         direct_pixiv=route in (*APP_READ_ROUTES,OAUTH)
@@ -274,9 +275,14 @@ class ShaftTransport:
         status_seen=None
         status_complete=False
         send_attempted=False
+        unverified_reply=False
 
         def observe_status(status, *, complete=True):
-            nonlocal status_seen, status_complete
+            nonlocal status_seen, status_complete, unverified_reply
+            if status is None:
+                # Some response bytes arrived, but no status was parsed.
+                unverified_reply = status_seen is None
+                return
             if type(status) is int and 100<=status<=599:
                 status_seen=status
                 status_complete=complete
@@ -288,8 +294,9 @@ class ShaftTransport:
 
         class _NonfatalCarrier(PixivReadError):
             """A Vault result handled by the separate Vault outcome policy."""
-            def __init__(self, vault_error, *, known=True):
-                self.get_outcome_known=known
+            def __init__(self, vault_error, *, stop_status_unverified=False, cleanup_failed=False):
+                self.stop_status_unverified=stop_status_unverified
+                self.cleanup_failed=cleanup_failed
                 self.original=vault_error
                 Exception.__init__(self,'bounded Pixiv response nonfatal')
 
@@ -303,6 +310,7 @@ class ShaftTransport:
                     if not direct_pixiv:
                         return result
                     if method == 'GET' and not 200 <= result.status <= 599:
+                        unverified_reply=True
                         raise VaultError('pixiv-outcome-uncertain')
                     # A complete 408/425/5xx HTTP response does not establish
                     # whether the already-sent Pixiv operation took effect.
@@ -321,7 +329,6 @@ class ShaftTransport:
                         # Header status always overrides body, timeout and
                         # even cleanup faults, before the durable gate unlock.
                         rejected = HTTPStatusRejected(status_seen)
-                        rejected.get_outcome_known = status_complete
                         rejected.cleanup_failed = self.revocation_unverified
                         raise rejected from None
                     # Preserve the Vault caller's uncertainty policy: never send
@@ -330,19 +337,20 @@ class ShaftTransport:
                     # original code and existing retry policy.
                     # A failed socket shutdown/close has *not* proven that
                     # the owner stopped, so keep that uncertainty durable.
+                    if self.revocation_unverified:
+                        raise _NonfatalCarrier(error, cleanup_failed=True) from None
                     if (isinstance(self.request,UrlopenVaultRequest)
-                            and not self.revocation_unverified):
+                            or method == 'GET'):
                         if (send_attempted
                                 and error.code!='stale-session'):
                             error=VaultError('pixiv-outcome-uncertain')
-                        known = method != 'GET' or not send_attempted or (
-                            status_complete and status_seen >= 200)
-                        raise _NonfatalCarrier(error, known=known) from None
+                        unverified = unverified_reply or (
+                            status_seen is not None and (not status_complete or status_seen < 200))
+                        raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                     raise
                 if route==OAUTH and result.status in (401,429):
                     self._oauth_result_known()
-                body_text=json.dumps(result.body).lower()
-                challenge=any(word in body_text for word in ('captcha','challenge','login_required','login required'))
+                challenge=_is_vault_challenge(result.body)
                 account_quota=(result.status==429 and route in APP_READ_ROUTES
                     and self.borrowed_429_scope=='account' and not challenge)
                 if result.status in STOP_STATUSES and not account_quota and not (route==OAUTH and result.status in (400,403) and not challenge):
@@ -368,7 +376,8 @@ class ShaftTransport:
             fenced=getattr(self.request,'fenced_request',None)
             if epoch is not None:
                 if not callable(fenced):raise VaultError('transport-fence-unavailable')
-                extras=(dict(observe_status=observe_status,observe_send=observe_send)
+                extras=(dict(observe_status=observe_status,observe_send=observe_send,
+                             account_429=self.borrowed_429_scope=='account')
                         if isinstance(self.request,UrlopenVaultRequest) else {})
                 if not isinstance(self.request,UrlopenVaultRequest) and url.split('?',1)[0]==OAUTH:
                     self._before_oauth_send()
@@ -381,7 +390,7 @@ class ShaftTransport:
                 response=self.request(method,url,headers=headers,body=body,timeout=10)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
             return response
-        except VaultError:raise
+        except (VaultError, HTTPStatusRejected):raise
         except Exception:raise VaultError('transport-failed') from None
     def _signed(self,url,payload,secret,*,reserve=None):
         body=canonical(payload)
@@ -641,15 +650,22 @@ class ShaftTransport:
         return response.body
 
 
+def _is_vault_challenge(body):
+    body_text = json.dumps(body).lower()
+    return any(word in body_text for word in ('captcha', 'challenge', 'login_required', 'login required'))
+
+
 class UrlopenVaultRequest:
     """Direct HTTPS only, with a registered raw-socket duplicate before TLS."""
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
-                       observe_status=None,observe_send=None):
-        import http.client, socket, ssl
+                       observe_status=None,observe_send=None,account_429=False):
+        import socket, ssl
+        from .owned_https import ObservedHTTPSConnection, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
+        route=url.split('?',1)[0]
         if (parsed.scheme!='https' or parsed.username or parsed.password or parsed.port
-                or parsed.fragment or url.split('?',1)[0] not in (ACCOUNT,INVALID,ONLINE,OAUTH,*APP_READ_ROUTES)):
+                or parsed.fragment or route not in (ACCOUNT,INVALID,ONLINE,OAUTH,*APP_READ_ROUTES)):
             raise VaultError('destination-rejected')
         if any(k.lower()=='cookie' for k in headers):raise VaultError('cookie-rejected')
         validate()
@@ -708,40 +724,44 @@ class UrlopenVaultRequest:
             fence.activate(raw,epoch)
             validate()
             tls=ssl.create_default_context()
-            connection=http.client.HTTPSConnection(host,443,timeout=timeout,context=tls)
+            # OAuth 403 and account-scoped GET 429 need body evidence.
+            # Shaft account-provider responses carry no Pixiv STOP semantics.
+            def observe_header(status, *, complete):
+                if observe_status is not None and (complete or status in STOP_STATUSES):
+                    observe_status(status, complete=complete)
+
+            owner = SimpleNamespace(response_started=False, remaining=lambda: timeout,
+                                    _http_status_observer=observe_header)
+            deferred_stop = 403 if route == OAUTH else None
+            if route in APP_READ_ROUTES and account_429:
+                deferred_stop = 429
+            connection = ObservedHTTPSConnection(
+                host, 443, timeout=timeout, context=tls, owner=owner,
+                pixiv_stop=route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
             raw=None  # SSLSocket owns the original handle; the fence owns its duplicate.
             connection.auto_open=0  # no reconnect or unregistered second socket
-            if method == 'GET':
-                from types import SimpleNamespace
-                from .owned_https import _EarlyObservedHTTPResponse
-
-                def observe_header(status, *, complete):
-                    if observe_status is not None and (complete or status in (401, 403, 429)):
-                        observe_status(status, complete=complete)
-
-                owner = SimpleNamespace(response_started=False, remaining=lambda: timeout,
-                                        _http_status_observer=observe_header)
-                connection.response_class = lambda sock, *args, **kwargs: _EarlyObservedHTTPResponse(
-                    sock, *args, owner=owner, **kwargs)
             path=parsed.path or '/'
             if parsed.query:path+='?'+parsed.query
             if observe_send is not None:observe_send()
             connection.request(method,path,body=body,headers=headers)
-            response=connection.getresponse()
-            # This is the earliest reliable HTTP status observation. The
-            # response body may be HTML, oversized, empty or unreadable; a
-            # subsequent cleanup failure must not hide 401/403/429.
-            if observe_status is not None:observe_status(response.status)
+            try:
+                response=connection.getresponse()
+            except Exception:
+                if status_line_unverified(owner) and observe_status is not None:
+                    observe_status(None, complete=False)
+                raise
             if method == 'GET' and not 200 <= response.status <= 599:
                 raise VaultError('pixiv-outcome-uncertain')
             payload=response.read(2*1024*1024+1)
             if len(payload)>2*1024*1024:raise VaultError('response-too-large')
             decoded=json.loads(payload.decode('utf-8'))
             if type(decoded) is not dict:raise VaultError('invalid-response')
+            if response.status == deferred_stop:
+                response.resolve_stop_body(decoded, _is_vault_challenge)
             return VaultResponse(response.status,decoded,dict(response.getheaders()))
         except SocketFenceError:raise VaultError('stale-session') from None
-        except VaultError:raise
+        except (VaultError, HTTPStatusRejected):raise
         except Exception:
             # Invalidation may shut down the registered socket while
             # getresponse() is pending. Preserve the stale-session signal

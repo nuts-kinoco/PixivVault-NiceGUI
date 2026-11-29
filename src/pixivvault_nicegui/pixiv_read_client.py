@@ -26,13 +26,13 @@ from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, quote, unquote, parse_qsl
 from urllib.request import (
-    HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener,
+    HTTPRedirectHandler, ProxyHandler, Request, build_opener,
 )
 
 from .media_parity_policy import (
     MediaPayloadRejected, NovelDocument, parse_novel_detail,
 )
-from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool
+from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, status_line_unverified
 
 
 COOKIE_LIMIT = 1024 * 1024
@@ -653,8 +653,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             except PixivReadError as rejected:
                 if self.revocation_unverified:
                     rejected.cleanup_failed = True
-                rejected.get_outcome_known = (
-                    response_status_seen or owner is None or not getattr(owner, 'send_started', True))
+                if (fatal_status_seen is None and not response_status_seen
+                        and status_line_unverified(owner)):
+                    rejected.stop_status_unverified = True
                 raise
 
     def _raise_read_error(self, error, owner, fatal_status_seen, effective_deadline):
@@ -825,12 +826,6 @@ class LivePixivReadClient:
 
     def __init__(self, cookie_path: str | Path, *, transport: Transport | None = None):
         self._cookies, self._cookie_user_id = _read_cookies(cookie_path)
-        self._api_opener = build_opener(
-            ProxyHandler({}), _NoRedirects(), HTTPSHandler(),
-        )
-        self._cdn_opener = build_opener(
-            ProxyHandler({}), _NoRedirects(), HTTPSHandler(),
-        )
         self._owned_transport = _OwnedReadTransport() if transport is None else None
         self._transport: Transport = transport if transport is not None else self._owned_transport
         self._verified_identity: str | None = None
@@ -1940,7 +1935,6 @@ class PublicImageReadClient:
     """CDN-only borrowed-ranking images; no Cookie source or API capability."""
     def __init__(self, *, transport=None):
         self._closed=False
-        self._opener=build_opener(ProxyHandler({}),_NoRedirects(),HTTPSHandler())
         self._owned_transport = _OwnedReadTransport() if transport is None else None
         self._transport = transport if transport is not None else self._owned_transport
     _ensure_open=LivePixivReadClient._ensure_open

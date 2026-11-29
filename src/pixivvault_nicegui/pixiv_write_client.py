@@ -33,7 +33,7 @@ from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
 from .vault_socket_fence import SocketFence, SocketFenceError
-from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler
+from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     _identity_from_home,
@@ -277,6 +277,7 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                 or type(limit) is not int or not 0 < limit <= MAX_POST_BYTES):
             raise TimeoutError('write outcome unknown')
         observed_status = None
+        owner = None
         try:
             with self.session(
                     timeout=min(timeout, MAX_MUTATION_SECONDS),
@@ -297,12 +298,18 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
             from .managed_network_stop_gate import (
                 ManagedNetworkGateStorageError, _attach_gate_cleanup, _carry_gate_cleanup,
             )
-            if observed_status in (401, 403, 429):
-                rejected = _carry_gate_cleanup(error, HTTPStatusRejected(observed_status))
+            status = observed_status if observed_status is not None else getattr(owner, 'status_line_status', None)
+            if status in (401, 403, 429):
+                rejected = _carry_gate_cleanup(error, HTTPStatusRejected(status))
                 if isinstance(error, ManagedNetworkGateStorageError):
                     _attach_gate_cleanup(rejected, error)
-                raise rejected from None
-            raise TimeoutError('write outcome unknown') from None
+            else:
+                rejected = _carry_gate_cleanup(error, TimeoutError('write outcome unknown'))
+                rejected.stop_status_unverified = status_line_unverified(owner)
+            if self.revocation_unverified:
+                rejected.cleanup_failed = True
+            raise rejected from None
+
 
 
 def _default_write_transport(request: Request, timeout: float, limit: int,

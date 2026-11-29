@@ -100,6 +100,9 @@ class Visitor(ast.NodeVisitor):
         self.generic_visit(node)
         value = qualified(node.value, self.aliases[-1])
         for target in node.targets:
+            if ((isinstance(target, ast.Attribute) and target.attr == 'response_class')
+                    or (isinstance(target, ast.Name) and target.id == 'response_class')):
+                self.add(node, 'https.response_class')
             if isinstance(target, ast.Name):
                 self.aliases[-1][target.id] = value if value != '?' else target.id
             elif isinstance(target, ast.Attribute) and (reference := network_reference(node.value, self.aliases[-1])):
@@ -108,6 +111,8 @@ class Visitor(ast.NodeVisitor):
     def visit_scope(self, node):
         self.scopes.append(node)
         self.aliases.append(self.aliases[-1].copy())
+        if node.name == '_read_status':
+            self.add(node, 'https.status-parser')
         if self.path.endswith('/managed_network_stop_gate.py') and [part.name for part in self.scopes] == [
             'ManagedNetworkStopGate', 'request'
         ]:
@@ -129,7 +134,10 @@ class Visitor(ast.NodeVisitor):
         name = qualified(node.func, self.aliases[-1])
         base = name.split('.', 1)[0]
         method = name.rsplit('.', 1)[-1]
-        if (base in NETWORK_MODULES and not name.startswith(('http.cookiejar.', 'http.cookies.'))
+        if method == 'getresponse':
+            self.add(node, 'https.getresponse')
+        if (name.startswith('owned_https.ObservedHTTPSConnection')
+                or base in NETWORK_MODULES and not name.startswith(('http.cookiejar.', 'http.cookies.'))
                 or name.startswith(('urllib.request.', 'asyncio.open_connection'))):
             if method not in {'Request', 'parse_http_list', 'parse_keqv_list'}:
                 self.add(node, name)
@@ -224,6 +232,35 @@ def inventory(root):
     return sites
 
 
+
+# The raw connection constructors are forbidden on product routes. The two
+# HTTP client entry points may parse responses only through owned_https.
+_OBSERVED_HTTPS_SITES = {
+    ('pixivvault_nicegui/owned_https.py', 'ObservedHTTPSConnection.__init__', 'https.response_class'),
+    ('pixivvault_nicegui/owned_https.py', '_EarlyObservedHTTPResponse._read_status', 'https.status-parser'),
+    ('pixivvault_nicegui/owned_https.py', 'OwnedHTTPSHandler._persistent_open', 'https.getresponse'),
+    ('pixivvault_nicegui/owned_https.py', 'OwnedHTTPSConnection.getresponse', 'https.getresponse'),
+    ('pixivvault_nicegui/external_vault_transport.py', 'UrlopenVaultRequest.fenced_request', 'https.getresponse'),
+}
+
+
+def check_observed_https(sites):
+    issues = []
+    observed = Counter()
+    for site in sites:
+        if site.target in {'http.client.HTTPConnection', 'http.client.HTTPSConnection'}:
+            issues.append(f'{site.path}:{site.line}: raw {site.target} bypasses the HTTP STOP parser')
+        if site.target.startswith('https.'):
+            key = site.path, site.scope, site.target
+            observed[key] += 1
+            if key not in _OBSERVED_HTTPS_SITES:
+                issues.append(f'{site.path}:{site.line}: unrecognized {site.target}')
+    for path, scope, target in sorted(_OBSERVED_HTTPS_SITES):
+        if observed[path, scope, target] != 1:
+            issues.append(f'{path}:{scope}: expected one {target}')
+    return issues
+
+
 def check(sites, review):
     errors = []
     for site in sites:
@@ -251,7 +288,7 @@ def main():
         parser.error('output must be on S:')
     sites = inventory(args.src)
     review = json.loads(args.review.read_text(encoding='utf-8')) if args.review.exists() else {}
-    errors = check(sites, review)
+    errors = check(sites, review) + check_observed_https(sites)
     rows = [dict(asdict(site), **review.get(site.key, {'status': 'unreviewed'})) for site in sites]
     args.out.write_text(json.dumps({'counts': Counter(row['status'] for row in rows), 'sites': rows,
                                     'issues': errors}, indent=2), encoding='utf-8')
