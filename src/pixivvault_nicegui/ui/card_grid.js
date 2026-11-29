@@ -213,14 +213,7 @@ export default {
         </div>
       </div>
       </template>
-      <div v-if="more_visible" class="pv-more-cell" :class="{'pv-library-more': layout === 'library-page'}">
-        <q-btn :outline="!layout" :flat="!!layout" no-caps :color="layout === 'library-page' ? undefined : 'primary'"
-               :label="more_text" :stack="layout === 'library-page'"
-               :icon="layout === 'library-page' ? 'add_circle_outline' : undefined"
-               :data-testid="layout === 'library-page' ? 'library-more' : layout === 'bookmark' ? 'bookmark-more' : undefined"
-               :disable="!more_enabled || !grid_active"
-               @click="send(null, 'more')" />
-      </div>
+      <slot name="more" :active="grid_active" :send="() => send(null, 'more')" />
       <span v-for="session in menuSession ? [menuSession] : []" :key="session.sequence"
             class="pv-card-menu-anchor" :style="{left: session.x + 'px', top: session.y + 'px'}">
         <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu"
@@ -250,9 +243,6 @@ export default {
     render_epoch: Number,
     retry_epoch: Number,
     progress_slot: String,
-    more_visible: Boolean,
-    more_enabled: Boolean,
-    more_text: String,
   },
   emits: ['card-action'],
   data() {

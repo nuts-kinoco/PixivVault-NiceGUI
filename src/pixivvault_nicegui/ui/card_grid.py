@@ -50,33 +50,45 @@ class CardGrid(ui.element, component='card_grid.js'):
 
 
 class MoreCell:
-    """State of the last cell, whose button is rendered inside CardGrid."""
+    """Keep button updates out of the grid's card payload."""
     def __init__(self, grid):
-        self.grid = grid
-        self.set_text('もっと見る')
+        layout = grid.props.get('layout')
+        library = layout == 'library-page'
+        with grid.add_slot('more'), ui.element('div').classes('pv-more-cell') as self.cell:
+            self.button = ui.button('もっと見る', color=None if library else 'primary',
+                                    icon='add_circle_outline' if library else None).props('no-caps')
+            self.button.props('flat' if layout else 'outline')
+            if library:
+                self.cell.classes('pv-library-more')
+                self.button.props('stack data-testid=library-more')
+            if layout == 'bookmark':
+                self.button.props('data-testid=bookmark-more')
+            # Route via the grid so the event still carries its current epoch.
+            self.button.on('click', js_handler='() => props.send()')
         self.set_enabled(True)
         self.set_visibility(False)
 
     @property
     def visible(self):
-        return self.grid.props['more_visible']
+        return self.cell.visible
 
     @property
     def enabled(self):
-        return self.grid.props['more_enabled']
+        return self._enabled
 
     @property
     def is_deleted(self):
-        return self.grid.is_deleted
+        return self.cell.is_deleted
 
     def set_visibility(self, value):
-        self.grid.props['more_visible'] = bool(value)
+        self.cell.set_visibility(value)
 
     def set_enabled(self, value):
-        self.grid.props['more_enabled'] = bool(value)
+        self._enabled = bool(value)
+        self.button.props[':disable'] = '!props.active' if self._enabled else 'true'
 
     def set_text(self, value):
-        self.grid.props['more_text'] = value
+        self.button.set_text(value)
 
     def enable(self):
         self.set_enabled(True)
