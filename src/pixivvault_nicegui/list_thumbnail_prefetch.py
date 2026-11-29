@@ -90,7 +90,7 @@ class ListThumbnailPrefetch:
             while True:
                 with self.lock:
                     current = next((item for item in reversed(self.lists.values()) if item.pending), None)
-                    if current is None:
+                    if current is None or self._running > self.concurrency.limit + CDN_PREPARATION_SLOTS:
                         self._running -= 1
                         return
                     wid = current.pending.popleft()
