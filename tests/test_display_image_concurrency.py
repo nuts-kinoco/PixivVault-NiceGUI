@@ -1,6 +1,6 @@
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from io import BytesIO
 import asyncio
 import sqlite3
@@ -67,8 +67,10 @@ async def test_saved_setting_resizes_running_prefetch_without_restarting(tmp_pat
 
     with guarded_reader(local, shared, credential, wire) as reader, closing(ApplicationServices(
             live_client=reader, preferences_root=tmp_path / 'preferences',
-            managed_network_stop_scope=local, shared_network_stop_scope=shared)) as services:
-        with Client(ui.page('/display-image-concurrency-test')):
+            managed_network_stop_scope=local, shared_network_stop_scope=shared)) as services, ExitStack() as cleanup:
+        client = Client(ui.page('/display-image-concurrency-test'))
+        cleanup.callback(client.delete)
+        with client:
             view = PreferencesView(services.preferences, enabled_keys=services.preference_consumers(),
                                    on_change=services.apply_preferences)
             view.open()
