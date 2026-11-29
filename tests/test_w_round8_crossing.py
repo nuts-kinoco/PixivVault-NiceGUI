@@ -105,7 +105,10 @@ def test_crossing_with_native_windows_sharing(tmp_path, mode, target_name):
                 floor = gen._read_floor()
                 assert floor['generation'] == old_floor['generation'] + 1
                 assert gen.index_path.read_bytes() == old_index
-                candidate = (gen.stage_dir / floor['candidate']).read_bytes()
+                # The writer can already hold a DELETE handle on the staged
+                # candidate. Read with the same sharing flags as product readers.
+                with mg._open_shared(gen.stage_dir / floor['candidate']) as stream:
+                    candidate = stream.read()
                 packet = json.loads(candidate)
                 assert hashlib.sha256(candidate).hexdigest() == floor['digest']
                 assert packet['entries'] == gen._loaded.indexed
