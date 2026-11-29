@@ -141,7 +141,9 @@ class LearningView:
         self._review_detail_titles = {}
         self._review_detail_failed = set()
         self._review_detail_pending = set()
-        self._review_detail_lock = asyncio.Lock()
+        # Keep review requests bounded while allowing independent rows to load
+        # together. Each waiter rechecks the review epoch after acquiring a slot.
+        self._review_detail_lock = asyncio.Semaphore(2)
         self._bookmark_busy = False
         self._bookmark_token = uuid4().hex
         self._bookmark_confirmed = set()
@@ -1980,6 +1982,8 @@ class LearningView:
                     if not self._review_valid(epoch):
                         return
                     raw = await asyncio.to_thread(self.discovery.reader.get_discovery_work, wid)   # original: get_work_info, default background lane
+                if not self._review_valid(epoch):
+                    return
                 if str(raw.get('id')) != wid:
                     raise ValueError('wrong work identity')
             title = title or raw.get('title')
