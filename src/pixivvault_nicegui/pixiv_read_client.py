@@ -950,7 +950,7 @@ class LivePixivReadClient:
         _validate_destination(url, kind)
         _check_time(deadline)
         admission=getattr(self, '_request_admission', None)
-        if admission is not None:
+        if kind != 'image' and admission is not None:
             admission(deadline)
             request_send_checkpoint()
             self._ensure_open()
