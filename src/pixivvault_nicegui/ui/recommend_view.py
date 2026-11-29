@@ -371,8 +371,15 @@ class RecommendView:
         return self._visual_shadow
 
     async def _publish(self,data,epoch,*,preserve_viewer=False):
+        if self.closed or not self.active or self.epoch != epoch:
+            return False
         visual=self._visual_binding()
         media=self._media
+        if (visual is None and self._visual_display is None and data == self.data
+                and media is not None and media.projection_source_current()):
+            if not preserve_viewer:
+                self._recommend_viewer.close_viewer(restore_focus=False)
+            return True
         generation=self._render_generation
         preparation=None
         if visual is not None and media is not None and notify_shadow(visual.enabled,route='recommendation_enabled'):

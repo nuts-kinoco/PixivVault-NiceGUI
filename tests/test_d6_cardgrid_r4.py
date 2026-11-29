@@ -119,6 +119,25 @@ async def test_recommendation_viewer_change_is_applied_after_inflight_refresh(cl
         services.close()
 
 
+async def test_unchanged_recommendation_refresh_keeps_current_controls(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _ = make_recommendations(tmp_path)
+    try:
+        with client:
+            view = RecommendView(services)
+            view.active = True
+            await view.refresh()
+            generation = view._render_generation
+            controls = tuple(view.body.default_slot.children)
+            assert controls
+            await view.refresh()
+            assert view._render_generation == generation
+            assert tuple(view.body.default_slot.children) == controls
+            view.close()
+    finally:
+        services.close()
+
+
 @pytest.mark.parametrize('personal', [False, True])
 async def test_resolved_ranked_artwork_survives_unchanged_background_projection(client, monkeypatch, personal):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
