@@ -47,6 +47,7 @@ class RecommendView:
         self._pending_hide=None
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
         self._action_bindings=[];self._render_generation=0
+        self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
         self._resolved_details={}
         self._visual_display=None;self._visual_shadow=None
@@ -509,10 +510,13 @@ class RecommendView:
         work=RecommendationWork(art.work_id,art.title,art.author_id,art.author,tags=art.tags)
         return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current)
 
-    async def open_work(self,work_id,*,generation):
+    async def open_work(self,work_id,*,generation,work_ids=None):
         if (self.closed or not self.active or self.busy
-                or generation!=self._render_generation or self._media is None
-                or not any(w.work_id==work_id for w in self._visible_works())):return
+                or generation!=self._render_generation or self._media is None):return
+        if work_ids is None:
+            work_ids = next((ids for ids in self._viewer_lists.values() if work_id in ids), ())
+        if work_id not in work_ids:
+            return
         opening=(work_id,generation,self.epoch)
         if self._opening==opening:return
         self._recommend_viewer.close_viewer(restore_focus=False)
@@ -544,11 +548,9 @@ class RecommendView:
                 selection.artwork=replace(artwork,x_restrict=selection.artwork.x_restrict)
             if not current():return
             media.ensure_source(work_id)
-            nav_work_ids=tuple(dict.fromkeys(w.work_id for w in self._visible_works() if not w.deleted))
             self._recommend_viewer.show(
-                selection, card_size=self.card_size,
-                work_ids=nav_work_ids if len(nav_work_ids)>1 and work_id in nav_work_ids else (),
-                on_select_work=(lambda target,g=generation:self.open_work(target,generation=g)) if len(nav_work_ids)>1 else None,
+                selection, card_size=self.card_size, work_ids=work_ids,
+                on_select_work=lambda target: self.open_work(target, generation=generation, work_ids=work_ids),
             )
             self._selection_media=media
             selection=None  # Viewer owns this lease until close/replacement.
@@ -606,6 +608,7 @@ class RecommendView:
         generation=self._render_generation
         slots,slate=self._visual_slots(visual,groups,old_media,protected,visual_preparation,stamp)
         data=self.data;self.body.clear();self.empty_shelves.clear();self._certain_buttons={}
+        self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
         with self.body:
@@ -707,6 +710,9 @@ class RecommendView:
                         key=(kind,group.key);count=self.visible.get(key,self.step)
                         visible_works=group.works[:count]
                         unit=slots.get((*key,visible_works))
+                        displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
+                        work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
+                        self._viewer_lists[key] = work_ids
                         with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
                             for rank,base in enumerate(visible_works):
                                 slot=unit[rank] if unit is not None else None
@@ -716,8 +722,10 @@ class RecommendView:
                                             f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
                                         if not work.deleted:
                                             preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                            preview.on('click',lambda e,w=work.work_id,g=generation:self.open_work(w,generation=g))
-                                            preview.on('keydown.enter',lambda e,w=work.work_id,g=generation:self.open_work(w,generation=g),
+                                            def open_card(e, w=work.work_id, g=generation, ids=work_ids):
+                                                return self.open_work(w, generation=g, work_ids=ids)
+                                            preview.on('click', open_card)
+                                            preview.on('keydown.enter', open_card,
                                                 js_handler='event => {event.preventDefault();emit();}')
                                         else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
                                         thumbnail=None

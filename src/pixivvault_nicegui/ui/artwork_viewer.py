@@ -162,7 +162,7 @@ class ArtworkViewer:
         self.page.bind(
             self.root, self.counter, self.quality_button, self.download_button,
             self.bookmark_button, self.follow_button, self.image, self.image_status,
-            self.retry_button, self.previous_page, self.next_page, self.zoom_out,
+            self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
             self.description_skeleton, self.description, self.tags_skeleton, self.tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,

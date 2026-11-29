@@ -110,23 +110,31 @@ class ViewerController:
             self.viewer.set_details_open(False)
             self.update_viewer()
 
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        return tuple(art.work_id for art in self._viewer_state.visible_items)
+
+    def _viewer_work_position(self):
+        ids = self._viewer_work_ids()
+        selected = self._viewer_state.selected_id
+        return ids, ids.index(selected) if selected in ids else None
+
+    def _open_viewer_work(self, work_id: str) -> None:
+        self.open(work_id)
+
     def move_work(self, delta: int) -> None:
-        if self._viewer_active and self._viewer_state.move_viewer(delta):
-            self._open_serial += 1
-            self._quality = 'view'
-            self.detail_open = False
-            self.viewer.set_details_open(False)
-            self.update_viewer()
+        if not self._viewer_active or self._viewer_state.closed or not delta:
+            return
+        ids, index = self._viewer_work_position()
+        if index is not None and 0 <= index + delta < len(ids):
+            self._open_viewer_work(ids[index + delta])
 
     def _sync_work_navigation(self) -> None:
-        state = self._viewer_state
-        matches = state.matching_items
-        index = state.viewer_index
-        visible = len(matches) > 1 and index is not None
+        ids, index = self._viewer_work_position()
+        visible = len(ids) > 1 and index is not None
         self.viewer.set_work_navigation(
             visible=visible,
             has_previous=bool(visible and index > 0),
-            has_next=bool(visible and index + 1 < len(matches)),
+            has_next=bool(visible and index + 1 < len(ids)),
         )
 
     def _set_page_saved(self, saved: bool | None) -> None:

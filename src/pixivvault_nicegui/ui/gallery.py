@@ -116,6 +116,11 @@ class GalleryView(ViewerController):
                     await result
                 return
 
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self._viewer_state is not self.state:
+            return ()
+        return tuple(work_id for work_id, card in self.cards.items() if card.data['src'])
+
     async def open_card_author(self,art,state,menu=None):
         if (state is not self.state or self.state.closed or not self._viewer_active
                 or art not in self.state.visible_items):return

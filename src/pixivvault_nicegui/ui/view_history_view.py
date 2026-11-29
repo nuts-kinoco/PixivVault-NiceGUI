@@ -242,7 +242,8 @@ class ViewHistoryView:
                 return
             selection = SimpleNamespace(closed=False, artwork=artwork, images=pin,
                 close=(lambda:None))
-            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows if row.get('work_id')))
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+                                              if row.get('work_id'))) if not record else ()
             nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
             self.viewer.show(
                 selection, card_size='large',

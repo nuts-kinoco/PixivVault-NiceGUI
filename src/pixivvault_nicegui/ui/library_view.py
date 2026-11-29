@@ -915,6 +915,20 @@ class LibraryView(ViewerController):
             with self.client:
                 self.bookmarks.refresh()
 
+    def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self.subview == 'bookmarks':
+            return tuple(wid for wid, card in self.bookmarks.cards.items() if not card['disabled'])
+        if self._viewer_focus_page is not None:
+            return tuple(dict.fromkeys(wid for (wid, _), card in self.page_cards.items()
+                                       if not card['disabled']))
+        return ()
+
+    def _open_viewer_work(self, work_id: str) -> None:
+        if self.subview == 'bookmarks':
+            self.open_bookmark(work_id)
+        else:
+            self.open_page(work_id, 0)
+
     def _build_viewer_state(self) -> None:
         # Local data wins for downloaded works; remote-only entries must also
         # exist in the viewer instead of being silently ignored on click.
@@ -1367,6 +1381,7 @@ class LibraryView(ViewerController):
         if self.closed or not self.active or self.load_error:return False
         if self._similar_work(work_id,page) is None:return False
         self.show_subview('downloaded')
+        self._viewer_focus_page = None
         self._build_viewer_state()
         super().open(work_id,page-1)
         return True
@@ -1642,7 +1657,8 @@ class LibraryView(ViewerController):
             return
         if not self._image_provider.can_open(work_id):
             return
-        self._viewer_focus_page = (work_id, page_no)
+        if self._viewer_focus_page is None or not self._viewer_state.viewer_open:
+            self._viewer_focus_page = (work_id, page_no)
         super().open(work_id, page_no)
 
     def more(self, session: object | None = None) -> None:
