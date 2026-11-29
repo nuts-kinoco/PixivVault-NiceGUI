@@ -1,13 +1,21 @@
 const CardThumbnail = {
   template: `
-    <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}">
-      <img :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
+    <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
+         :aria-busy="loading ? 'true' : undefined">
+      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
            :fetchpriority="first ? 'high' : undefined" decoding="async"
-           @load="failed = false" @error="failed = true" />
-      <q-icon v-if="unavailable && placeholder" :name="placeholder"
-              class="pv-grid-library-placeholder" role="img" aria-label="画像未表示"
-              aria-hidden="false" data-testid="library-image-placeholder" />
-      <div v-else-if="unavailable" class="pv-grid-image-error column flex-center q-pa-sm"
+           @load="settle(false)" @error="settle(true)" />
+      <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
+           data-testid="thumbnail-loading">
+        <span class="pv-image-ring" aria-hidden="true"></span>
+        <span class="pv-image-skeleton-label">画像を読み込んでいます</span>
+      </div>
+      <div v-else-if="missing || (src === null && placeholder)" class="pv-grid-image-empty">
+        <q-icon v-if="placeholder" :name="placeholder" role="img" aria-label="画像未表示"
+                aria-hidden="false" data-testid="library-image-placeholder" />
+        <span>画像なし</span>
+      </div>
+      <div v-else-if="failed || src === null" class="pv-grid-image-error column flex-center q-pa-sm"
            role="status" data-testid="thumbnail-unavailable">
         <q-icon name="broken_image" size="32px" />
         <span class="text-caption text-center">画像を取得できませんでした</span>
@@ -15,25 +23,54 @@ const CardThumbnail = {
       </div>
     </div>
   `,
-  props: {src: String, eager: Boolean, first: Boolean, placeholder: String, retry: Number},
+  props: {src: String, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean},
+  inject: ['observeThumbnail'],
   data() {
-    return {failed: false, attempt: 0};
+    return {failed: false, loading: false, attempt: 0};
   },
-  computed: {
-    unavailable() { return this.failed || this.src === null; },
+  mounted() {
+    this.stopObserving = this.observeThumbnail(this.$el, near => {
+      this.near = near;
+      this.scheduleLoading();
+    });
+  },
+  beforeUnmount() {
+    this.stopObserving();
+    clearTimeout(this.loadingTimer);
   },
   watch: {
+    src: {flush: 'post', handler() { this.scheduleLoading(); }},
     retry() {
       if (this.failed) {
         this.failed = false;
         this.attempt += 1;
+        this.$nextTick(this.scheduleLoading);
       }
+    },
+  },
+  methods: {
+    scheduleLoading() {
+      if (!this.near || !this.src || this.$refs.image?.complete || this.failed) return;
+      if (this.loading || this.loadingTimer) return;
+      this.loadingTimer = setTimeout(() => {
+        this.loadingTimer = null;
+        if (this.$refs.image && !this.$refs.image.complete) this.loading = true;
+      }, 150);
+    },
+    settle(failed) {
+      clearTimeout(this.loadingTimer);
+      this.loadingTimer = null;
+      this.loading = false;
+      this.failed = failed;
     },
   },
 };
 
 export default {
   components: { PvCardThumbnail: CardThumbnail },
+  provide() {
+    return {observeThumbnail: (element, update) => this.observeThumbnail(element, update)};
+  },
   template: `
     <div ref="grid" :data-render-epoch="render_epoch">
       <template v-if="layout === 'library-author'">
@@ -96,9 +133,8 @@ export default {
                  aria-label="作品を開く" data-testid="bookmark-open"
                  @mousedown.right="card.disabled && $event.preventDefault()"
                  @click="openCard(card)" @keydown="onKey($event, card)">
-              <pv-card-thumbnail v-if="card.src" :key="card.src" :src="imageSource(card.src)"
+              <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
                                  :eager="index < columns * 3" :retry="retry_epoch" />
-              <q-icon v-else name="image" class="pv-thumb" />
               <q-tooltip v-if="card.disabled">表示未対応の形式、または利用できる画像接続がありません</q-tooltip>
             </div>
             <div class="pv-bookmark-badge" :class="{'pv-bookmark-unsaved': !card.downloaded}"
@@ -128,10 +164,9 @@ export default {
                   :data-testid="'ranking-heart-' + card.work_id" />
         </div>
         <div v-else class="pv-card-rank">{{ card.rank }}</div>
-        <pv-card-thumbnail v-if="card.src" :key="card.src"
+        <pv-card-thumbnail :key="card.src" :missing="!card.src"
                            :src="deferredSiblingIds?.has(card.work_id) ? undefined : imageSource(card.src)"
                            :eager="index < columns * 3" :first="index === 0" :retry="retry_epoch" />
-        <div v-else class="pv-thumb pv-subtitle">画像を取得できません</div>
         <div class="pv-card-meta">
           <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
@@ -214,8 +249,23 @@ export default {
   },
   beforeUnmount() {
     this.resizeObserver.disconnect();
+    this.thumbnailObserver?.disconnect();
   },
   methods: {
+    observeThumbnail(element, update) {
+      if (!this.thumbnailObserver) {
+        this.thumbnailListeners = new WeakMap();
+        this.thumbnailObserver = new IntersectionObserver(entries => {
+          for (const entry of entries) this.thumbnailListeners.get(entry.target)?.(entry.isIntersecting);
+        }, {root: element.closest('.pv-gallery-scroll'), rootMargin: '180px 0px'});
+      }
+      this.thumbnailListeners.set(element, update);
+      this.thumbnailObserver.observe(element);
+      return () => {
+        this.thumbnailObserver.unobserve(element);
+        this.thumbnailListeners.delete(element);
+      };
+    },
     imageSource(src) {
       if (!this.ready) return undefined;
       if (src?.startsWith('/media/')) return (window.path_prefix || '') + src;

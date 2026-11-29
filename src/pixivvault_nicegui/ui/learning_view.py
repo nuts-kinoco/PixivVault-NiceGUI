@@ -1567,7 +1567,7 @@ class LearningView:
         self._image_url = (self._images.url(item.work_id, 0, "view")
                            + f"#learning-{self._image_token.generation}")
         self.picture.set_source(self._image_url)
-        self.status.set_text("画像を読み込んでいます…")
+        self.status.set_text("")
         self._update_buttons()
 
     def _on_loaded(self, event) -> None:
