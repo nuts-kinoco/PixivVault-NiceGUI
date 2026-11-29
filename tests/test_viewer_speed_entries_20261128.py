@@ -105,9 +105,6 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
     """おすすめカードで詳細解決した作品は2回目クリックで read_detail を再実行しない。"""
     monkeypatch.setattr(core, "loop", asyncio.get_running_loop())
     detail_calls = []
-    shown = []
-    shown_pins = []
-    created_pins = []
 
     class FakeReader:
         def get_discovery_work(self, wid):
@@ -131,7 +128,6 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
 
     def make_rec_pin(_records):
         p = FakePin()
-        created_pins.append(p)
         return p
 
     services = SimpleNamespace(
@@ -160,19 +156,22 @@ async def test_recommend_open_work_caches_resolved_detail_on_second_open(monkeyp
                 "sections": {"certain": (RecommendationGroup("certain", "棚", (work,)),)},
             }
             rv.render()
-            monkeypatch.setattr(
-                rv._recommend_viewer,
-                "show",
-                lambda sel, **kw: (shown.append(sel.artwork.work_id), shown_pins.append(sel.images)),
-            )
+            viewer = rv._recommend_viewer
             gen = rv._render_generation
             await rv.open_work("720002", generation=gen)
+            first = viewer.selection
+            assert first.artwork.work_id == "720002"
             await rv.open_work("720002", generation=gen)
-            assert shown == ["720002", "720002"]
+            assert viewer.selection is first
+            viewer.close_viewer()
+            assert first.images.closed
+            await rv.open_work("720002", generation=gen)
+            second = viewer.selection
+            assert second.artwork.work_id == "720002"
+            assert second.images is not first.images
             assert detail_calls == ["720002"]
-            assert shown_pins[0] is shown_pins[1]
             rv.close()
-            assert shown_pins[0].closed
+            assert second.images.closed
     finally:
         client.delete()
 
@@ -225,7 +224,6 @@ async def test_recommend_and_history_reuse_pin_and_close_on_teardown(monkeypatch
         ranking_source=None, acquire_ranking_images=make_pin,
     )
     client = Client(ui.page("/_speed_pin_reuse"))
-    shown_pins = []
     try:
         with client:
             root = ui.column()
@@ -239,15 +237,22 @@ async def test_recommend_and_history_reuse_pin_and_close_on_teardown(monkeypatch
             vh = ViewHistoryView(parent, StubStorage())
             vh.timer.cancel()
             vh.initial.cancel()
-            monkeypatch.setattr(vh.viewer, "show", lambda sel, **kw: shown_pins.append(sel.images))
             await vh.open_work("750001", record=False)
+            first = vh.viewer.selection
+            assert first.artwork.work_id == "750001"
             await vh.open_work("750001", record=False)
-            assert len(shown_pins) == 2
-            assert shown_pins[0] is shown_pins[1]
-            assert len(created_pins) == 1
-            assert not created_pins[0].closed
+            assert vh.viewer.selection is first
+            assert created_pins == [first.images]
+            assert not first.images.closed
+            vh.viewer.close_viewer()
+            assert first.images.closed
+            await vh.open_work("750001", record=False)
+            second = vh.viewer.selection
+            assert second.artwork.work_id == "750001"
+            assert created_pins == [first.images, second.images]
+            assert second.images is not first.images
             vh.close()
-            assert created_pins[0].closed
+            assert second.images.closed
     finally:
         client.delete()
 

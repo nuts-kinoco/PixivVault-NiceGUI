@@ -1,6 +1,5 @@
 """Learning-only view history; verdict badges always come from the current DB join."""
 import asyncio
-from collections import OrderedDict
 import csv
 from io import StringIO
 from types import SimpleNamespace
@@ -55,7 +54,7 @@ class ViewHistoryView:
         self.shown = 50
         self.generation = 0
         self._open_serial = 0
-        self._pin_cache = OrderedDict()
+        self._selected_record = None
         # 入口はヘッダー右端の VISIBILITY ボタン（shell.open_view_history）。ヘッダー側は HeaderHistoryHost を親に
         # この部品を単独で持ち、学習タブは開かない。学習タブの部品は記録（record_view）と件数の更新に使う。
         self.on_count = None
@@ -84,11 +83,14 @@ class ViewHistoryView:
                 secondary_button('閉じる', self.dialog.close, testid='view-history-close').props('autofocus')
         self.dialog.on('hide', self.hide)
         from .recommendation_viewer import RecommendationViewer
-        self.viewer = RecommendationViewer(parent.services, parent.root, on_close=lambda:None,
+        self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,
                                            test_id='view-history-viewer')
         self.timer = ui.timer(1, self.poll)
         self.initial = ui.timer(.1, self.refresh, once=True)
         self.sync()
+
+    def _viewer_closed(self):
+        self._selected_record = None
 
     def hide(self):
         self.opened = False
@@ -219,8 +221,12 @@ class ViewHistoryView:
 
         if not current():
             return
-        pin = None
-        owns_pin = False
+        from ..recommendation_media import RecommendationSelection
+
+        history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+                                          if row.get('work_id'))) if not record else ()
+        nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
+        selection = None
         opened = False
         try:
             if self.parent.discovery is not None:
@@ -232,57 +238,35 @@ class ViewHistoryView:
                     await source.resolve_history_candidate(wid)
                     def resolve():return source._record_for(source._candidates[wid])
                     candidate = await source._wait(source._submit(resolve))
-                pin = self._reuse_or_acquire_pin(wid, candidate)
-                artwork = candidate.as_artwork()
+                if not current():
+                    return
+                selected_record = (getattr(self.parent.services, 'live_client', None), candidate)
+                if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
+                    artwork = candidate.as_artwork()
+                    pin = self.parent.services.acquire_ranking_images((candidate,))
+                    selection = RecommendationSelection(artwork, pin, owns_pin=True)
             else:
+                selected_record = None
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
-                pin = self.parent.services.images
-            if not current():
-                if owns_pin and pin is not self.parent.services.images:pin.close()
-                return
-            selection = SimpleNamespace(closed=False, artwork=artwork, images=pin,
-                close=(lambda:None))
-            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
-                                              if row.get('work_id'))) if not record else ()
-            nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
-            self.viewer.show(
-                selection, card_size='large',
-                work_ids=nav_ids,
-                on_select_work=(lambda target: self.open_work(target, record=False)) if nav_ids else None,
-            )
+                selection = RecommendationSelection(artwork, self.parent.services.images)
+            if selection is not None:
+                self.viewer.show(
+                    selection, card_size='large',
+                    work_ids=nav_ids,
+                    on_select_work=(lambda target: self.open_work(target, record=False)) if nav_ids else None,
+                )
+                self._selected_record = selected_record
+                selection = None  # The viewer owns the pin.
             opened = True
             if getattr(self.parent,'close_dialog_on_open',False):self.dialog.close()
         except Exception:
-            if owns_pin and pin is not None and pin is not self.parent.services.images:pin.close()
             if current():
                 self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
+        finally:
+            if selection is not None:
+                selection.close()
         if record and opened and current():
             await self.record_open(wid)
-
-    def _reuse_or_acquire_pin(self, wid, candidate):
-        reader = getattr(self.parent.services, 'live_client', None)
-        entry = self._pin_cache.get(wid)
-        if entry is not None:
-            cached_reader, cached_candidate, cached_pin = entry
-            if (cached_reader is reader and cached_candidate == candidate
-                    and not getattr(cached_pin, 'closed', False)):
-                self._pin_cache.move_to_end(wid)
-                return cached_pin
-            self._pin_cache.pop(wid, None)
-            active_pin = getattr(getattr(self.viewer, 'selection', None), 'images', None)
-            if cached_pin is not active_pin and not getattr(cached_pin, 'closed', False):
-                cached_pin.close()
-        pin = self.parent.services.acquire_ranking_images((candidate,))
-        self._pin_cache[wid] = (reader, candidate, pin)
-        if len(self._pin_cache) > 16:
-            active_pin = getattr(getattr(self.viewer, 'selection', None), 'images', None)
-            for old_wid, (_, _, old_pin) in list(self._pin_cache.items()):
-                if old_wid != wid and old_pin is not active_pin:
-                    self._pin_cache.pop(old_wid, None)
-                    if not getattr(old_pin, 'closed', False):
-                        old_pin.close()
-                    break
-        return pin
 
     def close(self):
         self.closed = True
@@ -290,8 +274,4 @@ class ViewHistoryView:
         self.timer.cancel()
         self.initial.cancel()
         self.viewer.close()
-        for _, _, pin in self._pin_cache.values():
-            if not getattr(pin, 'closed', False):
-                pin.close()
-        self._pin_cache.clear()
         self.dialog.close()

@@ -53,6 +53,10 @@ class RecommendationViewer(ViewerController):
         self.set_viewer_active(True)
         super().open(selection.artwork.work_id)
 
+    def has_selection(self, work_id, work_ids) -> bool:
+        return (self.selection is not None and not self.selection.closed
+                and self._viewer_state.selected_id == work_id and self._work_ids == work_ids)
+
     def _sync_work_navigation(self) -> None:
         art = self._viewer_state.selected_artwork
         if (self._work_ids and self._on_select_work is not None

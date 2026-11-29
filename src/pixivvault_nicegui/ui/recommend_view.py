@@ -517,6 +517,10 @@ class RecommendView:
             work_ids = next((ids for ids in self._viewer_lists.values() if work_id in ids), ())
         if work_id not in work_ids:
             return
+        viewer = self._recommend_viewer
+        if (self._opening is None and self._selection_media is self._media
+                and viewer.has_selection(work_id, work_ids)):
+            return
         opening=(work_id,generation,self.epoch)
         if self._opening==opening:return
         self._recommend_viewer.close_viewer(restore_focus=False)
