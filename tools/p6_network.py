@@ -39,6 +39,9 @@ ASSET_SINK = re.compile(r'''(?ix)\b(?:src|srcset)\s*=\s*["']?https?://|'''
 BOUND_ASSET = re.compile(r'\b(?:v-bind:src|:src|srcset)\s*=|\s:src\s*=')
 JS_DELEGATORS = {'run_javascript', 'add_head_html', 'add_body_html', 'html'}
 BROWSER_DELEGATORS = {'image', 'link', 'set_source', 'set_preload_source', 'to', 'props', 'style'}
+IMAGE_LOADING_WRAPPER = 'image_failure.loading_image'
+IMAGE_LOADING_WRAPPERS = {IMAGE_LOADING_WRAPPER, f'pixivvault_nicegui.ui.{IMAGE_LOADING_WRAPPER}'}
+IMAGE_FACTORIES = IMAGE_LOADING_WRAPPERS | {'nicegui.ui.image'}
 
 
 def strings(node):
@@ -66,6 +69,10 @@ def qualified(node, aliases):
         return f'{qualified(node.value, aliases)}.{node.attr}'
     if isinstance(node, ast.Call):
         return qualified(node.func, aliases)
+    if isinstance(node, ast.IfExp):
+        alternatives = {qualified(node.body, aliases), qualified(node.orelse, aliases)}
+        if alternatives <= IMAGE_FACTORIES:
+            return IMAGE_LOADING_WRAPPER
     return '?'
 
 
@@ -158,7 +165,8 @@ class Visitor(ast.NodeVisitor):
                                          owner.split('.', 1)[0] in NETWORK_MODULES):
                 self.add(node, f'getattr.{attr}')
         has_href = any(keyword.arg == 'href' for keyword in node.keywords)
-        if method in JS_DELEGATORS | BROWSER_DELEGATORS:
+        loading_wrapper = name in IMAGE_LOADING_WRAPPERS
+        if loading_wrapper or method in JS_DELEGATORS | BROWSER_DELEGATORS:
             fragments = [part for arg in [*node.args, *(kw.value for kw in node.keywords)] for part in strings(arg)]
             has_href = has_href or any(HREF.search(part) for part in fragments)
             if method in JS_DELEGATORS:
@@ -171,9 +179,11 @@ class Visitor(ast.NodeVisitor):
             if any(ASSET_SINK.search(part) or part.lower().startswith(('https://', 'http://'))
                    for part in fragments):
                 self.add(node, f'browser.{method}.external-url')
-            elif ((name.startswith('nicegui.ui.') and method in {'image', 'link'})
-                  or method in {'set_source', 'set_preload_source'}) and node.args:
-                self.add(node, f'browser.{method}.source')
+            else:
+                source_argument = node.args or (loading_wrapper and any(kw.arg == 'source' for kw in node.keywords))
+                if source_argument and (loading_wrapper or method in {'set_source', 'set_preload_source'}
+                                        or (name.startswith('nicegui.ui.') and method in {'image', 'link'})):
+                    self.add(node, f'browser.{method}.source')
         if has_href:
             self.add(node, 'browser.href')
         self.generic_visit(node)

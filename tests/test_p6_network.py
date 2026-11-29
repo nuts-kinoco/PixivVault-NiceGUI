@@ -38,6 +38,21 @@ def test_network_inventory_finds_external_asset_loads(tmp_path):
         ('index.html', 'browser.asset.external-url'), ('skin.css', 'browser.asset.external-url')]
 
 
+def test_network_inventory_tracks_the_shared_image_loading_wrapper(tmp_path):
+    (tmp_path / 'sample.py').write_text('''from nicegui import ui
+from pixivvault_nicegui.ui.image_failure import loading_image as preview
+def show(url):
+    preview(source=url)
+    preview("https://example.invalid/cover.png")
+    factory = preview if url else ui.image
+    factory(url)
+''')
+    sites = p6_network.inventory(tmp_path)
+    assert [site.target for site in sites] == [
+        'browser.loading_image.source', 'browser.loading_image.external-url', 'browser.loading_image.source']
+    assert len(p6_network.check(sites, {})) == 3
+
+
 def test_network_inventory_finds_deferred_urlopen(tmp_path):
     (tmp_path / 'deferred.py').write_text('''from urllib.request import urlopen
 import asyncio
