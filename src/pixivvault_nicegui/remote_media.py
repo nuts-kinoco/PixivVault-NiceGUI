@@ -14,6 +14,7 @@ from PIL import Image, UnidentifiedImageError
 
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
+from .managed_network_stop_cdn_batch import CDN_CONCURRENCY
 from .pixiv_read_client import HTTPStatusRejected
 from .request_policy import request_checkpoint
 
@@ -44,7 +45,7 @@ class RemoteBookmarkImages:
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
-        self._thumb_fetch_slots = BoundedSemaphore(4)
+        self._thumb_fetch_slots = BoundedSemaphore(CDN_CONCURRENCY)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None
@@ -52,6 +53,18 @@ class RemoteBookmarkImages:
         self._bytes, self._limit = 0, max_bytes
         self._pages: dict[str, tuple[str, ...]] = {}
         self._flights = {}
+
+    def append_author_records(self, records):
+        """Extend one unpublished author catalog with a validated suffix."""
+        with self._lock:
+            author = next(iter(self.works.values())).author_id
+            additions = {record.work_id: record for record in records}
+            if (self._closed or len(additions) != len(records)
+                    or self.works.keys() & additions.keys()
+                    or any(record.kind != 'illustration' or record.author_id != author
+                           or not record.thumbnail for record in records)):
+                raise ValueError('author image snapshot changed')
+            self.works.update(additions)
 
     def configure_cache(self, shared_cache):
         """Bind one application-owned aggregate cache before publication."""
@@ -358,7 +371,9 @@ class RemoteBookmarkImages:
                         return self._cache[key]
                 self._before_image_fetch()
                 request_checkpoint()
-                data = self.client.get_image_bytes(thumbnail_url(url))
+                read_image = (getattr(self.client, 'get_display_image_bytes', None)
+                              or self.client.get_image_bytes)
+                data = read_image(thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
             if variant == "thumb":

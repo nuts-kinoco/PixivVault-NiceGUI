@@ -528,13 +528,16 @@ class ManagedNetworkStopGate:
     @contextmanager
     def _connection_locked(self, *, allow_create: bool = False):
         with ExitStack() as cleanup, _gate_storage_io():
-            _reject_links(self.path)
-            existed = self.path.exists()
-            if not existed and not allow_create:
-                raise ManagedNetworkGateStorageError("managed gate state file missing")
-            if (self._database_identity is not None
-                    and _file_identity(self.path) != self._database_identity):
-                raise ManagedNetworkGateStorageError("managed gate database identity changed")
+            if self._database_identity is None:
+                _reject_links(self.path)
+                existed = self.path.exists()
+                if not existed and not allow_create:
+                    raise ManagedNetworkGateStorageError("managed gate state file missing")
+            else:
+                # Identity verification already checks links and file presence.
+                if _file_identity(self.path) != self._database_identity:
+                    raise ManagedNetworkGateStorageError("managed gate database identity changed")
+                existed = True
             conn = cleanup.enter_context(_open_gate_database(self.path, create=not existed))
             with self._acquisition_sql_check(_AcquisitionSqlCheck.CONFIGURE):
                 _configure_gate_connection(conn)
@@ -551,9 +554,9 @@ class ManagedNetworkStopGate:
             # indexes or triggers are part of our explicitly sealed schema.
             with self._acquisition_sql_check(_AcquisitionSqlCheck.SCHEMA):
                 _verify_gate_schema(conn)
-            _reject_links(self.path)
-            if (self._database_identity is not None
-                    and _file_identity(self.path) != self._database_identity):
+            if self._database_identity is None:
+                _reject_links(self.path)
+            elif _file_identity(self.path) != self._database_identity:
                 raise ManagedNetworkGateStorageError("managed gate database identity changed")
             yield conn
 

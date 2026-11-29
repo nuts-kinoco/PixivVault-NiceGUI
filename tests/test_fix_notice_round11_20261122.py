@@ -372,9 +372,11 @@ def test_last_fingerprint_publishes_first_known_shared_stop(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('read_failure', (False, True))
-@pytest.mark.parametrize('initial_selection', (False, True))
+@pytest.mark.parametrize(('initial_selection', 'display_cdn'), [
+    (False, False), (True, False), (False, True),
+])
 def test_old_owner_marker_close_failure_is_reported_with_its_primary(
-        tmp_path, monkeypatch, read_failure, initial_selection):
+        tmp_path, monkeypatch, read_failure, initial_selection, display_cdn):
     local, shared, credential = linked_owners(tmp_path)
     if initial_selection:
         old_profile = tmp_path / 'old-profile-fixture'
@@ -416,6 +418,8 @@ def test_old_owner_marker_close_failure_is_reported_with_its_primary(
         with pytest.raises(gate.ManagedNetworkGateStorageError, match=expected) as error:
             if initial_selection:
                 startup.attach_selected_histories(shared, (('native', old.root),))
+            elif display_cdn:
+                reader.get_display_image_bytes(IMAGE)
             else:
                 reader.get_image_bytes(IMAGE)
     assert not sent

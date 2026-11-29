@@ -318,11 +318,11 @@ class RankingView(RankingCardMenus):
         if append:self.gallery.more_button.set_text('読み込み中…')
         self.notice.set_text('取得中…')
         candidate_provider=None
+        rebuild_preferences = refresh_preferences or not self._preferred_built
         published = False
         old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
         try:
             candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
-                _rebuild=refresh_preferences or not self._preferred_built,
                 **({'previous':self.page} if append and getattr(self.page,'page_session',None) is not None else {}))
             if self.closed or not self.active or epoch!=self.epoch:return
             merged=merge_pages(self.page if append else None,candidate)
@@ -345,6 +345,12 @@ class RankingView(RankingCardMenus):
             self.notice.set_text(f'{merged.order_label} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note)
+            if rebuild_preferences:
+                # Cards already have their gated media URLs. Preference
+                # bookkeeping can finish while the browser requests images.
+                await asyncio.to_thread(self._rebuild_preferred)
+                if not self.closed and self.active and epoch == self.epoch:
+                    self.gallery.refresh_hearts()
         except RankingUnavailable:
             if not self.closed and self.active and epoch==self.epoch:
                 self.notice.set_text(self._retained_notice('このモードは利用できません。'))
@@ -368,11 +374,10 @@ class RankingView(RankingCardMenus):
             if not self.closed:
                 self.gallery.more_button.set_text('もっと見る')
                 self.fetch_button.enable();self._sync_result_controls()
-    def _fetch_with_hidden(self,*args,_rebuild=False,**kwargs):
+    def _fetch_with_hidden(self,*args,**kwargs):
         # 取得と同じ作業スレッドで、保存済みの「出さない」集合も読む（通信は取得の 1 回だけ）。
         value=self.services.ranking_source.fetch(*args,**kwargs)
         self._load_hidden_now()
-        if _rebuild:self._rebuild_preferred()
         return value
     def _rebuild_preferred(self):
         # 失敗しても印を諦めるだけで、ランキング本体は止めない（元 ranking_tab.py:519-530）。作った扱いにして取得ごとに引かない。

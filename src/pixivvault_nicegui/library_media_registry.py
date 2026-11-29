@@ -107,6 +107,9 @@ class PinnedLibraryImages:
     def artwork_for(self, work_id: str):
         return self.registry.artwork_for(self.token, work_id)
 
+    def append_author_records(self, records) -> None:
+        self.registry.append_author_records(self, records)
+
     def reuse_ranking_thumbnails(self, previous=None) -> None:
         self.registry.link_ranking_thumbnails(self, previous)
 
@@ -191,6 +194,18 @@ class LibraryImageRegistry:
             token = uuid4().hex
             self._versions[token] = _Version(None, remote, refs=1)
             return PinnedLibraryImages(self, token)
+
+    def append_author_records(self, pin, records) -> None:
+        from .remote_media import RemoteBookmarkImages
+
+        with self._lock:
+            version = self._version(pin.token)
+            remote = version.remote
+            if (pin.closed or pin.token == self._current or version.local is not None
+                    or version.thumbnail_tokens or type(remote) is not RemoteBookmarkImages
+                    or not remote.works):
+                raise ValueError('author image snapshot unavailable')
+            remote.append_author_records(records)
 
     def link_ranking_thumbnails(self, pin, previous) -> None:
         """Keep page-zero listing URLs stable across immutable ranking snapshots.

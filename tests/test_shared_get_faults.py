@@ -65,7 +65,10 @@ def fake_wire(patch, reply, *, before_headers=None, before_body=None):
 
     patch.setattr(socket, 'getaddrinfo', lambda *_: [(2, 1, 6, '', ('fixture.invalid', 443))])
     patch.setattr(socket, 'socket', lambda *_: Socket(state))
+    from pixivvault_nicegui import owned_https
+    # Owned read/write must neither reuse nor populate the process TLS cache.
     patch.setattr(ssl, 'create_default_context', TLS)
+    patch.setattr(owned_https, '_default_context', lambda _epoch: TLS())
     return state
 
 

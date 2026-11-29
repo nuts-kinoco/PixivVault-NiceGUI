@@ -1,0 +1,383 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
+
+import pytest
+
+from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
+from pixivvault_nicegui.owned_https import _HTTP_STOP_OBSERVER
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected, TransportFailed
+from test_fix_notice_round7_20261122 import linked_owners
+
+
+def image(number):
+    return f"https://i.pximg.net/generated/{number}.png"
+
+
+def test_eight_cdn_requests_overlap_and_ninth_waits(tmp_path):
+    local, shared, credential = linked_owners(tmp_path)
+    eight_started = Event()
+    ninth_started = Event()
+    release = Event()
+    lock = Lock()
+    started = []
+
+    def transport(request, *_):
+        assert not request.has_header("Cookie")
+        with lock:
+            started.append(request.full_url)
+            if len(started) == 8:
+                eight_started.set()
+            if len(started) == 9:
+                ninth_started.set()
+        assert release.wait(5)
+        return b"synthetic image"
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        with ThreadPoolExecutor(max_workers=9) as workers:
+            try:
+                pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(9)]
+                assert eight_started.wait(2)
+                assert not ninth_started.wait(.1)
+            finally:
+                release.set()
+            assert all(item.result(5) == b"synthetic image" for item in pending)
+    assert len(started) == 9
+    assert shared.preview_uncertain_get_recovery() is None
+
+
+@pytest.mark.parametrize("status", (401, 403, 429))
+def test_observed_stop_precedes_any_new_image_or_api(tmp_path, status):
+    local, shared, credential = linked_owners(tmp_path)
+    two_started = Event()
+    observed = Event()
+    release = Event()
+    lock = Lock()
+    started = []
+
+    def transport(request, *_):
+        with lock:
+            started.append(request.full_url)
+            if len(started) == 2:
+                two_started.set()
+        if request.full_url == image(0):
+            assert two_started.wait(3)
+            _HTTP_STOP_OBSERVER.get()(status, deferred=False)
+            observed.set()
+            assert release.wait(5)
+            raise HTTPStatusRejected(status)
+        if request.full_url == image(1):
+            assert release.wait(5)
+            raise TransportFailed()
+        pytest.fail("new network send after observation")
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            try:
+                first = workers.submit(reader.get_display_image_bytes, image(0))
+                peer = workers.submit(reader.get_display_image_bytes, image(1))
+                assert observed.wait(4)
+                late_image = workers.submit(reader.get_display_image_bytes, image(2))
+                api = workers.submit(reader._get, "home", "https://www.pixiv.net/", deadline=10**12)
+            finally:
+                release.set()
+            with pytest.raises(ManagedNetworkStopped) as error:
+                first.result(5)
+            assert error.value.status_code == status
+            with pytest.raises((TransportFailed, ManagedNetworkStopped)):
+                peer.result(5)
+            for item in (late_image, api):
+                with pytest.raises(ManagedNetworkStopped) as error:
+                    item.result(5)
+                assert error.value.status_code == status
+    assert sorted(started) == [image(0), image(1)]
+    assert shared.gate.snapshot().status_code == status
+    assert local.gate.snapshot().status_code == status
+
+
+def test_cdn_disconnect_leaves_no_recovery(tmp_path):
+    local, shared, credential = linked_owners(tmp_path)
+
+    def transport(request, *_):
+        if request.full_url == image(0):
+            raise TransportFailed()
+        return b"synthetic image"
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        with pytest.raises(TransportFailed):
+            reader.get_display_image_bytes(image(0))
+        assert reader.get_display_image_bytes(image(1)) == b"synthetic image"
+    assert shared.preview_uncertain_get_recovery() is None
+
+
+@pytest.mark.parametrize("status", [None, 401, 403, 429])
+@pytest.mark.asyncio
+async def test_dead_display_batch_uses_existing_recovery_screen(tmp_path, status):
+    import subprocess
+    import sys
+    from nicegui import Client, ui
+    from pixivvault_nicegui.managed_network_stop_shared_scope import ManagedUserNetworkStopScope
+    from pixivvault_nicegui.ui.shared_get_recovery_view import SharedGetRecoveryView
+
+    _, shared, _ = linked_owners(tmp_path)
+    script = """
+import os, sys
+from pathlib import Path
+from pixivvault_nicegui.managed_network_stop_shared_scope import ManagedUserNetworkStopScope
+from pixivvault_nicegui.managed_network_stop_public_cdn import bind_public_cdn_shared_stop
+from pixivvault_nicegui.owned_https import _HTTP_STOP_OBSERVER
+from pixivvault_nicegui.pixiv_read_client import PublicImageReadClient, _OwnedReadTransport
+
+def fake_dispatch(*args):
+    print('sent', flush=True)
+    if sys.argv[2] != 'None':
+        _HTTP_STOP_OBSERVER.get()(int(sys.argv[2]), deferred=False)
+        print('observed', flush=True)
+    sys.stdin.read(1)
+    raise AssertionError('expected forced process exit')
+
+_OwnedReadTransport.__call__ = fake_dispatch
+scope = ManagedUserNetworkStopScope(Path(sys.argv[1]))
+with_client = PublicImageReadClient()
+bind_public_cdn_shared_stop(with_client, scope)
+with_client.get_display_image_bytes('https://i.pximg.net/generated/1.png')
+"""
+    with subprocess.Popen([sys.executable, '-B', '-c', script, str(shared.root), str(status)],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as child:
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                received = worker.submit(child.stdout.readline)
+                try:
+                    assert received.result(timeout=8).strip() == b'sent'
+                    if status is not None:
+                        assert worker.submit(child.stdout.readline).result(timeout=8).strip() == b'observed'
+                    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateBusy
+                    with pytest.raises(ManagedNetworkGateBusy):
+                        shared.preview_uncertain_get_recovery()
+                finally:
+                    child.kill()
+                    child.wait(timeout=8)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=8)
+
+    reopened = ManagedUserNetworkStopScope(shared.root)
+    marker = reopened.gate.inflight_path.read_bytes()
+    assert marker.startswith(b'pixivvault-user-pixiv-cdn-batch-v3\n')
+    client = Client(ui.page('/_cdn_batch_recovery'))
+    try:
+        with client:
+            view = SharedGetRecoveryView(reopened)
+            try:
+                await view.inspect_summary()
+                await view.open()
+                if status in (403, 429):
+                    assert view.plan is None
+                    assert reopened.gate.snapshot().status_code == status
+                    assert reopened.gate.inflight_path.read_bytes() == marker
+                else:
+                    assert view.plan.stop_status == status and not view.confirm_button.enabled
+                    view.acknowledge.set_value(True)
+                    await view.recover()
+                    assert not reopened.gate.inflight_path.exists()
+                    assert reopened.gate.snapshot().status_code == status
+            finally:
+                view.close()
+    finally:
+        client.delete()
+
+
+def test_failed_cdn_stop_commit_retains_observation_and_denies_send(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError
+    from pixivvault_nicegui.managed_network_stop_shared_scope import ManagedUserNetworkStopScope
+
+    local, shared, credential = linked_owners(tmp_path)
+    sent = []
+
+    def transport(request, *_):
+        sent.append(request.full_url)
+        _HTTP_STOP_OBSERVER.get()(401, deferred=False)
+        raise HTTPStatusRejected(401)
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        def fail_commit(status):
+            assert status == 401
+            raise ManagedNetworkGateStorageError('synthetic STOP write failure')
+
+        monkeypatch.setattr(shared.gate, '_trip_locked', fail_commit)
+        with pytest.raises(ManagedNetworkGateStorageError):
+            reader.get_display_image_bytes(image(0))
+        with pytest.raises((ManagedNetworkGateStorageError, ManagedNetworkStopped)):
+            reader.get_display_image_bytes(image(1))
+        with pytest.raises((ManagedNetworkGateStorageError, ManagedNetworkStopped)):
+            reader._get('home', 'https://www.pixiv.net/', deadline=10**12)
+    assert sent == [image(0)]
+    assert shared.gate.inflight_path.read_bytes().endswith(b'v3\n1')
+    reopened = ManagedUserNetworkStopScope(shared.root)
+    plan = reopened.preview_uncertain_get_recovery()
+    assert plan.stop_status == 401
+    reopened.recover_uncertain_get(plan, confirmed=True)
+    assert reopened.gate.snapshot().status_code == local.gate.snapshot().status_code == 401
+
+
+def test_cdn_stop_cancels_real_peer_socket(tmp_path, monkeypatch):
+    import socket
+    from pixivvault_nicegui.owned_https import OwnedHTTPSConnection
+
+    local, shared, credential = linked_owners(tmp_path)
+    reached_wire = Event()
+
+    def read_request(sock):
+        request = b''
+        while not request.endswith(b'\r\n\r\n'):
+            chunk = sock.recv(8192)
+            assert chunk
+            request += chunk
+        return request
+
+    stop_socket, stop_server = socket.socketpair()
+    peer_socket, peer_server = socket.socketpair()
+    with stop_socket, stop_server, peer_socket, peer_server:
+        stop_pair, peer_pair = (stop_socket, stop_server), (peer_socket, peer_server)
+        for sock in (*stop_pair, *peer_pair):
+            sock.settimeout(5)
+        sockets = iter((peer_socket, stop_socket))
+
+        def connect(connection):
+            sock = next(sockets)
+            owner = connection.owner
+            registration = owner.fence.register(sock, owner.epoch)
+            registration.__enter__()
+            owner.registrations.append(registration)
+            owner.sockets.append(sock)
+            owner.fence.activate(sock, owner.epoch)
+            connection.sock = sock
+
+        monkeypatch.setattr(OwnedHTTPSConnection, 'connect', connect)
+        with create_shared_profile_reader(local, credential, shared.gate,
+                                          shared_owner_check=shared._check_owner) as reader:
+            with ThreadPoolExecutor(max_workers=3) as worker:
+                def server():
+                    assert b'/generated/1.png ' in read_request(peer_server)
+                    reached_wire.set()
+                    assert b'/generated/0.png ' in read_request(stop_server)
+                    stop_server.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n')
+                    assert peer_server.recv(1) == b''
+                    # Simulate the peer reacting to EOF so WinSock wakes a
+                    # local timed read, which can outlive the shutdown call.
+                    peer_server.shutdown(socket.SHUT_RDWR)
+
+                serving = worker.submit(server)
+                peer = worker.submit(reader.get_display_image_bytes, image(1))
+                assert reached_wire.wait(5)
+                stopped = worker.submit(reader.get_display_image_bytes, image(0))
+                serving.result(timeout=6)
+                with pytest.raises(ManagedNetworkStopped) as error:
+                    stopped.result(timeout=6)
+                assert error.value.status_code == 403
+                with pytest.raises((TransportFailed, ManagedNetworkStopped)):
+                    peer.result(timeout=6)
+    assert shared.gate.snapshot().status_code == 403
+
+
+def test_legacy_uncertain_record_is_untouched_by_display_batch(tmp_path):
+    from pixivvault_nicegui.managed_network_stop_shared_scope import (
+        SharedGetOutcomeUncertain, _PENDING_GET_BYTES,
+    )
+
+    local, shared, credential = linked_owners(tmp_path)
+    sent = []
+    shared.gate.inflight_path.write_bytes(_PENDING_GET_BYTES)
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner,
+                                      transport=lambda *args: sent.append(args)) as reader:
+        with pytest.raises(SharedGetOutcomeUncertain):
+            reader.get_display_image_bytes(image(0))
+        with pytest.raises(SharedGetOutcomeUncertain):
+            reader._get('home', 'https://www.pixiv.net/', deadline=10**12)
+    assert not sent and shared.gate.inflight_path.read_bytes() == _PENDING_GET_BYTES
+
+
+def test_display_429_stops_once_with_bounded_job_policy_installed(tmp_path):
+    from test_fix_notice_sweep_20261122 import retry_policy
+
+    local, shared, credential = linked_owners(tmp_path)
+    sent = []
+
+    def reject(request, *_):
+        sent.append(request.full_url)
+        raise HTTPStatusRejected(429)
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=reject) as reader:
+        reader.set_retry_policy(retry_policy([0.0]))
+        with pytest.raises(ManagedNetworkStopped) as error:
+            reader.get_display_image_bytes(image(0))
+        assert error.value.status_code == 429
+        with pytest.raises(ManagedNetworkStopped):
+            reader.get_image_bytes(image(1))
+    assert sent == [image(0)]
+    assert shared.gate.snapshot().status_code == local.gate.snapshot().status_code == 429
+
+
+def test_unknown_display_outcome_fences_both_paths(tmp_path):
+    from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+
+    local, shared, credential = linked_owners(tmp_path)
+    sent = []
+
+    def transport(request, *_):
+        sent.append(request.full_url)
+        error = TransportFailed()
+        error.stop_status_unverified = True
+        raise error
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        with pytest.raises(TransportFailed):
+            reader.get_display_image_bytes(image(0))
+        with pytest.raises(SharedGetOutcomeUncertain):
+            reader.get_display_image_bytes(image(1))
+        with pytest.raises(SharedGetOutcomeUncertain):
+            reader._get('home', 'https://www.pixiv.net/', deadline=10**12)
+    assert sent == [image(0)]
+    assert shared.preview_uncertain_get_recovery() is not None
+
+
+def test_unverified_display_socket_cleanup_blocks_live_recovery(tmp_path):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateBusy
+    from pixivvault_nicegui.managed_network_stop_shared_scope import (
+        SharedGetOutcomeUncertain, _LIVE_GET_LEASES,
+    )
+
+    local, shared, credential = linked_owners(tmp_path)
+    sent = []
+
+    def transport(request, *_):
+        sent.append(request.full_url)
+        error = TransportFailed()
+        error.cleanup_failed = True
+        raise error
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=transport) as reader:
+        try:
+            with pytest.raises(TransportFailed):
+                reader.get_display_image_bytes(image(0))
+            with pytest.raises(ManagedNetworkGateBusy):
+                shared.preview_uncertain_get_recovery()
+            with pytest.raises(SharedGetOutcomeUncertain):
+                reader.get_display_image_bytes(image(1))
+            with pytest.raises(SharedGetOutcomeUncertain):
+                reader._get('home', 'https://www.pixiv.net/', deadline=10**12)
+            assert sent == [image(0)]
+        finally:
+            for path, identity in tuple(_LIVE_GET_LEASES):
+                if path == shared.gate.inflight_path:
+                    shared.gate._release_lease(identity)

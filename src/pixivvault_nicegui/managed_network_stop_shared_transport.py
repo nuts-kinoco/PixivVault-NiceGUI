@@ -161,7 +161,7 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
     silently skips the outer durable trip.
     """
 
-    __slots__ = ("shared_gate", "shared_owner_check")
+    __slots__ = ("shared_gate", "shared_owner_check", "cdn")
     resource_authority = 'shared'
 
     def __init__(self, previous: _ProfileBoundTransport,
@@ -188,6 +188,18 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
         with _report_stop_authority('shared'):
             self.shared_generation = (ManagedNetworkStopGate.snapshot(shared_gate).revision // 2
                                       if shared_generation is None else shared_generation)
+        from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
+        self.cdn = None
+        if type(shared_gate) is ManagedUserNetworkStopGate:
+            from .managed_network_stop_cdn_batch import ParallelCdnRequests
+            self.cdn = ParallelCdnRequests(self, self.transport, shared_gate, local=self.gate,
+                                           validate_owner=self._validate_cdn_owner)
+
+    def _validate_cdn_owner(self):
+        with super()._admission_owner_checks(), _report_stop_authority('shared'):
+            if self.shared_owner_check is not None:
+                with _gate_storage_io('shared STOP owner unavailable'):
+                    self.shared_owner_check()
 
     def _require_generation(self, local_revision, shared_revision=None):
         super()._require_generation(local_revision)

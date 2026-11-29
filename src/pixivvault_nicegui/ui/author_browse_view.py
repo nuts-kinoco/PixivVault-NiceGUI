@@ -118,12 +118,16 @@ class AuthorBrowseView:
             self.gallery.owner = self
         self.retry.set_visibility(False)
 
-    async def _records(self, author_id):
+    async def _records(self, author_id, on_batch):
         if author_id in self.cache:
             return self.cache[author_id]
         task = self.pending.get(author_id)
         if task is None:
-            task = asyncio.create_task(asyncio.to_thread(read_author, self.reader, author_id))
+            loop = asyncio.get_running_loop()
+            options = {}
+            if callable(getattr(self.reader, 'get_user_work_batches', None)):
+                options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
+            task = asyncio.create_task(asyncio.to_thread(read_author, self.reader, author_id, **options))
             self.pending[author_id] = task
         try:
             records = await asyncio.shield(task)
@@ -133,6 +137,32 @@ class AuthorBrowseView:
         finally:
             if task.done() and self.pending.get(author_id) is task:
                 self.pending.pop(author_id)
+
+    async def _warm_author_previews(self, pin, records, epoch):
+        from ..managed_network_stop_cdn_batch import CDN_CONCURRENCY
+        from ..pixiv_read_client import ClientClosed
+        from ..request_policy import request_scope
+
+        def current():
+            if not self._usable(epoch) or pin.closed:
+                raise ClientClosed()
+
+        def load(record):
+            try:
+                with request_scope(checkpoint=current):
+                    current()
+                    pin.get(record.work_id, 0, 'thumb')
+            except (ClientClosed, RuntimeError, ValueError):
+                pass  # The visible card can retry through its normal URL.
+
+        async def fill():
+            for record in pending:
+                if not self._usable(epoch) or pin.closed:
+                    return
+                await asyncio.to_thread(load, record)
+
+        pending = iter(records)
+        await asyncio.gather(*(fill() for _ in range(min(CDN_CONCURRENCY, len(records)))))
 
     async def show(self, author_id, name):
         if (self.closed or getattr(self.services, 'closing', False)
@@ -171,11 +201,38 @@ class AuthorBrowseView:
         self.gallery.set_viewer_active(False)
         self.gallery.root.set_visibility(False)
         candidate, previous = None, self.pin
+        early_prefix = ()
+        receiving = True
+
+        def start_previews(batch):
+            nonlocal candidate, early_prefix
+            if not receiving or early_prefix or not self._usable(epoch):
+                return
+            previews = tuple(record for record in batch if record.thumbnail)
+            if not previews:
+                return
+            from ..library_media_registry import PinnedLibraryImages
+            try:
+                pin = self.services.acquire_ranking_images(previews)
+            except (ValueError, RuntimeError):
+                return
+            if not isinstance(pin, PinnedLibraryImages):
+                pin.close()
+                return
+            candidate, early_prefix = pin, batch
+            asyncio.create_task(self._warm_author_previews(pin, previews[:50], epoch))
+
         try:
-            records = await self._records(author_id)
+            records = await self._records(author_id, start_previews)
+            receiving = False
             if not self._usable(epoch):
                 return
-            candidate = self.services.acquire_ranking_images(tuple(r for r in records if r.thumbnail))
+            if candidate is None:
+                candidate = self.services.acquire_ranking_images(tuple(r for r in records if r.thumbnail))
+            else:
+                if records[:len(early_prefix)] != early_prefix:
+                    raise ValueError('author media prefix changed')
+                candidate.append_author_records(tuple(r for r in records[len(early_prefix):] if r.thumbnail))
             self.proxy.images = candidate
             self.missing_previews = {r.work_id for r in records if not r.thumbnail}
             state = GalleryState(tuple(r.as_artwork() for r in records), page_size=50)
@@ -196,6 +253,7 @@ class AuthorBrowseView:
                 self.status.set_text('作者の作品を取得できませんでした。再取得できます。')
                 self.retry.set_visibility(True)
         finally:
+            receiving = False
             if self._usable(epoch):
                 self.follow_actions.refresh()
             if candidate is not None:

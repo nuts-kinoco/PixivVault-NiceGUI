@@ -12,6 +12,7 @@ from .managed_network_stop_shared_scope import (
     ManagedUserNetworkStopScope, _SealedOwnerTransport,
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport
+from .managed_network_stop_cdn_batch import ParallelCdnRequests
 from .pixiv_read_client import PublicImageReadClient
 
 
@@ -42,5 +43,8 @@ def bind_public_cdn_shared_stop(client: PublicImageReadClient,
         raise ManagedNetworkGateStorageError("sealed public CDN STOP owner required")
     scope._check_owner()
     transport._idle_notice_gate = scope.gate
-    client._transport = _SealedOwnerTransport(
+    sealed = _SealedOwnerTransport(
         scope, ManagedNetworkStopTransport(scope.gate, transport))
+    sealed.cdn = ParallelCdnRequests(sealed, transport, scope.gate,
+                                     validate_owner=scope._check_owner)
+    client._transport = sealed
