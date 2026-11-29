@@ -113,6 +113,30 @@ def test_cdn_disconnect_leaves_no_recovery(tmp_path):
     assert shared.preview_uncertain_get_recovery() is None
 
 
+def test_cdn_checks_each_native_marker_once_per_owner_check(tmp_path, monkeypatch):
+    from pixivvault_nicegui import managed_network_stop_profile_scope as profile_scope
+    from pixivvault_nicegui import native_profile
+
+    local, shared, credential = linked_owners(tmp_path)
+    checked = []
+    verify = native_profile._owned_marker
+
+    def record(root, marker, identity):
+        if root == local.root:
+            checked.append(marker)
+        return verify(root, marker, identity)
+
+    monkeypatch.setattr(profile_scope, '_owned_marker', record)
+    monkeypatch.setattr(native_profile, '_owned_marker', record)
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner,
+                                      transport=lambda *_: b'image') as reader:
+        checked.clear()
+        assert reader.get_display_image_bytes(image(0)) == b'image'
+        assert checked.count(native_profile.PROFILE_MARKER) == 1
+        assert checked.count(profile_scope._SCOPE_MARKER) == 1
+
+
 def test_cdn_owner_check_covers_only_already_joined_requests(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from pixivvault_nicegui.managed_network_stop_cdn_batch import ParallelCdnRequests
@@ -174,6 +198,61 @@ def test_cdn_owner_check_covers_only_already_joined_requests(tmp_path, monkeypat
                 finish.set()
             assert all(item.result(4) == b'image' for item in pending)
     assert sorted(sent) == [image(i) for i in range(4)]
+
+
+def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError
+
+    local, shared, credential = linked_owners(tmp_path)
+    first_sent, first_check, second_check, late_joined, release, finish = (Event() for _ in range(6))
+    checks, sent = [], []
+
+    def validate():
+        checks.append(None)
+        if len(checks) == 1:
+            first_check.set()
+            assert release.wait(5)
+        else:
+            second_check.set()
+            raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+
+    def wire(request, *_):
+        sent.append(request.full_url)
+        first_sent.set()
+        assert finish.wait(5)
+        return b'image'
+
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=wire) as reader:
+        cdn = reader._transport.cdn
+        cdn.validate_owner = validate
+        original_join = cdn._join
+
+        def join(deadline):
+            exchange = original_join(deadline)
+            if len(exchange.batch.exchanges) == 3:
+                late_joined.set()
+            return exchange
+
+        monkeypatch.setattr(cdn, '_join', join)
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            primary = workers.submit(reader.get_display_image_bytes, image(0))
+            try:
+                assert first_sent.wait(3)
+                next_image = workers.submit(reader.get_display_image_bytes, image(1))
+                assert first_check.wait(3)
+                later = workers.submit(reader.get_display_image_bytes, image(2))
+                assert late_joined.wait(3)
+                assert not second_check.wait(.15)
+                release.set()
+                with pytest.raises(ManagedNetworkGateStorageError):
+                    later.result(3)
+                assert second_check.is_set()
+            finally:
+                release.set()
+                finish.set()
+            assert primary.result(3) == next_image.result(3) == b'image'
+    assert sorted(sent) == [image(0), image(1)]
 
 
 @pytest.mark.parametrize("status", [None, 401, 403, 429])

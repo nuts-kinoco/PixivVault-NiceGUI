@@ -72,6 +72,7 @@ class _Batch:
         self.changed = admission.changed
         self.ready, self.empty, self.done = Event(), Event(), Event()
         self.exchanges = set()
+        self.owner_check = None
         self.stop = None
         self.failure = None
         self.final_error = None
@@ -80,23 +81,33 @@ class _Batch:
         self.retain = False
 
     def check_joined_owner(self, exchange, validate, deadline):
-        with self.changed:
-            self.require_open()
-            check = exchange.owner_check
-            if check is None:
-                check = _OwnerCheck()
-                for peer in self.exchanges:
-                    if peer.joined and peer.owner_check is None:
-                        peer.owner_check = check
-                leader = True
-            else:
-                leader = False
+        while True:
+            with self.changed:
+                self.require_open()
+                check = exchange.owner_check
+                if check is not None:
+                    leader = False
+                    break
+                previous = self.owner_check
+                if previous is None:
+                    check = self.owner_check = _OwnerCheck()
+                    for peer in self.exchanges:
+                        if peer.joined and peer.owner_check is None:
+                            peer.owner_check = check
+                    leader = True
+                    break
+            # A new join cannot use the earlier proof. Wait for the next
+            # check to cover all joins accumulated during this one.
+            if not previous.done.wait(max(0, deadline - monotonic())):
+                raise ReadDeadlineExceeded()
         if leader:
             try:
                 validate()
                 check.verified = True
             finally:
-                check.done.set()
+                with self.changed:
+                    self.owner_check = None
+                    check.done.set()
         else:
             if not check.done.wait(max(0, deadline - monotonic())):
                 raise ReadDeadlineExceeded()
