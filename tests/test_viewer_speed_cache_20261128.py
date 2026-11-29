@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import io
+from dataclasses import replace
+from types import SimpleNamespace
+
+import httpx
+import pytest
 from PIL import Image
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
@@ -98,4 +103,56 @@ def test_remote_cross_pin_cache_is_isolated_across_different_clients():
     finally:
         pin_a.close()
         pin_b.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
+async def test_viewer_preload_url_can_only_read_verified_pages():
+    from fastapi import FastAPI
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.ui.viewer_controller import ViewerController
+
+    class TwoPages(CountingClient):
+        def get_artwork_pages(self, wid):
+            return super().get_artwork_pages(wid) + [f'https://i.pximg.net/img-master/img/{wid}_p1_master1200.jpg']
+
+    reader = TwoPages(_jpeg())
+    record = replace(_record(), page_count=2)
+    cache = SharedImageCache(max_bytes=8 * 1024 * 1024)
+    registry = LibraryImageRegistry(SimpleNamespace(close=lambda: None, configure_cache=lambda _: None),
+                                    shared_cache=cache)
+    pin = registry.acquire_catalog(RemoteBookmarkImages(reader, (record,)))
+    app = FastAPI()
+    register_media_routes(app, registry)
+    sources = []
+    ctl = SimpleNamespace(
+        _viewer_state=SimpleNamespace(closed=False, viewer_open=True, selected_artwork=record.as_artwork(),
+                                      selected_page=0),
+        _viewer_active=True, _quality='view', _request_serial=1, _decoded_generation=None,
+        _image_provider=pin, services=SimpleNamespace(images=pin),
+        viewer=SimpleNamespace(client=SimpleNamespace(has_socket_connection=True)),
+        viewer_image=SimpleNamespace(set_preload_source=sources.append),
+    )
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://offline.invalid') as web:
+            page = pin.url(record.work_id, 1, 'view')
+            ViewerController._prefetch_next_view_page(ctl, before_decode=True)
+            assert sources == []
+            assert (await web.get(page + '&verified_view=1')).status_code == 404
+            assert (reader.page_calls, reader.image_calls) == (0, 0)
+
+            assert (await web.get(pin.url(record.work_id, 0, 'view'))).status_code == 200
+            ViewerController._prefetch_next_view_page(ctl, before_decode=True)
+            assert sources == [page + '&verified_view=1']
+            assert (await web.get(sources[0])).content == reader.raw
+            assert (await web.get(page)).content == reader.raw
+            assert (reader.page_calls, reader.image_calls) == (1, 2)
+
+            cache.clear()
+            assert (await web.get(sources[0])).status_code == 404
+            assert (reader.page_calls, reader.image_calls) == (1, 2)
+    finally:
+        pin.close()
+        registry.close()
         cache.close()

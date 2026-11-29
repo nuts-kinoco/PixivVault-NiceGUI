@@ -14,8 +14,10 @@ from PIL import Image, UnidentifiedImageError
 
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
-from .pixiv_read_client import HTTPStatusRejected
-from .request_policy import request_checkpoint
+from .list_thumbnail_prefetch import ListThumbnailCancelled
+from .managed_network_stop_cdn_batch import CDN_CONCURRENCY, CDN_PREPARATION_SLOTS
+from .pixiv_read_client import HTTPStatusRejected, read_display_image
+from .request_policy import request_checkpoint, request_send_checkpoint
 
 
 _CURRENT_GENERATION = object()
@@ -44,7 +46,11 @@ class RemoteBookmarkImages:
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
-        self._thumb_fetch_slots = BoundedSemaphore(4)
+        display_reader = getattr(client, 'get_display_image_bytes', None)
+        fetch_slots = CDN_CONCURRENCY if callable(display_reader) else 4
+        if getattr(getattr(client, '_transport', None), 'cdn', None) is not None:
+            fetch_slots += CDN_PREPARATION_SLOTS
+        self._thumb_fetch_slots = BoundedSemaphore(fetch_slots)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None
@@ -52,6 +58,18 @@ class RemoteBookmarkImages:
         self._bytes, self._limit = 0, max_bytes
         self._pages: dict[str, tuple[str, ...]] = {}
         self._flights = {}
+
+    def append_author_records(self, records):
+        """Extend one unpublished author catalog with a validated suffix."""
+        with self._lock:
+            author = next(iter(self.works.values())).author_id
+            additions = {record.work_id: record for record in records}
+            if (self._closed or len(additions) != len(records)
+                    or self.works.keys() & additions.keys()
+                    or any(record.kind != 'illustration' or record.author_id != author
+                           or not record.thumbnail for record in records)):
+                raise ValueError('author image snapshot changed')
+            self.works.update(additions)
 
     def configure_cache(self, shared_cache):
         """Bind one application-owned aggregate cache before publication."""
@@ -140,6 +158,22 @@ class RemoteBookmarkImages:
                 self._shared_owner.put_meta(('remote-pages', scope, record.remote_id), pages,
                                             generation=generation)
 
+    def _verified_view_pages(self, record, generation):
+        if record.kind != 'illustration' or record.illustration_type == 2 or not record.page_count_known:
+            return None
+        pages = (self._pages.get(record.work_id) if self._shared_owner is None
+                 else self._shared_pages(record.remote_id, generation))
+        return pages if pages is not None and len(pages) == record.page_count else None
+
+    def has_verified_view_page(self, work_id, page_no):
+        with self._lock:
+            record = self._record(work_id, page_no, 'view')
+            generation = self._shared_owner.generation if self._shared_owner is not None else None
+            return self._verified_view_pages(record, generation) is not None
+
+    def get_verified_view_page(self, work_id, page_no):
+        return self.get_with_variant(work_id, page_no, 'view', verified_only=True).blob
+
     def _shared_blob_key(self, remote_id: str, page_no: int, variant: str, url: str):
         scope = self._client_scope()
         if scope is None:
@@ -195,33 +229,60 @@ class RemoteBookmarkImages:
     def get(self, work_id: str, page_no: int = 0, variant: str = "view") -> ImageBlob:
         return self.get_with_variant(work_id, page_no, variant).blob
 
+    def can_prefetch_thumbnail(self, work_id):
+        with self._lock:
+            record = self.works.get(work_id)
+            return (not self._closed and record is not None and bool(record.thumbnail)
+                    and getattr(getattr(self.client, '_transport', None), 'cdn', None) is not None)
+
     def get_with_variant(self, work_id: str, page_no: int = 0,
-                         variant: str = "view") -> RemoteImageWithVariant:
+                         variant: str = "view", *, verified_only=False) -> RemoteImageWithVariant:
         """Foreground and learning-prefetch requests share one in-flight read."""
         with self._lock:
-            self._record(work_id,page_no,variant)
+            record = self._record(work_id, page_no, variant)
             generation = self._shared_owner.generation if self._shared_owner is not None else None
-            key = (work_id, page_no, variant, generation)
-            future=self._flights.get(key)
-            owner=future is None
-            if owner:
-                future=Future();self._flights[key]=future
-        if not owner:
-            result=future.result()
-            with self._lock:self._record(work_id,page_no,variant)
+            pages = self._verified_view_pages(record, generation) if verified_only else None
+            if verified_only and pages is None:
+                raise ValueError('verified viewer pages unavailable')
+            shared_key = (self._shared_blob_key(record.remote_id, page_no, variant, record.thumbnail)
+                          if variant == 'thumb' and record.thumbnail else None)
+            if shared_key is None:
+                flights, lock = self._flights, self._lock
+                key = (work_id, page_no, variant, generation)
+            else:
+                flights, lock = self._shared_owner._thumbnail_flights, self._shared_owner._lock
+                key = (shared_key, generation)
+        while True:
+            with lock:
+                future = flights.get(key)
+                if future is None:
+                    future = flights[key] = Future()
+                    break
+            try:
+                result = future.result()
+            except ListThumbnailCancelled:
+                # An active view can take over an image cancelled before send.
+                request_send_checkpoint()
+                continue
+            with self._lock:
+                self._record(work_id, page_no, variant)
             return result
         try:
-            result=self._get_uncached(work_id,page_no,variant,generation)
+            result=self._get_uncached(work_id,page_no,variant,generation, pages)
             with self._lock:
                 self._record(work_id,page_no,variant)
                 future.set_result(result)
             return result
         except BaseException as exc:
+            with lock:
+                if flights.get(key) is future:
+                    flights.pop(key)
             future.set_exception(exc)
             raise
         finally:
-            with self._lock:
-                if self._flights.get(key) is future:self._flights.pop(key)
+            with lock:
+                if flights.get(key) is future:
+                    flights.pop(key)
 
     @staticmethod
     def _cached_variant(cached, requested):
@@ -251,7 +312,8 @@ class RemoteBookmarkImages:
                 self._bytes += size
         return entry
 
-    def _get_uncached(self, work_id: str, page_no: int, variant: str, generation) -> RemoteImageWithVariant:
+    def _get_uncached(self, work_id: str, page_no: int, variant: str, generation,
+                      verified_pages=None) -> RemoteImageWithVariant:
         key = (work_id, page_no, variant)
         with self._lock:
             record = self._record(work_id, page_no, variant)
@@ -292,7 +354,7 @@ class RemoteBookmarkImages:
                 for original_url in pages:
                     thumbnail_url(original_url)
                 with self._lock:self._record(work_id,page_no,variant)
-                raw=self.client.get_image_bytes(pages[page_no])
+                raw=read_display_image(self.client, pages[page_no])
                 blob=verified_original_blob(raw)
             except Exception:
                 raise RuntimeError('remote original image unavailable') from None
@@ -322,11 +384,10 @@ class RemoteBookmarkImages:
                 actual = 'thumb_192' if variant == 'thumb' else (
                     'listing_thumb_fallback' if use_listing_thumbnail else 'novel_cover')
             else:
-                with self._lock:
-                    pages = (self._pages.get(work_id) if self._shared_owner is None
-                             else self._shared_pages(record.remote_id, generation))
-                    if pages is not None and len(pages) != record.page_count:
-                        pages = None
+                pages = verified_pages
+                if pages is None:
+                    with self._lock:
+                        pages = self._verified_view_pages(record, generation)
                 if pages is None:
                     with self._lock:
                         self._record(work_id, page_no, variant)
@@ -358,7 +419,7 @@ class RemoteBookmarkImages:
                         return self._cache[key]
                 self._before_image_fetch()
                 request_checkpoint()
-                data = self.client.get_image_bytes(thumbnail_url(url))
+                data = read_display_image(self.client, thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
             if variant == "thumb":
@@ -381,6 +442,8 @@ class RemoteBookmarkImages:
                     with self._lock:
                         self._record(work_id, page_no, variant)
                     blob = verified_view_blob(data)
+        except ListThumbnailCancelled:
+            raise
         except Exception as error:
             # HTTP exception strings and Pillow messages may contain external data.
             if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:

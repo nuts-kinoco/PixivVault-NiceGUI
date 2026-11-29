@@ -20,9 +20,9 @@ import uuid
 from .gate_refusal_state import record_gate_refusal
 from .managed_network_stop_gate import (
     ManagedNetworkGateStorageError, ManagedNetworkStopGate,
-    _byte_lock_contended, _file_identity, _lock_open_contended,
+    _acquire_stop_byte_after_turn, _byte_lock_contended, _file_identity, _lock_open_contended,
     _gate_cleanup, _open_existing_stop_lock, _reject_links, _run_gate_cleanup,
-    _set_stop_byte_lock, _verify_open_stop_lock,
+    _set_stop_byte_lock, _stop_file_turn, _verify_open_stop_lock,
 )
 from .managed_network_stop_history_readonly import _check_marker, _read_gate_immutable
 from .managed_network_stop_shared_scope import (
@@ -88,7 +88,7 @@ class _FileLockBusy(OSError):
 
 
 class _FileLock:
-    def __init__(self, path, *, create=False):
+    def __init__(self, path, *, create=False, wait_for_cdn=False):
         self.path, self.stream = Path(path), None
         self.created = False
         _reject_links(self.path)
@@ -112,13 +112,17 @@ class _FileLock:
             # Never lock an empty existing file ahead of that write.
             if os.fstat(self.stream.fileno()).st_size == 0:
                 raise MigrationRejected('source_unverified')
-            try:
-                _set_stop_byte_lock(self.stream, lock=True)
-            except OSError as error:
-                record_gate_refusal()
-                if _byte_lock_contended(error):
-                    raise _FileLockBusy('STOP file lock is busy') from None
-                raise
+            with _stop_file_turn(self.stream, wait_for_cdn=wait_for_cdn) as waited:
+                try:
+                    if waited:
+                        _acquire_stop_byte_after_turn(self.stream, waited)
+                    else:
+                        _set_stop_byte_lock(self.stream, lock=True)
+                except OSError as error:
+                    record_gate_refusal()
+                    if _byte_lock_contended(error):
+                        raise _FileLockBusy('STOP file lock is busy') from None
+                    raise
             # Windows denies reads of the sentinel to a different handle.
             _verify_open_stop_lock(self.path, self.stream, None)
         except BaseException as error:

@@ -100,7 +100,8 @@ def test_verified_image_runs_once_per_request_and_reports_only_current_decode(tm
     }
 
 
-def test_local_preload_promotes_the_decoded_node_only_for_an_adjacent_request(tmp_path):
+@pytest.mark.parametrize('verified', [False, True])
+def test_local_preload_promotes_the_decoded_node_only_for_an_adjacent_request(tmp_path, verified):
     sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
     vue = Path(nicegui.__file__).with_name('static') / 'vue.esm-browser.prod.js'
     component = Path(verified_image.__file__).with_suffix('.js')
@@ -113,10 +114,14 @@ def test_local_preload_promotes_the_decoded_node_only_for_an_adjacent_request(tm
         )
         try:
             requested = []
+            suffix = '?catalog=capability' if verified else ''
+            preload_suffix = suffix + '&verified_view=1' if verified else ''
 
             def route(request):
                 url = request.request.url
-                if url not in {'http://127.0.0.1/media/p2', 'http://127.0.0.1/media/p3'}:
+                if url not in {f'http://127.0.0.1/media/p2{suffix}',
+                               f'http://127.0.0.1/media/p2{preload_suffix}',
+                               'http://127.0.0.1/media/p3'}:
                     request.abort()
                     return
                 requested.append(url)
@@ -138,7 +143,7 @@ def test_local_preload_promotes_the_decoded_node_only_for_an_adjacent_request(tm
             page.add_script_tag(content=component.read_text(encoding='utf8').replace(
                 'export default {', 'window.pvVerifiedImage = {', 1,
             ))
-            page.evaluate('''() => {
+            page.evaluate('''preload => {
                 const Vue = window.pvMountVue;
                 window.events = [];
                 window.decoded = [];
@@ -150,29 +155,31 @@ def test_local_preload_promotes_the_decoded_node_only_for_an_adjacent_request(tm
                         throw error;
                     });
                 };
-                window.imageProps = Vue.reactive({src:'', request_id:0, preload_src:'/media/p2'});
+                window.imageProps = Vue.reactive({src:'', request_id:0, preload_src:preload});
                 Vue.createApp({render: () => Vue.h(window.pvVerifiedImage, {
                     ...window.imageProps, onLoad: source => window.events.push(source),
                     onError: () => window.events.push('error'),
                 })}).mount('#mount');
-            }''')
+            }''', '/media/p2' + preload_suffix)
             page.wait_for_function('window.decoded.length === 1', timeout=3000)
             assert page.evaluate('window.events') == []
             assert page.evaluate("window.decoded[0].dataset.pvDisplayed") == 'false'
-            page.evaluate('''() => Object.assign(window.imageProps, {
-                src:'/media/p2#request-1', preload_src:'', use_preload:true, request_id:1
-            })''')
+            first = f'/media/p2{suffix}#request-1'
+            page.evaluate('''src => Object.assign(window.imageProps, {
+                src, preload_src:'', use_preload:true, request_id:1
+            })''', first)
             page.wait_for_function('window.events.length === 1')
-            assert page.evaluate('window.events') == ['/media/p2#request-1']
+            assert page.evaluate('window.events') == [first]
             assert page.evaluate('window.decoded.length') == 1
             assert page.evaluate("window.decoded[0] === document.querySelector('[data-pv-displayed=true]')")
-            assert requested == ['http://127.0.0.1/media/p2']
+            assert requested == ['http://127.0.0.1/media/p2' + preload_suffix]
 
-            page.evaluate('''() => Object.assign(window.imageProps, {
-                src:'/media/p2#request-2', use_preload:false, request_id:2
-            })''')
+            second = f'/media/p2{suffix}#request-2'
+            page.evaluate('''src => Object.assign(window.imageProps, {
+                src, use_preload:false, request_id:2
+            })''', second)
             page.wait_for_function('window.events.length === 2')
-            assert page.evaluate('window.events')[-1] == '/media/p2#request-2'
+            assert page.evaluate('window.events')[-1] == second
             assert page.evaluate("window.decoded[0] !== document.querySelector('[data-pv-displayed=true]')")
 
             page.evaluate("() => { window.imageProps.preload_src = '/media/p3'; }")

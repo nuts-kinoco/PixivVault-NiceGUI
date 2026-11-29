@@ -173,3 +173,33 @@ async def test_same_ranking_query_keeps_pending_metadata_open():
         await asyncio.gather(*tasks, return_exceptions=True)
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_validated_ranking_cards_publish_while_preference_read_is_pending(monkeypatch):
+    services, reader, pins = setup()
+    client = Client(ui.page('/_ranking_media_before_preferences'))
+    entered, release = Event(), Event()
+
+    def read_preferences():
+        entered.set()
+        assert release.wait(5)
+
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            monkeypatch.setattr(view, '_rebuild_preferred', read_preferences)
+            pending = asyncio.create_task(view.load())
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert list(view.gallery.cards) == ['123']
+                assert view.gallery.cards['123'].data['src'].startswith('/media/')
+                assert pins and not pins[0].closed
+            finally:
+                release.set()
+                await pending
+                view.close()
+    finally:
+        client.delete()
+        services.close()

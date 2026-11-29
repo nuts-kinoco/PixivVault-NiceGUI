@@ -34,6 +34,9 @@ export default {
     verificationRequest() {
       return [this.src, this.request_id, this.retain_previous];
     },
+    preloadRequest() {
+      return [this.preload_src, this.request_id];
+    },
     renderedFrames() {
       return this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
     },
@@ -41,7 +44,7 @@ export default {
   watch: {
     // Vue applies these props together for one source update. Verify that update once.
     verificationRequest() { this.verify(); },
-    preload_src: { flush: 'post', handler() { this.preload(); } },
+    preloadRequest: { flush: 'post', handler() { this.preload(); } },
   },
   mounted() {
     this.verify();
@@ -115,8 +118,11 @@ export default {
       const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
+      // The verified-view query only restricts whether that route can read
+      // metadata. It does not change the requested catalog, page or bytes.
       const warmed = this.use_preload && preloaded?.ready &&
-        preloaded.owner + 1 === this.request_id && preloaded.url === url.split('#', 1)[0];
+        preloaded.owner + 1 === this.request_id &&
+        preloaded.url.replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
       const candidate = warmed ? preloaded : {id: version, url};
       this.frames = [...this.frames, candidate];
       try {
@@ -134,7 +140,7 @@ export default {
         }
         // 画素のHTTP資源も照合する。ブラウザが保持する古いfragmentだけを除く。
         // サーバーへは引き続き捕捉した要求のfragmentを送り、世代検証を維持する。
-        if (!this.resourceMatches(image, url)) {
+        if (!this.resourceMatches(image, warmed ? preloaded.url : url)) {
           throw new Error('decoded image resource does not match request');
         }
         this.displayVersion = candidate.id;

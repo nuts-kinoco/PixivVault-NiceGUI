@@ -1,3 +1,5 @@
+import pytest
+
 from pixivvault_nicegui.recommendation_state import RecommendationController, RecommendationPreferences, RecommendationSnapshot, RecommendationGroup, RecommendationWork
 
 class Source:
@@ -32,3 +34,16 @@ def test_partial_retains_only_failed_groups_and_success_replaces(tmp_path):
         f.fail={'8'}; s=c.update(s['revision']); assert group(s,'boosted','8')==before
         f.fail=set(); s=c.update(s['revision']); assert len(group(s,'certain','alpha').works)==3 and len(group(s,'boosted','8').works)==12 and not s['errors']
     finally: c.close()
+
+
+@pytest.mark.parametrize('shown', (16, 24))
+def test_configured_card_rows_set_the_boosted_initial_and_expanded_counts(tmp_path, shown):
+    controller = RecommendationController(Source(), RecommendationPreferences(tmp_path / 'prefs'), acquisition=Fetch())
+    try:
+        state = controller.refresh()
+        state = controller.update(state['revision'], visible_limit=shown)
+        assert len(group(state, 'boosted', '8').works) == shown
+        state = controller.more_author('8', shown * 2, state['revision'], visible_limit=shown)
+        assert len(group(state, 'boosted', '8').works) == shown * 2
+    finally:
+        controller.close()

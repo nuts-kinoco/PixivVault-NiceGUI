@@ -44,46 +44,60 @@ def read_details(reader, work_id, author_id):
     return result
 
 
-def read_author(reader, author_id):
+def read_author(reader, author_id, *, on_batch=None):
     """Keep source order and missing-preview cards; never invent remote URLs."""
     aid = positive_id(author_id)
     if not aid:
         raise ValueError('invalid author')
     account = reader.require_identity()
-    rows = reader.get_user_works(aid, lane='interactive')
-    if type(rows) not in (list, tuple):
-        raise ValueError('invalid author response')
     records, seen = [], set()
-    for row in rows:
-        if (type(row) is not dict or type(row.get('is_masked', False)) is not bool
-                or type(row.get('is_deleted', False)) is not bool):
-            raise ValueError('author response unavailable')
-        unavailable = row.get('is_masked', False) or row.get('is_deleted', False)
-        wid = positive_id(row.get('id'))
-        if not wid or positive_id(row.get('user_id')) != aid or wid in seen:
-            raise ValueError('author identity changed')
-        title, name = row.get('title', ''), row.get('user_name', '')
-        tags, created = row.get('tags', []), row.get('create_date', '')
-        if type(tags) is not list or any(type(v) is not str for v in [title, name, created, *tags]):
-            raise ValueError('invalid author metadata')
-        if any(any(ord(c) < 32 or ord(c) == 127 for c in v) for v in [title, name, created, *tags]):
-            raise ValueError('invalid author metadata')
-        count, kind, restriction = row.get('page_count', 1), row.get('illust_type', 0), row.get('x_restrict', 0)
-        if (type(count) is not int or not 1 <= count <= 1000
-                or type(kind) is not int or kind not in (0, 1, 2)
-                or type(restriction) is not int or restriction not in (0, 1, 2)):
-            raise ValueError('invalid author media')
-        thumb = row.get('thumbnail_url', '')
-        if type(thumb) is not str:
-            raise ValueError('invalid author thumbnail')
-        if thumb:
-            thumb = thumbnail_url(thumb)
-        if unavailable:
-            title, tags, thumb = '非公開または削除済みの作品', [], ''
-        records.append(RemoteBookmark(wid, 'illustration', 'show', title, aid, name,
-            tuple(tags), thumb, created, count, kind, restriction,
-            page_count_known=not unavailable and 'page_count' in row))
-        seen.add(wid)
+
+    def accept(rows, *, notify=False):
+        start = len(records)
+        if type(rows) not in (list, tuple):
+            raise ValueError('invalid author response')
+        for row in rows:
+            if (type(row) is not dict or type(row.get('is_masked', False)) is not bool
+                    or type(row.get('is_deleted', False)) is not bool):
+                raise ValueError('author response unavailable')
+            unavailable = row.get('is_masked', False) or row.get('is_deleted', False)
+            wid = positive_id(row.get('id'))
+            if not wid or positive_id(row.get('user_id')) != aid or wid in seen:
+                raise ValueError('author identity changed')
+            title, name = row.get('title', ''), row.get('user_name', '')
+            tags, created = row.get('tags', []), row.get('create_date', '')
+            if type(tags) is not list or any(type(v) is not str for v in [title, name, created, *tags]):
+                raise ValueError('invalid author metadata')
+            if any(any(ord(c) < 32 or ord(c) == 127 for c in v) for v in [title, name, created, *tags]):
+                raise ValueError('invalid author metadata')
+            count, kind, restriction = row.get('page_count', 1), row.get('illust_type', 0), row.get('x_restrict', 0)
+            if (type(count) is not int or not 1 <= count <= 1000
+                    or type(kind) is not int or kind not in (0, 1, 2)
+                    or type(restriction) is not int or restriction not in (0, 1, 2)):
+                raise ValueError('invalid author media')
+            thumb = row.get('thumbnail_url', '')
+            if type(thumb) is not str:
+                raise ValueError('invalid author thumbnail')
+            if thumb:
+                thumb = thumbnail_url(thumb)
+            if unavailable:
+                title, tags, thumb = '非公開または削除済みの作品', [], ''
+            records.append(RemoteBookmark(wid, 'illustration', 'show', title, aid, name,
+                tuple(tags), thumb, created, count, kind, restriction,
+                page_count_known=not unavailable and 'page_count' in row))
+            seen.add(wid)
+        if notify and len(records) != start:
+            if reader.require_identity() != account:
+                raise ValueError('author account identity changed')
+            on_batch(tuple(records[start:]))
+
+    read_batches = getattr(reader, 'get_user_work_batches', None)
+    if on_batch is not None and callable(read_batches):
+        rows = read_batches(aid, lambda chunk: accept(chunk, notify=True), lane='interactive')
+        if not records:
+            accept(rows)
+    else:
+        accept(reader.get_user_works(aid, lane='interactive'))
     if reader.require_identity() != account:
         raise ValueError('author account identity changed')
     return tuple(records)

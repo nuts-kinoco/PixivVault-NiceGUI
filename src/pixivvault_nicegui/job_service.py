@@ -41,6 +41,10 @@ class JobCancelled(JobServiceError):
     pass
 
 
+class JobRequestPaused(JobServiceError):
+    """Leave the network gate before waiting for this job to resume."""
+
+
 class JobStorageError(JobServiceError):
     pass
 
@@ -277,17 +281,24 @@ class JobContext:
         self._job_id = job_id
         self._attempt = attempt
 
-    def checkpoint(self) -> None:
+    def _state(self):
         service = self._service
-        with service._condition:
-            while True:
-                job = service._jobs.get(self._job_id)
-                if (service._closing or service._fatal or job is None or job.attempt != self._attempt
-                        or job.state in {"stopping", "stopped", "done", "error"}):
-                    raise JobCancelled("job no longer active")
-                if job.state != "paused":
-                    return
-                service._condition.wait()
+        # The ledger replaces the mapping after each commit. This read also
+        # works when gate admission cannot take the job's condition lock.
+        job = service._jobs.get(self._job_id)
+        if (service._closing or service._fatal or job is None or job.attempt != self._attempt
+                or job.state in {"stopping", "stopped", "done", "error"}):
+            raise JobCancelled("job no longer active")
+        return job.state
+
+    def checkpoint(self) -> None:
+        with self._service._condition:
+            while self._state() == "paused":
+                self._service._condition.wait()
+
+    def request_wait_checkpoint(self) -> None:
+        if self._state() == "paused":
+            raise JobRequestPaused()
 
     def publish(self, callback):
         """Fence an external durable CAS against pause/stop/close/stale attempts.

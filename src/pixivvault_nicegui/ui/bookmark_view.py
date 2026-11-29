@@ -46,6 +46,7 @@ class BookmarkView:
                  on_similar: Callable[[str], object] | None = None,
                  on_author: Callable | None = None,
                  image_url: Callable[[str], str] | None = None,
+                 prefetch_images: Callable | None = None,
                  can_open: Callable[[str], bool] | None = None,
                  cache_persistence_unconfirmed: Callable[[], bool] | None = None,
                  with_filter_toggle: bool = False, standalone: bool = False, on_size_change=None) -> None:
@@ -56,6 +57,7 @@ class BookmarkView:
         self.on_similar = on_similar
         self.on_author = on_author
         self.image_url = image_url
+        self.prefetch_images = prefetch_images
         self.can_open = can_open
         self.cache_persistence_unconfirmed = cache_persistence_unconfirmed
         self.with_filter_toggle = with_filter_toggle
@@ -192,7 +194,10 @@ class BookmarkView:
     def refresh(self, *, reset_controls: bool = False) -> None:
         if self.root is None or self.state.closed:
             return
-        visible = self.state.visible_items
+        matches = self.state.matched_items
+        visible = matches[:self.state.shown_count]
+        if self.prefetch_images is not None:
+            self.prefetch_images((item.work_id for item in visible) if self.state.active else None)
         self.cards = {item.work_id: self._make_card(item) for item in visible}
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
@@ -201,7 +206,8 @@ class BookmarkView:
             self._session = object()
         if reset_controls or (active_changed and self.state.active):
             self.grid.retry_failed_images()
-        self.more_cell.set_visibility(self.state.has_more)
+        has_more = len(visible) < len(matches)
+        self.more_cell.set_visibility(has_more)
         status = self.state.status
         persistence_unconfirmed = (self.cache_persistence_unconfirmed is not None
                                    and self.cache_persistence_unconfirmed())
@@ -221,14 +227,14 @@ class BookmarkView:
                     messages["fetch_failed"] = "取得に失敗しました。現在の一覧を表示しています。再読込できます"
                 else:
                     messages["fetch_failed"] = "取得に失敗しました。保存済みのブックマークを表示しています。再読込できます"
-            elif self.state.items and not self.state.matched_items:
+            elif self.state.items and not matches:
                 messages["fetch_failed"] = "取得に失敗しました。条件に合うブックマークがありません。再読込できます"
         self.message.set_text(messages.get(status, ""))
         self.message.set_visibility(status != "ready")
         self.retry.set_visibility(status != "loading")
-        matched, total = len(self.state.matched_items), len(self.state.items)
+        matched, total = len(matches), len(self.state.items)
         count = (f"{matched} 件中 {len(visible)} 件を表示 / 全 {total} 件"
-                 if self.state.has_more else f"{matched} 件 / 全 {total} 件")
+                 if has_more else f"{matched} 件 / 全 {total} 件")
         self.counter.set_text(count if self.state.has_remote_cache else "ブックマークは未読込です")
         try:
             freshness = datetime.fromisoformat(self.state.loaded_at).strftime('%Y-%m-%d %H:%M')
@@ -345,13 +351,15 @@ class BookmarkView:
                     f"document.getElementById('{self.scroll.html_id}').scrollTop = 0;")
 
     def set_active(self, active: bool) -> None:
-        if self.state.active != active:
-            # Invalidate queued controls from the previous visit. Rebuild
-            # handlers with the new identity even when the work IDs are equal.
+        changed = self.state.active != active
+        if changed:
+            # Invalidate queued controls from the previous visit.
             self._session = object()
         self.state.revisit(active)
         if self.root is not None:
             self.root.props["data-active"] = str(active).lower()
+            if not changed:
+                return
             self.refresh()
             if active and self.root.client.has_socket_connection:
                 self.root.client.run_javascript(f"""requestAnimationFrame(() => {{
@@ -370,5 +378,7 @@ class BookmarkView:
             update_size_buttons(self.size_buttons, size)
 
     def close(self) -> None:
+        if self.prefetch_images is not None:
+            self.prefetch_images(None)
         self.state.close()
         self._session = object()

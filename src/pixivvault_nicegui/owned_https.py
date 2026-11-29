@@ -56,6 +56,7 @@ class HTTPSOwner:
         self._http_status_observer = None
         self.status_line_status = None
         self._before_send = None
+        self._send_guard = nullcontext
         self.keep_alive = False
         self.reused_dispatch = False
         self.reused_disconnect = False
@@ -346,9 +347,10 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
             self.connect()
         sendall = self.sock.sendall
         sys.audit("http.client.send", self, data)
-        before_send()
-        self.owner.send_started = True
-        return sendall(data)
+        with self.owner._send_guard():
+            before_send()
+            self.owner.send_started = True
+            return sendall(data)
 
     def getresponse(self):
         self.owner.check()

@@ -16,7 +16,8 @@ from uuid import uuid4
 from .managed_network_stop_gate import (
     ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
     ManagedNetworkStopGate, ManagedNetworkStopped, _bounded_thread_lock, _carry_gate_cleanup, _file_identity,
-    _gate_cleanup, _gate_storage_io, _reject_links, _report_stop_authority, _trip_before_admission,
+    _gate_cleanup, _gate_storage_io, _reject_links, _report_stop_authority, _serial_stop_turn,
+    _trip_before_admission,
 )
 from . import managed_network_stop_shared_scope as shared
 from .fs_paths import path_entry_exists
@@ -64,12 +65,12 @@ def check_startup_provenance(scope):
         raise ManagedNetworkGateStorageError('shared STOP startup record unavailable') from None
 
 
-def _acquire_file_lock(path):
+def _acquire_file_lock(path, *, wait_for_cdn=False):
     from .gate_refusal_state import pending_refusal_check, record_gate_refusal
     from .managed_stop_migration import _FileLock, _FileLockBusy, MigrationRejected
     with pending_refusal_check():
         try:
-            return _FileLock(path)
+            return _FileLock(path, wait_for_cdn=wait_for_cdn)
         except _FileLockBusy as error:
             record_gate_refusal()
             raise _carry_gate_cleanup(error, ManagedNetworkGateBusy('startup STOP lock is busy')) from None
@@ -339,12 +340,13 @@ def selected_history_guard(scope, *, transfer_stop=True):
     if not histories:
         yield
         return
-    with gate_refusal_scope(scope.gate), _report_stop_authority('shared'), ExitStack() as locks:
+    with (gate_refusal_scope(scope.gate), _report_stop_authority('shared'),
+          _serial_stop_turn(), ExitStack() as locks):
         for name, (kind, root_id, database_id, lock_id) in histories:
             with pending_refusal_check("shared"):
                 root = Path(name)
                 database, lock = root / _LOCAL_GATE, root / (_LOCAL_GATE + '.lock')
-                ticket = _acquire_file_lock(lock)
+                ticket = _acquire_file_lock(lock, wait_for_cdn=True)
                 locks.enter_context(_gate_cleanup(ticket.close, 'selected STOP lock close failed', authority='shared'))
                 _verify_selected_history(root, kind, root_id, database, database_id, lock, lock_id)
                 _reject_pending_history(root)

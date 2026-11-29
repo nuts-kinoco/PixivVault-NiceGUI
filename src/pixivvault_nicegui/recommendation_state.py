@@ -354,12 +354,15 @@ class RecommendationController:
         if self.preferences is None:raise RecommendationError()
         self.preferences.apply(kind,'',value,expected_revision=revision)
         return self.snapshot()
-    def update(self,revision):return self.acquisition.update(revision)
+    def update(self,revision,*,visible_limit=None):
+        return self.acquisition.update(revision,visible_limit=visible_limit)
     def add_trend(self,tag,display,revision):return self.acquisition.add_trend(tag,display,revision)
     def remove_trend(self,tag,revision):return self.acquisition.remove_trend(tag,revision)
     def next_page(self,kind,tag,revision):return self.acquisition.next_page(kind,tag,revision)
-    def boost(self,author_id,name,enabled,revision):return self.acquisition.boost(author_id,name,enabled,revision)
-    def more_author(self,author_id,limit,revision):return self.acquisition.more_author(author_id,limit,revision)
+    def boost(self,author_id,name,enabled,revision,*,visible_limit=None):
+        return self.acquisition.boost(author_id,name,enabled,revision,visible_limit=visible_limit)
+    def more_author(self,author_id,limit,revision,*,visible_limit=None):
+        return self.acquisition.more_author(author_id,limit,revision,visible_limit=visible_limit)
     def close(self):
         if self.preferences:self.preferences.close()
 

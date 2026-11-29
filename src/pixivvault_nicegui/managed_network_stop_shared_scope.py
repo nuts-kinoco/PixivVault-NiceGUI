@@ -55,12 +55,15 @@ _STARTUP_OWNER_SCHEMA = "pixivvault-managed-get-user-startup-owner-v1"
 _INFLIGHT_FILE = ".pixivvault-user-stop-inflight.v1"
 _INFLIGHT_BYTES = b"pixivvault-user-pixiv-get-inflight-v1\n"
 _PENDING_GET_BYTES = b"pixivvault-user-pixiv-get-pending-v2\n"
+_PENDING_CDN_BYTES = b"pixivvault-user-pixiv-cdn-batch-v3\n"
 _UNANSWERED_GET_BYTES = b"pixivvault-user-pixiv-get-unanswered-v2\n"
 # One byte is enough to distinguish all current STOP statuses. A short
 # append writes zero bytes and leaves the complete pending record intact.
 _STOP_SUFFIXES = {401: b'1', 403: b'3', 429: b'9'}
 _OBSERVED_STOP_RECORDS = {
-    _PENDING_GET_BYTES + suffix: status for status, suffix in _STOP_SUFFIXES.items()
+    header + suffix: status
+    for header in (_PENDING_GET_BYTES, _PENDING_CDN_BYTES)
+    for status, suffix in _STOP_SUFFIXES.items()
 }
 # A legacy append lacking only the newline still identifies the STOP.
 _OBSERVED_STOP_RECORDS.update({
@@ -77,6 +80,7 @@ _DEFERRED_STOP_RECORDS = {
 _ACKNOWLEDGEABLE_GET_RECORDS = frozenset((
     _INFLIGHT_BYTES, _UNANSWERED_GET_BYTES,
     *(_PENDING_GET_BYTES[:size] for size in range(len(_PENDING_GET_BYTES) + 1)),
+    *(_PENDING_CDN_BYTES[:size] for size in range(len(_PENDING_CDN_BYTES) + 1)),
     *_DEFERRED_STOP_RECORDS,
     *(record for record, status in _OBSERVED_STOP_RECORDS.items() if status == 401),
 ))
@@ -86,6 +90,7 @@ _MAX_GET_RECORD_BYTES = max(map(len, (*_ACKNOWLEDGEABLE_GET_RECORDS, *_OBSERVED_
 @dataclass
 class _InflightLease:
     stream: BinaryIO
+    header: bytes = _PENDING_GET_BYTES
     status: int | None = None
     suffix: bytes = b''
     retain: bool = False
@@ -160,7 +165,7 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
     def _require_admission_extra_locked(self):
         self._no_inflight()
 
-    def _begin_inflight(self):
+    def _begin_inflight(self, *, header=_PENDING_GET_BYTES):
         with pending_refusal_check("shared"):
             self._no_inflight()
             stream = None
@@ -174,10 +179,10 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 # Acquire the lease before dispatch. No teardown path needs
                 # to reopen the intent or compete for its byte lock.
                 _set_stop_byte_lock(stream, lock=True)
-                if stream.write(_PENDING_GET_BYTES) != len(_PENDING_GET_BYTES):
+                if stream.write(header) != len(header):
                     raise OSError('shared GET intent short write')
                 os.fsync(stream.fileno())
-                _LIVE_GET_LEASES[self.inflight_path, identity] = _InflightLease(stream)
+                _LIVE_GET_LEASES[self.inflight_path, identity] = _InflightLease(stream, header)
                 return identity
             except (OSError, ValueError, ManagedNetworkGateStorageError) as error:
                 record_gate_refusal()
@@ -229,7 +234,7 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
             # An optional body classification replaces one byte. A short
             # write leaves the previous complete record intact.
             stream = lease.stream
-            stream.seek(len(_PENDING_GET_BYTES))
+            stream.seek(len(lease.header))
             if stream.write(suffix) != 1:
                 raise OSError('observed STOP record short write')
             os.fsync(stream.fileno())
@@ -320,7 +325,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     self._record_observed_stop(identity, rejected)
                 else:
                     from .pixiv_write_client import WriteValidationError
-                    if (isinstance(rejected, (PixivReadError, TimeoutError, WriteValidationError))
+                    from .request_policy import _SerialGetNotSent
+                    if (isinstance(rejected, (PixivReadError, TimeoutError, WriteValidationError, _SerialGetNotSent))
                             or _cleanup_unverified(rejected)):
                         self._settle_failed_get(identity, rejected)
                 if rejected is error:
@@ -431,7 +437,11 @@ class ManagedUserNetworkStopScope:
             # The transport must be checked at every GET, not just creation.
             original = client._transport
             original.shared_generation = generation
-            client._transport = _SealedOwnerTransport(self, original)
+            sealed = _SealedOwnerTransport(self, original)
+            from .managed_network_stop_cdn_batch import ParallelCdnRequests
+            sealed.cdn = ParallelCdnRequests(sealed, original.transport, self.gate,
+                                             validate_owner=self._check_owner)
+            client._transport = sealed
             return client
         except BaseException as error:
             _run_gate_cleanup(client.close, 'managed reader close failed', primary=error, authority='shared')
@@ -492,13 +502,13 @@ class ManagedUserNetworkStopScope:
     def preview_uncertain_get_recovery(self):
         # An active GET holds this same cross-process lock: it cannot be
         # mistaken for an abandoned intent, even by a second app instance.
-        with self.gate._exclusive():
+        with self.gate._exclusive(wait_for_cdn=False):
             return self._recovery_plan_locked()
 
     def recover_uncertain_get(self, plan, *, confirmed=False):
         if type(plan) is not SharedGetRecoveryPlan or confirmed is not True:
             raise ValueError('explicit shared GET recovery confirmation required')
-        with self.gate._exclusive():
+        with self.gate._exclusive(wait_for_cdn=False):
             if self._recovery_plan_locked() != plan:
                 raise ManagedNetworkGateStorageError('shared GET recovery preview changed')
             self._check_owner()
@@ -531,11 +541,12 @@ class ManagedUserNetworkStopScope:
 
 
 class _SealedOwnerTransport(_GatedReadTransport):
-    __slots__ = ("scope", "transport")
+    __slots__ = ("scope", "transport", "cdn")
     resource_authority = 'shared'
 
     def __init__(self, scope, transport):
         self.scope, self.transport = scope, transport
+        self.cdn = None
 
     @property
     def _notice_gates(self):
@@ -553,7 +564,9 @@ class _SealedOwnerTransport(_GatedReadTransport):
         self.transport._require_generation(local_revision, shared_revision)
 
     def __call__(self, request, timeout, limit, deadline):
-        with self._admission_owner_checks():
+        from .managed_network_stop_gate import _serial_stop_turn
+
+        with _serial_stop_turn(), self._admission_owner_checks():
             return self.transport(request, timeout, limit, deadline)
 
 

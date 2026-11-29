@@ -67,6 +67,10 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             version = request.query_params.get("catalog")
             if request.method == "HEAD" and hasattr(catalog, "metadata_versioned"):
                 blob = catalog.metadata_versioned(version, work_id, int(page_no), variant)
+            elif request.query_params.get('verified_view') == '1':
+                if not hasattr(catalog, 'get_versioned'):
+                    raise ValueError('verified view snapshot required')
+                blob = catalog.get_versioned(version, work_id, int(page_no), variant, verified_view=True)
             elif hasattr(catalog, "get_versioned"):
                 blob = catalog.get_versioned(version, work_id, int(page_no), variant)
             elif version is not None:

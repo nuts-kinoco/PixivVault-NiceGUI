@@ -1707,6 +1707,11 @@ class LearningView:
     def _close_review(self):
         self._review_epoch += 1
         self._review_open = False
+        cancel = getattr(self.services.images, 'cancel_thumbnail_prefetch', None)
+        if cancel is not None:
+            for positive in (True, False):
+                for source in ('discovery', 'detail'):
+                    cancel((self, positive, source))
         self._review_busy = False
         self._review_undone.clear(); self._review_outcomes.clear()
         self._review_operations.clear()
@@ -1739,6 +1744,8 @@ class LearningView:
 
     def _render_review(self, only=None):
         if not self._review_open:return
+        from ..library_media_registry import PinnedLibraryImages
+
         filters = ReviewFilter(str(self.review_text.value or ''),self.review_period.value,
                                bool(self.review_unsaved.value),bool(self.review_superlike.value),bool(self.review_hate.value))
         for positive,label in ((True,'好意'),(False,'否定')):
@@ -1751,11 +1758,20 @@ class LearningView:
             rows = filters.rows(visible_rows,positive,now=datetime.now(),session_started=self._review_started)
             page = min(self._review_pages[positive],max(0,(len(rows)-1)//PAGE_SIZE))
             self._review_pages[positive] = page
+            shown = rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]
+            for source, pin, works in (
+                ('discovery', self._images, self._discovery_image_ids),
+                ('detail', self._review_image_pin, self._review_details),
+            ):
+                if self.active and isinstance(pin, PinnedLibraryImages):
+                    pin.prefetch_thumbnails((self, positive, source), (
+                        row['work_id'] for row in shown
+                        if row['work_id'] in works and row['work_id'] not in self._review_undone))
             self.review_bodies[positive].clear()
             with self.review_bodies[positive]:
                 if not rows:
                     ui.label('今日は該当なし').classes('pv-subtitle')
-                for row in rows[page*PAGE_SIZE:(page+1)*PAGE_SIZE]:
+                for row in shown:
                     wid = row['work_id']
                     if wid in self._review_undone:
                         _, operation = self._review_undone[wid]

@@ -3532,6 +3532,9 @@ class ApplicationServices:
                     self._detach_visual_worker()
                 runtime_error = None
                 try:
+                    # Retire thumbnails before their readers, catalog, and STOP
+                    # owners can be closed or reused by a replacement service.
+                    self.images.close_thumbnail_prefetch()
                     if self._similarity_worker is not None:
                         self._similarity_worker.stop(timeout=150.0)
                     # 自動後埋めの待機スレッドも、台帳・通信路を閉じる前に畳む。

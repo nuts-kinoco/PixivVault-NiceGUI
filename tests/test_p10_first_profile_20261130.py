@@ -1,6 +1,6 @@
 """First setup through the settings button, using the normal profile bootstrap."""
 import asyncio
-from threading import Event
+from threading import Event, Lock
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -312,3 +312,103 @@ def test_first_settings_apply_inside_same_application(tmp_path, monkeypatch, ord
     with isolated_test_workspace(workspace(tmp_path)):
         assert bootstrap.main(native_entry_arguments(['--native', '--profile-root', str(root)])) == 0
     assert not recovered and getattr(app.state, _APP_KEY).closed
+
+
+def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path, monkeypatch):
+    from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+    from pixivvault_nicegui.remote_media import RemoteBookmarkImages
+    from test_bookmark_native_startup_20261130 import PNG
+
+    register = bootstrap.register_pages
+    _stub_native(monkeypatch)
+    monkeypatch.setattr(bootstrap, 'register_pages', register)
+    monkeypatch.setattr(bootstrap, '_registered', False)
+    monkeypatch.setattr(app.state, _APP_KEY, None, raising=False)
+    monkeypatch.setattr(app, '_state', State.STOPPED)
+    monkeypatch.setattr(core, 'loop', None)
+    monkeypatch.setattr(ui.navigate, 'reload', lambda: None)
+
+    wire = Wire()
+    normal_response = wire.response
+    sent_lock = Lock()
+    release, batch_started, closing, replacing = Event(), Event(), Event(), Event()
+    sent = []
+
+    def response(method, url, headers, data):
+        if not urlsplit(url).path.startswith('/thumbnail/'):
+            return normal_response(method, url, headers, data)
+        with sent_lock:
+            sent.append(urlsplit(url).path)
+            if len(sent) == 8:
+                batch_started.set()
+        assert release.wait(15), 'test did not release the image batch'
+        return 200, 'image/png', PNG
+
+    monkeypatch.setattr(wire, 'response', response)
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda connection: wire.connect(connection))
+    cookie = _cookie(tmp_path)
+    folder = tmp_path / 'save'
+    folder.mkdir()
+    root = tmp_path / 'profile'
+
+    async def exercise():
+        monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+        monkeypatch.setattr(app, '_state', State.STARTED)
+        await save_settings(cookie=cookie)
+        old = getattr(app.state, _APP_KEY)
+        binding = old.native_profile
+        await binding.startup_auth_task
+        display = old.live_client._transport.cdn
+        prefetch = old.images._thumbnail_prefetch
+        records = tuple(
+            RemoteBookmark(str(wid), 'illustration', 'show', 'Synthetic', '55', '', (),
+                           f'https://i.pximg.net/thumbnail/{wid}.png', '', 1, 0, 0)
+            for wid in range(1, 13)
+        )
+        pin = old.images.acquire_catalog(RemoteBookmarkImages(old.live_client, records))
+        owner = object()
+        activation = binding.apply_profile_settings.__self__
+        settings_for, replace, close = activation._settings_for, activation._replace, prefetch.close
+
+        def start_prefetch_after_settings(snapshot):
+            values = settings_for(snapshot)
+            pin.prefetch_thumbnails(owner, (record.work_id for record in records))
+            assert batch_started.wait(8)
+            return values
+
+        def close_prefetch():
+            closing.set()
+            return close()
+
+        def replace_services(*args):
+            replacing.set()
+            return replace(*args)
+
+        monkeypatch.setattr(activation, '_settings_for', start_prefetch_after_settings)
+        monkeypatch.setattr(activation, '_replace', replace_services)
+        monkeypatch.setattr(prefetch, 'close', close_prefetch)
+        saving = asyncio.create_task(save_settings(folder=folder))
+        try:
+            assert await asyncio.to_thread(closing.wait, 10)
+            assert display.batch is not None
+            replaced_before_drain = await asyncio.to_thread(replacing.wait, 1)
+        finally:
+            release.set()
+            try:
+                await saving
+            finally:
+                pin.close()
+
+        assert not replaced_before_drain
+        new = getattr(app.state, _APP_KEY)
+        assert new is not old and old.closed
+        assert new.managed_downloads is not None
+        assert not prefetch.workers and not prefetch.lists
+        assert display.batch is None
+        assert set(sent) == {f'/thumbnail/{wid}.png' for wid in range(1, 9)}
+        await binding.startup_auth_task
+
+    monkeypatch.setattr(ui, 'run', lambda **_: asyncio.run(exercise()))
+    with isolated_test_workspace(workspace(tmp_path)):
+        assert bootstrap.main(native_entry_arguments(['--native', '--profile-root', str(root)])) == 0
+    assert getattr(app.state, _APP_KEY).closed

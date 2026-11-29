@@ -7,6 +7,7 @@ from uuid import uuid4
 import re
 
 from .media import ImageBlob
+from .list_thumbnail_prefetch import ListThumbnailPrefetch
 
 _ID = re.compile(r"(?:novel:)?[A-Za-z0-9_-]{1,128}\Z")
 
@@ -99,6 +100,11 @@ class PinnedLibraryImages:
     def cached_artwork(self, work_id: str):
         return None if self.closed else self.registry.cached_artwork(self.token, work_id)
 
+    def prefetch_view_url(self, work_id, page_no, *, before_decode):
+        if self.closed:
+            return None
+        return self.registry.prefetch_view_url_for(self.token, work_id, page_no, before_decode=before_decode)
+
     def prepare_artwork(self, work_id: str):
         if self.closed:
             raise RuntimeError("image snapshot closed")
@@ -107,8 +113,14 @@ class PinnedLibraryImages:
     def artwork_for(self, work_id: str):
         return self.registry.artwork_for(self.token, work_id)
 
+    def append_author_records(self, records) -> None:
+        self.registry.append_author_records(self, records)
+
     def reuse_ranking_thumbnails(self, previous=None) -> None:
         self.registry.link_ranking_thumbnails(self, previous)
+
+    def prefetch_thumbnails(self, owner, work_ids, *, bookmark=False):
+        self.registry._thumbnail_prefetch.update(owner, self, work_ids, bookmark=bookmark)
 
     def close(self) -> None:
         self.registry.release_pin(self)
@@ -130,7 +142,14 @@ class LibraryImageRegistry:
         self._current: str | None = None
         self._closed = False
         self._max_versions = max_versions
+        self._thumbnail_prefetch = ListThumbnailPrefetch(self)
         self.publish(None, None)
+
+    def cancel_thumbnail_prefetch(self, owner):
+        self._thumbnail_prefetch.cancel(owner)
+
+    def close_thumbnail_prefetch(self):
+        self._thumbnail_prefetch.close()
 
     def bind_shared_cache(self, shared_cache):
         """Bind existing and future pins once, after service resources initialize."""
@@ -191,6 +210,18 @@ class LibraryImageRegistry:
             token = uuid4().hex
             self._versions[token] = _Version(None, remote, refs=1)
             return PinnedLibraryImages(self, token)
+
+    def append_author_records(self, pin, records) -> None:
+        from .remote_media import RemoteBookmarkImages
+
+        with self._lock:
+            version = self._version(pin.token)
+            remote = version.remote
+            if (pin.closed or pin.token == self._current or version.local is not None
+                    or version.thumbnail_tokens or type(remote) is not RemoteBookmarkImages
+                    or not remote.works):
+                raise ValueError('author image snapshot unavailable')
+            remote.append_author_records(records)
 
     def link_ranking_thumbnails(self, pin, previous) -> None:
         """Keep page-zero listing URLs stable across immutable ranking snapshots.
@@ -422,6 +453,16 @@ class LibraryImageRegistry:
             url_token = version.thumbnail_tokens.get(work_id, token) if variant == 'thumb' and page_no == 0 else token
             return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
 
+    def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id, 'view')
+            verified = getattr(provider, 'has_verified_view_page', None)
+            if verified is None:
+                return None if before_decode else self.url_for(token, work_id, page_no, 'view')
+            if verified(work_id, page_no):
+                return self.url_for(token, work_id, page_no, 'view') + '&verified_view=1'
+            return None
+
     def bookmark_url_for(self, token: str, work_id: str) -> str:
         with self._lock:
             version = self._version(token)
@@ -498,7 +539,10 @@ class LibraryImageRegistry:
             token = self._current
         return self.get_versioned(token, work_id, page_no, variant)
 
-    def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str) -> ImageBlob:
+    def get_versioned(self, token: str | None, work_id: str, page_no: int, variant: str,
+                      *, verified_view=False, thumbnail_prefetch=False) -> ImageBlob:
+        if verified_view and (token is None or variant != 'view'):
+            raise ValueError('verified view snapshot required')
         if token is None:
             return self.demo.get(work_id, page_no, variant)
         if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
@@ -511,13 +555,24 @@ class LibraryImageRegistry:
                 provider = version.remote
                 if not (callable(covers) and covers(work_id) and provider is not None
                         and work_id in getattr(provider, 'works', {}) and page_no == 0):
-                    raise ValueError('image not found')
+                    if not thumbnail_prefetch:
+                        raise ValueError('image not found')
+                    provider = self._provider(version, work_id, 'thumb')
                 actual_variant = 'thumb'
             else:
                 provider = self._provider(version, work_id, variant)
                 actual_variant = variant
+            if thumbnail_prefetch:
+                eligible = getattr(provider, 'can_prefetch_thumbnail', None)
+                if not callable(eligible) or not eligible(work_id):
+                    raise ValueError('no remote listing thumbnail')
             version.refs += 1  # Own the resource while a response is decoded.
         try:
+            if verified_view:
+                read = getattr(provider, 'get_verified_view_page', None)
+                if read is None:
+                    raise ValueError('verified viewer pages unavailable')
+                return read(work_id, page_no)
             guard = getattr(version.local, 'check_novel_preview', None)
             covers = getattr(version.local, 'supports_novel_cover', None)
             guarded = (actual_variant == 'thumb' and provider in (version.remote, version.preview)
@@ -584,6 +639,8 @@ class LibraryImageRegistry:
         return self._closed
 
     def close(self) -> None:
+        # Image workers release their catalog references under _lock.
+        self.close_thumbnail_prefetch()
         with self._lock:
             if self._closed:
                 return

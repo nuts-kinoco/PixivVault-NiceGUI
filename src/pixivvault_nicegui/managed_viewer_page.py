@@ -11,6 +11,7 @@ import json
 import re
 from uuid import uuid4
 
+from .pixiv_read_client import read_saved_image
 from .fs_paths import native_io_path
 from .managed_downloads import (IDENTITY, MARKER, MAX_PAGE_BYTES, MAX_RECEIPT_BYTES,
     ManagedDownloadError, _safe_path, _read_bounded, _write, _fsync_dir, _image,
@@ -169,7 +170,7 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
         original = original_name(urlsplit(urls[page_no]).path.rsplit('/', 1)[-1])
         owner.assert_page_available(work_id, page_no,
                                     expected_work_state_token=work_state_token)
-        data = owner.client.get_image_bytes(urls[page_no])
+        data = read_saved_image(owner.client, urls[page_no])
         ext, fmt, width, height = _image(data)
         if owner.closed:
             raise ManagedDownloadError('managed download is closed')

@@ -612,7 +612,10 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 or type(limit) is not int or limit <= 0):
             raise ResponseRejected()
         effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
-        from .request_policy import _FRESH_GET, record_request_rate_stop, request_checkpoint, request_send_checkpoint
+        from .request_policy import (
+            _FRESH_GET, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
+            serial_get_checkpoint, serial_get_is_managed,
+        )
         api = parsed.netloc == "www.pixiv.net" and port == 443
         keep_alive = api and not _FRESH_GET.get()
         if api and limit == JSON_LIMIT:
@@ -630,13 +633,20 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 record_request_rate_stop(status)
 
         def before_send():
-            request_checkpoint()
-            request_send_checkpoint()
+            if serial_get_is_managed():
+                serial_get_checkpoint(effective_deadline)
+            else:
+                request_checkpoint()
+                request_send_checkpoint()
 
         try:
             with self.session(
                     timeout=min(timeout, MAX_REQUEST_SECONDS), deadline=effective_deadline,
                     host=parsed.hostname, port=port, keep_alive=keep_alive) as owner:
+                from .managed_network_stop_cdn_batch import _ACTIVE_CDN_EXCHANGE
+                exchange = _ACTIVE_CDN_EXCHANGE.get()
+                if exchange is not None:
+                    exchange.attach(owner)
                 owner._http_status_observer = observe_status
                 owner._before_send = before_send
                 opener = build_opener(ProxyHandler({}), _NoRedirects(), OwnedHTTPSHandler(owner))
@@ -686,6 +696,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             # Timeout during DNS/connect/TLS/fence checks is likewise
             # bounded by this owner's absolute request deadline.
             raise _carry_gate_cleanup(error, ReadDeadlineExceeded()) from None
+        from .request_policy import _SerialGetNotSent
+        if isinstance(error, _SerialGetNotSent):
+            raise error
         if isinstance(error, PixivReadError) and not isinstance(error, TransportFailed):
             raise error
         if getattr(owner, "reused_disconnect", False):
@@ -918,18 +931,39 @@ class LivePixivReadClient:
                 return proof
             return None
 
-    def _get(self, kind: str, url: str, *, deadline: float, capture_cookies=False):
+    def _get(self, kind: str, url: str, *, deadline: float, capture_cookies=False, display_cdn=False):
+        from .job_service import JobRequestPaused
+        from .request_policy import request_checkpoint
+
+        while True:
+            try:
+                return LivePixivReadClient._get_with_policy(
+                    self, kind, url, deadline=deadline, capture_cookies=capture_cookies, display_cdn=display_cdn)
+            except JobRequestPaused as error:
+                if getattr(error, 'gate_cleanup_errors', ()):
+                    raise
+                # Wait only after admission and its GET intent were released.
+                request_checkpoint()
+
+    def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
         from .gate_refusal_state import gate_request_route
         from .request_policy import execute_single_get, request_scope
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
             deadline = min(deadline, scoped_deadline)
         coordinator = getattr(self, '_expiry_coordinator', None)
-        with (coordinator.lock if coordinator is not None else nullcontext()):
+        cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
+        with (coordinator.lock if coordinator is not None and cdn is None else nullcontext()):
             def attempt():
                 if coordinator is not None:
-                    coordinator.ensure_current(self)
-                return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies)
+                    if cdn is None:
+                        coordinator.ensure_current(self)
+                    else:
+                        with coordinator.lock:
+                            coordinator.ensure_current(self)
+                options = ({'display_cdn': True, 'display_transport': cdn}
+                           if display_cdn and kind == 'image' else {})
+                return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
 
             with request_scope(checkpoint=self._ensure_open):
                 policy = self._retry_policy
@@ -940,8 +974,12 @@ class LivePixivReadClient:
                 return policy.execute(attempt, deadline=deadline, notice_gates=gates,
                                       checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
-    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False, csrf_home=False):
-        from .request_policy import request_checkpoint, request_send_checkpoint
+    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
+                  csrf_home=False, display_cdn=False, display_transport=None):
+        from .request_policy import (
+            _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
+            request_send_checkpoint, serial_get_wait,
+        )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
             deadline = min(deadline, scoped_deadline)
@@ -950,8 +988,13 @@ class LivePixivReadClient:
         _validate_destination(url, kind)
         _check_time(deadline)
         admission=getattr(self, '_request_admission', None)
-        if admission is not None:
-            admission(deadline)
+        if not display_cdn and (kind == 'image' or admission is not None):
+            if kind == 'image':
+                wait = getattr(admission, 'wait_for_saved_image',
+                               _DEFAULT_SAVED_IMAGE_ADMISSION.wait_for_saved_image)
+                wait(deadline)
+            else:
+                admission(deadline)
             request_send_checkpoint()
             self._ensure_open()
             _check_time(deadline)
@@ -983,14 +1026,24 @@ class LivePixivReadClient:
             raise DestinationRejected()
         if kind in ("image", "ugoira_zip") and request.has_header("Cookie"):
             raise DestinationRejected()
-        per_request_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
+        transport = self._transport if display_transport is None else display_transport
+        # Managed serial admission can drain a live display batch first. The
+        # owned wire starts its per-request clock after the gate is acquired.
+        managed_serial = display_transport is None and getattr(transport, '_notice_gates', None) is not None
+        per_request_deadline = deadline if managed_serial else min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         timeout = max(0.001, min(MAX_REQUEST_SECONDS, per_request_deadline - time.monotonic()))
         from .ugoira_archive import MAX_ARCHIVE_BYTES
         limit = (MAX_ARCHIVE_BYTES if kind == "ugoira_zip" else IMAGE_LIMIT if kind == "image" else
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
         request_send_checkpoint()
         try:
-            response = self._transport(request, timeout, limit, per_request_deadline)
+            with serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext():
+                response = transport(request, timeout, limit, per_request_deadline)
+        except _SerialGetNotSent as refusal:
+            from .managed_network_stop_gate import _carry_gate_cleanup
+            error = _carry_gate_cleanup(refusal, refusal.error)
+            error._serial_get_unsent = True
+            raise error from None
         except PixivReadError:
             raise
         except HTTPError as error:
@@ -1310,17 +1363,23 @@ class LivePixivReadClient:
         """
         return self._get_author_artworks(user_id, require_complete=True)
 
-    def get_user_works(self, user_id, early_exit_checker=None, lane=None):
+    def get_user_works(self, user_id, early_exit_checker=None, lane=None, *, _on_batch=None):
         """Original discovery author lane; an early exit is never a complete inventory."""
         if early_exit_checker is not None and not callable(early_exit_checker):
             raise ValueError('invalid early exit checker')
         from .request_policy import lane_scope
         with lane_scope(lane):
             return self._get_author_artworks(user_id, require_complete=False,
-                discovery=True, early_exit_checker=early_exit_checker)
+                discovery=True, early_exit_checker=early_exit_checker, on_batch=_on_batch)
+
+    def get_user_work_batches(self, user_id, on_batch, *, lane=None):
+        """Publish validated discovery batches in the same order as get_user_works."""
+        if not callable(on_batch):
+            raise ValueError('invalid author batch callback')
+        return self.get_user_works(user_id, lane=lane, _on_batch=on_batch)
 
     def _get_author_artworks(self, user_id: str, *, require_complete: bool,
-                            discovery=False, early_exit_checker=None) -> tuple[dict, ...]:
+                            discovery=False, early_exit_checker=None, on_batch=None) -> tuple[dict, ...]:
         self._ensure_open()
         try:
             uid = _identifier(user_id)
@@ -1374,6 +1433,7 @@ class LivePixivReadClient:
             if type(details) is not dict or type(details.get('works')) is not dict:
                 raise InvalidPayload()
             works = details['works']
+            batch_start = len(records)
             if set(works) != set(chunk):
                 raise InvalidPayload()
             for wid in chunk:
@@ -1415,7 +1475,10 @@ class LivePixivReadClient:
                 records.append({'id': wid, 'user_id': uid, 'title': title,
                                 'user_name': name, 'type': kind, 'page_count': int(count),
                                 'update_date': updated, 'create_date': created})
+            if on_batch is not None:
+                on_batch(tuple(records[batch_start:]))
         return tuple(records)
+
     def get_artwork_download_record(self, work_id: str):
         """Resolve one explicitly requested illustration ID without bookmarking it.
 
@@ -1931,9 +1994,20 @@ class LivePixivReadClient:
         return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
 
     def get_image_bytes(self, url: str) -> bytes:
+        """Read one image for saving via the paced, serial transport."""
         self._ensure_open()
         deadline = time.monotonic() + MAX_OPERATION_SECONDS
         data = self._get("image", url, deadline=deadline)
+        if not data:
+            raise InvalidPayload()
+        return data
+
+
+    def get_display_image_bytes(self, url: str) -> bytes:
+        """Read display media with the shared parallel STOP boundary when bound."""
+        self._ensure_open()
+        data = self._get("image", url, deadline=time.monotonic() + MAX_OPERATION_SECONDS,
+                         display_cdn=True)
         if not data:
             raise InvalidPayload()
         return data
@@ -1952,10 +2026,11 @@ class PublicImageReadClient:
     _confirm_gate_admission=LivePixivReadClient._confirm_gate_admission
     _retry_policy=LivePixivReadClient._retry_policy
     _get_once=LivePixivReadClient._get_once
+    get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
     get_image_bytes=LivePixivReadClient.get_image_bytes
-    def _get(self,kind,url,*,deadline):
+    def _get(self,kind,url,*,deadline,display_cdn=False):
         if kind!='image':raise DestinationRejected()
-        return LivePixivReadClient._get(self,kind,url,deadline=deadline)
+        return LivePixivReadClient._get(self,kind,url,deadline=deadline,display_cdn=display_cdn)
     def close(self):
         self._closed=True
         if self._retry_policy is not None:
@@ -1968,7 +2043,18 @@ class PublicImageReadClient:
 class VaultImageReader:
     def __init__(self,vault,images):self.vault=vault;self.images=images
     def get_image_bytes(self,url):return self.images.get_image_bytes(url)
+    def get_display_image_bytes(self,url):return self.images.get_display_image_bytes(url)
     def get_artwork_pages(self,work_id):return self.vault.get_artwork_pages(work_id)
+
+
+def read_saved_image(reader, url):
+    """Select the paced image method on the reader or an offline adapter."""
+    return reader.get_image_bytes(url)
+
+
+def read_display_image(reader, url):
+    display = getattr(reader, 'get_display_image_bytes', None)
+    return (display if callable(display) else reader.get_image_bytes)(url)
 
 
 __all__ = [

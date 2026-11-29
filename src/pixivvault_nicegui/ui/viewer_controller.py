@@ -248,6 +248,7 @@ class ViewerController:
         )
         self.viewer_image.props["aria-busy"] = "true"
         self.viewer.set_status("画像読込中")
+        self._prefetch_next_view_page(before_decode=True)
 
     async def _load_viewer_gif(self,provider,art,generation):
         def current():
@@ -290,13 +291,13 @@ class ViewerController:
                 self.dialog.open()
                 self._prefetch_next_view_page()
 
-    def _prefetch_next_view_page(self) -> None:
-        """Warm one regular next page after the current request is accepted."""
+    def _prefetch_next_view_page(self, *, before_decode: bool = False) -> None:
+        """Warm one regular next page as soon as its page list is verified."""
         state = self._viewer_state
         artwork = state.selected_artwork
         if (not self._viewer_active or state.closed or not state.viewer_open
                 or artwork is None or self._quality != 'view'
-                or self._decoded_generation != self._request_serial
+                or (not before_decode and self._decoded_generation != self._request_serial)
                 or state.selected_page + 1 >= artwork.page_count):
             return
         client = getattr(self.viewer, 'client', None)
@@ -306,7 +307,14 @@ class ViewerController:
         try:
             if getattr(provider, 'is_animation', lambda _: False)(artwork.work_id):
                 return
-            next_url = provider.url(artwork.work_id, state.selected_page + 1, 'view')
+            prefetch_url = getattr(provider, 'prefetch_view_url', None)
+            next_page = state.selected_page + 1
+            if callable(prefetch_url):
+                next_url = prefetch_url(artwork.work_id, next_page, before_decode=before_decode)
+            elif not before_decode:
+                next_url = provider.url(artwork.work_id, next_page, 'view')
+            else:
+                return
             # The app's existing loopback media route is the only permissible
             # speculative transport; never add an external browser request.
             if not isinstance(next_url, str) or not next_url.startswith('/media/'):

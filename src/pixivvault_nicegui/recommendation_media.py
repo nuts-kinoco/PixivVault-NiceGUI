@@ -75,6 +75,12 @@ class RecommendationRemoteImages:
     def url(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.url, page_no, variant)
 
+    def has_verified_view_page(self, work_id, page_no):
+        return self._checked(work_id, self._remote.has_verified_view_page, page_no)
+
+    def get_verified_view_page(self, work_id, page_no):
+        return self._checked(work_id, self._remote.get_verified_view_page, page_no)
+
     def get(self, work_id, page_no=0, variant='view'):
         observer = self.view_observer
         if observer is not None and page_no == 0 and variant == 'view':
@@ -83,6 +89,9 @@ class RecommendationRemoteImages:
                 notify_shadow(observer, work_id, page_no, image, route='recommendation_view_image')
             return image.blob
         return self._checked(work_id, self._remote.get, page_no, variant)
+
+    def can_prefetch_thumbnail(self, work_id):
+        return self._remote.can_prefetch_thumbnail(work_id)
 
     def peek(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.peek, page_no, variant)

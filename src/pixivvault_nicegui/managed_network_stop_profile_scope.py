@@ -49,6 +49,10 @@ _GATE_NAME = ".pixivvault-network-stop.sqlite3"
 @_gate_storage_io('native STOP owner unavailable')
 def _require_native_stop_owner(root: Path, profile_identity: tuple[int, int]) -> None:
     _owned_marker(root, PROFILE_MARKER, PROFILE_IDENTITY)
+    _require_stop_scope(root, profile_identity)
+
+
+def _require_stop_scope(root: Path, profile_identity: tuple[int, int]) -> None:
     _owned_marker(root, _SCOPE_MARKER, _SCOPE_IDENTITY)
     if _file_identity(root / PROFILE_DB) != profile_identity:
         raise ManagedNetworkGateStorageError("native profile database changed")
@@ -88,7 +92,9 @@ def _require_selected_cookie(root: Path, cookie_path: Path,
     with gate_refusal_scope(gate), pending_refusal_check("local"):
         try:
             selected = Path(cookie_path)
-            _require_native_stop_owner(root, profile_identity)
+            # Peek validates the native profile marker itself. Compare the
+            # database identity on both sides of the read.
+            _require_stop_scope(root, profile_identity)
             snapshot = _read_stop_profile(root, profile_identity)
             if snapshot.revision < 1 or snapshot.cookie_file != selected:
                 raise ManagedNetworkGateStorageError("configured owned profile credential unavailable")

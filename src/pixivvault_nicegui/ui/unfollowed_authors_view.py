@@ -7,13 +7,14 @@ from PIL import Image
 from nicegui import ui
 
 from .management_dialog import managed_dialog
+from ..pixiv_read_client import read_display_image
 from ..unfollowed_authors import fetch_unfollowed_authors
 from .action_controls import dialog_actions, outlined_select, primary_button, secondary_button
 from .pixiv_action_buttons import PixivActionButtons, pixiv_actions_unavailable_reason
 
 
 def _thumbnail(reader,url):
-    raw=reader.get_image_bytes(url)
+    raw=read_display_image(reader,url)
     if type(raw) is not bytes or not 0<len(raw)<=24*1024*1024:raise ValueError()
     with Image.open(BytesIO(raw)) as opened:
         if opened.width*opened.height>28_000_000:raise ValueError()

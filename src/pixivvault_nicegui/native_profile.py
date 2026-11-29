@@ -132,7 +132,6 @@ def _existing(path: Path | None, *, kind: str) -> None:
 
 
 def _owned_marker(root: Path, marker: str, identity: bytes) -> None:
-    _assert_chain(root)
     path = root / marker
     _assert_chain(path, kind='file')
     try:

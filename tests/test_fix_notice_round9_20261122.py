@@ -103,6 +103,10 @@ def test_an_already_started_get_refuses_to_send_after_429_is_latched(tmp_path, m
         def request(peer):
             thread.peer = peer
             with request_scope(allow_retry=peer or cleanup_limit is not None):
+                # The issuance interval applies to API GETs.
+                if where == 'interval':
+                    return reader._get('home', reads.API_ORIGIN + '/',
+                                       deadline=time.monotonic() + reads.MAX_OPERATION_SECONDS)
                 return reader.get_image_bytes(IMAGE)
 
         with monkeypatch.context() as patch:
@@ -188,7 +192,8 @@ def test_gate_state_is_checked_after_admission_wait(tmp_path, outcome):
         reader.set_request_admission(change_while_waiting)
         expected = gate.ManagedNetworkStopped if outcome == 'persistent' else SharedGetOutcomeUncertain
         with pytest.raises(expected):
-            reader.get_image_bytes(IMAGE)
+            reader._get('home', reads.API_ORIGIN + '/',
+                        deadline=time.monotonic() + reads.MAX_OPERATION_SECONDS)
     assert not sent
 
 

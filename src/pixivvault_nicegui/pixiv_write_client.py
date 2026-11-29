@@ -733,7 +733,13 @@ class PixivWriteClient:
                             with (getattr(self._reader, '_expiry_cancel_lock', None) or nullcontext()):
                                 self._reader._ensure_open()
                                 if mark_dispatch is not None:
-                                    mark_dispatch()
+                                    try:
+                                        mark_dispatch()
+                                    except Exception as error:
+                                        # Admission may already own a GET intent. This callback
+                                        # rejected the POST before the wire was entered.
+                                        from .managed_network_stop_gate import _carry_gate_cleanup
+                                        raise _carry_gate_cleanup(error, WriteValidationError()) from None
                                 self._reader._ensure_open()
                                 if coordinator is not None:
                                     coordinator.ensure_post_owner(self._reader)

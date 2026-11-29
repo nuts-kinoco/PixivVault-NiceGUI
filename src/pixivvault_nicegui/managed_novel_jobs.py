@@ -21,6 +21,7 @@ from uuid import uuid4
 from .job_service import JobService, UNFINISHED
 from .job_failure import JobFailure
 from .managed_downloads import _json_unique, _read_bounded
+from .pixiv_read_client import read_saved_image
 from .media_parity_policy import parse_novel_detail
 from .novel_storage import (
     NovelExportStore, NovelStoragePublicationUncertain, SavedNovel,
@@ -209,7 +210,7 @@ class PinnedNovelSource:
                 url = item['urls'].get('original')
                 context.checkpoint()
                 _require(time.monotonic() < deadline)
-                data = self._reader.get_image_bytes(url)
+                data = read_saved_image(self._reader, url)
                 context.checkpoint()
                 used += len(data)
                 _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
@@ -217,7 +218,7 @@ class PinnedNovelSource:
             if len(documents) == 1 and payload.get('coverUrl'):
                 context.checkpoint()
                 _require(time.monotonic() < deadline)
-                data = self._reader.get_image_bytes(payload['coverUrl'])
+                data = read_saved_image(self._reader, payload['coverUrl'])
                 used += len(data)
                 _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
                 cover = NovelAsset('cover', data)

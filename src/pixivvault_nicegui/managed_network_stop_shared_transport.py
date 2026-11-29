@@ -20,6 +20,7 @@ from .managed_network_stop_gate import (
     _gate_storage_io,
     _http_gate_rejection,
     _run_gate_cleanup,
+    _serial_stop_turn,
     _report_stop_authority,
     _trip_before_admission,
 )
@@ -29,7 +30,7 @@ from .managed_network_stop_profile_scope import (
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport, _GatedReadTransport
 from .pixiv_read_client import HTTPStatusRejected
-from .request_policy import durable_stop_status, request_send_checkpoint
+from .request_policy import durable_stop_status, serial_get_checkpoint
 
 
 def _dispatch_dual_stop(local_gate, shared_gate, transport,
@@ -44,7 +45,7 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                     try:
                         if before_send is not None:
                             before_send(local_gate._observed_revision, shared_gate._observed_revision)
-                        request_send_checkpoint()
+                        serial_get_checkpoint(deadline)
                         return transport(request, timeout, limit, deadline)
                     except HTTPError as error:
                         rejected = _http_gate_rejection(error)
@@ -161,7 +162,7 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
     silently skips the outer durable trip.
     """
 
-    __slots__ = ("shared_gate", "shared_owner_check")
+    __slots__ = ("shared_gate", "shared_owner_check", "cdn")
     resource_authority = 'shared'
 
     def __init__(self, previous: _ProfileBoundTransport,
@@ -188,6 +189,18 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
         with _report_stop_authority('shared'):
             self.shared_generation = (ManagedNetworkStopGate.snapshot(shared_gate).revision // 2
                                       if shared_generation is None else shared_generation)
+        from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
+        self.cdn = None
+        if type(shared_gate) is ManagedUserNetworkStopGate:
+            from .managed_network_stop_cdn_batch import ParallelCdnRequests
+            self.cdn = ParallelCdnRequests(self, self.transport, shared_gate, local=self.gate,
+                                           validate_owner=self._validate_cdn_owner)
+
+    def _validate_cdn_owner(self):
+        with super()._admission_owner_checks(), _report_stop_authority('shared'):
+            if self.shared_owner_check is not None:
+                with _gate_storage_io('shared STOP owner unavailable'):
+                    self.shared_owner_check()
 
     def _require_generation(self, local_revision, shared_revision=None):
         super()._require_generation(local_revision)
@@ -205,7 +218,7 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
 
     def __call__(self, request, timeout: float, limit: int,
                  deadline: float) -> bytes:
-        with self._admission_owner_checks():
+        with _serial_stop_turn(), self._admission_owner_checks():
             return _dispatch_dual_stop(self.gate, self.shared_gate, self.transport,
                                        request, timeout, limit, deadline,
                                        before_send=self._require_generation)
@@ -237,7 +250,7 @@ class _DraftAuthSharedTransport(_GatedReadTransport):
             yield
 
     def __call__(self, request, timeout, limit, deadline):
-        with self._admission_owner_checks():
+        with _serial_stop_turn(), self._admission_owner_checks():
             return _dispatch_dual_stop(self.scope.gate, self.shared_owner.gate,
                                        self.transport, request, timeout, limit, deadline,
                                        before_send=self._require_generation)

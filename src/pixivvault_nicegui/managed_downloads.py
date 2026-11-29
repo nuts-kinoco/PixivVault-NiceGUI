@@ -21,6 +21,7 @@ from uuid import uuid4
 from PIL import Image
 
 from .bookmark_remote_adapter import RemoteBookmark
+from .pixiv_read_client import read_saved_image
 from .fs_paths import logical_path, native_io_path
 from .job_service import JobCancelled
 from .job_failure import JobFailure, job_failure_code
@@ -918,7 +919,7 @@ class ManagedPixivDownloads:
                         data = self._read_saved_page_proof(previous[0], index - 1, previous[2])
                 else:
                     try:
-                        data = self.client.get_image_bytes(url)
+                        data = read_saved_image(self.client, url)
                     except Exception:
                         context.checkpoint()
                         raise
