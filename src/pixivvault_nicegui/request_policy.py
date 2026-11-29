@@ -290,6 +290,22 @@ class RequestAdmission:
     def __init__(self,interval,*,clock=time.monotonic,sleep=time.sleep,jitter=random.uniform):
         self.interval=interval;self.clock=clock;self.sleep=sleep;self.jitter=jitter
         self._lock=Lock();self._next=None;self._issued=None;self._spacing=0;self._interactive_waiting=0
+    def wait_for_saved_image(self, deadline):
+        """Wait before every saved image attempt, independently of API slots."""
+        _wait(self._jitter_interval(self._interval_seconds()), deadline,
+              clock=self.clock, sleep=self.sleep)
+
+    def _interval_seconds(self):
+        seconds = float(self.interval())
+        if seconds not in (0.3, 0.4, 0.5, 0.6, 1.0, 1.5):
+            raise ValueError('invalid request interval')
+        return seconds
+
+    def _jitter_interval(self, seconds):
+        spacing = self.jitter(seconds * 0.8, seconds * 1.2)
+        if not math.isfinite(spacing) or not seconds * 0.8 <= spacing <= seconds * 1.2:
+            raise ValueError('invalid interval jitter')
+        return spacing
     def _defer_for_interactive(self,deadline,start):
         while True:
             with self._lock:
@@ -299,8 +315,7 @@ class RequestAdmission:
             request_send_checkpoint()
             self.sleep(0.05)
     def _reserve(self,deadline,called=None,interactive=True):
-        seconds=float(self.interval())
-        if seconds not in (0.3,0.4,0.5,0.6,1.0,1.5):raise ValueError('invalid request interval')
+        seconds = self._interval_seconds()
         request_checkpoint();_check_deadline(deadline,self.clock)       # cancelled/expired during the settings read: reserve nothing
         request_send_checkpoint()
         with self._lock:
@@ -311,8 +326,7 @@ class RequestAdmission:
             if start>=deadline:
                 from .pixiv_read_client import ReadDeadlineExceeded
                 raise ReadDeadlineExceeded()                           # the slot cannot be used before the deadline: do not take it
-            spacing=self.jitter(seconds*0.8,seconds*1.2)                # original: wait interval +-20% random (Z05)
-            if not math.isfinite(spacing) or not seconds*0.8<=spacing<=seconds*1.2:raise ValueError('invalid interval jitter')
+            spacing = self._jitter_interval(seconds)
             gap=self._spacing                                          # the spacing the previous request assigned: the real distance it must keep from that issue
             self._spacing=spacing
             self._next=start+spacing
@@ -349,6 +363,9 @@ class RequestAdmission:
         finally:
             if interactive:
                 with self._lock:self._interactive_waiting-=1
+
+
+_DEFAULT_SAVED_IMAGE_ADMISSION = RequestAdmission(lambda: 0.6)
 
 
 def _recover_on_fresh_connection(operation, deadline, *, clock=time.monotonic):

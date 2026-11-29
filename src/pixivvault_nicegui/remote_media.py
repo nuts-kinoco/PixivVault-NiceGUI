@@ -15,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
 from .managed_network_stop_cdn_batch import CDN_CONCURRENCY
-from .pixiv_read_client import HTTPStatusRejected
+from .pixiv_read_client import HTTPStatusRejected, read_display_image
 from .request_policy import request_checkpoint
 
 
@@ -306,7 +306,7 @@ class RemoteBookmarkImages:
                 for original_url in pages:
                     thumbnail_url(original_url)
                 with self._lock:self._record(work_id,page_no,variant)
-                raw=self.client.get_image_bytes(pages[page_no])
+                raw=read_display_image(self.client, pages[page_no])
                 blob=verified_original_blob(raw)
             except Exception:
                 raise RuntimeError('remote original image unavailable') from None
@@ -372,9 +372,7 @@ class RemoteBookmarkImages:
                         return self._cache[key]
                 self._before_image_fetch()
                 request_checkpoint()
-                read_image = (getattr(self.client, 'get_display_image_bytes', None)
-                              or self.client.get_image_bytes)
-                data = read_image(thumbnail_url(url))
+                data = read_display_image(self.client, thumbnail_url(url))
             if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
                 raise RuntimeError("remote image exceeds limit")
             if variant == "thumb":

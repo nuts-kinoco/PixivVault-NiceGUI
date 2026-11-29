@@ -938,7 +938,8 @@ class LivePixivReadClient:
                     else:
                         with coordinator.lock:
                             coordinator.ensure_current(self)
-                options = {'display_transport': cdn} if cdn is not None else {}
+                options = ({'display_cdn': True, 'display_transport': cdn}
+                           if display_cdn and kind == 'image' else {})
                 return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
 
             with request_scope(checkpoint=self._ensure_open):
@@ -950,8 +951,11 @@ class LivePixivReadClient:
                 return policy.execute(attempt, deadline=deadline, notice_gates=gates,
                                       checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
-    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False, display_transport=None):
-        from .request_policy import request_checkpoint, request_send_checkpoint
+    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
+                  display_cdn=False, display_transport=None):
+        from .request_policy import (
+            _DEFAULT_SAVED_IMAGE_ADMISSION, request_checkpoint, request_send_checkpoint,
+        )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
             deadline = min(deadline, scoped_deadline)
@@ -960,8 +964,13 @@ class LivePixivReadClient:
         _validate_destination(url, kind)
         _check_time(deadline)
         admission=getattr(self, '_request_admission', None)
-        if kind != 'image' and admission is not None:
-            admission(deadline)
+        if not display_cdn and (kind == 'image' or admission is not None):
+            if kind == 'image':
+                wait = getattr(admission, 'wait_for_saved_image',
+                               _DEFAULT_SAVED_IMAGE_ADMISSION.wait_for_saved_image)
+                wait(deadline)
+            else:
+                admission(deadline)
             request_send_checkpoint()
             self._ensure_open()
             _check_time(deadline)
@@ -1944,6 +1953,7 @@ class LivePixivReadClient:
         return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
 
     def get_image_bytes(self, url: str) -> bytes:
+        """Read one image for saving via the paced, serial transport."""
         self._ensure_open()
         deadline = time.monotonic() + MAX_OPERATION_SECONDS
         data = self._get("image", url, deadline=deadline)
@@ -1976,8 +1986,8 @@ class PublicImageReadClient:
     _retry_policy=LivePixivReadClient._retry_policy
     _get_once=LivePixivReadClient._get_once
     get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
-    get_image_bytes=get_display_image_bytes
-    def _get(self,kind,url,*,deadline,display_cdn=True):
+    get_image_bytes=LivePixivReadClient.get_image_bytes
+    def _get(self,kind,url,*,deadline,display_cdn=False):
         if kind!='image':raise DestinationRejected()
         return LivePixivReadClient._get(self,kind,url,deadline=deadline,display_cdn=display_cdn)
     def close(self):
@@ -1994,6 +2004,16 @@ class VaultImageReader:
     def get_image_bytes(self,url):return self.images.get_image_bytes(url)
     def get_display_image_bytes(self,url):return self.images.get_display_image_bytes(url)
     def get_artwork_pages(self,work_id):return self.vault.get_artwork_pages(work_id)
+
+
+def read_saved_image(reader, url):
+    """Select the paced image method on the reader or an offline adapter."""
+    return reader.get_image_bytes(url)
+
+
+def read_display_image(reader, url):
+    display = getattr(reader, 'get_display_image_bytes', None)
+    return (display if callable(display) else reader.get_image_bytes)(url)
 
 
 __all__ = [
