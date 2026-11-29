@@ -111,6 +111,11 @@ class NativeProfileBinding:
         self._refresh_running = False
         self._refresh_again = None
         self._background_tasks = set()
+        self.save_profile_settings = None
+        self.apply_profile_settings = None
+        self._applying_profile = False
+        self._cookie_activation_task = None
+        self._pending_cookie_profile = None
         # FL-A08: replaceable browser Cookie source and the factory of the
         # credential store that adopts what it finds. Both stay None for a bare
         # binding; only the explicit native launch supplies them, so a test or
@@ -271,7 +276,10 @@ class NativeProfileBinding:
         view.migration_factory = self.create_migration_view
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
-            view.on_saved = self.request_cookie_check
+            view.save_profile_settings = self.save_profile_settings
+            view.apply_profile_settings = self.apply_profile_settings
+            if view.save_profile_settings is None:
+                view.on_saved = self.request_cookie_check
         view.request_retry_policy = self.auth_retry_policy
         return view
 
@@ -325,8 +333,9 @@ class NativeProfileBinding:
         result, identity = await self._check_authentication_with_identity(
             cookie_file, manual=manual, publish=_publish)
         if result.code in ('recovered', 'recovered_restart'):
-            self._spawn(self.followup.after_confirmed(
-                str(identity[0]), sync=False, reader_ready=result.code == 'recovered'))
+            if result.code == 'recovered' or self.apply_profile_settings is None:
+                self._spawn(self.followup.after_confirmed(
+                    str(identity[0]), sync=False, reader_ready=result.code == 'recovered'))
             return result
         services = getattr(self, '_shared_event_services', None)
         if (identity is not None and identity[0] is not None and not self._closed
@@ -349,7 +358,7 @@ class NativeProfileBinding:
 
     async def _check_authentication_with_identity(self, cookie_file, *, imported=False, publish=True, manual=False):
         async with self._auth_lock:
-            if self._closed:
+            if self._closed or self._applying_profile:
                 from .native_auth_result import NativeAuthResult
                 return NativeAuthResult('closed'), None
             stopped = Event()
@@ -530,7 +539,7 @@ class NativeProfileBinding:
         self._refresh_running = True
         try:
             while True:
-                if self._closed:
+                if self._closed or self._applying_profile:
                     return
                 cookie = self._configured_cookie()
                 if cookie is None:
@@ -546,7 +555,7 @@ class NativeProfileBinding:
                             break
                         await asyncio.sleep(delay)
                         result, identity = await self._check_authentication_with_identity(cookie, imported=imported)
-                    if (startup and not imported and not self._startup_extract_done
+                    if (startup and not imported and not self._applying_profile and not self._startup_extract_done
                             and self._extraction_wanted(result, cookie, identity)):
                         # Original: only the startup check tries the browser, once.
                         self._startup_extract_done = True
@@ -567,7 +576,8 @@ class NativeProfileBinding:
                         emit_shared(event_owner, message, level=level)
                         if outcome == 'adopted':
                             identity = adopted_identity
-                    if identity is not None and identity[0] is not None and not self._closed:
+                    if (identity is not None and identity[0] is not None
+                            and not self._closed and not self._applying_profile):
                         await self.followup.after_confirmed(str(identity[0]))
                 if self._refresh_again is None:
                     return
@@ -588,6 +598,24 @@ class NativeProfileBinding:
         """Schedule a header check from any thread; never blocks or connects inline."""
         if self._closed:
             return
+
+        def schedule():
+            if self._closed:
+                return
+            if (imported and self.apply_profile_settings is not None
+                    and self.launch_snapshot.cookie_file is None):
+                try:
+                    snapshot = self.store.snapshot()
+                except Exception:
+                    snapshot = None
+                if snapshot is not None and snapshot.cookie_file is not None:
+                    self._pending_cookie_profile = snapshot
+                    if self._cookie_activation_task is None or self._cookie_activation_task.done():
+                        self._cookie_activation_task = asyncio.create_task(self._apply_received_cookie())
+                    return
+            if not self._applying_profile:
+                self._spawn(self.refresh_auth_status(imported=imported))
+
         loop = self._loop
         try:
             running = asyncio.get_running_loop()
@@ -595,16 +623,23 @@ class NativeProfileBinding:
             running = None
         if running is not None:
             self._loop = running
-            self._spawn(self.refresh_auth_status(imported=imported))
+            schedule()
         elif loop is not None and not loop.is_closed():
-            loop.call_soon_threadsafe(
-                lambda: self._spawn(self.refresh_auth_status(imported=imported)))
+            loop.call_soon_threadsafe(schedule)
 
-    def start_startup_auth_check(self):
+    async def _apply_received_cookie(self):
+        while self._pending_cookie_profile is not None and not self._closed:
+            snapshot, self._pending_cookie_profile = self._pending_cookie_profile, None
+            result = await self.apply_profile_settings(snapshot)
+            if result not in ('applied', 'unchanged', 'closed') and self._pending_cookie_profile is None:
+                await self.refresh_auth_status(imported=True)
+
+    def start_startup_auth_check(self, *, startup=True):
         """Once per process, only for a STOP-fenced native profile."""
         if self.startup_auth_task is not None:
             return self.startup_auth_task
-        if self._closed or not self.auth_stop_required or self.auth_startup_result is not None:
+        if (self._closed or self._applying_profile or not self.auth_stop_required
+                or self.auth_startup_result is not None):
             return None
         try:
             self._loop = asyncio.get_running_loop()
@@ -619,10 +654,23 @@ class NativeProfileBinding:
                 await asyncio.shield(discovery)
                 if services.closing:
                     return
-            await self.refresh_auth_status(startup=True)
+            await self.refresh_auth_status(startup=startup)
 
         self.startup_auth_task = self._spawn(check_after_discovery())
         return self.startup_auth_task
+
+    async def drain_profile_checks(self):
+        async with self._auth_lock:
+            pass
+        tasks = self._background_tasks - {asyncio.current_task()}
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def reset_profile_reader(self):
+        with self._expiry_lock:
+            expiry, self._cookie_expiry_coordinator = self._cookie_expiry_coordinator, None
+        if expiry is not None:
+            expiry.close()
 
     def _verify_auth(self, cookie_file, stopped):
         # Keep the historical bool interface for non-UI callers.

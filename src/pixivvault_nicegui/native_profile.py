@@ -1,7 +1,7 @@
 """Explicit native launch profile; never reads Cookie bytes or launches a client.
 
 The settings file lives only under a newly created/marked profile directory.
-A selected save parent is a *plan* until the next native startup calls
+A selected save parent is a *plan* until the native application calls
 ``provision_storage``. Existing CLI and synthetic fixtures do not use this
 module unless their launcher explicitly opts in.
 """
@@ -241,10 +241,10 @@ def plan_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[st
 
 
 def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[str, Path]:
-    """Explicit next-start operation; own only the empty managed parent marker.
+    """Own only the empty managed parent marker after profile validation.
 
     App service owners later create each separate output root with their own
-    existing markers. A settings save never calls this function.
+    existing markers. Persisting a profile alone does not provision storage.
     """
     from .test_owner_runtime import require_inside
     require_inside(profile_root)
@@ -290,9 +290,12 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
     # These local settings can be used before configuring authenticated media.
     # Retain first-run stores after setup and preserve existing managed stores.
     profile = Path(profile_root)
-    for key, suffix in (('preferences_root', 'preferences'),
-                        ('recommendation_preferences_root', 'recommendations'),
-                        ('external_vault_root', 'vault')):
+    startup_stores = [('preferences_root', 'preferences'),
+                      ('recommendation_preferences_root', 'recommendations'),
+                      ('external_vault_root', 'vault')]
+    if snapshot.cookie_file is not None:
+        startup_stores.append(('following_sync_root', 'following'))
+    for key, suffix in startup_stores:
         startup_root = profile.with_name(f'{profile.name}-startup-{suffix}')
         if key in values and not startup_root.exists():
             continue

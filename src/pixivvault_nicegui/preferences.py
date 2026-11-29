@@ -10,7 +10,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 from threading import RLock
-import logging
 import sqlite3
 import json
 
@@ -37,6 +36,7 @@ SPECS = (
     PreferenceSpec('zip_all_after_download', '作者のダウンロード完了後ZIPにする', '0', ('0','1'), '保存'),
     PreferenceSpec('bookmark_download_mode', 'ブックマークの保存方法', 'direct', ('direct','link'), '保存'),
     PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開いた時に自動更新', '1', ('0','1'), '通信'),
+    PreferenceSpec('auto_following_sync', '認証確認後にフォロー中リストを自動同期', '1', ('0','1'), '通信'),
     PreferenceSpec('legacy_novel_thumbnail_auto', '旧ライブラリの小説サムネイルを自動取得', '1', ('0','1'), '通信'),
     PreferenceSpec('pixiv_actions_enabled', 'Pixiv操作（ブクマ・フォロー）', '1', ('0','1'), '通信'),
     PreferenceSpec('extension_bridge_enabled', 'ブラウザ拡張機能の受信（Pixivページからの保存指示・Cookie同期）', '1', ('0','1'), '通信'),
@@ -113,29 +113,10 @@ class PreferencesStore:
             else:
                 self._conn.executescript("BEGIN IMMEDIATE; CREATE TABLE preferences_identity(kind TEXT NOT NULL); INSERT INTO preferences_identity VALUES('pixivvault-nicegui-preferences-v1'); CREATE TABLE preferences_revision(value INTEGER NOT NULL); INSERT INTO preferences_revision VALUES(0); CREATE TABLE preferences_values(key TEXT PRIMARY KEY,value TEXT NOT NULL); COMMIT;")
             self.snapshot()
-            self._migrate_pixiv_actions()
         except Exception:
             self._conn.close()
             self._closed = True
             raise PreferencesError('設定ファイルを読み込めません。') from None
-
-    def _migrate_pixiv_actions(self):
-        """Clear the old opt-in value once, with the version in the same commit."""
-        try:
-            if self._conn.execute('PRAGMA user_version').fetchone()[0] >= 1:
-                return
-            self._conn.execute('BEGIN IMMEDIATE')
-            if self._conn.execute('PRAGMA user_version').fetchone()[0] < 1:
-                changed = self._conn.execute(
-                    "DELETE FROM preferences_values WHERE key='pixiv_actions_enabled' AND value='0'")
-                if changed.rowcount:
-                    self._conn.execute('UPDATE preferences_revision SET value=value+1')
-                self._conn.execute('PRAGMA user_version=1')
-            self._conn.execute('COMMIT')
-        except sqlite3.Error:
-            if self._conn.in_transaction:
-                self._conn.execute('ROLLBACK')
-            logging.getLogger(__name__).warning('pixiv_actions_preference_migration_deferred')
 
     def snapshot(self):
         with self._lock:
@@ -183,10 +164,6 @@ class PreferencesStore:
                     raise PreferencesConflict('別の画面で設定が変わりました。入力を確認して再読込してください。')
                 for key,value in changes.items():
                     self._conn.execute('INSERT INTO preferences_values VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
-                if ('pixiv_actions_enabled' in changes
-                        and self._conn.execute('PRAGMA user_version').fetchone()[0] < 1):
-                    # A choice saved by this version survives a deferred migration.
-                    self._conn.execute('PRAGMA user_version=1')
                 if changes:
                     self._conn.execute('UPDATE preferences_revision SET value=value+1')
                 self._conn.execute('COMMIT')

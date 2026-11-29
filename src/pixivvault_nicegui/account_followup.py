@@ -75,6 +75,7 @@ class AccountFollowup:
         self.store_provider = None       # callable -> FollowingSyncStore | None
         self.reader_factory = None       # test/override: callable(cookie_file) -> reader
         self.admission_provider = None   # callable -> shared request pacing (RequestAdmission)
+        self.auto_sync_enabled = lambda: True
         self.on_following_ready = None   # (account, store) -> whether the timer was released
         # The shared GET fence admits one request at a time. Another request in
         # flight (for instance the first ranking fetch) surfaces as a failed
@@ -134,8 +135,8 @@ class AccountFollowup:
                 self.pending = AccountSwitchRequest(account, old)
                 self._emit('account_switch', {'new_account': account, 'old_account': old})
                 return
-            if not sync:
-                if reader_ready and old == account:
+            if not sync or not self.auto_sync_enabled():
+                if (sync or reader_ready) and old == account:
                     await self._signal_following_ready(account, store)
                 return
             snapshot = await asyncio.to_thread(store.snapshot, account)

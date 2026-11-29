@@ -31,15 +31,17 @@ class ViewerGif:
         self._registry.pop(self._key, None)
 
 
-def register_media_routes(app, catalog: DemoImageCatalog) -> None:
+def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=None) -> None:
     viewer_gifs: WeakValueDictionary[str, ViewerGif] = WeakValueDictionary()
     app.state.viewer_gifs = viewer_gifs
+    if current_catalog is None:
+        current_catalog = lambda: catalog
 
     async def serve_viewer_gif(key: str, request: Request) -> Response:
         if _GIF_KEY.fullmatch(key) is None:
             raise HTTPException(status_code=404)
         # The app owns the lookup and the catalog closes with its services.
-        if getattr(catalog, 'closed', False):
+        if getattr(current_catalog(), 'closed', False):
             raise HTTPException(status_code=503)
         source = viewer_gifs.get(key)
         if source is None:
@@ -51,6 +53,7 @@ def register_media_routes(app, catalog: DemoImageCatalog) -> None:
         return Response(content=source.data, media_type='image/gif', headers=headers)
 
     def serve(work_id: str, page_no: str, variant: str, request: Request) -> Response:
+        catalog = current_catalog()
         cache_policy = (catalog.cache_control(work_id) if hasattr(catalog, "cache_control")
                         else "private, max-age=3600")
         # Exact originals are only fetched on explicit viewer action. Do not

@@ -1,7 +1,7 @@
 """S01/S04 native startup profile controls; local picker/auth are injected.
 
 Embed ``build()`` in the existing PreferencesView card, or call ``open()``
-from the first-run settings button. A Save changes only next-start settings.
+from the first-run settings button. The application owns live activation.
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import inspect
 from dataclasses import replace
 from pathlib import Path
 
-from nicegui import ui
+from nicegui import background_tasks, ui
 
 from .management_dialog import managed_dialog
 
@@ -39,6 +39,8 @@ class NativeProfileView:
         # Called (no arguments) after a successful save; the application then
         # rechecks the saved Cookie and updates the header login status.
         self.on_saved = None
+        self.save_profile_settings = None
+        self.apply_profile_settings = None
         self.dialog = managed_dialog().props('persistent no-shake data-testid=native-profile-dialog')
 
         self.dialog.on('keyup.esc.stop', self.cancel)
@@ -184,10 +186,11 @@ class NativeProfileView:
                         lambda:self.clear_model() if self._epoch == epoch else None, testid='native-gpu-clear-model')
                 self.provider_select = outlined_select({'auto':'自動（GPU優先・利用不可ならCPU）', 'cuda':'GPU（CUDA必須）', 'cpu':'CPU'},
                     label='解析の実行先', value=self.snapshot.similarity_provider if self.snapshot else 'auto').classes('w-full').props('data-testid=native-gpu-provider')
-                ui.label('元のegara_bb.onnxを参照します。モデルと実行先は次回起動から適用し、設定保存だけでは推論や取得を行いません。').classes('pv-field-hint')
+                ui.label('絵柄・構図の推論に使う egara_bb.onnx と実行先を選びます。').classes('pv-field-hint')
                 ui.label('自動で推論するかどうかは、この下の設定「絵柄・構図の推論」で切り替えます（すぐ反映します）。').classes('pv-field-hint')
                 self._sync_values()
-            ui.label('保存した設定は次回起動から反映されます。実行中のジョブや保存先は変わりません。').classes('pv-field-hint')
+            if self.save_profile_settings is None:
+                ui.label('保存した設定は次回起動から反映されます。').classes('pv-field-hint')
             self.status = ui.label('' if self.snapshot else '設定を読み込めません。旧設定は保持されています。').classes(
                 'pv-subtitle pv-compact-status').props(
                 'data-testid=native-profile-status role=status')
@@ -202,9 +205,14 @@ class NativeProfileView:
                     self.auth_button.set_enabled(self.verify_auth is not None and self.draft_cookie is not None)
                 secondary_button('取消', lambda:self.cancel() if self._epoch == epoch else None,
                                  testid='native-profile-cancel')
-                def save():
-                    if self._epoch == epoch:
+                @background_tasks.await_on_shutdown
+                async def save():
+                    if self._epoch != epoch or self._busy or self._picking:
+                        return
+                    if self.save_profile_settings is None:
                         self.save()
+                        return
+                    await self._apply_settings(lambda: self.save_profile_settings(self._persist))
 
                 if embedded:
                     self.save_button = secondary_button('起動設定を保存', save, icon='save',
@@ -346,6 +354,11 @@ class NativeProfileView:
     def save(self) -> bool:
         if self.snapshot is None or self._busy or self._picking or not self._active:
             return False
+        return self._persist() is not None
+
+    def _persist(self):
+        if self.snapshot is None or not self._active:
+            return None
         try:
             snapshot = self.store.update(cookie_file=self.draft_cookie,
                 save_parent=self.draft_parent, expected_revision=self.snapshot.revision,
@@ -358,15 +371,17 @@ class NativeProfileView:
                 **({'similarity_auto': False} if self.draft_model is None else {}))
         except NativeProfileConflict:
             self.status.set_text('別の画面で設定が変わりました。取消して開き直してください。')
-            return False
+            return None
         except NativeProfileError as exc:
             self.status.set_text(str(exc))
-            return False
+            return None
         except Exception:
             self.status.set_text('保存できませんでした。旧設定は保持されています。')
-            return False
+            return None
         self.snapshot = snapshot
-        self.status.set_text('保存しました。再起動後に反映されます。' + (
+        message = ('保存しました。反映中です。' if self.save_profile_settings is not None
+                   else '保存しました。再起動後に反映されます。')
+        self.status.set_text(message + (
             'Pixiv作品の管理保存にはCookieと保存先の両方を設定してください。'
             if snapshot.cookie_file is None or snapshot.save_parent is None else ''))
         if self.on_saved is not None and snapshot.cookie_file is not None:
@@ -374,10 +389,34 @@ class NativeProfileView:
                 self.on_saved()
             except Exception:
                 pass  # The header check must never turn a saved setting into a failure.
-        return True
+        return snapshot
+
+    async def _apply_settings(self, apply):
+        epoch = self._epoch
+        self._busy = True
+        self._sync_values()
+        try:
+            result = await apply()
+        finally:
+            if self._active and self._epoch == epoch:
+                self._busy = False
+                self._sync_values()
+        if not self._active or self._epoch != epoch:
+            return
+        if result == 'applied':
+            ui.navigate.reload()
+        elif result != 'save_failed':
+            self.status.set_text({
+                'unchanged': '設定の変更はありません。',
+                'restart': '保存しました。使用中の保存先を変更するにはアプリを起動し直してください。',
+                'cookie': '保存しました。Cookieを読み込めません。ファイルを選び直してください。',
+                'storage': '保存しました。停止履歴と保存先の所有を確認してください。',
+                'jobs_busy': '処理中のジョブがあります。完了後に設定を保存してください。',
+                'closed': '設定は保存しました。終了処理中です。',
+            }.get(result, '保存しましたが反映を確認できません。「起動設定を保存」で再試行できます。'))
 
     def cancel(self) -> None:
-        if not self._active:
+        if not self._active or (self._busy and self._auth_task is None):
             return
         # Cancel touches neither the profile database nor the current runtime.
         # Inline controls must keep their mounted handlers' _epoch. Invalidate
@@ -454,6 +493,10 @@ class NativeProfileView:
                 self.status.set_text(result.message if type(result) is NativeAuthResult else
                     '認証を確認できました。' if ok else '認証を確認できませんでした。')
                 self._sync_values()
+        if (self.apply_profile_settings is not None and type(result) is NativeAuthResult
+                and result.code == 'recovered_restart' and self._active and self._epoch == epoch
+                and self.snapshot.cookie_file == chosen):
+            await self._apply_settings(lambda: self.apply_profile_settings(self.snapshot))
         return ok
 
     def _cancel_auth_task(self) -> None:

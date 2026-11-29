@@ -1225,7 +1225,7 @@ class ApplicationServices:
         log = getattr(self, 'queue_log', None)
         if log is not None:
             log.cookie_sync_notice(rows)
-        # 実行中の取得はこの起動時の Cookie のまま。新しい Cookie は次回の起動から使う。
+        # 保存と利用開始は別。受信通知で初回の接続または認証状態の確認を予約する。
         return SimpleNamespace(state='pending', saved=True)
 
     def start_extension_bridge(self):
@@ -1285,6 +1285,8 @@ class ApplicationServices:
         enabled = set()
         if self.preferences is not None:
             enabled.add('bookmark_auto_refresh')
+            if getattr(self, 'native_profile', None) is not None:
+                enabled.add('auto_following_sync')
             if self.library_repository is not None and self.live_client is not None:
                 enabled.add('legacy_novel_thumbnail_auto')
         if self.pixiv_actions_mode == 'preferences' and self.preferences is not None:
@@ -1318,7 +1320,8 @@ class ApplicationServices:
         if (self.preferences is not None and self.managed_downloads is not None
                 and self.live_client is not None):
             enabled.add('meta_backfill_enabled')
-        if self.preferences is not None and self.similarity_analysis_enabled:
+        if self.preferences is not None and (self.similarity_analysis_enabled
+                or getattr(self, 'native_profile', None) is not None):
             enabled.add('embed_auto_on_download')
         if self.visual_preference_available:
             enabled.update(('visual_preference_enabled', 'visual_preference_mode',

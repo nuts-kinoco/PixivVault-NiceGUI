@@ -18,7 +18,7 @@ class NativeAuthResult:
         return {
             'recovered': '認証を確認し、Cookieを保存しました。取得を再開できます。',
             'recovered_restart': '認証を確認し、Cookieを保存しました。取得を再開するにはアプリを起動し直してください。',
-            'verified': '認証を確認できました。Cookieと保存先を保存し、再起動すると利用できます。',
+            'verified': '認証を確認できました。変更した設定を保存してください。',
             'cookie_unreadable': 'Cookieを読み込めません。選択したファイルの形式・有効期限・読取権限を確認してください。通信は行っていません。',
             'owner_absent': '共有STOPの初期設定が完了していません。アプリを再起動してください。認証通信は行っていません。',
             'local_unavailable': 'STOP保護または設定の保存状態を確認できません。記録を保持したまま設定画面で確認してください。Pixivの認証失敗ではありません。',

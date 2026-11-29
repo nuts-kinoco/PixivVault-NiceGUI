@@ -77,6 +77,20 @@ class NativeTrayBridge:
             for owner in owners:owner._native_exit_freeze=True
         return owners
 
+    def hold_idle_jobs(self):
+        with self._exit_lock:
+            if self.closed or self._native_closed:
+                return ()
+            return self._try_idle_lease()
+
+    def release_idle_jobs(self, owners):
+        self._release_idle_lease(owners)
+
+    def rebind(self, services):
+        with self._exit_lock:
+            self.services = services
+            self.controller.preferences = services.preferences
+
     def _job_owners(self):
         from .job_service import JobService
         from .media_jobs import MediaJobs

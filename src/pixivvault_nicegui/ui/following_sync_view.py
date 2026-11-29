@@ -161,9 +161,9 @@ class FollowingSyncView:
         snapshot = self.snapshot
         authors = snapshot.following if snapshot is not None else ()
         if self._store is None:
-            summary = '同期の保存先が未設定です。起動と保存先の設定を保存し、再起動してください。'
+            summary = '同期の保存先が未設定です。「起動と保存先の設定」を確認してください。'
         elif self._reader is None or getattr(self._reader, '_closed', False):
-            summary = 'Pixivへの接続が未設定です。Cookieの設定を保存し、再起動してください。'
+            summary = 'Pixivへの接続が未設定です。Cookieの設定を確認してください。'
         elif self.account_id is None:
             summary = 'まだ本人確認をしていません。「Pixivから同期」で確認して取得します。'
         elif snapshot is None:

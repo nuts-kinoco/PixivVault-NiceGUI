@@ -395,6 +395,9 @@ def _wire_followup(native_profile, services):
     """FL-A09/A10: the following store and request pacing of this application."""
     native_profile.followup.store_provider = lambda: services.following_sync
     native_profile.followup.admission_provider = lambda: getattr(services, '_request_admission', None)
+    prefs = getattr(services, 'preferences', None)
+    if prefs is not None:
+        native_profile.followup.auto_sync_enabled = lambda: prefs.get_setting('auto_following_sync', '1') == '1'
     native_profile.followup.on_following_ready = getattr(services, 'start_managed_scheduler_after_auth', None)
     native_profile._shared_event_services = services
     native_profile.followup._shared_event_services = services
@@ -528,10 +531,12 @@ def register_pages(learning_sandbox: Path | None = None,
                    managed_network_stop_scope=None, shared_network_stop_scope=None,
                    similarity_index_root=None, similarity_model_file=None,
                    similarity_provider='auto', similarity_auto=False, extension_bridge_auto=False,
-                   startup_tab=None, startup_automation=None, legacy_copy_root=None, startup_stop_deadline=None) -> None:
+                   startup_tab=None, startup_automation=None, legacy_copy_root=None, startup_stop_deadline=None,
+                   _runtime_startups=None):
     """NiceGUIのHTTPルートを登録する。呼ぶだけではサーバーを起動しない。"""
+    options = locals().copy()
     global _registered
-    if _registered:
+    if _registered and _runtime_startups is None:
         return
     if (type(pixiv_actions_mode) is not str or
             pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -546,6 +551,16 @@ def register_pages(learning_sandbox: Path | None = None,
     from pixivvault_nicegui.ui.shell import build_demo_page
     from pixivvault_nicegui.media_routes import register_media_routes
     from pixivvault_nicegui.services import get_services
+    if _runtime_startups is None:
+        service_factory = get_services
+        add_startup = app.on_startup
+    else:
+        from .services import ApplicationServices
+
+        def service_factory(_app, **settings):
+            return ApplicationServices(**settings)
+
+        add_startup = _runtime_startups.append
 
     from .similarity_configuration import validate_similarity_configuration
     validate_similarity_configuration(similarity_index_root,similarity_model_file,
@@ -713,7 +728,7 @@ def register_pages(learning_sandbox: Path | None = None,
             and managed_network_stop_scope is not None
             and getattr(native_profile, 'cookie_store_factory', None) is not None else None))
     try:
-        services = get_services(app, learning_sandbox=learning_sandbox,
+        services = service_factory(app, learning_sandbox=learning_sandbox,
             library_readonly_db=library_readonly_db, library_image_root=library_image_root,
             live_client=live_client, download_sandbox=download_sandbox,
             pixiv_download_root=pixiv_download_root,
@@ -740,39 +755,68 @@ def register_pages(learning_sandbox: Path | None = None,
     try:
         if save_export_root is not None:
             services.configure_save_exports(save_export_root,bookmark_account_id)
-            app.on_startup(services.save_exports.start)
+            add_startup(services.save_exports.start)
         if similarity_index_root is not None:
             services.configure_similarity_index(similarity_index_root,
                 model_file=similarity_model_file, provider=similarity_provider)
             # 元 gui.py:6344-6346: 自動実行が ON（既定）なら起動時に起こす。モデルが無ければ何もしない。
             # 設定の保存先があるときは設定が決める（旧 profile の「自動」印で OFF を打ち消さない）。
             services.similarity_auto_flag = bool(similarity_auto) and services.preferences is None
-            app.on_startup(services.start_similarity_auto)
+            if _runtime_startups is None:
+                app.on_startup(services.start_similarity_auto)
+            else:
+                add_startup(services.start_similarity_auto)
         # 元 scheduler.py:104-123 相当の自動後埋め。設定（既定 ON）に従い、取得停止ゲートと
         # ダウンロード優先を通すループを 1 本だけ立てる。通信は最初の周（60 秒後）まで起きない。
         from .pixiv_read_client import LivePixivReadClient
         if (services.managed_downloads is not None and services.preferences is not None
                 and isinstance(services.live_client, LivePixivReadClient)):
-            app.on_startup(services.start_metadata_auto)
+            if _runtime_startups is None:
+                app.on_startup(services.start_metadata_auto)
+            else:
+                add_startup(services.start_metadata_auto)
         if startup_tab is not None:
             services.startup_tab = startup_tab
         services.startup_automation = startup_automation
+        if native_profile is not None and _runtime_startups is None:
+            import asyncio
+
+            def bind_profile_loop():
+                native_profile.bind_loop(asyncio.get_running_loop())
+
+            add_startup(bind_profile_loop)
         bridge_wanted = extension_bridge_wanted(extension_bridge, extension_bridge_auto, services.preferences)
         if extension_bridge_auto and not bridge_wanted:
             services.extension_bridge_status = 'setting_off'
         bridge_wanted = prepare_extension_receiver(services, extension_bridge, extension_bridge_auto, bridge_wanted)
         if bridge_wanted:
-            app.on_startup(services.start_extension_bridge)
-        if desktop_enabled:
+            add_startup(services.start_extension_bridge)
+        if desktop_enabled and _runtime_startups is None:
             from .native_lifecycle import bind_native_tray
             services.tray=bind_native_tray(app,services.preferences,services=services)
         if native_profile is not None:
             services.native_profile = native_profile
             _wire_followup(native_profile, services)
-        register_media_routes(app, services.images)
+        if _runtime_startups is not None:
+            add_startup(services.start_discovery_initial_load)
+            return services
+
+        activation = None
+        if (native_profile is not None and managed_network_stop_scope is not None
+                and shared_network_stop_scope is not None):
+            from .native_profile_activation import NativeProfileActivation
+            activation = NativeProfileActivation(app, native_profile, options)
+            native_profile.save_profile_settings = activation.save
+            native_profile.apply_profile_settings = activation.apply
+            register_media_routes(app, services.images, current_catalog=activation.media_catalog)
+        else:
+            register_media_routes(app, services.images)
 
         async def close_services() -> None:
             import asyncio
+            if activation is not None:
+                await activation.shutdown()
+                return
             services._asgi_shutdown_started = True
             was_closing = services.closing
             try:
@@ -785,14 +829,15 @@ def register_pages(learning_sandbox: Path | None = None,
                     if native_profile is not None and services.closed:
                         native_profile.close()
 
-        app.on_startup(services.start_discovery_initial_load)
+        add_startup(services.start_discovery_initial_load)
         app.on_shutdown(close_services)
-        ui.page("/")(build_demo_page)
+        ui.page("/")(activation.build_page if activation is not None else build_demo_page)
 
         @app.get("/healthz", include_in_schema=False)
         def health() -> dict[str, str]:
-            return {"status": "ok", "mode": "demo" if services.data_mode == "synthetic" else "readonly",
-                    "data": services.data_mode}
+            current = activation.current_services() if activation is not None else services
+            return {"status": "ok", "mode": "demo" if current.data_mode == "synthetic" else "readonly",
+                    "data": current.data_mode}
 
         # Browser acceptance only: a fresh private nonce ties the loopback HTTP
         # endpoint to the process spawned by its owning checker. This route is
@@ -1175,7 +1220,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             registration['startup_tab'] = shell_tab_key(resolved_tab)
         if config.native:
             registration["desktop_enabled"] = True
-            if config.pixiv_download_root is not None:
+            if config.pixiv_download_root is not None or config.profile_root is not None:
                 from .uri_launch import build_protocol_command
                 # 元の URI 起動で受信が立つかは、既定起動と同じく設定（受信を止める）に従う。
                 args_for_uri = ['--native', '--host', config.host, '--port', str(config.port)]
@@ -1299,6 +1344,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise NativeAppRuntimeError() from None
         raise
     finally:
+        if _launched_service is not None:
+            current_service = getattr(_owned_app.state, _SERVICE_KEY, _launched_service)
+            if getattr(current_service, 'native_profile', None) is native_profile:
+                _launched_service = current_service
         try:
             try:
                 if (_launched_service is not None

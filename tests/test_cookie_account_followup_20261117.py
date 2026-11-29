@@ -95,6 +95,29 @@ async def go(binding, **kw):
     await binding.refresh_auth_status(**kw)
 
 
+@pytest.mark.asyncio
+async def test_saved_auto_following_off_skips_startup_sync(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.bootstrap import _wire_followup
+    from pixivvault_nicegui.preferences import PreferencesStore
+
+    binding, following, _ = make(tmp_path, monkeypatch)
+    prefs = PreferencesStore(tmp_path / 'preferences.sqlite3')
+    _wire_followup(binding, SimpleNamespace(following_sync=following, preferences=prefs))
+    try:
+        assert prefs.get_setting('auto_following_sync') == '1'
+        prefs.set_setting('auto_following_sync', '0')
+        await go(binding, startup=True)
+        assert not FakeFollowReader.runs
+        prefs.set_setting('auto_following_sync', '1')
+        await go(binding)
+        assert len(FakeFollowReader.runs) == 1
+    finally:
+        binding.close()
+        following.close()
+        prefs.close()
+
+
 def texts(events):
     return [payload['text'] for kind, payload in events if kind == 'notice']
 
