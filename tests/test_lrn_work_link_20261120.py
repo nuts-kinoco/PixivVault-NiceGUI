@@ -209,7 +209,7 @@ async def test_open_picture_does_not_publish_after_failed_reload(tmp_path, monke
         wid = view.state.current_artwork.work_id
         saved_candidate = service._candidates.pop(wid)
 
-        async def slow_resolve(work_id):
+        async def slow_resolve(work_id, *, is_current=None):
             resolving.set()
             await release.wait()
             service._candidates[work_id] = saved_candidate

@@ -63,6 +63,11 @@ class _Gallery(GalleryView):
             return
         super().open(work_id, page_no)
 
+    def close_viewer(self, *, restore_focus=True):
+        if hasattr(self, 'owner'):
+            self.owner.open_request += 1
+        super().close_viewer(restore_focus=restore_focus)
+
     async def _open_author(self, event=None):
         # This gallery already belongs to the selected author.
         self.close_viewer()
@@ -219,16 +224,20 @@ class AuthorBrowseView:
             await self.show(self.author_id, self.author_name)
 
     async def open_unknown(self, work_id, provider, epoch, request):
+        def current():
+            return (self._usable(epoch) and request == self.open_request and provider is self.pin
+                    and self.gallery._viewer_active and work_id in self.gallery.cards)
+
+        if not current():
+            return
         try:
             art = await asyncio.to_thread(provider.prepare_artwork, work_id)
         except Exception:
-            if epoch == self.epoch and request == self.open_request and self.visible:
+            if current():
                 self.status.set_text('作品のページ情報を取得できませんでした。')
             return
-        if (self.closed or not self.visible or epoch != self.epoch
-                or request != self.open_request or provider is not self.pin):
-            return
-        self.gallery.open_resolved_artwork(art)
+        if current():
+            self.gallery.open_resolved_artwork(art)
 
     def _say_action(self, message: str) -> None:
         if self.visible and not self.closed:

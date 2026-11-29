@@ -801,6 +801,7 @@ class LibraryView(ViewerController):
             self.bookmarks.refresh()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
+        self._bookmark_open_epoch += 1
         was_open = self._viewer_state.viewer_open
         returns_to_redraw = (was_open and restore_focus and self.active and not self.closed
                              and (self._bookmark_projection_pending
@@ -967,17 +968,21 @@ class LibraryView(ViewerController):
         super().open(work_id, 0)
 
     async def _open_unknown_bookmark(self, work_id, epoch, provider):
+        def current():
+            return (not self.closed and self.active and self.subview == "bookmarks"
+                    and epoch == self._bookmark_open_epoch and self._image_provider is provider
+                    and work_id in self.bookmarks.cards)
+
+        if not current():
+            return
         try:
             artwork = await asyncio.to_thread(provider.prepare_artwork, work_id)
         except Exception:
-            if (not self.closed and self.active and self.subview == "bookmarks"
-                    and epoch == self._bookmark_open_epoch and self._image_provider is provider):
+            if current():
                 self.bookmarks.message.set_text("作品情報を取得できませんでした。もう一度作品を選択してください")
                 self.bookmarks.message.set_visibility(True)
             return
-        if (self.closed or not self.active or self.subview != "bookmarks"
-                or epoch != self._bookmark_open_epoch or self._image_provider is not provider
-                or not any(card.work_id == work_id for card in self.bookmark_state.items)):
+        if not current():
             return
         self._resolved_bookmark_artwork[work_id] = artwork
         with self.client:

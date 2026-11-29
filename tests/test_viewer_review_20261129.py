@@ -202,3 +202,44 @@ async def test_cache_clear_rejects_publication_from_older_fetch(tmp_path, varian
         if fresh is not None:
             fresh.close()
         cache.close()
+
+
+@pytest.mark.asyncio
+async def test_history_navigation_cannot_reopen_after_escape():
+    services = ApplicationServices(count=1)
+    services.live_client = CountingClient(_jpeg())
+    services.live_client.close = lambda: None
+    first, second = _record('800001'), _record('800002')
+    entered, release = asyncio.Event(), asyncio.Event()
+    candidates = {first.work_id: first}
+
+    async def resolve(work_id, *, is_current=None):
+        entered.set()
+        await release.wait()
+        candidates[work_id] = second
+
+    async def wait(result):
+        return result
+
+    discovery = SimpleNamespace(_candidates=candidates, _record_for=lambda r: r,
+                                resolve_history_candidate=resolve, _wait=wait,
+                                _submit=lambda fn: fn())
+    client = Client(ui.page('/_audit_history_close'))
+    try:
+        with client:
+            history = _history(services, discovery)
+            history.rows = [{'work_id': r.work_id} for r in (first, second)]
+            await history.open_work(first.work_id)
+            history.viewer._on_key(SimpleNamespace(args='pagedown'))
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            history.viewer._on_key(SimpleNamespace(args='escape'))
+            release.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not history.viewer._viewer_state.viewer_open
+            assert history.viewer.selection is None
+            history.close()
+    finally:
+        release.set()
+        client.delete()
+        services.close()

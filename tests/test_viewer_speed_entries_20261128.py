@@ -38,7 +38,7 @@ async def test_learning_open_work_does_not_wait_for_view_history_write(monkeypat
         def __init__(self):
             self._candidates = {"750001": {"work_id": "750001"}}
 
-        async def resolve_history_candidate(self, wid):
+        async def resolve_history_candidate(self, wid, *, is_current=None):
             return None
 
         def _record_for(self, cand):
@@ -204,7 +204,7 @@ async def test_recommend_and_history_reuse_pin_and_close_on_teardown(monkeypatch
     class StubDiscovery:
         def __init__(self):
             self._candidates = {"750001": {"work_id": "750001"}}
-        async def resolve_history_candidate(self, wid): return None
+        async def resolve_history_candidate(self, wid, *, is_current=None): return None
         def _record_for(self, cand):
             return RemoteBookmark(
                 "750001", "illustration", "show", "HistWork", "75", "HistAuthor", ("t",),

@@ -84,9 +84,16 @@ class RecommendationViewer(ViewerController):
             target_id = self._work_ids[target]
             callback = self._on_select_work
             self._nav_serial += 1
-            result = callback(target_id)
-            if isawaitable(result):
-                asyncio.create_task(result)
+            serial = self._nav_serial
+
+            async def select():
+                if serial != self._nav_serial:
+                    return
+                result = callback(target_id)
+                if isawaitable(result):
+                    await result
+
+            asyncio.create_task(select())
             return
         super().move_work(delta)
 

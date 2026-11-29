@@ -36,6 +36,7 @@ class ViewerController:
         self._page_saved = None
         self._author_browser = None
         self._detail_cache = {}
+        self._detail_reader = None
         self._detail_pending = set()
         self.viewer = ArtworkViewer(
             lambda: self.move_page(-1), lambda: self.move_page(1),
@@ -455,13 +456,18 @@ class ViewerController:
             if self.detail_open:
                 art=self._viewer_state.selected_artwork
                 key=(art.work_id,art.author_id)
+                reader = self._viewer_reader()
+                if reader is not self._detail_reader:
+                    self._detail_reader = reader
+                    self._detail_cache.clear()
                 if key in self._detail_cache:self._show_detail(self._detail_cache[key])
-                elif self._viewer_reader() is not None and art.author_id and not (art.description and art.tags):
+                elif reader is not None and art.author_id and not (art.description and art.tags):
                     self.viewer.set_detail_loading(True)
                     self.viewer.detail_status.set_text('詳細を取得しています…')
-                    if key not in self._detail_pending:
-                        self._detail_pending.add(key)
-                        asyncio.create_task(self._load_detail(art,self._request_serial))
+                    request = (self._open_serial, id(reader), key)
+                    if request not in self._detail_pending:
+                        self._detail_pending.add(request)
+                        asyncio.create_task(self._load_detail(art, reader, request))
 
     def _viewer_reader(self):
         return getattr(self.services,'live_client',None) or getattr(getattr(self.services,'ranking_source',None),'reader',None)
@@ -470,33 +476,28 @@ class ViewerController:
         self.viewer.set_detail_values(data['description'],data['tags'],data['create_date'],
             data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
 
-    async def _load_detail(self, art, generation):
+    async def _load_detail(self, art, reader, request):
         from ..viewer_metadata import read_details
-        key=(art.work_id,art.author_id)
-        def selected():
-            return (self._viewer_active and not self._viewer_state.closed and self._viewer_state.viewer_open
-                    and self.detail_open and self._viewer_state.selected_artwork==art)
+        serial, _, key = request
+
         def current():
-            return selected() and self._request_serial==generation
+            return (self._viewer_active and not self._viewer_state.closed and self._viewer_state.viewer_open
+                    and self.detail_open and self._viewer_state.selected_artwork == art
+                    and self._open_serial == serial and self._viewer_reader() is reader)
+
         try:
-            data=await asyncio.to_thread(read_details,self._viewer_reader(),art.work_id,art.author_id)
-            self._detail_cache[key]=data
-            if current():self._show_detail(data)
+            if not current():
+                return
+            data = await asyncio.to_thread(read_details, reader, art.work_id, art.author_id)
+            if current():
+                self._detail_cache[key] = data
+                self._show_detail(data)
         except Exception:
-            # Details belong to a work, not an image page. A same-work page
-            # change/reopen must also finish the pending loading indication.
-            if selected():
+            if current():
                 self.viewer.set_detail_loading(False)
                 self.viewer.detail_status.set_text('詳細を取得できませんでした。詳細を開き直すと再試行します。')
         finally:
-            self._detail_pending.discard(key)
-            # A same-work reopen/page change may have occurred while this read was
-            # pending. Re-render from the identity-checked cache only for the new
-            # current selection, never into a different work or a closed viewer.
-            if (generation!=self._request_serial and self._viewer_active and not self._viewer_state.closed
-                    and self._viewer_state.viewer_open and self.detail_open
-                    and self._viewer_state.selected_artwork==art and key in self._detail_cache):
-                self._show_detail(self._detail_cache[key])
+            self._detail_pending.discard(request)
 
     def _prepare_viewer_folder(self, state, art, page_no):
         self._folder_request = request = object()
@@ -537,16 +538,28 @@ class ViewerController:
         """右クリックの「出さない」。おすすめ・ランキングと同じ非表示データへ 1 件書く。"""
         state = self._viewer_state
         art = state.selected_artwork
-        if (event.args != str(self._request_serial) or art is None or state.closed
-                or not self._viewer_active or not state.viewer_open):
+        serial = self._request_serial
+
+        def current():
+            return (self._viewer_active and self._viewer_state is state and state.viewer_open
+                    and not state.closed and self._request_serial == serial
+                    and not getattr(self.services, 'closing', False))
+
+        if event.args != str(serial) or art is None or not current():
             return
         from ..hidden_works import HideUnavailable, set_hidden
-        try:hidden = await asyncio.to_thread(set_hidden, self.services, art.work_id, True)
+        try:
+            hidden = await asyncio.to_thread(set_hidden, self.services, art.work_id, True, is_current=current)
         except HideUnavailable:
-            self._viewer_say('出さない設定の保存先が未指定のため、変更できません。');return
+            if current():
+                self._viewer_say('出さない設定の保存先が未指定のため、変更できません。')
+            return
         except Exception:
-            self._viewer_say('出さない設定を保存できませんでした。再読込してから再試行してください。');return
-        if state.closed or not self._viewer_active:return
+            if current():
+                self._viewer_say('出さない設定を保存できませんでした。再読込してから再試行してください。')
+            return
+        if not current() or hidden is None:
+            return
         self._viewer_say('次回から表示しません。')
         self._after_viewer_hide(art, hidden)
 

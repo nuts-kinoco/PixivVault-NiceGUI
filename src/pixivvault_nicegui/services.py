@@ -1965,8 +1965,15 @@ class ApplicationServices:
             raise RuntimeError('managed downloads unavailable')
         if type(operation) is not str or not 1 <= len(operation) <= 128 or any(ord(c)<32 for c in operation):
             raise ValueError('invalid operation ID')
+        reader = self.live_client
+
         def current():
-            return not self.closing and (is_current is None or is_current())
+            return (not self.closing and self.live_client is reader
+                    and (is_current is None or is_current()))
+
+        def enqueue(callback, *args, **kwargs):
+            if current():
+                return callback(*args, **kwargs)
         # Repeated acceptance (including after restart) returns the original job
         # before a changed default format or receipt predecessor can alter it.
         def replay():
@@ -1992,7 +1999,7 @@ class ApplicationServices:
                 output='frames' if output=='folder' else output
                 selection=await asyncio.to_thread(self.ugoira.preview,wid,_identifier(info.get('user_id')),output)
                 if not current():return None
-                accepted=asyncio.create_task(asyncio.to_thread(self.enqueue_ugoira_selection,selection,operation))
+                accepted=asyncio.create_task(asyncio.to_thread(enqueue,self.enqueue_ugoira_selection,selection,operation))
                 try:return await asyncio.shield(accepted)
                 except asyncio.CancelledError:
                     await accepted
@@ -2006,7 +2013,7 @@ class ApplicationServices:
             # metadata and must not shadow the freshly verified candidate.
             self.remember_managed_author_batch(owner, (record,))
             accepted = asyncio.create_task(asyncio.to_thread(
-                self.enqueue_managed_download, record, operation, owner=owner))
+                enqueue, self.enqueue_managed_download, record, operation, owner=owner))
             try:
                 return await asyncio.shield(accepted)
             except asyncio.CancelledError:

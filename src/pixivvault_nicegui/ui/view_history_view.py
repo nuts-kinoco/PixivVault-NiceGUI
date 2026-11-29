@@ -90,6 +90,7 @@ class ViewHistoryView:
         self.sync()
 
     def _viewer_closed(self):
+        self._open_serial += 1
         self._selected_record = None
 
     def hide(self):
@@ -206,16 +207,21 @@ class ViewHistoryView:
                 from nicegui import background_tasks
                 background_tasks.create(self.refresh(), name='view history refresh')
 
-    async def open_work(self, wid, record=False):
+    async def open_work(self, wid, record=False, *, work_ids=None):
         if self.closed or not self.parent.active:return
         epoch = self.generation
         self._open_serial += 1
         open_serial = self._open_serial
         work_generation = self.parent.state.generation
+        services = self.parent.services
+        source = self.parent.discovery
+        reader = getattr(services, 'live_client', None) or getattr(services, '_vault_images', None)
 
         def current():
-            return (not self.closed and self.parent.active and epoch == self.generation
-                    and open_serial == self._open_serial
+            return (not self.closed and self.parent.active and not getattr(services, 'closing', False)
+                    and (work_ids is not None or epoch == self.generation)
+                    and open_serial == self._open_serial and self.parent.discovery is source
+                    and reader is (getattr(services, 'live_client', None) or getattr(services, '_vault_images', None))
                     and (not record or (self.parent.state.generation == work_generation
                                         and self.parent._can_open_learning_work())))
 
@@ -223,24 +229,28 @@ class ViewHistoryView:
             return
         from ..recommendation_media import RecommendationSelection
 
-        history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
-                                          if row.get('work_id'))) if not record else ()
-        nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
+        if work_ids is None:
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+                                              if row.get('work_id'))) if not record else ()
+            nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
+        else:
+            nav_ids = work_ids
         selection = None
         opened = False
         try:
-            if self.parent.discovery is not None:
-                source = self.parent.discovery
+            if source is not None:
                 cached = getattr(source, '_candidates', {}).get(wid)
                 if cached is not None:
                     candidate = source._record_for(cached)
                 else:
-                    await source.resolve_history_candidate(wid)
+                    await source.resolve_history_candidate(wid, is_current=current)
+                    if not current():
+                        return
                     def resolve():return source._record_for(source._candidates[wid])
                     candidate = await source._wait(source._submit(resolve))
                 if not current():
                     return
-                selected_record = (getattr(self.parent.services, 'live_client', None), candidate)
+                selected_record = (reader, candidate)
                 if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
                     artwork = candidate.as_artwork()
                     pin = self.parent.services.acquire_ranking_images((candidate,))
@@ -253,12 +263,13 @@ class ViewHistoryView:
                 self.viewer.show(
                     selection, card_size='large',
                     work_ids=nav_ids,
-                    on_select_work=(lambda target: self.open_work(target, record=False)) if nav_ids else None,
+                    on_select_work=(lambda target: self.open_work(target, work_ids=nav_ids)) if nav_ids else None,
                 )
                 self._selected_record = selected_record
                 selection = None  # The viewer owns the pin.
             opened = True
-            if getattr(self.parent,'close_dialog_on_open',False):self.dialog.close()
+            if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
+                self.dialog.close()
         except Exception:
             if current():
                 self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')

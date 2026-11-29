@@ -497,12 +497,19 @@ class DiscoveryLearningService(LearningService):
     def _population_size(self, saved):
         return self._seed_population_size + len(set(str(x) for x in saved) - self._seed_known)
 
-    async def resolve_history_candidate(self, work_id):
+    async def resolve_history_candidate(self, work_id, *, is_current=None):
+        def current():
+            return is_current is None or is_current()
+
         def resolve():
+            if not current():
+                return
             db=self._database()
             if work_id in self._candidates:return
             if work_id not in self._legacy_history:raise ValueError('unknown history work')
             raw=self.reader.get_discovery_work(work_id)
+            if not current():
+                return
             if str(raw.get('id'))!=work_id:raise ValueError('history metadata identity mismatch')
             candidate={'work_id':work_id,'title':raw.get('title'),'author_id':raw.get('user_id'),
                 'author_name':raw.get('user_name'),'thumbnail_url':raw.get('thumbnail_url'),
@@ -514,6 +521,8 @@ class DiscoveryLearningService(LearningService):
                 candidate['description']=self._description_for(raw)
             self._record_for(candidate)
             with db._transaction() as conn:
+                if not current():
+                    return
                 conn.execute('INSERT INTO managed_discovery_candidate VALUES (?,?) ON CONFLICT(work_id) DO NOTHING',
                     (work_id,json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
             self._accept_metadata(candidate)

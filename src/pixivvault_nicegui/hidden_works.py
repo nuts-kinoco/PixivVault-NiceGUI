@@ -29,13 +29,15 @@ def read_hidden(services) -> tuple[frozenset[str], bool]:
     return frozenset(state['hidden_works']), bool(state.get('writable'))
 
 
-def set_hidden(services, work_id: str, hidden: bool) -> frozenset[str]:
+def set_hidden(services, work_id: str, hidden: bool, *, is_current=None) -> frozenset[str] | None:
     """1 件の作品を出さない／元に戻す。版が古ければ 1 回だけ読み直して再試行する。"""
     recommendations = getattr(services, 'recommendations', None)
     if recommendations is None:
         raise HideUnavailable()
     for attempt in (0, 1):
         state = _state(recommendations)
+        if is_current is not None and not is_current():
+            return None
         if not state.get('writable'):
             raise HideUnavailable()
         try:

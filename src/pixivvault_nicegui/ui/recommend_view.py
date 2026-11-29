@@ -510,7 +510,7 @@ class RecommendView:
         work=RecommendationWork(art.work_id,art.title,art.author_id,art.author,tags=art.tags)
         return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current)
 
-    async def open_work(self,work_id,*,generation,work_ids=None):
+    async def open_work(self,work_id,*,generation,work_ids=None,navigating=False):
         if (self.closed or not self.active or self.busy
                 or generation!=self._render_generation or self._media is None):return
         if work_ids is None:
@@ -523,14 +523,21 @@ class RecommendView:
             return
         opening=(work_id,generation,self.epoch)
         if self._opening==opening:return
-        self._recommend_viewer.close_viewer(restore_focus=False)
+        if navigating:
+            # Keep the old selection open so Esc can cancel a pending move.
+            self._invalidate_open()
+        else:
+            viewer.close_viewer(restore_focus=False)
         self._opening=opening
         request=self._open_generation
         epoch=self.epoch;media=self._media
+        reader = getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)
+
         def current():
             return (self.active and not self.closed and epoch==self.epoch
                 and generation==self._render_generation and request==self._open_generation
-                and self._media is media)
+                and not getattr(self.services, 'closing', False) and self._media is media
+                and reader is (getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)))
         selection=None
         try:
             resolved=None
@@ -554,9 +561,12 @@ class RecommendView:
             media.ensure_source(work_id)
             self._recommend_viewer.show(
                 selection, card_size=self.card_size, work_ids=work_ids,
-                on_select_work=lambda target: self.open_work(target, generation=generation, work_ids=work_ids),
+                on_select_work=lambda target: self.open_work(
+                    target, generation=generation, work_ids=work_ids, navigating=True),
             )
-            self._selection_media=media
+            old_media, self._selection_media = self._selection_media, media
+            if old_media is not None and old_media is not media:
+                old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
             self.notice.set_text('')
         except Exception:
