@@ -16,7 +16,7 @@ from ..recommendation_media import RecommendationDisplayGroup, RecommendationMed
 from ..viewer_metadata import pixiv_url
 from .action_controls import primary_button, refresh_button
 from .card_size_control import size_buttons, update_size_buttons
-from .grid_layout import MAX_COLUMNS
+from .grid_layout import DEFAULT_CARD_SIZE, MAX_COLUMNS
 from .recommendation_viewer import RecommendationViewer
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
@@ -40,8 +40,7 @@ class RecommendView:
         self.controller=getattr(services,'recommendations',None)
         self.on_open=on_open;self.on_enqueue=on_enqueue
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
-        # Original section expansion uses 6 -> 12 -> 18, independently of
-        # explicit subsequent remote page acquisition.
+        # Each shelf initially displays two rows at the selected card size.
         self.data=None;self.undo=None;self.visible={}
         self._certain_buttons={}
         self._pending_hide=None
@@ -241,8 +240,8 @@ class RecommendView:
     async def update(self):
         if self.data is None:return
         revision=self.data['revision']
-        limit = self.step
-        if await self._change(lambda:self.controller.update(revision, visible_limit=limit), busy_text='おすすめを読み込んでいます…') and self.data is not None:
+        options = self._acquisition_options()
+        if await self._change(lambda:self.controller.update(revision, **options), busy_text='おすすめを読み込んでいます…') and self.data is not None:
             data=self.data
             sections=len([k for k in data['order'] if k not in data['unavailable']])
             works=sum(len(g.works) for rows in data['sections'].values() for g in rows)
@@ -262,14 +261,14 @@ class RecommendView:
     async def more_author(self,author_id,count):
         if self.data is None:return
         revision=self.data['revision']
-        limit = self.step
-        await self._change(lambda:self.controller.more_author(author_id,count,revision,visible_limit=limit), show_count=True,
+        options = self._acquisition_options()
+        await self._change(lambda:self.controller.more_author(author_id,count,revision,**options), show_count=True,
                            reveal=(('boosted', author_id), count))
     async def boost(self,author_id,name,enabled,*,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        limit = self.step
-        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision,visible_limit=limit),
+        options = self._acquisition_options()
+        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision,**options),
                            is_current=is_current)
     def ask_hide_reason(self,work_id,*,card_current=None):
         if not self.active or self.closed or self.busy or self.data is None:return
@@ -339,6 +338,10 @@ class RecommendView:
     @property
     def step(self):
         return MAX_COLUMNS[self.card_size] * 2
+
+    def _acquisition_options(self):
+        # The default two rows use the controller's existing call signature.
+        return {} if self.card_size == DEFAULT_CARD_SIZE else {'visible_limit': self.step}
 
     def more(self,key):
         if not self.active:return
