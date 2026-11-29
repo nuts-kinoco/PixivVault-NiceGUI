@@ -496,7 +496,7 @@ class LibraryView(ViewerController):
         state._by_author = {author.author_id: author for author in state._all_authors}
         state._refresh_matches()
         state._invalidate()
-        self.render_authors()
+        self.render_authors(changed_author_ids=changed)
         self._sync_panels()
 
     def _legacy_current(self,state,generation,epoch):
@@ -1214,9 +1214,17 @@ class LibraryView(ViewerController):
         if menu is not None:menu.close()
         await self._open_author_art(author.representative.artwork)
 
-    def render_authors(self) -> None:
+    def render_authors(self, *, changed_author_ids=None) -> None:
         visible = self.state.visible_authors
-        self.author_cards = {author.author_id: self._make_author_card(author) for author in visible}
+        previous = self.author_cards
+        self.author_cards = {
+            author.author_id: (previous[author.author_id]
+                               if changed_author_ids is not None
+                               and author.author_id not in changed_author_ids
+                               and author.author_id in previous
+                               else self._make_author_card(author))
+            for author in visible
+        }
         if self.author_grid.publish(list(self.author_cards.values()),
                                     action_fields=('representative_id', 'src', 'profile', 'menu'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):

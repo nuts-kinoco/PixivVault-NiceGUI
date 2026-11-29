@@ -415,6 +415,25 @@ async def test_two_clients_keep_private_library_state_and_share_sizes_only_insid
 
 
 @pytest.mark.asyncio
+async def test_capacity_refresh_rebuilds_only_changed_visible_card(library, monkeypatch):
+    view, _, _ = library
+    before = dict(view.author_cards)
+    target = next(iter(before))
+    built = []
+    make_card = view._make_author_card
+    def record(author):
+        built.append(author.author_id)
+        return make_card(author)
+    monkeypatch.setattr(view, '_make_author_card', record)
+
+    view._apply_legacy_capacities(view.state, {target: 1024})
+
+    assert built == [target]
+    assert view.author_cards[target]['capacity'] == '1.0 KiB'
+    assert all(view.author_cards[aid] is card for aid, card in before.items() if aid != target)
+
+
+@pytest.mark.asyncio
 async def test_legacy_capacity_update_reuses_cards_until_order_changes(library):
     view, _, _ = library
     original = dict(view.author_cards)
