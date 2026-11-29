@@ -44,7 +44,7 @@ def pixiv_actions_unavailable_reason(services) -> str:
     if not isinstance(live_client, LivePixivReadClient):
         return 'PixivのCookie読取接続がないため押せません。'
     if mode == 'preferences' and getattr(services, 'pixiv_actions', None) is None:
-        return '設定を有効にした後はアプリを再起動すると押せます。'
+        return 'Pixiv操作の準備ができていないため押せません。'
     return '現在はPixiv操作（ブクマ・フォロー）を利用できません。'
 
 

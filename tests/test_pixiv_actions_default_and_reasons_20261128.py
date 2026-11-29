@@ -138,10 +138,10 @@ def test_unavailable_reason_distinguishes_causes(tmp_path):
                        preferences=store, live_client=None)
         assert 'Cookie' in pixiv_actions_unavailable_reason(no_client) or '接続' in pixiv_actions_unavailable_reason(no_client)
 
-        # オンに変更したが未再起動
-        need_restart = NS(closing=False, pixiv_actions=None, pixiv_actions_mode='preferences',
-                          preferences=store, live_client=_NoNetLiveReader())
-        assert '再起動' in pixiv_actions_unavailable_reason(need_restart)
+        # オンだが操作サービスが利用できない
+        unready = NS(closing=False, pixiv_actions=None, pixiv_actions_mode='preferences',
+                     preferences=store, live_client=_NoNetLiveReader())
+        assert pixiv_actions_unavailable_reason(unready) == 'Pixiv操作の準備ができていないため押せません。'
     finally:
         store.close()
 
