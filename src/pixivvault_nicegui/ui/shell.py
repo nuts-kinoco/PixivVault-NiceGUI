@@ -147,7 +147,7 @@ class DemoShell:
                                     'dense data-testid=premium-borrow-toggle')
                                 self.borrow_switch.props['aria-label'] = '借用プレミアム（API切り替え）'
                                 self.borrow_switch.disable()
-                                with self.borrow_switch:ui.tooltip('借用プレミアム: 設定でCookieと保存先を保存し、再起動するとONにできます。')
+                                with self.borrow_switch:ui.tooltip('借用プレミアムの保管庫を利用できません。')
                             shared = shared_get_scope(services)
                             if shared is not None:
                                 profile = getattr(services, 'native_profile', None)

@@ -367,9 +367,8 @@ class NativeProfileView:
             return False
         self.snapshot = snapshot
         self.status.set_text('保存しました。再起動後に反映されます。' + (
-            '再起動後、借用プレミアムをONにして解除用パスワードを入力できます。'
-            if snapshot.cookie_file is not None and snapshot.save_parent is not None else
-            '利用するにはCookieと保存先の両方を設定してください。'))
+            'Pixiv作品の管理保存にはCookieと保存先の両方を設定してください。'
+            if snapshot.cookie_file is None or snapshot.save_parent is None else ''))
         if self.on_saved is not None and snapshot.cookie_file is not None:
             try:
                 self.on_saved()

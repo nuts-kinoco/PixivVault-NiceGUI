@@ -133,3 +133,31 @@ def test_first_native_launch_can_open_recommendations_before_media_setup(tmp_pat
             store.close()
     finally:
         services.close()
+
+
+def test_first_native_launch_can_set_up_borrowed_ranking_before_own_cookie(tmp_path, no_network):
+    from pixivvault_nicegui.bootstrap import parse_args
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.shell import DemoShell
+
+    profile = tmp_path / 'profile'
+    config = parse_args(['--native', '--profile-root', str(profile)])
+    root = config.external_vault_root
+    assert root is not None and not root.exists()
+    assert config.pixiv_cookie_file is None
+
+    class Transport:
+        def bind_shared_pixiv_stop(self, scope):
+            self.scope = scope
+
+    transport = Transport()
+    services = ApplicationServices(preferences_root=config.preferences_root,
+                                   external_vault_root=root, external_vault_transport=transport)
+    try:
+        shell = DemoShell.__new__(DemoShell)
+        shell.services = services
+        assert shell._tab_available('personal')
+        assert services.premium_authorization.status()['enabled'] is False
+        assert not root.exists()
+    finally:
+        services.close()

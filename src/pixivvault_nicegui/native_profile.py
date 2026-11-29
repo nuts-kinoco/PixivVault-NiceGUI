@@ -291,7 +291,8 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
     # Retain first-run stores after setup and preserve existing managed stores.
     profile = Path(profile_root)
     for key, suffix in (('preferences_root', 'preferences'),
-                        ('recommendation_preferences_root', 'recommendations')):
+                        ('recommendation_preferences_root', 'recommendations'),
+                        ('external_vault_root', 'vault')):
         startup_root = profile.with_name(f'{profile.name}-startup-{suffix}')
         if key in values and not startup_root.exists():
             continue
