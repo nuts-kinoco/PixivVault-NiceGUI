@@ -31,6 +31,7 @@ class _DownloadOwner:
 class _Services:
     def __init__(self, parent):
         self.parent = parent
+        self._pixiv_action_services = parent
         self.artworks = ()
         self.images = parent.images
 

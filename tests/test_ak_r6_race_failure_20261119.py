@@ -208,6 +208,7 @@ async def test_open_learning_trend_removes_stale_projection(tmp_path, fixture, m
             app = FakeServices(service)
             app.local_tag_view = service.local_tag_view
             app.preferences = store
+            app._sync_pixiv_actions = lambda snapshot: None
             app._sync_metadata_auto = lambda: None
             app._sync_similarity_auto = lambda: None
             app.sync_visual_preference = lambda *a, **k: None

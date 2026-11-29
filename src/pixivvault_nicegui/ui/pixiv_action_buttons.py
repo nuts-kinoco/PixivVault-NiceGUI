@@ -149,6 +149,7 @@ class PixivActionButtons:
     """Reusable viewer/card controls borrowing one app-wide coordinator."""
     def __init__(self, services, *, bookmark_button=None, follow_button=None,
                  notice=None, prefix='pixiv-action'):
+        services = getattr(services, '_pixiv_action_services', services)
         self.services = services
         self.client = ui.context.client
         self.actions = getattr(services, 'pixiv_actions', None)
