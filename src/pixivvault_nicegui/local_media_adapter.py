@@ -704,13 +704,15 @@ class ReadonlyLocalMediaCatalog:
                     or (work.work_type != "novel" and variant == "cover")):
                 raise MediaMissing("image not found")
             author_id = work.author_id
+            request_cache = self._shared_cache
+            cache_generation = request_cache.generation if request_cache is not None else None
         self._ensure_index(author_id)
         with self._lock:
             key = (work_id, page_no, variant)
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            if not _fresh and self._shared_cache is not None:
-                cached=self._shared_cache.get(key)
+            if not _fresh and request_cache is not None:
+                cached=request_cache.get(key,generation=cache_generation)
                 if cached is not None:return cached
             elif not _fresh and key in self._cache:
                 self._cache.move_to_end(key)
@@ -730,7 +732,6 @@ class ReadonlyLocalMediaCatalog:
                     raise
                 (path, member), (copy_path, _) = choices
             generation = self._generation
-            request_cache=self._shared_cache
         # I/O and decoding are deliberately outside the catalog lock: concurrent
         # requests for different pages must not serialize behind a large image.
         try:
@@ -761,7 +762,7 @@ class ReadonlyLocalMediaCatalog:
                     if copy.read(len(data) + 1) != data:
                         raise MediaAmbiguous("multiple images for same work/page")
             disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
-            cached=request_cache.get(key,disk_key=disk_key) if request_cache is not None and disk_key is not None else None
+            cached=request_cache.get(key,disk_key=disk_key,generation=cache_generation) if request_cache is not None and disk_key is not None else None
             if cached is not None:
                 blob=cached
                 png=cached.data
@@ -805,14 +806,15 @@ class ReadonlyLocalMediaCatalog:
                 return blob
             # Two requests may have decoded the same key while the lock was
             # released. Reuse the winner and account for its bytes only once.
-            if self._shared_cache is not None:
-                cached=self._shared_cache.get(key)
+            if request_cache is not None:
+                cached=request_cache.get(key,generation=cache_generation)
                 if cached is not None:return cached
             elif key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
             if self._shared_cache is not None:
-                self._shared_cache.put(key,blob,disk_key=disk_key)
+                if self._shared_cache is request_cache:
+                    request_cache.put(key,blob,disk_key=disk_key,generation=cache_generation)
                 return blob
             if len(png) <= self._cache_limit:
                 while self._cache and self._cache_bytes + len(png) > self._cache_limit:

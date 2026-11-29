@@ -157,3 +157,48 @@ def test_remote_normal_view_rejects_unsafe_image(format):
             pin.get('800001', 0, 'view')
     finally:
         pin.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('variant', ['view', 'thumb'])
+async def test_cache_clear_rejects_publication_from_older_fetch(tmp_path, variant):
+    from pixivvault_nicegui.shared_image_cache import DiskThumbnailCache
+
+    entered, release = Event(), Event()
+    old_raw, new_raw = _jpeg(), _jpeg((10, 30, 90))
+
+    class DeferredReader(CountingClient):
+        def get_image_bytes(self, url):
+            raw = super().get_image_bytes(url)
+            if self.image_calls == 1:
+                entered.set()
+                assert release.wait(5)
+            return raw
+
+    reader = DeferredReader(old_raw)
+    cache = SharedImageCache(max_bytes=1024**2, disk=DiskThumbnailCache(tmp_path / 'thumbs', max_bytes=1024**2))
+    pin = RemoteBookmarkImages(reader, (_record(),))
+    pin.configure_cache(cache)
+    pending = asyncio.create_task(asyncio.to_thread(pin.get, '800001', 0, variant))
+    fresh = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        cache.clear()
+        reader.raw = new_raw
+        release.set()
+        old = await pending
+        pin.close()
+        assert cache.stats()['entries'] == 0
+        fresh = RemoteBookmarkImages(reader, (_record(),))
+        fresh.configure_cache(cache)
+        new = fresh.get('800001', 0, variant)
+        assert new.data != old.data
+        assert reader.image_calls == 2
+        assert reader.page_calls == (2 if variant == 'view' else 0)
+    finally:
+        release.set()
+        await pending
+        pin.close()
+        if fresh is not None:
+            fresh.close()
+        cache.close()

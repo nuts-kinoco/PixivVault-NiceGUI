@@ -176,6 +176,12 @@ class SharedImageCache:
         self._key_shared={}
         self._meta=OrderedDict()
         self._client_scopes=WeakKeyDictionary()
+        self._generation = object()
+
+    @property
+    def generation(self):
+        with self._lock:
+            return self._generation
 
     def client_scope(self, client):
         """Return a stable, non-reused token bound to one client instance."""
@@ -193,18 +199,18 @@ class SharedImageCache:
             except TypeError:
                 return None
 
-    def get_meta(self, key):
+    def get_meta(self, key, *, generation):
         with self._lock:
-            if self._closed:
+            if self._closed or generation is not self._generation:
                 return None
             value = self._meta.get(key)
             if value is not None:
                 self._meta.move_to_end(key)
             return value
 
-    def put_meta(self, key, value):
+    def put_meta(self, key, value, *, generation):
         with self._lock:
-            if self._closed:
+            if self._closed or generation is not self._generation:
                 return
             self._meta[key] = value
             self._meta.move_to_end(key)
@@ -242,6 +248,7 @@ class SharedImageCache:
     def clear(self):
         with self._lock:
             if self._closed:raise ImageCacheError('image cache closed')
+            self._generation = object()
             self._entries.clear();self._bytes=0
             self._shared_index.clear();self._key_shared.clear();self._meta.clear()
             if self.disk is not None:self.disk.clear()
@@ -261,6 +268,10 @@ class ImageCacheNamespace:
         self.owner=owner;self.identity=identity;self.closed=False
         self._fifo=OrderedDict();self._fifo_mode=None;self._fifo_limit=None
         self._aliases={}
+
+    @property
+    def generation(self):
+        return self.owner.generation
 
     def _trim_fifo(self):
         for key in tuple(self._fifo):
@@ -309,9 +320,11 @@ class ImageCacheNamespace:
                 self._aliases.pop(key, None)
             return None
 
-    def get(self,key,*,disk_key=None,shared_key=None):
+    def get(self,key,*,disk_key=None,shared_key=None,generation=None):
         with self.owner._lock:
-            if self.closed or self.owner._closed:return None
+            current = self.owner._generation
+            if self.closed or self.owner._closed or (generation is not None and generation is not current):
+                return None
             full=(self.identity,key)
             blob=self.owner._entries.get(full)
             if blob is not None:self.owner._entries.move_to_end(full);return blob
@@ -339,14 +352,16 @@ class ImageCacheNamespace:
             except (OSError,ImageCacheError):blob=None
             if blob is not None:
                 with self.owner._lock:
-                    if self.closed or self.owner._closed:return None
-                    self.put(key,blob,shared_key=shared_key)
+                    if self.closed or self.owner._closed or current is not self.owner._generation:
+                        return None
+                    self.put(key,blob,shared_key=shared_key,generation=current)
                     return blob
         return None
 
-    def put(self,key,blob,*,disk_key=None,shared_key=None):
+    def put(self,key,blob,*,disk_key=None,shared_key=None,generation=None):
         with self.owner._lock:
-            if self.closed or self.owner._closed:return
+            if self.closed or self.owner._closed or (generation is not None and generation is not self.owner._generation):
+                return
             full=(self.identity,key)
             self._aliases.pop(key, None)
             self.owner._drop_entry(full)
