@@ -254,7 +254,7 @@ class AuthorBrowseView:
                 state = recommendations.snapshot()
             except Exception:
                 state = recommendations.refresh()
-            if not state.get('writable'):
+            if not state.get('writable') or not self._usable(epoch):
                 return False
             recommendations.hide('work', work_id, True, state['revision'])
             return True
@@ -262,7 +262,8 @@ class AuthorBrowseView:
         try:
             ok = await asyncio.to_thread(work)
         except Exception:
-            self._say_action('出さないへ登録できませんでした。')
+            if self._usable(epoch):
+                self._say_action('出さないへ登録できませんでした。')
             return False
         if self._usable(epoch):
             self._say_action(
@@ -281,7 +282,7 @@ class AuthorBrowseView:
                 state = recommendations.snapshot()
             except Exception:
                 state = recommendations.refresh()
-            if not state.get('writable'):
+            if not state.get('writable') or not self._usable(epoch):
                 return False
             recommendations.boost(author_id, author_name, True, state['revision'])
             return True
@@ -289,7 +290,8 @@ class AuthorBrowseView:
         try:
             ok = await asyncio.to_thread(work)
         except Exception:
-            self._say_action('もっと見るに追加できませんでした。')
+            if self._usable(epoch):
+                self._say_action('もっと見るに追加できませんでした。')
             return False
         if self._usable(epoch):
             self._say_action(
@@ -308,7 +310,7 @@ class AuthorBrowseView:
                 state = recommendations.snapshot()
             except Exception:
                 state = recommendations.refresh()
-            if not state.get('writable'):
+            if not state.get('writable') or not self._usable(epoch):
                 return False
             recommendations.hide('author', author_id, True, state['revision'])
             return True
@@ -316,7 +318,8 @@ class AuthorBrowseView:
         try:
             ok = await asyncio.to_thread(work)
         except Exception:
-            self._say_action('この作者を出さないへ登録できませんでした。')
+            if self._usable(epoch):
+                self._say_action('この作者を出さないへ登録できませんでした。')
             return False
         if self._usable(epoch):
             self._say_action(
@@ -327,6 +330,13 @@ class AuthorBrowseView:
 
     def _default_card_menu(self, art):
         epoch = self.epoch
+        render_epoch = self.gallery.grid.render_epoch
+
+        def current():
+            return (self._usable(epoch) and self.gallery.grid.render_epoch == render_epoch
+                    and getattr(self.services, 'live_client', self.reader) is reader)
+
+        reader = getattr(self.services, 'live_client', self.reader)
         actions = self._card_actions
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or self.author_id or ''
@@ -337,11 +347,11 @@ class AuthorBrowseView:
                         '作者IDが不明なため操作できません。')
         entries = [
             MenuEntry('bookmark', 'ブックマークする', 'bookmark_add',
-                      lambda: self._guarded(epoch, actions.bookmark(art.work_id, author_id, author_name)),
+                      lambda: self._guarded(epoch, actions.bookmark(art.work_id, author_id, author_name, is_current=current)),
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=write_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
-                      lambda: self._guarded(epoch, actions.enqueue(art.work_id)),
+                      lambda: self._guarded(epoch, actions.enqueue(art.work_id, is_current=current)),
                       enabled=actions.can_enqueue()),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._hide_work(art.work_id, art.title, epoch),
@@ -353,7 +363,7 @@ class AuthorBrowseView:
                       lambda: self._hide_author(author_id, author_name, epoch),
                       enabled=recommendations is not None and bool(author_id)),
             MenuEntry('follow', 'pixivでフォローする', 'person_add_alt_1',
-                      lambda: self._guarded(epoch, actions.follow(author_id, author_name)),
+                      lambda: self._guarded(epoch, actions.follow(author_id, author_name, is_current=current)),
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=write_reason),
             MenuEntry('pixiv', 'pixivで作品ページを開く', 'open_in_new', href=url, enabled=url is not None),

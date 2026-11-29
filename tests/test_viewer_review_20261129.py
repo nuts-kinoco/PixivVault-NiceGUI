@@ -84,3 +84,57 @@ async def test_closed_viewer_releases_its_pin_for_other_tabs(entry):
             snapshot.close()
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wait_at', ['verify', 'dispatch'])
+async def test_author_card_write_cannot_resume_after_author_switch(wait_at):
+    from test_ranking_ui import setup
+
+    services, reader, _ = setup()
+    reader.require_identity = lambda: '99'
+    reader.get_user_works = lambda uid, lane='interactive': [
+        dict(id=f'{uid}01', user_id=uid, user_name=uid, title=uid, tags=[],
+             page_count=1, illust_type=0, x_restrict=0,
+             thumbnail_url=f'https://i.pximg.net/c/250x250/img/{uid}01_p0.jpg')]
+    entered, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def verify(*, cancelled):
+        if wait_at == 'verify':
+            entered.set()
+            await release.wait()
+        return '99'
+
+    async def execute(intent, *, author_name, cancelled):
+        if wait_at == 'dispatch':
+            entered.set()
+            await release.wait()
+        if not cancelled():
+            sent.append(intent)
+        return SimpleNamespace(status='cancelled' if cancelled() else 'confirmed')
+
+    services.pixiv_actions = SimpleNamespace(cached_verified_account_id=None, verify_account=verify,
+                                              execute=execute, close=lambda: None)
+    client = Client(ui.page('/_audit_author_write'))
+    pending = None
+    try:
+        with client:
+            browser = AuthorBrowseView(services, reader)
+            await browser.show('777', 'A')
+            pending = asyncio.create_task(browser.gallery.dispatch_card_event(dict(
+                work_id='77701', action='bookmark', epoch=browser.gallery.grid.render_epoch)))
+            await asyncio.wait_for(entered.wait(), timeout=3)
+            browser.hide()
+            await browser.show('778', 'B')
+            release.set()
+            await pending
+            assert sent == []
+            browser.close()
+    finally:
+        release.set()
+        if pending is not None:
+            await pending
+        client.delete()
+        services.pixiv_actions = None
+        services.close()

@@ -29,10 +29,15 @@ class CardActions:
         self._busy: set[tuple[str, str]] = set()
         self._save_operations: dict[str, str] = {}
 
-    # 現在の画面が生きているときだけ文言を出す。
-    def _notify(self, message: str) -> None:
-        if self._current():
-            self._say(message)
+    def _operation_current(self, is_current):
+        reader = getattr(self.services, 'live_client', None)
+
+        def current():
+            return (self._current() and (is_current is None or is_current())
+                    and not getattr(self.services, 'closing', False)
+                    and getattr(self.services, 'live_client', None) is reader)
+
+        return current
 
     @property
     def actions(self):
@@ -45,17 +50,32 @@ class CardActions:
         return (getattr(self.services, 'managed_downloads', None) is not None
                 and callable(getattr(self.services, 'save_explicit_work', None)))
 
-    async def bookmark(self, work_id: str, author_id: str, author_name: str = '') -> bool:
-        return await self._write('bookmark', work_id, author_id, author_name)
+    async def bookmark(self, work_id: str, author_id: str, author_name: str = '', *, is_current=None) -> bool:
+        return await self._write('bookmark', work_id, author_id, author_name, is_current)
 
-    async def follow(self, author_id: str, author_name: str = '') -> bool:
-        return await self._write('follow', author_id, author_id, author_name)
+    async def follow(self, author_id: str, author_name: str = '', *, is_current=None) -> bool:
+        return await self._write('follow', author_id, author_id, author_name, is_current)
 
-    async def _write(self, kind: str, target: str, author_id: str, author_name: str) -> bool:
+    async def _write(self, kind: str, target: str, author_id: str, author_name: str, is_current) -> bool:
         actions = self.actions
+        current = self._operation_current(is_current)
+        account = actions.cached_verified_account_id if actions is not None else None
+
+        def cancelled():
+            if not current() or self.actions is not actions:
+                return True
+            verified = actions.cached_verified_account_id if actions is not None else None
+            return verified is not None and account is not None and verified != account
+
+        def notify(message):
+            if not cancelled():
+                self._say(message)
+
+        if cancelled():
+            return False
         noun = 'ブックマーク' if kind == 'bookmark' else 'フォロー'
         if actions is None or not _id(target) or not _id(author_id):
-            self._notify(f'{noun}に失敗しました。')
+            notify(f'{noun}に失敗しました。')
             return False
         key = (kind, target)
         if key in self._busy:
@@ -63,22 +83,18 @@ class CardActions:
         self._busy.add(key)
         entity = 'illust' if kind == 'bookmark' else 'user'
 
-        def cancelled():
-            return not self._current() or bool(getattr(self.services, 'closing', False))
-
         try:
-            account = actions.cached_verified_account_id
             state = actions.state(account, entity, target) if account else None
             if state is not None and state.pending:
-                self._notify('この対象は別の画面で処理中です。完了を待ってください。')
+                notify('この対象は別の画面で処理中です。完了を待ってください。')
                 return False
             if state is not None and state.unknown:
-                self._notify('先の送信結果が未確認です。ビューアで結果を確認してください。')
+                notify('先の送信結果が未確認です。ビューアで結果を確認してください。')
                 return False
             if state is not None and state.observed is True:
-                self._notify(f'Pixivでは既に{noun}済みです。')
+                notify(f'Pixivでは既に{noun}済みです。')
                 return True
-            self._notify('Pixivの状態を確認しています…')
+            notify('Pixivの状態を確認しています…')
             if account is None:
                 account = await actions.verify_account(cancelled=cancelled)
             if cancelled():
@@ -95,22 +111,30 @@ class CardActions:
                 'rejected': f'{noun}に失敗しました。',
                 'cancelled': '送信前に操作を取り消しました。',
             }
-            self._notify(messages.get(outcome.status, '結果を確認できませんでした。'))
+            notify(messages.get(outcome.status, '結果を確認できませんでした。'))
             return outcome.status in ('confirmed', 'already', 'observed')
         except ActionNeedsReconciliation:
-            self._notify('先の送信結果が未確認です。ビューアで結果を確認してください。')
+            notify('先の送信結果が未確認です。ビューアで結果を確認してください。')
         except ActionBusy:
-            self._notify('この対象は別の画面で処理中です。完了を待ってください。')
+            notify('この対象は別の画面で処理中です。完了を待ってください。')
         except ActionError:
-            self._notify('認証または接続を確認できませんでした。再操作できます。')
+            notify('認証または接続を確認できませんでした。再操作できます。')
         finally:
             self._busy.discard(key)
         return False
 
-    async def enqueue(self, work_id: str) -> bool:
-        """保存キューへ 1 件積む（既存の明示保存。通信は受理された作業の中で行う）。"""
+    async def enqueue(self, work_id: str, *, is_current=None) -> bool:
+        """Queue an explicit save while the originating card is current."""
+        current = self._operation_current(is_current)
+
+        def notify(message):
+            if current():
+                self._say(message)
+
+        if not current():
+            return False
         if not self.can_enqueue():
-            self._notify('保存の準備ができていないため、キューへ積めません。')
+            notify('保存の準備ができていないため、キューへ積めません。')
             return False
         key = ('queue', work_id)
         if key in self._busy:
@@ -118,12 +142,12 @@ class CardActions:
         self._busy.add(key)
         operation = self._save_operations.setdefault(work_id, uuid4().hex)
         try:
-            job = await self.services.save_explicit_work(work_id, operation, is_current=self._current)
+            job = await self.services.save_explicit_work(work_id, operation, is_current=current)
             if job is not None:
-                self._notify('ダウンロードキューへ積みました。')
+                notify('ダウンロードキューへ積みました。')
                 return True
         except Exception:
-            self._notify('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
+            notify('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
         finally:
             self._busy.discard(key)
         return False

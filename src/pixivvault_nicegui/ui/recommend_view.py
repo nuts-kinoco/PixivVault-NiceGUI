@@ -831,13 +831,17 @@ class RecommendView:
         writable=bool(data['writable']);actions=self._card_actions
         tag=work.tags[0] if work.tags else None
         target=pixiv_url(wid)
+        epoch = self.epoch
+
+        def current():
+            return (not self.closed and self.active and self.epoch == epoch
+                    and (card_current() if card_current is not None
+                         else generation == self._render_generation))
+
         def guard(action):
             def invoke():
-                if self.closed or not self.active:return None
-                if card_current is not None:
-                    if not card_current():return None
-                elif generation!=self._render_generation:return None
-                return action()
+                if current():
+                    return action()
             return invoke
         def open_author():
             if card_current is not None:return self._show_author_page(aid,name)
@@ -847,9 +851,9 @@ class RecommendView:
                       pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
                       '作者IDが不明なため操作できません。')
         entries=[
-            MenuEntry('bookmark','ブックマークする','bookmark_add',guard(lambda:actions.bookmark(wid,aid,name)),
+            MenuEntry('bookmark','ブックマークする','bookmark_add',guard(lambda:actions.bookmark(wid,aid,name,is_current=current)),
                       enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
-            MenuEntry('prefer','好み（保存する）','favorite_border',guard(lambda:self.save_preferred(wid,kind,card_current=card_current)),
+            MenuEntry('prefer','好み（保存する）','favorite_border',guard(lambda:self.save_preferred(wid,kind,card_current=current)),
                       enabled=self.on_enqueue is not None),
         ]
         if kind=='superlike':
@@ -859,7 +863,7 @@ class RecommendView:
         entries+=[
             MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid)),enabled=writable),
             MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=card_current)),enabled=writable),
-            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=card_current)),
+            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current)),
                       enabled=self.on_enqueue is not None),
             MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True)),
                       enabled=writable and bool(aid)),
@@ -870,7 +874,7 @@ class RecommendView:
             MenuEntry('author','作者の作品一覧へ飛ぶ','person_outline',
                       guard(open_author),enabled=bool(aid),
                       testid=f'recommend-author-{kind}-{wid}'),
-            MenuEntry('follow','pixivでフォローする','person_add_alt_1',guard(lambda:actions.follow(aid,name)),
+            MenuEntry('follow','pixivでフォローする','person_add_alt_1',guard(lambda:actions.follow(aid,name,is_current=current)),
                       enabled=actions.can_write() and bool(aid),disabled_reason=write_reason),
             MenuEntry('pixiv','pixivで作品ページを開く','open_in_new',href=target,enabled=target is not None,
                       testid=f'recommend-pixiv-link-{kind}-{wid}'),
@@ -894,15 +898,20 @@ class RecommendView:
         if not self._has_action_card(work_id,card_current):return False
         operation=self._save_operations.setdefault(work_id,uuid4().hex)
         epoch=self.epoch;self._saving.add(work_id)
-        try:
-            job=await self.on_enqueue(work_id,operation,
-                is_current=lambda:self.active and not self.closed and self.epoch==epoch
+        reader = getattr(self.services, 'live_client', None)
+
+        def current():
+            return (self.active and not self.closed and self.epoch == epoch
+                    and getattr(self.services, 'live_client', None) is reader
                     and (card_current is None or card_current()))
-            if job is not None and self.active and not self.closed and self.epoch==epoch:
+
+        try:
+            job=await self.on_enqueue(work_id,operation,is_current=current)
+            if job is not None and current():
                 self.notice.set_text('保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。')
                 return True
         except Exception:
-            if self.active and not self.closed and self.epoch==epoch:
+            if current():
                 self.notice.set_text('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
         finally:self._saving.discard(work_id)
         return False
