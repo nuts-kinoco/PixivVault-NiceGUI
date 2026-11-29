@@ -287,16 +287,19 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
                 values[name] = plan[name]
         elif snapshot.library_readonly_db is not None:
             values['recommendation_preferences_root'] = plan['recommendation_preferences_root']
-    # Tray/settings must work before a Cookie or media destination is selected.
-    # Keep this first-run store after setup; existing configured installations
-    # without it retain their original managed preference root unchanged.
-    startup_preferences = Path(profile_root).with_name(Path(profile_root).name + '-startup-preferences')
-    if not plan or startup_preferences.exists():
-        require_inside(startup_preferences)
-        _assert_chain(startup_preferences)
+    # These local settings can be used before configuring authenticated media.
+    # Retain first-run stores after setup and preserve existing managed stores.
+    profile = Path(profile_root)
+    for key, suffix in (('preferences_root', 'preferences'),
+                        ('recommendation_preferences_root', 'recommendations')):
+        startup_root = profile.with_name(f'{profile.name}-startup-{suffix}')
+        if key in values and not startup_root.exists():
+            continue
+        require_inside(startup_root)
+        _assert_chain(startup_root)
         try:
-            validate_media_roots(startup_preferences, profile_root, *plan.values())
-            validate_readonly_boundaries((startup_preferences,), tuple(v for v in (
+            validate_media_roots(startup_root, profile_root, *plan.values())
+            validate_readonly_boundaries((startup_root,), tuple(v for v in (
                 snapshot.cookie_file.parent if snapshot.cookie_file else None,
                 snapshot.library_readonly_db.parent if snapshot.library_readonly_db else None,
                 snapshot.library_image_root,
@@ -304,7 +307,7 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
             ) if v is not None))
         except ValueError:
             raise NativeProfileError('起動時設定領域が保存元・保存先と重なっています。') from None
-        values['preferences_root'] = startup_preferences
+        values[key] = startup_root
     if snapshot.library_readonly_db is not None:
         values['library_readonly_db'] = snapshot.library_readonly_db
         values['library_image_root'] = snapshot.library_image_root

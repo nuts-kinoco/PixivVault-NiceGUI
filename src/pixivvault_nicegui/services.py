@@ -373,7 +373,7 @@ class ApplicationServices:
                      Path(failed_queue_readonly_db).parent if failed_queue_readonly_db else None,
                      legacy_diff_image_root))
         if recommendation_preferences_root is not None:
-            if library_readonly_db is None and discovery_root is None:
+            if library_readonly_db is None and discovery_root is None and preferences_root is None:
                 raise ValueError('recommendation preferences require a readonly library or managed discovery')
             from .media_jobs import validate_media_roots
             validate_readonly_boundaries((recommendation_preferences_root,),
@@ -890,6 +890,10 @@ class ApplicationServices:
                     acquisition=PixivRecommendationAdapter(self.live_client),
                     trend_provider=self.discovery.trend_rows,
                     judged_provider=lambda: self.discovery.recommendation_snapshot()['judged_ids'])
+            elif self.recommendations is None and recommendation_preferences_root is not None:
+                from .recommendation_state import EmptyRecommendationSource, RecommendationController, RecommendationPreferences
+                self.recommendations = RecommendationController(
+                    EmptyRecommendationSource(), RecommendationPreferences(recommendation_preferences_root))
             if external_vault_root is not None:
                 from .external_vault import ExternalVaultService
                 from .external_vault_transport import default_transport
