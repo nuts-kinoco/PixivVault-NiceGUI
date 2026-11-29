@@ -15,7 +15,7 @@ from PIL import Image, UnidentifiedImageError
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
 from .media import ImageBlob
 from .list_thumbnail_prefetch import ListThumbnailCancelled
-from .managed_network_stop_cdn_batch import CDN_CONCURRENCY
+from .managed_network_stop_cdn_batch import CDN_CONCURRENCY, CDN_PREPARATION_SLOTS
 from .pixiv_read_client import HTTPStatusRejected, read_display_image
 from .request_policy import request_checkpoint, request_send_checkpoint
 
@@ -47,7 +47,10 @@ class RemoteBookmarkImages:
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
         display_reader = getattr(client, 'get_display_image_bytes', None)
-        self._thumb_fetch_slots = BoundedSemaphore(CDN_CONCURRENCY if callable(display_reader) else 4)
+        fetch_slots = CDN_CONCURRENCY if callable(display_reader) else 4
+        if getattr(getattr(client, '_transport', None), 'cdn', None) is not None:
+            fetch_slots += CDN_PREPARATION_SLOTS
+        self._thumb_fetch_slots = BoundedSemaphore(fetch_slots)
         self._closed = False
         self._cache = OrderedDict()
         self._shared_cache=None

@@ -2,11 +2,17 @@
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from threading import Event, RLock
+from threading import RLock
 
-from .managed_network_stop_cdn_batch import CDN_CONCURRENCY
+from .managed_network_stop_cdn_batch import CDN_CONCURRENCY, CDN_PREPARATION_SLOTS
 from .pixiv_read_client import ClientClosed
 from .request_policy import request_scope
+
+
+# After the first wave, allow local decoding/cache writes to overlap with
+# filling the eight wire slots. STOP and the per-catalog fetch cap still
+# guard every network transfer.
+_THUMBNAIL_WORKERS = CDN_CONCURRENCY + CDN_PREPARATION_SLOTS
 
 
 class ListThumbnailCancelled(ClientClosed, RuntimeError):
@@ -17,7 +23,7 @@ class ListThumbnailCancelled(ClientClosed, RuntimeError):
 class _List:
     token: str
     variant: str
-    cancelled: Event = field(default_factory=Event)
+    visible: frozenset = field(default_factory=frozenset)
     started: set = field(default_factory=set)
     pending: deque = field(default_factory=deque)
 
@@ -40,16 +46,21 @@ class ListThumbnailPrefetch:
             if current is None or (current.token, current.variant) != (pin.token, variant):
                 self.cancel(owner)
                 current = self.lists[owner] = _List(pin.token, variant)
-            current.pending = deque(dict.fromkeys(wid for wid in work_ids if wid not in current.started))
+            shown = tuple(dict.fromkeys(work_ids))
+            current.visible = frozenset(shown)
+            current.pending = deque(wid for wid in shown if wid not in current.started)
             self.lists.move_to_end(owner)
             count = min(CDN_CONCURRENCY - self._running, len(current.pending))
             if count and self._executor is None:
-                self._executor = ThreadPoolExecutor(CDN_CONCURRENCY, thread_name_prefix='pv-list-thumbnails')
-            for _ in range(count):
-                worker = self._executor.submit(self._work)
-                self._running += 1
-                self.workers.add(worker)
-                worker.add_done_callback(self._worker_done)
+                self._executor = ThreadPoolExecutor(_THUMBNAIL_WORKERS, thread_name_prefix='pv-list-thumbnails')
+            self._start_workers(count)
+
+    def _start_workers(self, count):
+        for _ in range(count):
+            worker = self._executor.submit(self._work)
+            self._running += 1
+            self.workers.add(worker)
+            worker.add_done_callback(self._worker_done)
 
     def _worker_done(self, worker):
         with self.lock:
@@ -59,7 +70,8 @@ class ListThumbnailPrefetch:
         with self.lock:
             current = self.lists.pop(owner, None)
             if current is not None:
-                current.cancelled.set()
+                current.visible = frozenset()
+                current.pending.clear()
 
     def close(self):
         with self.lock:
@@ -80,6 +92,9 @@ class ListThumbnailPrefetch:
                     wid = current.pending.popleft()
                     current.started.add(wid)
                 self._load(current, wid)
+                with self.lock:
+                    if current.pending:
+                        self._start_workers(min(_THUMBNAIL_WORKERS - self._running, len(current.pending)))
         except BaseException:
             with self.lock:
                 self._running -= 1
@@ -87,7 +102,7 @@ class ListThumbnailPrefetch:
 
     def _load(self, current, work_id):
         def before_send():
-            if current.cancelled.is_set():
+            if work_id not in current.visible:
                 raise ListThumbnailCancelled()
 
         try:
@@ -97,5 +112,10 @@ class ListThumbnailPrefetch:
             with request_scope(before_send=before_send):
                 self.registry.get_versioned(current.token, work_id, 0, current.variant,
                                             thumbnail_prefetch=True)
+        except ListThumbnailCancelled:
+            with self.lock:
+                current.started.discard(work_id)
+                if work_id in current.visible:
+                    current.pending.appendleft(work_id)
         except (RuntimeError, ValueError):
             pass  # Visible cards can retry using their ordinary media URL.

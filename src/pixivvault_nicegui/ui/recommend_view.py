@@ -42,7 +42,7 @@ class RecommendView:
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
         # Original section expansion uses 6 -> 12 -> 18, independently of
         # explicit subsequent remote page acquisition.
-        self.data=None;self.undo=None;self.visible={};self.step=12
+        self.data=None;self.undo=None;self.visible={}
         self._certain_buttons={}
         self._pending_hide=None
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
@@ -241,7 +241,8 @@ class RecommendView:
     async def update(self):
         if self.data is None:return
         revision=self.data['revision']
-        if await self._change(lambda:self.controller.update(revision), busy_text='おすすめを読み込んでいます…') and self.data is not None:
+        limit = self.step
+        if await self._change(lambda:self.controller.update(revision, visible_limit=limit), busy_text='おすすめを読み込んでいます…') and self.data is not None:
             data=self.data
             sections=len([k for k in data['order'] if k not in data['unavailable']])
             works=sum(len(g.works) for rows in data['sections'].values() for g in rows)
@@ -261,12 +262,14 @@ class RecommendView:
     async def more_author(self,author_id,count):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.more_author(author_id,count,revision), show_count=True,
+        limit = self.step
+        await self._change(lambda:self.controller.more_author(author_id,count,revision,visible_limit=limit), show_count=True,
                            reveal=(('boosted', author_id), count))
     async def boost(self,author_id,name,enabled,*,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision),
+        limit = self.step
+        await self._change(lambda:self.controller.boost(author_id,name,enabled,revision,visible_limit=limit),
                            is_current=is_current)
     def ask_hide_reason(self,work_id,*,card_current=None):
         if not self.active or self.closed or self.busy or self.data is None:return
@@ -333,9 +336,13 @@ class RecommendView:
                 or tuple(self.data['order'])==ORDER):return
         revision=self.data['revision']
         await self._change(lambda:self.controller.configure('recommend_section_order',list(ORDER),revision))
+    @property
+    def step(self):
+        return MAX_COLUMNS[self.card_size] * 2
+
     def more(self,key):
         if not self.active:return
-        self.visible[key]=self.visible.get(key,self.step)+self.step
+        self.visible[key]=max(self.step, self.visible.get(key, 0))+self.step
         self.render(shelves=(key[0],))
     def fold(self,key):
         if not self.active or self.closed:return
@@ -361,7 +368,7 @@ class RecommendView:
             if kind=='trend' or kind in data['collapsed'] or kind in data['unavailable']:continue
             for group in data['sections'].get(kind,()):
                 if kind=='certain' and group.key in data.get('certain_group_collapsed',()):continue
-                count=visible.get((kind,group.key),self.step)
+                count=max(self.step, visible.get((kind,group.key),0))
                 if group.works:
                     result.append(RecommendationDisplayGroup(kind,group.key,group.works[:count]))
         return tuple(result)
@@ -871,7 +878,7 @@ class RecommendView:
                         self._certain_buttons[group.key]=b
                         b.set_enabled(data['writable'])
                 if closed:continue
-                key=(kind,group.key);count=self.visible.get(key,self.step)
+                key=(kind,group.key);count=max(self.step,self.visible.get(key,0))
                 visible_works=group.works[:count]
                 unit=slots.get((*key,visible_works))
                 displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
@@ -955,8 +962,8 @@ class RecommendView:
                 if len(group.works)>count:
                     ui.button('もっと見る',on_click=lambda e,k=key:self.more(k)).props(
                         'outline dense no-caps data-testid=recommend-expand')
-                elif kind=='boosted' and count < self.controller.acquisition.visible_limit*3:
-                    limit=self.controller.acquisition.visible_limit
+                elif kind=='boosted' and count < self.step * 3:
+                    limit=self.step
                     next_limit=limit*2 if count<limit*2 else limit*3
                     b=ui.button('もっと見る',on_click=lambda e,a=group.key,n=next_limit:self.more_author(a,n)).props('outline')
                     b.set_enabled(data.get('can_acquire',False))

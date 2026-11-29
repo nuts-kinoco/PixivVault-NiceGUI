@@ -148,13 +148,14 @@ class ViewHistoryView:
         from ..library_media_registry import PinnedLibraryImages
 
         provider = getattr(self.parent, '_images', None)
+        visible = self.rows[:self.shown]
         if self.opened and self.parent.active and isinstance(provider, PinnedLibraryImages):
-            provider.prefetch_thumbnails(self, (row['work_id'] for row in self.rows))
+            provider.prefetch_thumbnails(self, (row['work_id'] for row in visible))
         self.body.clear()
         with self.body:
             if not self.rows:
                 ui.label('閲覧履歴はありません。').classes('pv-empty')
-            for row in self.rows[:self.shown]:
+            for row in visible:
                 with ui.row().classes('pv-tone-b-history-row').props(f'data-testid=view-history-row data-work-id={row["work_id"]}'):
                     try:
                         source = provider.url(row['work_id'],0,'thumb')

@@ -47,6 +47,95 @@ def test_eight_cdn_requests_overlap_and_ninth_waits(tmp_path):
     assert shared.preview_uncertain_get_recovery() is None
 
 
+@pytest.mark.parametrize('status', (None, 401, 403, 429))
+def test_prepared_ninth_keeps_serial_priority_and_observed_stop(tmp_path, monkeypatch, status):
+    from threading import current_thread
+    from time import monotonic
+
+    from pixivvault_nicegui import managed_network_stop_gate as gates
+
+    local, shared, credential = linked_owners(tmp_path)
+    full, prepared, serial_waiting, release = (Event() for _ in range(4))
+    sent, validated_batches = [], []
+    lock = Lock()
+    home = 'https://www.pixiv.net/'
+
+    def wire(request, *_):
+        address = request.full_url
+        with lock:
+            sent.append(address)
+            if len(sent) == 8:
+                full.set()
+        if address != home and address != image(8):
+            assert release.wait(8)
+        if status is not None and address == image(0):
+            _HTTP_STOP_OBSERVER.get()(status, deferred=False)
+            raise HTTPStatusRejected(status)
+        return b'fixture'
+
+    original_wait = gates._STOP_TURN.wait
+
+    def wait(*args, **kwargs):
+        if current_thread().name.startswith('test-cdn-serial'):
+            serial_waiting.set()
+        return original_wait(*args, **kwargs)
+
+    monkeypatch.setattr(gates._STOP_TURN, 'wait', wait)
+    with create_shared_profile_reader(local, credential, shared.gate,
+                                      shared_owner_check=shared._check_owner, transport=wire) as reader, \
+            ThreadPoolExecutor(9) as images, ThreadPoolExecutor(1, thread_name_prefix='test-cdn-serial') as reads:
+        cdn = reader._transport.cdn
+        entries = [images.submit(reader.get_display_image_bytes, image(i)) for i in range(8)]
+        try:
+            assert full.wait(4)
+            first_batch = cdn.batch
+            owner_check = cdn.validate_owner
+            owner_context = cdn.owner_context
+
+            def validate():
+                owner_check()
+                if cdn.batch is first_batch and first_batch.preparing:
+                    prepared.set()
+
+            from contextlib import contextmanager
+
+            @contextmanager
+            def tracked_owner_context(batch):
+                with owner_context(batch):
+                    validated_batches.append(batch)
+                    yield
+
+            monkeypatch.setattr(cdn, 'validate_owner', validate)
+            monkeypatch.setattr(cdn, 'owner_context', tracked_owner_context)
+            ninth = images.submit(reader.get_display_image_bytes, image(8))
+            assert prepared.wait(4)
+            assert not ninth.done() and image(8) not in sent
+            serial = reads.submit(reader._get, 'home', home, deadline=monotonic() + 20)
+            assert serial_waiting.wait(4)
+        finally:
+            release.set()
+        if status is None:
+            assert all(entry.result(6) == b'fixture' for entry in (*entries, serial, ninth))
+            assert sent[8:] == [home, image(8)]
+            assert len(validated_batches) == 1 and validated_batches[0] is not first_batch
+            assert shared.preview_uncertain_get_recovery() is None
+        else:
+            with pytest.raises(ManagedNetworkStopped):
+                entries[0].result(6)
+            for entry in entries[1:]:
+                try:
+                    entry.result(6)
+                except ManagedNetworkStopped:
+                    pass
+            for entry in (serial, ninth):
+                with pytest.raises(ManagedNetworkStopped) as stopped:
+                    entry.result(6)
+                assert stopped.value.status_code == status
+            assert len(sent) == 8
+            assert shared.gate.snapshot().status_code == local.gate.snapshot().status_code == status
+        assert not first_batch.preparing and not gates._serial_stop_pending()
+
+
 @pytest.mark.parametrize("status", (401, 403, 429))
 def test_observed_stop_precedes_any_new_image_or_api(tmp_path, status):
     local, shared, credential = linked_owners(tmp_path)

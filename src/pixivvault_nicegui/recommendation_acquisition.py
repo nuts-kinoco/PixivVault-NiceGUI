@@ -55,8 +55,14 @@ class RecommendationAcquisition:
         self.judged_provider=judged_provider
         self.errors={}
         self._mutex=RLock()
-        # Original two grid rows; shell card-size updates can change this count.
-        self.visible_limit=12
+        self.visible_limit=12  # Two large-card rows, the original default.
+
+    def _rows_limit(self, visible_limit):
+        if visible_limit is None:
+            return self.visible_limit
+        if type(visible_limit) is not int or visible_limit not in (12, 16, 24):
+            raise RecommendationError()
+        return visible_limit
 
     def envelope(self,source,settings):
         raw=settings.get('recommend_acquisition_state')
@@ -161,7 +167,8 @@ class RecommendationAcquisition:
         self.controller.preferences.store_acquisition(env,revision)
         return self.controller.snapshot()
 
-    def update(self,revision):
+    def update(self,revision,*,visible_limit=None):
+        limit = self._rows_limit(visible_limit)
         with self._mutex:
             self.controller.refresh()
             state,env=self.begin(revision)
@@ -186,8 +193,8 @@ class RecommendationAcquisition:
             for aid,name in state['boosted']:
                 if aid in state['hidden_authors']:continue
                 try:
-                    rows=self.source.author(aid,self.visible_limit,excluded)
-                    values=self.filtered(rows,state)[:self.visible_limit]
+                    rows=self.source.author(aid,limit,excluded)
+                    values=self.filtered(rows,state)[:limit]
                     if values:boosted.append(encode(RecommendationGroup(aid,name,values)))
                 except Exception:
                     self.errors['boosted:'+aid]='fetch_failed'
@@ -203,7 +210,7 @@ class RecommendationAcquisition:
                     if old.work_id in state['hidden_works'] or prior.author_id in state['hidden_authors']:
                         values.append(prior)
                         continue
-                    if shown>=self.visible_limit*3:
+                    if shown>=limit*3:
                         values.append(replace(prior,unavailable=True))
                         continue
                     try:
@@ -262,7 +269,8 @@ class RecommendationAcquisition:
             self.errors.pop(kind+':'+tag,None)
             return self.store(env,revision)
 
-    def boost(self,author_id,name,enabled,revision):
+    def boost(self,author_id,name,enabled,revision,*,visible_limit=None):
+        limit = self._rows_limit(visible_limit)
         identifier(author_id);text(name)
         if type(enabled) is not bool:raise RecommendationError()
         with self._mutex:
@@ -278,7 +286,7 @@ class RecommendationAcquisition:
             if enabled and self.source is not None:
                 state=c.snapshot();revision=state['revision']
                 try:
-                    values=self.filtered(self.source.author(author_id,self.visible_limit,self.excluded(state)),state)
+                    values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)
                 except Exception:
                     self.errors['boosted:'+author_id]='fetch_failed'
                 else:
@@ -288,9 +296,10 @@ class RecommendationAcquisition:
                         return self.store(env,revision)
             return c.snapshot()
 
-    def more_author(self,author_id,limit,revision):
+    def more_author(self,author_id,limit,revision,*,visible_limit=None):
         identifier(author_id)
-        if type(limit) is not int or limit not in (self.visible_limit*2,self.visible_limit*3):
+        initial = self._rows_limit(visible_limit)
+        if type(limit) is not int or limit not in (initial * 2, initial * 3):
             raise RecommendationError()
         with self._mutex:
             state,env=self.begin(revision)

@@ -182,7 +182,7 @@ class AuthorBrowseView:
             nonlocal candidate, early_prefix
             if not receiving or early_prefix or not self._usable(epoch):
                 return
-            previews = tuple(record for record in batch if record.thumbnail)
+            previews = tuple(record for record in batch[:self.gallery.state.page_size] if record.thumbnail)
             if not previews:
                 return
             from ..library_media_registry import PinnedLibraryImages
@@ -193,7 +193,7 @@ class AuthorBrowseView:
             if not isinstance(pin, PinnedLibraryImages):
                 pin.close()
                 return
-            candidate, early_prefix = pin, batch
+            candidate, early_prefix = pin, batch[:self.gallery.state.page_size]
             self.gallery.prefetch_thumbnails(pin, (record.work_id for record in previews))
 
         try:
@@ -209,7 +209,7 @@ class AuthorBrowseView:
                 candidate.append_author_records(tuple(r for r in records[len(early_prefix):] if r.thumbnail))
             self.proxy.images = candidate
             self.missing_previews = {r.work_id for r in records if not r.thumbnail}
-            state = GalleryState(tuple(r.as_artwork() for r in records), page_size=50)
+            state = GalleryState(tuple(r.as_artwork() for r in records), page_size=self.gallery.state.page_size)
             state.set_card_size(self.gallery.state.card_size)
             self.gallery.state.close()
             self.gallery.state = self.gallery._viewer_state = state

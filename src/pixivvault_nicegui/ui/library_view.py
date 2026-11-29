@@ -92,20 +92,24 @@ class LibraryView(ViewerController):
         if navigation_view != "downloaded":
             self._bookmark_snapshot_token = services.bookmark_snapshot_token()
             cached_bookmarks = services.bookmark_remote_snapshot()
-            if opening_bookmarks and cached_bookmarks is not None:
-                self._prefetch_bookmark_thumbnails(work.work_id for work in cached_bookmarks)
+            bookmark_library = services.library_snapshot()
             self.bookmark_state = BookmarkState(
                 local=services.bookmark_local_snapshot(),
                 cached_remote=cached_bookmarks,
-                known_artworks=(work.artwork for work in services.library_snapshot().works),
+                known_artworks=(work.artwork for work in bookmark_library.works),
             )
+            if opening_bookmarks:
+                self._prefetch_bookmark_thumbnails(card.work_id for card in self.bookmark_state.visible_items)
             self.bookmark_state.fetch_failed = services.bookmark_cache_failed
             self.bookmark_state.loaded_at = services.bookmark_cache_fetched_at
         self.bookmarks = None
         self.state = LibraryState(LibrarySnapshot(()))
         self.author_cards = {}
         self.page_cards = {}
-        self._rendered_source = None
+        # The standalone tab already projected this snapshot into its own
+        # cards. A first activation can reuse it and build the viewer on open.
+        self._rendered_source = (self._reload_source(bookmark_library, self._image_provider.token)
+                                 if navigation_view == 'bookmarks' else None)
         self._viewer_state_key = None
         # Old cards may still have queued client events after a full reload.
         # LibraryState generation starts at zero again, so also compare identity.
@@ -702,9 +706,15 @@ class LibraryView(ViewerController):
                 self._sync_panels()
                 self._schedule_legacy_capacity_restore()
 
+    def _projected_library_snapshot(self):
+        if self.navigation_view == 'bookmarks' and self._rendered_source is not None:
+            return self._rendered_source[0]
+        return self.state.snapshot
+
     def _filter_authors(self):
-        authors=dict(self.state.snapshot.author_names)
-        for author in self.state.snapshot.authors:authors.setdefault(author.author_id,author.name)
+        snapshot = self._projected_library_snapshot()
+        authors=dict(snapshot.author_names)
+        for author in snapshot.authors:authors.setdefault(author.author_id,author.name)
         for card in self.bookmark_state.items if self.bookmark_state is not None else ():
             if card.artwork.author_id:
                 authors.setdefault(card.artwork.author_id,card.artwork.author)
@@ -938,7 +948,7 @@ class LibraryView(ViewerController):
     def _build_viewer_state(self) -> None:
         # Local data wins for downloaded works; remote-only entries must also
         # exist in the viewer instead of being silently ignored on click.
-        snapshot = self.state.snapshot
+        snapshot = self._projected_library_snapshot()
         bookmark_items = self.bookmark_state.items if self.bookmark_state is not None else ()
         resolved_key = tuple(sorted(self._resolved_bookmark_artwork.items()))
         provider = self._image_provider
@@ -1206,12 +1216,16 @@ class LibraryView(ViewerController):
                               (self.page_grid, active and has_author)):
             if grid.set_active(enabled) and enabled and grid.props['cards']:
                 grid.retry_failed_images()
+        self._sync_thumbnail_prefetch()
+
+    def _sync_thumbnail_prefetch(self):
+        active = self.active and not self.closed and self.subview == 'downloaded' and not self.load_error
+        has_author = self.state.selected_author_id is not None
         pin = self._image_provider
         if active and isinstance(pin, _SearchImages):
             front = (tuple(page.work.work_id for page in self.state.visible_pages) if has_author
                      else tuple(author.representative.work_id for author in self.state.visible_authors))
-            ids = (*front, *(record.work_id for record in self._pixiv_records))
-            pin.remote.prefetch_thumbnails(self, (wid for wid in ids if wid in pin.remote_ids))
+            pin.remote.prefetch_thumbnails(self, (wid for wid in front if wid in pin.remote_ids))
         else:
             cancel = getattr(self.services.images, 'cancel_thumbnail_prefetch', None)
             if cancel is not None:
@@ -1279,6 +1293,7 @@ class LibraryView(ViewerController):
         if (self.subview == "downloaded" and self.active and not self.closed
                 and not self.load_error and self.state.load_more_authors()):
             self.render_authors()
+            self._sync_thumbnail_prefetch()
             self._schedule_legacy_capacity_restore()
 
     def _clear_pages(self) -> None:
@@ -1712,6 +1727,7 @@ class LibraryView(ViewerController):
                 (session is None or session is self._more_session) and
                 self.state.load_more_pages()):
             self.render_pages()
+            self._sync_thumbnail_prefetch()
 
     def change_size(self, size: str) -> None:
         if self.closed or not self.active:

@@ -30,6 +30,7 @@ from .request_policy import request_checkpoint, request_send_checkpoint
 
 _ACTIVE_CDN_EXCHANGE = ContextVar('pixivvault_cdn_exchange', default=None)
 CDN_CONCURRENCY = 8
+CDN_PREPARATION_SLOTS = 4
 _BATCH_MAX_AGE = 15.0
 
 
@@ -72,6 +73,7 @@ class _Batch:
         self.changed = admission.changed
         self.ready, self.empty, self.done = Event(), Event(), Event()
         self.exchanges = set()
+        self.preparing = set()
         self.owner_check = None
         self.stop = None
         self.failure = None
@@ -91,7 +93,7 @@ class _Batch:
                 previous = self.owner_check
                 if previous is None:
                     check = self.owner_check = _OwnerCheck()
-                    for peer in self.exchanges:
+                    for peer in self.exchanges | self.preparing:
                         if peer.joined and peer.owner_check is None:
                             peer.owner_check = check
                     leader = True
@@ -196,7 +198,9 @@ class _Batch:
         entry_finished = False
         try:
             with _display_stop_turn(), self.admission.owner_context(self):
-                self.ready.set()
+                with self.changed:
+                    self.ready.set()
+                    self.changed.notify_all()
                 entry_finished = True
                 self.empty.wait()
         except BaseException as error:
@@ -254,31 +258,53 @@ class ParallelCdnRequests:
             raise
 
     def _join(self, deadline):
-        with self.changed:
-            while self.batch is not None and (
-                    self.batch.empty.is_set() or len(self.batch.exchanges) == CDN_CONCURRENCY
-                    or monotonic() >= self.batch.start_until
-                    or (self.batch.ready.is_set() and _serial_stop_pending())):
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise ReadDeadlineExceeded()
-                self.changed.wait(remaining)
-            if monotonic() >= deadline:
-                raise ReadDeadlineExceeded()
-            joined = self.batch is not None
-            if not joined:
-                batch = _Batch(self)
-                self.batch = batch
-                try:
-                    Thread(target=copy_context().run, args=(batch.hold,),
-                           name='pixiv-cdn-stop-batch', daemon=True).start()
-                except BaseException:
-                    self.batch = None
-                    self.changed.notify_all()
-                    raise
-            exchange = _Exchange(self.batch, joined=joined)
-            self.batch.exchanges.add(exchange)
-            return exchange
+        prepared = None
+        try:
+            while True:
+                with self.changed:
+                    batch = self.batch
+                    if prepared is not None and prepared.batch is not batch:
+                        prepared.batch.preparing.discard(prepared)
+                        prepared = None
+                    now = monotonic()
+                    if now >= deadline:
+                        raise ReadDeadlineExceeded()
+                    if batch is None:
+                        return self._start_batch()
+                    available = (not batch.empty.is_set() and now < batch.start_until
+                                 and not (batch.ready.is_set() and _serial_stop_pending()))
+                    if available and len(batch.exchanges) < CDN_CONCURRENCY:
+                        exchange = prepared or _Exchange(batch, joined=True)
+                        batch.exchanges.add(exchange)
+                        return exchange
+                    if (available and batch.ready.is_set() and prepared is None
+                            and self.validate_owner is not None and len(batch.preparing) < CDN_PREPARATION_SLOTS):
+                        prepared = _Exchange(batch, joined=True)
+                        batch.preparing.add(prepared)
+                    else:
+                        self.changed.wait(deadline - now)
+                        continue
+                # Check a waiting request while all eight slots are busy. It
+                # cannot send or keep the batch open. A new batch requires
+                # its own proof and serial contenders keep admission priority.
+                batch.check_joined_owner(prepared, self.validate_owner, deadline)
+        finally:
+            if prepared is not None:
+                with self.changed:
+                    prepared.batch.preparing.discard(prepared)
+
+    def _start_batch(self):
+        batch = self.batch = _Batch(self)
+        try:
+            Thread(target=copy_context().run, args=(batch.hold,),
+                   name='pixiv-cdn-stop-batch', daemon=True).start()
+        except BaseException:
+            self.batch = None
+            self.changed.notify_all()
+            raise
+        exchange = _Exchange(batch, joined=False)
+        batch.exchanges.add(exchange)
+        return exchange
 
     def _leave(self, exchange, primary):
         batch = exchange.batch

@@ -197,7 +197,7 @@ class BookmarkView:
         matches = self.state.matched_items
         visible = matches[:self.state.shown_count]
         if self.prefetch_images is not None:
-            self.prefetch_images((item.work_id for item in matches) if self.state.active else None)
+            self.prefetch_images((item.work_id for item in visible) if self.state.active else None)
         self.cards = {item.work_id: self._make_card(item) for item in visible}
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
@@ -351,13 +351,15 @@ class BookmarkView:
                     f"document.getElementById('{self.scroll.html_id}').scrollTop = 0;")
 
     def set_active(self, active: bool) -> None:
-        if self.state.active != active:
-            # Invalidate queued controls from the previous visit. Rebuild
-            # handlers with the new identity even when the work IDs are equal.
+        changed = self.state.active != active
+        if changed:
+            # Invalidate queued controls from the previous visit.
             self._session = object()
         self.state.revisit(active)
         if self.root is not None:
             self.root.props["data-active"] = str(active).lower()
+            if not changed:
+                return
             self.refresh()
             if active and self.root.client.has_socket_connection:
                 self.root.client.run_javascript(f"""requestAnimationFrame(() => {{

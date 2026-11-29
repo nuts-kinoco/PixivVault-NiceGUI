@@ -196,7 +196,7 @@ class GalleryView(ViewerController):
         self.more_cell.set_visibility(self.state.has_more)
         self.counter.set_text(f"{self.state.shown_count} / {self.state.total_count} 件表示")
         if self._viewer_active:
-            self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.matching_items))
+            self.prefetch_thumbnails(self.services.images, artworks)
 
     def prefetch_thumbnails(self, pin, work_ids):
         if isinstance(pin, PinnedLibraryImages):
@@ -221,7 +221,7 @@ class GalleryView(ViewerController):
                 self.grid.retry_failed_images()
             super().set_viewer_active(active)
             if active:
-                self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.matching_items))
+                self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.visible_items))
 
     def search(self, value: str | None = None) -> None:
         if self.state.closed or not self._viewer_active:
