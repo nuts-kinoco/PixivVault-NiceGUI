@@ -230,8 +230,9 @@ class ViewerController:
             self.viewer.set_quality_mode('view',supported=False,ready=False)
             # GIF rendering finishes asynchronously; invalidate the previous
             # still image immediately, including when GIF decoding fails.
-            self.viewer_image.set_source('', retain_previous=False, awaiting_source=True)
             self._image_url = 'viewer-gif-'+str(self._request_serial)
+            self.viewer_image.set_source('', event_source=self._image_url,
+                                         retain_previous=False, awaiting_source=True)
             self.viewer_image.props['aria-busy'] = 'true'
             self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
             self.viewer.root.update()

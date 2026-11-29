@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .image_failure import loading_image
 from .management_dialog import managed_dialog
 
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
@@ -418,7 +419,7 @@ class NovelLibraryView:
             self.reader_images.clear()
             with self.reader_images:
                 for source in images:
-                    ui.image(source).classes("w-48").props("fit=contain")
+                    loading_image(source).classes("w-48").props("fit=contain")
             self.reader_text, self.reader_page, self.reader_entry = text, 0, entry
             self.reader_title.set_text(entry.title + " · " + entry.output_format)
             self._render_reader()

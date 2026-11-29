@@ -135,9 +135,9 @@ export default {
       const version = ++this.version;
       const source = this.src || '';
       const reportedSource = this.event_source || source;
-      const wasAwaitingSource = this.preparingSource;
-      this.preparingSource = this.awaiting_source;
-      if (!source || !wasAwaitingSource) clearTimeout(this.elapsedTimer);
+      const continuing = source && this.preparingSource && this.preparingSource === reportedSource;
+      this.preparingSource = this.awaiting_source ? reportedSource : null;
+      if (!continuing) clearTimeout(this.elapsedTimer);
       const preloaded = this.preloadFrame;
       this.preloadFrame = null;
       // Only the accepted front image is retained. A superseded pending request
@@ -162,7 +162,7 @@ export default {
         }
         return;
       }
-      if (!wasAwaitingSource) this.startLoading();
+      if (!continuing) this.startLoading();
       const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.

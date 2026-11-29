@@ -273,11 +273,17 @@ def measure(page, base, side, case, origin, *, decode_all=False):
         result['first_ms'] = 1000 * (time.perf_counter() - start_time)
 
         if case == 'ranking':
+            more_ms = []
+            more_start = None
             for number in (50, 100, 150, 200):
                 visible_text(re.compile(rf'(?:取得時刻: .*\s| · ){number}\s?件')).wait_for(timeout=20000)
+                if more_start is not None:
+                    more_ms.append(1000 * (time.perf_counter() - more_start))
                 if number < 200:
+                    more_start = time.perf_counter()
                     more('gallery-scroll')
             result['items'] = 200
+            result['more_ms'] = more_ms
             result['cards_ms'] = 1000 * (time.perf_counter() - start_time)
             result['image_count'] = drain('gallery-scroll', fixture.RANK_FIRST, fixture.RANK)
         elif case in ('author', 'saved', 'bookmarks'):

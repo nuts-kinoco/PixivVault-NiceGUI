@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from uuid import uuid4
+from .image_failure import loading_image
 from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
@@ -663,7 +664,7 @@ class DuplicateView:
                         for item in group.items[:5]:
                             with ui.column().classes('pv-dedup-tile gap-0'):
                                 with ui.element('div').classes('relative max-w-full'):
-                                    if item.thumb_b64:thumb=ui.image('data:image/jpeg;base64,'+item.thumb_b64).props('fit=contain')
+                                    if item.thumb_b64:thumb=loading_image('data:image/jpeg;base64,'+item.thumb_b64).props('fit=contain')
                                     else:thumb=ui.label('サムネイルを表示できません').classes('pv-empty pv-dedup-thumb-empty')
                                     pixels=THUMB_SIZES[self.thumb_size]
                                     thumb.style(f'width:{pixels}px;height:{pixels}px').classes('max-w-full').props('data-testid=duplicate-thumbnail')

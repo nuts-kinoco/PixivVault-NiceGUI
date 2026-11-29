@@ -5,6 +5,7 @@ import inspect
 import secrets
 from nicegui import Client, ui
 
+from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from .action_controls import retry_button
 
@@ -308,7 +309,7 @@ class SimilarView:
                     with ui.row().classes('items-center'):
                         if self.image_url is not None:
                             url=self.image_url(wid,pageno)
-                            if url:ui.image(url).style('width:96px;height:96px;object-fit:contain')
+                            if url:loading_image(url).style('width:96px;height:96px;object-fit:contain')
                         ui.button(f'{wid} · {pageno}ページ · {score:.2f}',on_click=lambda _,wid=wid,pageno=pageno,generation=generation:self.select(wid,pageno,generation)).props('flat data-testid=similar-result')
         except Exception:
             if self._valid(generation):

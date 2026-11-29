@@ -7,6 +7,7 @@ from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
 
+from .image_failure import loading_image
 from .management_dialog import managed_dialog
 
 from .action_controls import dialog_actions, notify_action, outlined_input, secondary_button
@@ -162,7 +163,7 @@ class ViewHistoryView:
                     except Exception:
                         ui.icon('image_not_supported').classes('pv-tone-b-thumb pv-tone-b-history-placeholder')
                     else:
-                        picture = ui.image(source).classes('pv-tone-b-thumb').props('fit=cover').on('click',lambda _,w=row['work_id']:self.open_work(w))
+                        picture = loading_image(source).classes('pv-tone-b-thumb').props('fit=cover').on('click',lambda _,w=row['work_id']:self.open_work(w))
                         with picture.add_slot('error'):
                             ui.icon('image_not_supported').classes('pv-subtitle pv-tone-b-history-placeholder')
                     with secondary_button('', lambda _,w=row['work_id']:self.open_work(w)).props('align=left').classes('pv-tone-b-history-title'):

@@ -6,6 +6,7 @@ from threading import Event
 from PIL import Image
 from nicegui import ui
 
+from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from ..pixiv_read_client import read_display_image
 from ..unfollowed_authors import fetch_unfollowed_authors
@@ -137,7 +138,7 @@ class UnfollowedAuthorsView:
         with self.rows:
             for item in self.authors[:self.shown]:
                 with ui.row().classes('pv-tone-b-author-row'):
-                    image=ui.image().classes('pv-tone-b-thumb').props('data-testid=unfollowed-thumb')
+                    image=loading_image(awaiting_source=bool(item.thumbnail)).classes('pv-tone-b-thumb').props('data-testid=unfollowed-thumb')
                     ui.label(f'{item.name} ({item.author_id})').classes('pv-tone-b-author-name')
                     ui.link('作者ページ',f'https://www.pixiv.net/users/{item.author_id}',new_tab=True).classes('pv-tone-b-author-link')
                     binding=PixivActionButtons(self.services,prefix=f'unfollowed-{item.author_id}')
@@ -159,7 +160,9 @@ class UnfollowedAuthorsView:
                     if not self._current(epoch,reader,account):return
                     image.set_source(data);status.set_text('')
                 except Exception:
-                    if self._current(epoch,reader):status.set_text('プレビューを取得できません')
+                    if self._current(epoch,reader):
+                        image.classes(remove='pv-image-awaiting')
+                        status.set_text('プレビューを取得できません')
         await asyncio.gather(*(fill(*target) for target in targets))
 
     async def show_more(self):

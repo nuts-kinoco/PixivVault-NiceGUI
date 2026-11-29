@@ -8,7 +8,7 @@ const CardThumbnail = {
       <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
            data-testid="thumbnail-loading">
         <span class="pv-image-ring" aria-hidden="true"></span>
-        <span class="pv-image-skeleton-label">画像を読み込んでいます</span>
+        <span class="pv-image-skeleton-label">読込中</span>
       </div>
       <div v-else-if="missing || (src === null && placeholder)" class="pv-grid-image-empty">
         <q-icon v-if="placeholder" :name="placeholder" role="img" aria-label="画像未表示"
@@ -29,28 +29,50 @@ const CardThumbnail = {
     return {failed: false, loading: false, attempt: 0};
   },
   mounted() {
-    this.stopObserving = this.observeThumbnail(this.$el, near => {
+    if (this.src === null || this.missing) return;
+    this.tracking = this.observeThumbnail(this.$el, near => {
       this.near = near;
-      this.scheduleLoading();
+      this.updateLoading();
     });
+    this.updateLoading();
   },
   beforeUnmount() {
-    this.stopObserving();
+    this.tracking?.dispose();
     clearTimeout(this.loadingTimer);
   },
   watch: {
-    src: {flush: 'post', handler() { this.scheduleLoading(); }},
+    src: {flush: 'post', handler() { this.updateLoading(); }},
+    eager: {flush: 'post', handler() { this.updateLoading(); }},
     retry() {
       if (this.failed) {
         this.failed = false;
         this.attempt += 1;
-        this.$nextTick(this.scheduleLoading);
+        this.tracking?.update(null);
+        this.$nextTick(this.updateLoading);
       }
     },
   },
   methods: {
-    scheduleLoading() {
-      if (!this.near || !this.src || this.$refs.image?.complete || this.failed) return;
+    updateLoading() {
+      const image = this.$refs.image;
+      if (!this.src || !image) {
+        this.tracking?.update(null);
+        return;
+      }
+      if (this.failed) return;
+      if (image.complete && image.naturalWidth) {
+        this.tracking?.update('ready');
+        return;
+      }
+      // These native lazy images are inside Chromium's loading range once
+      // they intersect the viewport or its immediate scroll margin.
+      if (this.near || this.eager) this.tracking?.update('pending');
+      if (!this.near) {
+        clearTimeout(this.loadingTimer);
+        this.loadingTimer = null;
+        this.loading = false;
+        return;
+      }
       if (this.loading || this.loadingTimer) return;
       this.loadingTimer = setTimeout(() => {
         this.loadingTimer = null;
@@ -62,17 +84,50 @@ const CardThumbnail = {
       this.loadingTimer = null;
       this.loading = false;
       this.failed = failed;
+      this.tracking?.update(failed ? 'failed' : 'ready');
+    },
+  },
+};
+
+const ThumbnailProgress = {
+  template: `
+    <div v-if="loading || failed" class="pv-image-progress">
+      <div v-if="loading" class="pv-image-progress-caption">
+        <span role="status">画像を読み込んでいます</span>
+        <span aria-live="off" data-testid="thumbnail-progress-count">（{{ done }} / {{ total }}）</span>
+      </div>
+      <div v-if="loading" class="pv-image-progress-track" role="progressbar" aria-label="一覧の画像読み込み"
+           :aria-valuenow="done" :aria-valuemax="total">
+        <div :style="{transform: 'scaleX(' + done / total + ')'}"></div>
+      </div>
+      <div v-if="failed" class="pv-image-progress-failed" aria-live="off">
+        {{ failed }} 件失敗。画面を開き直して再試行できます。
+      </div>
+    </div>
+  `,
+  data() {
+    return {loading: false, done: 0, total: 0, failed: 0};
+  },
+  methods: {
+    show(loading, done, total, failed) {
+      this.loading = loading;
+      this.done = done;
+      this.total = total;
+      this.failed = failed;
     },
   },
 };
 
 export default {
-  components: { PvCardThumbnail: CardThumbnail },
+  components: { PvCardThumbnail: CardThumbnail, ThumbnailProgress },
   provide() {
     return {observeThumbnail: (element, update) => this.observeThumbnail(element, update)};
   },
   template: `
     <div ref="grid" :data-render-epoch="render_epoch">
+      <Teleport v-if="progress_slot" defer :to="'#' + progress_slot">
+        <thumbnail-progress ref="progress" />
+      </Teleport>
       <template v-if="layout === 'library-author'">
         <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card pv-library-author-card"
              :data-author-id="card.work_id" :data-representative-id="card.representative_id"
@@ -209,6 +264,7 @@ export default {
     grid_active: Boolean,
     render_epoch: Number,
     retry_epoch: Number,
+    progress_slot: String,
     more_visible: Boolean,
     more_enabled: Boolean,
     more_text: String,
@@ -236,7 +292,10 @@ export default {
       });
     },
     render_epoch() { this.menuSession = null; },
-    grid_active(active) { if (!active) this.menuSession = null; },
+    grid_active(active) {
+      if (!active) this.menuSession = null;
+      this.queueProgress();
+    },
   },
   mounted() {
     // NiceGUI initializes path_prefix in the parent app's mounted hook.
@@ -248,23 +307,77 @@ export default {
     this.resizeObserver.observe(this.$refs.grid);
   },
   beforeUnmount() {
+    this.stopping = true;
     this.resizeObserver.disconnect();
     this.thumbnailObserver?.disconnect();
+    cancelAnimationFrame(this.progressFrame);
+    clearTimeout(this.progressTimer);
   },
   methods: {
     observeThumbnail(element, update) {
       if (!this.thumbnailObserver) {
-        this.thumbnailListeners = new WeakMap();
+        this.thumbnails = new Map();
+        const range = '180px 0px';
+        const options = 'scrollMargin' in IntersectionObserver.prototype
+          ? {scrollMargin: range}
+          : {root: element.closest('.pv-gallery-scroll'), rootMargin: range};
         this.thumbnailObserver = new IntersectionObserver(entries => {
-          for (const entry of entries) this.thumbnailListeners.get(entry.target)?.(entry.isIntersecting);
-        }, {root: element.closest('.pv-gallery-scroll'), rootMargin: '180px 0px'});
+          for (const entry of entries) {
+            const thumbnail = this.thumbnails.get(entry.target);
+            if (!thumbnail || thumbnail.near === entry.isIntersecting) continue;
+            thumbnail.near = entry.isIntersecting;
+            thumbnail.onNear(thumbnail.near);
+            this.queueProgress();
+          }
+        }, options);
       }
-      this.thumbnailListeners.set(element, update);
+      const thumbnail = {near: false, state: null, started: 0, onNear: update};
+      this.thumbnails.set(element, thumbnail);
       this.thumbnailObserver.observe(element);
-      return () => {
-        this.thumbnailObserver.unobserve(element);
-        this.thumbnailListeners.delete(element);
+      return {
+        update: state => {
+          const previous = thumbnail.state;
+          if (previous === state) return;
+          thumbnail.state = state;
+          if (state === 'pending') thumbnail.started = performance.now();
+          if (thumbnail.near || state === 'failed' || previous === 'failed') this.queueProgress();
+        },
+        dispose: () => {
+          this.thumbnailObserver.unobserve(element);
+          this.thumbnails.delete(element);
+          this.queueProgress();
+        },
       };
+    },
+    queueProgress() {
+      if (!this.progress_slot || this.progressFrame || this.stopping) return;
+      this.progressFrame = requestAnimationFrame(() => {
+        this.progressFrame = null;
+        this.updateProgress();
+      });
+    },
+    updateProgress() {
+      clearTimeout(this.progressTimer);
+      const progress = this.$refs.progress;
+      if (!progress) return;
+      let pending = 0, done = 0, failed = 0, oldest = Infinity;
+      if (this.grid_active && this.thumbnails) {
+        for (const thumbnail of this.thumbnails.values()) {
+          if (thumbnail.state === 'failed') failed += 1;
+          if (!thumbnail.near || !thumbnail.state) continue;
+          if (thumbnail.state === 'pending') {
+            pending += 1;
+            oldest = Math.min(oldest, thumbnail.started);
+          } else {
+            done += 1;
+          }
+        }
+      }
+      const delay = oldest + 1000 - performance.now();
+      const loading = pending > 0 && (progress.loading || delay <= 0);
+      if (pending && !loading) this.progressTimer = setTimeout(() => this.queueProgress(), delay);
+      if (loading !== progress.loading) this.$refs.grid.setAttribute('aria-busy', String(loading));
+      progress.show(loading, done, pending + done, failed);
     },
     imageSource(src) {
       if (!this.ready) return undefined;

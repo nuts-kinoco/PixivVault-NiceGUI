@@ -191,6 +191,17 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-image-skeleton .pv-image-ring, .pv-image-loading-retained .pv-image-ring {
   inline-size:17px; block-size:17px; }
 .pv-image-skeleton-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+.pv-image-waiting { display:none; }
+.pv-image-awaiting:not(:has(.q-img__image--loaded)) .pv-image-waiting { display:grid; }
+.pv-image-progress-anchor { position:sticky; inset-block-start:0; height:0; z-index:5; pointer-events:none; }
+.pv-image-progress { width:max-content; max-width:100%; margin-inline:auto; padding:5px 10px 6px;
+  border:1px solid var(--pv-border); border-radius:0 0 8px 8px; background:var(--pv-overlay);
+  color:var(--pv-text); font-size:12px; line-height:1.45; text-align:center; }
+.pv-image-progress-caption { font-variant-numeric:tabular-nums; }
+.pv-image-progress-track { height:3px; margin-block-start:3px; overflow:hidden;
+  border-radius:2px; background:var(--pv-border); }
+.pv-image-progress-track > div { height:100%; background:var(--pv-primary); transform-origin:left; }
+.pv-image-progress-failed { margin-block-start:2px; }
 @keyframes pv-image-glide { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
 @keyframes pv-image-turn { to { transform:rotate(1turn); } }
 .pv-image-loading-status { display:grid; place-content:center; justify-items:center; gap:8px;

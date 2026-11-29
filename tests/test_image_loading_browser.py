@@ -5,8 +5,10 @@ from pathlib import Path
 
 import nicegui
 import pytest
+from nicegui import Client, ui
 
 from pixivvault_nicegui.ui import theme
+from pixivvault_nicegui.ui.image_failure import loading_image
 
 
 ORIGIN = 'http://127.0.0.1:22766'
@@ -72,6 +74,7 @@ def capture(page, name):
 
 def resolve(pending, name, status=200):
     pending.pop(name).fulfill(status=status, content_type='image/svg+xml',
+                              headers={'Cache-Control': 'no-store'},
                               body=PICTURE if status == 200 else '')
 
 
@@ -81,10 +84,11 @@ def mount_cards(page, paths):
         window.props = Vue.reactive({
             cards: paths.map((src, i) => ({work_id:String(i), src, rank:'#' + (i + 1),
                                          title:'作品 ' + (i + 1), author:'合成データ'})),
-            grid_active:true, render_epoch:1, retry_epoch:0,
+            grid_active:true, render_epoch:1, retry_epoch:0, progress_slot:'progress-slot',
         });
         const app = Vue.createApp({render:() => Vue.h('div', {class:'pv-gallery-scroll',
             style:'height:480px; position:relative'}, [
+                Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor'}),
                 Vue.h(CardGrid, {...props, class:'pv-grid', style:'grid-template-columns:repeat(4,1fr)'})
             ])});
         app.use(Quasar);
@@ -172,3 +176,93 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
     expect(page.get_by_test_id('viewer-image-placeholder')).to_be_visible()
     expect(page.get_by_text('画像を取得できませんでした')).to_have_count(0)
     capture(page, 'viewer-empty')
+    page.evaluate("props.awaiting_source = true; props.event_source = 'animation'; props.request_id++")
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_be_visible()
+    page.clock.fast_forward(8250)
+    elapsed = page.get_by_text('時間がかかっています（8 秒）').filter(visible=True)
+    expect(elapsed).to_be_visible()
+    page.evaluate("props.awaiting_source = false; change('animation-frame')")
+    expect(elapsed).to_be_visible()
+    resolve(pending, 'animation-frame')
+    expect(front).to_have_attribute('src', '/media/animation-frame')
+    expect(elapsed).to_be_hidden()
+
+
+def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
+    page, pending, expect = image_page
+    mount_cards(page, ['/media/slow', '/media/ready', '/media/fail', *[None]*98, '/media/far'])
+    scroll = page.locator('.pv-gallery-scroll')
+    progress = page.get_by_role('progressbar', name='一覧の画像読み込み')
+    expect(page.locator('img[src="/media/ready"]')).to_be_attached()
+    resolve(pending, 'ready')
+    expect(progress).to_be_hidden()
+    scroll.evaluate('node => { node.scrollTop = 30; }')
+    expect(progress).to_have_attribute('aria-valuemax', '3')
+    expect(progress).to_have_attribute('aria-valuenow', '1')
+    expect(page.get_by_test_id('thumbnail-progress-count')).to_have_text('（1 / 3）')
+    assert 'far' not in pending
+    assert scroll.evaluate('node => node.scrollTop') == 30
+    capture(page, 'list-progress')
+    resolve(pending, 'fail', 503)
+    expect(progress).to_have_attribute('aria-valuenow', '2')
+    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    resolve(pending, 'slow')
+    expect(progress).to_be_hidden()
+    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    assert scroll.evaluate('node => node.scrollTop') == 30
+    capture(page, 'list-failure')
+    assert 'far' not in pending
+
+    scroll.evaluate('node => { node.scrollTop = node.scrollHeight; }')
+    expect(progress).to_have_attribute('aria-valuemax', '1')
+    assert 'far' in pending
+    assert page.locator('#progress-slot').bounding_box()['y'] == pytest.approx(scroll.bounding_box()['y'], abs=1)
+    page.evaluate('props.cards = props.cards.slice(0, -1)')
+    pending.pop('far').abort()
+    expect(progress).to_be_hidden()
+
+
+@pytest.mark.parametrize('awaiting_source', [False, True])
+def test_quasar_preview_uses_same_skeleton_and_respects_reduced_motion(image_page, awaiting_source):
+    page, pending, expect = image_page
+    client = Client(ui.page('/_image_loading_fixture'))
+    try:
+        with client:
+            preview = loading_image('' if awaiting_source else '/media/preview',
+                                    awaiting_source=awaiting_source)
+        descriptor = preview._to_dict()
+    finally:
+        client.delete()
+    image_js = STATIC.parent / 'elements' / 'image.js'
+    page.add_script_tag(content=image_js.read_text(encoding='utf-8').replace(
+        'export default {', 'window.NiceImage = {', 1))
+    page.emulate_media(reduced_motion='reduce')
+    page.evaluate("""([element, size]) => {
+        window.path_prefix = '';
+        window.previewProps = Vue.reactive(element.props);
+        const slots = Object.fromEntries(Object.entries(element.slots || {})
+            .filter(([, slot]) => slot.template)
+            .map(([name, slot]) => [name, () => Vue.h({template:slot.template})]));
+        const app = Vue.createApp({render:() => Vue.h(NiceImage, {
+            ...previewProps, class:element.class, width:size, height:size
+        }, slots)});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", [descriptor, '64px' if awaiting_source else '160px'])
+    skeleton = page.locator('.pv-image-skeleton').filter(visible=True)
+    expect(skeleton).to_be_visible()
+    expect(skeleton).to_have_attribute('aria-busy', 'true')
+    expect(skeleton.get_by_text('読込中')).to_be_visible()
+    ring = skeleton.locator('.pv-image-ring')
+    assert ring.evaluate('node => getComputedStyle(node).animationName') == 'none'
+    assert skeleton.evaluate("node => getComputedStyle(node, '::before').content") == 'none'
+    if awaiting_source:
+        assert 'preview' not in pending
+        capture(page, 'preview-waiting-for-source')
+        page.evaluate("previewProps.src = '/media/preview'")
+        expect(page.locator('img[src="/media/preview"]')).to_be_attached()
+    else:
+        capture(page, 'preview-reduced-motion')
+    resolve(pending, 'preview')
+    expect(skeleton).to_be_hidden()
+    expect(page.locator('img')).to_have_js_property('naturalWidth', 160)
