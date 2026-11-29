@@ -146,22 +146,30 @@ class RemoteBookmarkImages:
             return None
         return ('remote-blob', scope, remote_id, page_no, variant, url)
 
+    def cached_artwork(self, work_id: str, *, generation=_CURRENT_GENERATION):
+        with self._lock:
+            if generation is _CURRENT_GENERATION:
+                generation = self._shared_owner.generation if self._shared_owner is not None else None
+            record = self._record(work_id, 0, 'view')
+            if record.kind == 'novel' or record.illustration_type == 2 or record.page_count_known:
+                return record.as_artwork()
+            pages = self._shared_pages(record.remote_id, generation)
+            if pages is None or not 1 <= len(pages) <= 1000:
+                return None
+            known = replace(record, page_count=len(pages), page_count_known=True)
+            self.works[work_id] = known
+            return known.as_artwork()
+
     def prepare_artwork(self, work_id: str, *, allow_thumbnail_fallback=False,
                         generation=_CURRENT_GENERATION):
         """Resolve the unknown count, or return None to use the listing image on a 404."""
         with self._lock:
             if generation is _CURRENT_GENERATION:
                 generation = self._shared_owner.generation if self._shared_owner is not None else None
+            cached = self.cached_artwork(work_id, generation=generation)
+            if cached is not None:
+                return cached
             record = self._record(work_id, 0, "view")
-            if record.kind == "novel" or record.illustration_type == 2 or record.page_count_known:
-                return record.as_artwork()
-            cached_pages = self._shared_pages(record.remote_id, generation)
-        if cached_pages is not None and 1 <= len(cached_pages) <= 1000:
-            with self._lock:
-                self._record(work_id, 0, "view")
-                known = replace(record, page_count=len(cached_pages), page_count_known=True)
-                self.works[work_id] = known
-                return known.as_artwork()
         try:
             pages = tuple(self.client.get_artwork_pages(record.remote_id))
             if not 1 <= len(pages) <= 1000:

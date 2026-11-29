@@ -138,6 +138,41 @@ async def test_unchanged_recommendation_refresh_keeps_current_controls(client, t
         services.close()
 
 
+async def test_ranking_opens_with_cached_pages_without_scheduling_metadata_read(client, monkeypatch):
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _ = setup()
+    calls = []
+
+    def pages(work_id):
+        calls.append(work_id)
+        return tuple(f'https://i.pximg.net/fixture-{index}.png' for index in range(5))
+
+    try:
+        del services.acquire_ranking_images
+        services._vault_images = type('Reader', (), {'get_artwork_pages': staticmethod(pages)})()
+        services.shared_image_cache = SharedImageCache(max_bytes=4096)
+        services.images.bind_shared_cache(services.shared_image_cache)
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            await view.load()
+            pin = view.pin
+            assert pin.needs_metadata('123')
+            warm = services.acquire_ranking_images(tuple(item.record for item in view.page.items))
+            try:
+                assert warm.prepare_artwork('123').page_count == 5
+                view.gallery.open('123')
+                assert view.gallery.state.selected_artwork.page_count == 5
+                assert calls == ['123']
+            finally:
+                warm.close()
+                view.close()
+    finally:
+        services.close()
+
+
 @pytest.mark.parametrize('personal', [False, True])
 async def test_resolved_ranked_artwork_survives_unchanged_background_projection(client, monkeypatch, personal):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())

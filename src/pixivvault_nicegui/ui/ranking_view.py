@@ -68,7 +68,13 @@ class _RankingGallery(GalleryView):
             self.owner.notice.set_text('この形式のビューアは未接続です。保存後のライブラリで確認してください。')
             return
         if self.services.images.needs_metadata(work_id):
-            asyncio.create_task(self.owner.open_unknown(work_id,self.services.images,self.owner.epoch,request))
+            provider = self.services.images
+            cached = getattr(provider, 'cached_artwork', None)
+            artwork = cached(work_id) if cached is not None else None
+            if artwork is None:
+                asyncio.create_task(self.owner.open_unknown(work_id,provider,self.owner.epoch,request))
+            else:
+                self.open_resolved_artwork(artwork)
             return
         super().open(work_id,page_no)
 
@@ -406,12 +412,26 @@ class RankingView(RankingCardMenus):
         self.gallery.more_cell.set_visibility(not self.page.exhausted)
         self._sync_result_controls()
     async def open_unknown(self,work_id,provider,epoch,request):
-        try:artwork=await asyncio.to_thread(provider.prepare_artwork,work_id)
+        from ..request_policy import request_scope
+
+        def current():
+            return (self.active and not self.closed and epoch == self.epoch
+                    and self.pin is provider and request == self._open_generation)
+
+        def check():
+            if not current():
+                raise RuntimeError('ranking selection changed')
+
+        def resolve():
+            with request_scope(checkpoint=check):
+                check()
+                return provider.prepare_artwork(work_id)
+
+        try:artwork=await asyncio.to_thread(resolve)
         except Exception:
-            if self.active and not self.closed and epoch==self.epoch and request==self._open_generation:self.notice.set_text('作品のページ情報を取得できませんでした。')
+            if current():self.notice.set_text('作品のページ情報を取得できませんでした。')
             return
-        if (not self.active or self.closed or epoch!=self.epoch or self.pin is not provider
-                or request!=self._open_generation):return
+        if not current():return
         self.gallery.open_resolved_artwork(artwork)
     def set_viewer_active(self,active):self.set_active(active)
     def set_active(self,active):
