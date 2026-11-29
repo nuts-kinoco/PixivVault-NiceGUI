@@ -33,11 +33,12 @@ const CardThumbnail = {
     this.tracking = this.observeThumbnail(this.$el, near => {
       this.near = near;
       this.updateLoading();
+    }, visible => {
+      this.loading = visible && Boolean(this.$refs.image && !this.$refs.image.complete);
     });
   },
   beforeUnmount() {
     this.tracking?.dispose();
-    clearTimeout(this.loadingTimer);
   },
   watch: {
     src: {flush: 'post', handler() { this.updateLoading(); }},
@@ -52,20 +53,12 @@ const CardThumbnail = {
   },
   methods: {
     updateLoading() {
-      if (!this.near) {
-        if (this.loadingTimer) {
-          clearTimeout(this.loadingTimer);
-          this.loadingTimer = null;
-        }
-        if (this.loading) this.loading = false;
-        return;
-      }
+      if (!this.near || this.failed) return;
       const image = this.$refs.image;
       if (!this.src || !image) {
         this.tracking?.update(null);
         return;
       }
-      if (this.failed) return;
       if (image.complete && image.naturalWidth) {
         this.tracking?.update('ready');
         return;
@@ -73,16 +66,8 @@ const CardThumbnail = {
       // These native lazy images are inside Chromium's loading range once
       // they intersect the viewport or its immediate scroll margin.
       this.tracking?.update('pending');
-      if (this.loading || this.loadingTimer) return;
-      this.loadingTimer = setTimeout(() => {
-        this.loadingTimer = null;
-        if (this.$refs.image && !this.$refs.image.complete) this.loading = true;
-      }, 150);
     },
     settle(failed) {
-      clearTimeout(this.loadingTimer);
-      this.loadingTimer = null;
-      this.loading = false;
       this.failed = failed;
       this.tracking?.update(failed ? 'failed' : 'ready');
     },
@@ -121,7 +106,7 @@ const ThumbnailProgress = {
 export default {
   components: { PvCardThumbnail: CardThumbnail, ThumbnailProgress },
   provide() {
-    return {observeThumbnail: (element, update) => this.observeThumbnail(element, update)};
+    return {observeThumbnail: (...args) => this.observeThumbnail(...args)};
   },
   template: `
     <div ref="grid" :data-render-epoch="render_epoch">
@@ -294,7 +279,7 @@ export default {
     render_epoch() { this.menuSession = null; },
     grid_active(active) {
       if (!active) this.menuSession = null;
-      this.queueProgress();
+      this.queueImageFeedback();
     },
   },
   mounted() {
@@ -310,13 +295,15 @@ export default {
     this.stopping = true;
     this.resizeObserver.disconnect();
     this.thumbnailObserver?.disconnect();
-    cancelAnimationFrame(this.progressFrame);
-    clearTimeout(this.progressTimer);
+    cancelAnimationFrame(this.feedbackFrame);
+    clearTimeout(this.feedbackTimer);
   },
   methods: {
-    observeThumbnail(element, update) {
+    observeThumbnail(element, onNear, reveal) {
       if (!this.thumbnailObserver) {
         this.thumbnails = new Map();
+        this.nearbyThumbnails = new Set();
+        this.failedThumbnails = new Set();
         const range = '180px 0px';
         const options = 'scrollMargin' in IntersectionObserver.prototype
           ? {scrollMargin: range}
@@ -326,12 +313,22 @@ export default {
             const thumbnail = this.thumbnails.get(entry.target);
             if (!thumbnail || thumbnail.near === entry.isIntersecting) continue;
             thumbnail.near = entry.isIntersecting;
-            thumbnail.onNear(thumbnail.near);
-            this.queueProgress();
+            if (thumbnail.near) {
+              this.nearbyThumbnails.add(thumbnail);
+              thumbnail.onNear(true);
+            } else {
+              this.nearbyThumbnails.delete(thumbnail);
+              thumbnail.onNear(false);
+              if (thumbnail.loading) {
+                thumbnail.loading = false;
+                thumbnail.reveal(false);
+              }
+            }
+            this.queueImageFeedback();
           }
         }, options);
       }
-      const thumbnail = {near: false, state: null, started: 0, onNear: update};
+      const thumbnail = {near: false, state: null, started: 0, loading: false, onNear, reveal};
       this.thumbnails.set(element, thumbnail);
       this.thumbnailObserver.observe(element);
       return {
@@ -340,44 +337,61 @@ export default {
           if (previous === state) return;
           thumbnail.state = state;
           if (state === 'pending') thumbnail.started = performance.now();
-          if (thumbnail.near || state === 'failed' || previous === 'failed') this.queueProgress();
+          if (thumbnail.loading && state !== 'pending') {
+            thumbnail.loading = false;
+            reveal(false);
+          }
+          if (state === 'failed') this.failedThumbnails.add(thumbnail);
+          else if (previous === 'failed') this.failedThumbnails.delete(thumbnail);
+          if (thumbnail.near || state === 'failed' || previous === 'failed') this.queueImageFeedback();
         },
         dispose: () => {
           this.thumbnailObserver.unobserve(element);
           this.thumbnails.delete(element);
-          this.queueProgress();
+          this.nearbyThumbnails.delete(thumbnail);
+          this.failedThumbnails.delete(thumbnail);
+          this.queueImageFeedback();
         },
       };
     },
-    queueProgress() {
-      if (!this.progress_slot || this.progressFrame || this.stopping) return;
-      this.progressFrame = requestAnimationFrame(() => {
-        this.progressFrame = null;
-        this.updateProgress();
+    queueImageFeedback() {
+      if (this.feedbackFrame || this.stopping) return;
+      this.feedbackFrame = requestAnimationFrame(() => {
+        this.feedbackFrame = null;
+        this.updateImageFeedback();
       });
     },
-    updateProgress() {
-      clearTimeout(this.progressTimer);
-      const progress = this.$refs.progress;
-      if (!progress) return;
-      let pending = 0, done = 0, failed = 0, oldest = Infinity;
-      if (this.grid_active && this.thumbnails) {
-        for (const thumbnail of this.thumbnails.values()) {
-          if (thumbnail.state === 'failed') failed += 1;
-          if (!thumbnail.near || !thumbnail.state) continue;
-          if (thumbnail.state === 'pending') {
-            pending += 1;
-            oldest = Math.min(oldest, thumbnail.started);
-          } else {
-            done += 1;
+    updateImageFeedback() {
+      clearTimeout(this.feedbackTimer);
+      if (!this.nearbyThumbnails) return;
+      const now = performance.now();
+      let pending = 0, done = 0, oldest = Infinity, next = Infinity;
+      for (const thumbnail of this.nearbyThumbnails) {
+        if (thumbnail.state === 'pending') {
+          pending += 1;
+          oldest = Math.min(oldest, thumbnail.started);
+          const revealIn = thumbnail.started + 150 - now;
+          if (revealIn > 0) next = Math.min(next, revealIn);
+          else if (!thumbnail.loading) {
+            thumbnail.loading = true;
+            thumbnail.reveal(true);
           }
+        } else if (thumbnail.state) {
+          done += 1;
         }
       }
-      const delay = oldest + 1000 - performance.now();
-      const loading = pending > 0 && (progress.loading || delay <= 0);
-      if (pending && !loading) this.progressTimer = setTimeout(() => this.queueProgress(), delay);
-      if (loading !== progress.loading) this.$refs.grid.setAttribute('aria-busy', String(loading));
-      progress.show(loading, done, pending + done, failed);
+      const progress = this.$refs.progress;
+      if (progress) {
+        const delay = oldest + 1000 - now;
+        const loading = this.grid_active && pending > 0 && (progress.loading || delay <= 0);
+        if (this.grid_active && pending && !loading) next = Math.min(next, delay);
+        if (loading !== progress.loading) this.$refs.grid.setAttribute('aria-busy', String(loading));
+        const failed = this.grid_active ? this.failedThumbnails.size : 0;
+        progress.show(loading, done, pending + done, failed);
+      }
+      if (Number.isFinite(next)) {
+        this.feedbackTimer = setTimeout(() => this.queueImageFeedback(), Math.ceil(next));
+      }
     },
     imageSource(src) {
       if (!this.ready) return undefined;
