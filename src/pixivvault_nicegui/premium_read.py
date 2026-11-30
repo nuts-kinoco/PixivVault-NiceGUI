@@ -49,6 +49,7 @@ def unavailable_message(code, *, reason=None):
         'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
         'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
+        'invalid-grant':'借用アカウントの認証が無効です。設定で借用アカウントを確認してください。',
         'token-unavailable':'いま使える借用アカウントがありません。設定の借用プレミアムの状態を確認してください。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
         'pixiv-network-stopped':'通信の停止状態を確認しました。設定の借用プレミアムの状態で停止状態を確認してください。自動で再送しません。',
