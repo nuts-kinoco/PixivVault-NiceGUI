@@ -72,25 +72,25 @@ def _legacy_managed_capabilities(path):
     capable = set()
     warnings = []
     if signature is None:
-        warnings.append('旧DBは閲覧できますが、旧失敗再試行・差分・未判定重複の検証サイズ上限を超えています。')
+        warnings.append('参照用データベースは閲覧できますが、旧失敗再試行・差分・未判定重複の検証サイズ上限を超えています。')
     else:
         if set(CSV_COLUMNS) <= columns['failed_queue']:
             capable.add('failed')
         else:
-            warnings.append('旧DBに対応する失敗記録の表がないため、旧失敗の再試行は利用できません。')
+            warnings.append('参照用データベースに対応する失敗記録の表がないため、旧失敗の再試行は利用できません。')
         required = {'work_id', 'user_id', 'title', 'update_date', 'is_deleted',
                     'missing_streak', 'page_count', 'content_type'}
         if 'failed' in capable and required <= columns['works']:
             capable.add('author_diff')
         else:
-            warnings.append('旧DBの差分情報を検証できないため、旧保存に対する差分は未確認として扱います。')
+            warnings.append('参照用データベースの差分情報を検証できないため、旧保存に対する差分は未確認として扱います。')
         ledger = {'work_id', 'page', 'store_path', 'entry_name', 'reason',
                   'ambiguous_group', 'status', 'resolved_by'}
         if (ledger <= columns['file_ledger'] and {'work_id', 'title', 'user_id'} <= columns['works']
                 and {'user_id', 'name'} <= columns['following_users']):
             capable.add('undecidable')
         else:
-            warnings.append('旧DBに対応するfile_ledgerがないため、旧未判定重複の参照は利用できません。')
+            warnings.append('参照用データベースに対応するfile_ledgerがないため、旧未判定重複の参照は利用できません。')
     return frozenset(capable), signature, before, tuple(warnings)
 
 
@@ -1949,7 +1949,7 @@ class ApplicationServices:
         """Explicit E01 action, with output inside the dedicated settings root."""
         with self._legacy_export_lock:
             if self._legacy_export_stop.is_set() or not self.legacy_metadata_export_available():
-                raise RuntimeError('旧DBのエクスポート元と専用設定先が必要です。')
+                raise RuntimeError('参照用データベースのエクスポート元と専用設定先が必要です。')
             from .legacy_metadata_export import export_frozen_legacy_metadata
             return export_frozen_legacy_metadata(
                 Path(self.library_readonly_db), Path(self.preferences_root) / 'exports',

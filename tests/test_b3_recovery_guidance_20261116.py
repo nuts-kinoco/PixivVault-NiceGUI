@@ -76,7 +76,7 @@ async def test_persisted_stop_notice_never_recovers_or_dispatches(tmp_path, stat
                     assert '今回の429の設定待機・再試行とは別' in view.notice.text
                     assert '再起動しても残ります' in view.notice.text
                     assert '停止履歴・所有情報を削除せず' in view.notice.text
-                    assert '停止履歴の確認と移行手順を開く' in view.notice.text
+                    assert '起動時の「停止履歴を確認」' in view.notice.text
                     assert '正式移行でもSTOPは維持' in view.notice.text
                 assert fingerprint(tmp_path) == before
                 assert not list(root.glob('acknowledged-get-*.v1'))

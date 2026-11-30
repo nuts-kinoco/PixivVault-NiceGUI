@@ -7,7 +7,10 @@ from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadl
 from .managed_network_stop_storage_binding import (
     bind_new_native_storage, prepare_native_storage_binding,
 )
-from .native_profile import NativeProfileConflict, ROOT_NAMES, provision_storage
+from .native_profile import (
+    NativeProfileConflict, ROOT_NAMES, _assert_chain, _existing,
+    default_save_parent, provision_storage,
+)
 from .native_startup import validate_profile_boundaries
 from .services import _APP_KEY
 
@@ -125,6 +128,44 @@ class NativeProfileActivation:
                     return 'save_failed'
                 return await self._apply(snapshot, previous)
 
+    def _persist_cookie(self, cookie, snapshot):
+        from .pixiv_read_client import _read_cookies
+        from .test_owner_runtime import require_inside
+
+        require_inside(cookie)
+        _existing(cookie, kind='file')
+        _read_cookies(cookie)
+        changes = {}
+        if snapshot.save_parent is None:
+            parent = default_save_parent(self.binding.store.root)
+            require_inside(parent)
+            _assert_chain(parent)
+            parent.mkdir(exist_ok=True)
+            changes['save_parent'] = parent
+        return self.binding.store.update(
+            cookie_file=cookie, expected_revision=snapshot.revision, **changes)
+
+    async def import_cookie(self, cookie, snapshot):
+        # Save only the selected Cookie and a missing default destination.
+        from .pixiv_read_client import CookieSourceRejected
+
+        async with self._transition:
+            if self._stopping or self.binding._closed:
+                return 'closed'
+            previous = self.current_services()
+            with self._hold_idle_jobs(previous) as idle:
+                if not idle:
+                    return 'jobs_busy'
+                try:
+                    saved = await asyncio.to_thread(self._persist_cookie, cookie, snapshot)
+                except CookieSourceRejected:
+                    return 'cookie_rejected'
+                except NativeProfileConflict:
+                    return 'conflict'
+                except (OSError, ValueError):
+                    return 'selection_failed'
+                return await self._apply(saved, previous, imported=True)
+
     async def apply(self, snapshot):
         """Apply a revision already committed by the authentication flow."""
         async with self._transition:
@@ -136,7 +177,7 @@ class NativeProfileActivation:
                     return 'jobs_busy'
                 return await self._apply(snapshot, previous)
 
-    async def _apply(self, snapshot, previous):
+    async def _apply(self, snapshot, previous, *, imported=False):
         from .auth_status import CHECKING
         from .pixiv_read_client import CookieSourceRejected
         from .managed_network_stop_gate import ManagedNetworkGateStorageError
@@ -182,7 +223,7 @@ class NativeProfileActivation:
         finally:
             binding._applying_profile = False
         binding.auth_status.publish(CHECKING)
-        binding.start_startup_auth_check(startup=False)
+        binding.start_startup_auth_check(startup=False, imported=imported)
         self._reload_shells(previous)
         return 'applied'
 

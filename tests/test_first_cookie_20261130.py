@@ -1,0 +1,212 @@
+"""First run through the Native bootstrap, settings picker and real gated services."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+from nicegui import Client, app, core, ui
+from nicegui.app.app import State
+from nicegui.page import page
+import pytest
+from starlette.requests import Request
+
+from pixivvault_nicegui import bootstrap, managed_network_stop_shared_scope, native_layout, owned_https
+from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
+from pixivvault_nicegui.native_profile import NativeProfileStore, provision_storage
+from pixivvault_nicegui.managed_network_stop_storage_binding import (
+    bind_new_native_storage, prepare_native_storage_binding,
+)
+from pixivvault_nicegui.services import _APP_KEY
+from pixivvault_nicegui.test_owner_runtime import isolated_test_workspace
+from pixivvault_nicegui.ui.pixiv_action_buttons import PixivActionButtons
+from pixivvault_nicegui.ui.shell import DemoShell
+from stage5_generated_shared_owner import generated_shared_scope
+from test_bookmark_native_startup_20261130 import AUTHOR, ORIGINAL, THUMBNAIL, WORK, Wire, click
+from test_managed_download_services import png, terminal
+from test_stage5_r1_native_storage_binding import _cookie
+from tools.ui_smoke_browser import seed_all
+
+
+class FirstRunWire(Wire):
+    def __init__(self):
+        super().__init__()
+        self.followed = True
+        self.image = png('blue')
+
+    def response(self, method, url, headers, data):
+        path = urlsplit(url).path
+        if path == urlsplit(ORIGINAL).path:
+            return 200, 'image/png', self.image
+        if path.endswith('/recommends'):
+            self.requests.append((method, url, headers, data))
+            body = {'users': [], 'thumbnails': {'illust': []}}
+            return 200, 'application/json', json.dumps({'error': False, 'body': body}).encode()
+        if path.startswith('/ajax/search/artworks/'):
+            self.requests.append((method, url, headers, data))
+            row = {'id': WORK, 'userId': AUTHOR, 'title': 'Synthetic',
+                   'userName': 'Synthetic', 'url': THUMBNAIL, 'tags': ['example']}
+            body = {'illustManga': {'data': [row], 'total': 1}}
+            return 200, 'application/json', json.dumps({'error': False, 'body': body}).encode()
+        if method == 'GET' and path == f'/ajax/illust/{WORK}':
+            self.requests.append((method, url, headers, data))
+            body = {'id': WORK, 'userId': AUTHOR, 'title': 'Synthetic', 'userName': 'Synthetic',
+                    'bookmarkData': self.bookmarks.get('illust'),
+                    'illustType': 0, 'pageCount': 1, 'aiType': 1,
+                    'urls': {'small': THUMBNAIL}, 'tags': {'tags': [{'tag': 'example'}]}}
+            return 200, 'application/json', json.dumps({'error': False, 'body': body}).encode()
+        return super().response(method, url, headers, data)
+
+
+@pytest.mark.parametrize('case', ['fresh', 'reference', 'cancel', 'invalid', 401, 403, 429])
+def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
+    (tmp_path / '.pixivvault-isolated-test-workspace').write_bytes(
+        b'PixivVault isolated source test workspace v1\n')
+    profile = tmp_path / 'profile'
+    cookie = _cookie(tmp_path)
+    if case == 'invalid':
+        cookie.write_text('unreadable input', encoding='utf-8')
+    legacy = seed_all(tmp_path) if case == 'reference' else None
+    if legacy is not None:
+        before = legacy['db'].read_bytes()
+        parent = tmp_path / 'selected-storage'
+        parent.mkdir()
+        store = NativeProfileStore(profile)
+        try:
+            scope = ManagedProfileNetworkStopScope(profile)
+            snapshot = store.update(save_parent=parent, library_readonly_db=legacy['db'],
+                                    library_image_root=legacy['images'], expected_revision=0)
+            prepare_native_storage_binding(scope, parent)
+            provision_storage(snapshot, profile)
+            bind_new_native_storage(scope, parent)
+        finally:
+            store.close()
+
+    if type(case) is int:
+        shared = generated_shared_scope(tmp_path)
+        shared.gate.trip(case)
+        monkeypatch.setattr(managed_network_stop_shared_scope, 'open_existing_windows_user_stop', lambda: shared)
+    monkeypatch.setattr(bootstrap, '_registered', False)
+    monkeypatch.setattr(app.state, _APP_KEY, None, raising=False)
+    monkeypatch.setattr(app.native, 'window_args', {})
+    monkeypatch.setattr(app.native, 'settings', {})
+    find_spec = bootstrap.importlib.util.find_spec
+    monkeypatch.setattr(bootstrap.importlib.util, 'find_spec',
+                        lambda name, *a, **kw: object() if name == 'webview' else find_spec(name, *a, **kw))
+    monkeypatch.setattr(native_layout, 'current_startup_layout',
+                        lambda: SimpleNamespace(width=960, height=720, x=0, y=0))
+    monkeypatch.setattr(ui.navigate, 'reload', lambda: None)
+    wire = FirstRunWire()
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda conn: wire.connect(conn))
+
+    async def exercise():
+        monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+        monkeypatch.setattr(app, '_state', State.STARTED)
+        initial = getattr(app.state, _APP_KEY)
+        binding = initial.native_profile
+        activation = binding.apply_profile_settings.__self__
+        initial_shell = final_shell = None
+        route = '/_first_cookie'
+        client = Client(page(route, reconnect_timeout=1),
+                        request=Request({'type': 'http', 'path': route, 'headers': [], 'query_string': b''}))
+        async def pick():
+            return None if case == 'cancel' else cookie
+        binding.pick_file = pick
+        try:
+            with client:
+                initial_shell = client.pixivvault_shell = DemoShell(initial)
+                initial_shell.open_preferences()
+                view = initial_shell.profile_view
+                controls = {node.props.get('data-testid') for node in client.elements.values()}
+                assert 'native-profile-library-section' not in controls
+                assert 'native-profile-migration' not in controls
+                if legacy is not None:
+                    assert any(work.work_id == '101' for work in initial.library.works)
+                assert not wire.requests
+                await view.choose_cookie()
+                if case in ('cancel', 'invalid'):
+                    assert binding.store.snapshot().cookie_file is None
+                    assert getattr(app.state, _APP_KEY) is initial
+                    assert not wire.requests
+                    if case == 'invalid':
+                        assert 'Cookieを読み込めません' in view.status.text
+                    return
+
+                assert binding.store.snapshot().cookie_file == cookie, 'picker must save without another click'
+                services = getattr(app.state, _APP_KEY)
+                assert services is not initial and initial.closed
+                assert binding.launch_snapshot.save_parent == (
+                    parent if legacy is not None else profile.with_name('profile-storage'))
+                assert binding.launch_snapshot.save_parent.drive.upper() == 'S:'
+                assert services.managed_downloads is not None and services.pixiv_actions is not None
+                if type(case) is not int:
+                    final_shell = client.pixivvault_shell = DemoShell(services)
+                    downloads = final_shell.job_views['download']
+                    await downloads.reload()
+                await asyncio.wait_for(binding.startup_auth_task, timeout=35)
+                if type(case) is int:
+                    state = shared.gate.snapshot()
+                    assert state.blocked and state.status_code == case
+                    assert not wire.requests
+                    return
+                assert binding.auth_status.status.ok
+                if legacy is not None:
+                    assert binding.store.snapshot().library_readonly_db == legacy['db']
+                    assert services.library_source_db == legacy['db']
+                    assert any(work.work_id == '101' for work in services.library.works)
+                    assert binding.launch_snapshot.save_parent == parent
+                    assert binding.store.snapshot().library_image_root == legacy['images']
+                    assert legacy['db'].read_bytes() == before
+                async with asyncio.timeout(4):
+                    while AUTHOR not in {row['user_id'] for row in downloads.authors}:
+                        await asyncio.sleep(.02)
+                for tab in ('download', 'queue', 'ranking', 'library', 'bookmarks', 'recommend', 'learning', 'personal'):
+                    assert final_shell.buttons[tab].enabled, tab
+                    final_shell.show(tab)
+                    assert final_shell.active_tab == tab
+                assert final_shell.job_views['download'].services is services
+                assert final_shell.job_views['queue'].services is services
+                assert final_shell.library is not None and final_shell.bookmarks_host is not None
+                assert final_shell.recommend_view.controller is services.recommendations
+                assert final_shell.learning is not None
+                assert final_shell.personal_view.source is not None
+                job = await services.save_explicit_work(WORK, operation_id='first-run-save')
+                await asyncio.to_thread(terminal, services.static_jobs, job.job_id)
+                saved = await services.refresh_library_snapshot()
+                assert any(item.work_id == WORK for item in saved.works)
+                await final_shell.recommend_view.refresh()
+                final_shell.show('ranking')
+                await final_shell.gallery.load()
+                assert WORK in final_shell.gallery.gallery.cards
+                assert await services.refresh_bookmark_cache()
+                assert any(item.work_id == WORK for item in services.bookmark_remote_snapshot())
+
+                final_shell.show('personal')
+                final_shell.personal_view.add_tag('example')
+                await final_shell.personal_view.load(own_once=True)
+                assert WORK in final_shell.personal_view.gallery.cards
+
+                actions = PixivActionButtons(services)
+                try:
+                    actions.bind(WORK, AUTHOR)
+                    assert await click(actions, 'bookmark'), actions.notice.text
+                    assert await click(actions, 'follow'), actions.notice.text
+                finally:
+                    actions.close()
+        finally:
+            try:
+                for shell in (initial_shell, final_shell):
+                    if shell is not None and not shell.closed:
+                        shell.close()
+                client.delete()
+            finally:
+                await activation.shutdown()
+
+    starts = []
+    def launch(**kwargs):
+        starts.append(kwargs['native'])
+        asyncio.run(exercise())
+    monkeypatch.setattr(ui, 'run', launch)
+    with isolated_test_workspace(tmp_path):
+        assert bootstrap.main(['--native', '--profile-root', str(profile)]) == 0
+    assert starts == [True]

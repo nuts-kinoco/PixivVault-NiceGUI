@@ -181,13 +181,13 @@ def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
             if live_paths and (legacy_live_paths or name not in ('library_readonly_db', 'library_image_root')):
                 _existing(value, kind=kind)
     if (snapshot.library_readonly_db is None) != (snapshot.library_image_root is None):
-        raise NativeProfileError('旧DBと旧画像は両方を明示してください。')
+        raise NativeProfileError('参照するデータベースと画像フォルダーは両方を指定してください。')
     if live_paths and legacy_live_paths and snapshot.library_readonly_db is not None:
         from .library_repository import require_frozen_library_copy
         try:
             require_frozen_library_copy(snapshot.library_readonly_db)
         except (OSError, ValueError):
-            raise NativeProfileSourceUnavailable('旧DBは使用中でない凍結コピーを選択してください。') from None
+            raise NativeProfileSourceUnavailable('参照用のデータベースのコピーを確認してください。') from None
     if snapshot.cookie_file is not None:
         validate_media_roots(profile_root, snapshot.cookie_file.parent)
     if snapshot.similarity_model_file is not None:
@@ -201,13 +201,17 @@ def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
         if (live_paths and snapshot.cookie_file is None
                 and snapshot.library_readonly_db is None):
             raise NativeProfileReferenceUnavailable(
-                '解析する画像の参照元がありません。Cookieまたは旧ライブラリを選択してください。')
+                '解析する画像の参照元がありません。Cookieまたは作品の参照先を確認してください。')
     elif live_paths and snapshot.similarity_auto:
         # A stale stored profile uses the same repair path; a new update is
         # refused transactionally without changing its prior revision.
         raise NativeProfileReferenceUnavailable('自動解析にはモデルの選択が必要です。')
     if live_paths and snapshot.save_parent is not None:
         plan_storage(snapshot, profile_root)
+
+
+def default_save_parent(profile_root: Path) -> Path:
+    return profile_root.with_name(f'{profile_root.name}-storage')
 
 
 def plan_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[str, Path]:

@@ -495,10 +495,11 @@ async def test_existing_per_work_screen_and_its_testids_survive_in_the_details_d
         for name in ('managed-download-view', 'managed-download-mode-bookmark', 'managed-download-mode-author',
                      'managed-download-submit', 'managed-download-refresh', 'managed-download-direct-id',
                      'managed-download-direct-lookup', 'managed-download-author-panel', 'managed-download-author-add',
-                     'managed-download-author-fetch', 'managed-download-author-scan', 'managed-download-unfollowed',
+                     'managed-download-author-fetch', 'managed-download-unfollowed',
                      'managed-download-follow-refresh', 'managed-download-follow-list', 'managed-download-follow-sort',
                      'managed-download-follow-star-only', 'download-details', 'download-detail-toggle'):
             assert name in found, name
+        assert 'managed-download-author-scan' not in found
         managed = view.managed
         assert managed is view.legacy and managed.active is True
         assert [a.user_id for a in managed.author_targets] == ['1002']          # the same authors as this round

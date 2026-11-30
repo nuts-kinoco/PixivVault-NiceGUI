@@ -112,6 +112,7 @@ class NativeProfileBinding:
         self._refresh_again = None
         self._background_tasks = set()
         self.save_profile_settings = None
+        self.import_cookie = None
         self.apply_profile_settings = None
         self._applying_profile = False
         self._cookie_activation_task = None
@@ -269,14 +270,12 @@ class NativeProfileBinding:
 
         view = NativeProfileView(self.store, pick_file=self.pick_file,
                                  pick_folder=self.pick_folder,
-                                 pick_database=self.pick_database,
-                                 pick_images=self.pick_folder,
                                  pick_model=self.pick_model,
                                  verify_auth=self.check_selected_authentication if allow_auth else None)
-        view.migration_factory = self.create_migration_view
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
+            view.import_cookie = self.import_cookie
             view.apply_profile_settings = self.apply_profile_settings
             if view.save_profile_settings is None:
                 view.on_saved = self.request_cookie_check
@@ -291,7 +290,7 @@ class NativeProfileBinding:
         from .ui.stop_migration_view import StopMigrationView
         return StopMigrationView(self.create_migration_service(), pick_folder=self.pick_folder)
 
-    async def _pick(self, *, folder, database=False, model=False):
+    async def _pick(self, *, folder, model=False):
         from nicegui import app
         from webview import FileDialog
 
@@ -303,7 +302,6 @@ class NativeProfileBinding:
                 allow_multiple=False,
                 file_types=() if folder else
                     ('ONNX model (*.onnx)', 'All files (*.*)') if model else
-                    ('SQLite files (*.sqlite;*.sqlite3;*.db)', 'All files (*.*)') if database else
                     ('Cookie files (*.txt)', 'All files (*.*)'),
             )
             if self._closed or not selected:
@@ -317,9 +315,6 @@ class NativeProfileBinding:
 
     async def pick_folder(self):
         return await self._pick(folder=True)
-
-    async def pick_database(self):
-        return await self._pick(folder=False, database=True)
 
     async def pick_model(self):
         return await self._pick(folder=False, model=True)
@@ -634,7 +629,7 @@ class NativeProfileBinding:
             if result not in ('applied', 'unchanged', 'closed') and self._pending_cookie_profile is None:
                 await self.refresh_auth_status(imported=True)
 
-    def start_startup_auth_check(self, *, startup=True):
+    def start_startup_auth_check(self, *, startup=True, imported=False):
         """Once per process, only for a STOP-fenced native profile."""
         if self.startup_auth_task is not None:
             return self.startup_auth_task
@@ -654,7 +649,10 @@ class NativeProfileBinding:
                 await asyncio.shield(discovery)
                 if services.closing:
                     return
-            await self.refresh_auth_status(startup=startup)
+            if imported:
+                await self.refresh_auth_status(imported=True)
+            else:
+                await self.refresh_auth_status(startup=startup)
 
         self.startup_auth_task = self._spawn(check_after_discovery())
         return self.startup_auth_task
@@ -991,7 +989,7 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
             recheck_stop = stop_gate_busy and getattr(binding, 'recheck_startup_stop', None)
             notice = ui.label('保管領域の状態を確認できません（旧形式の判別不能）。バックアップから復元してください。'
                      if legacy_v5_uncertain else
-                     '\u65e7DB\u306e\u8907\u88fd\u4f5c\u6210\u306b\u5931\u6557\u3057\u307e\u3057\u305f\u3002\u4fdd\u5b58\u5148\u30fb\u5bb9\u91cf\u30fb\u65e7DB\u306e\u4f7f\u7528\u72b6\u614b\u3092\u78ba\u8a8d\u3057\u3066\u518d\u8d77\u52d5\u3057\u3066\u304f\u3060\u3055\u3044\u3002'
+                     '参照用データベースを準備できませんでした。空き容量と参照先を確認して起動し直してください。'
                      if legacy_copy_error else
                      '通信記録が使用中です。ほかの処理が終わってから「再確認」を押してください。'
                      if recheck_stop else
@@ -1000,12 +998,11 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                      if stop_get_uncertain else
                      '通信記録が使用中のため確認できません。ほかの処理が終わってからアプリを再起動してください。確認できるまで通信は停止しています。'
                      if stop_gate_busy else
-                     '認証・通信の停止履歴と保存先の所有状態を安全に照合できません。通信は停止しています。'
-                     '保存済みデータを削除せず、停止履歴の確認と正式な移行を行ってください。'
+                     '保存元を確認できるまで通信を停止しています。'
                      if stop_migration_required else
                      '選択したCookieファイルを読み込めません。ファイルを選び直して保存し、アプリを再起動してください。'
                      if cookie_rejected else
-                     '設定した参照先を利用できません。接続と保存先を確認し、旧DBは使用中でない凍結コピーを選択して再起動してください。'
+                     '設定した参照先を利用できません。保存元の接続を確認して起動し直してください。'
                      ).props('role=alert data-testid=native-profile-recovery')
             if stop_migration_required:
                 from .ui.stop_recovery_view import StopRecoveryPanel
