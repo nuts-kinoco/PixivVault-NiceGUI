@@ -11,7 +11,9 @@ from nicegui.page import page
 import pytest
 from starlette.requests import Request
 
-from pixivvault_nicegui import bootstrap, managed_network_stop_shared_scope, native_layout, native_startup, owned_https
+from pixivvault_nicegui import (
+    bootstrap, crash_evidence, managed_network_stop_shared_scope, native_layout, native_startup, owned_https,
+)
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.native_profile import NativeProfileStore, provision_storage
 from pixivvault_nicegui.managed_network_stop_storage_binding import (
@@ -284,7 +286,13 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
         starts.append(kwargs['native'])
         asyncio.run(exercise())
     monkeypatch.setattr(ui, 'run', launch)
-    with isolated_test_workspace(tmp_path):
-        argv = None if implicit else ['--native', '--profile-root', str(profile)]
-        assert bootstrap.main(argv) == 0
+    previous_capture = crash_evidence._active
+    try:
+        with isolated_test_workspace(tmp_path):
+            argv = None if implicit else ['--native', '--profile-root', str(profile)]
+            assert bootstrap.main(argv) == 0
+    finally:
+        capture = crash_evidence._active
+        if capture is not None and capture is not previous_capture:
+            capture.close()
     assert starts == [True]
