@@ -241,3 +241,24 @@ async def test_validated_ranking_cards_publish_while_preference_read_is_pending(
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_ranking_borrow_failure_has_no_route_choice_buttons():
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
+    services, _, _ = setup()
+    client = Client(ui.page('/_ranking_borrow_notice_only'))
+    try:
+        with client:
+            view = RankingView(services)
+            def fail(*args, **kwargs):
+                raise BorrowedReadUnavailable('busy', may_use_own=True)
+            services.ranking_source.fetch = fail
+            view.active = True
+            await view.load()
+            assert view.notice.text == BorrowedReadUnavailable('busy').message()
+            buttons = [e for e in view.root.descendants() if isinstance(e, ui.button)]
+            assert not any(e.text in ('借用で再試行', '今回だけ自分の Cookie で開く') for e in buttons)
+    finally:
+        client.delete()
+        services.close()
