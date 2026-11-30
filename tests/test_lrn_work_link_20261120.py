@@ -60,8 +60,13 @@ async def test_candidate_opens_record_history_and_one_positive_bonus(tmp_path, m
         button = view.open_pixiv_button if entry == 'link' else view.picture
         click, = [listener for listener in button._event_listeners.values() if listener.type == 'click']
         with view.client:
-            await click.handler(event)
-            await click.handler(event)
+            for _ in range(2):
+                await click.handler(event)
+                if entry == 'picture':
+                    viewer = view.view_history.viewer
+                    viewer._image_loaded(SimpleNamespace(args=viewer._image_url))
+                    viewer.close_viewer()
+            await asyncio.sleep(0)
             await click.handler(SimpleNamespace(args={**payload, 'generation': -1}))
 
         rows = await service.view_history()

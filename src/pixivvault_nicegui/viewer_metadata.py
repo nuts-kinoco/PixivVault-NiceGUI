@@ -1,4 +1,5 @@
 """Explicit viewer reads via the existing identity-bound GET client."""
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
 
@@ -18,6 +19,15 @@ class _PlainText(HTMLParser):
 def pixiv_url(identity, *, author=False):
     value=positive_id(identity)
     return ('https://www.pixiv.net/users/' if author else 'https://www.pixiv.net/artworks/')+value if value else None
+
+
+def work_id_from_pixiv_url(value):
+    """Recognize the canonical Pixiv work URL in an existing search field."""
+    from re import fullmatch
+
+    pattern = r'https://www\.pixiv\.net/(?:[a-z]{2}/)?artworks/([1-9][0-9]{0,19})/?(?:[?#]\S*)?'
+    match = fullmatch(pattern, value.strip())
+    return match[1] if match else None
 
 
 def read_details(reader, work_id, author_id):
@@ -42,6 +52,11 @@ def read_details(reader, work_id, author_id):
         if value is not None and (type(value) is not int or value<0):raise ValueError('invalid counter')
         result[key]=value
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorWork(RemoteBookmark):
+    unavailable: bool = False
 
 
 def read_author(reader, author_id, *, on_batch=None):
@@ -82,9 +97,9 @@ def read_author(reader, author_id, *, on_batch=None):
                 thumb = thumbnail_url(thumb)
             if unavailable:
                 title, tags, thumb = '非公開または削除済みの作品', [], ''
-            records.append(RemoteBookmark(wid, 'illustration', 'show', title, aid, name,
+            records.append(AuthorWork(wid, 'illustration', 'show', title, aid, name,
                 tuple(tags), thumb, created, count, kind, restriction,
-                page_count_known=not unavailable and 'page_count' in row))
+                page_count_known=not unavailable and 'page_count' in row, unavailable=unavailable))
             seen.add(wid)
         if notify and len(records) != start:
             if reader.require_identity() != account:
@@ -175,6 +190,7 @@ class ViewerRead:
         self.kind = None
         self.title = None
         self.author = None
+        self.thumbnail_url = None
         self._epoch = None
 
     def _check(self):
@@ -248,10 +264,21 @@ class ViewerRead:
         self.author_id = aid or self.author_id
         self.author = _optional_text(author.get('name')) if type(author) is dict else None
         self.title = _optional_text(raw.get('title'))
+        self._remember_thumbnail(raw.get('image_urls' if app else 'urls'))
         self.kind = ({'illust': 0, 'manga': 1, 'ugoira': 2}.get(_optional_text(raw.get('type')))
                      if app else _optional_number(raw.get('illustType')))
         self._app = app
         self._raw = raw
+
+    def _remember_thumbnail(self, urls):
+        if self.thumbnail_url or type(urls) is not dict:
+            return
+        for name in ('square_medium', 'small', 'thumb', 'mini', 'medium'):
+            try:
+                self.thumbnail_url = thumbnail_url(urls.get(name))
+            except ValueError:
+                continue
+            break
 
     def details(self):
         raw = self._raw
@@ -307,6 +334,7 @@ class ViewerRead:
             urls = row.get(url_key) if type(row) is dict else None
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
+            self._remember_thumbnail(urls)
             try:
                 pages.append(thumbnail_url(urls.get(view_key) or urls.get('original')))
             except ValueError:

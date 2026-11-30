@@ -173,7 +173,7 @@ async def test_history_empty_state_and_footer_follow_dialog_layout(client):
         view = ViewHistoryView(parent, None)
     try:
         view.render()
-        assert has_heading(view.dialog, '閲覧履歴（学習タブ）', 'pv-dialog-title')
+        assert has_heading(view.dialog, '閲覧履歴', 'pv-dialog-title')
         assert has_heading(view.body, '閲覧履歴はありません。', 'pv-empty')
         card = view.dialog.default_slot.children[0]
         footer = card.default_slot.children[-1]

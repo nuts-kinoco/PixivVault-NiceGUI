@@ -277,31 +277,33 @@ async def test_viewer_public_pages_decode_before_detail_and_own_actions_remain_o
 
 
 @pytest.mark.asyncio
-async def test_unknown_own_state_requires_an_explicit_get_before_write(action_stack, tmp_path):
+@pytest.mark.parametrize('present', [False, True])
+async def test_unknown_own_state_is_checked_on_the_normal_bookmark_button(action_stack, tmp_path, present):
     from nicegui import Client, ui
     from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate
     from pixivvault_nicegui.ui.pixiv_action_buttons import PixivActionButtons
     from test_ad_i09_action_boundary_20261119 import Remote
 
     item = SimpleNamespace(work_id=WORK, author_id=AUTHOR)
-    own = Remote(action_stack, item, ManagedNetworkStopGate(tmp_path / "own-confirm.sqlite"))
+    own = Remote(action_stack, item, ManagedNetworkStopGate(tmp_path / "own-confirm.sqlite"), present=present)
     services = SimpleNamespace(pixiv_actions=action_stack.actions, live_client=action_stack.reader)
     client = Client(ui.page("/_borrow_stage2_own_state"))
     try:
         with client:
             controls = PixivActionButtons(services)
             controls.bind(WORK, AUTHOR, confirm_unknown=True)
-            assert "未確認" in controls.bookmark.text
+            assert controls.bookmark.text == "ブクマ"
+            assert controls.bookmark.props["icon"] == "favorite_border"
             assert own.gets == [] and own.posts == []
             assert await controls.click("bookmark", controls.bookmark.props["data-action-token"])
             assert controls.bookmark.text == "ブクマ解除"
             assert f"/ajax/illust/{WORK}" in own.gets
-            assert own.posts == []
+            assert own.posts == ([] if present else ["/ajax/illusts/bookmarks/add"])
     finally:
         client.delete()
 
 @pytest.mark.asyncio
-async def test_locked_viewer_sends_own_get_only_after_current_explicit_choice():
+async def test_locked_viewer_shows_failure_and_reopen_uses_borrow_again():
     from nicegui import Client, ui
     from pixivvault_nicegui.models import Artwork
     from pixivvault_nicegui.recommendation_media import RecommendationSelection
@@ -324,18 +326,13 @@ async def test_locked_viewer_sends_own_get_only_after_current_explicit_choice():
             artwork = Artwork(WORK, "sample", "author", author_id=AUTHOR, x_restrict=0)
             viewer.show(RecommendationSelection(artwork, None), card_size="large")
             await viewer._stage2_task
-            assert viewer._borrow_own.visible and own == []
-            choice = viewer._borrow_own.props["data-borrow-choice"]
-            viewer._choose_viewer_route("stale", True)
+            assert viewer.viewer.is_open and viewer.viewer.image_status.text
+            assert not hasattr(viewer, '_borrow_retry')
+            assert not hasattr(viewer, '_borrow_own')
             assert own == []
-            viewer._choose_viewer_route(choice, True)
-            await viewer._stage2_task
-            assert own == [WORK]
-            assert viewer._stage2_pin is not None
             viewer.show(RecommendationSelection(artwork, None), card_size="large")
             await viewer._stage2_task
-            viewer._choose_viewer_route(choice, True)
-            assert own == [WORK]
+            assert own == []
             viewer.close()
     finally:
         client.delete()

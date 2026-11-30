@@ -65,13 +65,13 @@ async def test_view_history_count_is_reflected_at_startup(shell_env, monkeypatch
         await shell.view_history.refresh()
     assert shell.view_history_badge.text == '2'
     assert shell.view_history_badge.visible is True
-    assert shell.view_history_tooltip.text == '閲覧履歴（学習タブ・2件）'
+    assert shell.view_history_tooltip.text == '閲覧履歴 · 2件'
     assert shell.learning is None
 
 
-def test_view_history_tooltip_default_matches_the_original(shell_env):
+def test_view_history_tooltip_is_shared_across_tabs(shell_env):
     _, _, shell = shell_env
-    assert shell.view_history_tooltip.text == '閲覧履歴（学習タブ）'
+    assert shell.view_history_tooltip.text == '閲覧履歴'
 
 
 # ---------------------------------------------------------------- R3

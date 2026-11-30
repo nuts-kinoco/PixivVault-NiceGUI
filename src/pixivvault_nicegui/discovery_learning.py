@@ -98,6 +98,7 @@ class DiscoveryLearningService(LearningService):
                     conn.execute("DELETE FROM settings WHERE key='discovery_search_cursor'")
             from .discovery_seed import seed_once
             seed=seed_once(db,self.seed_readonly_db)
+            self.view_history_includes_legacy = seed is not None
             self._seed_saved=frozenset(seed['saved_ids']) if seed else frozenset()
             self._seed_known=frozenset(seed['known_ids']) if seed else frozenset()
             self._seed_population_size=seed['population_size'] if seed else 0

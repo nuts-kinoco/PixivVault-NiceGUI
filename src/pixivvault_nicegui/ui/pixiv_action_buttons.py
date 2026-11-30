@@ -305,8 +305,6 @@ class PixivActionButtons:
                         label = 'ブクマ結果を確認' if kind == 'bookmark' else 'フォロー結果を確認'
                         action = 'reconcile'
                     elif self._confirm_unknown and observed is None:
-                        label = ('ブクマ未確認 · 本人の状態を確認' if kind == 'bookmark'
-                                 else 'フォロー未確認 · 本人の状態を確認')
                         action = 'observe_bookmark' if kind == 'bookmark' else 'observe_follow'
                     elif kind == 'bookmark':
                         label = 'ブクマ解除' if observed is True else 'ブクマ'
@@ -341,8 +339,6 @@ class PixivActionButtons:
                     else:
                         disabled_reason = 'この作品種別では操作できません。'
             else:
-                if self._confirm_unknown and target is not None:
-                    label = 'ブクマ未確認' if kind == 'bookmark' else 'フォロー未確認'
                 if self.actions is None:
                     disabled_reason = pixiv_actions_unavailable_reason(self.services)
                 elif target is None:
@@ -431,6 +427,12 @@ class PixivActionButtons:
                     'bookmark_add' if kind == 'bookmark' else 'follow',
                     selection.work_kind, selection.author, 0)
                 outcome = await actions.observe(intent, cancelled=cancelled)
+                if outcome.status != 'observed' or type(outcome.remote_state) is not bool:
+                    if not cancelled():
+                        self._message(pixiv_action_failure_message(outcome, '本人の状態を確認できません。'))
+                    return False
+                if outcome.remote_state is False and not cancelled():
+                    outcome = await request.submit(intent, author_name=selection.author_name)
             elif selection.prior_intent is not None:
                 outcome = await request.submit(selection.prior_intent,
                     author_name=selection.author_name, reconcile=True)

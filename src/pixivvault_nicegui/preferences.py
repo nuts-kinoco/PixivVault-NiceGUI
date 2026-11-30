@@ -31,6 +31,7 @@ SPECS = (
     PreferenceSpec('local_tagger_path', 'model path', r'S:\EMAKINOCO-Models\tagger\wd-swinv2-tagger-v3', (), 'local_tagger_internal'),
     PreferenceSpec('local_tagger_enabled', 'enabled', '1', ('0','1'), 'local_tagger_internal'),
     PreferenceSpec('local_tagger_receipt', 'receipt', '', (), 'local_tagger_internal'),
+    PreferenceSpec('view_history_layout', '閲覧履歴の表示', 'grid', ('grid','list'), 'ui_internal'),
     PreferenceSpec('grid_card_size_mode', 'カードサイズ', 'large', ('large','medium','small'), '表示'),
     PreferenceSpec('use_work_folder','作品ごとのフォルダーを使う','0',('0','1'),'保存'),
     PreferenceSpec('nana7mi_shaft_refresh_interval_hours', 'Nana7mi借用アカウント自動更新間隔', '24', ('1','6','12','24','48'), '保存'),

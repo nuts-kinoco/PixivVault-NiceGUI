@@ -372,10 +372,11 @@ class Database:
             """)
             # PO指示（2026-08-15・スコープ追加）: 履歴ダイアログにサムネイル表示を持たせるため、
             # 記録時点のcandidateが既に持つthumbnail_urlをそのまま保存する（追加API呼び出し不要）。
-            try:
-                self.conn.execute("ALTER TABLE discovery_view_history ADD COLUMN thumbnail_url TEXT")
-            except sqlite3.OperationalError:
-                pass
+            history_columns = {row[1] for row in self.conn.execute(
+                'PRAGMA table_info(discovery_view_history)')}
+            for column in ('thumbnail_url', 'title', 'author_name', 'author_id'):
+                if column not in history_columns:
+                    self.conn.execute(f'ALTER TABLE discovery_view_history ADD COLUMN {column} TEXT')
 
             # --- 一般母集団（世間との比較）: おすすめタブ合意書 §9-2-1・§9-2-2 ---
             #
@@ -2470,27 +2471,24 @@ class Database:
 
     # --- 閲覧履歴（11-A・第一弾。docs/design/DISCOVERY_VIEW_HISTORY_SPEC_2026-08-15.md） ---
 
-    def record_discovery_open(self, work_id, thumbnail_url=None):
-        """学習タブで作品を「開いた」事実を生カウントとして記録します（合意書§7）。
-
-        同じ work_id は行を UPSERT で1行に保ち、open_count を+1するだけです。
-        加工（頭打ち・時間の重み付け等）はしません——それは読むときの仕事です。
-
-        thumbnail_url は候補が持つサムネイルURLをそのまま保存するだけで、ここでは
-        取得も加工もしません（履歴ダイアログを開いたときに初めて画像バイトを取りに行く）。
-        再訪時に新しい値が来なければ（None）、既存の値を保持します（COALESCE）。
-        """
+    def record_discovery_open(self, work_id, thumbnail_url=None, *, title=None,
+                              author_name=None, author_id=None):
+        """Count one displayed work and retain the last known listing metadata."""
         now = datetime.now().isoformat()
         with self.lock, self.conn:
             self.conn.execute("""
                 INSERT INTO discovery_view_history
-                    (work_id, open_count, first_opened_at, last_opened_at, thumbnail_url)
-                VALUES (?, 1, ?, ?, ?)
+                    (work_id, open_count, first_opened_at, last_opened_at, thumbnail_url,
+                     title, author_name, author_id)
+                VALUES (?, 1, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(work_id) DO UPDATE SET
                     open_count = open_count + 1,
                     last_opened_at = excluded.last_opened_at,
-                    thumbnail_url = COALESCE(excluded.thumbnail_url, discovery_view_history.thumbnail_url)
-            """, (work_id, now, now, thumbnail_url))
+                    thumbnail_url = COALESCE(excluded.thumbnail_url, discovery_view_history.thumbnail_url),
+                    title = COALESCE(excluded.title, discovery_view_history.title),
+                    author_name = COALESCE(excluded.author_name, discovery_view_history.author_name),
+                    author_id = COALESCE(excluded.author_id, discovery_view_history.author_id)
+            """, (work_id, now, now, thumbnail_url, title, author_name, author_id))
 
     def get_discovery_view_history(self):
         """閲覧履歴を最終閲覧が新しい順に取得します。works.title・学習の判定verdictを
@@ -2503,11 +2501,16 @@ class Database:
         with self.lock:
             cursor = self.conn.execute("""
                 SELECT h.work_id, h.open_count, h.first_opened_at, h.last_opened_at,
-                       h.thumbnail_url, w.title, s.verdict AS discovery_verdict,
-                       COALESCE(s.author_id, w.user_id) AS author_id
+                       h.thumbnail_url, COALESCE(h.title, w.title, c.title) AS title,
+                       COALESCE(h.author_name, c.user_name, a.display_name) AS author_name,
+                       s.verdict AS discovery_verdict,
+                       COALESCE(w.user_id, h.author_id, s.author_id, c.user_id) AS author_id
                 FROM discovery_view_history h
                 LEFT JOIN works w ON w.work_id = h.work_id
                 LEFT JOIN discovery_swipe_history s ON s.work_id = h.work_id
+                LEFT JOIN superlike_info_cache c ON c.work_id = h.work_id
+                LEFT JOIN discovery_author_preference a
+                    ON a.author_id = COALESCE(w.user_id, h.author_id, s.author_id, c.user_id)
                 ORDER BY h.last_opened_at DESC
             """)
             return [dict(row) for row in cursor.fetchall()]

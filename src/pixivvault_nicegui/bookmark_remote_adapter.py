@@ -81,12 +81,12 @@ class RemoteBookmark:
         return self.remote_id if self.kind == "illustration" else f"novel:{self.remote_id}"
 
     def as_artwork(self) -> Artwork:
-        # Lossy rendering projection only. Thumbnail, raw ID, visibility,
+        # Lossy rendering projection only. Raw ID, visibility,
         # novel kind and access restrictions remain in RemoteBookmark.
         return Artwork(self.work_id, self.title, self.author_name,
                        page_count=self.page_count, tags=self.tags, author_id=self.author_id,
                        create_date=self.created_at, x_restrict=self.x_restrict, viewed=self.viewed,
-                       bookmark_count=self.bookmark_count)
+                       bookmark_count=self.bookmark_count, thumbnail_url=self.thumbnail or None)
 
     @property
     def legacy_identity(self) -> tuple[str, bool]:

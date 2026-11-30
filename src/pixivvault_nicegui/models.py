@@ -20,6 +20,7 @@ class Artwork:
     x_restrict: int | None = None
     ai_type: int | None = None
     viewed: bool | None = None
+    thumbnail_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.author_id is not None and not isinstance(self.author_id, str):

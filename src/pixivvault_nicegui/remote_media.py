@@ -91,7 +91,7 @@ class RemoteBookmarkImages:
             if (self._closed or len(additions) != len(records)
                     or self.works.keys() & additions.keys()
                     or any(record.kind != 'illustration' or record.author_id != author
-                           or not record.thumbnail for record in records)):
+                           for record in records)):
                 raise ValueError('author image snapshot changed')
             self.works.update(additions)
 

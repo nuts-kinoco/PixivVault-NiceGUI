@@ -31,6 +31,7 @@ class ViewerController:
         # A state generation alone can be reused and accept a stale browser load event.
         self._request_serial = 0
         self._open_serial = 0
+        self._recorded_open_serial = None
         self.detail_open = False
         self._viewer_host = host
         self._folder_request = self._folder_target = None
@@ -59,22 +60,6 @@ class ViewerController:
             self._pixiv_actions = PixivActionButtons(services,
                 bookmark_button=self.viewer.bookmark_button, follow_button=self.viewer.follow_button,
                 notice=self.viewer.action_status, prefix='viewer-action')
-        from .artwork_page import PageButton, PageLabel, PageRow
-        with self.viewer.image_status.parent_slot.parent:
-            with PageRow().classes('items-center gap-2').props(
-                    'data-testid=viewer-borrow-choice') as self._stage2_choices:
-                self._borrow_note = PageLabel().classes('pv-subtitle')
-                self._borrow_retry = PageButton('借用で再試行').props(
-                    'outline no-caps data-testid=viewer-borrow-retry')
-                self._borrow_own = PageButton('今回だけ自分の Cookie で開く').props(
-                    'outline no-caps data-testid=viewer-borrow-own')
-            self._stage2_choices.set_visibility(False)
-        for button, own in ((self._borrow_retry, False), (self._borrow_own, True)):
-            button.on('click', lambda event, own=own: self._choose_viewer_route(event.args, own),
-                js_handler=f"""event => {{
-                    const button = document.getElementById('{button.html_id}');
-                    if (button) emit(button.dataset.borrowChoice);
-                }}""")
         self.viewer.author_button.on('click', self._open_author)
         self.viewer.download_button.props('data-testid=viewer-download')
         click_generation = (
@@ -119,7 +104,6 @@ class ViewerController:
         self.viewer_image.on("load", self._image_loaded)
         self.viewer_image.on("error", self._image_failed)
         self.viewer.bind_transport()
-        self.viewer.page.bind(self._stage2_choices, self._borrow_note, self._borrow_retry, self._borrow_own)
 
     def set_viewer_active(self, active: bool) -> None:
         self._viewer_active = bool(active)
@@ -212,7 +196,6 @@ class ViewerController:
         if self._stage2_pin is not None:
             self._stage2_pin.close()
             self._stage2_pin = None
-        self._stage2_choices.set_visibility(False)
 
     def _stage2_current(self, selection):
         state, work_id, serial, vault, reader = selection
@@ -222,7 +205,7 @@ class ViewerController:
             and self._open_serial == serial and getattr(self.services, 'external_vault', None) is vault
             and self._viewer_reader() is reader and viewer_borrow_enabled(self.services, work_id))
 
-    def _start_stage2(self, *, own_once=False, details_only=False):
+    def _start_stage2(self, *, details_only=False):
         from ..premium_read import VaultError
         from ..viewer_metadata import ViewerRead
         state = self._viewer_state
@@ -236,7 +219,6 @@ class ViewerController:
             self._stage2_pin = None
         self._stage2_failure = None
         self._stage2_detail_task = None
-        self._stage2_choices.set_visibility(False)
 
         def check():
             if not self._stage2_current(selection):
@@ -247,7 +229,7 @@ class ViewerController:
 
         self._stage2_read = read = ViewerRead(vault, reader, art.work_id, art.author_id,
             restriction=art.x_restrict, known_multiple=art.page_count > 1,
-            own_once=own_once, checkpoint=check)
+            checkpoint=check)
         if details_only:
             self._request_stage2_details()
             return
@@ -267,7 +249,8 @@ class ViewerController:
             if not self._stage2_current(selection):
                 return
             art = replace(art, title=read.title or art.title, author=read.author or art.author,
-                author_id=read.author_id or art.author_id, page_count=read.page_count)
+                author_id=read.author_id or art.author_id, page_count=read.page_count,
+                thumbnail_url=art.thumbnail_url or read.thumbnail_url)
             observer = getattr(self, '_viewer_image_observer', None)
             options = {'view_observer': observer} if observer is not None else {}
             self._stage2_pin = self.services.acquire_viewer_images(art, read, pages, **options)
@@ -292,23 +275,8 @@ class ViewerController:
         else:
             self.viewer.set_status(message)
             self.dialog.open()
-        from uuid import uuid4
-        token = uuid4().hex
-        self._stage2_failure = (token, choice and error.may_use_own, details_only)
-        note = ' '.join(filter(None, (error.wait_message(), error.own_note))) if choice else ''
-        self._borrow_note.set_text(note)
-        self._borrow_note.set_visibility(bool(note))
-        self._borrow_own.set_visibility(choice and error.may_use_own)
-        for button in (self._borrow_retry, self._borrow_own):
-            button.props(f'data-borrow-choice={token}')
-        self._stage2_choices.set_visibility(True)
-
-    def _choose_viewer_route(self, token, own):
-        failure = self._stage2_failure
-        if (failure is None or failure[0] != token or own and not failure[1]
-                or not self._stage2_current(self._stage2_selection)):
-            return
-        self._start_stage2(own_once=own, details_only=failure[2] and self._stage2_pin is None)
+        if not details_only:
+            self._stage2_failure = True
 
     def _request_stage2_details(self):
         if self._stage2_detail_task is not None:
@@ -453,6 +421,31 @@ class ViewerController:
                 self.viewer.download_button.disable()
                 self.dialog.open()
 
+    def _record_displayed_work(self):
+        if self._recorded_open_serial == self._open_serial:
+            return
+        self._recorded_open_serial = self._open_serial
+        art = self._viewer_state.selected_artwork
+        storage = (getattr(self, '_history_storage', None)
+                   or getattr(self.services, 'discovery', None)
+                   or getattr(self.services, 'learning', None))
+        write = getattr(storage, 'record_view', None)
+        if write is None or getattr(self.services, 'closing', False):
+            return
+
+        async def record():
+            try:
+                await write(art.work_id, artwork=art)
+            except Exception as error:
+                from logging import getLogger
+                getLogger(__name__).warning('Viewing history write failed (%s)', type(error).__name__)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(record())
+
     def _image_loaded(self, event) -> None:
         if (self._viewer_active and source_matches(event.args, self._image_url)
                 and self._image_token is not None):
@@ -469,6 +462,7 @@ class ViewerController:
                 self.viewer.set_status("")
                 self.viewer.download_button.set_enabled(getattr(self.services, 'managed_downloads', None) is not None and not self._viewer_save.busy)
                 self.dialog.open()
+                self._record_displayed_work()
                 if (self._stage2_pin is not None and self._stage2_read.first_page is not None
                         and self._stage2_current(self._stage2_selection)):
                     self._warm_stage2_pages()

@@ -80,11 +80,18 @@ class GalleryView(ViewerController):
                       testid='gallery-author-open'),
         )
 
+    def _card_quick_actions(self, art: Artwork):
+        return ()
+
     def _card_data(self, art: Artwork, rank: int):
         source = self._card_source(art)
-        menu_id, entries = self._card_menu(art) if source else (None, ())
+        menu_id, entries = self._card_menu(art)
         return dict(work_id=art.work_id, rank=f'#{rank}', src=source, title=art.title,
                     author=art.author, author_id=art.author_id, heart=self._card_heart(art), menu_id=menu_id,
+                    open_without_image=True,
+                    actions=[dict(key=e.key, label=e.label, icon=e.icon, enabled=e.enabled,
+                                  testid=e.testid, disabled_reason=e.disabled_reason)
+                             for e in self._card_quick_actions(art)],
                     menu=[dict(key=e.key, label=e.label, icon=e.icon, enabled=e.enabled,
                                href=e.href, testid=e.testid or f'{menu_id}-{e.key}',
                                disabled_reason=e.disabled_reason)
@@ -103,7 +110,7 @@ class GalleryView(ViewerController):
                 self.more()
             return
         card = self.cards.get(work_id) if type(work_id) is str else None
-        if card is None or not card.data['src']:
+        if card is None:
             return
         if action == 'open':
             self.open(work_id)
@@ -111,7 +118,7 @@ class GalleryView(ViewerController):
         # Recheck current availability before entering the existing action handler.
         art = self._card_artworks[work_id]
         _, entries = self._card_menu(art)
-        for entry in entries:
+        for entry in (*entries, *self._card_quick_actions(art)):
             if entry.key == action and entry.enabled and entry.on_click and entry.href is None:
                 result = entry.on_click()
                 if isawaitable(result):
@@ -121,7 +128,7 @@ class GalleryView(ViewerController):
     def _viewer_work_ids(self) -> tuple[str, ...]:
         if self._viewer_state is not self.state:
             return ()
-        return tuple(work_id for work_id, card in self.cards.items() if card.data['src'])
+        return tuple(self.cards)
 
     async def open_card_author(self,art,state,menu=None):
         if (state is not self.state or self.state.closed or not self._viewer_active
@@ -191,12 +198,12 @@ class GalleryView(ViewerController):
                 card.data = data
             cards[work_id] = card
         self.cards, self._card_artworks = cards, artworks
-        self.grid.publish([card.data for card in cards.values()], action_fields=('src', 'author_id', 'menu'))
+        self.grid.publish([card.data for card in cards.values()], action_fields=('src', 'author_id', 'menu', 'actions', 'open_without_image'))
         self.empty.set_visibility(not cards)
         self.more_cell.set_visibility(self.state.has_more)
         self.counter.set_text(f"{self.state.shown_count} / {self.state.total_count} 件表示")
         if self._viewer_active:
-            self.prefetch_thumbnails(self.services.images, artworks)
+            self.prefetch_thumbnails(self.services.images, (wid for wid, card in cards.items() if card.data['src']))
 
     def prefetch_thumbnails(self, pin, work_ids):
         if isinstance(pin, PinnedLibraryImages):
@@ -221,7 +228,7 @@ class GalleryView(ViewerController):
                 self.grid.retry_failed_images()
             super().set_viewer_active(active)
             if active:
-                self.prefetch_thumbnails(self.services.images, (art.work_id for art in self.state.visible_items))
+                self.prefetch_thumbnails(self.services.images, (wid for wid, card in self.cards.items() if card.data['src']))
 
     def search(self, value: str | None = None) -> None:
         if self.state.closed or not self._viewer_active:

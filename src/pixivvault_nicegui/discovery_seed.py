@@ -41,6 +41,10 @@ def read_seed(path, target):
             if kind is None or kind[0]!='table':raise ValueError('legacy discovery table unavailable: '+name)
             target_columns=tuple(r['name'] for r in target.conn.execute(f'PRAGMA table_info("{name}")'))
             source_columns={r['name'] for r in conn.execute(f'PRAGMA table_info("{name}")')}
+            if name == 'discovery_view_history':
+                # Older ledgers have neither the optional URL nor the display metadata.
+                optional = {'thumbnail_url', 'title', 'author_name', 'author_id'}
+                target_columns = tuple(c for c in target_columns if c not in optional or c in source_columns)
             if not target_columns or not set(target_columns)<=source_columns:
                 raise ValueError('legacy discovery schema mismatch: '+name)
             columns=','.join('"'+c+'"' for c in target_columns)

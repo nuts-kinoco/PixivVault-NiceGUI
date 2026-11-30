@@ -348,7 +348,8 @@ class RecommendationController:
             if overrides.get(('superlike',work_id)):return state  # already withdrawn: idempotent
             if not any(w.work_id==work_id for g in state['sections'].get('superlike',()) for w in g.works):
                 raise RecommendationError()
-            self.preferences.apply('superlike',work_id,True,expected_revision=revision)
+            self.preferences.apply('superlike',work_id,True,
+                                   expected_revision=state['revision'] if revision is None else revision)
             return self.snapshot()
     def configure(self,kind,value,revision):
         if self.preferences is None:raise RecommendationError()
