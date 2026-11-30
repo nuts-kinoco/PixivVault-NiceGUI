@@ -1,3 +1,5 @@
+from urllib.parse import urlencode
+
 import pytest
 from pixivvault_nicegui.external_vault import ExternalVaultService, VaultError
 from pixivvault_nicegui.premium_read import PremiumSearch
@@ -18,7 +20,13 @@ def stack(tmp_path):
             offset=params.get('offset',0)
             account=int(token.rsplit('-',1)[1])
             return {'illusts':[row(account*1000+offset+i) for i in range(30)],'next_url':'next'}
-        def ranking(self, token, **params): return self.search(token,params)
+        def ranking(self, token, *, mode, date, offset):
+            packet = self.search(token, {'mode': mode, 'date': date, 'offset': offset})
+            next_params = {'mode': mode, 'filter': 'for_ios', 'offset': offset + 30}
+            if date is not None:
+                next_params['date'] = f'{date[:4]}-{date[4:6]}-{date[6:]}'
+            packet['next_url'] = 'https://app-api.pixiv.net/v1/illust/ranking?' + urlencode(next_params)
+            return packet
     transport=Transport()
     service=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=transport,clock=lambda:1000)
     service.initialize('synthetic-password','1\n2','synthetic-signing')
@@ -78,8 +86,10 @@ def test_other_borrowed_ranking_pages_keep_affinity(stack,query):
         def require_identity(self): pytest.fail('no own-account fallback during append')
     source=RankingSource(Reader(),v)
     first=source.fetch(query)
-    source.fetch(query,2,previous=first)
+    second=source.fetch(query,2,previous=first)
+    assert first.page_session is not None and second.page_session is first.page_session
     assert [token for token,_ in t.reads]==['synthetic-access-1']*2
+    assert [params.get('offset', 0) for _, params in t.reads] == [0, 30]
 
 
 def test_direct_personal_source_also_requests_account_affinity(stack):
