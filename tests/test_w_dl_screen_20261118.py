@@ -185,6 +185,8 @@ async def test_dom_structure_follows_the_original_layout(tmp_path):
                      'unified-favorite-count', 'unified-favorite-add', 'unified-type', 'unified-run',
                      'unified-pause', 'unified-stop', 'unified-band-status', 'unified-details-open'):
             assert name in found, name
+        assert view.details_button.props['aria-label'] == '作品単位で選ぶ（詳細）'
+        assert not any(getattr(child, 'text', None) for child in view.details_button.default_slot.children)
         labels = texts(client)
         for text in ('ダウンロード', '作者を選ぶか、IDを入れて実行します', 'フォロー中の作者', 'マイブックマーク',
                      '表示中を全部選ぶ', '選択を全部外す', '☆のみ', 'この回の対象', '自動監視', '☆を対象にする',
