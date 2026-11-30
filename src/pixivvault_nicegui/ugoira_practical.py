@@ -75,7 +75,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         saved=self.current(wid,output)
         spec=dict(version=2,**packet,output=output,predecessor=None if saved is None else saved['proof'])
         return UgoiraSelection(spec,saved)
-    def enqueue_selection(self,selection,operation_id):
+    def enqueue_selection(self,selection,operation_id,*,reuse_saved=False):
         if type(selection) is not UgoiraSelection: raise ManagedUgoiraError()
         if type(operation_id) is not str or not 1<=len(operation_id)<=128 or any(ord(c)<32 for c in operation_id): raise ManagedUgoiraError()
         spec=deepcopy(selection.spec)
@@ -88,6 +88,13 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                     if job.target_id!=key: raise ManagedUgoiraError()
                     return job
             current=self.current(spec['work_id'],spec['output'])
+            if reuse_saved and current is not None:
+                previous = current['spec']
+                if previous['author_id'] != spec['author_id']:
+                    raise ManagedUgoiraError()
+                if all(previous.get(key) == spec.get(key)
+                       for key in (previous.keys() | spec.keys()) - {'predecessor'}):
+                    return self.jobs.retained_job(current['job_id'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
             for job in self.jobs.snapshot():
                 other=self._spec(job.target_id)

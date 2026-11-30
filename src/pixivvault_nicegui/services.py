@@ -2213,7 +2213,7 @@ class ApplicationServices:
             from .legacy_retry_errors import DownloadQueueCapacityReached
             raise DownloadQueueCapacityReached('download queue capacity reached')
 
-    def enqueue_ugoira_selection(self, selection, operation_id):
+    def enqueue_ugoira_selection(self, selection, operation_id, *, reuse_saved=False):
         if self.closing or self.ugoira is None:
             raise RuntimeError('ugoira download unavailable')
         from .managed_ugoira import _json
@@ -2221,7 +2221,7 @@ class ApplicationServices:
         with self._media_admission_lock:
             self._assert_media_capacity(self.ugoira.jobs, operation_id,
                 'ugoira-'+selection.spec['output'], digest(_json(selection.spec)))
-            return self.ugoira.enqueue_selection(selection, operation_id)
+            return self.ugoira.enqueue_selection(selection, operation_id, reuse_saved=reuse_saved)
 
     def preferred_ranking_tags_base(self):
         if self.discovery is not None:
@@ -2445,14 +2445,17 @@ class ApplicationServices:
             else:
                 self._author_owned_pins.pop(token, None)
 
-    async def lookup_managed_work_id(self, work_id: str, *, owner: str, publish=True):
+    async def lookup_managed_work_id(self, work_id: str, *, owner: str, publish=True,
+                                     include_ugoira=False):
         """Verify an explicit artwork ID off the UI thread, then cache a DTO.
 
         A lookup does not enqueue a job, fetch images or change a bookmark.
         A bounded cache only authorizes the later explicit Save button; the
         accepted job pins its own immutable metadata in managed intent storage.
+        Legacy failure lookup can classify ugoira without publishing it as a
+        candidate for the static download queue.
         """
-        from .pixiv_read_client import _identifier, InvalidPayload
+        from .pixiv_read_client import _identifier, InvalidPayload, LivePixivReadClient
         token = self._direct_owner(owner)
         if type(work_id) is not str:
             raise ValueError("invalid work ID")
@@ -2462,6 +2465,7 @@ class ApplicationServices:
             raise ValueError("invalid work ID") from None
         if self.closing or self.managed_downloads is None or self.live_client is None:
             raise RuntimeError("managed downloads unavailable")
+        include_ugoira = include_ugoira and not publish
 
         def fetch():
             require = getattr(self.live_client, "require_identity", None)
@@ -2469,14 +2473,17 @@ class ApplicationServices:
                 require()
             else:
                 self.live_client.verify_identity()
-            return self.live_client.get_artwork_download_record(wid)
+            options = ({'include_ugoira': True} if include_ugoira and
+                       isinstance(self.live_client, LivePixivReadClient) else {})
+            return self.live_client.get_artwork_download_record(wid, **options)
 
         record = await asyncio.to_thread(fetch)
         if self.closing or self.managed_downloads is None:
             raise RuntimeError("managed downloads unavailable")
         from .bookmark_remote_adapter import RemoteBookmark
         if (not isinstance(record, RemoteBookmark) or record.work_id != wid
-                or record.kind != "illustration" or record.illustration_type not in (0, 1)
+                or record.kind != "illustration"
+                or record.illustration_type not in ((0, 1, 2) if include_ugoira else (0, 1))
                 or record.page_count_known is not True):
             raise ValueError("artwork cannot be saved")
         if publish:
@@ -3175,22 +3182,30 @@ class ApplicationServices:
 
     @staticmethod
     def _supported_failed_original(failure) -> bool:
-        """Original Flet work kinds with immutable, bounded identity fields."""
+        """Flet chooses the route by work ID and whether the row is a novel."""
         from .failed_records_state import FailureRecord
-        return (isinstance(failure, FailureRecord)
-                and failure.work_type in ('illust', 'manga', 'novel')
-                and type(failure.work_id) is str and re.fullmatch(r'[1-9][0-9]{0,19}', failure.work_id) is not None
-                and type(failure.user_id) is str and re.fullmatch(r'[1-9][0-9]{0,19}', failure.user_id) is not None)
+        from .managed_download_requests import ID
+        return isinstance(failure, FailureRecord) and ID.fullmatch(failure.work_id) is not None
+
+    @staticmethod
+    def _legacy_retry_author_pin(failure):
+        from .managed_download_requests import ID
+        return failure.user_id if ID.fullmatch(failure.user_id) else None
+
+    def _legacy_retry_author_matches(self, failure, author_id):
+        from .managed_download_requests import ID
+        pin = self._legacy_retry_author_pin(failure)
+        return type(author_id) is str and ID.fullmatch(author_id) is not None and pin in (None, author_id)
 
     def supports_legacy_failed_retry(self, failure):
         return (self._supported_failed_original(failure)
                 and (failure.work_type != 'novel' or self.novel_jobs is not None))
 
-    def _legacy_novel_retry_intent(self, failure):
+    def _legacy_novel_retry_intent(self, failure, *, author_id=None):
         from .managed_novel_jobs import NovelJobIntent
         output = (self.preferences.snapshot().get_setting('novel_save_format', 'epub').upper()
                   if self.preferences is not None else 'EPUB')
-        return NovelJobIntent(failure.work_id, failure.user_id, output)
+        return NovelJobIntent(failure.work_id, failure.user_id if author_id is None else author_id, output)
 
     def _assert_legacy_retry_row(self, failure):
         """Re-read the immutable source on worker thread before acceptance."""
@@ -3211,17 +3226,26 @@ class ApplicationServices:
         self._direct_owner(owner)
         return LegacyRetryBatch.prepare(self, rows, owner, is_current=is_current)
 
-    async def wait_legacy_retry_capacity(self, failure, *, is_current, deadline=None):
+    async def wait_legacy_retry_capacity(self, failure, *, is_current, deadline=None, candidate=None):
         """Wait before the metadata GET; never bypass the atomic 50-job gate."""
         from .legacy_retry_batch import RETRY_CAPACITY_WAIT_SECONDS
         from .legacy_retry_errors import LegacyRetryCancelled, DownloadQueueCapacityReached
+        from .managed_ugoira import _json
+        from .ugoira_practical import UgoiraSelection, digest
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + RETRY_CAPACITY_WAIT_SECONDS
+        kind, target = 'pixiv-illust', failure.work_id
+        if failure.work_type == 'novel':
+            intent = candidate
+            if intent is None and self._legacy_retry_author_pin(failure) is not None:
+                intent = self._legacy_novel_retry_intent(failure)
+            kind, target = 'novel-export', None if intent is None else intent.target
+        elif isinstance(candidate, UgoiraSelection):
+            kind, target = 'ugoira-'+candidate.spec['output'], digest(_json(candidate.spec))
         while True:
             if (not is_current() or not self.legacy_failed_retry_available
                     or getattr(self.jobs, 'faulted', False)):
                 raise LegacyRetryCancelled('legacy retry cancelled or unavailable')
-            kind, target = ('novel-export', self._legacy_novel_retry_intent(failure).target) if failure.work_type == 'novel' else ('pixiv-illust', failure.work_id)
             if self._media_capacity_available(kind, target):
                 return
             if asyncio.get_running_loop().time() >= deadline:
@@ -3237,24 +3261,41 @@ class ApplicationServices:
         """No mutation: verify source row and remote work ID off the UI loop."""
         self._direct_owner(owner)
         await asyncio.to_thread(self._assert_legacy_retry_row, failure)
-        if failure.work_type == 'novel':
-            # The immutable failed row supplies the author pin. Verification
-            # happens in the normal novel worker, after STOP/dispatch admission.
-            # In particular, do not fetch a body before checking old pending.
-            return self._legacy_novel_retry_intent(failure)
         from .legacy_retry_errors import LegacyRetryRowUnavailable
+        from .request_policy import request_scope
+        if failure.work_type == 'novel':
+            author_id = self._legacy_retry_author_pin(failure)
+            if author_id is None:
+                # Find the missing pin on the same novel route Flet uses.
+                # The worker still verifies the pin before any publication.
+                def resolve():
+                    self.live_client.require_identity()
+                    return self.live_client.resolve_novel_author(failure.work_id)
+                with request_scope(allow_retry=False):
+                    author_id = await asyncio.to_thread(resolve)
+                if not self._legacy_retry_author_matches(failure, author_id):
+                    raise LegacyRetryRowUnavailable('legacy novel author unavailable')
+            return self._legacy_novel_retry_intent(failure, author_id=author_id)
         from .pixiv_read_client import ArtworkUnavailable
         try:
-            record = await self.lookup_managed_work_id(failure.work_id, owner=owner, publish=False)
+            record = await self.lookup_managed_work_id(
+                failure.work_id, owner=owner, publish=False, include_ugoira=True)
         except ArtworkUnavailable:
             raise LegacyRetryRowUnavailable('artwork cannot be saved') from None
         except ValueError as error:
             if str(error) == 'artwork cannot be saved':
                 raise LegacyRetryRowUnavailable('artwork cannot be saved') from None
             raise
-        if (not self._supported_failed_original(failure) or record.author_id != failure.user_id
-                or record.illustration_type != (1 if failure.work_type == 'manga' else 0)):
+        if not self._legacy_retry_author_matches(failure, record.author_id):
             raise LegacyRetryRowUnavailable('legacy failure artwork identity changed')
+        if record.illustration_type == 2:
+            if self.ugoira is None:
+                raise LegacyRetryRowUnavailable('ugoira download unavailable')
+            output = (self.preferences.snapshot().get_setting('ugoira_save_format', 'gif')
+                      if self.preferences is not None else 'gif')
+            with request_scope(allow_retry=False):
+                return await asyncio.to_thread(self.ugoira.preview, record.work_id, record.author_id,
+                                               'frames' if output == 'folder' else output)
         return record
 
     def enqueue_legacy_failed_original(self, failure, record, operation_id, *, owner):
@@ -3271,7 +3312,7 @@ class ApplicationServices:
         if failure.work_type == 'novel':
             from .managed_novel_jobs import NovelJobIntent
             if (type(record) is not NovelJobIntent or record.work_id != failure.work_id
-                    or record.author_id != failure.user_id or record.chapter_ids
+                    or not self._legacy_retry_author_matches(failure, record.author_id) or record.chapter_ids
                     or record.expected_relative_receipt is not None
                     or record.expected_receipt_sha256 is not None
                     or record.expected_source_sha256 is not None):
@@ -3281,9 +3322,15 @@ class ApplicationServices:
                 self._assert_media_capacity(self.novel_jobs.jobs, operation_id,
                                             'novel-export', record.target)
                 return self.novel_jobs.enqueue_failed_retry(record, operation_id)
+        from .ugoira_practical import UgoiraSelection
+        if type(record) is UgoiraSelection:
+            if (record.spec['work_id'] != failure.work_id or
+                    not self._legacy_retry_author_matches(failure, record.spec['author_id'])):
+                raise LegacyRetryRowUnavailable('legacy failure ugoira identity changed')
+            return self.enqueue_ugoira_selection(record, operation_id, reuse_saved=True)
         if (not isinstance(record, RemoteBookmark) or record.remote_id != failure.work_id
-                or record.author_id != failure.user_id
-                or record.illustration_type != (1 if failure.work_type == 'manga' else 0)):
+                or not self._legacy_retry_author_matches(failure, record.author_id)
+                or record.illustration_type not in (0, 1)):
             raise LegacyRetryRowUnavailable('legacy failure artwork identity changed')
         # Author-batch pins protect UI preview selections until accepted. A
         # legacy failed-list retry, however, has no multi-item preview: its

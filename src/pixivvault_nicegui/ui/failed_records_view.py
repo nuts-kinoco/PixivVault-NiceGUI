@@ -388,11 +388,9 @@ class FailedRecordsView:
 
     def _retry_exclusion_reason(self, item) -> str:
         # Display only: the service predicate still decides whether a row can be retried.
-        if item.work_type not in ('illust', 'manga', 'novel'):
-            return '対応していない作品種別です'
         if type(item.work_id) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', item.work_id) is None:
             return '作品 ID が有効な数字ではありません'
-        if type(item.user_id) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', item.user_id) is None:
+        if type(item.user_id) is not str:
             return 'ユーザー ID が有効な数字ではありません'
         if item.work_type == 'novel' and getattr(self.services, 'novel_jobs', None) is None:
             return '小説の保存先が設定されていません'
@@ -626,7 +624,8 @@ class FailedRecordsView:
                                 self.retry_notice.set_text(
                                     f'管理キューの空きを待っています · 受理 {accepted}/{total} 件')
                             await asyncio.sleep(0.2)
-                            await wait_capacity(row, is_current=current, deadline=capacity_deadline)
+                            await wait_capacity(row, is_current=current, deadline=capacity_deadline,
+                                                candidate=candidate)
                     self._retry_ops[key] = (operation, accepted_job.job_id)
                     self._retry_results[accepted_job.job_id] = accepted_job
                     accepted += 1
