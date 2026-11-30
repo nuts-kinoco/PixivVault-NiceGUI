@@ -19,14 +19,19 @@ THUMB = 'https://i.pximg.net/synthetic/thumb.jpg'
 
 
 @pytest.mark.asyncio
-async def test_decoded_view_is_recorded_once_per_open():
+@pytest.mark.parametrize('fail_first', [False, True])
+async def test_decoded_view_is_recorded_once_per_open(fail_first):
     from nicegui import Client, ui
     from pixivvault_nicegui.ui.recommendation_viewer import RecommendationViewer
     from pixivvault_nicegui.recommendation_media import RecommendationSelection
 
+    attempts = []
     calls = []
 
     async def record(work_id, *, artwork):
+        attempts.append(work_id)
+        if fail_first and len(attempts) == 1:
+            raise OSError('synthetic write failure')
         calls.append(work_id)
 
     client = Client(ui.page('/_test_history_decoded'))
@@ -52,11 +57,15 @@ async def test_decoded_view_is_recorded_once_per_open():
             decode()
             viewer.move_page(1)
             decode()
+            for _ in range(3):
+                await asyncio.sleep(0)
+            assert calls == [WORK]
             viewer.move_work(1)
             await asyncio.sleep(0)
             decode()
             await asyncio.sleep(0)
             assert calls == [WORK, AUTHOR]
+            assert attempts == ([WORK, WORK, AUTHOR] if fail_first else calls)
             viewer.close()
     finally:
         client.delete()

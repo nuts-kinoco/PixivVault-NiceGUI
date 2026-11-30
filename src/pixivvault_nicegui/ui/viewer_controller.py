@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from logging import getLogger
 
 from ..image_events import source_matches
 from ..services import ApplicationServices
@@ -31,7 +32,7 @@ class ViewerController:
         # A state generation alone can be reused and accept a stale browser load event.
         self._request_serial = 0
         self._open_serial = 0
-        self._recorded_open_serial = None
+        self._history_attempted_serial = None
         self.detail_open = False
         self._viewer_host = host
         self._folder_request = self._folder_target = None
@@ -422,9 +423,9 @@ class ViewerController:
                 self.dialog.open()
 
     def _record_displayed_work(self):
-        if self._recorded_open_serial == self._open_serial:
+        serial = self._open_serial
+        if self._history_attempted_serial == serial:
             return
-        self._recorded_open_serial = self._open_serial
         art = self._viewer_state.selected_artwork
         storage = (getattr(self, '_history_storage', None)
                    or getattr(self.services, 'discovery', None)
@@ -433,17 +434,27 @@ class ViewerController:
         if write is None or getattr(self.services, 'closing', False):
             return
 
+        def still_displayed():
+            return (serial == self._open_serial and self._viewer_active
+                    and self._viewer_state.viewer_open
+                    and not getattr(self.services, 'closing', False))
+
         async def record():
-            try:
-                await write(art.work_id, artwork=art)
-            except Exception as error:
-                from logging import getLogger
-                getLogger(__name__).warning('Viewing history write failed (%s)', type(error).__name__)
+            for attempt in range(2):
+                if attempt and not still_displayed():
+                    return
+                try:
+                    await write(art.work_id, artwork=art)
+                except Exception as error:
+                    getLogger(__name__).warning('Viewing history write failed (%s)', type(error).__name__)
+                else:
+                    return
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        self._history_attempted_serial = serial
         loop.create_task(record())
 
     def _image_loaded(self, event) -> None:
