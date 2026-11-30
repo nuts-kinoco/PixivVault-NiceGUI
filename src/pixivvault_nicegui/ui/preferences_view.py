@@ -760,7 +760,7 @@ class PreferencesView:
             if self.native_profile is None:
                 self.close_dialog()
             else:
-                self.finish_from_ui()
+                return self.finish_from_ui()
 
     def _refresh_similarity_status(self):
         from .similar_view import SimilarView
