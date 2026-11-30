@@ -771,6 +771,7 @@ class RecommendView:
         self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
+        has_hidden = bool(data['hidden_works'] or data['hidden_authors'])
         with self.body:
             if not data['writable']:ui.label('おすすめの登録設定は閲覧のみです。専用設定の保存先が未指定です。').classes('pv-subtitle')
             elif not data.get('can_acquire'):ui.label('取得元が未接続です。保存済み結果と登録設定を操作できます。').classes('pv-subtitle')
@@ -782,18 +783,20 @@ class RecommendView:
                     if self._on_navigate_to_learning is not None:
                         ui.button('学習タブへ',on_click=lambda e=None:self._on_navigate_to_learning()).props(
                             'outline data-testid=recommend-go-learning')
-                self._record_visual(visual,slate,stamp)
-                return
-            any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
-            for kind in data['order']:
-                populated = self._shelf_populated(data, kind)
-                host = self.body if populated or kind in data['collapsed'] or not any_populated else self.empty_shelves
-                with host:
-                    self._shelf_boxes[kind] = ui.column().classes('pv-recommend-shelf w-full').props(
-                        f'data-testid=recommend-section-{kind}')
-                self._render_shelf(kind, slots)
+                if not has_hidden:
+                    self._record_visual(visual,slate,stamp)
+                    return
+            else:
+                any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
+                for kind in data['order']:
+                    populated = self._shelf_populated(data, kind)
+                    host = self.body if populated or kind in data['collapsed'] or not any_populated else self.empty_shelves
+                    with host:
+                        self._shelf_boxes[kind] = ui.column().classes('pv-recommend-shelf w-full').props(
+                            f'data-testid=recommend-section-{kind}')
+                    self._render_shelf(kind, slots)
             with ui.expansion('出さない一覧').classes('w-full'):
-                if not data['hidden_works'] and not data['hidden_authors']:
+                if not has_hidden:
                     ui.label('出さない登録された作品・作者はありません。').classes('pv-subtitle')
                 for kind,targets in (('work',data['hidden_works']),('author',data['hidden_authors'])):
                     for target in targets:

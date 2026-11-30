@@ -112,6 +112,47 @@ async def test_hide_items_write_the_shared_hidden_data(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_combined_hidden_list_stays_available_when_all_recommendations_are_hidden(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = make(tmp_path)
+    client = Client(ui.page('/_x_ctx_rec_restore_all'))
+    try:
+        with client:
+            view = await open_view(services)
+
+            def panel():
+                expansion = next((node for node in view.body.descendants()
+                                  if isinstance(node, ui.expansion)
+                                  and node.props.get('label') == '出さない一覧'), None)
+                assert expansion is not None
+                return expansion
+
+            def empty():
+                return any(isinstance(node, ui.label) and node.text == '出さない登録された作品・作者はありません。'
+                           for node in panel().descendants())
+
+            def restore_buttons():
+                return [node for node in panel().descendants()
+                        if isinstance(node, ui.button) and node.text == '元に戻す']
+
+            assert empty()
+            await click(item(view, 'certain', '12', '出さない'))
+            await click(item(view, 'superlike', '11', 'この作者を出さない'))
+            assert not empty()
+            assert len(restore_buttons()) == 2
+            for key in ('hidden_works', 'hidden_authors'):
+                await click(restore_buttons()[0])
+                assert not services.recommendations.snapshot()[key]
+            assert empty()
+            assert item(view, 'certain', '12', '出さない')
+            assert item(view, 'superlike', '11', 'この作者を出さない')
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_hide_with_reason_item_opens_reason_dialog_without_hiding(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
