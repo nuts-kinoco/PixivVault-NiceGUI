@@ -51,10 +51,10 @@ def component(tmp_path):
 @pytest.mark.asyncio
 async def test_actual_revision_conflict_reports_reason_and_preserves_other_save(tmp_path):
     with component(tmp_path) as (view, source):
-        assert await view.zip_setting(False)
+        assert await view._settings_task
         source.configure_author_zip('91', False, expected_revision=0)
         view.zip_choice.set_value('on')
-        assert not await view.zip_setting(True)
+        assert not await view.save_zip_setting()
         assert '別の画面で変更' in view.setting_status.text
         assert '再読込' in view.setting_status.text
         assert '保存しました' not in view.setting_status.text
@@ -67,7 +67,7 @@ async def test_actual_revision_conflict_reports_reason_and_preserves_other_save(
 @pytest.mark.parametrize('failure,reason', [('readonly','データベースが読み取り専用'), ('locked','データベースが使用中'), ('permission','保存先ファイルにアクセスできません')])
 async def test_storage_failure_has_specific_reason(tmp_path, monkeypatch, failure, reason):
     with component(tmp_path) as (view, source):
-        assert await view.zip_setting(False)
+        assert await view._settings_task
         before = source.path.read_bytes()
         connect = sqlite3.connect
         blocker = connect(source.path)
@@ -80,7 +80,7 @@ async def test_storage_failure_has_specific_reason(tmp_path, monkeypatch, failur
             with monkeypatch.context() as patch:
                 patch.setattr(sqlite3, 'connect', failing_connection)
                 view.zip_choice.set_value('on')
-                assert not await view.zip_setting(True)
+                assert not await view.save_zip_setting()
         finally:
             blocker.close()
         assert '保存できません' in view.setting_status.text
@@ -96,8 +96,10 @@ async def test_storage_failure_has_specific_reason(tmp_path, monkeypatch, failur
 @pytest.mark.asyncio
 async def test_save_before_loading_explains_required_action(tmp_path):
     with component(tmp_path) as (view, source):
-        assert not await view.zip_setting(True)
-        assert '先にこの作者の設定を読み込んで' in view.setting_status.text
+        assert not view.zip_save.enabled
+        assert not await view.save_zip_setting()
+        assert '読込状態を確認' in view.setting_status.text
+        assert await view._settings_task
         assert source.author_target('91').revision == 0
         assert not view.busy
 
@@ -105,13 +107,15 @@ async def test_save_before_loading_explains_required_action(tmp_path):
 @pytest.mark.asyncio
 async def test_successful_save_and_reload_keep_product_revision_contract(tmp_path):
     with component(tmp_path) as (view, source):
-        assert await view.zip_setting(False)
+        assert await view._settings_task
         view.zip_choice.set_value('on')
-        assert await view.zip_setting(True)
+        assert await view.save_zip_setting()
         assert view.setting_status.text == 'ZIP設定を保存しました'
         assert view.zip_revision == ('91', 1)
         assert source.author_zip_setting('91') is True
-        assert await view.zip_setting(False)
+        view.set_active(False)
+        view.set_active(True)
+        assert await view._settings_task
         assert view.zip_choice.value == 'on' and not view.busy
 
 
@@ -119,11 +123,14 @@ async def test_successful_save_and_reload_keep_product_revision_contract(tmp_pat
 @pytest.mark.parametrize('saving', [False, True])
 async def test_unclassified_failure_is_not_success_and_does_not_expose_exception(tmp_path, monkeypatch, saving):
     with component(tmp_path) as (view, source):
-        assert await view.zip_setting(False)
         def failed(*args, **kwargs):
             raise RuntimeError('private-account-cookie-path')
         monkeypatch.setattr(source, 'configure_author_zip' if saving else 'author_zip_setting', failed)
-        assert not await view.zip_setting(saving)
+        if saving:
+            assert await view._settings_task
+            assert not await view.save_zip_setting()
+        else:
+            assert not await view._settings_task
         assert ('保存できませんでした' if saving else '読み込めませんでした') in view.setting_status.text
         assert 'private-account-cookie-path' not in view.setting_status.text
         assert source.author_target('91').revision == 0

@@ -21,6 +21,8 @@ class AuthorMediaView:
         self.operations={}
         self.selection_snapshot=None
         self.target_setting=None
+        self._settings_key=None
+        self._settings_task=None
         self._target_setting_edited=False
         self.shown=50
         preferences=getattr(self.services,'preferences',None)
@@ -41,17 +43,16 @@ class AuthorMediaView:
                 self.setting_author.on_value_change(self._setting_author_changed)
                 self.target_setting_choice=ui.select({'both':'両方','illust':'イラスト・うごイラ','novel':'小説'},value='both',label='この作者の媒体').props('dense outlined data-testid=author-media-setting-target')
                 self.target_setting_choice.on_value_change(lambda _e: setattr(self, '_target_setting_edited', True))
-                self.setting_load=ui.button('作者個別設定を読込').props('flat no-caps data-testid=author-media-setting-load')
                 self.setting_save=ui.button('この作者の対象を保存').props('flat no-caps data-testid=author-media-setting-save')
                 self.setting_clear=ui.button('作者個別設定を解除').props('flat no-caps data-testid=author-media-setting-clear')
             self.zip_revision=None
             with ui.row():
                 self.zip_choice=ui.select({'inherit':'ZIP: 全体設定に従う','on':'ZIP: この作者を有効','off':'ZIP: この作者を無効'},value='inherit').props('data-testid=author-zip-choice')
-                self.zip_load=ui.button('ZIP設定を読込').props('data-testid=author-zip-load')
                 self.zip_save=ui.button('ZIP設定を保存').props('data-testid=author-zip-save')
-                self.zip_load.set_enabled(getattr(self.services,'save_exports',None) is not None)
-                self.zip_save.set_enabled(getattr(self.services,'save_exports',None) is not None)
-            self.setting_status=ui.label('設定する作者を選んで読み込んでください。個別設定は次の差分確認に反映されます').classes('pv-subtitle').props('role=status data-testid=author-media-setting-status')
+            with ui.row().classes('items-center'):
+                self.setting_status=ui.label().classes('pv-subtitle').props('role=status data-testid=author-media-setting-status')
+                self.setting_retry=ui.button('再読込').props('flat no-caps data-testid=author-media-setting-retry')
+                self.setting_retry.set_visibility(False)
             self.status=ui.label().props('role=status data-testid=author-media-status')
             with ui.row().classes('w-full items-center'):
                 self.select_all=ui.button('差分の保存対象を全選択',color=None).props(
@@ -62,11 +63,10 @@ class AuthorMediaView:
             self.submit_button=ui.button('選択した全媒体をキューへ追加').props('flat no-caps data-testid=author-media-submit')
         for button, callback in (
                 (self.preview_button, self.preview),
-                (self.setting_load, self.load_setting),
+                (self.setting_retry, self._retry_settings),
                 (self.setting_save, lambda: self.save_setting(False)),
                 (self.setting_clear, lambda: self.save_setting(True)),
-                (self.zip_load, lambda: self.zip_setting(False)),
-                (self.zip_save, lambda: self.zip_setting(True)),
+                (self.zip_save, self.save_zip_setting),
                 (self.select_all, lambda: self._select_all(True)),
                 (self.select_none, lambda: self._select_all(False)),
                 (self.submit_button, self.submit)):
@@ -112,37 +112,75 @@ class AuthorMediaView:
         return next(iter(ids)) if len(ids)==1 else None
 
     def _setting_author_changed(self,event=None):
-        self.target_setting=None
-        self.zip_revision=None
-        if self._valid():
-            self.setting_status.set_text('設定する作者が変わりました。現在の個別設定を読み込んでください')
+        self.generation += 1
         self.render()
 
-    async def load_setting(self,event=None):
-        aid=self._setting_author()
-        source=getattr(self.services,'author_media',None)
-        if not self._valid() or self.busy or aid is None or source is None: return False
-        self.busy=True; generation=self.generation
-        self.render()
+    def _sync_author_settings(self):
+        aid = self._setting_author() if self._valid() else None
+        source = getattr(self.services, 'author_media', None)
+        key = (aid, getattr(self.parent, 'epoch', 0)) if aid is not None and source is not None else None
+        if key == self._settings_key:
+            return
+        self._settings_key = None
+        self._settings_task = None
+        self.target_setting=None
+        self.zip_revision=None
+        self.target_setting_choice.set_value('both')
+        self.zip_choice.set_value('inherit')
+        self.setting_retry.set_visibility(False)
+        self.setting_status.set_text('')
+        if key is None or self.busy:
+            return
         try:
-            setting=await asyncio.to_thread(source.author_target,aid)
-            if not self._valid() or generation!=self.generation or aid!=self._setting_author(): return False
-            self.target_setting=setting
-            self.target_setting_choice.set_value(setting.target_type or 'both')
-            self._target_setting_edited=False
-            self.zip_revision=None
-            self.setting_status.set_text('作者個別対象: '+(setting.target_type or '解除済み（both）'))
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._settings_key = key
+        self.setting_status.set_text('作者個別設定を読み込んでいます…')
+        self._settings_task = loop.create_task(self._load_settings(key, source))
+
+    def _retry_settings(self):
+        self._settings_key = None
+        self._sync_author_settings()
+        self._render_setting_controls()
+
+    def _settings_current(self, key):
+        return (self._valid() and key is not None and self._settings_key is key
+                and key == (self._setting_author(), getattr(self.parent, 'epoch', 0)))
+
+    async def _load_settings(self, key, source):
+        aid = key[0]
+        setting = None
+        try:
+            setting = await asyncio.to_thread(source.author_target, aid)
+            if not self._settings_current(key):
+                return False
+            if getattr(self.services, 'save_exports', None) is not None:
+                value = await asyncio.to_thread(source.author_zip_setting, aid)
+                if not self._settings_current(key):
+                    return False
+                self.zip_revision = (aid, setting.revision)
+                self.zip_choice.set_value('inherit' if value is None else 'on' if value else 'off')
+            self.setting_status.set_text('作者個別対象: 解除済み（両方）' if setting.target_type is None else '')
             return True
         except Exception:
-            if self._valid(): self.setting_status.set_text('個別設定を読み込めませんでした')
+            if self._settings_current(key):
+                self.setting_status.set_text('個別設定を読み込めませんでした' if setting is None
+                                             else 'ZIP設定を読み込めませんでした')
+                self.setting_retry.set_visibility(True)
             return False
         finally:
-            self.busy=False
-            if not self.closed:self.render()
+            if self._settings_current(key):
+                if setting is not None:
+                    self.target_setting = setting
+                    self.target_setting_choice.set_value(setting.target_type or 'both')
+                    self._target_setting_edited = False
+                self._render_setting_controls()
 
     async def save_setting(self,clear=False):
         aid=self._setting_author(); setting=self.target_setting
-        if (not self._valid() or self.busy or setting is None or setting.author_id!=aid): return False
+        key = self._settings_key
+        if not self._settings_current(key) or self.busy or setting is None or setting.author_id!=aid: return False
         source=self.services.author_media
         # The original single-author UI used the preview target as its edit
         # control. Preserve that path while allowing an independent per-author
@@ -153,15 +191,20 @@ class AuthorMediaView:
         self.busy=True; self.render()
         try:
             updated=await _accepted_call(source.configure_author_target,aid,target,expected_revision=setting.revision)
-            if self._valid() and aid==self._setting_author():
+            if self._settings_current(key):
                 self.target_setting=updated
-                self.zip_revision=None
+                self.target_setting_choice.set_value(updated.target_type or 'both')
+                self._target_setting_edited=False
+                if self.zip_revision is not None:
+                    self.zip_revision = (aid, updated.revision)
                 self._changed()
                 self.setting_status.set_text('作者個別設定を解除しました（次の差分確認は両方）' if clear else '作者個別対象を保存しました（次の差分確認から適用）')
             return True
         except Exception:
-            self.target_setting=None
-            if self._valid(): self.setting_status.set_text('設定を保存できませんでした。別画面の更新を確認するため再読込してください')
+            if self._settings_current(key):
+                self.target_setting = self.zip_revision = None
+                self.setting_retry.set_visibility(True)
+                self.setting_status.set_text('設定を保存できませんでした。別画面の更新を確認するため再読込してください')
             return False
         finally:
             self.busy=False
@@ -241,6 +284,7 @@ class AuthorMediaView:
             only=next(iter(choices)) if len(choices)==1 else None
             if self.setting_author.value!=only:
                 self.setting_author.set_value(only)
+        self._sync_author_settings()
         self.setting_author.set_enabled(self._valid() and not self.busy and bool(choices))
         self.list.clear()
         labels={'new':'新規','updated':'更新','restored':'復帰','missing':'実物欠損','unknown':'判定保留','skipped':'保存済み'}
@@ -254,13 +298,7 @@ class AuthorMediaView:
                     ui.label(labels[c.difference.value]).classes('pv-counter')
             if len(self.rows)>self.shown:
                 ui.button('差分をもっと見る',on_click=lambda gen=self.generation:self._more(gen)).props('flat no-caps')
-        settings_ready=(self._valid() and not self.busy and self._setting_author() is not None
-                        and getattr(self.services,'author_media',None) is not None)
-        self.setting_load.set_enabled(settings_ready)
-        settings_loaded=settings_ready and self.target_setting is not None and self.target_setting.author_id==self._setting_author()
-        self.setting_save.set_enabled(settings_loaded)
-        self.setting_clear.set_enabled(settings_loaded)
-        self.target_setting_choice.set_enabled(settings_loaded)
+        self._render_setting_controls()
         self.preview_button.set_enabled(self._valid() and not self.busy)
         self.select_all.set_enabled(self._valid() and not self.busy
             and self.selection_snapshot==self._snapshot() and any(c.eligible for c in self.rows))
@@ -270,6 +308,16 @@ class AuthorMediaView:
                                       and self.selection_snapshot==self._snapshot())
         for control in (self.target,self.novel_format,self.ugoira_format):
             control.set_enabled(self._valid() and not self.busy)
+
+    def _render_setting_controls(self):
+        current = self._settings_current(self._settings_key) and not self.busy
+        target_loaded = current and self.target_setting is not None
+        zip_loaded = current and self.zip_revision is not None
+        for control in (self.setting_save, self.setting_clear, self.target_setting_choice):
+            control.set_enabled(target_loaded)
+        for control in (self.zip_save, self.zip_choice):
+            control.set_enabled(zip_loaded)
+        self.setting_retry.set_enabled(current)
 
     async def submit(self,event=None):
         if (not self._valid() or self.busy or not self.selected
@@ -323,31 +371,31 @@ class AuthorMediaView:
         self.closed=True; self.active=False; self.generation+=1
 
 
-    async def zip_setting(self,save):
+    async def save_zip_setting(self):
         aid=self._setting_author()
-        if not self._valid() or self.busy or aid is None or self.services.save_exports is None:return False
+        key = self._settings_key
+        if not self._settings_current(key) or self.busy or self.services.save_exports is None:return False
         source=self.services.author_media
-        self.busy=True;generation=self.generation
+        if self.zip_revision is None or self.zip_revision[0] != aid:
+            self.setting_status.set_text('ZIP設定を保存できません。作者個別設定の読込状態を確認してください。')
+            return False
+        self.busy=True
+        self.render()
         try:
-            if save:
-                if self.zip_revision is None or self.zip_revision[0]!=aid:
-                    self.setting_status.set_text('ZIP設定を保存できません。先にこの作者の設定を読み込んでください。')
-                    return False
-                value={'inherit':None,'on':True,'off':False}[self.zip_choice.value]
-                revision=await asyncio.to_thread(source.configure_author_zip,aid,value,expected_revision=self.zip_revision[1])
-            else:
-                setting=await asyncio.to_thread(source.author_target,aid)
-                value=await asyncio.to_thread(source.author_zip_setting,aid)
-                revision=setting.revision
-            if self._valid() and self.generation==generation:
+            value={'inherit':None,'on':True,'off':False}[self.zip_choice.value]
+            revision=await asyncio.to_thread(source.configure_author_zip,aid,value,expected_revision=self.zip_revision[1])
+            if self._settings_current(key):
                 self.zip_revision=(aid,revision)
-                self.zip_choice.set_value('inherit' if value is None else 'on' if value else 'off')
-                if save:self._changed()
-                self.setting_status.set_text('ZIP設定を保存しました' if save else 'ZIP設定を読み込みました')
+                self.target_setting = replace(self.target_setting, revision=revision)
+                self._changed()
+                self.setting_status.set_text('ZIP設定を保存しました')
             return True
         except Exception as error:
-            action='保存できません' if save else '読み込めません'
+            action='保存できません'
             if isinstance(error,AuthorZipSettingChanged):
+                if self._settings_current(key):
+                    self.target_setting = self.zip_revision = None
+                    self.setting_retry.set_visibility(True)
                 reason='別の画面で変更されています。再読込してから保存してください。'
             elif isinstance(error,sqlite3.Error):
                 code=getattr(error,'sqlite_errorcode',0) & 0xff
@@ -360,9 +408,9 @@ class AuthorMediaView:
             elif isinstance(error,OSError):
                 reason='保存先ファイルにアクセスできません。保存先の状態を確認してください。'
             else:
-                reason='再読込してください。'
+                reason='もう一度お試しください。'
                 action+='でした'
-            if self._valid():self.setting_status.set_text('ZIP設定を'+action+'。'+reason)
+            if self._settings_current(key):self.setting_status.set_text('ZIP設定を'+action+'。'+reason)
             return False
         finally:
             self.busy=False

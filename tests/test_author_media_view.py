@@ -32,6 +32,45 @@ async def test_all_media_preview_needs_explicit_queue_and_preserves_namespaces()
 
 
 @pytest.mark.asyncio
+async def test_selecting_an_author_loads_both_settings_and_discards_a_late_read():
+    from pixivvault_nicegui.author_media import AuthorTargetSetting
+
+    p, _ = parent()
+    p.author_targets += (AuthorTarget('92', 'Another author', 'follow'),)
+    entered, release = Event(), Event()
+
+    def read(aid):
+        if aid == '91':
+            entered.set()
+            assert release.wait(5)
+        return AuthorTargetSetting(aid, 'novel' if aid == '91' else 'illust', 2)
+
+    p.services.author_media = SimpleNamespace(author_target=read, author_zip_setting=lambda aid: aid == '91')
+    p.services.save_exports = object()
+    client = Client(ui.page('/_author_media_auto_settings'))
+    try:
+        with client:
+            view = AuthorMediaView(p)
+            assert not view.setting_save.enabled and not view.zip_save.enabled
+            view.setting_author.set_value('91')
+            assert await asyncio.to_thread(entered.wait, 5)
+            first = view._settings_task
+            view.setting_author.set_value('92')
+            assert await view._settings_task
+            release.set()
+            assert not await first
+            assert view.target_setting.author_id == '92'
+            assert view.target_setting_choice.value == 'illust'
+            assert view.zip_choice.value == 'off'
+            assert view.setting_save.enabled and view.zip_save.enabled
+            ids = {element.props.get('data-testid') for element in client.elements.values()}
+            assert not {'author-media-setting-load', 'author-zip-load'} & ids
+    finally:
+        release.set()
+        client.delete()
+
+
+@pytest.mark.asyncio
 async def test_author_change_rejects_old_preview_and_duplicate_click():
     p,accepted=parent(); client=Client(ui.page('/_author_media_stale'))
     try:
@@ -180,7 +219,7 @@ async def test_author_override_ui_requires_load_and_cas_before_save_clear():
         with client:
             view=AuthorMediaView(p)
             assert not await view.save_setting()
-            assert await view.load_setting()
+            assert await view._settings_task
             view.target.set_value('novel')
             assert await view.save_setting() and current.target_type=='novel'
             assert await view.save_setting(True) and current.target_type is None
