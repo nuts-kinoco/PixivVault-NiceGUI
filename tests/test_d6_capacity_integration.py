@@ -63,7 +63,7 @@ async def test_search_reloads_concurrent_capacity_write_after_auto_measurement(l
             view._legacy_restore_needed = False
             view._schedule_unmeasured_capacity()
         worker = view._legacy_auto_task
-        initial_enabled = view.legacy_capacity_button.enabled
+        initial_enabled = view.capacity_button.enabled
         assert await asyncio.to_thread(started.wait, 5)
         # No progress or disk result has been published when search invalidates
         # the worker. A separate screen can commit during the search debounce.
@@ -73,8 +73,8 @@ async def test_search_reloads_concurrent_capacity_write_after_auto_measurement(l
         [(notice, show_progress)] = notifications
         show_progress()
         assert view.legacy_auto_capacity_status.text == ''
-        after_search_enabled = view.legacy_capacity_button.enabled
-        await view.measure_legacy_capacity()
+        after_search_enabled = view.capacity_button.enabled
+        await view.measure_capacity()
         assert scans == [author_id]
         assert not initial_enabled
         assert not after_search_enabled
@@ -88,13 +88,13 @@ async def test_search_reloads_concurrent_capacity_write_after_auto_measurement(l
                 await asyncio.sleep(.01)
         assert view.author_cards[author_id]['capacity'] == '2.0 KiB'
         assert scans == [author_id]
-        assert view.legacy_capacity_button.enabled
+        assert view.capacity_button.enabled
 
         with client:
             view.search('D6 capacity')
         assert view._search_capacity_delay is not None
-        assert view.legacy_capacity_button.enabled
-        await view.measure_legacy_capacity()
+        assert view.capacity_button.enabled
+        await view.measure_capacity()
         assert service.cached(author_id) == (2, 1024)
         assert view.author_cards[author_id]['capacity'] == '1.0 KiB'
         assert scans == [author_id, author_id]

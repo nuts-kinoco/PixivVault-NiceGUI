@@ -89,6 +89,7 @@ class RankingView(RankingCardMenus):
         self.active=False;self.closed=False;self.busy=False;self.epoch=0;self._open_generation=0;self.page=None;self.pin=None
         self._condition_task=None;self._condition_pending=False;self._syncing_controls=False
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
+        self._ranking_date = None
         self._image_records = {}
         self._image_reader = None
         self.client=ui.context.client
@@ -102,8 +103,6 @@ class RankingView(RankingCardMenus):
                     'outlined dense data-testid=ranking-content').style('min-width:165px')
                 self.date_button=ui.button('今日…',icon='calendar_month',on_click=self.open_calendar).props(
                     'flat no-caps data-testid=ranking-date-calendar aria-label=ランキングの日付を選ぶ… aria-haspopup=dialog').classes('pv-hit28')
-                self.date=ui.input('日付 YYYYMMDD（空欄は今日）').props(
-                    'outlined dense data-testid=ranking-date').style('min-width:270px')
                 self.r18=ui.switch('R-18',value=False).props('data-testid=ranking-r18').classes('pv-filter-switch pv-focus-ring')
                 self.ai=ui.switch('AIを除外',value=False).props('data-testid=ranking-exclude-ai').classes('pv-filter-switch pv-focus-ring')
                 self.tag=ui.input('タグ検索').props('outlined dense data-testid=ranking-tag')
@@ -123,7 +122,7 @@ class RankingView(RankingCardMenus):
             self.gallery.toolbar.delete()
             # Initial no-request state is not a successful empty response.
             self.gallery.empty.set_text('ランキングは未取得です。条件を選び「取得・更新」を押してください。')
-        for control in (self.mode,self.content,self.date,self.r18,self.ai):
+        for control in (self.mode,self.content,self.r18,self.ai):
             control.on_value_change(lambda _:self.changed(refresh=True))
         # Original tag entry is a submit operation, unlike selecting a date,
         # category or checkbox. Do not send a request for every typed letter.
@@ -190,19 +189,8 @@ class RankingView(RankingCardMenus):
                 continue
             self._condition_pending=False
             await self.load()
-    def _selected_date(self):
-        value=str(self.date.value or '').strip()
-        if not value:return None
-        if len(value)!=8 or not value.isascii() or not value.isdecimal():
-            raise ValueError('invalid ranking date')
-        selected=datetime.strptime(value,'%Y%m%d').date()
-        if not calendar_date(2007,1,1)<=selected<=calendar_date.today():
-            raise ValueError('ranking date outside original calendar range')
-        return selected
     def _sync_date_button(self):
-        try:selected=self._selected_date()
-        except ValueError:
-            self.date_button.set_text('日付を確認…');return
+        selected = self._ranking_date
         self.date_button.set_text(f'{selected.isoformat()}…' if selected else '今日…')
     def _close_calendar(self):
         dialog=self.calendar_dialog
@@ -218,8 +206,7 @@ class RankingView(RankingCardMenus):
         if self.closed or not self.active:return
         self._close_calendar()
         token=(self.epoch,uuid4().hex);self._calendar_token=token
-        try:initial=self._selected_date()
-        except ValueError:initial=None
+        initial = self._ranking_date
         today=calendar_date.today()
         with self.root:
             dialog=managed_dialog(focus_after_update=True).props(
@@ -235,36 +222,74 @@ class RankingView(RankingCardMenus):
             picker.props['default-year-month']=(initial or today).strftime('%Y/%m')
             picker.props[':options']=("value => {const day=String(value).replaceAll('/', '-');"
                 f"return day>='2007-01-01' && day<='{today.isoformat()}';}}")
+            with ui.row().classes('items-start w-full'):
+                manual = ui.input('日付 YYYYMMDD（空欄は今日）',
+                                  value=initial.strftime('%Y%m%d') if initial else '').props(
+                    'outlined dense inputmode=numeric data-testid=ranking-date').classes('w-full')
             with ui.row():
+                ui.button('適用', on_click=lambda: self._submit_calendar_text(token, manual)).props(
+                    'flat data-testid=ranking-date-apply').classes('pv-hit28')
                 ui.button('今日',on_click=lambda _e,t=token:self._calendar_pick(t,
                     {'epoch':t[0],'nonce':t[1],'value':None})).props('flat data-testid=ranking-date-today')
                 ui.button('キャンセル',on_click=lambda _e,t=token:self._dismiss_calendar(t)).props(
                     'flat data-autofocus data-testid=ranking-date-cancel').classes('pv-hit28')
+        manual.on('keydown.enter', lambda: self._submit_calendar_text(token, manual))
         pinned=json.dumps(dict(epoch=token[0],nonce=token[1]),separators=(',',':'))
         picker.on('update:model-value',lambda event,t=token:self._calendar_pick(t,event.args),
             js_handler=f'value => {{const opened={pinned};emit({{...opened,value}});}}')
         dialog.on('hide',lambda _e,t=token:self._dismiss_calendar(t))
         dialog.open()
-    def _calendar_pick(self,token,args):
-        if (self.closed or not self.active or token!=self._calendar_token or token[0]!=self.epoch
-                or not isinstance(args,dict) or args.get('epoch')!=token[0]
-                or args.get('nonce')!=token[1] or self.calendar_dialog is None
-                or self.calendar_dialog.is_deleted or not self.calendar_dialog.value):return
-        value=args.get('value')
-        if value is None:raw=''
-        else:
-            if type(value) is not str or len(value)!=10:return
-            try:selected=calendar_date.fromisoformat(value)
-            except ValueError:return
-            if selected.isoformat()!=value or not calendar_date(2007,1,1)<=selected<=calendar_date.today():return
-            raw=selected.strftime('%Y%m%d')
+    def _calendar_is_current(self, token):
+        dialog = self.calendar_dialog
+        return (not self.closed and self.active and token == self._calendar_token
+                and dialog is not None and not dialog.is_deleted and dialog.value and token[0] == self.epoch)
+
+    @staticmethod
+    def _date_in_range(selected):
+        return calendar_date(2007, 1, 1) <= selected <= calendar_date.today()
+
+    def _submit_calendar_text(self, token, field):
+        if not self._calendar_is_current(token):
+            return
+        raw = str(field.value or '').strip()
+        selected = None
+        if raw:
+            try:
+                if len(raw) != 8 or not raw.isascii() or not raw.isdecimal():
+                    raise ValueError
+                selected = datetime.strptime(raw, '%Y%m%d').date()
+                if not self._date_in_range(selected):
+                    raise ValueError
+            except ValueError:
+                field.props('error error-message="2007年1月1日から今日までの日付を YYYYMMDD で入力してください。"')
+                return
+        self._apply_calendar_date(selected)
+
+    def _calendar_pick(self, token, args):
+        if (not self._calendar_is_current(token) or not isinstance(args, dict)
+                or args.get('epoch') != token[0] or args.get('nonce') != token[1] or 'value' not in args):
+            return
+        value = args['value']
+        selected = None
+        if value is not None:
+            if type(value) is not str or len(value) != 10:
+                return
+            try:
+                selected = calendar_date.fromisoformat(value)
+            except ValueError:
+                return
+            if selected.isoformat() != value or not self._date_in_range(selected):
+                return
+        self._apply_calendar_date(selected)
+
+    def _apply_calendar_date(self, selected):
+        self._ranking_date = selected
         self._close_calendar()
         focus_after_dialog(self.client, f'#{self.date_button.html_id}')
-        previous=self.date.value
-        self.date.set_value(raw)
-        if previous==raw:self.changed(refresh=True)
+        self.changed(refresh=True)
+
     def query(self):
-        selected=self._selected_date()
+        selected = self._ranking_date
         return RankingQuery(self.mode.value,self.content.value,selected.strftime('%Y%m%d') if selected else None,
                             bool(self.r18.value),bool(self.ai.value),str(self.tag.value or '').strip())
     def _result_matches_conditions(self):

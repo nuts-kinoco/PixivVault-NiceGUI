@@ -79,7 +79,7 @@
       "label": "ランキング", "steps": ["toolbar-toggle-ranking"],
       "note": "First open fetches the official ranking by design (元 on_tab_open).",
       "allowed_calls": ["require_identity", "get_ranking"],
-      "testids": ["ranking-view", "ranking-fetch", "ranking-mode", "ranking-date", "ranking-tag", "ranking-sort",
+      "testids": ["ranking-view", "ranking-fetch", "ranking-mode", "ranking-date-calendar", "ranking-tag", "ranking-sort",
                   "gallery-search"],
       "texts": ["作品種別", "取得・更新", "タグ検索"]
     },
@@ -87,13 +87,13 @@
       "label": "ライブラリ", "steps": ["toolbar-toggle-library"],
       "testids": ["library-view", "library-author-count", "library-search", "library-sort-last_backup",
                   "library-author-open"],
-      "texts": ["このPCに保存した作品", "synthetic author", "1 / 1 作者表示"],
+      "texts": ["synthetic author", "1 / 1 作者表示"],
       "absent_testids": ["library-subview-downloaded", "library-subview-bookmarks"]
     },
     "bookmarks": {
       "label": "マイブックマーク", "steps": ["toolbar-toggle-bookmarks"],
       "testids": ["bookmark-view", "bookmark-search", "bookmark-refresh", "bookmark-count", "bookmark-scroll"],
-      "texts": ["Pixivでブックマークした作品"]
+      "texts": ["マイブックマーク"]
     },
     "recommend": {
       "label": "おすすめ", "steps": ["toolbar-toggle-recommend"],

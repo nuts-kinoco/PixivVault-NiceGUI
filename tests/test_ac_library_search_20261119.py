@@ -82,6 +82,43 @@ async def test_scope_search_retry_and_stale_result(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_standalone_pixiv_search_submit_appears_only_for_unsent_text(monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    vault = FakeVault()
+    services = ApplicationServices(live_client=FakeSource())
+    services.external_vault = vault
+    client = Client(ui.page('/_declutter_pixiv_search'))
+    try:
+        with client:
+            view = LibraryView(services, navigation_view='downloaded')
+            try:
+                view.set_search_scope('pixiv')
+                assert not view.pixiv_submit.visible
+                view.search('first')
+                assert not vault.calls and view.pixiv_submit.visible
+                view.retry_pixiv_search()
+                assert not view.pixiv_submit.visible
+                await until(lambda: view.pixiv_query == 'first')
+                assert not view.pixiv_submit.visible
+                view.search('second')
+                assert len(vault.calls) == 1 and view.pixiv_submit.visible
+                vault.fail = True
+                view.retry_pixiv_search()
+                await until(lambda: view.pixiv_error)
+                assert view.pixiv_error_row.visible and not view.pixiv_submit.visible
+                vault.fail = False
+                view.retry_pixiv_search()
+                await until(lambda: view.pixiv_query == 'second')
+                assert not view.pixiv_submit.visible
+            finally:
+                view.close()
+    finally:
+        client.delete()
+        services.external_vault = None
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_search_merges_authors_filters_and_gate(monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     source, vault = FakeSource(), FakeVault()

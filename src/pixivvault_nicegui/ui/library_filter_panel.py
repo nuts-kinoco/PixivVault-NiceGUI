@@ -137,21 +137,23 @@ class LibraryFilterPanel:
                         "flat dense no-caps data-testid=library-filter-clear")
                 seats = (
                     ("sort", "01", "並び順", "ここには無い →", "一覧上部の並び替えボタンで指定します"),
-                    ("date", "02", "期間・日付", "利用可能", "投稿日の日付部分で絞り込みます"),
-                    ("bookmark", "03", "ブクマ数", "利用可能", "取得済みのブクマ数が下限以上の作品"),
-                    ("tags_include", "04", "タグ含む", "ここには無い →", "下の「タグ」欄で＋／−を切り替えます"),
-                    ("tags_exclude", "05", "タグ除く", "ここには無い →", "下の「タグ」欄で＋／−を切り替えます"),
-                    ("per_author", "06", "作者あたり上限", "仕様上不要", "1作者あたりの表示件数を絞る機能はありません"),
-                    ("exclude", "07", "除外", "利用可能", "AI判定が取得できた作品を除外します"),
-                    ("type_format", "08", "種別・形式", "仕様上不要", "原版には作品の種別で絞り込む機能がありません"),
+                    ("date", "02", "期間・日付", None, "開始日を指定すると、投稿日不明の作品は対象外。"),
+                    ("bookmark", "03", "ブクマ数", None, "下限を指定すると、ブクマ数不明の作品は対象外。"),
+                    ("tags_include", "04", "タグ含む", "下の「タグ」欄", None),
+                    ("tags_exclude", "05", "タグ除く", "下の「タグ」欄", None),
+                    ("per_author", "06", "作者あたり上限", "仕様上不要", None),
+                    ("exclude", "07", "除外", None, "AIと判定済みの作品だけ除外します。"),
+                    ("type_format", "08", "種別・形式", "仕様上不要", None),
                 )
                 self._sort_labels = None
                 for key, number, title, state, reason in seats:
                     with ui.column().classes("pv-library-filter-seat").style("flex:0 0 auto").props(
                             f"data-testid=library-filter-seat-{key}"):
                         ui.label(f"{number}  {title}").classes("pv-subtitle")
-                        badge = ui.label(state).classes("pv-library-filter-state")
-                        explanation = ui.label(reason).classes("pv-library-filter-reason")
+                        if state:
+                            badge = ui.label(state).classes("pv-library-filter-state")
+                        if reason:
+                            explanation = ui.label(reason).classes("pv-library-filter-reason")
                         if key == "sort":
                             self._sort_labels = badge, explanation
                         if key == "date":
@@ -192,7 +194,7 @@ class LibraryFilterPanel:
                 self.include_r18=_FilterCheckbox(self,'include_r18','R-18 を含める',value=True).props('data-testid=library-include-r18')
                 self.unread_only=_FilterCheckbox(self,'unread_only','未読のみ').props('data-testid=library-unread-only')
                 self.unfetched_only=_FilterCheckbox(self,'unfetched_only','未取得のみ（マイブックマーク）').props('data-testid=library-unfetched-only')
-                ui.label('情報が未取得の作品は、ブクマ数下限・開始日を指定すると対象外です。未読・R-18・AIは原版と同じ未知値の扱いです。').classes('pv-library-filter-reason')
+                ui.label('未読・R-18の判定が不明な作品は、該当の条件では除外しません。').classes('pv-library-filter-reason')
                 with ui.column().classes("pv-library-tag-controls w-full").props(
                         "data-testid=library-tag-controls"):
                     with ui.row().classes("items-center justify-between w-full"):

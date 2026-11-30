@@ -107,6 +107,12 @@ async def test_settings_common_actions_have_pale_icon_buttons(tmp_path):
                               ('preferences-export-db', 'archive')]:
                 assert controls[key].props.get('flat') is True
                 assert controls[key].props.get('icon') == icon
+            primary = controls['preferences-export-metadata']
+            assert primary.text == 'DBを書き出す'
+            assert not isinstance(primary.parent_slot.parent, ui.expansion)
+            images = controls['preferences-export-db'].parent_slot.parent
+            assert isinstance(images, ui.expansion) and not images.value
+            assert any('RESTORE_IMAGES.txt' in getattr(e, 'text', '') for e in images.descendants())
             view.close()
     finally:
         client.delete()

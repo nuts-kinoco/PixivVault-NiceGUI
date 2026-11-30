@@ -189,7 +189,6 @@ class PreferencesView:
         self.following_sync=following_sync
         self.export_busy=False
         self.export_message=''
-        self.export_includes_images=False
         self.export_button=None
         self.export_metadata_button=None
         self.export_status=None
@@ -243,7 +242,7 @@ class PreferencesView:
                     with settings_group('アカウント'):
                         self.native_profile.build(embedded=True)
                 if self.following_sync is not None:
-                    with settings_group('フォロー中リストの同期', collapsible=True, default_open=False, classes='pv-settings-follow'):
+                    with settings_group('フォロー中リストの同期', classes='pv-settings-follow'):
                         self.following_sync.build(embedded=True)
                 try:
                     self.snapshot = self.store.snapshot()
@@ -287,22 +286,21 @@ class PreferencesView:
                 self.build_automation()
         if self.native_profile is None or self.export_legacy is not None or self.export_metadata is not None:
             with settings_group('エクスポート', heading_testid='preferences-export-heading'):
-                ui.label('データベースのエクスポート').classes('pv-field-hint')
-                ui.label('データベースと作品メタデータをZIPに保存します（画像は含まれません）。').classes('pv-field-hint')
-                self.export_metadata_button=secondary_button('エクスポートを実行', self.run_metadata_export, icon='archive',
-                    testid='preferences-export-metadata')
+                self.export_metadata_button = secondary_button(
+                    'DBを書き出す', self.run_metadata_export, icon='archive', testid='preferences-export-metadata')
                 self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
-                metadata_result = ui.column().classes('w-full gap-0 pv-hide-empty')
-                ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
-                ui.label('同じ画像は1回だけ保存します。全ての元のパスに復元するには、ZIP内の RESTORE_IMAGES.txt の手順を使ってください。').classes('pv-field-hint')
-                self.export_button=secondary_button('DBと画像をZIPへ保存', self.run_legacy_export, icon='archive',
-                    testid='preferences-export-db')
-                self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
-                archive_result = ui.column().classes('w-full gap-0 pv-hide-empty')
-                if self.export_legacy is None:
-                    ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
-                self.export_results = {False: metadata_result, True: archive_result}
-                with self.export_results[self.export_includes_images], ui.column().classes('w-full gap-0') as self.export_result:
+                ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
+                self.export_images = ui.expansion('画像付きエクスポート').props(
+                    'dense header-class=pv-focus-ring data-testid=preferences-export-images').classes('w-full pv-settings-expansion')
+                with self.export_images:
+                    ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
+                    ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
+                    self.export_button = secondary_button(
+                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', testid='preferences-export-db')
+                    self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
+                    if self.export_legacy is None:
+                        ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
+                with ui.column().classes('w-full gap-0 pv-hide-empty'):
                     self.export_status=ui.label(self.export_message).classes('pv-compact-status').props('data-testid=preferences-export-status role=status')
                     self.export_notices=ui.column().classes('w-full gap-0 pv-hide-empty')
 
@@ -582,9 +580,6 @@ class PreferencesView:
         if self.closed or not self.opened or self.export_busy or export is None:
             return
         self.export_busy=True
-        if self.export_includes_images != include_images:
-            self.export_includes_images=include_images
-            self.export_result.move(self.export_results[include_images])
         self.export_notices.clear()
         self.export_message='エクスポート中…'
         self.export_button.set_enabled(False)
@@ -614,7 +609,8 @@ class PreferencesView:
                     self.export_button.set_enabled(self.export_legacy is not None)
                     self.export_metadata_button.set_enabled(self.export_metadata is not None)
                     self.export_status.set_text(self.export_message)
-                    return_focus = self.export_button if include_images else self.export_metadata_button
+                    return_focus = (self.export_button if include_images and self.export_images.value
+                                    else self.export_metadata_button)
                 with self.dialog:
                     if cleanup_warning:
                         notify_action('エクスポートは完了しましたが、一時フォルダーを確認してください。',

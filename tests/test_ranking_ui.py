@@ -24,6 +24,44 @@ def setup():
 
 
 @pytest.mark.asyncio
+async def test_manual_date_is_drafted_in_calendar_until_applied():
+    services, _, _ = setup()
+    client = Client(ui.page('/_ranking_date_draft'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            assert not any(e.props.get('data-testid') == 'ranking-date' for e in view.root.descendants())
+            view.open_calendar()
+            token = view._calendar_token
+            field = next(e for e in view.calendar_dialog.descendants()
+                         if e.props.get('data-testid') == 'ranking-date')
+            field.set_value('20070230')
+            view._submit_calendar_text(token, field)
+            assert view.calendar_dialog.value and view.query().date is None
+            assert field.props.get('error')
+            field.set_value('20070102')
+            view._dismiss_calendar(token)
+            view._submit_calendar_text(token, field)
+            assert view.query().date is None
+            view.open_calendar()
+            field = next(e for e in view.calendar_dialog.descendants()
+                         if e.props.get('data-testid') == 'ranking-date')
+            field.set_value('20070102')
+            view._submit_calendar_text(view._calendar_token, field)
+            assert view.calendar_dialog is None
+            assert view.query().date == '20070102'
+            assert view.date_button.text == '2007-01-02…'
+            task = view._condition_task
+            view.close()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['monthly', 'rookie'])
 async def test_unsupported_r18_explanation_survives_successful_period_fetch(mode):
     services,reader,pins=setup();client=Client(ui.page('/_ranking_r18_reason_'+mode))

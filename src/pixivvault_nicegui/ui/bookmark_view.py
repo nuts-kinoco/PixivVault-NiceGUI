@@ -88,8 +88,6 @@ class BookmarkView:
                             "flat dense no-caps data-testid=bookmark-filter-toggle")
                     self.heading = ui.label("マイブックマーク").classes("pv-library-heading").props(
                         'role=heading aria-level=2 tabindex=-1 data-pv-focus-heading data-testid=bookmark-heading')
-                    if self.standalone:
-                        ui.label('Pixivでブックマークした作品').classes('pv-subtitle')
                     ui.space()
                     self.counter = ui.label().classes("pv-counter").props("data-testid=bookmark-count")
                     self.selected_count = ui.label().classes("pv-counter").props(

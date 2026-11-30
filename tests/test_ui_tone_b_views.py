@@ -91,7 +91,7 @@ async def test_metadata_result_failure_is_announced_and_normal_result_clears_col
 
 
 @pytest.mark.asyncio
-async def test_preferences_owns_the_only_following_disclosure(client, monkeypatch, tmp_path):
+async def test_preferences_shows_sync_directly_and_discloses_only_author_list(client, monkeypatch, tmp_path):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     with client:
         following = FollowingSyncView(SimpleNamespace())
@@ -100,11 +100,13 @@ async def test_preferences_owns_the_only_following_disclosure(client, monkeypatc
             preferences.open()
             await following._initial_task
             group = following.root.parent_slot.parent
-            assert isinstance(group, ui.expansion) and not group.value
-            assert group.props['label'] == 'フォロー中リストの同期'
+            assert not isinstance(group, ui.expansion)
+            assert has_heading(group, 'フォロー中リストの同期')
             assert not has_heading(following.root, 'フォロー中リストの同期')
-            assert not any(isinstance(e, ui.expansion) for e in following.root.descendants())
-            assert following.rows.parent_slot.parent is following.root
+            assert following.sync_button.parent_slot.parent.parent_slot.parent is following.root
+            disclosure = following.rows.parent_slot.parent
+            assert isinstance(disclosure, ui.expansion) and not disclosure.value
+            assert [e for e in following.root.descendants() if isinstance(e, ui.expansion)] == [disclosure]
             assert following.status.props['role'] == 'status'
             assert following.status.text == '' and following.status.visible
             assert 'pv-tone-b-notice' in following.status.classes

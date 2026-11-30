@@ -59,7 +59,10 @@ def test_image_quality_and_database_export_guidance_is_visible(client, tmp_path)
         view.open()
         text = '\n'.join(labels(view.dialog))
         assert '静止画保存: 保存元の原画像を維持します。画質を変更する設定はありません。' in text
-        assert 'データベースのエクスポート' in text
+        assert '作品メタデータを含むZIPを保存します（画像なし）。' in text
+        export = next(item for item in view.dialog.descendants()
+                      if item.props.get('data-testid') == 'preferences-export-metadata')
+        assert export.text == 'DBを書き出す'
     finally:
         view.close()
         store.close()
