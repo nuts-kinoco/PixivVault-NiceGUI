@@ -222,6 +222,10 @@ async def test_viewer_public_pages_decode_before_detail_and_own_actions_remain_o
             assert binding.bookmark.text == "ブクマ"
             assert await binding.click("bookmark", binding.bookmark.props["data-action-token"])
             assert [path.rsplit("/", 1)[-1] for path in own.posts] == ["delete", "add"]
+            action_stack.actions._writer._transport = action_stack.http.post
+            assert await binding.click("follow", binding.follow.props["data-action-token"])
+            assert binding.follow.text == "フォロー解除"
+            assert AUTHOR in action_stack.http.following
             assert len(vault.calls) == 2
 
             services._viewer_bookmark_sync = None

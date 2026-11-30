@@ -260,10 +260,13 @@ class RemoteBookmarkImages:
         guard = getattr(self.client, 'require_current_view', None)
         if guard is not None:
             guard()
-        result = self.get_with_variant(work_id, page_no, variant, verified_only=verified_only).blob
+        if verified_only:
+            result = self.get_with_variant(work_id, page_no, variant, verified_only=True)
+        else:
+            result = self.get_with_variant(work_id, page_no, variant)
         if guard is not None:
             guard()
-        return result
+        return result.blob
 
     def can_prefetch_thumbnail(self, work_id):
         with self._lock:
