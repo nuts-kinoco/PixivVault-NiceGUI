@@ -1,4 +1,5 @@
 """Borrowed read routing; own Cookie sessions never receive borrowed tokens."""
+from contextlib import nullcontext
 import math
 import time
 
@@ -106,11 +107,25 @@ def require_own_read_safe(vault):
             raise VaultError('pixiv-network-stopped')
         if state != 'clear':
             raise VaultError('borrow-stop-unverified')
+    _require_own_read_storage(vault)
+
+
+def _require_own_read_storage(vault):
     verify = getattr(vault, 'require_own_read_safe', None)
     if callable(verify):
         verify()
-    else:
+    elif vault is not None:
         _require_known_vault(vault.status())
+
+
+def own_read_scope(vault, *, explicit):
+    if not explicit:
+        return nullcontext()
+    require_own_read_safe(vault)
+    from .request_policy import request_scope
+    # The reader already holds its network admission at dispatch. Recheck
+    # local vault state without querying the reader's own in-flight marker.
+    return request_scope(before_send=lambda: _require_own_read_storage(vault))
 
 
 def _require_known_vault(status):
@@ -219,10 +234,9 @@ class PremiumSearch:
         if dates:raise VaultError('fallback-date-range-unavailable')
         if self.reader is None:raise VaultError('token-unavailable')
         if offset:raise VaultError('fallback-page-unavailable')
-        if own_once:
-            require_own_read_safe(self.vault)
-        self.reader.require_identity()
-        packet=self.reader.search_illusts(word,page=1,order='date_d',mode='r18' if r18 else 'safe')
+        with own_read_scope(self.vault,explicit=own_once):
+            self.reader.require_identity()
+            packet=self.reader.search_illusts(word,page=1,order='date_d',mode='r18' if r18 else 'safe')
         if type(packet) is not dict or type(packet.get('works')) is not list:raise VaultError('invalid-response')
         rows=[]
         for raw in packet['works']:

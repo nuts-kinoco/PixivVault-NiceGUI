@@ -1,12 +1,12 @@
 """Encrypted, conservative request reservations; no server quota is invented."""
 import hashlib
 import json
-import os
 import threading
 import time
 from uuid import uuid4
 from .external_vault import VaultError
-from .managed_downloads import _safe_path,_read_bounded,_write,_fsync_dir
+from .managed_downloads import _safe_path,_write,_fsync_dir
+from .managed_generations import _read_shared,_replace_retrying
 from .fs_paths import native_io_path
 
 class PremiumRequestLimit(VaultError):
@@ -26,7 +26,7 @@ class PremiumRequestBudget:
         _safe_path(self.path,file=True)
         if not native_io_path(self.path).exists():return {'events':{},'cooldowns':{},'last_at':0}
         try:
-            state=self.vault.crypto.decrypt(_read_bounded(self.path,262144),self.vault._key)
+            state=self.vault.crypto.decrypt(_read_shared(self.path,262144),self.vault._key)
             if set(state)!={'events','cooldowns','last_at'} or type(state['events']) is not dict or type(state['cooldowns']) is not dict:raise ValueError()
             if len(state['events'])>128 or len(state['cooldowns'])>128:raise ValueError()
             for name,values in state['events'].items():
@@ -40,7 +40,7 @@ class PremiumRequestBudget:
         try:
             _write(temporary,self.vault.crypto.encrypt(state,self.vault._key))
             _safe_path(self.path,file=True)
-            os.replace(native_io_path(temporary),native_io_path(self.path));_fsync_dir(self.vault.root)
+            _replace_retrying(temporary,self.path);_fsync_dir(self.vault.root)
         except Exception:raise VaultError('premium-budget-unavailable') from None
         finally:
             if native_io_path(temporary).exists():native_io_path(temporary).unlink()

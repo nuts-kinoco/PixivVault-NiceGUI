@@ -492,6 +492,56 @@ def test_saved_budget_state_must_be_readable_before_an_own_choice(tmp_path):
     finally:
         vault.close()
 
+
+def test_budget_replacement_can_publish_while_status_reads_previous_snapshot(tmp_path):
+    from pixivvault_nicegui.managed_generations import _open_shared
+
+    vault=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=FixtureTransport())
+    try:
+        vault.initialize('synthetic-password','1','synthetic-signing')
+        vault.enable_request_budget()
+        budget=vault._request_budget
+        budget.reserve('payout',1)
+        with _open_shared(budget.path) as prior:
+            budget.reserve('payout',1)
+            previous=vault.crypto.decrypt(prior.read(),vault._key)
+        assert len(previous['events']['payout:1'])==1
+        assert vault.premium_pool_status()[0]['payouts']==2
+    finally:
+        vault.close()
+
+
+@pytest.mark.parametrize('ranking',[False,True])
+def test_own_choice_rechecks_storage_at_dispatch_after_identity(ranking):
+    from pixivvault_nicegui.premium_read import PremiumSearch
+    from pixivvault_nicegui.ranking_source import RankingReadFailed
+    from pixivvault_nicegui.request_policy import request_send_checkpoint
+
+    vault=ConfiguredPremium('busy')
+
+    class Own(OwnReader):
+        def require_identity(self):
+            super().require_identity()
+            vault.state['oauth_review_required']=True
+
+        def search_illusts(self,*args,**kw):
+            request_send_checkpoint()
+            return super().search_illusts(*args,**kw)
+
+        def get_ranking(self,**kw):
+            request_send_checkpoint()
+            return super().get_ranking(**kw)
+
+    own=Own()
+    if ranking:
+        with pytest.raises(RankingReadFailed) as error:
+            RankingSource(own,vault).fetch(RankingQuery(date='20200102'),own_once=True)
+        assert error.value.code=='pixiv-outcome-uncertain'
+    else:
+        with pytest.raises(VaultError,match='pixiv-outcome-uncertain'):
+            PremiumSearch(vault,own).search('sample',own_once=True)
+    assert own.calls==['identity']
+
 @pytest.mark.parametrize('error',['pixiv-network-stopped','pixiv-outcome-uncertain','socket-shutdown-unverified'])
 def test_stop_and_unknown_never_start_own_fallback(error):
     own=OwnReader()

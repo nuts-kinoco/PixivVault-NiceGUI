@@ -9,7 +9,7 @@ import time
 from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
 from .premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled, borrowed_search_order_label,
-    borrow_failure, own_search_note, require_borrow_ready, require_own_read_safe)
+    borrow_failure, own_read_scope, own_search_note, require_borrow_ready)
 
 MODES={'daily':'日間','weekly':'週間','monthly':'月間','rookie':'新人'}
 CONTENTS={'illust':'イラスト','manga':'マンガ','ugoira':'うごイラ','novel':'小説'}
@@ -236,57 +236,8 @@ class RankingSource:
                     return self._borrowed_page(query,page,previous)
                 except VaultError as error:
                     raise borrow_failure(self.vault,error,self.reader,self._own_note(query)) from None
-            if route == 'own-once':
-                require_own_read_safe(self.vault)
-            if query.tag and page!=1:raise RankingUnavailable()
-            self.reader.require_identity()
-            from .request_policy import interactive_lane
-            # the ranking screen's fetch is screen-driven: original ranking_tab.py:1024 uses lane="interactive"
-            if query.content=='novel':
-                with interactive_lane():
-                    raw=self.reader.get_novel_ranking(mode=query.mode,page=page,date=query.date)
-            elif query.tag:
-                # original ranking_tab.py:1117 leaves the lane unspecified (background) for tag search
-                packet=self.reader.search_illusts(query.tag,page=1,order='date_d',mode='r18' if query.r18 else 'safe')
-                if type(packet) is not dict or type(packet.get('works')) is not list:raise ValueError('invalid search response')
-                raw=packet['works']
-            else:
-                with interactive_lane():
-                    raw=self.reader.get_ranking(mode=query.effective_mode,content=query.content,page=page,date=query.date)
-            if type(raw) not in (list,tuple):raise ValueError('invalid ranking response')
-            rows=[]
-            novel_ids=set()
-            if query.content=='novel' and len(raw)>50:
-                raise ValueError('novel ranking page too large')
-            for value in raw:
-                if time.monotonic()>deadline:raise RankingReadFailed()
-                item=parse_novel_item(value) if query.content=='novel' else parse_item(value,query)
-                if item is None:continue
-                if query.content=='novel':
-                    if item.record.work_id in novel_ids:
-                        raise ValueError('duplicate novel ranking ID')
-                    novel_ids.add(item.record.work_id)
-                if query.exclude_ai:
-                    ai=item.ai_type
-                    if ai is None:
-                        try:
-                            detail = self.reader.get_work_info(item.record.remote_id)
-                        except HTTPStatusRejected as error:
-                            if error.status_code != 404:
-                                raise
-                            ai = 0  # Flet uses 0 for an unavailable detail and excludes only 2.
-                        else:
-                            ai = _number(detail.get('ai_type'))
-                            if ai is None:raise ValueError('AI classification unavailable')
-                    if ai==2:continue
-                rows.append(item)
-            if time.monotonic()>deadline:raise RankingReadFailed()
-            return RankingPage(query,page,tuple(rows),bool(query.tag) or len(raw)==0,
-                ('公式小説ランキング · 評価数=ブックマーク数 · 閲覧数/伸びしろ未取得'
-                 if query.content=='novel' else
-                 '新着順のみ（本人の経路）・人気順は使えません' if query.tag
-                 else '公式ランキング（本人の経路）' if scoped
-                 else '公式ランキング'),route=route)
+            with own_read_scope(self.vault,explicit=route=='own-once'):
+                return self._own_page(query,page,deadline,route,scoped)
         except BorrowedReadUnavailable:
             raise
         except Exception as error:
@@ -298,6 +249,57 @@ class RankingSource:
                     else '公式ランキング（本人の経路）' if scoped else '公式ランキング',route=route)
                 raise RankingUnavailable() from None
             raise RankingReadFailed(getattr(error,'code',None)) from None
+
+    def _own_page(self,query,page,deadline,route,scoped):
+        if query.tag and page!=1:raise RankingUnavailable()
+        self.reader.require_identity()
+        from .request_policy import interactive_lane
+        # the ranking screen's fetch is screen-driven: original ranking_tab.py:1024 uses lane="interactive"
+        if query.content=='novel':
+            with interactive_lane():
+                raw=self.reader.get_novel_ranking(mode=query.mode,page=page,date=query.date)
+        elif query.tag:
+            # original ranking_tab.py:1117 leaves the lane unspecified (background) for tag search
+            packet=self.reader.search_illusts(query.tag,page=1,order='date_d',mode='r18' if query.r18 else 'safe')
+            if type(packet) is not dict or type(packet.get('works')) is not list:raise ValueError('invalid search response')
+            raw=packet['works']
+        else:
+            with interactive_lane():
+                raw=self.reader.get_ranking(mode=query.effective_mode,content=query.content,page=page,date=query.date)
+        if type(raw) not in (list,tuple):raise ValueError('invalid ranking response')
+        rows=[]
+        novel_ids=set()
+        if query.content=='novel' and len(raw)>50:
+            raise ValueError('novel ranking page too large')
+        for value in raw:
+            if time.monotonic()>deadline:raise RankingReadFailed()
+            item=parse_novel_item(value) if query.content=='novel' else parse_item(value,query)
+            if item is None:continue
+            if query.content=='novel':
+                if item.record.work_id in novel_ids:
+                    raise ValueError('duplicate novel ranking ID')
+                novel_ids.add(item.record.work_id)
+            if query.exclude_ai:
+                ai=item.ai_type
+                if ai is None:
+                    try:
+                        detail = self.reader.get_work_info(item.record.remote_id)
+                    except HTTPStatusRejected as error:
+                        if error.status_code != 404:
+                            raise
+                        ai = 0  # Flet uses 0 for an unavailable detail and excludes only 2.
+                    else:
+                        ai = _number(detail.get('ai_type'))
+                        if ai is None:raise ValueError('AI classification unavailable')
+                if ai==2:continue
+            rows.append(item)
+        if time.monotonic()>deadline:raise RankingReadFailed()
+        return RankingPage(query,page,tuple(rows),bool(query.tag) or len(raw)==0,
+            ('公式小説ランキング · 評価数=ブックマーク数 · 閲覧数/伸びしろ未取得'
+             if query.content=='novel' else
+             '新着順のみ（本人の経路）・人気順は使えません' if query.tag
+             else '公式ランキング（本人の経路）' if scoped
+             else '公式ランキング'),route=route)
 
     def _borrowed_page(self,query,page,previous):
         from dataclasses import replace
