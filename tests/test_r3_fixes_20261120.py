@@ -109,6 +109,16 @@ async def test_borrow_poll_retires_remote_pin_and_preserves_local_viewer(monkeyp
     class Vault(FakeVault):
         ready = True
 
+        def __init__(self):
+            super().__init__()
+            self.viewer_calls = []
+
+        def public_illust(self, work_id, *, pages=False):
+            self.viewer_calls.append((work_id, pages))
+            assert not pages
+            return {'id': work_id, 'userId': '23', 'xRestrict': 0, 'pageCount': 1,
+                    'illustType': 0, 'urls': {'regular': 'https://i.pximg.net/generated/work_p0.jpg'}}
+
         def status(self):
             return {**super().status(), 'open': self.ready}
 
@@ -119,6 +129,7 @@ async def test_borrow_poll_retires_remote_pin_and_preserves_local_viewer(monkeyp
     vault = Vault()
     services = ApplicationServices(live_client=FakeSource())
     services.external_vault = vault
+    services._public_images = PublicImageReadClient(transport=lambda *_: pytest.fail('unexpected CDN fetch'))
     work = Artwork('203', 'gallery local', 'author', author_id='23')
     services.library = LibrarySnapshot((LibraryWork(work, '23'),))
     services.images.demo.close()
@@ -134,6 +145,7 @@ async def test_borrow_poll_retires_remote_pin_and_preserves_local_viewer(monkeyp
             view.open_author('23')
             view.open_page('204' if remote_selected else '203', 0)
             assert view._viewer_state.viewer_open
+            await until(lambda: bool(view._image_url))
             view._image_loaded(SimpleNamespace(args=view._image_url))
             assert view.viewer.is_open
             state = view._viewer_state
@@ -162,6 +174,7 @@ async def test_borrow_poll_retires_remote_pin_and_preserves_local_viewer(monkeyp
             assert view.search_scope == 'library' and not view.viewer.is_open
             assert {work.work_id for work in view.state.snapshot.works} == {'203'}
             assert len(vault.calls) == 1
+            assert vault.viewer_calls == ([('204', False)] if remote_selected else [])
     finally:
         if view is not None:
             view.close()
