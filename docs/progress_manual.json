@@ -648,8 +648,17 @@
       "title": "11-30 の改善（ブクマ・初回設定・画像の並列取得と読込表示・同時取得数の設定）",
       "stage": 4,
       "checker": "全体テスト 6,211 件成功、Claude の独立レビュー受入（high 0・medium 0）",
-      "real": "a360e3be は実機未起動（ブクマ追加・解除の実機確認は 3c0fb343 の版）",
+      "real": "ブクマ追加・解除と画像の読込表示は 22014252 で実機確認済み。a360e3be の版を含む",
       "ev": "a360e3be。S:/Work/_tmp/PV/sup/merge/RESULT2.md、REPORT_20261130_0800.md。速度は偽通信の値で実回線は未測定"
+    },
+    {
+      "phase": "P8",
+      "id": "U1130B",
+      "title": "借用経路での閲覧（段1）・表示画像の取得上限の一本化・借用0.3秒間隔・保管庫の未確認からの回復",
+      "stage": 4,
+      "checker": "全体テスト 6,270 件成功、Claude の独立レビュー受入（high 0）",
+      "real": "5265621b は実機未確認",
+      "ev": "5265621b。S:/Work/_tmp/PV/sup/merge1130/RESULT2.md、docs/known_issues_20261130.md"
     }
   ],
   "decisions": [
