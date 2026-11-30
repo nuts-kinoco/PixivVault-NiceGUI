@@ -20,9 +20,9 @@ def borrow_wait_message(code):
     if code == 'busy':
         return '借用アカウントの準備中です。しばらくしてから再試行してください。'
     if code in ('account-cooldown', 'borrowed-rate-limited', 'borrow-accounts-cooling-down'):
-        return '借用の利用枠が空くまで、しばらくしてから再試行してください。'
+        return '借用の利用枠が空くまで通信を止めました。しばらくしてから再試行してください。'
     if code in ('payout-limit', 'rate-limited', 'backoff'):
-        return '借用の取得枠が空くまで、しばらくしてから再試行してください。'
+        return '借用の取得枠が空くまで通信を止めました。しばらくしてから再試行してください。'
     return None
 
 def unavailable_message(code, *, reason=None):
@@ -39,7 +39,9 @@ def unavailable_message(code, *, reason=None):
         'paging-account-unavailable':'この検索で使用した借用アカウントを利用できないため、続きの取得を止めました。先頭から再検索してください。',
         'stale-page':'検索条件または借用の状態が変わりました。先頭から再検索してください。',
         'premium-disabled': _LOCKED_VAULT_GUIDANCE,
-        'borrow-accounts-unavailable':'借用アカウントを利用できません。しばらくしてから再試行してください。',
+        'borrow-accounts-unavailable': (
+            '借用の取得枠かアカウントを利用できないため、通信を止めました。'
+            'しばらくしてから再試行してください。'),
         'premium-budget-unavailable':'借用の利用回数を確認できませんでした。',
         'vault-state-unavailable':'借用プレミアムの状態を確認できませんでした。',
         'premium-recovery-failed': BORROW_STATE_ERROR,
