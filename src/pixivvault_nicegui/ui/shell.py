@@ -54,7 +54,7 @@ def cookie_banner_second_line(status):
 
 
 class DemoShell:
-    def __init__(self, services: ApplicationServices) -> None:
+    def __init__(self, services: ApplicationServices, *, track_client=True) -> None:
         self.services = services
         self.multiple_media = sum(owner is not None for owner in (
             services.managed_downloads, services.novel_jobs, services.ugoira)) > 1
@@ -97,7 +97,8 @@ class DemoShell:
         self._ugoira_timer = ui.timer(2, self._notify_ugoira_fallback) if owner is not None else None
         self.view_history_button = None
         self.view_history = None
-        self.client.on_delete(self.close)
+        if track_client:
+            self.client.on_delete(self.close)
         ui.add_css(CSS)
         ui.colors(primary=TOKENS["accent"])
         self.dark_mode = ui.dark_mode(True)
@@ -425,6 +426,27 @@ class DemoShell:
                     getattr(self.services, 'learning', None) is not None else None))
         self.preferences_view.open()
 
+    def refresh_open_settings(self, page):
+        preferences = self.preferences_view
+        profile = self.profile_view
+        if (preferences is None or not preferences.opened or preferences._finishing
+                or profile is None):
+            return False
+        preference_draft = preferences.capture_draft()
+        profile_draft = profile.capture_draft()
+        dark = self.dark_mode.value
+        self.close()
+        page.clear()
+        with page:
+            build_demo_page(track_client=False)
+            shell = self.client.pixivvault_shell
+            if shell.dark_mode.value != dark:
+                shell.toggle_theme()
+            shell.open_preferences()
+        shell.preferences_view.restore_draft(preference_draft)
+        shell.profile_view.restore_draft(profile_draft)
+        return True
+
     def _build_learning_reset(self, is_open):
         from .learning_reset import LearningResetView
 
@@ -436,8 +458,10 @@ class DemoShell:
         for key, label in PROCESSES.items():
             with ui.row().classes('w-full items-center gap-1'):
                 self.automation.preference_labels[key] = ui.label(self.automation.current[key].line(key))
-                button = ui.button(f'{label}の詳細を開く…', color=None,
-                                   on_click=lambda _, key=key: self._open_automation_from_settings(key))
+                async def open_details(_, key=key):
+                    await self._open_automation_from_settings(key)
+
+                button = ui.button(f'{label}の詳細を開く…', color=None, on_click=open_details)
                 button.classes('pv-hit28').props(f'flat no-caps data-testid=preferences-automation-{key}')
                 button.set_enabled(self._tab_available(key))
 
@@ -449,9 +473,12 @@ class DemoShell:
     def metadata_view(self):
         return self.automation.views.get('metadata')
 
-    def _open_automation_from_settings(self, key):
-        self.preferences_view.close_dialog()
-        self.automation.open(key, from_settings=True)
+    async def _open_automation_from_settings(self, key):
+        await self.preferences_view.finish_editing()
+        if not self.preferences_view.opened:
+            shell = self.client.pixivvault_shell
+            if not shell.closed:
+                shell.automation.open(key, from_settings=True)
 
     def _build_view_history(self):
         storage = getattr(self.services, 'discovery', None) or getattr(self.services, 'learning', None)
@@ -818,5 +845,5 @@ class DemoShell:
         # サービスはアプリが所有する。画面が閉じても共有キャッシュを終了しない。
 
 
-def build_demo_page() -> None:
-    ui.context.client.pixivvault_shell = DemoShell(get_services(app))
+def build_demo_page(*, track_client=True) -> None:
+    ui.context.client.pixivvault_shell = DemoShell(get_services(app), track_client=track_client)

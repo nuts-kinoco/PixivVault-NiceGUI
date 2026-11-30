@@ -583,7 +583,7 @@ def test_closed_settings_stop_own_request_watch_r8(dialog_browser, target, dialo
         page.wait_for_function(
             "() => Number(document.querySelector('[data-testid=fixture-watch-counts]').textContent.split(' ')[1]) > 0"
         )
-        close_id = 'preferences-close-top' if target == 'preferences' else 'native-profile-cancel'
+        close_id = 'preferences-close-top' if target == 'preferences' else 'native-profile-close'
         dialog.get_by_test_id(close_id).press('Enter')
         expect(dialog).to_be_hidden()
         expect(opener).to_be_focused()

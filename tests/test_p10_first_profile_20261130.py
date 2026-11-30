@@ -5,7 +5,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from nicegui import Client, app, background_tasks, core, ui
+from nicegui import Client, app, core, ui
 from nicegui.app.app import State
 from nicegui.page import page
 from starlette.requests import Request
@@ -59,13 +59,7 @@ async def save_settings(folder=None, cookie=None, model=None):
                 view.draft_cookie = cookie
             if model is not None:
                 view.draft_model = model
-            click = next(event for event in view.save_button._event_listeners.values()
-                         if event.type == 'click')
-            running = set(background_tasks.running_tasks)
-            click.handler(None)
-            tasks = background_tasks.running_tasks - running
-            if tasks:
-                await asyncio.gather(*tasks)
+            await shell.preferences_view.finish_editing()
             return view.status.text
     finally:
         client.delete()

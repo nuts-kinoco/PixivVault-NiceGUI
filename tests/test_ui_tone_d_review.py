@@ -69,18 +69,18 @@ def test_image_quality_and_database_export_guidance_is_visible(client, tmp_path)
 
 
 @pytest.mark.parametrize('embedded', [False, True])
-def test_startup_save_is_distinct_from_global_save(client, tmp_path, embedded):
+def test_native_settings_uses_the_containing_close_action(client, tmp_path, embedded):
     store = NativeProfileStore(tmp_path / 'profile')
     view = NativeProfileView(store)
+    view.import_cookie = lambda *_args: None
     try:
-        view.build(embedded=embedded)
-        assert view.save_button.props['data-testid'] == 'native-profile-save'
         if embedded:
-            assert view.save_button.text == '起動設定を保存'
-            assert view.save_button.props.get('outline') is True
-            assert not view.save_button.props.get('flat')
+            view.build(embedded=True)
+            assert view.save_button is None
         else:
-            assert view.save_button.text == '保存'
+            view.open()
+            assert view.save_button.props['data-testid'] == 'native-profile-close'
+            assert view.save_button.text == '閉じる'
             assert 'pv-btn-primary' in view.save_button.classes
     finally:
         view.close()

@@ -38,7 +38,11 @@ class NativeProfileActivation:
                 ui.label('保存した設定を反映できませんでした。設定を確認してください。')
                 self.binding.create_view().build()
             else:
-                build_demo_page()
+                client = ui.context.client
+                client.pixivvault_profile_page = ui.element('div').classes('contents')
+                with client.pixivvault_profile_page:
+                    build_demo_page(track_client=False)
+                client.on_delete(lambda: client.pixivvault_shell.close())
 
     def _settings_for(self, snapshot):
         from .pixiv_read_client import _read_cookies
@@ -128,15 +132,14 @@ class NativeProfileActivation:
                     return 'save_failed'
                 return await self._apply(snapshot, previous)
 
-    def _persist_cookie(self, cookie, snapshot):
+    def _persist_cookie(self, cookie, snapshot, **changes):
         from .pixiv_read_client import _read_cookies
         from .test_owner_runtime import require_inside
 
         require_inside(cookie)
         _existing(cookie, kind='file')
         _read_cookies(cookie)
-        changes = {}
-        if snapshot.save_parent is None:
+        if changes.get('save_parent', snapshot.save_parent) is None:
             parent = default_save_parent(self.binding.store.root)
             require_inside(parent)
             _assert_chain(parent)
@@ -145,8 +148,8 @@ class NativeProfileActivation:
         return self.binding.store.update(
             cookie_file=cookie, expected_revision=snapshot.revision, **changes)
 
-    async def import_cookie(self, cookie, snapshot):
-        # Save only the selected Cookie and a missing default destination.
+    async def import_cookie(self, cookie, snapshot, *, on_saved, **changes):
+        # A pending folder selection takes precedence over the default.
         from .pixiv_read_client import CookieSourceRejected
 
         async with self._transition:
@@ -157,13 +160,14 @@ class NativeProfileActivation:
                 if not idle:
                     return 'jobs_busy'
                 try:
-                    saved = await asyncio.to_thread(self._persist_cookie, cookie, snapshot)
+                    saved = await asyncio.to_thread(self._persist_cookie, cookie, snapshot, **changes)
                 except CookieSourceRejected:
                     return 'cookie_rejected'
                 except NativeProfileConflict:
                     return 'conflict'
                 except (OSError, ValueError):
                     return 'selection_failed'
+                on_saved(saved)
                 return await self._apply(saved, previous, imported=True)
 
     async def apply(self, snapshot):
@@ -193,6 +197,8 @@ class NativeProfileActivation:
             values = await asyncio.to_thread(self._settings_for, snapshot)
         except CookieSourceRejected:
             return 'cookie'
+        except NativeProfileConflict:
+            return 'conflict'
         except ManagedNetworkGateStorageError:
             return 'storage'
         except Exception:
@@ -218,6 +224,8 @@ class NativeProfileActivation:
             binding.startup_auth_task = None
             for start in startups:
                 start()
+        except NativeProfileConflict:
+            return 'conflict'
         except Exception:
             return 'failed'
         finally:
@@ -235,6 +243,9 @@ class NativeProfileActivation:
             shell = getattr(client, 'pixivvault_shell', None)
             if shell is not None and shell.services is previous and not shell.closed:
                 with client:
+                    page = getattr(client, 'pixivvault_profile_page', None)
+                    if page is not None and shell.refresh_open_settings(page):
+                        continue
                     ui.navigate.reload()
                     shell.close()
 

@@ -14,7 +14,8 @@ async def test_failed_cookie_import_keeps_unsaved_folder(tmp_path):
     try:
         with client:
             view = NativeProfileView(store, pick_file=lambda: cookie)
-            async def fail_import(value, snapshot):
+            async def fail_import(value, snapshot, *, on_saved, save_parent):
+                assert save_parent == folder
                 return 'storage'
             view.import_cookie = fail_import
             view.build(embedded=True)
@@ -66,3 +67,29 @@ async def test_settings_has_one_close_action_and_conflict_only_reload(tmp_path, 
         client.delete()
         store.close()
 
+@pytest.mark.asyncio
+async def test_folder_selection_is_saved_without_committing_other_drafts(tmp_path):
+    store = NativeProfileStore(tmp_path / 'profile')
+    folder = tmp_path / 'selected'
+    folder.mkdir()
+    client = Client(ui.page('/_settings_folder_immediate'))
+    try:
+        with client:
+            view = NativeProfileView(store, pick_folder=lambda: folder)
+            async def activate(persist):
+                return 'restart' if persist() is not None else 'save_failed'
+            view.save_profile_settings = activate
+            view.import_cookie = lambda *_: None
+            view.open()
+            view.provider_select.value = 'cpu'
+            await view.choose_folder()
+            assert store.snapshot().save_parent == folder
+            assert store.snapshot().similarity_provider == 'auto'
+            assert view.provider_select.value == 'cpu'
+            assert view.snapshot == store.snapshot()
+            controls = {node.props.get('data-testid'): node for node in client.elements.values()}
+            assert not {'native-profile-save', 'native-profile-cancel', 'native-profile-auth-check'} & controls.keys()
+            assert 'native-profile-close' in controls
+    finally:
+        client.delete()
+        store.close()

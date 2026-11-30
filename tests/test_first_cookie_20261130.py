@@ -58,7 +58,7 @@ class FirstRunWire(Wire):
         return super().response(method, url, headers, data)
 
 
-@pytest.mark.parametrize('case', ['fresh', 'reference', 'cancel', 'invalid', 401, 403, 429])
+@pytest.mark.parametrize('case', ['fresh', 'folder-first', 'reference', 'cancel', 'invalid', 401, 403, 429])
 def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
     (tmp_path / '.pixivvault-isolated-test-workspace').write_bytes(
         b'PixivVault isolated source test workspace v1\n')
@@ -109,12 +109,20 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
         route = '/_first_cookie'
         client = Client(page(route, reconnect_timeout=1),
                         request=Request({'type': 'http', 'path': route, 'headers': [], 'query_string': b''}))
+        chosen_folder = tmp_path / 'picked-destination'
+        chosen_folder.mkdir()
+        binding.pick_folder = lambda: chosen_folder
+
         async def pick():
             return None if case == 'cancel' else cookie
         binding.pick_file = pick
         try:
             with client:
-                initial_shell = client.pixivvault_shell = DemoShell(initial)
+                if case == 'folder-first':
+                    await activation.build_page()
+                    initial_shell = client.pixivvault_shell
+                else:
+                    initial_shell = client.pixivvault_shell = DemoShell(initial)
                 initial_shell.open_preferences()
                 view = initial_shell.profile_view
                 controls = {node.props.get('data-testid') for node in client.elements.values()}
@@ -123,7 +131,32 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                 if legacy is not None:
                     assert any(work.work_id == '101' for work in initial.library.works)
                 assert not wire.requests
+                if case == 'folder-first':
+                    initial_shell.preferences_view.controls['auto_following_sync'].value = '0'
+                    view.provider_select.value = 'cpu'
+                    await view.choose_folder()
+                    assert binding.store.snapshot().save_parent == chosen_folder
+                    assert not wire.requests
+                    shell = client.pixivvault_shell
+                    assert shell is not initial_shell and shell.preferences_view.opened
+                    assert shell.preferences_view.controls['auto_following_sync'].value == '0'
+                    view = shell.profile_view
+                    assert view.provider_select.value == 'cpu'
                 await view.choose_cookie()
+                if case == 'folder-first':
+                    settings = client.pixivvault_shell.preferences_view
+                    assert settings.opened and settings.controls['auto_following_sync'].value == '0'
+                    assert settings.native_profile.provider_select.value == 'cpu'
+                    await settings.finish_editing()
+                    assert not settings.opened
+                    assert binding.store.snapshot().similarity_provider == 'cpu'
+                    assert activation.current_services().preferences.get_setting('auto_following_sync') == '0'
+                    assert binding.store.snapshot().cookie_file == cookie
+                    assert binding.launch_snapshot.save_parent == chosen_folder
+                    assert activation.current_services().managed_downloads is not None
+                    await asyncio.wait_for(binding.startup_auth_task, timeout=35)
+                    assert binding.auth_status.status.ok
+                    return
                 if case in ('cancel', 'invalid'):
                     assert binding.store.snapshot().cookie_file is None
                     assert getattr(app.state, _APP_KEY) is initial
