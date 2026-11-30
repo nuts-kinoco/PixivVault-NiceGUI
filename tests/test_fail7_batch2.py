@@ -161,15 +161,22 @@ async def test_z04_network_retains_results_and_local_library_continues(tmp_path,
         await drain_personal_view(view,initial);client.delete();vault.close();services.close()
 
 
-def test_z04_other_callers_keep_expiry_fallback():
-    from pixivvault_nicegui.premium_read import PremiumSearch
+def test_z04_expired_borrowed_payout_requires_an_explicit_own_choice():
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
     class V:
         def status(self):return dict(open=True,mode='nana7mi',transport_available=True)
         def search(self,*a,**kw):raise VaultError('expired-payout')
     class Reader:
-        def require_identity(self):self._verified_identity = '1'; return self._verified_identity
-        def search_illusts(self,*a,**kw):return {'works':[]}
-    assert PremiumSearch(V(),Reader()).search('tag')['illusts']==[]
+        def __init__(self):self.calls=[]
+        def require_identity(self):self.calls.append('identity');return '1'
+        def search_illusts(self,*a,**kw):self.calls.append('search');return {'works':[]}
+    reader=Reader()
+    adapter=PremiumSearch(V(),reader)
+    with pytest.raises(BorrowedReadUnavailable,match='expired-payout') as failure:
+        adapter.search('tag')
+    assert failure.value.may_use_own and reader.calls==[]
+    assert adapter.search('tag',own_once=True)['illusts']==[]
+    assert reader.calls==['identity','search']
 
 
 @pytest.mark.parametrize('code',['pixiv-network-stopped','premium-budget-unavailable','stale-session'])
