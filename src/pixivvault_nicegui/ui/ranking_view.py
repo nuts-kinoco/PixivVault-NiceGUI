@@ -9,6 +9,7 @@ from nicegui import ui
 
 from .management_dialog import focus_after_dialog, managed_dialog
 from ..ranking_source import RankingQuery, RankingUnavailable, MODES, CONTENTS, SORTS, merge_pages, sorted_items
+from ..premium_read import BorrowedReadUnavailable
 from .artwork_page import PageLabel
 from .gallery import GalleryView
 from .ranking_card_menus import RankingCardMenus
@@ -113,6 +114,7 @@ class RankingView(RankingCardMenus):
             _, _, filter_controls = manual_toolbar(self.root, 'ranking', tuple(conditions.default_slot.children), index=1)
             conditions.delete()
             self.notice=ui.label('条件を選び、取得してください。').props('role=status data-testid=ranking-notice')
+            self._build_borrow_choice()
             self._build_hide_status()
             self.gallery=_RankingGallery(self.proxy,card_size=card_size,on_size_change=on_size_change)
             self.gallery.owner=self
@@ -153,6 +155,7 @@ class RankingView(RankingCardMenus):
     def changed(self,*,refresh=False):
         if self.closed or self._syncing_controls:return
         self.epoch+=1
+        self._clear_borrow_choice()
         self._condition_pending=False
         self._close_calendar()
         self._sync_date_button()
@@ -275,7 +278,61 @@ class RankingView(RankingCardMenus):
         self.gallery.more_button.set_enabled(matches)
         self.sort.set_enabled(matches and not self.page.query.tag)
     def _retained_notice(self,text):
-        return text+(' 前の一覧を保持しています。' if self.page is not None else '')
+        return text+(f' 前の一覧を保持しています。{self.page.order_label}' if self.page is not None else '')
+
+    def _build_borrow_choice(self):
+        self._borrow_choice = None
+        self._borrow_controls = ui.column().classes('w-full gap-1').style('flex:none;min-width:0').props(
+            'data-testid=borrow-read-choice')
+        self._borrow_controls.set_visibility(False)
+
+    def _clear_borrow_choice(self):
+        self._borrow_choice = None
+        controls = getattr(self, '_borrow_controls', None)
+        if controls is not None:
+            controls.set_visibility(False)
+            controls.clear()
+
+    def _show_borrow_choice(self,error,*,append):
+        controls = getattr(self, '_borrow_controls', None)
+        if controls is None:
+            return
+        self._borrow_choice = error
+        epoch, page = self.epoch, self.page
+        restart = (error.code in ('locked','stale-page','restart-borrowed-read')
+                   or (error.code == 'paging-account-unavailable' and error.retry_seconds is None))
+
+        async def choose(own=False):
+            if (self._borrow_choice is not error or self.epoch != epoch or self.page is not page
+                    or not self.active or self.closed or self.busy or (own and not error.may_use_own)):
+                return
+            self._clear_borrow_choice()
+            if own:
+                await self.load(own_once=True)
+            else:
+                await self._retry_borrowed(append and not restart)
+
+        with controls:
+            if wait := error.wait_message():
+                ui.label(wait).classes('pv-subtitle')
+            note = error.own_note
+            if append and restart:
+                note = '借用で再試行すると先頭から開きます。 ' + note
+            elif append and error.may_use_own:
+                note = '本人の経路を選ぶと、先頭から開きます。 ' + note
+            if note:
+                ui.label(note).classes('pv-subtitle w-full').style('overflow-wrap:anywhere')
+            with ui.row().classes('w-full items-center gap-2'):
+                ui.button('借用で再試行',on_click=choose).props('outline no-caps data-testid=borrow-read-retry')
+                if error.may_use_own:
+                    async def choose_own():
+                        await choose(own=True)
+                    ui.button('今回だけ自分の Cookie で開く',on_click=choose_own).props(
+                        'outline no-caps data-testid=borrow-read-own')
+        controls.set_visibility(True)
+
+    async def _retry_borrowed(self,append):
+        await self.load(append=append,borrow_only=True)
     async def refresh(self):
         """「取得・更新」: 好みの集合を引き直してから取得する（元 _on_refresh, ranking_tab.py:1275-1277）。"""
         await self.load(refresh_preferences=True)
@@ -305,7 +362,7 @@ class RankingView(RankingCardMenus):
             raise
         return pin, reader
 
-    async def load(self,*,append=False,refresh_preferences=False):
+    async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy:return
         epoch=self.epoch
         try:query=self.query()
@@ -313,6 +370,7 @@ class RankingView(RankingCardMenus):
             self.notice.set_text(self._retained_notice('日付・モード・検索条件を確認してください。'))
             self._sync_result_controls();return
         if append and (self.page is None or self.page.query!=query or self.page.exhausted):return
+        self._clear_borrow_choice()
         self._condition_pending=False
         self.busy=True;self.fetch_button.disable();self.gallery.more_button.disable()
         if append:self.gallery.more_button.set_text('読み込み中…')
@@ -323,7 +381,8 @@ class RankingView(RankingCardMenus):
         old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
         try:
             candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
-                **({'previous':self.page} if append and getattr(self.page,'page_session',None) is not None else {}))
+                **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
+                **({'borrow_only':True} if borrow_only else {}))
             if self.closed or not self.active or epoch!=self.epoch:return
             merged=merge_pages(self.page if append else None,candidate)
             records = {item.record.work_id: item.record for item in merged.items}
@@ -361,6 +420,9 @@ class RankingView(RankingCardMenus):
                 if code == 'shared-get-outcome-uncertain':
                     from .shared_get_recovery_view import UNCERTAIN_MESSAGE
                     message = UNCERTAIN_MESSAGE
+                elif isinstance(error,BorrowedReadUnavailable):
+                    message = error.message()
+                    self._show_borrow_choice(error,append=append)
                 else:
                     message = unavailable_message(code, reason=getattr(error, 'reason', None)) or '取得できませんでした。再試行してください。'
                 self.notice.set_text(self._retained_notice(message))
@@ -443,6 +505,7 @@ class RankingView(RankingCardMenus):
         if self.active!=bool(active):self.epoch+=1
         self.active=bool(active) and not self.closed;self.gallery.set_viewer_active(self.active)
         if not self.active:
+            self._clear_borrow_choice()
             self._condition_pending=False;self._close_calendar()
         else:
             self._schedule_first_load()

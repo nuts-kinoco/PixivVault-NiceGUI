@@ -1,12 +1,12 @@
 """Encrypted, conservative request reservations; no server quota is invented."""
 import hashlib
 import json
-import os
 import threading
 import time
 from uuid import uuid4
 from .external_vault import VaultError
-from .managed_downloads import _safe_path,_read_bounded,_write,_fsync_dir
+from .managed_downloads import _safe_path,_write,_fsync_dir
+from .managed_generations import _read_shared,_replace_retrying
 from .fs_paths import native_io_path
 
 class PremiumRequestLimit(VaultError):
@@ -26,7 +26,7 @@ class PremiumRequestBudget:
         _safe_path(self.path,file=True)
         if not native_io_path(self.path).exists():return {'events':{},'cooldowns':{},'last_at':0}
         try:
-            state=self.vault.crypto.decrypt(_read_bounded(self.path,262144),self.vault._key)
+            state=self.vault.crypto.decrypt(_read_shared(self.path,262144),self.vault._key)
             if set(state)!={'events','cooldowns','last_at'} or type(state['events']) is not dict or type(state['cooldowns']) is not dict:raise ValueError()
             if len(state['events'])>128 or len(state['cooldowns'])>128:raise ValueError()
             for name,values in state['events'].items():
@@ -40,7 +40,7 @@ class PremiumRequestBudget:
         try:
             _write(temporary,self.vault.crypto.encrypt(state,self.vault._key))
             _safe_path(self.path,file=True)
-            os.replace(native_io_path(temporary),native_io_path(self.path));_fsync_dir(self.vault.root)
+            _replace_retrying(temporary,self.path);_fsync_dir(self.vault.root)
         except Exception:raise VaultError('premium-budget-unavailable') from None
         finally:
             if native_io_path(temporary).exists():native_io_path(temporary).unlink()
@@ -85,13 +85,15 @@ class PremiumRequestBudget:
             state=self._load();self._trim(state,self.vault.clock())
             return len(state['events'].get('payout:'+str(uid),[])),len(state['events'].get(self.account(slot),[]))
     def summary(self,data):
-        with self._lock:
-            state=self._load();now=self.vault.clock();self._trim(state,now)
-            result=[]
-            for index,uid in enumerate(data['shaft_uids']):
-                slot=data['slots'][str(uid)];account=self.account(slot);events=state['events'].get(account,[])
-                until=max(state['cooldowns'].get(account,0),events[0]+self.borrow_window if len(events)>=self.borrow_limit else 0,
-                    slot.get('backoff_until',0),slot.get('payout_not_before',0))
-                result.append(dict(index=index+1,payouts=len(state['events'].get('payout:'+str(uid),[])),
-                    payout_limit=self.payout_limit,borrowed=len(events),borrow_limit=self.borrow_limit,wait=max(0,until-now)))
-            return tuple(result)
+        # The vault keeps its key stable while calling this method. The budget
+        # file is replaced atomically, so a read can use either complete
+        # version without waiting for a reservation that checks authorization.
+        state=self._load();now=self.vault.clock();self._trim(state,now)
+        result=[]
+        for index,uid in enumerate(data['shaft_uids']):
+            slot=data['slots'][str(uid)];account=self.account(slot);events=state['events'].get(account,[])
+            until=max(state['cooldowns'].get(account,0),events[0]+self.borrow_window if len(events)>=self.borrow_limit else 0,
+                slot.get('backoff_until',0),slot.get('payout_not_before',0))
+            result.append(dict(index=index+1,payouts=len(state['events'].get('payout:'+str(uid),[])),
+                payout_limit=self.payout_limit,borrowed=len(events),borrow_limit=self.borrow_limit,wait=max(0,until-now)))
+        return tuple(result)

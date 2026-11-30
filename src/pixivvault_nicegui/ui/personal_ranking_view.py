@@ -8,6 +8,7 @@ from nicegui import ui
 from ..personal_ranking import (PersonalRankingSource,normalize_personal_filters,apply_personal_filters,
     active_filter_descriptors,_DATE_PRESETS,_SORT_PRESETS,_BOOKMARK_PRESETS)
 from ..external_vault import RANKING_CANDIDATES_OPEN_KEY
+from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready
 from .action_controls import refresh_button
 from .library_filter_panel import LibraryFilterPanel
 from .ranking_view import RankingView,_ViewServices,_RankingGallery
@@ -22,7 +23,6 @@ class PersonalRankingView(RankingView):
     def _schedule_first_load(self):pass  # original auto-fetch is only the public ranking tab
     def __init__(self,services,*,card_size='large',on_size_change=None):
         self.services=services;self.proxy=_ViewServices(services);self.vault=getattr(services,'external_vault',None)
-        from ..premium_read import PremiumSearch
         reader=getattr(services,'live_client',None)
         self.source=PersonalRankingSource(PremiumSearch(self.vault,reader,preserve_expiry=True)) if self.vault or reader else None
         self.active=False;self.closed=False;self.busy=False;self.epoch=0;self._open_generation=0;self.page=None;self.pin=None
@@ -90,6 +90,7 @@ class PersonalRankingView(RankingView):
             self.candidates_toolbar, self.candidates_toggle, panel = manual_toolbar(
                 self.root, 'personal', (*tools.default_slot.children, candidates), opened=self._candidates_open,
                 index=1, title='絞り込み')
+            panel.style('box-sizing:border-box')
             tools.delete()
             self.candidates_toggle.props['data-testid'] = 'personal-candidates-toggle'
             self.candidates_closed_label, self.candidates_open_label = self.candidates_toggle.default_slot.children
@@ -101,6 +102,7 @@ class PersonalRankingView(RankingView):
             with ui.row().classes('pv-personal-status items-center gap-2 w-full'):
                 self.notice=ui.label('').classes('pv-subtitle').props('role=status data-testid=personal-notice')
                 self._build_hide_status()
+            self._build_borrow_choice()
             with ui.row().classes('pv-library-body pv-personal-body w-full no-wrap'):
                 with LibraryFilterPanel.container(testid='personal-filter-panel',label=f'{PERSONAL_RANKING_LABEL}の絞り込み') as self.filter_panel:
                     ui.label('絞り込み').classes('pv-library-heading pv-serif-heading')
@@ -258,6 +260,11 @@ class PersonalRankingView(RankingView):
             status={}
         return bool(status.get('open') and status.get('mode')=='nana7mi'
                     and status.get('transport_available'))
+    def _can_request_search(self):
+        adapter = getattr(self.source,'vault',None)
+        if isinstance(adapter,PremiumSearch) and adapter.requestable():
+            return True
+        return self._search_available()
     def _show_unfetched(self):
         """Reset the display when there is no usable search context."""
         self.gallery.replace_artworks(())
@@ -354,7 +361,9 @@ class PersonalRankingView(RankingView):
         self.tags.set_enabled(self._failed_vault_epoch is None)
         self.r18.set_enabled(enabled)  # 元 ranking_tab.py:2062: 借用検索が使えるときだけ操作できる
         has_tags=bool(self.selected_tags())
-        usable=enabled and has_tags and self.active and not self.closed and not self.busy
+        adapter = getattr(self.source,'vault',None)
+        requestable = enabled or (isinstance(adapter,PremiumSearch) and adapter.requestable())
+        usable=requestable and has_tags and self.active and not self.closed and not self.busy
         self.fetch_button.set_enabled(usable)
         # When exhausted the original gallery hides the entire more-cell.
         # Retain its existing enabled state for a future replacement page;
@@ -363,7 +372,7 @@ class PersonalRankingView(RankingView):
         if update_notice:
             if self._search_failure_notice is not None:
                 self._render_search_failure()
-            elif not enabled:
+            elif not requestable:
                 self.notice.set_text('借用プレミアムをONにして、借用アカウントを更新してください。' if status.get('crypto_available') else '借用アカウント検索は未設定、または暗号化依存が利用できません。')
             elif not has_tags:
                 self.notice.set_text('タグを選び、取得してください。')
@@ -376,6 +385,7 @@ class PersonalRankingView(RankingView):
             self.exclusions[key].set_enabled(context_key in context)
     def changed(self):
         self.epoch+=1;self._refresh_chips()
+        self._clear_borrow_choice()
         self._search_failure_notice = None
         if self.page is not None:
             self.render()
@@ -392,7 +402,7 @@ class PersonalRankingView(RankingView):
         タグが無い・借用検索が使えない（取得停止中など）ときは通信しない。連続した変更は
         継承した _load_changed_conditions が 1 本にまとめる。load() の中で取得停止ゲートを通る。
         """
-        if self.closed or not self.active or not self.selected_tags() or not self._search_available():return
+        if self.closed or not self.active or not self.selected_tags() or not self._can_request_search():return
         self._condition_pending=True
         self.notice.set_text('条件が変わりました。最新の一覧を取得します。')
         if self._condition_task is None or self._condition_task.done():
@@ -443,16 +453,18 @@ class PersonalRankingView(RankingView):
         # The original personal search replaces its card cache on explicit refresh.
         await self.load(retry_thumbnails=True)
 
-    async def load(self,*,append=False,retry_thumbnails=False):
+    async def load(self,*,append=False,retry_thumbnails=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy or self.source is None:return
-        if append and (not self._current_page() or self.page.exhausted or self._search_failure_notice is not None):return
+        if append and (not self._current_page() or self.page.exhausted
+                or (self._search_failure_notice is not None and not borrow_only)):return
         epoch=self.epoch;tags=self.selected_tags();filters=self.current_filters()
         if not tags:self.notice.set_text('タグを選択してください。');return
-        if not self._search_available():
+        if not (own_once or borrow_only or self._can_request_search()):
             self.availability()
             return
         self._condition_pending = False  # An explicit fetch satisfies the same queued conditions.
         self._search_failure_notice = None
+        self._clear_borrow_choice()
         r18, exclude_ai = bool(self.r18.value), bool(self.ai.value)
         dates = {key: value for key, value in zip(('start_date','end_date'), self._server_dates()) if value}
         self.busy=True;self.fetch_button.disable();self.gallery.more_button.disable();self.notice.set_text('取得中…')
@@ -465,11 +477,12 @@ class PersonalRankingView(RankingView):
             context = await asyncio.shield(pending)
             if context is None or self.closed or not self.active or epoch != self.epoch:
                 return
-            if not self._search_available():
+            if not (own_once or borrow_only or self._can_request_search()):
                 self._show_search_failure('検索中に借用アカウント検索を利用できなくなりました。接続状態を確認してください。')
                 return
             candidate=await asyncio.to_thread(self.source.fetch,tags,filters,r18=r18,exclude_ai=exclude_ai,
-                previous=self.page if append else None,author_counts=context.get('author_counts'), **dates)
+                previous=self.page if append else None,author_counts=context.get('author_counts'), **dates,
+                **({'own_once':True} if own_once else {}), **({'borrow_only':True} if borrow_only else {}))
             if self.closed or not self.active or epoch != self.epoch:
                 return
             available = self._search_available()
@@ -480,7 +493,7 @@ class PersonalRankingView(RankingView):
                     message = unavailable_message(candidate.source_warning) + ' ' + message
                 self._show_search_failure(message)
                 return
-            if not available:
+            if not available or (candidate.route == 'borrowed' and not borrowed_ready(self.vault)):
                 self._show_search_failure('検索中に借用アカウント検索を利用できなくなりました。接続状態を確認してください。')
                 return
             records = {r['item'].record.work_id: r['item'].record for r in candidate.rows}
@@ -501,8 +514,11 @@ class PersonalRankingView(RankingView):
             if not self.closed and self.active and epoch==self.epoch:
                 code=getattr(error,'code',None)
                 import logging
-                logging.getLogger(__name__).warning('personal search failed: %s code=%s reason=%s',type(error).__name__,code,getattr(error,'reason',None))
-                if code in ('invalid-grant','token-unavailable') and self.vault is not None:
+                logging.getLogger(__name__).warning('personal search failed: %s',type(error).__name__)
+                if isinstance(error,BorrowedReadUnavailable):
+                    self.notice.set_text(error.message())
+                    self._show_borrow_choice(error,append=append)
+                elif code in ('invalid-grant','token-unavailable') and self.vault is not None:
                     self._failed_vault_epoch=self.vault.status().get('auto_unlock_epoch',0)
                     self.notice.set_text('借用アカウントを利用できません。借用プレミアムを一度OFFにしてから再度ONにし、アカウントを確認してください。')
                 else:
@@ -536,7 +552,7 @@ class PersonalRankingView(RankingView):
     def _render_search_failure(self):
         message = self._search_failure_notice
         if self.page is not None and not self.page.remote_error:
-            message += ' 直前の検索結果を表示しています。'
+            message += f' 直前の検索結果を表示しています。{self.page.order_label}'
             self.gallery.counter.set_text('前の検索結果')
             self.gallery.more_cell.set_visibility(False)
         self.notice.set_text(message)

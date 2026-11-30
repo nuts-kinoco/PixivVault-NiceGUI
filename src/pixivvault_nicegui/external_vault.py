@@ -223,6 +223,7 @@ class ExternalVaultService:
         self._read_busy_timeout=max(0,read_busy_timeout)
         self._mutex=threading.RLock();self._busy=threading.Lock();self._data=None;self._key=None;self._meta=None
         self._auto_unlock_save_failed=False
+        self._locked_read_revision=None
         self._unlock_intent_lock=threading.RLock();self._unlock_intent_epoch=0
         self._epoch=0;self._round=0;self._closed=False;self._revision=None;self._owner=None;self._pages={};self._keeper=None;self._keeper_stop=threading.Event()
         self._owner_writable=False
@@ -775,12 +776,35 @@ class ExternalVaultService:
     def lock(self):
         self._invalidate_unlock_requests()
         with self._mutex:
+            if self._data is not None:
+                self._locked_read_revision=None
+                try:self.require_own_read_safe()
+                except Exception:pass  # Lock still takes effect; the read choice stays unavailable.
+                else:self._locked_read_revision=self._revision
             self._keeper_stop.set();self._data=None;self._key=None;self._meta=None;self._pages.clear();self._epoch+=1
             self._auto_unlock_save_failed=False
             if hasattr(self.transport,'clear_pending'):self.transport.clear_pending()
             # Do not claim confirmed lock/close if a custom transport reported
             # poison but returned normally from its cancellation callback.
             self._require_transport_healthy()
+    def require_own_read_safe(self):
+        """Check known local state without opening the vault or changing its generation."""
+        with self._mutex:
+            self._require_transport_healthy()
+            try:
+                if (self._closed or self._inspection_error is not None or self._auto_unlock_save_failed
+                        or self._pointer()!=self._revision
+                        or (self._revision is not None and self._disk_auto()['state']=='unknown')):
+                    raise VaultError('vault-state-unavailable')
+            except Exception:
+                raise VaultError('vault-state-unavailable') from None
+            if self._data is None:
+                if self._revision!=self._locked_read_revision:
+                    raise VaultError('vault-state-unavailable')
+            else:
+                if any(slot.get('oauth_send_pending') for slot in self._data['slots'].values()):
+                    raise VaultError('pixiv-outcome-uncertain')
+                self.premium_pool_status()
     def registered_uids(self):
         """UIDs of the opened vault in registration order; None while locked."""
         with self._mutex:
@@ -1139,9 +1163,14 @@ class ExternalVaultService:
                       hmac.compare_digest(hashlib.sha256(token.encode()).digest(),page_session.token_digest))
                 left=remaining(slot,self.clock())
                 if (not token or not same or slot.get('consecutive_failures',0)>=3
-                        or (left is not None and left<=0)
-                        or (self._request_budget is not None and self._request_budget.blocked_until(slot)>self.clock())):
+                        or (left is not None and left<=0)):
                     raise VaultError('paging-account-unavailable')
+                if self._request_budget is not None:
+                    retry_at=self._request_budget.blocked_until(slot)
+                    if retry_at>self.clock():
+                        error=VaultError('paging-account-unavailable')
+                        error.retry_at=retry_at
+                        raise error
             else:uid=self._select(data)
             refreshed=False;payout_errors=[]
             try:
@@ -1200,12 +1229,18 @@ class ExternalVaultService:
                         if isinstance(error,VaultError) and error.code=='borrowed-rate-limited':
                             if self._request_budget is None:raise VaultError('premium-budget-unavailable') from None
                             self._request_budget.cooldown(slot,error.retry_at)
-                            if pinned:raise VaultError('paging-account-unavailable') from None
+                            if pinned:
+                                paging_error=VaultError('paging-account-unavailable')
+                                paging_error.retry_at=error.retry_at
+                                raise paging_error from None
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
                         if isinstance(error,VaultError) and error.code=='account-cooldown':
-                            if pinned:raise VaultError('paging-account-unavailable') from None
+                            if pinned:
+                                paging_error=VaultError('paging-account-unavailable')
+                                paging_error.retry_at=getattr(error,'retry_at',None)
+                                raise paging_error from None
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue

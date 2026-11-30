@@ -245,6 +245,7 @@ def merge_personal_page(existing_items, new_items, raw_count, has_next,
 from dataclasses import dataclass,field
 from .ranking_source import RankingQuery, parse_item
 from .external_vault import VaultError
+from .premium_read import PremiumSearch
 
 @dataclass(frozen=True)
 class PersonalPage:
@@ -257,6 +258,7 @@ class PersonalPage:
     raw_seen_ids: frozenset[str]=field(default_factory=frozenset,repr=False,compare=False)
     remote_error: str=''  # bounded code only; never raw transport exceptions
     source_warning: str=''
+    route: str=''
 
 
 def normalize_item(raw):
@@ -278,7 +280,7 @@ def normalize_item(raw):
 
 class PersonalRankingSource:
     def __init__(self,vault):self.vault=vault
-    def fetch(self,tags,filters,*,r18=False,exclude_ai=False,previous=None,author_counts=None,start_date=None,end_date=None):
+    def fetch(self,tags,filters,*,r18=False,exclude_ai=False,previous=None,author_counts=None,start_date=None,end_date=None,own_once=False,borrow_only=False):
         tags=tuple(dict.fromkeys(t.strip() for t in tags if type(t) is str and t.strip()))
         if not tags:raise VaultError('missing-tags')
         filters=normalize_personal_filters(filters)
@@ -288,6 +290,9 @@ class PersonalRankingSource:
         offset=previous.offset if previous else 0
         paging={'page_session':previous.page_session} if previous is not None and previous.page_session is not None else {}
         if getattr(self.vault,'supports_page_sessions',False):paging['with_page_session']=True
+        if isinstance(self.vault,PremiumSearch):
+            if previous is not None or borrow_only:paging['borrow_only']=True
+            if own_once:paging['own_once']=True
         remote_error=''
         try:
             packet=self.vault.search(' '.join(tags),filters['bookmark_min'],sort=filters['sort'],r18=r18,exclude_ai=exclude_ai,offset=offset,**dates,**paging)
@@ -314,4 +319,4 @@ class PersonalRankingSource:
         if exclude_ai and previous is not None:
             exhausted=not bool(packet.get('next_url')) or not raw or not (raw_ids-seen_raw)
         return PersonalPage(tuple(merged),next_offset,exhausted,key,packet.get('order_label',''),packet.get('_borrow_session'),seen_raw|raw_ids,remote_error,
-            'expired-payout' if packet.get('_borrow_warning')=='expired-payout' else '')
+            'expired-payout' if packet.get('_borrow_warning')=='expired-payout' else '',packet.get('_read_route',''))
