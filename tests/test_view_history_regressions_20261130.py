@@ -300,6 +300,29 @@ async def test_library_id_and_url_search_open_the_recorded_work(tmp_path, term):
         services.close()
 
 
+def test_history_projection_keeps_unaffected_work_objects():
+    from dataclasses import replace
+    from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
+
+    art = Artwork(WORK, 'Sample', 'Artist', author_id=AUTHOR, viewed=True)
+    other = replace(art, work_id='800003', viewed=False)
+    base = LibrarySnapshot((LibraryWork(art, AUTHOR, view_count=3), LibraryWork(other, AUTHOR)))
+    services = ApplicationServices(0)
+    services.library = base
+    services.discovery = SimpleNamespace(view_history_counts={WORK: 3},
+                                         view_history_includes_legacy=True, close=lambda: None)
+    try:
+        before = services.library_snapshot()
+        services.discovery.view_history_counts = {WORK: 4}
+        after = services.library_snapshot()
+        assert [work.view_count for work in after.works] == [4, 0]
+        assert after.works[1] is before.works[1] is base.works[1]
+        assert before.works[0].view_count == 3
+        assert services.library_snapshot() is after
+    finally:
+        services.close()
+
+
 def test_borrowed_viewer_does_not_use_own_animation_reader():
     from pixivvault_nicegui.pixiv_read_client import PublicImageReadClient
 

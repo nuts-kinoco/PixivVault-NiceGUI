@@ -2869,24 +2869,57 @@ class ApplicationServices:
         counts = getattr(history, 'view_history_counts', None)
         if counts is None:
             return self.library
+        base = self.library
+        includes_legacy = history.view_history_includes_legacy
+        cached = getattr(self, '_library_history_index', None)
         previous = getattr(self, '_library_with_history', None)
-        if previous is not None and previous[0] is self.library and previous[1] is counts:
-            return previous[2]
+        if cached is None or cached[0] is not base:
+            positions = {work.work_id: index for index, work in enumerate(base.works)}
+            legacy_ids = {work.work_id for work in base.works
+                          if work.view_count or work.artwork.viewed}
+            self._library_history_index = (base, positions, legacy_ids)
+            previous = None
+        else:
+            _, positions, legacy_ids = cached
+
+        if previous is None:
+            projected = base
+            changed_ids = counts.keys() | legacy_ids if includes_legacy else counts.keys()
+        else:
+            old_counts, old_includes_legacy, projected = previous
+            if old_counts is counts and old_includes_legacy == includes_legacy:
+                return projected
+            changed_ids = counts.keys() | old_counts.keys()
+            if old_includes_legacy != includes_legacy:
+                changed_ids |= legacy_ids
+
         from dataclasses import replace
 
-        works = []
-        for work in self.library.works:
-            count = counts.get(work.work_id, 0)
-            if not history.view_history_includes_legacy:
-                if not count:
-                    works.append(work)
-                    continue
-                count += work.view_count
-            works.append(replace(work, view_count=count,
-                                 artwork=replace(work.artwork, viewed=bool(count))))
-        projected = LibrarySnapshot(tuple(works), self.library.author_capacities,
-                                    self.library.author_names)
-        self._library_with_history = (self.library, counts, projected)
+        works = None
+        for work_id in changed_ids:
+            count = counts.get(work_id, 0)
+            if (previous is not None and old_includes_legacy == includes_legacy
+                    and old_counts.get(work_id, 0) == count):
+                continue
+            index = positions.get(work_id)
+            if index is None:
+                continue
+            source = base.works[index]
+            if includes_legacy or count:
+                count += 0 if includes_legacy else source.view_count
+                viewed = bool(count)
+            else:
+                count, viewed = source.view_count, source.artwork.viewed
+            work = projected.works[index]
+            if work.view_count == count and work.artwork.viewed == viewed:
+                continue
+            if works is None:
+                works = list(projected.works)
+            works[index] = replace(source, view_count=count,
+                                   artwork=replace(source.artwork, viewed=viewed))
+        if works is not None:
+            projected = LibrarySnapshot(tuple(works), base.author_capacities, base.author_names)
+        self._library_with_history = (counts, includes_legacy, projected)
         return projected
 
     def _validate_library_ids(self, snapshot):

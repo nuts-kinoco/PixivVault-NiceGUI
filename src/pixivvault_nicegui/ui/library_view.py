@@ -1014,6 +1014,9 @@ class LibraryView(ViewerController):
     def reload(self, *, preserve: bool = False, after_viewer: bool = False) -> None:
         if self.closed or not self.active:
             return
+        if after_viewer and self._viewer_state.viewer_open:
+            self._reload_after_viewer = True
+            return
         if preserve and self._rendered_source is not None and not self.load_error:
             try:
                 current = self.services.acquire_library_images()
@@ -1030,9 +1033,6 @@ class LibraryView(ViewerController):
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
                 return
-        if after_viewer and self._viewer_state.viewer_open:
-            self._reload_after_viewer = True
-            return
         self._reload_after_viewer = False
         if self.similarity is not None:self.similarity.invalidate()
         self.filter_panel.invalidate()
