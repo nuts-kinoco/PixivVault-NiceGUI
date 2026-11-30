@@ -69,7 +69,6 @@ class ViewerController:
                 self._borrow_own = PageButton('今回だけ自分の Cookie で開く').props(
                     'outline no-caps data-testid=viewer-borrow-own')
             self._stage2_choices.set_visibility(False)
-        self.viewer.page.bind(self._stage2_choices, self._borrow_note, self._borrow_retry, self._borrow_own)
         for button, own in ((self._borrow_retry, False), (self._borrow_own, True)):
             button.on('click', lambda event, own=own: self._choose_viewer_route(event.args, own),
                 js_handler=f"""event => {{
@@ -120,6 +119,7 @@ class ViewerController:
         self.viewer_image.on("load", self._image_loaded)
         self.viewer_image.on("error", self._image_failed)
         self.viewer.bind_transport()
+        self.viewer.page.bind(self._stage2_choices, self._borrow_note, self._borrow_retry, self._borrow_own)
 
     def set_viewer_active(self, active: bool) -> None:
         self._viewer_active = bool(active)
@@ -506,7 +506,8 @@ class ViewerController:
         client = getattr(self.viewer, 'client', None)
         if client is None or not client.has_socket_connection:
             return
-        provider = self._viewer_provider()
+        provider = getattr(self, '_stage2_pin', None) or getattr(
+            self, '_image_provider', self.services.images)
         try:
             if getattr(provider, 'is_animation', lambda _: False)(artwork.work_id):
                 return
