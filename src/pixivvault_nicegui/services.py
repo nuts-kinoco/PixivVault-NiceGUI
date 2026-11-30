@@ -2874,22 +2874,16 @@ class ApplicationServices:
             return self.library
         base = self.library
         includes_legacy = history.view_history_includes_legacy
-        cached = getattr(self, '_library_history_index', None)
-        previous = getattr(self, '_library_with_history', None)
-        if cached is None or cached[0] is not base:
+        cached = getattr(self, '_library_with_history', None)
+        same_base = cached is not None and cached[0] is base
+        if not same_base:
             positions = {work.work_id: index for index, work in enumerate(base.works)}
             legacy_ids = {work.work_id for work in base.works
                           if work.view_count or work.artwork.viewed}
-            self._library_history_index = (base, positions, legacy_ids)
-            previous = None
-        else:
-            _, positions, legacy_ids = cached
-
-        if previous is None:
             projected = base
             changed_ids = counts.keys() | legacy_ids if includes_legacy else counts.keys()
         else:
-            old_counts, old_includes_legacy, projected = previous
+            _, positions, legacy_ids, old_counts, old_includes_legacy, projected = cached
             if old_counts is counts and old_includes_legacy == includes_legacy:
                 return projected
             changed_ids = counts.keys() | old_counts.keys()
@@ -2901,7 +2895,7 @@ class ApplicationServices:
         works = None
         for work_id in changed_ids:
             count = counts.get(work_id, 0)
-            if (previous is not None and old_includes_legacy == includes_legacy
+            if (same_base and old_includes_legacy == includes_legacy
                     and old_counts.get(work_id, 0) == count):
                 continue
             index = positions.get(work_id)
@@ -2922,7 +2916,8 @@ class ApplicationServices:
                                    artwork=replace(source.artwork, viewed=viewed))
         if works is not None:
             projected = LibrarySnapshot(tuple(works), base.author_capacities, base.author_names)
-        self._library_with_history = (counts, includes_legacy, projected)
+        # Keep the index and projection paired when another caller changes the base.
+        self._library_with_history = (base, positions, legacy_ids, counts, includes_legacy, projected)
         return projected
 
     def _validate_library_ids(self, snapshot):

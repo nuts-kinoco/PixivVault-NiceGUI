@@ -328,6 +328,12 @@ def test_history_projection_keeps_unaffected_work_objects():
         assert after.works[1] is before.works[1] is base.works[1]
         assert before.works[0].view_count == 3
         assert services.library_snapshot() is after
+        updated = replace(base.works[0], artwork=replace(art, title='Updated'))
+        services.library = LibrarySnapshot((base.works[1], updated))
+        refreshed = services.library_snapshot()
+        assert refreshed.works[0] is base.works[1]
+        assert refreshed.works[1].artwork.title == 'Updated'
+        assert refreshed.works[1].view_count == 4
     finally:
         services.close()
 
