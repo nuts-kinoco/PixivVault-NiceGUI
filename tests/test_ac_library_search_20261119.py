@@ -194,3 +194,31 @@ async def test_scope_tracks_borrow_permission(monkeypatch):
         client.delete()
         services.external_vault = None
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_enter_repeats_successful_pixiv_search(monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    vault = FakeVault()
+    services = ApplicationServices(live_client=FakeSource())
+    services.external_vault = vault
+    client = Client(ui.page('/_repeat_pixiv_search'))
+    try:
+        with client:
+            view = LibraryView(services, navigation_view='downloaded')
+            try:
+                view.set_search_scope('pixiv')
+                view.search_input.set_value('repeat')
+                view.search('repeat')
+                view.retry_pixiv_search()
+                await until(lambda: view.pixiv_query == 'repeat')
+                listener = next(x for x in view.search_input._event_listeners.values() if x.type == 'keydown.enter')
+                listener.handler(None)
+                await until(lambda: len(vault.calls) == 2 and not view.pixiv_loading)
+                assert vault.calls[0] == vault.calls[1]
+            finally:
+                view.close()
+    finally:
+        client.delete()
+        services.external_vault = None
+        services.close()
