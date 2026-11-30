@@ -800,7 +800,7 @@ class ExternalVaultService:
                 raise VaultError('vault-state-unavailable') from None
             if self._data is None:
                 if self._revision!=self._locked_read_revision:
-                    raise VaultError('vault-state-unavailable')
+                    raise VaultError('vault-unlock-required')
             else:
                 if any(slot.get('oauth_send_pending') for slot in self._data['slots'].values()):
                     raise VaultError('pixiv-outcome-uncertain')

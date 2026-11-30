@@ -450,7 +450,7 @@ def test_confirmed_vault_lock_and_uncertain_vault_lock_differ(tmp_path):
         vault.unlock('synthetic-password')
         vault._data['slots']['1']['oauth_send_pending']=True
         vault.lock()
-        with pytest.raises(VaultError,match='vault-state-unavailable'):
+        with pytest.raises(VaultError,match='vault-unlock-required'):
             adapter.search('sample',own_once=True)
         assert len(own.calls)==2
     finally:

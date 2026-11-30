@@ -13,14 +13,13 @@ import hmac
 import json
 import math
 import threading
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     remaining, normalize_data)
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _READ_DEADLINE, _check_time
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _READ_DEADLINE
 from .request_policy import (
-    RequestAdmission, _SerialGetNotSent, lane_scope, request_checkpoint,
-    request_scope, request_send_checkpoint, serial_get_wait,
+    _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -30,10 +29,45 @@ OAUTH='https://oauth.secure.pixiv.net/auth/token'
 SEARCH='https://app-api.pixiv.net/v1/search/illust'
 RANKING='https://app-api.pixiv.net/v1/illust/ranking'
 APP_READ_ROUTES=(SEARCH,RANKING)
-# Dedicated process-wide clock, as in the original borrow coordinator.
 _BORROWED_GET_INTERVAL = 0.3
-_BORROWED_GET_ADMISSION = RequestAdmission(
-    lambda: _BORROWED_GET_INTERVAL, jitter=lambda *_: _BORROWED_GET_INTERVAL)
+
+
+class _BorrowedGetPacer:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._next = None
+        self.clock = monotonic
+        self.sleep = sleep
+
+    def _poll(self, deadline):
+        serial_get_checkpoint()
+        remaining = deadline - self.clock()
+        if remaining <= 0:
+            raise _SerialGetNotSent(ReadDeadlineExceeded())
+        return min(remaining, 0.1)
+
+    @contextmanager
+    def turn(self, deadline):
+        # Keep the turn through dispatch: opening the shared gate or setting
+        # up TLS may delay the actual send beyond the initial wait.
+        while not self._lock.acquire(timeout=self._poll(deadline)):
+            pass
+        try:
+            while True:
+                poll = self._poll(deadline)
+                left = 0 if self._next is None else self._next - self.clock()
+                if left <= 0:
+                    break
+                self.sleep(min(left, poll))
+            yield
+        finally:
+            self._lock.release()
+
+    def sent(self):
+        self._next = self.clock() + _BORROWED_GET_INTERVAL
+
+
+_BORROWED_GET_ADMISSION = _BorrowedGetPacer()
 
 def ranking_params(*,mode='day',date=None,offset=0):
     if mode not in ('day','week','month','week_rookie','day_r18','week_r18'):
@@ -246,17 +280,6 @@ class ShaftTransport:
         if self._premium_authorized is not None:
             self._premium_authorized()
 
-    def _wait_for_borrowed_send(self, deadline):
-        try:
-            with request_scope(checkpoint=self._check_borrowed_send), lane_scope('background'):
-                _BORROWED_GET_ADMISSION(deadline)
-                request_checkpoint()
-                request_send_checkpoint()
-                _check_time(deadline)
-        except Exception as error:
-            # Refusals before HTTP bytes must close the shared GET intent.
-            raise _SerialGetNotSent(error) from None
-
     def _request(self,method,url,headers,body=None,*,reserve=None):
         """Admit Pixiv and Shaft requests through the sealed shared STOP.
 
@@ -312,7 +335,9 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
-            if borrowed_get:self._wait_for_borrowed_send(deadline)
+            if borrowed_get:
+                serial_get_checkpoint(deadline)
+                _BORROWED_GET_ADMISSION.sent()
             if route==OAUTH:self._before_oauth_send()
             send_attempted=True
 
@@ -324,71 +349,74 @@ class ShaftTransport:
                 self.original=vault_error
                 Exception.__init__(self,'bounded Pixiv response nonfatal')
 
+        admission = serial_get_wait(deadline, self._check_borrowed_send) if borrowed_get else nullcontext()
+        pacing = _BORROWED_GET_ADMISSION.turn(deadline) if borrowed_get else nullcontext()
         try:
             if not self._pixiv_stop_bound:
                 # Standalone fakes still exercise the same borrow pacing.
                 if owned_wire:raise VaultError('shared-stop-migration-required')
                 if reserve is not None:reserve()
-                if borrowed_get:self._wait_for_borrowed_send(deadline)
-                return self._request_unfenced(method,url,headers,body)
+                with admission, pacing:
+                    if borrowed_get:observe_send()
+                    return self._request_unfenced(method,url,headers,body)
             if scope is None:raise VaultError('shared-stop-migration-required')
-            scope._check_owner()
-            admission = serial_get_wait(deadline, self._check_borrowed_send) if borrowed_get else nullcontext()
-            with admission, scope.gate.request():
-                try:
-                    if reserve is not None:reserve()
-                    if borrowed_get and not owned_wire:self._wait_for_borrowed_send(deadline)
-                    result=self._request_unfenced(method,url,headers,body,
-                        observe_status=observe_status,observe_send=observe_send)
-                    if not direct_pixiv:
-                        return result
-                    if method == 'GET' and not 200 <= result.status <= 599:
-                        unverified_reply=True
-                        raise VaultError('pixiv-outcome-uncertain')
-                    # A complete 408/425/5xx HTTP response does not establish
-                    # whether the already-sent Pixiv operation took effect.
-                    # Keep the shared gate's ordinary-error marker cleanup,
-                    # but prevent a second OAuth profile or GET by returning
-                    # the same uncertain-outcome code as body failures.
-                    if (isinstance(self.request,UrlopenVaultRequest)
-                            and route!=OAUTH and send_attempted
-                            and (result.status in (408,425) or
-                                 500<=result.status<=599)):
-                        raise VaultError('pixiv-outcome-uncertain')
-                except VaultError as error:
-                    if not direct_pixiv and not self.revocation_unverified:
-                        raise _NonfatalCarrier(error) from None
-                    if direct_pixiv and status_seen in STOP_STATUSES and not (route==OAUTH and status_seen in (400,403)):
-                        # Header status always overrides body, timeout and
-                        # even cleanup faults, before the durable gate unlock.
-                        rejected = HTTPStatusRejected(status_seen)
-                        rejected.cleanup_failed = self.revocation_unverified
-                        raise rejected from None
-                    # Preserve the Vault caller's uncertainty policy: never send
-                    # another OAuth profile or repeat this operation when
-                    # its result is unknown. A pre-send error retains its
-                    # original code and existing retry policy.
-                    # A failed socket shutdown/close has *not* proven that
-                    # the owner stopped, so keep that uncertainty durable.
-                    if self.revocation_unverified:
-                        raise _NonfatalCarrier(error, cleanup_failed=True) from None
-                    if (isinstance(self.request,UrlopenVaultRequest)
-                            or method == 'GET'):
-                        if (send_attempted
-                                and error.code!='stale-session'):
-                            error=VaultError('pixiv-outcome-uncertain')
-                        unverified = unverified_reply or (
-                            status_seen is not None and (not status_complete or status_seen < 200))
-                        raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
-                    raise
-                if route==OAUTH and result.status in (401,429):
-                    self._oauth_result_known()
-                challenge=_is_vault_challenge(result.body)
-                account_quota=(result.status==429 and route in APP_READ_ROUTES
-                    and self.borrowed_429_scope=='account' and not challenge)
-                if result.status in STOP_STATUSES and not account_quota and not (route==OAUTH and result.status in (400,403) and not challenge):
-                    raise HTTPStatusRejected(result.status)
-                return result
+            with admission, pacing:
+                scope._check_owner()
+                with scope.gate.request():
+                    try:
+                        if reserve is not None:reserve()
+                        if borrowed_get and not owned_wire:observe_send()
+                        result=self._request_unfenced(method,url,headers,body,
+                            observe_status=observe_status,observe_send=observe_send)
+                        if not direct_pixiv:
+                            return result
+                        if method == 'GET' and not 200 <= result.status <= 599:
+                            unverified_reply=True
+                            raise VaultError('pixiv-outcome-uncertain')
+                        # A complete 408/425/5xx HTTP response does not establish
+                        # whether the already-sent Pixiv operation took effect.
+                        # Keep the shared gate's ordinary-error marker cleanup,
+                        # but prevent a second OAuth profile or GET by returning
+                        # the same uncertain-outcome code as body failures.
+                        if (isinstance(self.request,UrlopenVaultRequest)
+                                and route!=OAUTH and send_attempted
+                                and (result.status in (408,425) or
+                                     500<=result.status<=599)):
+                            raise VaultError('pixiv-outcome-uncertain')
+                    except VaultError as error:
+                        if not direct_pixiv and not self.revocation_unverified:
+                            raise _NonfatalCarrier(error) from None
+                        if direct_pixiv and status_seen in STOP_STATUSES and not (route==OAUTH and status_seen in (400,403)):
+                            # Header status always overrides body, timeout and
+                            # even cleanup faults, before the durable gate unlock.
+                            rejected = HTTPStatusRejected(status_seen)
+                            rejected.cleanup_failed = self.revocation_unverified
+                            raise rejected from None
+                        # Preserve the Vault caller's uncertainty policy: never send
+                        # another OAuth profile or repeat this operation when
+                        # its result is unknown. A pre-send error retains its
+                        # original code and existing retry policy.
+                        # A failed socket shutdown/close has *not* proven that
+                        # the owner stopped, so keep that uncertainty durable.
+                        if self.revocation_unverified:
+                            raise _NonfatalCarrier(error, cleanup_failed=True) from None
+                        if (isinstance(self.request,UrlopenVaultRequest)
+                                or method == 'GET'):
+                            if (send_attempted
+                                    and error.code!='stale-session'):
+                                error=VaultError('pixiv-outcome-uncertain')
+                            unverified = unverified_reply or (
+                                status_seen is not None and (not status_complete or status_seen < 200))
+                            raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
+                        raise
+                    if route==OAUTH and result.status in (401,429):
+                        self._oauth_result_known()
+                    challenge=_is_vault_challenge(result.body)
+                    account_quota=(result.status==429 and route in APP_READ_ROUTES
+                        and self.borrowed_429_scope=='account' and not challenge)
+                    if result.status in STOP_STATUSES and not account_quota and not (route==OAUTH and result.status in (400,403) and not challenge):
+                        raise HTTPStatusRejected(result.status)
+                    return result
         except _NonfatalCarrier as carrier:
             raise carrier.original from None
         except _SerialGetNotSent as refusal:

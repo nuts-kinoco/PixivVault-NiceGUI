@@ -5,6 +5,11 @@ import time
 
 from .external_vault import VaultError
 
+_LOCKED_VAULT_GUIDANCE = (
+    '借用アカウントの保管庫がロックされています。設定の「借用プレミアムの状態」で'
+    '保管庫のパスワードを入力し、「保存済み状態を再確認（通信なし）」を押してください。'
+)
+
 WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
     'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
 AVAILABILITY_CODES = WAIT_CODES | frozenset(('busy','locked','token-unavailable',
@@ -45,7 +50,10 @@ def unavailable_message(code, *, reason=None):
         'vault-state-unavailable':'借用の保管状態を確認できないため、通信を止めました。保管庫の状態を確認してください。',
         'socket-shutdown-unverified':'前の借用通信が終了したか確認できないため、通信を止めました。',
         'borrow-stop-unverified':'取得停止や前回の通信結果を確認できないため、通信を止めました。取得の状態を確認してください。',
-        'locked':'借用アカウントの保管庫がロックされています。保管庫を開いてから再試行できます。',
+        'locked': _LOCKED_VAULT_GUIDANCE,
+        'vault-unlock-required': (
+            '自分の Cookie で開くには、保存済みの更新結果を先に確認する必要があります。'
+            + _LOCKED_VAULT_GUIDANCE),
         'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
         'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
@@ -154,7 +162,14 @@ def borrow_failure(vault, error, reader, own_note, *, own_supported=True):
     """Offer a fresh choice only for a known availability failure."""
     if error.code not in AVAILABILITY_CODES:
         raise error
-    require_own_read_safe(vault)
+    try:
+        require_own_read_safe(vault)
+    except VaultError as preflight:
+        if error.code != 'locked' or preflight.code != 'vault-unlock-required':
+            raise
+        # Offer the choice with instructions; an explicit own read still
+        # checks the shared STOP and the saved vault state before dispatch.
+        own_note = '自分の Cookie で開く場合も、先に保管庫を開いてください。 ' + own_note
     wait = None
     reason = getattr(error, 'reason', None)
     if (reason or error.code) in WAIT_CODES or error.code in ('paging-account-unavailable','token-unavailable'):
