@@ -600,15 +600,19 @@ class RecommendView:
         selection=None
         try:
             resolved=None
-            if media.needs_detail(work_id):
+            select_borrowed = getattr(media, 'select_borrowed_viewer', None)
+            if callable(select_borrowed):
+                selection = select_borrowed(work_id)
+            if selection is None and media.needs_detail(work_id):
                 resolved=self._resolved_details.get(work_id)
                 if resolved is None:
                     self.notice.set_text('作品のページ情報を確認しています…')
                     resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
                     if not current():return
                     self._resolved_details[work_id]=resolved
-            selection=media.select(work_id,resolved)
-            if selection.images.needs_metadata(work_id):
+            if selection is None:
+                selection=media.select(work_id,resolved)
+            if selection.images is not None and selection.images.needs_metadata(work_id):
                 self.notice.set_text('作品のページ情報を確認しています…')
                 artwork=await asyncio.to_thread(selection.images.prepare_artwork,work_id)
                 if not current():return
@@ -620,6 +624,8 @@ class RecommendView:
             media.ensure_source(work_id)
             self._recommend_viewer.show(
                 selection, card_size=self.card_size, work_ids=work_ids,
+                source_check=media.ensure_source if selection.images is None else None,
+                view_observer=media.borrowed_view_observer if selection.images is None else None,
                 on_select_work=lambda target: self.open_work(
                     target, generation=generation, work_ids=work_ids, navigating=True),
             )

@@ -228,6 +228,7 @@ class ApplicationServices:
         self._bookmark_restore_attempted = False
         self._bookmark_restored_identity = None
         self._bookmark_restored_reader = None
+        self._viewer_bookmark_sync = None
         self._bookmark_verified_identity = None
         self._bookmark_verified_reader = None
         self.bookmark_cache_persist_failed = False
@@ -2981,6 +2982,28 @@ class ApplicationServices:
                 preview.close()
             raise
 
+    def acquire_viewer_images(self, artwork, read, pages, *, view_observer=None):
+        from .bookmark_remote_adapter import RemoteBookmark
+        from .remote_media import RemoteBookmarkImages
+        if self.closing or self._public_images is None:
+            raise RuntimeError('viewer image source unavailable')
+        read.images = self._public_images
+        record = RemoteBookmark(artwork.work_id, 'illustration', 'show', artwork.title,
+            artwork.author_id or '', artwork.author, artwork.tags, pages[0] if pages else '',
+            artwork.create_date or '', artwork.page_count, read.kind or 0, artwork.x_restrict or 0)
+        remote = RemoteBookmarkImages(read, (record,),
+            display_concurrency=self._display_image_concurrency,
+            verified_pages={artwork.work_id: pages} if pages else None)
+        if view_observer is not None:
+            from .recommendation_media import RecommendationRemoteImages
+            remote = RecommendationRemoteImages(remote, self.images)
+            remote.view_observer = view_observer
+        try:
+            return self.images.acquire_catalog(remote)
+        except BaseException:
+            remote.close()
+            raise
+
     def acquire_ranking_images(self, records):
         if self.closing or (self.live_client is None and self._vault_images is None):
             raise RuntimeError("ranking image source unavailable")
@@ -3254,6 +3277,17 @@ class ApplicationServices:
             self._legacy_library_snapshot = snapshot
             return snapshot
 
+    def viewer_bookmark_state(self, account, kind, target):
+        from .account_followup import sync_is_due
+        snapshot = self._viewer_bookmark_sync
+        if snapshot is None or self.bookmark_cache_failed:
+            return None
+        reader, owner, stamp, ids = snapshot
+        if (reader is not self.live_client or account != owner or
+                getattr(reader, '_verified_identity', None) != owner or sync_is_due(stamp)):
+            return None
+        return (kind, target) in ids
+
     def bookmark_remote_snapshot(self):
         """Offline SQLite cache if opted in; otherwise synthetic demo entries."""
         if self.closing:
@@ -3448,12 +3482,16 @@ class ApplicationServices:
                     if expected_account is not None:
                         require_same_account(expected_account, identity, error=mismatch)
                     require_current_account(self, reader, identity, error=mismatch)
-                    result = fetch_all_bookmarks(reader, identity)
+                    from contextlib import nullcontext
+                    capture = getattr(reader, 'capture_bookmark_ids', None)
+                    with capture() if callable(capture) else nullcontext() as ids:
+                        result = fetch_all_bookmarks(reader, identity)
                     if not result.ok:
                         raise RuntimeError("bookmark routes incomplete")
-                    return result.records, identity
+                    return result.records, identity, frozenset(ids) if ids is not None else None
 
-                records, account = await asyncio.to_thread(read_all)
+                self._viewer_bookmark_sync = None
+                records, account, bookmark_ids = await asyncio.to_thread(read_all)
                 check_current_read()
                 remote = tuple(record.as_artwork() for record in records)
                 local = self._cached_local_bookmarks
@@ -3520,6 +3558,8 @@ class ApplicationServices:
                             except Exception:
                                 self.bookmark_cache_persist_failed = True
                         self.bookmark_cache_fetched_at = stamp
+                        if bookmark_ids is not None:
+                            self._viewer_bookmark_sync = (reader, account, stamp, bookmark_ids)
             except BaseException:
                 if catalog is not None and not adopted:
                     catalog.close()

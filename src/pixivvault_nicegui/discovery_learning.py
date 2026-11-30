@@ -220,7 +220,8 @@ class DiscoveryLearningService(LearningService):
         if not thumb: raise ValueError('discovery thumbnail unavailable')
         DiscoveryLearningService._description_for(candidate)
         return RemoteBookmark(wid, 'illustration', 'show', str(candidate.get('title') or ''), aid,
-                              str(candidate.get('author_name') or ''), tuple(tags), thumb, '', 1, None, 0,
+                              str(candidate.get('author_name') or ''), tuple(tags), thumb, '', 1, None,
+                              candidate.get('x_restrict') if candidate.get('x_restrict') in (0, 1, 2) else None,
                               page_count_known=False)
 
     @staticmethod

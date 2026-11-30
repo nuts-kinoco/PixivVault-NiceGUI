@@ -20,6 +20,7 @@ class GalleryState:
         self._limit = page_size
         self.selected_id: str | None = None
         self.selected_page = 0
+        self._resolved_selection = None
         self.image_status = "empty"
         self.generation = 0
         self.closed = False
@@ -60,7 +61,16 @@ class GalleryState:
 
     @property
     def selected_artwork(self) -> Artwork | None:
-        return self._by_id.get(self.selected_id) if self.selected_id else None
+        if self.selected_id is None:
+            return None
+        return self._resolved_selection or self._by_id[self.selected_id]
+
+    def resolve_selected_artwork(self, artwork: Artwork) -> None:
+        if artwork.work_id != self.selected_id or self.closed:
+            raise ValueError("viewer selection changed")
+        self._resolved_selection = artwork
+        self.selected_page = min(self.selected_page, artwork.page_count - 1)
+        self._invalidate()
 
     def _invalidate(self) -> None:
         self.generation += 1
@@ -84,6 +94,7 @@ class GalleryState:
             self._matching = matching
             self._limit = self.page_size
             self.selected_id = None
+            self._resolved_selection = None
             self.selected_page = 0
             self.image_status = "empty"
             self._invalidate()
@@ -105,6 +116,7 @@ class GalleryState:
         if type(page_no) is not int or not 0 <= page_no < artwork.page_count:
             raise ValueError("page_no out of range")
         self.selected_id = work_id
+        self._resolved_selection = None
         self.selected_page = page_no
         self.image_status = "loading"
         self._invalidate()
@@ -119,6 +131,7 @@ class GalleryState:
         if target < 0 or target >= len(matches) or target == index:
             return False
         self.selected_id = matches[target].work_id
+        self._resolved_selection = None
         self.selected_page = 0
         self.image_status = "loading"
         self._invalidate()
@@ -127,6 +140,7 @@ class GalleryState:
     def close_viewer(self) -> None:
         if self.selected_id is not None:
             self.selected_id = None
+            self._resolved_selection = None
             self.selected_page = 0
             self.image_status = "empty"
             self._invalidate()
@@ -147,6 +161,7 @@ class GalleryState:
         if not self.closed:
             self.closed = True
             self.selected_id = None
+            self._resolved_selection = None
             self.selected_page = 0
             self.image_status = "empty"
             self._invalidate()

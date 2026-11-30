@@ -60,7 +60,8 @@ class _ThumbnailFetchSlots:
 
 class RemoteBookmarkImages:
     def __init__(self, client, records: tuple[RemoteBookmark, ...], *,
-                 max_bytes: int = 32 * 1024 * 1024, display_concurrency=None):
+                 max_bytes: int = 32 * 1024 * 1024, display_concurrency=None,
+                 verified_pages=None):
         self.client = client
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
@@ -79,6 +80,7 @@ class RemoteBookmarkImages:
         self._shared_owner=None
         self._bytes, self._limit = 0, max_bytes
         self._pages: dict[str, tuple[str, ...]] = {}
+        self._resolved_pages = verified_pages or {}
         self._flights = {}
 
     def append_author_records(self, records):
@@ -134,6 +136,7 @@ class RemoteBookmarkImages:
             record=self.works.get(work_id)
             return (not self._closed and record is not None and
                     record.kind=='illustration' and record.illustration_type in (0,1)
+                    and getattr(self.client, 'supports_original', True)
                     and callable(getattr(self.client,'get_artwork_original_pages',None))
                     and callable(getattr(self.client,'get_image_bytes',None)))
 
@@ -183,8 +186,10 @@ class RemoteBookmarkImages:
     def _verified_view_pages(self, record, generation):
         if record.kind != 'illustration' or record.illustration_type == 2 or not record.page_count_known:
             return None
-        pages = (self._pages.get(record.work_id) if self._shared_owner is None
-                 else self._shared_pages(record.remote_id, generation))
+        pages = self._resolved_pages.get(record.work_id)
+        if pages is None or len(pages) != record.page_count:
+            pages = (self._pages.get(record.work_id) if self._shared_owner is None
+                     else self._shared_pages(record.remote_id, generation))
         return pages if pages is not None and len(pages) == record.page_count else None
 
     def has_verified_view_page(self, work_id, page_no):
@@ -194,7 +199,7 @@ class RemoteBookmarkImages:
             return self._verified_view_pages(record, generation) is not None
 
     def get_verified_view_page(self, work_id, page_no):
-        return self.get_with_variant(work_id, page_no, 'view', verified_only=True).blob
+        return self._get_view_blob(work_id, page_no, 'view', verified_only=True)
 
     def _shared_blob_key(self, remote_id: str, page_no: int, variant: str, url: str):
         scope = self._client_scope()
@@ -249,7 +254,19 @@ class RemoteBookmarkImages:
         return f"/media/{work_id}/{page_no}/{variant}.png"
 
     def get(self, work_id: str, page_no: int = 0, variant: str = "view") -> ImageBlob:
-        return self.get_with_variant(work_id, page_no, variant).blob
+        return self._get_view_blob(work_id, page_no, variant)
+
+    def _get_view_blob(self, work_id, page_no, variant, *, verified_only=False):
+        guard = getattr(self.client, 'require_current_view', None)
+        if guard is not None:
+            guard()
+        if verified_only:
+            result = self.get_with_variant(work_id, page_no, variant, verified_only=True)
+        else:
+            result = self.get_with_variant(work_id, page_no, variant)
+        if guard is not None:
+            guard()
+        return result.blob
 
     def can_prefetch_thumbnail(self, work_id):
         with self._lock:
@@ -410,6 +427,10 @@ class RemoteBookmarkImages:
                 if pages is None:
                     with self._lock:
                         pages = self._verified_view_pages(record, generation)
+                if pages is None:
+                    early = self._resolved_pages.get(work_id, ())
+                    if page_no < len(early):
+                        pages = early
                 if pages is None:
                     with self._lock:
                         self._record(work_id, page_no, variant)

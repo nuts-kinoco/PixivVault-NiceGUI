@@ -104,7 +104,7 @@ def parse_item(raw,query):
     else:
         typ=_number(raw_type,default={'illust':0,'manga':1,'ugoira':2}[query.content])
     if typ not in (0,1,2):raise ValueError('invalid artwork type')
-    restriction=_number(raw.get('x_restrict'),default=1 if query.r18 else 0)
+    restriction=_number(raw.get('x_restrict'),default=1 if query.r18 else None if search else 0)
     record=RemoteBookmark(wid,'illustration','show',_text(raw.get('title','')),aid,
         _text(raw.get('user_name','')),tuple(_text(t) for t in tags),
         thumbnail_url(raw.get('thumbnail_url') if search else raw.get('url')),

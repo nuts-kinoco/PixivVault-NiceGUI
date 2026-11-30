@@ -32,7 +32,8 @@ class RecommendationViewer(ViewerController):
                           test_id=test_id, image_test_id='recommend-viewer-image')
         self.set_viewer_active(False)
 
-    def show(self, selection, *, card_size, work_ids=None, on_select_work=None):
+    def show(self, selection, *, card_size, work_ids=None, on_select_work=None,
+             source_check=None, view_observer=None):
         if self.closed or selection.closed:
             raise RuntimeError('recommendation viewer closed')
         # Do not call the public close callback while adopting this request.
@@ -46,6 +47,8 @@ class RecommendationViewer(ViewerController):
         old.close()
         self._viewer_state = state
         self._image_provider = selection.images
+        self._viewer_source_check = source_check
+        self._viewer_image_observer = view_observer
         self.selection = selection
         self._work_ids = tuple(dict.fromkeys(str(w) for w in (work_ids or ()) if w))
         self._on_select_work = on_select_work

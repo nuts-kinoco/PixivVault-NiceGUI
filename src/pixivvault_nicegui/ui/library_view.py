@@ -972,7 +972,7 @@ class LibraryView(ViewerController):
             return
         if not self._image_provider.can_open(work_id):
             return
-        if self._image_provider.needs_metadata(work_id):
+        if not self._uses_stage2(work_id) and self._image_provider.needs_metadata(work_id):
             from nicegui import background_tasks
             self._bookmark_open_epoch += 1
             epoch, provider = self._bookmark_open_epoch, self._image_provider

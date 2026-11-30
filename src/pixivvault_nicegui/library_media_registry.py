@@ -95,6 +95,9 @@ class PinnedLibraryImages:
             raise RuntimeError('image snapshot closed')
         return self.registry.source_page_identity_versioned(self.token, work_id, page_no)
 
+    def is_remote_view(self, work_id: str) -> bool:
+        return not self.closed and self.registry.is_remote_view(work_id, token=self.token)
+
     def needs_metadata(self, work_id: str) -> bool:
         return not self.closed and self.registry.needs_metadata(self.token, work_id)
 
@@ -476,6 +479,11 @@ class LibraryImageRegistry:
                 version.remote.url(work_id, 0, 'thumb')
                 return f'/media/{work_id}/0/bookmark_thumb.png?catalog={token}'
         return self.url_for(token, work_id, 0, 'thumb')
+
+    def is_remote_view(self, work_id: str, *, token=None) -> bool:
+        with self._lock:
+            version = self._version(token)
+            return version.remote is not None and self._provider(version, work_id) is version.remote
 
     def needs_metadata(self, token: str, work_id: str) -> bool:
         with self._lock:

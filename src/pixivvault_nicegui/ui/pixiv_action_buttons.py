@@ -174,6 +174,9 @@ class PixivActionButtons:
         self._selections = {}
         self._signatures = {}
         self._last_account = _UNKNOWN
+        self._confirm_unknown = False
+        self._following_key = None
+        self._following_snapshot = None
         self._tooltips = {}
         for kind, button in (('bookmark', self.bookmark), ('follow', self.follow)):
             existing = next((c for c in button.default_slot.children if isinstance(c, ui.tooltip)), None)
@@ -192,9 +195,11 @@ class PixivActionButtons:
             self.hub.add(self)
         self.refresh()
 
-    def bind(self, work_id, author_id, *, author_name='', work_kind='illust', is_current=None):
+    def bind(self, work_id, author_id, *, author_name='', work_kind='illust', is_current=None,
+             confirm_unknown=False):
         self._epoch += 1
         self._target = (work_id, author_id, author_name, work_kind)
+        self._confirm_unknown = confirm_unknown
         self._current = is_current if is_current is not None else lambda: True
         self._selections.clear()
         self._signatures.clear()
@@ -223,13 +228,52 @@ class PixivActionButtons:
         self.notice.set_text(message)
         self.notice.set_visibility(bool(message))
 
+    def _synced_state(self, account, kind, target):
+        if not account:
+            return None
+        if kind != 'user':
+            lookup = getattr(self.services, 'viewer_bookmark_state', None)
+            return lookup(account, kind, target) if callable(lookup) else None
+        store = getattr(self.services, 'following_sync', None)
+        if store is None:
+            return None
+        from ..account_followup import sync_is_due
+        key = (self.actions, store, account, self._epoch)
+        if key != self._following_key:
+            self._following_key = key
+            self._following_snapshot = None
+
+            async def load():
+                try:
+                    snapshot = await asyncio.to_thread(store.snapshot, account)
+                except Exception:
+                    return
+                if self._visible(key[-1]) and self._following_key == key:
+                    self._following_snapshot = snapshot
+                    self.refresh()
+
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                self._following_key = None
+            else:
+                loop.create_task(load())
+        snapshot = self._following_snapshot
+        if (snapshot is not None and snapshot.account_id == account
+                and not sync_is_due(snapshot.last_synced_at)):
+            return any(row.user_id == target for row in snapshot.authors)
+        return None
+
     def refresh(self):
         if self._closed:
             return
         self.actions = getattr(self.services, 'pixiv_actions', None)
         account = self.actions.cached_verified_account_id if self.actions is not None else None
-        if self._last_account is not _UNKNOWN and self._last_account is not None and account != self._last_account:
-            self._message('')
+        if self._last_account is not _UNKNOWN and account != self._last_account:
+            self._following_key = None
+            self._following_snapshot = None
+            if self._last_account is not None:
+                self._message('')
         self._last_account = account
         target = self._target
         valid = self.actions is not None and self._visible()
@@ -250,6 +294,8 @@ class PixivActionButtons:
                     pending = bool(state and state.pending)
                     unknown = bool(state and state.unknown)
                     observed = state.observed if state is not None else None
+                    if self._confirm_unknown and observed is None and not unknown:
+                        observed = self._synced_state(account, entity_kind, target_id)
                     prior = None
                     if unknown:
                         outcome = self.actions.result(state.operation_id)
@@ -258,6 +304,10 @@ class PixivActionButtons:
                             prior = outcome.intent
                         label = 'ブクマ結果を確認' if kind == 'bookmark' else 'フォロー結果を確認'
                         action = 'reconcile'
+                    elif self._confirm_unknown and observed is None:
+                        label = ('ブクマ未確認 · 本人の状態を確認' if kind == 'bookmark'
+                                 else 'フォロー未確認 · 本人の状態を確認')
+                        action = 'observe_bookmark' if kind == 'bookmark' else 'observe_follow'
                     elif kind == 'bookmark':
                         label = 'ブクマ解除' if observed is True else 'ブクマ'
                         action = 'bookmark_delete' if observed is True else 'bookmark_add'
@@ -291,6 +341,8 @@ class PixivActionButtons:
                     else:
                         disabled_reason = 'この作品種別では操作できません。'
             else:
+                if self._confirm_unknown and target is not None:
+                    label = 'ブクマ未確認' if kind == 'bookmark' else 'フォロー未確認'
                 if self.actions is None:
                     disabled_reason = pixiv_actions_unavailable_reason(self.services)
                 elif target is None:
@@ -362,8 +414,24 @@ class PixivActionButtons:
         self._message('Pixivの状態を確認しています…')
         self.hub.refresh()
         try:
+            observing = selection.action.startswith('observe_')
+            if observing:
+                from ..premium_read import VaultError, require_own_read_safe
+                try:
+                    await asyncio.to_thread(require_own_read_safe,
+                                            getattr(self.services, 'external_vault', None))
+                except VaultError as error:
+                    from ..premium_read import unavailable_message
+                    if not cancelled():
+                        self._message(unavailable_message(error.code) or '本人の状態を確認できません。')
+                    return False
             account = await request.verify_account()
-            if selection.prior_intent is not None:
+            if observing:
+                intent = WriteIntent(uuid4().hex, account, selection.target,
+                    'bookmark_add' if kind == 'bookmark' else 'follow',
+                    selection.work_kind, selection.author, 0)
+                outcome = await actions.observe(intent, cancelled=cancelled)
+            elif selection.prior_intent is not None:
                 outcome = await request.submit(selection.prior_intent,
                     author_name=selection.author_name, reconcile=True)
             else:

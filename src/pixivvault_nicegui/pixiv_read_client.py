@@ -100,6 +100,7 @@ class ReadDeadlineExceeded(PixivReadError):
     message = "Read deadline exceeded"
 
 
+_BOOKMARK_SYNC_IDS = ContextVar("bookmark_sync_ids", default=None)
 _READ_DEADLINE = ContextVar('pixivvault_read_deadline', default=None)
 _CAPTURE_COOKIE_RESPONSE = ContextVar('pixivvault_capture_cookie_response', default=False)
 
@@ -1172,6 +1173,16 @@ class LivePixivReadClient:
                 raise AuthenticationMissing()
         return requested
 
+    @contextmanager
+    def capture_bookmark_ids(self):
+        """Collect the IDs of the full sync, including entries hidden in the library."""
+        ids = set()
+        token = _BOOKMARK_SYNC_IDS.set((self, ids))
+        try:
+            yield ids
+        finally:
+            _BOOKMARK_SYNC_IDS.reset(token)
+
     def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool):
         self._ensure_open()
         if rest_type not in ("show", "hide"):
@@ -1207,6 +1218,9 @@ class LivePixivReadClient:
                 if wid in seen:
                     continue
                 seen.add(wid)
+                capture = _BOOKMARK_SYNC_IDS.get()
+                if capture is not None and capture[0] is self:
+                    capture[1].add(('novel' if novel else 'illust', wid))
                 total += 1
                 novel_count += 1
                 if total > MAX_BOOKMARKS_PER_ROUTE:
@@ -2021,7 +2035,7 @@ class LivePixivReadClient:
 
 
 class PublicImageReadClient:
-    """CDN-only borrowed-ranking images; no Cookie source or API capability."""
+    """CDN-only viewer media; no Cookie source or API capability."""
     def __init__(self, *, transport=None):
         self._closed=False
         self._owned_transport = _OwnedReadTransport() if transport is None else None
@@ -2036,8 +2050,11 @@ class PublicImageReadClient:
     get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
     set_display_image_concurrency=LivePixivReadClient.set_display_image_concurrency
     get_image_bytes=LivePixivReadClient.get_image_bytes
+    def get_ugoira_archive(self, url):
+        return self._get('ugoira_zip',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+
     def _get(self,kind,url,*,deadline,display_cdn=False):
-        if kind!='image':raise DestinationRejected()
+        if kind not in ('image', 'ugoira_zip'):raise DestinationRejected()
         return LivePixivReadClient._get(self,kind,url,deadline=deadline,display_cdn=display_cdn)
     def close(self):
         self._closed=True

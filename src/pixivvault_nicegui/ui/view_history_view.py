@@ -266,18 +266,26 @@ class ViewHistoryView:
                 if cached is not None:
                     candidate = source._record_for(cached)
                 else:
-                    await source.resolve_history_candidate(wid, is_current=current)
-                    if not current():
-                        return
-                    def resolve():return source._record_for(source._candidates[wid])
-                    candidate = await source._wait(source._submit(resolve))
+                    from ..viewer_metadata import viewer_borrow_enabled
+                    candidate = None
+                    if not viewer_borrow_enabled(services, wid):
+                        await source.resolve_history_candidate(wid, is_current=current)
+                        if not current():
+                            return
+                        def resolve():return source._record_for(source._candidates[wid])
+                        candidate = await source._wait(source._submit(resolve))
                 if not current():
                     return
                 selected_record = (reader, candidate)
                 if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
-                    artwork = candidate.as_artwork()
-                    pin = self.parent.services.acquire_ranking_images((candidate,))
-                    selection = RecommendationSelection(artwork, pin, owns_pin=True)
+                    if candidate is None:
+                        from ..models import Artwork
+                        artwork = Artwork(wid, '作品', '')
+                        selection = RecommendationSelection(artwork, None)
+                    else:
+                        artwork = candidate.as_artwork()
+                        pin = self.parent.services.acquire_ranking_images((candidate,))
+                        selection = RecommendationSelection(artwork, pin, owns_pin=True)
             else:
                 selected_record = None
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
