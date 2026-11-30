@@ -9,6 +9,7 @@ from .manual_toolbar import manual_toolbar
 
 from nicegui import background_tasks, core, ui
 
+from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
@@ -910,7 +911,8 @@ class RecommendView:
                                 except Exception:
                                     caption='画像を表示できません'
                                 if thumbnail:
-                                    image=ui.image(thumbnail).props(
+                                    image_factory = loading_image if work == base else ui.image
+                                    image=image_factory(thumbnail).props(
                                         f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
                                     if work!=base:
                                         # Keep the original lazy URL in its original box so

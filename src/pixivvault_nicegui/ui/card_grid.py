@@ -6,12 +6,15 @@ from .management_dialog import install_focus_recovery
 
 class CardGrid(ui.element, component='card_grid.js'):
     def __init__(self, on_action):
+        progress_slot = ui.element('div').classes('pv-image-progress-anchor')
         super().__init__()
+        self.props['progress_slot'] = progress_slot.html_id
         install_focus_recovery(self.client)
         self.props['cards'] = []
         self.props['render_epoch'] = 0
         self.props['grid_active'] = True
         self._action_context = None
+        self._more_cell = None
         self.on('card-action', on_action)
 
     @property
@@ -38,6 +41,8 @@ class CardGrid(ui.element, component='card_grid.js'):
             return False
         self.props['grid_active'] = active
         self._retire_actions()
+        if self._more_cell is not None:
+            self._more_cell._sync_enabled()
         return True
 
     def _retire_actions(self):
@@ -48,33 +53,57 @@ class CardGrid(ui.element, component='card_grid.js'):
 
 
 class MoreCell:
-    """State of the last cell, whose button is rendered inside CardGrid."""
+    """Keep button updates out of the grid's card payload."""
     def __init__(self, grid):
         self.grid = grid
-        self.set_text('もっと見る')
+        grid._more_cell = self
+        layout = grid.props.get('layout')
+        library = layout == 'library-page'
+        # Place the control in the CSS grid while keeping the server grid childless.
+        with (
+            grid.parent_slot,
+            ui.teleport(f'#{grid.html_id} > .pv-more-anchor'),
+            ui.element('div').classes('pv-more-cell') as self.cell,
+        ):
+            self.button = ui.button(
+                'もっと見る', color=None if library else 'primary',
+                icon='add_circle_outline' if library else None,
+            ).props('no-caps')
+            self.button.props('flat' if layout else 'outline')
+            if library:
+                self.cell.classes('pv-library-more')
+                self.button.props('stack data-testid=library-more')
+            if layout == 'bookmark':
+                self.button.props('data-testid=bookmark-more')
+            # Route via the grid so the event still carries its current epoch.
+            self.button.on('click', js_handler=f"() => getElement({grid.id})?.send(null, 'more')")
         self.set_enabled(True)
         self.set_visibility(False)
 
     @property
     def visible(self):
-        return self.grid.props['more_visible']
+        return self.cell.visible
 
     @property
     def enabled(self):
-        return self.grid.props['more_enabled']
+        return self._enabled
 
     @property
     def is_deleted(self):
         return self.grid.is_deleted
 
     def set_visibility(self, value):
-        self.grid.props['more_visible'] = bool(value)
+        self.cell.set_visibility(value)
 
     def set_enabled(self, value):
-        self.grid.props['more_enabled'] = bool(value)
+        self._enabled = bool(value)
+        self._sync_enabled()
+
+    def _sync_enabled(self):
+        self.button.set_enabled(self._enabled and self.grid.props['grid_active'])
 
     def set_text(self, value):
-        self.grid.props['more_text'] = value
+        self.button.set_text(value)
 
     def enable(self):
         self.set_enabled(True)

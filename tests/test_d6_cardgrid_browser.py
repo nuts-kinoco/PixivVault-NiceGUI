@@ -69,7 +69,8 @@ def test_heart_visible_rows_and_invalid_source(page):
     expect(page.locator('[data-work-id="18"] img')).to_have_attribute('loading', 'lazy')
     expect(page.locator('[data-work-id="1"] [data-testid=thumbnail-unavailable]')).to_be_visible()
     page.evaluate("props.layout = 'library-page'; props.library_placeholder = 'image'")
-    expect(page.locator('[data-testid=library-image-placeholder][role=img][aria-label="画像未表示"]').nth(1)).to_be_visible()
+    expect(page.locator('[data-work-id="1"] [data-testid=library-image-placeholder][role=img][aria-label="画像未表示"]')).to_be_visible()
+    expect(page.locator('[data-work-id="0"] [data-testid=thumbnail-unavailable]')).to_be_visible()
 
 
 def test_shared_menu_survives_delayed_previous_hide_and_keeps_focus(page):

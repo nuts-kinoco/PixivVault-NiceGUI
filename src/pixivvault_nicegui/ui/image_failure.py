@@ -1,5 +1,21 @@
-"""A visible QImg failure slot instead of a silent missing thumbnail."""
+"""Shared presentation for QImg thumbnails."""
 from nicegui import ui
+
+
+def loading_image(source='', *, awaiting_source=False):
+    image = ui.image(source)
+    image.props['loading-show-delay'] = 150
+    skeleton = (
+        '<span class="pv-image-skeleton{extra}" role="status" aria-live="off" aria-busy="true">'
+        '<span class="pv-image-ring" aria-hidden="true"></span>'
+        '<span class="pv-image-skeleton-label">読込中</span>'
+        '</span>'
+    )
+    image.add_slot('loading', skeleton.format(extra=''))
+    if awaiting_source:
+        image.add_slot('default', skeleton.format(extra=' pv-image-waiting'))
+        image.classes('pv-image-awaiting')
+    return image
 
 
 def image_failure_slot(image):

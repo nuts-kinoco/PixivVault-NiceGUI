@@ -1,0 +1,283 @@
+"""Browser coverage for image presentation with intercepted loopback requests."""
+
+import os
+from pathlib import Path
+import time
+
+import nicegui
+import pytest
+from nicegui import Client, ui
+
+from pixivvault_nicegui.ui import theme
+from pixivvault_nicegui.ui.image_failure import loading_image
+
+
+ORIGIN = 'http://127.0.0.1:22766'
+STATIC = Path(nicegui.__file__).with_name('static')
+UI = Path(theme.__file__).parent
+PICTURE = ('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160">'
+           '<rect width="160" height="160" fill="#30658b"/>'
+           '<circle cx="80" cy="80" r="45" fill="#ffc56d"/></svg>')
+
+
+@pytest.fixture
+def image_page(tmp_path):
+    playwright = pytest.importorskip('playwright.sync_api')
+    with playwright.sync_playwright() as runner:
+        if not Path(runner.chromium.executable_path).is_file():
+            pytest.skip('Playwright Chromium is unavailable')
+        context = runner.chromium.launch_persistent_context(
+            str(tmp_path / 'profile'), viewport={'width': 900, 'height': 690},
+            headless=True, service_workers='block',
+            args=['--proxy-server=http://127.0.0.1:1', '--disable-background-networking'],
+        )
+        pending = {}
+        def hold(route):
+            name = route.request.url.removeprefix(ORIGIN + '/media/')
+            pending[name] = route
+
+        try:
+            context.route('**/*', lambda route: route.abort())
+            context.route(ORIGIN + '/fonts/*', lambda route: route.fulfill(
+                path=STATIC / 'fonts' / route.request.url.rsplit('/', 1)[1]))
+            context.route(ORIGIN + '/', lambda route: route.fulfill(
+                content_type='text/html', body='<main id="app" style="position:relative"></main>'))
+            context.route(ORIGIN + '/media/**', hold)
+            page = context.pages[0]
+            page.goto(ORIGIN + '/')
+            page.add_style_tag(path=STATIC / 'quasar.unimportant.prod.css')
+            page.add_style_tag(path=STATIC / 'quasar.important.prod.css')
+            page.add_style_tag(path=STATIC / 'fonts.css')
+            page.add_style_tag(content=theme.CSS)
+            page.evaluate('''async source => {
+                const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+                try { window.Vue = await import(url); }
+                finally { URL.revokeObjectURL(url); }
+            }''', (STATIC / 'vue.esm-browser.prod.js').read_text(encoding='utf-8'))
+            page.add_script_tag(path=STATIC / 'quasar.umd.prod.js')
+            for filename, name in [('card_grid.js', 'CardGrid'), ('verified_image.js', 'VerifiedImage')]:
+                page.add_script_tag(content=(UI / filename).read_text(encoding='utf-8').replace(
+                    'export default {', f'window.{name} = {{', 1))
+            yield page, pending, playwright.expect
+        finally:
+            for route in pending.values():
+                route.abort()
+            context.close()
+
+
+def capture(page, name):
+    if directory := os.environ.get('PV_IMAGE_LOADING_SHOTS'):
+        for mode in ('dark', 'light'):
+            page.evaluate("mode => document.body.classList.toggle('body--light', mode === 'light')", mode)
+            page.screenshot(path=Path(directory) / f'{name}-{mode}.png')
+        page.evaluate("document.body.classList.remove('body--light')")
+
+
+def take_request(page, pending, name):
+    deadline = time.monotonic() + 3
+    while name not in pending and time.monotonic() < deadline:
+        page.wait_for_timeout(20)
+    assert name in pending, f'Browser did not request the fake image {name}'
+    return pending.pop(name)
+
+
+def resolve(page, pending, name, status=200):
+    take_request(page, pending, name).fulfill(
+        status=status, content_type='image/svg+xml', headers={'Cache-Control': 'no-store'},
+        body=PICTURE if status == 200 else '',
+    )
+
+
+def mount_cards(page, paths):
+    page.evaluate("""paths => {
+        window.path_prefix = '';
+        window.props = Vue.reactive({
+            cards: paths.map((src, i) => ({work_id:String(i), src, rank:'#' + (i + 1),
+                                         title:'作品 ' + (i + 1), author:'合成データ'})),
+            grid_active:true, render_epoch:1, retry_epoch:0, progress_slot:'progress-slot',
+        });
+        const app = Vue.createApp({render:() => Vue.h('div', {class:'pv-gallery-scroll',
+            style:'height:480px; position:relative'}, [
+                Vue.h('div', {id:'progress-slot', class:'pv-image-progress-anchor'}),
+                Vue.h(CardGrid, {...props, class:'pv-grid', style:'grid-template-columns:repeat(4,1fr)'})
+            ])});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", paths)
+
+
+def test_card_loading_delay_success_failure_and_missing(image_page):
+    page, pending, expect = image_page
+    # Satisfy this request immediately, inside the browser route handler.
+    page.context.route(ORIGIN + '/media/instant', lambda route: route.fulfill(
+        content_type='image/svg+xml', body=PICTURE))
+    mount_cards(page, ['/media/slow', '/media/instant', '/media/fail', None])
+    slow = page.locator('[data-work-id="0"] .pv-grid-image')
+    instant = page.locator('[data-work-id="1"] .pv-grid-image')
+    error = page.locator('[data-work-id="2"]')
+    empty = page.locator('[data-work-id="3"]')
+    before = slow.bounding_box()
+    expect(slow.get_by_test_id('thumbnail-loading')).to_be_hidden()
+    expect(instant.locator('img')).to_have_js_property('complete', True)
+    expect(slow.get_by_test_id('thumbnail-loading')).to_be_visible()
+    expect(slow).to_have_attribute('aria-busy', 'true')
+    expect(instant.get_by_test_id('thumbnail-loading')).to_be_hidden()
+    resolve(page, pending, 'fail', 503)
+    expect(error.get_by_text('画像を取得できませんでした')).to_be_visible()
+    expect(empty.get_by_text('画像なし')).to_be_visible()
+    capture(page, 'cards-loading-failed-empty')
+    resolve(page, pending, 'slow')
+    expect(slow.get_by_test_id('thumbnail-loading')).to_be_hidden()
+    expect(slow.locator('img')).to_have_js_property('naturalWidth', 160)
+    assert slow.bounding_box() == before
+    page.evaluate("props.retry_epoch++")
+    expect(error.get_by_test_id('thumbnail-loading')).to_be_visible()
+    resolve(page, pending, 'fail')
+    expect(error.get_by_test_id('thumbnail-loading')).to_be_hidden()
+    expect(error.locator('img')).to_have_js_property('naturalWidth', 160)
+    capture(page, 'cards-ready')
+
+
+def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
+    page, pending, expect = image_page
+    page.clock.install()
+    page.evaluate("""() => {
+        window.props = Vue.reactive({src:'', request_id:0, retain_previous:true, auto_reveal:true});
+        window.overlay = Vue.reactive({hidden:true, pending:true});
+        window.change = (source, keep=true) => {
+            props.src = source ? '/media/' + source : '';
+            props.retain_previous = keep;
+            props.request_id++;
+        };
+        const app = Vue.createApp({render:() => Vue.h('div', {style:'position:relative;height:510px'}, [
+            Vue.h('div', {class:['pv-viewer-overlay', {hidden:overlay.hidden}],
+                'data-viewer-pending':String(overlay.pending)}, [
+                    Vue.h(VerifiedImage, {...props, style:'height:100%'})
+                ])
+        ])});
+        app.mount('#app');
+        change('front');
+    }""")
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_be_visible()
+    expect(page.get_by_test_id('viewer-image-placeholder')).to_have_count(0)
+    capture(page, 'viewer-initial-loading')
+    page.clock.fast_forward(8250)
+    expect(page.get_by_text('時間がかかっています（8 秒）').filter(visible=True)).to_be_visible()
+    capture(page, 'viewer-slow')
+    resolve(page, pending, 'front')
+    front = page.locator('[data-pv-displayed=true]')
+    expect(front).to_have_attribute('src', '/media/front')
+    capture(page, 'viewer-ready')
+    page.evaluate("""() => {
+        overlay.hidden = false;
+        overlay.pending = false;
+        delete document.querySelector('.pv-viewer-overlay').dataset.pvAutoRevealed;
+        change('next');
+    }""")
+    expect(page.locator('.pv-image-loading-retained')).to_be_visible()
+    expect(front).to_have_attribute('src', '/media/front')
+    capture(page, 'viewer-retained-loading')
+    page.evaluate("change('new')")
+    take_request(page, pending, 'next').abort()
+    expect(page.locator('.pv-image-loading-retained')).to_be_visible()
+    expect(page.locator('img[src="/media/new"]')).to_be_attached()
+    resolve(page, pending, 'new', 503)
+    expect(page.get_by_text('画像を取得できませんでした')).to_be_visible()
+    expect(front).to_have_attribute('src', '/media/front')
+    capture(page, 'viewer-failed')
+    page.evaluate("change('')")
+    expect(page.get_by_test_id('viewer-image-placeholder')).to_be_visible()
+    expect(page.get_by_text('画像を取得できませんでした')).to_have_count(0)
+    capture(page, 'viewer-empty')
+    page.evaluate("props.awaiting_source = true; props.event_source = 'animation'; props.request_id++")
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_be_visible()
+    page.clock.fast_forward(8250)
+    elapsed = page.get_by_text('時間がかかっています（8 秒）').filter(visible=True)
+    expect(elapsed).to_be_visible()
+    page.evaluate("props.awaiting_source = false; change('animation-frame')")
+    expect(elapsed).to_be_visible()
+    resolve(page, pending, 'animation-frame')
+    expect(front).to_have_attribute('src', '/media/animation-frame')
+    expect(elapsed).to_be_hidden()
+
+
+def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
+    page, pending, expect = image_page
+    mount_cards(page, ['/media/slow', '/media/ready', '/media/fail', *[None]*98, '/media/far'])
+    scroll = page.locator('.pv-gallery-scroll')
+    progress = page.get_by_role('progressbar', name='一覧の画像読み込み')
+    expect(page.locator('img[src="/media/ready"]')).to_be_attached()
+    resolve(page, pending, 'ready')
+    expect(progress).to_be_hidden()
+    scroll.evaluate('node => { node.scrollTop = 30; }')
+    expect(progress).to_have_attribute('aria-valuemax', '3')
+    expect(progress).to_have_attribute('aria-valuenow', '1')
+    expect(page.get_by_test_id('thumbnail-progress-count')).to_have_text('（1 / 3）')
+    assert 'far' not in pending
+    assert scroll.evaluate('node => node.scrollTop') == 30
+    capture(page, 'list-progress')
+    resolve(page, pending, 'fail', 503)
+    expect(progress).to_have_attribute('aria-valuenow', '2')
+    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    resolve(page, pending, 'slow')
+    expect(progress).to_be_hidden()
+    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    assert scroll.evaluate('node => node.scrollTop') == 30
+    capture(page, 'list-failure')
+    assert 'far' not in pending
+
+    scroll.evaluate('node => { node.scrollTop = node.scrollHeight; }')
+    expect(progress).to_have_attribute('aria-valuemax', '1')
+    assert 'far' in pending
+    assert page.locator('#progress-slot').bounding_box()['y'] == pytest.approx(scroll.bounding_box()['y'], abs=1)
+    page.evaluate('props.cards = props.cards.slice(0, -1)')
+    take_request(page, pending, 'far').abort()
+    expect(progress).to_be_hidden()
+    capture(page, 'list-cancelled')
+
+
+@pytest.mark.parametrize('awaiting_source', [False, True])
+def test_quasar_preview_uses_same_skeleton_and_respects_reduced_motion(image_page, awaiting_source):
+    page, pending, expect = image_page
+    client = Client(ui.page('/_image_loading_fixture'))
+    try:
+        with client:
+            preview = loading_image('' if awaiting_source else '/media/preview',
+                                    awaiting_source=awaiting_source)
+        descriptor = preview._to_dict()
+    finally:
+        client.delete()
+    image_js = STATIC.parent / 'elements' / 'image.js'
+    page.add_script_tag(content=image_js.read_text(encoding='utf-8').replace(
+        'export default {', 'window.NiceImage = {', 1))
+    page.emulate_media(reduced_motion='reduce')
+    page.evaluate("""([element, size]) => {
+        window.path_prefix = '';
+        window.previewProps = Vue.reactive(element.props);
+        const slots = Object.fromEntries(Object.entries(element.slots || {})
+            .filter(([, slot]) => slot.template)
+            .map(([name, slot]) => [name, () => Vue.h({template:slot.template})]));
+        const app = Vue.createApp({render:() => Vue.h(NiceImage, {
+            ...previewProps, class:element.class, width:size, height:size
+        }, slots)});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", [descriptor, '64px' if awaiting_source else '160px'])
+    skeleton = page.locator('.pv-image-skeleton').filter(visible=True)
+    expect(skeleton).to_be_visible()
+    expect(skeleton).to_have_attribute('aria-busy', 'true')
+    expect(skeleton.get_by_text('読込中')).to_be_visible()
+    ring = skeleton.locator('.pv-image-ring')
+    assert ring.evaluate('node => getComputedStyle(node).animationName') == 'none'
+    assert skeleton.evaluate("node => getComputedStyle(node, '::before').content") == 'none'
+    if awaiting_source:
+        assert 'preview' not in pending
+        capture(page, 'preview-waiting-for-source')
+        page.evaluate("previewProps.src = '/media/preview'")
+        expect(page.locator('img[src="/media/preview"]')).to_be_attached()
+    else:
+        assert skeleton.evaluate("node => getComputedStyle(node.closest('.q-img__loading')).opacity") == '1'
+        capture(page, 'preview-reduced-motion')
+    resolve(page, pending, 'preview')
+    expect(skeleton).to_be_hidden()
+    expect(page.locator('img')).to_have_js_property('naturalWidth', 160)

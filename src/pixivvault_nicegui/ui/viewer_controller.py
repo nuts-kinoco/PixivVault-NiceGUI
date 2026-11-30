@@ -230,12 +230,13 @@ class ViewerController:
             self.viewer.set_quality_mode('view',supported=False,ready=False)
             # GIF rendering finishes asynchronously; invalidate the previous
             # still image immediately, including when GIF decoding fails.
-            self.viewer_image.set_source('', retain_previous=False)
             self._image_url = 'viewer-gif-'+str(self._request_serial)
+            self.viewer_image.set_source('', event_source=self._image_url,
+                                         retain_previous=False, awaiting_source=True)
             self.viewer_image.props['aria-busy'] = 'true'
             self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
             self.viewer.root.update()
-            self.viewer.set_status('うごイラ読込中')
+            self.viewer.set_status('')
             self._animation_task=asyncio.create_task(self._load_viewer_gif(provider,art,self._request_serial))
             return
         self._image_url = url + f"#request-{self._image_token.generation}-{self._request_serial}"
@@ -247,7 +248,7 @@ class ViewerController:
             use_preload=use_preload,
         )
         self.viewer_image.props["aria-busy"] = "true"
-        self.viewer.set_status("画像読込中")
+        self.viewer.set_status("")
         self._prefetch_next_view_page(before_decode=True)
 
     async def _load_viewer_gif(self,provider,art,generation):
@@ -268,6 +269,7 @@ class ViewerController:
             if current():
                 self._displayed_gif=None
                 self._viewer_state.finish_image(self._image_token,success=False)
+                self.viewer_image.props['awaiting_source']=False
                 self.viewer_image.props['aria-busy']='false'
                 self.viewer.set_status('うごイラを読み込めませんでした',error=True)
                 self.viewer.download_button.disable()

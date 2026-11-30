@@ -277,6 +277,21 @@ def measure(page, base, side, case, origin, *, decode_all=False):
         result['first_ms'] = 1000 * (time.perf_counter() - start_time)
 
         if case == 'ranking':
+            if not flet:
+                page.evaluate("""() => {
+                    window.bulkMoreAcknowledgements = [];
+                    document.querySelector('[data-testid=gallery-scroll]').addEventListener('click', event => {
+                        const button = event.target.closest('button');
+                        if (button?.textContent.trim() !== 'もっと見る') return;
+                        const acknowledgement = new MutationObserver(() => {
+                            if (!button.textContent.includes('読み込み中')) return;
+                            acknowledgement.disconnect();
+                            requestAnimationFrame(() =>
+                                window.bulkMoreAcknowledgements.push(performance.now() - event.timeStamp));
+                        });
+                        acknowledgement.observe(button, {childList:true, characterData:true, subtree:true});
+                    }, {capture:true});
+                }""")
             for number in (50, 100, 150, 200):
                 visible_text(re.compile(rf'(?:取得時刻: .*\s| · ){number}\s?件')).wait_for(timeout=20000)
                 if more_started is not None:
@@ -285,6 +300,11 @@ def measure(page, base, side, case, origin, *, decode_all=False):
                     more_started = time.perf_counter()
                     more('gallery-scroll')
             result['items'] = 200
+            if not flet:
+                acknowledgements = page.evaluate('window.bulkMoreAcknowledgements')
+                if len(acknowledgements) != len(actions):
+                    raise RuntimeError(f'expected {len(actions)} acknowledgements, saw {len(acknowledgements)}')
+                result['more_ack_ms'] = acknowledgements
             result['cards_ms'] = 1000 * (time.perf_counter() - start_time)
             result['image_count'] = drain('gallery-scroll', fixture.RANK_FIRST, fixture.RANK)
         elif case in ('author', 'saved', 'bookmarks'):

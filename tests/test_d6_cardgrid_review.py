@@ -41,6 +41,26 @@ async def test_ranking_reopens_closed_catalog(client):
         services.close()
 
 
+def test_more_wait_feedback_does_not_resend_grid_cards(client):
+    services = ApplicationServices(120)
+    try:
+        with client:
+            view = RankingView(services)
+            gallery = view.gallery
+            gallery.more_cell.set_visibility(True)
+            client.outbox.updates.clear()
+
+            gallery.more_button.disable()
+            gallery.more_button.set_text('読み込み中…')
+
+            assert gallery.grid.id not in client.outbox.updates
+            assert client.outbox.updates
+            assert not gallery.more_button.enabled
+    finally:
+        client.delete()
+        services.close()
+
+
 async def test_local_tag_monitor_updates_hearts_without_retiring_actions(client):
     services, _, _ = setup()
     services.local_tag_view = SimpleNamespace(revision=lambda: 2)

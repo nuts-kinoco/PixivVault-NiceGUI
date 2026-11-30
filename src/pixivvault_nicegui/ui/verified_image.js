@@ -1,7 +1,25 @@
-export default {
+const LoadingStatus = {
+  props: {elapsed: Number},
   template: `
-    <div style="position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center;">
-      <svg v-if="!displayVersion" role="img" aria-label="画像未表示"
+    <div class="pv-image-loading-status">
+      <div role="status">
+        <span class="pv-image-ring" aria-hidden="true"></span>
+        <span>画像を読み込んでいます</span>
+      </div>
+      <span v-if="elapsed" class="pv-image-loading-elapsed" aria-live="off">
+        時間がかかっています（{{ elapsed }} 秒）
+      </span>
+    </div>
+  `,
+};
+
+export default {
+  components: {LoadingStatus},
+  inheritAttrs: false,
+  template: `
+    <div v-bind="$attrs" :aria-busy="state === 'loading' ? 'true' : 'false'"
+         style="position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center;">
+      <svg v-if="state === 'empty'" role="img" aria-label="画像未表示"
            data-testid="viewer-image-placeholder" viewBox="0 0 24 24" width="48" height="48"
            style="fill:currentColor;opacity:.55;flex-shrink:0;transform:translateY(-56px)" focusable="false">
         <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM5 5h14v14H5V5zm8.5 6.5-3 3.51-2-2.5L6 17h12l-4.5-5.5z" />
@@ -14,6 +32,14 @@ export default {
                     objectFit:'contain', position:frame.id === displayVersion ? 'static' : 'absolute',
                     visibility:frame.id === displayVersion ? 'visible' : 'hidden',
                     pointerEvents:frame.id === displayVersion ? 'auto' : 'none'}" />
+      <loading-status v-if="state === 'loading'" :elapsed="elapsed"
+                      :class="{'pv-image-loading-retained': displayVersion}" />
+      <div v-if="state === 'failed'" role="status" class="pv-image-failed">画像を取得できませんでした</div>
+      <Teleport v-if="floatingTarget && state === 'loading'" :to="floatingTarget">
+        <div class="pv-image-loading-float">
+          <loading-status :elapsed="elapsed" />
+        </div>
+      </Teleport>
     </div>
   `,
   props: {
@@ -25,14 +51,15 @@ export default {
     preload_src: { type: String, default: '' },
     use_preload: { type: Boolean, default: false },
     auto_reveal: { type: Boolean, default: false },
+    awaiting_source: { type: Boolean, default: false },
   },
   data() {
     return { frames: [], imageNodes: new Map(), displayVersion: 0, version: 0,
-             preloadFrame: null, preloadSerial: 0 };
+             preloadFrame: null, preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null };
   },
   computed: {
     verificationRequest() {
-      return [this.src, this.request_id, this.retain_previous];
+      return [this.src, this.request_id, this.retain_previous, this.awaiting_source];
     },
     preloadRequest() {
       return [this.preload_src, this.request_id];
@@ -47,16 +74,28 @@ export default {
     preloadRequest: { flush: 'post', handler() { this.preload(); } },
   },
   mounted() {
+    if (this.auto_reveal) this.floatingTarget = this.$el.closest('.pv-viewer-overlay')?.parentElement;
     this.verify();
     this.preload();
   },
   beforeUnmount() {
     this.version += 1;
+    clearTimeout(this.elapsedTimer);
     this.frames = [];
     this.preloadFrame = null;
     this.imageNodes.clear();
   },
   methods: {
+    startLoading() {
+      this.state = 'loading';
+      this.elapsed = 0;
+      const started = performance.now();
+      const tick = () => {
+        this.elapsed = Math.floor((performance.now() - started) / 1000);
+        this.elapsedTimer = setTimeout(tick, 1000);
+      };
+      this.elapsedTimer = setTimeout(tick, 8001);
+    },
     setFrameRef(id, node) {
       if (node) this.imageNodes.set(id, node);
       else this.imageNodes.delete(id);
@@ -96,6 +135,9 @@ export default {
       const version = ++this.version;
       const source = this.src || '';
       const reportedSource = this.event_source || source;
+      const continuing = source && this.preparingSource && this.preparingSource === reportedSource;
+      this.preparingSource = this.awaiting_source ? reportedSource : null;
+      if (!continuing) clearTimeout(this.elapsedTimer);
       const preloaded = this.preloadFrame;
       this.preloadFrame = null;
       // Only the accepted front image is retained. A superseded pending request
@@ -105,6 +147,11 @@ export default {
       this.frames = source && front ? [front] : [];
       if (!source || !front) this.displayVersion = 0;
       if (!source) {
+        if (this.awaiting_source) {
+          this.startLoading();
+          return;
+        }
+        this.state = 'empty';
         if (this.auto_reveal) {
           const overlay = this.$el?.closest?.('.pv-viewer-overlay');
           if (overlay && overlay.dataset.pvAutoRevealed === 'true' && overlay.dataset.viewerPending !== 'true') {
@@ -115,6 +162,7 @@ export default {
         }
         return;
       }
+      if (!continuing) this.startLoading();
       const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
@@ -145,6 +193,8 @@ export default {
         }
         this.displayVersion = candidate.id;
         this.frames = [candidate];
+        clearTimeout(this.elapsedTimer);
+        this.state = 'ready';
         await this.$nextTick();
         let revealed = false;
         if (this.auto_reveal && version === this.version && image === this.imageNodes.get(candidate.id)) {
@@ -163,6 +213,8 @@ export default {
           this.$emit('load', reportedSource);
       } catch (_) {
         if (version === this.version) {
+          clearTimeout(this.elapsedTimer);
+          this.state = 'failed';
           this.frames = this.frames.filter(frame => frame.id === this.displayVersion);
           this.$emit('error', reportedSource);
         }

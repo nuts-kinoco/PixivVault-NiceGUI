@@ -25,6 +25,7 @@ from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
 from ..services import ApplicationServices
 from ..viewer_metadata import pixiv_url
 from .learning_toast import LearningToast
+from .image_failure import loading_image
 from .verified_image import VerifiedImage
 
 
@@ -1567,7 +1568,7 @@ class LearningView:
         self._image_url = (self._images.url(item.work_id, 0, "view")
                            + f"#learning-{self._image_token.generation}")
         self.picture.set_source(self._image_url)
-        self.status.set_text("画像を読み込んでいます…")
+        self.status.set_text("")
         self._update_buttons()
 
     def _on_loaded(self, event) -> None:
@@ -1787,12 +1788,12 @@ class LearningView:
                         thumb_size = 80 if positive else 60
                         detail = self._review_details.get(wid)
                         if self.discovery is None or wid in self._discovery_image_ids:
-                            ui.image(self._images.url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px')
+                            loading_image(self._images.url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px')
                             if (self.discovery is not None and row.get('title') in (None, '', wid)
                                     and wid not in self._review_detail_titles):
                                 self._review_schedule_detail(wid)
                         elif detail is not None:
-                            ui.image(detail[1].url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px').on(
+                            loading_image(detail[1].url(wid,0,'thumb')).classes('shrink-0').style(f'width:{thumb_size}px;height:{thumb_size}px').on(
                                 'error', lambda _,w=wid,p=detail[1]:self._review_detail_image_failed(w,p))
                         elif wid in self._review_detail_failed:
                             ui.button('取得失敗（タップで再取得）',

@@ -1,13 +1,20 @@
 const CardThumbnail = {
   template: `
-    <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}">
-      <img :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
-           :fetchpriority="first ? 'high' : undefined" decoding="async"
-           @load="failed = false" @error="failed = true" />
-      <q-icon v-if="unavailable && placeholder" :name="placeholder"
-              class="pv-grid-library-placeholder" role="img" aria-label="画像未表示"
-              aria-hidden="false" data-testid="library-image-placeholder" />
-      <div v-else-if="unavailable" class="pv-grid-image-error column flex-center q-pa-sm"
+    <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
+         :aria-busy="loading ? 'true' : undefined">
+      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
+           :fetchpriority="first ? 'high' : undefined" decoding="async" />
+      <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
+           data-testid="thumbnail-loading">
+        <span class="pv-image-ring" aria-hidden="true"></span>
+        <span class="pv-image-skeleton-label">読込中</span>
+      </div>
+      <div v-else-if="missing || (src === null && placeholder)" class="pv-grid-image-empty">
+        <q-icon v-if="placeholder" :name="placeholder" role="img" aria-label="画像未表示"
+                aria-hidden="false" data-testid="library-image-placeholder" />
+        <span>画像なし</span>
+      </div>
+      <div v-else-if="failed || src === null" class="pv-grid-image-error column flex-center q-pa-sm"
            role="status" data-testid="thumbnail-unavailable">
         <q-icon name="broken_image" size="32px" />
         <span class="text-caption text-center">画像を取得できませんでした</span>
@@ -15,27 +22,97 @@ const CardThumbnail = {
       </div>
     </div>
   `,
-  props: {src: String, eager: Boolean, first: Boolean, placeholder: String, retry: Number},
+  props: {src: String, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean},
+  inject: ['observeThumbnail'],
   data() {
-    return {failed: false, attempt: 0};
+    return {failed: false, loading: false, attempt: 0};
   },
-  computed: {
-    unavailable() { return this.failed || this.src === null; },
+  mounted() {
+    if (this.src === null || this.missing) return;
+    this.tracking = this.observeThumbnail(this.$el, near => {
+      this.near = near;
+      this.updateLoading();
+    }, visible => {
+      this.loading = visible && Boolean(this.$refs.image && !this.$refs.image.complete);
+    }, this.settle);
+  },
+  beforeUnmount() {
+    this.tracking?.dispose();
   },
   watch: {
+    src: {flush: 'post', handler() { this.updateLoading(); }},
     retry() {
       if (this.failed) {
         this.failed = false;
         this.attempt += 1;
+        this.tracking?.update(null);
+        this.$nextTick(this.updateLoading);
       }
+    },
+  },
+  methods: {
+    updateLoading() {
+      if (!this.near || this.failed) return;
+      const image = this.$refs.image;
+      if (!this.src || !image) {
+        this.tracking?.update(null);
+        return;
+      }
+      if (image.complete && image.naturalWidth) {
+        this.tracking?.update('ready');
+        return;
+      }
+      // These native lazy images are inside Chromium's loading range once
+      // they intersect the viewport or its immediate scroll margin.
+      this.tracking?.update('pending');
+    },
+    settle(failed) {
+      this.failed = failed;
+      this.tracking?.update(failed ? 'failed' : 'ready');
+    },
+  },
+};
+
+const ThumbnailProgress = {
+  template: `
+    <div v-if="loading || failed" class="pv-image-progress">
+      <div v-if="loading" class="pv-image-progress-caption">
+        <span role="status">画像を読み込んでいます</span>
+        <span aria-live="off" data-testid="thumbnail-progress-count">（{{ done }} / {{ total }}）</span>
+      </div>
+      <div v-if="loading" class="pv-image-progress-track" role="progressbar" aria-label="一覧の画像読み込み"
+           :aria-valuenow="done" :aria-valuemax="total">
+        <div :style="{transform: 'scaleX(' + done / total + ')'}"></div>
+      </div>
+      <div v-if="failed" class="pv-image-progress-failed" aria-live="off">
+        {{ failed }} 件失敗。画面を開き直して再試行できます。
+      </div>
+    </div>
+  `,
+  data() {
+    return {loading: false, done: 0, total: 0, failed: 0};
+  },
+  methods: {
+    show(loading, done, total, failed) {
+      this.loading = loading;
+      this.done = done;
+      this.total = total;
+      this.failed = failed;
     },
   },
 };
 
 export default {
-  components: { PvCardThumbnail: CardThumbnail },
+  components: { PvCardThumbnail: CardThumbnail, ThumbnailProgress },
+  provide() {
+    return {observeThumbnail: (...args) => this.observeThumbnail(...args)};
+  },
   template: `
-    <div ref="grid" :data-render-epoch="render_epoch">
+    <div ref="grid" :data-render-epoch="render_epoch"
+         @load.capture="thumbnailSettled($event, false)" @error.capture="thumbnailSettled($event, true)">
+      <Teleport v-if="progress_slot" defer :to="'#' + progress_slot">
+        <thumbnail-progress ref="progress" />
+      </Teleport>
       <template v-if="layout === 'library-author'">
         <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card pv-library-author-card"
              :data-author-id="card.work_id" :data-representative-id="card.representative_id"
@@ -96,9 +173,8 @@ export default {
                  aria-label="作品を開く" data-testid="bookmark-open"
                  @mousedown.right="card.disabled && $event.preventDefault()"
                  @click="openCard(card)" @keydown="onKey($event, card)">
-              <pv-card-thumbnail v-if="card.src" :key="card.src" :src="imageSource(card.src)"
+              <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
                                  :eager="index < columns * 3" :retry="retry_epoch" />
-              <q-icon v-else name="image" class="pv-thumb" />
               <q-tooltip v-if="card.disabled">表示未対応の形式、または利用できる画像接続がありません</q-tooltip>
             </div>
             <div class="pv-bookmark-badge" :class="{'pv-bookmark-unsaved': !card.downloaded}"
@@ -128,24 +204,16 @@ export default {
                   :data-testid="'ranking-heart-' + card.work_id" />
         </div>
         <div v-else class="pv-card-rank">{{ card.rank }}</div>
-        <pv-card-thumbnail v-if="card.src" :key="card.src"
+        <pv-card-thumbnail :key="card.src" :missing="!card.src"
                            :src="deferredSiblingIds?.has(card.work_id) ? undefined : imageSource(card.src)"
                            :eager="index < columns * 3" :first="index === 0" :retry="retry_epoch" />
-        <div v-else class="pv-thumb pv-subtitle">画像を取得できません</div>
         <div class="pv-card-meta">
           <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
         </div>
       </div>
       </template>
-      <div v-if="more_visible" class="pv-more-cell" :class="{'pv-library-more': layout === 'library-page'}">
-        <q-btn :outline="!layout" :flat="!!layout" no-caps :color="layout === 'library-page' ? undefined : 'primary'"
-               :label="more_text" :stack="layout === 'library-page'"
-               :icon="layout === 'library-page' ? 'add_circle_outline' : undefined"
-               :data-testid="layout === 'library-page' ? 'library-more' : layout === 'bookmark' ? 'bookmark-more' : undefined"
-               :disable="!more_enabled || !grid_active"
-               @click="send(null, 'more')" />
-      </div>
+      <div class="pv-more-anchor" style="display:contents"></div>
       <span v-for="session in menuSession ? [menuSession] : []" :key="session.sequence"
             class="pv-card-menu-anchor" :style="{left: session.x + 'px', top: session.y + 'px'}">
         <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu"
@@ -174,9 +242,7 @@ export default {
     grid_active: Boolean,
     render_epoch: Number,
     retry_epoch: Number,
-    more_visible: Boolean,
-    more_enabled: Boolean,
-    more_text: String,
+    progress_slot: String,
   },
   emits: ['card-action'],
   data() {
@@ -201,7 +267,10 @@ export default {
       });
     },
     render_epoch() { this.menuSession = null; },
-    grid_active(active) { if (!active) this.menuSession = null; },
+    grid_active(active) {
+      if (!active) this.menuSession = null;
+      this.queueImageFeedback();
+    },
   },
   mounted() {
     // NiceGUI initializes path_prefix in the parent app's mounted hook.
@@ -213,9 +282,110 @@ export default {
     this.resizeObserver.observe(this.$refs.grid);
   },
   beforeUnmount() {
+    this.stopping = true;
     this.resizeObserver.disconnect();
+    this.thumbnailObserver?.disconnect();
+    cancelAnimationFrame(this.feedbackFrame);
+    clearTimeout(this.feedbackTimer);
   },
   methods: {
+    thumbnailSettled(event, failed) {
+      this.thumbnails?.get(event.target.parentElement)?.settle(failed);
+    },
+    observeThumbnail(element, onNear, reveal, settle) {
+      if (!this.thumbnailObserver) {
+        this.thumbnails = new Map();
+        this.nearbyThumbnails = new Set();
+        this.failedThumbnails = new Set();
+        const range = '180px 0px';
+        const options = 'scrollMargin' in IntersectionObserver.prototype
+          ? {scrollMargin: range}
+          : {root: element.closest('.pv-gallery-scroll'), rootMargin: range};
+        this.thumbnailObserver = new IntersectionObserver(entries => {
+          for (const entry of entries) {
+            const thumbnail = this.thumbnails.get(entry.target);
+            if (!thumbnail || thumbnail.near === entry.isIntersecting) continue;
+            thumbnail.near = entry.isIntersecting;
+            if (thumbnail.near) {
+              this.nearbyThumbnails.add(thumbnail);
+              thumbnail.onNear(true);
+            } else {
+              this.nearbyThumbnails.delete(thumbnail);
+              thumbnail.onNear(false);
+              if (thumbnail.loading) {
+                thumbnail.loading = false;
+                thumbnail.reveal(false);
+              }
+            }
+            this.queueImageFeedback();
+          }
+        }, options);
+      }
+      const thumbnail = {near: false, state: null, started: 0, loading: false, onNear, reveal, settle};
+      this.thumbnails.set(element, thumbnail);
+      this.thumbnailObserver.observe(element);
+      return {
+        update: state => {
+          const previous = thumbnail.state;
+          if (previous === state) return;
+          thumbnail.state = state;
+          if (state === 'pending') thumbnail.started = performance.now();
+          if (thumbnail.loading && state !== 'pending') {
+            thumbnail.loading = false;
+            reveal(false);
+          }
+          if (state === 'failed') this.failedThumbnails.add(thumbnail);
+          else if (previous === 'failed') this.failedThumbnails.delete(thumbnail);
+          if (thumbnail.near || state === 'failed' || previous === 'failed') this.queueImageFeedback();
+        },
+        dispose: () => {
+          this.thumbnailObserver.unobserve(element);
+          this.thumbnails.delete(element);
+          this.nearbyThumbnails.delete(thumbnail);
+          this.failedThumbnails.delete(thumbnail);
+          this.queueImageFeedback();
+        },
+      };
+    },
+    queueImageFeedback() {
+      if (this.feedbackFrame || this.stopping) return;
+      this.feedbackFrame = requestAnimationFrame(() => {
+        this.feedbackFrame = null;
+        this.updateImageFeedback();
+      });
+    },
+    updateImageFeedback() {
+      clearTimeout(this.feedbackTimer);
+      if (!this.nearbyThumbnails) return;
+      const now = performance.now();
+      let pending = 0, done = 0, oldest = Infinity, next = Infinity;
+      for (const thumbnail of this.nearbyThumbnails) {
+        if (thumbnail.state === 'pending') {
+          pending += 1;
+          oldest = Math.min(oldest, thumbnail.started);
+          const revealIn = thumbnail.started + 150 - now;
+          if (revealIn > 0) next = Math.min(next, revealIn);
+          else if (!thumbnail.loading) {
+            thumbnail.loading = true;
+            thumbnail.reveal(true);
+          }
+        } else if (thumbnail.state) {
+          done += 1;
+        }
+      }
+      const progress = this.$refs.progress;
+      if (progress) {
+        const delay = oldest + 1000 - now;
+        const loading = this.grid_active && pending > 0 && (progress.loading || delay <= 0);
+        if (this.grid_active && pending && !loading) next = Math.min(next, delay);
+        if (loading !== progress.loading) this.$refs.grid.setAttribute('aria-busy', String(loading));
+        const failed = this.grid_active ? this.failedThumbnails.size : 0;
+        progress.show(loading, done, pending + done, failed);
+      }
+      if (Number.isFinite(next)) {
+        this.feedbackTimer = setTimeout(() => this.queueImageFeedback(), Math.ceil(next));
+      }
+    },
     imageSource(src) {
       if (!this.ready) return undefined;
       if (src?.startsWith('/media/')) return (window.path_prefix || '') + src;
