@@ -29,8 +29,8 @@ def row_guidance(view):
 async def test_retry_counts_use_filtered_records_and_rows_explain_exclusions(monkeypatch):
     excluded = (
         record('invalid', title='対象外'),
-        record('2', user='０', title='対象外'),
-        record('3', kind='ugoira', title='対象外'),
+        record('', title='対象外'),
+        record('０', title='対象外'),
         record('4', kind='novel', title='対象外'),
     )
     eligible = tuple(record(str(index)) for index in range(10, 10 + PAGE_SIZE))
@@ -46,8 +46,8 @@ async def test_retry_counts_use_filtered_records_and_rows_explain_exclusions(mon
                 assert view.retry_all.text == '全 12 件中 8 件を再試行（4 件は対象外）'
                 assert row_guidance(view) == [
                     '再試行の対象外: 作品 ID が有効な数字ではありません',
-                    '再試行の対象外: ユーザー ID が有効な数字ではありません',
-                    '再試行の対象外: 対応していない作品種別です',
+                    '再試行の対象外: 作品 ID が有効な数字ではありません',
+                    '再試行の対象外: 作品 ID が有効な数字ではありません',
                     '再試行の対象外: 小説の保存先が設定されていません',
                 ]
                 captured = []
@@ -67,7 +67,7 @@ async def test_retry_counts_use_filtered_records_and_rows_explain_exclusions(mon
                 assert captured == list(eligible)
 
                 view.search('サンプル')
-                assert view.retry_all.text == '全 8 件中 8 件を再試行（0 件は対象外）'
+                assert view.retry_all.text == '8件を再試行'
                 assert not view.retry_exclusions.visible
                 assert not row_guidance(view)
             finally:
@@ -102,7 +102,7 @@ async def test_empty_filter_shows_disabled_retry_message():
             try:
                 view.search('一致しない試験文字列')
                 assert not view.retry_all.enabled
-                assert view.retry_all.text == '再試行できる対応作品がありません'
+                assert view.retry_all.text == '再試行できるものがありません'
             finally:
                 view.close()
     finally:

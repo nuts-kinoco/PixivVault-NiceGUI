@@ -1493,12 +1493,13 @@ class LivePixivReadClient:
                 on_batch(tuple(records[batch_start:]))
         return tuple(records)
 
-    def get_artwork_download_record(self, work_id: str):
+    def get_artwork_download_record(self, work_id: str, *, include_ugoira=False):
         """Resolve one explicitly requested illustration ID without bookmarking it.
 
         The full detail endpoint is read-only. Caller must first establish a
         verified identity; the returned DTO is usable only for an explicit
         managed download and is not evidence that this work is bookmarked.
+        Only the failed-list dispatcher opts in to classifying ugoira here.
         """
         self._ensure_open()
         try:
@@ -1540,11 +1541,11 @@ class LivePixivReadClient:
         art_type = body.get("illustType")
         count = body.get("pageCount")
         restrict = body.get("xRestrict", 0)
-        if type(art_type) is int and art_type == 2:
+        if type(art_type) is int and art_type == 2 and not include_ugoira:
             # Ugoira is an understood but unsupported direct-static target;
             # unknown types and malformed identities remain shared failures.
             raise ArtworkUnavailable()
-        if (type(art_type) is not int or art_type not in (0, 1) or
+        if (type(art_type) is not int or art_type not in (0, 1, 2) or
                 type(count) not in (int, str) or not str(count).isascii() or
                 not str(count).isdecimal() or not 1 <= int(count) <= MAX_ARTWORK_PAGES or
                 type(restrict) is not int or restrict not in (0, 1, 2)):
