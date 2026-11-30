@@ -218,7 +218,7 @@ class RecommendView:
                         self._publish(data,epoch,preparation)
                 except Exception:pass
                 if self.active and not self.closed and self.epoch==epoch:
-                    self.notice.set_text('取得または保存に失敗しました。前の結果とページを保持しています。再読込後に再試行できます。')
+                    self.notice.set_text('取得または保存に失敗しました。前の結果とページを保持しています。画面を開き直して再試行できます。')
             return False
         finally:
             self._finish_operation()
@@ -638,7 +638,7 @@ class RecommendView:
             self.notice.set_text('')
         except Exception:
             if current():
-                self.notice.set_text('作品情報や画像を準備できません。保存済み結果を再読込するか、カードを押して再試行してください。')
+                self.notice.set_text('作品情報や画像を準備できません。画面を開き直すか、カードを押して再試行してください。')
         finally:
             if selection is not None:selection.close()
             if self._opening==opening and request==self._open_generation:self._opening=None
