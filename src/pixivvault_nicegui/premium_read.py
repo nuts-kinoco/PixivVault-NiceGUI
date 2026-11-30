@@ -33,7 +33,7 @@ def unavailable_message(code, *, reason=None):
         return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
         'not-premium':'返された借用アカウントは非プレミアムです。',
-        'expired-payout':'借用アカウントの有効期限が切れています。',
+        'expired-payout':'Shaft から届いた借用アカウントは失効しています。',
         'fallback-date-range-unavailable':'本人の経路では期間指定を適用できません。借用プレミアムを有効にしてください。',
         'invalid-search-date':'検索期間を YYYY-MM-DD で指定し、開始日を終了日以前にしてください。',
         'paging-account-unavailable':'この検索で使用した借用アカウントを利用できないため、続きの取得を止めました。先頭から再検索してください。',
