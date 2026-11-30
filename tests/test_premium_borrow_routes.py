@@ -456,6 +456,42 @@ def test_confirmed_vault_lock_and_uncertain_vault_lock_differ(tmp_path):
     finally:
         vault.close()
 
+
+def test_vault_lock_does_not_wait_for_an_active_budget_reservation(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    vault=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=FixtureTransport())
+    try:
+        vault.initialize('synthetic-password','1','synthetic-signing')
+        vault.enable_request_budget()
+        # A reservation holds this lock while it can check the authorization
+        # lock, which the real Disable action holds while locking the vault.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with vault._request_budget._lock:
+                worker.submit(vault.lock).result(timeout=3)
+        assert not vault.status()['open']
+        vault.require_own_read_safe()
+    finally:
+        vault.close()
+
+
+def test_saved_budget_state_must_be_readable_before_an_own_choice(tmp_path):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.premium_read import PremiumSearch
+
+    vault=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=FixtureTransport())
+    own=OwnReader()
+    try:
+        vault.initialize('synthetic-password','1','synthetic-signing')
+        vault.enable_request_budget()
+        vault.premium_authorization=SimpleNamespace(status=lambda: {'enabled':True})
+        vault._request_budget.path.write_bytes(b'corrupt synthetic budget')
+        with pytest.raises(VaultError,match='premium-budget-unavailable'):
+            PremiumSearch(vault,own).search('sample',own_once=True)
+        assert not own.calls
+    finally:
+        vault.close()
+
 @pytest.mark.parametrize('error',['pixiv-network-stopped','pixiv-outcome-uncertain','socket-shutdown-unverified'])
 def test_stop_and_unknown_never_start_own_fallback(error):
     own=OwnReader()
