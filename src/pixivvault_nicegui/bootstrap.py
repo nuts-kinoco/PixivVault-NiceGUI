@@ -8,7 +8,7 @@ import importlib.util
 import json
 import multiprocessing
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -54,6 +54,7 @@ class RunConfig:
     extension_bridge_auto: bool = False
     startup_tab: str | None = None
     legacy_copy_root: Path | None = None
+    implicit_profile: bool = False
 
 
 def _port(value: str) -> int:
@@ -894,8 +895,16 @@ def native_window_options(layout):
     }
 
 
+def _launch_config(argv: Sequence[str] | None) -> RunConfig:
+    if argv is None and sys.platform == 'win32' and not sys.argv[1:]:
+        from .native_startup import native_entry_arguments
+
+        return replace(parse_args(native_entry_arguments([])), implicit_profile=True)
+    return parse_args(argv)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    config = parse_args(argv)
+    config = _launch_config(argv)
     from .test_owner_runtime import validate_config
     validate_config(config)
     if config.check_only:
@@ -976,7 +985,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config.profile_root is not None:
         from .native_profile import (NativeProfileStore, NativeProfileReferenceUnavailable,
                                      NativeProfileSourceUnavailable, native_kwargs, provision_storage)
-        from .native_startup import NativeProfileBinding, validate_profile_boundaries
+        from .native_startup import (
+            NativeProfileBinding, native_default_save_parent, validate_profile_boundaries,
+        )
         new_profile = argv is None and not config.profile_root.exists()
         try:
             store = NativeProfileStore(config.profile_root)
@@ -986,7 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 warn_unavailable()
             raise
         try:
-            if new_profile:
+            if new_profile or config.implicit_profile:
                 from .crash_evidence import install
                 install(profile_root=store.root)
             snapshot = store.snapshot()
@@ -1010,7 +1021,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     # second server for a warm URI/plain native invocation.
                     store.close()
                     return 0
-            native_profile = NativeProfileBinding(store, launch_snapshot=snapshot)
+            preferred_parent = (native_default_save_parent(store.root)
+                                if config.implicit_profile and snapshot.save_parent is None else None)
+            native_profile = NativeProfileBinding(store, launch_snapshot=snapshot,
+                                                  default_parent=preferred_parent)
             _wire_cookie_store(native_profile, store)
             # All GUI auth checks, including draft Cookie validation, require
             # the same stop fence as the managed application readers.

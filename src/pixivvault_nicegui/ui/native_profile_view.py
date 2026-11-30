@@ -51,6 +51,7 @@ class NativeProfileView:
         self.snapshot = None
         self.draft_cookie = None
         self.draft_parent = None
+        self.default_parent = None
         self.status = None
         self.cookie_value = None
         self.folder_value = None
@@ -219,7 +220,7 @@ class NativeProfileView:
         if self.folder_value is not None:
             parent = self.draft_parent
             if parent is None and self.import_cookie is not None:
-                parent = default_save_parent(self.store.root)
+                parent = self.default_parent or default_save_parent(self.store.root)
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')
         if self.model_value is not None:
             self.model_value.set_text(str(self.draft_model) if self.draft_model else '解析モデル未設定')

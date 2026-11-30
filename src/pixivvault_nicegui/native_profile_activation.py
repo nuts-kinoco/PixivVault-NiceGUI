@@ -140,10 +140,19 @@ class NativeProfileActivation:
         _existing(cookie, kind='file')
         _read_cookies(cookie)
         if changes.get('save_parent', snapshot.save_parent) is None:
-            parent = default_save_parent(self.binding.store.root)
+            fallback = default_save_parent(self.binding.store.root)
+            parent = self.binding.default_parent or fallback
             require_inside(parent)
             _assert_chain(parent)
-            parent.mkdir(exist_ok=True)
+            try:
+                parent.mkdir(exist_ok=True)
+            except PermissionError:
+                if parent == fallback:
+                    raise
+                parent = fallback
+                require_inside(parent)
+                _assert_chain(parent)
+                parent.mkdir(exist_ok=True)
             changes['save_parent'] = parent
         return self.binding.store.update(
             cookie_file=cookie, expected_revision=snapshot.revision, **changes)

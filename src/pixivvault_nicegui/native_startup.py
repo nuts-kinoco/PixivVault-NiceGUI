@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import ExitStack, contextmanager
 import os
+import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from threading import Event, Lock, RLock
 
@@ -27,7 +29,39 @@ def native_entry_arguments(arguments):
     if not root.is_absolute():
         raise ValueError('起動設定の保存先には絶対パスが必要です。')
     # Resolving or creating the directory belongs to the validated startup path.
-    return ['--profile-root', str(root)]
+    return ['--native', '--profile-root', str(root)]
+
+
+def _application_folder():
+    if getattr(sys, 'frozen', False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+def _probe_default_parent(path):
+    from .native_profile import _assert_chain
+    from .test_owner_runtime import require_inside
+
+    require_inside(path)
+    _assert_chain(path)
+    if path.is_dir():
+        # Managed storage requires permission to create a subdirectory.
+        with TemporaryDirectory(dir=path):
+            pass
+    else:
+        with TemporaryDirectory(dir=path.parent):
+            pass
+
+
+def native_default_save_parent(profile_root, app_folder=None):
+    from .native_profile import default_save_parent
+
+    preferred = (app_folder if app_folder is not None else _application_folder()) / 'Images'
+    try:
+        _probe_default_parent(preferred)
+    except (OSError, ValueError):
+        return default_save_parent(profile_root)
+    return preferred
 
 
 def validate_profile_boundaries(profile_root, snapshot, values):
@@ -71,8 +105,9 @@ def _no_request_notice_send(*_):
 class NativeProfileBinding:
     """One application-owned store; each client gets its own draft view."""
 
-    def __init__(self, store, *, launch_snapshot=None):
+    def __init__(self, store, *, launch_snapshot=None, default_parent=None):
         self.store = store
+        self.default_parent = default_parent
         # Keep the configuration actually checked/provisioned at startup.
         # A later preferences save must not redirect a queued folder action.
         self.launch_snapshot = (store.snapshot() if launch_snapshot is None
@@ -280,6 +315,7 @@ class NativeProfileBinding:
             if view.save_profile_settings is None:
                 view.on_saved = self.request_cookie_check
         view.request_retry_policy = self.auth_retry_policy
+        view.default_parent = self.default_parent
         return view
 
     def create_migration_service(self):

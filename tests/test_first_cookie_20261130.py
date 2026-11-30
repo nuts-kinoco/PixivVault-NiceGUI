@@ -11,7 +11,7 @@ from nicegui.page import page
 import pytest
 from starlette.requests import Request
 
-from pixivvault_nicegui import bootstrap, managed_network_stop_shared_scope, native_layout, owned_https
+from pixivvault_nicegui import bootstrap, managed_network_stop_shared_scope, native_layout, native_startup, owned_https
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.native_profile import NativeProfileStore, provision_storage
 from pixivvault_nicegui.managed_network_stop_storage_binding import (
@@ -58,11 +58,42 @@ class FirstRunWire(Wire):
         return super().response(method, url, headers, data)
 
 
-@pytest.mark.parametrize('case', ['fresh', 'folder-first', 'reference', 'cancel', 'invalid', 401, 403, 429])
+@pytest.mark.parametrize('case', ['fresh', 'folder-first', 'default-images', 'fallback-images', 'registered', 'reference', 'cancel', 'invalid', 401, 403, 429])
 def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
     (tmp_path / '.pixivvault-isolated-test-workspace').write_bytes(
         b'PixivVault isolated source test workspace v1\n')
-    profile = tmp_path / 'profile'
+    implicit = case in ('default-images', 'fallback-images', 'registered')
+    app_folder = tmp_path / 'app'
+    if implicit:
+        local = tmp_path / 'local'
+        local.mkdir()
+        profile = local / 'PixivVault-NiceGUI-Profile'
+        app_folder.mkdir()
+        monkeypatch.setenv('LOCALAPPDATA', str(local))
+        monkeypatch.delenv('PIXIVVAULT_PROFILE_ROOT', raising=False)
+        monkeypatch.setattr(bootstrap.sys, 'argv', ['synthetic-pixivvault.exe'])
+        monkeypatch.setattr(native_startup, '_application_folder', lambda: app_folder)
+        if case == 'fallback-images':
+            def deny(_parent):
+                raise PermissionError
+            monkeypatch.setattr(native_startup, '_probe_default_parent', deny)
+    else:
+        profile = tmp_path / 'profile'
+    if case == 'registered':
+        def unexpected_probe(_parent):
+            raise AssertionError('an existing save parent must not be probed')
+        monkeypatch.setattr(native_startup, '_probe_default_parent', unexpected_probe)
+        registered_parent = tmp_path / 'registered-folder'
+        registered_parent.mkdir()
+        with_store = NativeProfileStore(profile)
+        try:
+            scope = ManagedProfileNetworkStopScope(profile)
+            snapshot = with_store.update(save_parent=registered_parent, expected_revision=0)
+            prepare_native_storage_binding(scope, registered_parent)
+            provision_storage(snapshot, profile)
+            bind_new_native_storage(scope, registered_parent)
+        finally:
+            with_store.close()
     cookie = _cookie(tmp_path)
     if case == 'invalid':
         cookie.write_text('unreadable input', encoding='utf-8')
@@ -131,6 +162,12 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                 if legacy is not None:
                     assert any(work.work_id == '101' for work in initial.library.works)
                 assert not wire.requests
+                if implicit:
+                    expected = (app_folder / 'Images' if case == 'default-images' else
+                                registered_parent if case == 'registered' else
+                                profile.with_name(profile.name + '-storage'))
+                    assert view.folder_value.text == str(expected)
+                    assert not (app_folder / 'Images').exists()
                 if case == 'folder-first':
                     initial_shell.preferences_view.controls['auto_following_sync'].value = '0'
                     view.provider_select.value = 'cpu'
@@ -154,6 +191,13 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                     assert binding.store.snapshot().cookie_file == cookie
                     assert binding.launch_snapshot.save_parent == chosen_folder
                     assert activation.current_services().managed_downloads is not None
+                    await asyncio.wait_for(binding.startup_auth_task, timeout=35)
+                    assert binding.auth_status.status.ok
+                    return
+                if implicit:
+                    assert binding.store.snapshot().save_parent == expected
+                    assert binding.launch_snapshot.save_parent == expected
+                    assert expected.is_dir()
                     await asyncio.wait_for(binding.startup_auth_task, timeout=35)
                     assert binding.auth_status.status.ok
                     return
@@ -241,5 +285,6 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
         asyncio.run(exercise())
     monkeypatch.setattr(ui, 'run', launch)
     with isolated_test_workspace(tmp_path):
-        assert bootstrap.main(['--native', '--profile-root', str(profile)]) == 0
+        argv = None if implicit else ['--native', '--profile-root', str(profile)]
+        assert bootstrap.main(argv) == 0
     assert starts == [True]

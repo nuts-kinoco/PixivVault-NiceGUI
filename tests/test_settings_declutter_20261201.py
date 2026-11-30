@@ -93,3 +93,32 @@ async def test_folder_selection_is_saved_without_committing_other_drafts(tmp_pat
     finally:
         client.delete()
         store.close()
+
+def test_no_argument_default_uses_application_images_or_existing_fallback(tmp_path, monkeypatch):
+    from pixivvault_nicegui import bootstrap, native_startup
+
+    local = tmp_path / 'local'
+    local.mkdir()
+    monkeypatch.setenv('LOCALAPPDATA', str(local))
+    monkeypatch.delenv('PIXIVVAULT_PROFILE_ROOT', raising=False)
+    monkeypatch.setattr(bootstrap.sys, 'argv', ['synthetic-pixivvault.exe'])
+    config = bootstrap._launch_config(None)
+    assert config.native
+    assert config.profile_root == local / 'PixivVault-NiceGUI-Profile'
+    assert config.implicit_profile
+
+    app_dir = tmp_path / 'app'
+    app_dir.mkdir()
+    preferred = app_dir / 'Images'
+    original = native_startup._probe_default_parent
+    fallback = config.profile_root.with_name(config.profile_root.name + '-storage')
+    assert native_startup.native_default_save_parent(config.profile_root, app_dir) == preferred
+
+    def unwritable(path):
+        if path == preferred:
+            raise PermissionError
+        original(path)
+
+    monkeypatch.setattr(native_startup, '_probe_default_parent', unwritable)
+    assert native_startup.native_default_save_parent(config.profile_root, app_dir) == fallback
+    assert not bootstrap._launch_config(['--native', '--profile-root', str(config.profile_root)]).implicit_profile
