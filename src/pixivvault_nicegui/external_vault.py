@@ -131,9 +131,9 @@ def normalize_data(data):
             if field in raw:
                 if type(raw[field]) is not bool:raise VaultError('invalid-vault')
                 slot[field]=raw[field]
-        if 'oauth_send_digest' in raw:
+        if slot.get('oauth_send_pending') and 'oauth_send_digest' in raw:
             digest=raw['oauth_send_digest']
-            if (not slot.get('oauth_send_pending') or type(digest) is not str or len(digest)!=64
+            if (type(digest) is not str or len(digest)!=64
                     or any(c not in '0123456789abcdef' for c in digest)):
                 raise VaultError('invalid-vault')
             slot['oauth_send_digest']=digest
