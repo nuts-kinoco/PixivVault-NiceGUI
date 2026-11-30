@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import threading
 from time import monotonic, sleep
 from urllib.parse import urlencode, urlsplit
@@ -28,7 +29,20 @@ ONLINE='https://pixshaft.com/v1/account/online'
 OAUTH='https://oauth.secure.pixiv.net/auth/token'
 SEARCH='https://app-api.pixiv.net/v1/search/illust'
 RANKING='https://app-api.pixiv.net/v1/illust/ranking'
-APP_READ_ROUTES=(SEARCH,RANKING)
+DETAIL='https://app-api.pixiv.net/v1/illust/detail'
+APP_READ_ROUTES=(SEARCH,RANKING,DETAIL)
+_PUBLIC_ILLUST='https://www.pixiv.net/ajax/illust/'
+_PUBLIC_ILLUST_ROUTE=re.compile(re.escape(_PUBLIC_ILLUST)+r'[1-9][0-9]{0,19}(?:/pages)?\Z')
+
+
+def _public_illust_route(url):
+    return _PUBLIC_ILLUST_ROUTE.fullmatch(url) is not None
+
+
+def _allowed_route(url):
+    return (url.split('?',1)[0] in (ACCOUNT,INVALID,ONLINE,OAUTH,*APP_READ_ROUTES)
+            or _public_illust_route(url))
+
 _BORROWED_GET_INTERVAL = 0.3
 
 
@@ -300,26 +314,30 @@ class ShaftTransport:
         )
         self._check_session()
         route=url.split('?',1)[0]
-        borrowed_get=route in APP_READ_ROUTES
-        direct_pixiv=borrowed_get or route==OAUTH
-        if not direct_pixiv and route not in (ACCOUNT,INVALID,ONLINE):
+        public_get=_public_illust_route(url)
+        viewer_get=public_get or route==DETAIL
+        paced_get=public_get or route in APP_READ_ROUTES
+        direct_pixiv=paced_get or route==OAUTH
+        if not _allowed_route(url):
             raise VaultError('destination-rejected')
         # These are deterministic local refusals, before any attempt to emit
         # HTTP. A malformed request must not leave an in-flight marker that
         # would permanently poison the user's unrelated Native/CLI GETs.
-        if ((borrowed_get and (method!='GET' or body is not None)) or
+        if ((paced_get and (method!='GET' or body is not None)) or
                 (route==OAUTH and (method!='POST' or type(body) is not bytes))):
             raise VaultError('pixiv-method-rejected')
         if (type(headers) is not dict or
                 any(type(k) is not str or k.lower()=='cookie' for k in headers)):
             raise VaultError('cookie-rejected')
+        if public_get and any(k.lower()=='authorization' for k in headers):
+            raise VaultError('authorization-rejected')
         if (isinstance(self.request,UrlopenVaultRequest) and
                 getattr(self._session,'socket_epoch',None) is None):
             raise VaultError('session-required')
         scope=self._pixiv_shared_stop
         owned_wire=isinstance(self.request,UrlopenVaultRequest)
         deadline=None
-        if borrowed_get:
+        if paced_get:
             deadline=monotonic()+VAULT_HTTP_TIMEOUT
             scoped_deadline=_READ_DEADLINE.get()
             if scoped_deadline is not None:
@@ -342,7 +360,7 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
-            if borrowed_get:
+            if paced_get:
                 serial_get_checkpoint(deadline)
                 _BORROWED_GET_ADMISSION.sent()
             else:
@@ -358,8 +376,8 @@ class ShaftTransport:
                 self.original=vault_error
                 Exception.__init__(self,'bounded Pixiv response nonfatal')
 
-        admission = serial_get_wait(deadline, self._check_borrowed_send) if borrowed_get else nullcontext()
-        pacing = _BORROWED_GET_ADMISSION.turn(deadline) if borrowed_get else nullcontext()
+        admission = serial_get_wait(deadline, self._check_borrowed_send) if paced_get else nullcontext()
+        pacing = _BORROWED_GET_ADMISSION.turn(deadline) if paced_get else nullcontext()
         try:
             if not self._pixiv_stop_bound:
                 # Standalone fakes still exercise the same borrow pacing.
@@ -383,13 +401,14 @@ class ShaftTransport:
                             raise VaultError('pixiv-outcome-uncertain')
                         # A complete 408/425/5xx HTTP response does not establish
                         # whether the already-sent Pixiv operation took effect.
-                        # Keep the shared gate's ordinary-error marker cleanup,
-                        # but prevent a second OAuth profile or GET by returning
-                        # the same uncertain-outcome code as body failures.
-                        if (isinstance(self.request,UrlopenVaultRequest)
+                        # For viewer GETs keep the shared intent until an explicit
+                        # recovery. Preserve existing handling on other routes.
+                        if ((viewer_get or isinstance(self.request,UrlopenVaultRequest))
                                 and route!=OAUTH and send_attempted
                                 and (result.status in (408,425) or
                                      500<=result.status<=599)):
+                            if viewer_get:
+                                unverified_reply=True
                             raise VaultError('pixiv-outcome-uncertain')
                     except VaultError as error:
                         if not direct_pixiv and not self.revocation_unverified:
@@ -413,7 +432,9 @@ class ShaftTransport:
                             if (send_attempted
                                     and error.code!='stale-session'):
                                 error=VaultError('pixiv-outcome-uncertain')
-                            unverified = unverified_reply or (
+                            unverified = (viewer_get and send_attempted and (
+                                status_seen is None or status_seen in (408,425) or status_seen>=500
+                            )) or unverified_reply or (
                                 status_seen is not None and (not status_complete or status_seen < 200))
                             raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                         raise
@@ -447,7 +468,7 @@ class ShaftTransport:
             self._check_send_admission()
             self._check_session()
         validate()
-        if url.split('?',1)[0] not in (ACCOUNT,INVALID,ONLINE,OAUTH,*APP_READ_ROUTES):raise VaultError('destination-rejected')
+        if not _allowed_route(url):raise VaultError('destination-rejected')
         if any(k.lower()=='cookie' for k in headers):raise VaultError('cookie-rejected')
         try:
             epoch=getattr(self._session,'socket_epoch',None)
@@ -705,6 +726,25 @@ class ShaftTransport:
         return self._app_read(SEARCH,access_token,params)
     def ranking(self,access_token,*,mode='day',date=None,offset=0):
         return self._app_read(RANKING,access_token,ranking_params(mode=mode,date=date,offset=offset))
+    def illust_detail(self,access_token,*,illust_id):
+        return self._app_read(DETAIL,access_token,{'illust_id':illust_id})
+
+    def public_illust(self,work_id,*,pages=False):
+        from .managed_network_stop_gate import STOP_STATUSES
+        url=_PUBLIC_ILLUST+work_id+('/pages' if pages else '')
+        response=self._request('GET',url,{'Accept':'application/json'})
+        if response.status in STOP_STATUSES:
+            raise VaultError('pixiv-network-stopped')
+        if response.status in (400,404):
+            raise VaultError('public-illust-unavailable')
+        if not 200<=response.status<300:
+            raise VaultError('public-illust-failed')
+        if response.body.get('error') is True:
+            raise VaultError('public-illust-unavailable')
+        if response.body.get('error') is not False:
+            raise VaultError('invalid-response')
+        return response.body.get('body')
+
     def _app_read(self,route,access_token,params):
         if route not in APP_READ_ROUTES:raise VaultError('destination-rejected')
         if self._budget is not None:self._budget('borrow',getattr(self._session,'account',None) or 'account:unknown')
@@ -748,9 +788,25 @@ class UrlopenVaultRequest:
         parsed=urlsplit(url)
         route=url.split('?',1)[0]
         if (parsed.scheme!='https' or parsed.username or parsed.password or parsed.port
-                or parsed.fragment or route not in (ACCOUNT,INVALID,ONLINE,OAUTH,*APP_READ_ROUTES)):
+                or parsed.fragment or not _allowed_route(url)):
             raise VaultError('destination-rejected')
         if any(k.lower()=='cookie' for k in headers):raise VaultError('cookie-rejected')
+        public_get=_public_illust_route(url)
+        if (public_get or route in APP_READ_ROUTES) and (method!='GET' or body is not None):
+            raise VaultError('pixiv-method-rejected')
+        if public_get and any(k.lower()=='authorization' for k in headers):
+            raise VaultError('authorization-rejected')
+        viewer_get=public_get or route==DETAIL
+        deadline=_READ_DEADLINE.get() if viewer_get else None
+
+        def remaining():
+            if deadline is None:
+                return timeout
+            left=deadline-monotonic()
+            if left<=0:
+                raise ReadDeadlineExceeded()
+            return min(timeout,left)
+
         validate()
         host=parsed.hostname
         if not host:raise VaultError('destination-rejected')
@@ -790,7 +846,7 @@ class UrlopenVaultRequest:
                 candidate_socket=socket.socket(family,kind,proto)
                 candidate_registration=None
                 try:
-                    candidate_socket.settimeout(timeout)
+                    candidate_socket.settimeout(remaining())
                     candidate=fence.register(candidate_socket,epoch)
                     candidate.__enter__();candidate_registration=candidate
                     validate()
@@ -813,16 +869,20 @@ class UrlopenVaultRequest:
                 if observe_status is not None and (complete or status in STOP_STATUSES):
                     observe_status(status, complete=complete)
 
-            owner = SimpleNamespace(response_started=False, remaining=lambda: timeout,
+            owner = SimpleNamespace(response_started=False, remaining=remaining,
                                     _http_status_observer=observe_header)
             deferred_stop = 403 if route == OAUTH else None
             if route in APP_READ_ROUTES and account_429:
                 deferred_stop = 429
             connection = ObservedHTTPSConnection(
-                host, 443, timeout=timeout, context=tls, owner=owner,
-                pixiv_stop=route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
+                host, 443, timeout=remaining(), context=tls, owner=owner,
+                pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
+            if viewer_get:
+                raw.settimeout(remaining())
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
             raw=None  # SSLSocket owns the original handle; the fence owns its duplicate.
+            if viewer_get:
+                connection.sock.settimeout(remaining())
             connection.auto_open=0  # no reconnect or unregistered second socket
             path=parsed.path or '/'
             if parsed.query:path+='?'+parsed.query
@@ -843,6 +903,7 @@ class UrlopenVaultRequest:
             if response.status == deferred_stop:
                 response.resolve_stop_body(decoded, _is_vault_challenge)
             return VaultResponse(response.status,decoded,dict(response.getheaders()))
+        except ReadDeadlineExceeded:raise VaultError('read-deadline') from None
         except SocketFenceError:raise VaultError('stale-session') from None
         except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:

@@ -70,7 +70,7 @@ class RemoteBookmark:
     created_at: str
     page_count: int
     illustration_type: int | None
-    x_restrict: int
+    x_restrict: int | None
     page_count_known: bool = True
     viewed: bool | None = None
     bookmark_count: int | None = None

@@ -7,6 +7,7 @@ import asyncio
 from ..image_events import source_matches
 from ..services import ApplicationServices
 from ..state import GalleryState
+from ..viewer_metadata import viewer_borrow_enabled
 from .artwork_viewer import ArtworkViewer
 from .global_shortcuts import install_global_shortcuts
 
@@ -36,6 +37,12 @@ class ViewerController:
         self._page_saved = None
         self._author_browser = None
         self._detail_cache = {}
+        self._stage2_read = None
+        self._stage2_pin = None
+        self._stage2_task = None
+        self._stage2_detail_task = None
+        self._stage2_selection = None
+        self._stage2_failure = None
         self._detail_reader = None
         self._detail_pending = set()
         self.viewer = ArtworkViewer(
@@ -52,6 +59,23 @@ class ViewerController:
             self._pixiv_actions = PixivActionButtons(services,
                 bookmark_button=self.viewer.bookmark_button, follow_button=self.viewer.follow_button,
                 notice=self.viewer.action_status, prefix='viewer-action')
+        from .artwork_page import PageButton, PageLabel, PageRow
+        with self.viewer.image_status.parent_slot.parent:
+            with PageRow().classes('items-center gap-2').props(
+                    'data-testid=viewer-borrow-choice') as self._stage2_choices:
+                self._borrow_note = PageLabel().classes('pv-subtitle')
+                self._borrow_retry = PageButton('借用で再試行').props(
+                    'outline no-caps data-testid=viewer-borrow-retry')
+                self._borrow_own = PageButton('今回だけ自分の Cookie で開く').props(
+                    'outline no-caps data-testid=viewer-borrow-own')
+            self._stage2_choices.set_visibility(False)
+        self.viewer.page.bind(self._stage2_choices, self._borrow_note, self._borrow_retry, self._borrow_own)
+        for button, own in ((self._borrow_retry, False), (self._borrow_own, True)):
+            button.on('click', lambda event, own=own: self._choose_viewer_route(event.args, own),
+                js_handler=f"""event => {{
+                    const button = document.getElementById('{button.html_id}');
+                    if (button) emit(button.dataset.borrowChoice);
+                }}""")
         self.viewer.author_button.on('click', self._open_author)
         self.viewer.download_button.props('data-testid=viewer-download')
         click_generation = (
@@ -106,6 +130,7 @@ class ViewerController:
     def open(self, work_id: str, page_no: int = 0) -> None:
         if self._viewer_active and self._viewer_state.open_artwork(work_id, page_no):
             self._open_serial += 1
+            self._clear_stage2()
             self._quality = 'view'
             self.detail_open = False
             self.viewer.set_details_open(False)
@@ -143,6 +168,8 @@ class ViewerController:
         self.viewer.set_saved_status(saved)
 
     def move_page(self, delta: int) -> None:
+        if self._stage2_pin is None and (self._stage2_task is not None or self._stage2_failure is not None):
+            return
         if self._viewer_active and self._viewer_state.move_page(delta):
             self._quality = 'view'
             self.detail_open = False
@@ -164,16 +191,169 @@ class ViewerController:
         page_no = state.selected_page
         self._prepare_viewer_folder(state, art, page_no)
         self._pixiv_actions.bind(art.work_id, art.author_id, author_name=art.author,
+            **({'confirm_unknown': True} if self._uses_stage2(art.work_id) else {}),
             is_current=lambda: (self._viewer_active and self._viewer_state is state
                 and not state.closed and state.viewer_open
                 and state.selected_artwork == art and state.selected_page == page_no))
         self.request_image(use_preload=use_preload)
+
+    def _viewer_provider(self):
+        return self._stage2_pin or getattr(self, '_image_provider', self.services.images)
+
+    def _uses_stage2(self, work_id):
+        if not viewer_borrow_enabled(self.services, work_id):
+            return False
+        provider = getattr(self, '_image_provider', self.services.images)
+        try:
+            return not getattr(provider, 'is_animation', lambda _wid: False)(work_id)
+        except (KeyError, ValueError, RuntimeError):
+            return True
+
+    def _clear_stage2(self):
+        self._stage2_selection = None
+        self._stage2_read = None
+        self._stage2_task = None
+        self._stage2_detail_task = None
+        self._stage2_failure = None
+        if self._stage2_pin is not None:
+            self._stage2_pin.close()
+            self._stage2_pin = None
+        self._stage2_choices.set_visibility(False)
+
+    def _stage2_current(self, selection):
+        state, work_id, serial, vault, reader = selection
+        return (self._stage2_selection is selection and self._viewer_active
+            and not getattr(self.services, 'closing', False)
+            and self._viewer_state is state and not state.closed and state.selected_id == work_id
+            and self._open_serial == serial and getattr(self.services, 'external_vault', None) is vault
+            and self._viewer_reader() is reader and viewer_borrow_enabled(self.services, work_id))
+
+    def _start_stage2(self, *, own_once=False, details_only=False):
+        from ..premium_read import VaultError
+        from ..viewer_metadata import ViewerRead
+        state = self._viewer_state
+        art = state.selected_artwork
+        vault = getattr(self.services, 'external_vault', None)
+        reader = self._viewer_reader()
+        selection = (state, art.work_id, self._open_serial, vault, reader)
+        self._stage2_selection = selection
+        if not details_only and self._stage2_pin is not None:
+            self._stage2_pin.close()
+            self._stage2_pin = None
+        self._stage2_failure = None
+        self._stage2_detail_task = None
+        self._stage2_choices.set_visibility(False)
+
+        def check():
+            if not self._stage2_current(selection):
+                raise VaultError('stale-session')
+            source_check = getattr(self, '_viewer_source_check', None)
+            if source_check is not None:
+                source_check(art.work_id)
+
+        self._stage2_read = read = ViewerRead(vault, reader, art.work_id, art.author_id,
+            restriction=art.x_restrict, known_multiple=art.page_count > 1,
+            own_once=own_once, checkpoint=check)
+        if details_only:
+            self._request_stage2_details()
+            return
+        self._image_token = None
+        self._image_url = ''
+        self._decoded_generation = None
+        self.viewer_image.set_source('', retain_previous=False)
+        self.viewer.download_button.set_enabled(False)
+        self.viewer.set_status('作品のページ情報を確認しています…')
+        self._stage2_task = asyncio.create_task(
+            self._load_stage2_pages(art, read, selection, state.selected_page))
+
+    async def _load_stage2_pages(self, art, read, selection, page_no):
+        from dataclasses import replace
+        try:
+            pages = await asyncio.to_thread(read.prepare_pages, page_no)
+            if not self._stage2_current(selection):
+                return
+            art = replace(art, title=read.title or art.title, author=read.author or art.author,
+                author_id=read.author_id or art.author_id, page_count=read.page_count)
+            observer = getattr(self, '_viewer_image_observer', None)
+            options = {'view_observer': observer} if observer is not None else {}
+            self._stage2_pin = self.services.acquire_viewer_images(art, read, pages, **options)
+            self._viewer_state.resolve_selected_artwork(art)
+            self._stage2_task = None
+            self.update_viewer()
+            if self.detail_open:
+                self._request_stage2_details()
+        except Exception as error:
+            if self._stage2_current(selection):
+                self._stage2_task = None
+                self._show_stage2_failure(error)
+
+    def _show_stage2_failure(self, error, *, details_only=False):
+        from ..premium_read import BorrowedReadUnavailable, unavailable_message
+        choice = isinstance(error, BorrowedReadUnavailable)
+        message = (error.message() if choice else unavailable_message(getattr(error, 'code', None))
+                   or '作品の情報を取得できませんでした。')
+        if details_only:
+            self.viewer.set_detail_loading(False)
+            self.viewer.detail_status.set_text(message)
+        else:
+            self.viewer.set_status(message)
+            self.dialog.open()
+        from uuid import uuid4
+        token = uuid4().hex
+        self._stage2_failure = (token, choice and error.may_use_own, details_only)
+        note = ' '.join(filter(None, (error.wait_message(), error.own_note))) if choice else ''
+        self._borrow_note.set_text(note)
+        self._borrow_note.set_visibility(bool(note))
+        self._borrow_own.set_visibility(choice and error.may_use_own)
+        for button in (self._borrow_retry, self._borrow_own):
+            button.props(f'data-borrow-choice={token}')
+        self._stage2_choices.set_visibility(True)
+
+    def _choose_viewer_route(self, token, own):
+        failure = self._stage2_failure
+        if (failure is None or failure[0] != token or own and not failure[1]
+                or not self._stage2_current(self._stage2_selection)):
+            return
+        self._start_stage2(own_once=own, details_only=failure[2] and self._stage2_pin is None)
+
+    def _request_stage2_details(self):
+        if self._stage2_detail_task is not None:
+            return
+        self.viewer.set_detail_loading(True)
+        self.viewer.detail_status.set_text('詳細を取得しています…')
+        self._stage2_detail_task = asyncio.create_task(
+            self._load_stage2_details(self._stage2_read, self._stage2_selection))
+
+    async def _load_stage2_details(self, read, selection):
+        try:
+            data = await asyncio.to_thread(read.details)
+            if self._stage2_current(selection) and self.detail_open:
+                self._show_detail(data)
+                art = self._viewer_state.selected_artwork
+                if read.author_id and not art.author_id:
+                    self._pixiv_actions.bind(art.work_id, read.author_id, author_name=read.author or art.author,
+                        confirm_unknown=True, is_current=lambda: self._stage2_current(selection))
+        except Exception as error:
+            if self._stage2_current(selection) and self.detail_open:
+                self._show_stage2_failure(error, details_only=True)
+        finally:
+            if self._stage2_selection is selection:
+                self._stage2_detail_task = None
 
     def request_image(self, *, use_preload: bool = False) -> None:
         state = self._viewer_state
         art = state.selected_artwork
         if art is None or state.closed or not self._viewer_active:
             return
+        if self._stage2_pin is not None and not self._stage2_current(self._stage2_selection):
+            self._clear_stage2()
+        if self._uses_stage2(art.work_id) and self._stage2_pin is None:
+            provider = self._viewer_provider()
+            is_remote = getattr(provider, 'is_remote_view', None)
+            if provider is None or callable(is_remote) and is_remote(art.work_id):
+                if self._stage2_task is None and self._stage2_failure is None:
+                    self._start_stage2()
+                return
         self._displayed_gif = None
         self._decoded_generation = None
         self._image_token = state.begin_request(art.work_id)
@@ -194,7 +374,7 @@ class ViewerController:
         self.viewer.download_button.set_enabled(False)
         self.viewer.download_button.set_text("個別DL")
         # fragment はHTTPへ送られず、既存cacheを保って要求世代を照合できる。
-        provider = getattr(self, "_image_provider", self.services.images)
+        provider = self._viewer_provider()
         supports = getattr(provider, 'supports_original', None)
         try:
             self._quality_available = bool(callable(supports) and supports(art.work_id))
@@ -291,7 +471,28 @@ class ViewerController:
                 self.viewer.set_status("")
                 self.viewer.download_button.set_enabled(getattr(self.services, 'managed_downloads', None) is not None and not self._viewer_save.busy)
                 self.dialog.open()
+                if (self._stage2_pin is not None and self._stage2_read.first_page is not None
+                        and self._stage2_current(self._stage2_selection)):
+                    self._warm_stage2_pages()
                 self._prefetch_next_view_page()
+
+    def _warm_stage2_pages(self):
+        read = self._stage2_read
+        if read is None or read.pages_complete or self._stage2_task is not None:
+            return
+        selection = self._stage2_selection
+
+        async def warm():
+            try:
+                await asyncio.to_thread(read.get_artwork_pages, read.work_id)
+            except Exception as error:
+                if self._stage2_current(selection):
+                    self._show_stage2_failure(error)
+            finally:
+                if self._stage2_selection is selection:
+                    self._stage2_task = None
+
+        self._stage2_task = asyncio.create_task(warm())
 
     def _prefetch_next_view_page(self, *, before_decode: bool = False) -> None:
         """Warm one regular next page as soon as its page list is verified."""
@@ -305,7 +506,7 @@ class ViewerController:
         client = getattr(self.viewer, 'client', None)
         if client is None or not client.has_socket_connection:
             return
-        provider = getattr(self, '_image_provider', self.services.images)
+        provider = self._viewer_provider()
         try:
             if getattr(provider, 'is_animation', lambda _: False)(artwork.work_id):
                 return
@@ -456,6 +657,13 @@ class ViewerController:
             self.viewer.set_details_open(self.detail_open)
             if self.detail_open:
                 art=self._viewer_state.selected_artwork
+                if self._uses_stage2(art.work_id):
+                    if self._stage2_read is None:
+                        self._start_stage2(details_only=True)
+                    elif (self._stage2_pin is not None or self._stage2_task is None
+                            and self._stage2_failure is None):
+                        self._request_stage2_details()
+                    return
                 key=(art.work_id,art.author_id)
                 reader = self._viewer_reader()
                 if reader is not self._detail_reader:
@@ -479,7 +687,9 @@ class ViewerController:
         return getattr(self.services,'live_client',None) or getattr(getattr(self.services,'ranking_source',None),'reader',None)
 
     def _show_detail(self, data):
-        self.viewer.set_detail_values(data['description'],data['tags'],data['create_date'],
+        self.viewer.set_detail_values(
+            '説明は不明' if data['description'] is None else data['description'],
+            ('タグは不明',) if data['tags'] is None else data['tags'], data['create_date'],
             data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
 
     async def _load_detail(self, art, reader, request):
@@ -650,6 +860,7 @@ class ViewerController:
                 self.close_viewer()
 
     def close_viewer(self, *, restore_focus: bool = True) -> None:
+        self._clear_stage2()
         if self._image_token is None and not self._viewer_state.viewer_open and not self.viewer.has_opened:
             return
         self._folder_request = self._folder_target = None
@@ -671,6 +882,7 @@ class ViewerController:
         self.viewer_image.set_source("")
 
     def _close_viewer_controller(self) -> None:
+        self._clear_stage2()
         self._pixiv_actions.close()
         self._displayed_gif = None
         self._quality='view'

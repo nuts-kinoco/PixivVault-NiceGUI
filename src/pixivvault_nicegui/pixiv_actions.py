@@ -315,6 +315,9 @@ class PixivActions:
                     if key in self._blocked:
                         raise ActionNeedsReconciliation()
                     self._intents[intent.operation_id] = intent
+                elif mode == 'observe':
+                    if key in self._blocked:
+                        raise ActionNeedsReconciliation()
                 else:
                     if prior != intent:
                         raise ActionConflict()
@@ -370,6 +373,10 @@ class PixivActions:
 
     async def execute(self, intent, *, author_name='', cancelled=None, timeout=DEFAULT_ACTION_SECONDS):
         return await self._await_owned(*self._submit('execute', intent, author_name, cancelled, timeout))
+
+    async def observe(self, intent, *, cancelled=None, timeout=DEFAULT_ACTION_SECONDS):
+        """Explicit own-account read using the same worker, identity and target fences."""
+        return await self._await_owned(*self._submit('observe', intent, '', cancelled, timeout))
 
     async def reconcile(self, intent, *, author_name='', cancelled=None, timeout=DEFAULT_ACTION_SECONDS):
         return await self._await_owned(*self._submit('reconcile', intent, author_name, cancelled, timeout))
@@ -662,7 +669,7 @@ class PixivActions:
             self._worker_ids.add(worker_id)
         try:
             try:
-                if mode != 'verify':
+                if mode in ('execute', 'reconcile'):
                     self._capture_local_revision(intent, control)
                 with (
                     request_scope(checkpoint=lambda: self._checkpoint(control), allow_retry=False),
@@ -670,8 +677,13 @@ class PixivActions:
                 ):
                     if mode == 'verify':
                         return self._identity(control)
-                    outcome = (self._execute(intent, author_name, control) if mode == 'execute'
-                               else self._reconcile(intent, author_name, control))
+                    if mode == 'observe':
+                        found = self._observe(intent, control)
+                        outcome = ActionOutcome(intent, 'observed', found.present, 'remote_state_observed')
+                    elif mode == 'execute':
+                        outcome = self._execute(intent, author_name, control)
+                    else:
+                        outcome = self._reconcile(intent, author_name, control)
             except BaseException as error:
                 if isinstance(error, ReadDeadlineExceeded):
                     error = ActionTimedOut()
@@ -710,7 +722,7 @@ class PixivActions:
                     self._writer_reconciled.discard(key)
                     self._reconciled[intent.operation_id] = outcome
                 # Never rewrite the original unknown POST result as success.
-            else:
+            elif mode == 'execute':
                 self._results[intent.operation_id] = outcome
                 if outcome.status == 'indeterminate':
                     self._blocked[key] = intent.operation_id

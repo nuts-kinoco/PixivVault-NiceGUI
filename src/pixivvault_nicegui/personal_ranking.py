@@ -269,7 +269,7 @@ def normalize_item(raw):
     typ=raw.get('type','illust');typ={'illust':0,'manga':1,'ugoira':2}.get(typ,typ)
     normalized={'id':str(raw.get('id','')),'title':raw.get('title',''),'user_id':str(user.get('id','')),
         'user_name':user.get('name',''),'thumbnail_url':urls.get('square_medium') or urls.get('medium'),'tags':tags,
-        'illust_type':typ,'x_restrict':raw.get('x_restrict',0)}
+        'illust_type':typ,'x_restrict':raw.get('x_restrict')}
     if 'page_count' in raw:normalized['page_count']=raw['page_count']
     if 'illust_ai_type' in raw:normalized['ai_type']=raw['illust_ai_type']
     item=parse_item(normalized,RankingQuery(tag='personal'))

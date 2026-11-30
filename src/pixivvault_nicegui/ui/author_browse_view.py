@@ -59,7 +59,7 @@ class _Gallery(GalleryView):
         if work_id in self.owner.missing_previews or not provider.can_open(work_id):
             self.owner.status.set_text('この作品の画像を表示できません。')
             return
-        if provider.needs_metadata(work_id):
+        if not self._uses_stage2(work_id) and provider.needs_metadata(work_id):
             asyncio.create_task(self.owner.open_unknown(work_id, provider, self.owner.epoch, request))
             return
         super().open(work_id, page_no)

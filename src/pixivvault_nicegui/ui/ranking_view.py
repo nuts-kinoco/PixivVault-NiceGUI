@@ -68,7 +68,7 @@ class _RankingGallery(GalleryView):
         if not self.services.images.can_open(work_id):
             self.owner.notice.set_text('この形式のビューアは未接続です。保存後のライブラリで確認してください。')
             return
-        if self.services.images.needs_metadata(work_id):
+        if not self._uses_stage2(work_id) and self.services.images.needs_metadata(work_id):
             provider = self.services.images
             cached = getattr(provider, 'cached_artwork', None)
             artwork = cached(work_id) if cached is not None else None

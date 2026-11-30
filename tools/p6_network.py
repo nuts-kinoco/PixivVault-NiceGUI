@@ -23,7 +23,8 @@ NETWORK_NAMES = {'getaddrinfo', 'gethostbyname', 'gethostbyaddr', 'urlopen', 'ur
                  '_signed', '_app_read', '_read_response', '_default_write_transport', 'bind_shared_pixiv_stop',
                  'bind_public_cdn_shared_stop', 'create_shared_profile_reader', 'create_exact_managed_read_client',
                  'metadata_transport_for', 'write_admission', '_request', 'submit_author_batch',
-                 'read_saved_image', 'read_display_image', 'get_verified_view_page'}
+                 'read_saved_image', 'read_display_image', 'get_verified_view_page',
+                 'public_illust', 'illust_detail'}
 CLIENT_FILES = {'pixiv_read_client.py': {'LivePixivReadClient', 'PublicImageReadClient', 'VaultImageReader'},
                 'pixiv_write_client.py': {'PixivWriteClient'},
                 'external_vault_transport.py': {'ShaftTransport'}}

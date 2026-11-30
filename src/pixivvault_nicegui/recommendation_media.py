@@ -436,6 +436,20 @@ class RecommendationMediaSnapshot:
             raise RecommendationMediaUnavailable()
         return candidate
 
+    @property
+    def borrowed_view_observer(self):
+        return self._view_observer
+
+    def select_borrowed_viewer(self, work_id):
+        from .viewer_metadata import viewer_borrow_enabled
+        work = self._require(work_id)
+        if (work_id in self.reserved or work.illust_type == 2
+                or not viewer_borrow_enabled(self.services, work_id)):
+            return None
+        self.ensure_source(work_id)
+        artwork = replace(_record(work).as_artwork(), x_restrict=work.x_restrict)
+        return RecommendationSelection(artwork, None)
+
     def select(self, work_id, resolved=None):
         """Acquire a viewer selection on the UI loop; this method performs no GET."""
         work = self._require(work_id)
