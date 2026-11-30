@@ -1482,7 +1482,9 @@ class LibraryView(ViewerController):
     def search(self, value: str | None) -> None:
         if self.closed or not self.active or self.load_error or self.subview != "downloaded":
             return
-        if self.state.set_query(value or ""):
+        from ..viewer_metadata import work_id_from_pixiv_url
+        query = value or ''
+        if self.state.set_query(work_id_from_pixiv_url(query) or query):
             if self.search_scope == 'pixiv':
                 if self.navigation_view is None:
                     self._schedule_pixiv_search()

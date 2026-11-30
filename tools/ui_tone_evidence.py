@@ -89,7 +89,7 @@ def navigate_extra(page, key, kind):
 
     if kind == 'original' and key == 'view-history':
         rows = page.evaluate(original.OUTLINE_JS)
-        label = next((e['text'] for e in rows if e['text'] == '閲覧履歴'), None)
+        label = next((e['text'] for e in rows if e['text'].startswith('閲覧履歴（学習タブ')), None)
         if label is None:
             raise ValueError('original view-history control not found')
         original.click_header(page, label)

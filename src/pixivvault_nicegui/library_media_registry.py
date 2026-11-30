@@ -530,6 +530,8 @@ class LibraryImageRegistry:
             if provider not in (version.local, self.demo):
                 return None
             try:
+                if provider is self.demo:
+                    return self.demo.url(work_id, 0, variant)
                 return self.url_for(token, work_id, 0, variant)
             except (KeyError, ValueError, RuntimeError):
                 return None

@@ -472,7 +472,7 @@ class DemoShell:
         self.view_history.on_count = self.set_view_history_count
 
     async def open_view_history(self):
-        # 元 gui.py: ダイアログを開くだけで、タブは変えない。学習タブは作らず、通信も起こさない。
+        # 表示中のタブを保ったまま、共通ヘッダーの履歴を開く。
         if self.closed:
             return
         view = self.view_history

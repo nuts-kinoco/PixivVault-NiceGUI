@@ -78,6 +78,7 @@ def test_history_thumbnail_pin_uses_only_cookie_free_image_client():
     services = ApplicationServices(1)
     services._public_images = PublicImageReadClient(transport=transport)
     try:
+        assert services.images.local_url(WORK) is None
         with pytest.raises(ValueError):
             services.acquire_history_thumbnails([dict(work_id=WORK, thumbnail_url='https://example.invalid/a')])
         pin = services.acquire_history_thumbnails([dict(work_id=WORK, thumbnail_url=THUMB)])
@@ -254,5 +255,48 @@ async def test_library_history_projection_counts_only_saved_works(tmp_path):
         work, = services.library_snapshot().works
         assert work.artwork.viewed is False
         assert services.library_snapshot().authors[0].view_count == 0
+    finally:
+        services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('term', [WORK, f'https://www.pixiv.net/en/artworks/{WORK}?source=fixture'])
+async def test_library_id_and_url_search_open_the_recorded_work(tmp_path, term):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
+    from pixivvault_nicegui.remote_media import RemoteBookmarkImages
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    record = RemoteBookmark(WORK, 'illustration', 'show', 'Sample', AUTHOR, 'Artist',
+                            (), THUMB, '', 1, 0, 0)
+    services = ApplicationServices(1, learning_sandbox=tmp_path)
+    services.library = LibrarySnapshot((LibraryWork(record.as_artwork(), AUTHOR),))
+    services.images.publish(None, RemoteBookmarkImages(object(), (record,)))
+    client = Client(ui.page('/_test_history_id_search'))
+    try:
+        with client:
+            view = LibraryView(services)
+            view.search(term)
+            assert view.state.query == WORK
+            assert [item.author_id for item in view.state.visible_authors] == [AUTHOR]
+            view.open_author(AUTHOR)
+            view.open_page(WORK, 0)
+            view._image_loaded(SimpleNamespace(args=view._image_url))
+            await asyncio.sleep(0)
+            rows = await services.learning.view_history()
+            assert [(row['work_id'], row['open_count']) for row in rows] == [(WORK, 1)]
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+def test_borrowed_viewer_does_not_use_own_animation_reader():
+    from pixivvault_nicegui.premium_read import VaultError
+
+    services = ApplicationServices(0)
+    try:
+        with pytest.raises(VaultError, match='borrow-unsupported'):
+            services.acquire_viewer_images(Artwork(WORK, 'Sample', 'Artist'), SimpleNamespace(kind=2), None)
     finally:
         services.close()

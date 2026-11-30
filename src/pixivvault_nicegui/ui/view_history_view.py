@@ -30,7 +30,7 @@ class HeaderHistoryHost:
     """学習タブの外（ヘッダーの共通部品）から閲覧履歴を出すための親。
 
     ViewHistoryView が親に求める面（services / root / _images / active / state / discovery / status）だけを
-    持つ。学習タブを作らないので、タブは変わらず、取得や自動通信も起きない。
+    持つ。現在のタブを保ったまま履歴を表示する。
     """
 
     def __init__(self, shell, storage):
@@ -145,10 +145,6 @@ class ViewHistoryView:
         self.opened = False
         self.generation += 1
         self.grid.set_active(False)
-        registry = getattr(self.parent.services, 'images', None)
-        cancel = getattr(registry, 'cancel_thumbnail_prefetch', None)
-        if cancel is not None:
-            cancel(self)
 
     def sync(self):
         self.delete_summary.set_text(f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
@@ -229,7 +225,8 @@ class ViewHistoryView:
 
     @staticmethod
     def _facts(row):
-        return f'開いた回数: {row["open_count"]}　最終: {row["last_opened_at"]}'
+        opened_at = str(row.get('last_opened_at') or '—').replace('T', ' ', 1).partition('.')[0]
+        return f'開いた回数: {row["open_count"]}　最終: {opened_at}'
 
     def render(self):
         visible = self.rows[:self.shown] if self.opened else ()
@@ -253,7 +250,8 @@ class ViewHistoryView:
         for row in visible:
             wid = row['work_id']
             with self.list_body, ui.row().classes('pv-tone-b-history-row').props(
-                    f'data-testid=view-history-row data-work-id={wid}'):
+                    'data-testid=view-history-row') as item:
+                item.props['data-work-id'] = wid
                 source = sources.get(wid)
                 if source:
                     picture = loading_image(source).classes('pv-tone-b-thumb').props('fit=cover loading=lazy')

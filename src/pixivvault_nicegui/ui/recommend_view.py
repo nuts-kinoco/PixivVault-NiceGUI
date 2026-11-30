@@ -15,7 +15,7 @@ from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
 from ..recommendation_media import RecommendationDisplayGroup, RecommendationMediaSnapshot, RecommendationVisual
 from ..viewer_metadata import pixiv_url
-from .action_controls import primary_button, refresh_button
+from .action_controls import notify_action, primary_button, refresh_button
 from .card_size_control import size_buttons, update_size_buttons
 from .grid_layout import DEFAULT_CARD_SIZE, MAX_COLUMNS
 from .recommendation_viewer import RecommendationViewer
@@ -1059,6 +1059,9 @@ class RecommendView:
             if self.active and not self.closed:
                 self.notice.set_text('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
         else:
+            if self.active and not self.closed:
+                with self.client:
+                    notify_action('作品を保存し、SuperLikeから取り下げました。', type='positive')
             self._queue_refresh(preserve_viewer=True)
 
     def _has_action_card(self,work_id,card_current):

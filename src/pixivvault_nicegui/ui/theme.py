@@ -554,7 +554,7 @@ CSS += """
   width:32rem; max-width:calc(100vw - 3rem); max-height:calc(100dvh - 3rem); overflow:auto; flex-wrap:nowrap;
 }
 .pv-tone-b-history-card > * { flex-shrink:0; }
-.pv-history-facts { white-space:normal; overflow-wrap:anywhere; }
+.pv-card-author.pv-history-facts { white-space:normal; overflow-wrap:anywhere; }
 .q-dialog__inner > .pv-tone-b-unfollowed-card { width:clamp(40rem, 50vw, 58rem); max-width:calc(100vw - 3rem); }
 .pv-tone-b-list { overflow-y:auto; flex-wrap:nowrap; scrollbar-gutter:stable; }
 .pv-tone-b-history-list { height:min(22.5rem, 48dvh); }

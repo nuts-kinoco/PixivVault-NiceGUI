@@ -20,6 +20,15 @@ def pixiv_url(identity, *, author=False):
     return ('https://www.pixiv.net/users/' if author else 'https://www.pixiv.net/artworks/')+value if value else None
 
 
+def work_id_from_pixiv_url(value):
+    """Recognize the canonical Pixiv work URL in an existing search field."""
+    from re import fullmatch
+
+    pattern = r'https://www\.pixiv\.net/(?:[a-z]{2}/)?artworks/([1-9][0-9]{0,19})/?(?:[?#]\S*)?'
+    match = fullmatch(pattern, value.strip())
+    return match[1] if match else None
+
+
 def read_details(reader, work_id, author_id):
     wid,aid=positive_id(work_id),positive_id(author_id)
     if not wid or not aid: raise ValueError('viewer identity unavailable')
