@@ -24,7 +24,10 @@ _CONNECT = socket.socket.connect
 
 
 @pytest.fixture(autouse=True)
-def fresh_context():
+def fresh_context(monkeypatch):
+    # Keep connection-reuse checks independent of the host trust rollover.
+    # Tests of trust rollover supply their own clock.
+    monkeypatch.setattr(owned_https, "_trust_clock", lambda: 0.0)
     owned_https._default_context.cache_clear()
     yield
     owned_https._default_context.cache_clear()
