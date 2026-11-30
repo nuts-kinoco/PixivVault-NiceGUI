@@ -162,7 +162,7 @@ class LibraryView(ViewerController):
                 ).props("outlined dense clearable debounce=200 data-testid=library-search").classes(
                     "pv-library-search")
                 self.search_input.props['aria-label'] = 'タイトル・作者・タグを検索'
-                self.search_input.on("keydown.enter", lambda _: self.search(self.search_input.value))
+                self.search_input.on("keydown.enter", self._submit_search)
                 self.pixiv_submit = ui.button('pixiv本体を検索', color=None, on_click=self.retry_pixiv_search).classes(
                     'pv-hit28').props('flat dense no-caps data-testid=library-search-pixiv')
                 self.pixiv_submit.set_visibility(False)
@@ -1481,6 +1481,12 @@ class LibraryView(ViewerController):
         self.unknown_note.set_visibility(bool(self.state.unknown_page_work_count))
         self.page_counter.set_text(
             f"{self.state.shown_page_count} / {self.state.total_page_count} 枚表示")
+
+    def _submit_search(self, _event) -> None:
+        previous = self.state.query
+        self.search(self.search_input.value)
+        if self.search_scope == 'pixiv' and (self.navigation_view is not None or self.state.query == previous):
+            self.retry_pixiv_search()
 
     def search(self, value: str | None) -> None:
         if self.closed or not self.active or self.load_error or self.subview != "downloaded":

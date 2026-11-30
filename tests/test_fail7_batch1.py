@@ -177,3 +177,29 @@ def test_s14_foreign_modified_zip_not_overwritten(tmp_path):
         before=archive.read_bytes();add_second(q)
         q.exports.scan();assert any(j.state=='error' for j in settled(q.exports))
         assert archive.read_bytes()==before
+
+
+@pytest.mark.asyncio
+async def test_recommend_loads_saved_results_without_manual_reload_button():
+    from nicegui import core
+    from pixivvault_nicegui.recommendation_state import RecommendationSnapshot
+    class Connected:
+        def __init__(self): self.calls = 0
+        def load(self):
+            self.calls += 1
+            return RecommendationSnapshot(unavailable=())
+    core.loop = asyncio.get_running_loop()
+    source = Connected()
+    client = Client(ui.page('/recommend-internal-reload'))
+    try:
+        with client:
+            view = RecommendView(NS(recommendations=RecommendationController(source)))
+            try:
+                assert not any(getattr(e, 'props', {}).get('data-testid') == 'recommend-refresh' for e in view.root.descendants())
+                view.set_active(True)
+                for _ in range(200):
+                    if source.calls and not view.busy: break
+                    await asyncio.sleep(.01)
+                assert source.calls and view.data is not None
+            finally: view.close()
+    finally: client.delete()

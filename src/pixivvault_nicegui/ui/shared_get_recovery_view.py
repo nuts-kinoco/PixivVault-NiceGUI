@@ -41,8 +41,13 @@ class SharedGetRecoveryView:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             self._loop = None
-        self.entry = secondary_button('取得停止の確認・回復', self.open, testid='shared-get-recovery-open')
-        self.summary = ui.label('').classes('pv-alert-banner').props('role=alert data-testid=shared-get-recovery-summary')
+        with ui.row().classes('items-center'):
+            self.summary_reason = ui.label('').props('role=alert data-testid=shared-get-recovery-reason')
+            self.entry = secondary_button('取得停止の確認・回復', self.open, testid='shared-get-recovery-open')
+        self.summary_reason.set_visibility(False)
+        with ui.expansion('詳しい手順').props('data-testid=shared-get-recovery-details') as self.summary_details:
+            self.summary = ui.label('').classes('pv-alert-banner').props('data-testid=shared-get-recovery-summary')
+        self.summary_details.set_visibility(False)
         self.summary.set_visibility(False)
         with managed_dialog(return_focus=self.entry).props('persistent no-shake data-testid=shared-get-recovery-dialog') as self.dialog:
 
@@ -88,6 +93,8 @@ class SharedGetRecoveryView:
             self._summary_status = None
             self.summary.set_text('')
             self.summary.set_visibility(False)
+            self.summary_reason.set_visibility(False)
+            self.summary_details.set_visibility(False)
 
     async def inspect_summary(self):
         if self.closed:
@@ -117,6 +124,11 @@ class SharedGetRecoveryView:
             self._summary_revision = revision
             self.summary.set_text(message)
             self.summary.set_visibility(bool(message))
+            reason = {401: '認証エラーで取得停止', 403: 'アクセス拒否で取得停止',
+                      429: 'アクセス制限で取得停止'}.get(status, '前の取得結果を確認できません')
+            self.summary_reason.set_text(reason)
+            self.summary_reason.set_visibility(bool(message))
+            self.summary_details.set_visibility(bool(message))
 
     def sync(self):
         self.entry.set_enabled(not self.closed and not self.busy)

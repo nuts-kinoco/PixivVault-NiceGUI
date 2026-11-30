@@ -154,3 +154,15 @@ async def test_manual_fetch_success_keeps_the_initial_failure_notice(dview, monk
     monkeypatch.setattr(service, 'fetch_candidates', fetch)
     await view.fetch_discovery()
     assert view.toast.heavy is True
+
+
+async def test_refill_action_only_when_recovery_needed(dview):
+    view, _ = dview
+    view._refill.arm(view._refill_clock())
+    view._refill.gave_up = False
+    view._refill.last_failed = False
+    view._render_refill_status()
+    assert not view.fetch_button.visible
+    view._refill.gave_up = True
+    view._render_refill_status()
+    assert view.fetch_button.visible
