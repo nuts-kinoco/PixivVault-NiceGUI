@@ -193,7 +193,10 @@ def test_final_get_checkpoint_runs_inside_owned_gate_after_generation(tmp_path, 
             elif mode == 'close':
                 reader.close()
             else:
-                Event().wait(max(0, deadline - monotonic()))
+                delay = Event()
+                # Windows may return from a timed wait before its deadline.
+                while (remaining := deadline - monotonic()) > 0:
+                    delay.wait(remaining)
         finally:
             release.set()
         expected = {'cancel': Cancelled, 'send-permission': Cancelled,

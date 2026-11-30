@@ -29,7 +29,7 @@ class ExternalVaultView:
                 self.permission_status=ui.label('').classes('pv-subtitle pv-compact-status').props('role=status data-testid=premium-enabled-state')
             self.notice=ui.label('').classes('pv-subtitle pv-compact-status').props('role=status data-testid=external-vault-status')
             self.recovery=ui.label('').classes('pv-subtitle pv-compact-status').props('role=status data-testid=external-vault-recovery-status')
-            self.inspect_button=secondary_button('停止状態を確認（通信なし）', self.inspect_recovery, testid='external-vault-inspect')
+            self.inspect_button=secondary_button('停止状態を確認（通信なし）', self.inspect_recovery, testid='external-vault-inspect', outline=True)
             with ui.element('div').classes('pv-settings-fields'):
                 self.password=outlined_input('保管庫パスワード',password=True,password_toggle_button=True).props('autocomplete=off data-testid=external-vault-password')
                 self.secret=outlined_input('Shaft 署名キー（必須）',password=True).props('autocomplete=off data-testid=external-vault-secret')
@@ -52,8 +52,8 @@ class ExternalVaultView:
                 create = primary_button if self.gate is None else secondary_button
                 self.create_button=create('専用保管庫を作成', lambda:self.action('initialize'), testid='external-vault-create')
                 self.unlock_button=secondary_button('ロック解除', lambda:self.action('unlock'), testid='external-vault-unlock')
-                self.reopen_button=secondary_button('保存済み状態を再確認（通信なし）', lambda:self.action('reopen_saved'), testid='external-vault-reopen-saved')
-                self.recover_button=secondary_button('記録済み更新結果を復元（通信なし）', lambda:self.action('recover_known'), testid='external-vault-recover-known')
+                self.reopen_button=secondary_button('保存済み状態を再確認（通信なし）', lambda:self.action('reopen_saved'), testid='external-vault-reopen-saved', outline=True)
+                self.recover_button=secondary_button('記録済み更新結果を復元（通信なし）', lambda:self.action('recover_known'), testid='external-vault-recover-known', outline=True)
                 self.lock_button=secondary_button('今すぐロック（自動解錠もOFF）', self.lock, testid='external-vault-lock')
                 self.refresh_button=secondary_button('アカウントを更新', lambda:self.action('refresh'), testid='external-vault-refresh')
             self.update_secret=outlined_input('新しい Shaft 署名キー（空欄なら維持）',password=True).props('autocomplete=off data-testid=external-vault-update-secret')
@@ -360,7 +360,7 @@ class ExternalVaultView:
         picked_uids=list(self._picked_uids) if kind=='update' else []
         if kind=='update':self._clear_picked()
         self.password.set_value('');self.secret.set_value('');self.uid_text.set_value('')
-        self.update_secret.set_value('');self.update_uid_text.set_value('');error=None
+        self.update_secret.set_value('');self.update_uid_text.set_value('');error=None;review=None
         try:
             if kind=='initialize':
                 if not secret.strip():raise VaultError('signing-key-required')
@@ -369,7 +369,7 @@ class ExternalVaultView:
             elif kind=='unlock':
                 await asyncio.to_thread(self.vault.unlock,password,auto_unlock=auto_choice,expected_epoch=request_epoch)
                 if self.gate is not None and self.gate.status()['enabled']:self.gate.remember_local_unlock()
-            elif kind=='reopen_saved':await asyncio.to_thread(self.vault.reopen_saved_state,password)
+            elif kind=='reopen_saved':review=await asyncio.to_thread(self.vault.reopen_saved_state,password)
             elif kind=='recover_known':await asyncio.to_thread(self.vault.recover_known_result,password)
             elif kind=='refresh':await asyncio.to_thread(self.vault.refresh)
             elif kind=='update':
@@ -400,10 +400,11 @@ class ExternalVaultView:
                     self.notice.set_text(f"設定を更新しました（登録 {len(self.vault.status()['slots'])} 件）。")
                 if kind=='reopen_saved' and not error:
                     self.recovery.set_text('保存済み状態を読み直しました。通信や自動更新は開始していません。'+(
-                        '保存済みの更新結果は未確認のままです。' if self.vault.status().get('oauth_review_required') else
+                        '保存済みの更新結果は未確認のままです。' if review else
                         '保管庫の保存状態に未確認の更新はありません。共通STOPの解除ではありません。'))
                 if kind=='recover_known':
-                    self.recovery.set_text('検証済みの記録がないため復元できません。停止と履歴を維持しています。' if error else
+                    self.recovery.set_text(('検証済みの記録がないため復元できません。停止と履歴を維持しています。'
+                        if error=='known-result-unavailable' else vault_unlock_error_message(error) or '復元を完了できませんでした。') if error else
                         '記録済みの更新結果を復元しました。通信・自動更新は開始していません。共通STOPは解除していません。')
     async def inspect_recovery(self):
         if self.closed or self.busy or self.vault is None:return

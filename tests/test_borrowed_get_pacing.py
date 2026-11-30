@@ -108,6 +108,52 @@ def test_session_cancel_during_borrow_interval_closes_unsent_intent(tmp_path, mo
         shaft.search(FIXTURE_ACCESS, wire.search_params('sample'))
     assert sent == [wire.RANKING, wire.SEARCH]
 
+
+def test_shutdown_during_borrow_interval_never_enters_the_shared_gate(tmp_path, monkeypatch):
+    vault, request, shared = make_vault(tmp_path, [
+        wire.VaultResponse(200, {
+            'account': {'access_token': FIXTURE_ACCESS, 'user': {'id': 99}},
+            'expiresAt': 4600000,
+        }),
+        wire.VaultResponse(200, {'illusts': []}),
+    ])
+    admission = wire._BORROWED_GET_ADMISSION
+    now = [monotonic()]
+    waits = []
+    original_request = type(shared.gate).request
+    gate_entries = []
+
+    def shutdown_during_wait(seconds):
+        assert not shared.gate.inflight_path.exists()
+        waits.append(seconds)
+        vault.begin_shutdown()
+        now[0] += seconds + 0.3
+
+    def track_gate(gate, *args, **kwargs):
+        gate_entries.append(gate)
+        return original_request(gate, *args, **kwargs)
+
+    try:
+        monkeypatch.setattr(admission, '_next', None)
+        monkeypatch.setattr(admission, 'clock', lambda: now[0])
+        monkeypatch.setattr(admission, 'sleep', shutdown_during_wait)
+        vault.refresh(1)
+        vault.ranking()
+        current = vault.root / 'CURRENT'
+        before = current.read_bytes()
+        monkeypatch.setattr(type(shared.gate), 'request', track_gate)
+        with pytest.raises(VaultError, match='vault-closing'):
+            vault.search('sample')
+        assert len(waits) == 1
+        assert not gate_entries
+        assert current.read_bytes() == before
+        assert [url.split('?')[0] for url in request.calls] == [wire.ACCOUNT, wire.RANKING]
+        assert not vault.status()['oauth_review_required']
+        assert shared.preview_uncertain_get_recovery() is None
+    finally:
+        vault.close()
+
+
 def test_pacing_wait_leaves_shared_gate_free_even_if_interrupted(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 

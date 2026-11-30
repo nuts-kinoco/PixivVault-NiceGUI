@@ -199,8 +199,10 @@ class NativeProfileActivation:
 
     async def shutdown(self):
         self._stopping = True
+        self.current_services().begin_vault_shutdown()
         async with self._transition:
             services = self.current_services()
+            services.begin_vault_shutdown()
             services._asgi_shutdown_started = True
             self.binding._applying_profile = True
             try:

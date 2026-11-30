@@ -13,6 +13,7 @@ from .desktop_integration import TrayController, PystrayFactory
 from .native_tray_exit import (
     configure_owned_tray_exit, release_owned_tray_exit, send_owned_tray_exit,
     send_owned_tray_restore, send_owned_window_exit,
+    send_owned_vault_close_ready,
 )
 
 
@@ -140,12 +141,14 @@ class NativeTrayBridge:
             self.exit_unconfirmed=False
             try:
                 self._idle_lease=self._try_idle_lease()
+                vault=getattr(self.services, 'external_vault', None)
+                options={'prepare_vault': True} if callable(getattr(vault, 'begin_shutdown', None)) else {}
                 if self._from_window:
                     state = 'idle' if self._idle_lease else self._window_activity()
-                    accepted=send_owned_window_exit(self.app,self._exit_token,state) is True
+                    accepted=send_owned_window_exit(self.app,self._exit_token,state,**options) is True
                 else:
                     state = False if self._idle_lease else ('active' if self._window_activity() == 'active' else True)
-                    accepted=send_owned_tray_exit(self.app,self._exit_token,state) is True
+                    accepted=send_owned_tray_exit(self.app,self._exit_token,state,**options) is True
             except Exception:
                 accepted=False
             if not accepted:
@@ -165,6 +168,17 @@ class NativeTrayBridge:
                         self.failed=True;self.exit_unconfirmed=True
                         self.last_exit_result='unconfirmed'
                 return
+            if result=='prepare_vault_close':
+                with self._exit_lock:
+                    if self.closed:return
+                    vault=getattr(self.services, 'external_vault', None)
+                try:
+                    if vault is not None:
+                        vault.begin_shutdown()
+                        vault.wait_for_shutdown()
+                finally:
+                    send_owned_vault_close_ready(self.app,self._exit_token)
+                continue
             if result not in ('ready','cancelled','failed','closed','close_request'):continue
             with self._exit_lock:
                 if self.closed:return
