@@ -1,3 +1,4 @@
+import gc
 import time
 from html.parser import HTMLParser
 
@@ -8,7 +9,14 @@ from pixivvault_nicegui import unified_download_state as U
 from pixivvault_nicegui.batch_runs import RunHandle
 
 
+@pytest.fixture
+def collect_prior_view_objects():
+    # Collect unreachable objects from earlier tests before creating the timed view.
+    gc.collect()
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('collect_prior_view_objects')
 @pytest.mark.parametrize('count', [5000, 20000])
 async def test_select_many_targets_has_bounded_rendering(tmp_path, count):
     services, client, view = make(tmp_path, author_rows(count))
@@ -113,6 +121,7 @@ async def test_resuming_reconciles_chips_outside_new_run(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('collect_prior_view_objects')
 @pytest.mark.parametrize('count', [5000, 20000])
 async def test_large_run_start_and_active_tick(tmp_path, count):
     services, client, view = make(tmp_path, author_rows(count), hold=True)
