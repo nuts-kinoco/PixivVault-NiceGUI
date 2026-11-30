@@ -1,4 +1,14 @@
 {
+  "candidate_20261201": {
+    "reviewed_code_head": "f691f2d7265a34dbfa36188f729d07fd7447375a",
+    "scope": "夜間統合候補。以降の文書のみの変更を含むコミットの親となるコード候補。過去の完了・実機・台帳は各証拠の対象候補に限り、今回の受入を示さない。",
+    "integration_convergence": "ACCEPT_NOW（監督の指示）",
+    "independent_review": "Claude Opus (Anthropic) review2: High 0、Medium 4。指摘の記録は known_issues_20261130.md",
+    "product_acceptance": "未判定",
+    "native_acceptance": "未判定",
+    "full_test": "f691f2d7: 6364 passed, 0 failed, 3 skipped, 3 deselected; S:/Work/_tmp/PV/sup/night1201/merge/full-f691f2d7/pytest.log",
+    "evidence": "S:/Work/_tmp/PV/sup/night1201/merge/RESULT.md; S:/Work/_tmp/PV/sup/night1201/review2/out.md"
+  },
   "updated_note": "このファイルは私（オーケストレーター）が節目ごとに更新する。数値は tools/progress_report.py が台帳・ログ・git から自動集計する。段階は証拠（コミット・ログ・証拠ファイル）がある時だけ進める。",
   "ladder": [
     "受付",
