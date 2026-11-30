@@ -279,14 +279,16 @@ def test_shell_mounts_bookmarks_once_as_an_independent_page(shell_and_client):
     shell = shell_and_client
     with shell.client:
         shell.show('library')
-        assert any(getattr(node, 'text', '') == 'このPCに保存した作品' for node in walk(shell.library.root))
+        assert any(tid(node) == 'library-heading' for node in walk(shell.library.root))
+        assert all(getattr(node, 'text', '') != 'このPCに保存した作品' for node in walk(shell.library.root))
         assert all(not (tid(node) or '').startswith('library-subview-') for node in walk(shell.library.root))
         assert shell.library.bookmarks is None
         assert shell.bookmarks_host is None
         shell.show('bookmarks')
         host = shell.bookmarks_host
         assert host.root.props['data-testid'] == 'bookmark-host'
-        assert any(getattr(node, 'text', '') == 'Pixivでブックマークした作品' for node in walk(host.root))
+        assert any(tid(node) == 'bookmark-heading' for node in walk(host.root))
+        assert all(getattr(node, 'text', '') != 'Pixivでブックマークした作品' for node in walk(host.root))
         assert host.bookmarks.state.active
         assert not shell.library.active
         shell.show('library')

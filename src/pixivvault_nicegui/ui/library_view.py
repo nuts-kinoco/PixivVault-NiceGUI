@@ -146,8 +146,6 @@ class LibraryView(ViewerController):
             with ui.element("div").classes("pv-library-toolbar") as toolbar:
                 self.heading = ui.label("ライブラリ").classes("pv-library-heading").props(
                     'role=heading aria-level=2 tabindex=-1 data-pv-focus-heading data-testid=library-heading')
-                if navigation_view == 'downloaded':
-                    ui.label('このPCに保存した作品').classes('pv-subtitle')
 
                 if navigation_view is None:
                     with ui.row().classes("pv-library-subviews"):

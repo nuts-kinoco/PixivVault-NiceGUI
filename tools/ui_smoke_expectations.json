@@ -87,13 +87,13 @@
       "label": "ライブラリ", "steps": ["toolbar-toggle-library"],
       "testids": ["library-view", "library-author-count", "library-search", "library-sort-last_backup",
                   "library-author-open"],
-      "texts": ["このPCに保存した作品", "synthetic author", "1 / 1 作者表示"],
+      "texts": ["synthetic author", "1 / 1 作者表示"],
       "absent_testids": ["library-subview-downloaded", "library-subview-bookmarks"]
     },
     "bookmarks": {
       "label": "マイブックマーク", "steps": ["toolbar-toggle-bookmarks"],
       "testids": ["bookmark-view", "bookmark-search", "bookmark-refresh", "bookmark-count", "bookmark-scroll"],
-      "texts": ["Pixivでブックマークした作品"]
+      "texts": ["マイブックマーク"]
     },
     "recommend": {
       "label": "おすすめ", "steps": ["toolbar-toggle-recommend"],
