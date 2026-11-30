@@ -1,6 +1,7 @@
 ﻿import sys
 from threading import Event
 from types import SimpleNamespace as NS
+import pytest
 from webview.event import Event as WebEvent
 
 
@@ -45,7 +46,8 @@ def test_no_tray_still_installs_close_bridge(monkeypatch):
             bridge._on_closed()
 
 
-def test_x_close_uses_parent_idle_fence_cancel_then_yes(monkeypatch):
+@pytest.mark.parametrize('borrow_draining', (False, True))
+def test_x_close_uses_parent_idle_fence_cancel_then_yes(monkeypatch, borrow_draining):
     import time
     from multiprocessing.reduction import ForkingPickler
     from queue import Queue
@@ -62,6 +64,8 @@ def test_x_close_uses_parent_idle_fence_cancel_then_yes(monkeypatch):
         uid='master'; confirm_close=True
         def __init__(self):
             self.events=NS(closed=Event());self.events.closing=WebEvent(self,True);self.destroyed=0
+            self.title='PixivVault'
+        def set_title(self,title): self.title=title
         def show(self): pass
         def restore(self): pass
         def destroy(self):
@@ -75,7 +79,9 @@ def test_x_close_uses_parent_idle_fence_cancel_then_yes(monkeypatch):
     def prompt(w, *, active):
         calls.append((active,jobs._native_exit_freeze)); return answers.pop(0)
     monkeypatch.setattr(native_tray_exit,'_confirm_exit',prompt)
-    bridge=NativeTrayBridge(app,NS(get_setting=lambda *a:'1'),lambda *a:None,NS(jobs=jobs))
+    began, saved = Event(), Event()
+    vault = NS(begin_shutdown=began.set, wait_for_shutdown=lambda: saved.wait(5)) if borrow_draining else None
+    bridge=NativeTrayBridge(app,NS(get_setting=lambda *a:'1'),lambda *a:None,NS(jobs=jobs,external_vault=vault))
     remote=ForkingPickler.loads(ForkingPickler.dumps(bridge._sender));install_owned_tray_exit(bridge._exit_token,remote)
     native_mode._start_window_method_executor(window,commands,responses,window.events.closed)
     def until(predicate):
@@ -86,11 +92,17 @@ def test_x_close_uses_parent_idle_fence_cancel_then_yes(monkeypatch):
         until(lambda:bridge._child_ready)
         assert window.events.closing.set() is True
         until(lambda:bridge.last_exit_result=='cancelled')
-        assert calls==[(False,True)] and not jobs._native_exit_freeze and not window.destroyed
+        assert calls==[(False,True)] and not jobs._native_exit_freeze and not window.destroyed and not began.is_set()
         assert window.events.closing.set() is True
+        if borrow_draining:
+            assert began.wait(5)
+            until(lambda:'更新結果を保存しています' in window.title)
+            assert not window.destroyed
+            saved.set()
         until(lambda:window.events.closed.is_set())
         assert calls==[(False,True),(False,True)] and window.destroyed==1
     finally:
+        saved.set()
         window.events.closed.set(); bridge._on_closed(); remote.close(); jobs.close()
 
 

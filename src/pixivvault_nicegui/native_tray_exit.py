@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hmac
 import re
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
+
+from .external_vault import VAULT_SHUTDOWN_TIMEOUT
 
 _METHOD = "_pixivvault_request_tray_exit"
 _RESTORE_METHOD = "_pixivvault_request_tray_restore"
+_VAULT_CLOSE_READY = "_pixivvault_vault_close_ready"
 
 
 def _confirm_exit(window, *, active):
@@ -70,11 +73,16 @@ def install_owned_tray_exit(token, sender=None):
         return None
     window = windows[0]
     if (getattr(window, "uid", None) != "master"
-            or hasattr(window, _METHOD) or hasattr(window, _RESTORE_METHOD)):
+            or any(hasattr(window, name) for name in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY))):
         return None
     gate = Lock()
     send_lock = RLock()
     allow_close = [False]
+    vault_close_ready = Event()
+    def _vault_ready(supplied_token):
+        if _valid_token(supplied_token) and hmac.compare_digest(supplied_token, token):
+            vault_close_ready.set()
+
     def send(result):
         if sender is not None:
             with send_lock:
@@ -85,7 +93,7 @@ def install_owned_tray_exit(token, sender=None):
     from .native_restore_size import install_window_restore_size
     install_window_restore_size(window)
 
-    def _close_owned_for_tray(supplied_token, needs_confirmation=True, window_request=False):
+    def _close_owned_for_tray(supplied_token, needs_confirmation=True, window_request=False, *, prepare_vault=False):
         # The native executor puts a response only when a method returns a
         # non-None value, or "dialog" occurs in its __name__. Keep BOTH parts
         # of this contract: this name contains no "dialog", and every path
@@ -104,6 +112,7 @@ def install_owned_tray_exit(token, sender=None):
                 outcome = 'closed'
             elif any(candidate is window for candidate in webview.windows):
                 previous = window.confirm_close
+                old_title = None
                 try:
                     if not window_request:
                         window.show()
@@ -116,6 +125,15 @@ def install_owned_tray_exit(token, sender=None):
                         if answer is not True:
                             outcome = 'cancelled' if answer is False else 'failed'
                             return None
+                    if prepare_vault:
+                        vault_close_ready.clear()
+                        send('prepare_vault_close')
+                        if not vault_close_ready.is_set():
+                            old_title = window.title
+                            window.set_title('終了しています… 借用アカウントの更新結果を保存しています')
+                            # Give the parent's 12-second wait time to report
+                            # over the native command queue before closing.
+                            vault_close_ready.wait(VAULT_SHUTDOWN_TIMEOUT + 1)
                     window.confirm_close = False
                     allow_close[0] = True
                     try:
@@ -124,7 +142,9 @@ def install_owned_tray_exit(token, sender=None):
                         allow_close[0] = False
                     outcome = 'closed' if window.events.closed.is_set() else 'failed'
                 finally:
-                    if not window.events.closed.is_set():window.confirm_close = previous
+                    if not window.events.closed.is_set():
+                        window.confirm_close = previous
+                        if old_title is not None:window.set_title(old_title)
         except Exception:
             outcome = 'failed'
         finally:
@@ -161,6 +181,7 @@ def install_owned_tray_exit(token, sender=None):
 
     setattr(window, _METHOD, _close_owned_for_tray)
     setattr(window, _RESTORE_METHOD, _restore_owned_for_tray)
+    setattr(window, _VAULT_CLOSE_READY, _vault_ready)
     closing = getattr(window.events, 'closing', None)
     if sender is not None and closing is not None:
         def on_closing():
@@ -173,21 +194,26 @@ def install_owned_tray_exit(token, sender=None):
     return None
 
 
-def send_owned_tray_exit(app, token, needs_confirmation=True):
-    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation)
+def send_owned_tray_exit(app, token, needs_confirmation=True, *, prepare_vault=False):
+    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation, prepare_vault=prepare_vault)
 
 
 def send_owned_tray_restore(app, token):
     return _send_owned_tray_method(app, token, _RESTORE_METHOD)
 
 
-def send_owned_window_exit(app, token, needs_confirmation):
-    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation, window_request=True)
+def send_owned_window_exit(app, token, needs_confirmation, *, prepare_vault=False):
+    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation,
+                                   window_request=True, prepare_vault=prepare_vault)
 
 
-def _send_owned_tray_method(app, token, method, needs_confirmation=None, *, window_request=False):
+def send_owned_vault_close_ready(app, token):
+    return _send_owned_tray_method(app, token, _VAULT_CLOSE_READY)
+
+
+def _send_owned_tray_method(app, token, method, needs_confirmation=None, *, window_request=False, prepare_vault=False):
     """Queue one allowlisted method to this app's existing native owner."""
-    if not _valid_token(token) or method not in (_METHOD, _RESTORE_METHOD):
+    if not _valid_token(token) or method not in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY):
         return False
     from nicegui import core
     from nicegui.native import native
@@ -206,7 +232,8 @@ def _send_owned_tray_method(app, token, method, needs_confirmation=None, *, wind
         # WindowProxy lacks a public no-response custom-method API in 3.18.
         # Scope this pinned-version dependency to its existing queue protocol.
         args = ((token, needs_confirmation, True) if window_request else (token, needs_confirmation)) if method == _METHOD else (token,)
-        command_queue.put_nowait((method, args, {}))
+        kwargs = {'prepare_vault': True} if prepare_vault else {}
+        command_queue.put_nowait((method, args, kwargs))
     except Exception:
         return False
     return True

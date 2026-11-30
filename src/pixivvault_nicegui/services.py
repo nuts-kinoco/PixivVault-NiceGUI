@@ -3533,7 +3533,12 @@ class ApplicationServices:
                 return BookmarkRunInput(scope, tuple(records or ()))
             return (remote, local, account) if return_account else (remote, local)
 
+    def begin_vault_shutdown(self):
+        begin=getattr(self.external_vault,'begin_shutdown',None)
+        if callable(begin):begin()
+
     def close(self) -> None:
+        self.begin_vault_shutdown()
         with self._close_lock:
             if self.closed and self._visual_retiring is not None:
                 with self._visual_lock:
@@ -3684,7 +3689,6 @@ class ApplicationServices:
         if self.local_tagger is not None:
             self.local_tagger.close()
         vault_shutdown_error = None
-        if self.premium_authorization is not None:self.premium_authorization.close()
         if self.external_vault is not None:
             try:
                 self.external_vault.close()
@@ -3694,6 +3698,7 @@ class ApplicationServices:
                 # strand the managed jobs, media, SQLite and Pixiv reader that
                 # are owned independently by the application either.
                 vault_shutdown_error = error
+        if self.premium_authorization is not None:self.premium_authorization.close()
         if self.novel_jobs is not None:
             self.novel_jobs.close(timeout=150.0)
         if self.ugoira is not None:

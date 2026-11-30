@@ -26,13 +26,15 @@ from .external_vault_rejections import (RejectedRefreshArchive, RejectionHistory
 from .external_vault_result_retention import KnownResultRetention, MAX_NORMAL_RESULTS
 
 LIMIT = 2 * 1024 * 1024
+VAULT_HTTP_TIMEOUT = 10.0
+VAULT_SHUTDOWN_TIMEOUT = VAULT_HTTP_TIMEOUT + 2.0
 VERIFY = b'nana7mi-vault-verify-v1'
 ENCRYPT = b'nana7mi-vault-encrypt-v1'
 TOKEN_FIELDS = ('access_token', 'refresh_token', 'expires_in', 'token_type')
 MANAGED_FIELDS = ('backoff_until','payout_not_before','last_fetch_at','last_refresh_attempt_at','consecutive_failures','reported_refresh_hash','rejected_refresh_hashes','account_uid','token_expires_at_ms','token_fetched_at')
 KNOWN_RESULT_SLOT_FIELDS = frozenset(TOKEN_FIELDS + (
     'token_expires_at_ms','token_fetched_at','account_uid',
-    'rejected_refresh_hashes','oauth_send_pending'))
+    'rejected_refresh_hashes','oauth_send_pending','oauth_send_digest'))
 
 class VaultError(ValueError):
     def __init__(self, code='unavailable'):
@@ -125,9 +127,16 @@ def normalize_data(data):
         if type(raw) is not dict:raise VaultError('invalid-vault')
         slot={k:raw[k] for k in TOKEN_FIELDS+MANAGED_FIELDS if k in raw}
         # Local-only write-ahead fence. Never accept this field from an OAuth reply.
-        if 'oauth_send_pending' in raw:
-            if type(raw['oauth_send_pending']) is not bool:raise VaultError('invalid-vault')
-            slot['oauth_send_pending']=raw['oauth_send_pending']
+        for field in ('oauth_send_pending', 'require_fresh_payout'):
+            if field in raw:
+                if type(raw[field]) is not bool:raise VaultError('invalid-vault')
+                slot[field]=raw[field]
+        if 'oauth_send_digest' in raw:
+            digest=raw['oauth_send_digest']
+            if (not slot.get('oauth_send_pending') or type(digest) is not str or len(digest)!=64
+                    or any(c not in '0123456789abcdef' for c in digest)):
+                raise VaultError('invalid-vault')
+            slot['oauth_send_digest']=digest
         rejected=slot.get('rejected_refresh_hashes',[])
         if (type(rejected) is not list or any(type(value) is not str or len(value)!=64
                 or any(c not in '0123456789abcdef' for c in value) for value in rejected)):
@@ -222,11 +231,16 @@ class ExternalVaultService:
         self._maintenance_policy=maintenance
         self._read_busy_timeout=max(0,read_busy_timeout)
         self._mutex=threading.RLock();self._busy=threading.Lock();self._data=None;self._key=None;self._meta=None
+        self._shutdown_condition=threading.Condition()
+        self._shutdown_deadline=None
+        self._oauth_inflight=False
         self._auto_unlock_save_failed=False
         self._unlock_intent_lock=threading.RLock();self._unlock_intent_epoch=0
         self._epoch=0;self._round=0;self._closed=False;self._revision=None;self._owner=None;self._pages={};self._keeper=None;self._keeper_stop=threading.Event()
         self._owner_writable=False
         self._inspection_error=None
+        bind_admission=getattr(self.transport,'bind_send_admission',None)
+        if callable(bind_admission):bind_admission(self._require_running)
         try:
             self._inspect_root()
         except VaultError as error:
@@ -463,6 +477,25 @@ class ExternalVaultService:
     def _require_premium(self):
         gate=getattr(self,'premium_authorization',None)
         if gate is not None:gate.require_enabled()
+    def _require_running(self):
+        with self._shutdown_condition:
+            if self._shutdown_deadline is not None:raise VaultError('vault-closing')
+    def begin_shutdown(self):
+        """Fence new borrowed HTTP sends and wake any sleeping keeper."""
+        with self._shutdown_condition:
+            if self._shutdown_deadline is None:
+                self._shutdown_deadline=time.monotonic()+VAULT_SHUTDOWN_TIMEOUT
+            self._keeper_stop.set()
+            return self._oauth_inflight
+    def wait_for_shutdown(self):
+        """Wait only for the admitted OAuth update and its local result."""
+        with self._shutdown_condition:
+            return self._shutdown_condition.wait_for(lambda: not self._oauth_inflight,
+                max(0, self._shutdown_deadline-time.monotonic()))
+    def _finish_oauth(self):
+        with self._shutdown_condition:
+            self._oauth_inflight=False
+            self._shutdown_condition.notify_all()
     def enable_request_budget(self,**options):
         from .premium_request_budget import PremiumRequestBudget
         self._request_budget=PremiumRequestBudget(self,**options)
@@ -549,6 +582,7 @@ class ExternalVaultService:
                 # A wrong password leaves the session locked, not on stale data.
                 self.lock()
                 self._unlock_password(password)
+                return any(s.get('oauth_send_pending',False) for s in self._data['slots'].values())
         finally:self._busy.release()
     def configure_auto_unlock(self,enabled,*,binding=None,expected_epoch=None):
         if type(enabled) is not bool:raise VaultError('invalid-option')
@@ -634,6 +668,47 @@ class ExternalVaultService:
             except Exception:
                 self._known_result_retention_state='unavailable'
                 return ()
+    def _verified_known_result(self,uid,current):
+        try:
+            source=_read_bounded(self.root/'generations'/current/'vault.enc',LIMIT+28)
+            base,source=self._known_result_origin(current,source,self._key)
+            directory=self.root/'known-results'/base;_safe_path(directory)
+            result=_read_bounded(directory/'result.enc',LIMIT+28)
+            proof=self.crypto.decrypt(_read_bounded(directory/'proof.enc',LIMIT+28),self._key)
+            expected={'purpose':'oauth-known-result-v1','base':base,'uid':uid,
+                'source_sha256':hashlib.sha256(source).hexdigest(),
+                'result_sha256':hashlib.sha256(result).hexdigest()}
+            if type(proof) is not dict or type(proof.get('uid')) is not int or proof!=expected:
+                raise VaultError('known-result-unavailable')
+            base_data=normalize_data(self.crypto.decrypt(source,self._key))
+            recorded=self.crypto.decrypt(result,self._key)
+            candidate=normalize_data(recorded)
+            # Records are written normalized. Reject unexpected fields
+            # rather than silently discard them before comparison.
+            if (recorded!=candidate
+                    or candidate['shaft_uids']!=base_data['shaft_uids']
+                    or candidate['secret_key']!=base_data['secret_key']
+                    or candidate['slots'][str(uid)].get('oauth_send_pending') is not False
+                    or any(candidate['slots'][str(other)].get('oauth_send_pending',False)
+                           !=base_data['slots'][str(other)].get('oauth_send_pending',False)
+                           # pending contains only uid here. Compare
+                           # every other registered slot, not that singleton.
+                           for other in self._data['shaft_uids'] if other!=uid)):
+                raise VaultError('known-result-unavailable')
+            # unlock resets in-memory failures; the authenticated
+            # base generation, not self._data, defines this contract.
+            for other in base_data['shaft_uids']:
+                before=base_data['slots'][str(other)]
+                after=candidate['slots'][str(other)]
+                if other==uid:
+                    before={k:v for k,v in before.items() if k not in KNOWN_RESULT_SLOT_FIELDS}
+                    after={k:v for k,v in after.items() if k not in KNOWN_RESULT_SLOT_FIELDS}
+                if before!=after:raise VaultError('known-result-unavailable')
+            self._rejections.read(candidate,self._key,self.crypto,LIMIT,
+                required_head=base_data.get(ARCHIVE_FIELD))
+        except Exception:
+            raise VaultError('known-result-unavailable') from None
+        return candidate,base,directory
     def recover_known_result(self,password):
         """Explicit authenticated local recovery; never clears the shared STOP."""
         if not self._busy.acquire(False):raise VaultError('busy')
@@ -646,45 +721,7 @@ class ExternalVaultService:
                              if self._data['slots'][str(uid)].get('oauth_send_pending')]
                     if len(pending)!=1:raise VaultError('known-result-unavailable')
                     uid=pending[0];current=self._revision
-                    try:
-                        source=_read_bounded(self.root/'generations'/current/'vault.enc',LIMIT+28)
-                        base,source=self._known_result_origin(current,source,self._key)
-                        directory=self.root/'known-results'/base;_safe_path(directory)
-                        result=_read_bounded(directory/'result.enc',LIMIT+28)
-                        proof=self.crypto.decrypt(_read_bounded(directory/'proof.enc',LIMIT+28),self._key)
-                        expected={'purpose':'oauth-known-result-v1','base':base,'uid':uid,
-                            'source_sha256':hashlib.sha256(source).hexdigest(),
-                            'result_sha256':hashlib.sha256(result).hexdigest()}
-                        if type(proof) is not dict or type(proof.get('uid')) is not int or proof!=expected:
-                            raise VaultError('known-result-unavailable')
-                        base_data=normalize_data(self.crypto.decrypt(source,self._key))
-                        recorded=self.crypto.decrypt(result,self._key)
-                        candidate=normalize_data(recorded)
-                        # Records are written normalized. Reject unexpected fields
-                        # rather than silently discard them before comparison.
-                        if (recorded!=candidate
-                                or candidate['shaft_uids']!=base_data['shaft_uids']
-                                or candidate['secret_key']!=base_data['secret_key']
-                                or candidate['slots'][str(uid)].get('oauth_send_pending') is not False
-                                or any(candidate['slots'][str(other)].get('oauth_send_pending',False)
-                                       !=base_data['slots'][str(other)].get('oauth_send_pending',False)
-                                       # pending contains only uid here. Compare
-                                       # every other registered slot, not that singleton.
-                                       for other in self._data['shaft_uids'] if other!=uid)):
-                            raise VaultError('known-result-unavailable')
-                        # unlock resets in-memory failures; the authenticated
-                        # base generation, not self._data, defines this contract.
-                        for other in base_data['shaft_uids']:
-                            before=base_data['slots'][str(other)]
-                            after=candidate['slots'][str(other)]
-                            if other==uid:
-                                before={k:v for k,v in before.items() if k not in KNOWN_RESULT_SLOT_FIELDS}
-                                after={k:v for k,v in after.items() if k not in KNOWN_RESULT_SLOT_FIELDS}
-                            if before!=after:raise VaultError('known-result-unavailable')
-                        self._rejections.read(candidate,self._key,self.crypto,LIMIT,
-                            required_head=base_data.get(ARCHIVE_FIELD))
-                    except Exception:
-                        raise VaultError('known-result-unavailable') from None
+                    candidate,base,directory=self._verified_known_result(uid,current)
                     self._commit(candidate,self._key,self._meta,current)
                     self._data=candidate;self._pages.clear();self._round=0;self._epoch+=1
                     try:
@@ -692,7 +729,50 @@ class ExternalVaultService:
                             hashlib.sha256(_read_bounded(directory/'proof.enc',LIMIT+28)).hexdigest(),
                             self._key,self.crypto)
                     except Exception:self._known_result_retention_state='unavailable'
+                    return False  # The only pending slot has been resolved.
                 except Exception:
+                    self.lock()
+                    raise
+        finally:self._busy.release()
+    def discard_unconfirmed_updates(self,password):
+        """Publish one authenticated generation retiring every pending credential."""
+        self._require_running()
+        if not self._busy.acquire(False):raise VaultError('busy')
+        try:
+            with self._mutex:
+                self.lock()
+                try:
+                    self._unlock_password(password)
+                    pending=[uid for uid in self._data['shaft_uids']
+                             if self._data['slots'][str(uid)].get('oauth_send_pending')]
+                    if len(pending)==1:
+                        try:self._verified_known_result(pending[0],self._revision)
+                        except VaultError as error:
+                            if error.code!='known-result-unavailable':raise
+                        else:raise VaultError('known-result-available')
+                    candidate=copy.deepcopy(self._data)
+                    digests=[]
+                    count=0
+                    for slot in candidate['slots'].values():
+                        if not slot.pop('oauth_send_pending',False):continue
+                        count+=1
+                        submitted=slot.pop('oauth_send_digest',None)
+                        if submitted is not None:
+                            digests.append(submitted)
+                        else:
+                            # Older pending generations never recorded the sent
+                            # fingerprint. Require a usable payout without OAuth.
+                            slot['require_fresh_payout']=True
+                        if slot.get('refresh_token'):
+                            digests.append(hashlib.sha256(slot['refresh_token'].encode('utf-8')).hexdigest())
+                        for field in TOKEN_FIELDS+('account_uid','token_expires_at_ms','token_fetched_at'):
+                            slot.pop(field,None)
+                    if count:
+                        self._compact_rejections(candidate,self._key,extra_digests=digests)
+                        self._commit(candidate,self._key,self._meta,self._revision)
+                        self._data=candidate;self._round=0
+                    return count
+                except BaseException:
                     self.lock()
                     raise
         finally:self._busy.release()
@@ -777,7 +857,9 @@ class ExternalVaultService:
         with self._mutex:
             self._keeper_stop.set();self._data=None;self._key=None;self._meta=None;self._pages.clear();self._epoch+=1
             self._auto_unlock_save_failed=False
-            if hasattr(self.transport,'clear_pending'):self.transport.clear_pending()
+            try:
+                if hasattr(self.transport,'clear_pending'):self.transport.clear_pending()
+            finally:self._finish_oauth()
             # Do not claim confirmed lock/close if a custom transport reported
             # poison but returned normally from its cancellation callback.
             self._require_transport_healthy()
@@ -844,6 +926,12 @@ class ExternalVaultService:
         else:return None
         self._round=(index+1)%len(uids);return uid
     def _refresh(self,epoch,data,uid=None,proactive=False):
+        self._require_running()
+        try:
+            self._refresh_account(epoch,data,uid,proactive)
+        finally:
+            self._finish_oauth()
+    def _refresh_account(self,epoch,data,uid,proactive):
         self._require_premium()
         if self.transport is None:raise VaultError('transport-unavailable')
         now=self.clock()
@@ -891,17 +979,32 @@ class ExternalVaultService:
             record_deferred=False  # Exactly one attempt; partial evidence stays.
             try:self._store_known_result(epoch,known_record)
             except Exception:self._known_result_retention_state='unavailable'
-        def before_oauth_send():
+        def before_oauth_send(digest=None):
             nonlocal marker_error
-            try:
-                self._compact_rejections(data,self._key,reserve=True)
-                slot['oauth_send_pending']=True
-                # Keep the published snapshot separate from the mutable result:
-                # a failed final commit must retain the durable pending state.
-                self._publish(epoch,copy.deepcopy(data))
-            except Exception as error:
-                marker_error=error
-                raise VaultError('oauth-send-fence-failed') from None
+            with self._mutex:
+                self._require_running()
+                try:
+                    self._compact_rejections(data,self._key,reserve=True)
+                    slot['oauth_send_pending']=True
+                    if digest is not None:slot['oauth_send_digest']=digest
+                    # The published snapshot stays independent of the result.
+                    self._publish(epoch,copy.deepcopy(data))
+                except Exception as error:
+                    marker_error=error
+                    raise VaultError('oauth-send-fence-failed') from None
+                with self._shutdown_condition:
+                    if self._shutdown_deadline is None:
+                        self._oauth_inflight=True
+                        return
+                # Shutdown began during the write-ahead save. No bytes have
+                # been admitted, so undo the marker before releasing the vault.
+                slot['oauth_send_pending']=False
+                slot.pop('oauth_send_digest',None)
+                try:self._publish(epoch,copy.deepcopy(data))
+                except Exception as error:
+                    marker_error=error
+                    raise VaultError('oauth-send-fence-failed') from None
+                raise VaultError('vault-closing')
         def oauth_result_known(token=None):
             nonlocal marker_error,known_record,record_deferred,record_reserved,record_written,normal_result
             if not slot.get('oauth_send_pending',False):return
@@ -919,6 +1022,7 @@ class ExternalVaultService:
                     slot['token_fetched_at']=now
                     slot.pop('account_uid',None)
             slot['oauth_send_pending']=False
+            slot.pop('oauth_send_digest',None)
             # This journal is insurance for a failed publish, not a prerequisite
             # for persisting an observed result. Capture before compaction so
             # unrelated slots still exactly match the pending base generation.
@@ -987,6 +1091,7 @@ class ExternalVaultService:
             slot.update(incoming);slot.update(last_fetch_at=now,token_fetched_at=now,consecutive_failures=0,backoff_until=0)
             # A complete account result also resolves conservative transports.
             slot['oauth_send_pending']=False
+            slot.pop('require_fresh_payout',None)
         except Exception as error:
             preserve_deferred()
             release_failed_reservation()
@@ -999,7 +1104,8 @@ class ExternalVaultService:
                 # Guard entry failed before any transport operation.
                 if isinstance(error,VaultError):raise
                 raise VaultError('refresh-failed') from None
-            if isinstance(error, _FirstPayoutGateBusy):
+            if isinstance(error, _FirstPayoutGateBusy) or (
+                    isinstance(error,VaultError) and error.code=='vault-closing'):
                 # The timestamps above are on a working copy. Keep the
                 # persisted slot eligible for the keeper's short retry.
                 raise
@@ -1036,12 +1142,14 @@ class ExternalVaultService:
                     self._collect_completed_records()
             except Exception:self._known_result_retention_state='unavailable'
     def refresh(self,uid=None,*,proactive=False):
+        self._require_running()
         if not self._busy.acquire(False):raise VaultError('busy')
         try:
             epoch,data=self._snapshot();self._refresh(epoch,data,uid,proactive)
             return self.status()
         finally:self._busy.release()
     def keeper_tick(self,*,_stop=None):
+        self._require_running()
         if not self._busy.acquire(False):raise VaultError('busy')
         try:
             with self._mutex:
@@ -1074,6 +1182,7 @@ class ExternalVaultService:
     def start_keeper(self,*,expected_epoch=None):
         self._require_premium()
         with self._mutex, self._unlock_intent_lock:
+            self._require_running()
             if expected_epoch is not None and expected_epoch!=self._unlock_intent_epoch:raise VaultError('stale-session')
             self._require_transport_healthy()
             if self._closed or self._data is None:raise VaultError('locked')
@@ -1089,7 +1198,7 @@ class ExternalVaultService:
                         # have succeeded. Do not replay it on the next
                         # automatic keeper tick; only an explicit later
                         # operation can start another keeper.
-                        if error.code in ('keeper-stopped','pixiv-outcome-uncertain','pixiv-network-stopped',
+                        if error.code in ('keeper-stopped','vault-closing','pixiv-outcome-uncertain','pixiv-network-stopped',
                                 'vault-persistence-failed','vault-too-large','rejected-history-unavailable',
                                 'generation-conflict','socket-shutdown-unverified'):return
                         wait=self._keeper_next_wait()
@@ -1105,6 +1214,7 @@ class ExternalVaultService:
         ranking_params(mode=mode,date=date,offset=offset)
         return self._app_read('ranking',dict(mode=mode,date=date,offset=offset),page_session=page_session,with_page_session=with_page_session)
     def _app_read(self,operation,params,*,page_session=None,with_page_session=False):
+        self._require_running()
         self._require_premium()
         with self._mutex:
             self._require_transport_healthy()
@@ -1122,6 +1232,7 @@ class ExternalVaultService:
             if delay<=0:raise VaultError('busy')
             time.sleep(delay)
         try:
+            self._require_running()
             self._require_premium()
             epoch,data=self._snapshot()
             if epoch!=wait_epoch:raise VaultError('stale-session')
@@ -1294,6 +1405,8 @@ class ExternalVaultService:
             temporary=self.root/('ranking-preferences.'+uuid.uuid4().hex)
             _write(temporary,raw);os.replace(temporary,destination);_fsync_dir(self.root)
     def close(self):
+        self.begin_shutdown()
+        self.wait_for_shutdown()
         with self._mutex:
             if self._closed:return
             # Owner lock stays held until shutdown has really been verified;

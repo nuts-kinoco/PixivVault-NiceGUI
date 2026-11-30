@@ -818,6 +818,7 @@ def register_pages(learning_sandbox: Path | None = None,
                 await activation.shutdown()
                 return
             services._asgi_shutdown_started = True
+            services.begin_vault_shutdown()
             was_closing = services.closing
             try:
                 await services.drain_startup_discovery()
