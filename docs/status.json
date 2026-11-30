@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-28 17:59",
+  "updated": "2026-11-30 10:22",
   "phases": [
     {
       "id": "P0",
@@ -718,6 +718,16 @@
       "checker": "CoS の実機確認と文書の独立監査",
       "real_app": "済（本人 11-28: 取得できた）",
       "evidence": "verify/cos_h1_20261127/H4_RECOVERY_REPORT.md（停止解除・10 タブ・学習とライブラリの保全）。本人の認証操作の時刻と結果文は未記録。停止表示の修正 8e825de0 は実機未確認"
+    },
+    {
+      "phase": "P8",
+      "id": "U1130",
+      "title": "11-30 の改善（ブクマ・初回設定・画像の並列取得と読込表示・同時取得数の設定）",
+      "stage": 4,
+      "stage_name": "局所成立",
+      "checker": "全体テスト 6,211 件成功、Claude の独立レビュー受入（high 0・medium 0）",
+      "real_app": "a360e3be は実機未起動（ブクマ追加・解除の実機確認は 3c0fb343 の版）",
+      "evidence": "a360e3be。S:/Work/_tmp/PV/sup/merge/RESULT2.md、REPORT_20261130_0800.md。速度は偽通信の値で実回線は未測定"
     }
   ],
   "decisions": [
@@ -881,12 +891,12 @@
     "errors": 0,
     "seconds": 653.13
   },
-  "head": "8e825de0 401解除通知で停止表示を更新する",
+  "head": "ed2daf6b 進捗: 11-30 の改善の統合を記録する",
   "worktrees": [
     {
       "path": "work",
       "branch": "pv-dev-baseline",
-      "head": "8e825de"
+      "head": "ed2daf6"
     },
     {
       "path": "cos-fixed-8450991a-20261127",
@@ -895,8 +905,68 @@
     },
     {
       "path": "wt",
+      "branch": "bookmark-20261130",
+      "head": "c3de36a"
+    },
+    {
+      "path": "wt",
+      "branch": "cdn-20261129",
+      "head": "e2aabab"
+    },
+    {
+      "path": "wt",
+      "branch": "conc-20261130",
+      "head": "2de8e39"
+    },
+    {
+      "path": "wt",
       "branch": "h1-20261127",
       "head": "9429d9d"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "ed2daf6"
+    },
+    {
+      "path": "wt",
+      "branch": "loading-20261130",
+      "head": "f9faff2"
+    },
+    {
+      "path": "wt",
+      "branch": "p10-20261130",
+      "head": "056be1d"
+    },
+    {
+      "path": "wt",
+      "branch": "parity678-20261128",
+      "head": "4307b34"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "3d3cef5"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "a5d95be"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "50eaf58"
+    },
+    {
+      "path": "wt",
+      "branch": "sharedget-20261128",
+      "head": "26d3c97"
+    },
+    {
+      "path": "wt",
+      "branch": "viewer-20261128",
+      "head": "d53b796"
     }
   ],
   "stop": ""
