@@ -1147,7 +1147,7 @@ CSS += """
   .pv-shell .pv-header .pv-request-status {
     font-size:11px; line-height:16px; padding:0 4px; min-height:0;
   }
-  .pv-shell .pv-header .pv-conn-row > [data-testid=shared-get-recovery-summary] {
+  .pv-shell .pv-header .pv-conn-row [data-testid=shared-get-recovery-summary] {
     font-size:11px; padding:2px 4px;
   }
   .pv-personal-ranking > .pv-personal-body { flex-basis:0; min-height:0; }
@@ -1207,7 +1207,7 @@ CSS += """
 .pv-header .pv-header-request-status [data-testid=request-gate-confirm-unavailable] { flex:1 1 200px; }
 .pv-header-actions > .pv-automation-status { flex:none; gap:2px 6px; }
 [data-testid=shared-get-recovery-summary] {
-  flex:1 1 130px; min-width:0; max-width:100%; box-sizing:border-box; overflow-wrap:anywhere;
+  max-width:100%; box-sizing:border-box; overflow-wrap:anywhere;
 }
 """
 
