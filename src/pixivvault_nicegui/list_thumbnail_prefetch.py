@@ -4,15 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import RLock
 
-from .managed_network_stop_cdn_batch import CDN_CONCURRENCY, CDN_PREPARATION_SLOTS
+from .image_concurrency import CDN_PREPARATION_SLOTS, DISPLAY_IMAGE_CONCURRENCY
 from .pixiv_read_client import ClientClosed
 from .request_policy import request_scope
 
 
-# After the first wave, allow local decoding/cache writes to overlap with
-# filling the eight wire slots. STOP and the per-catalog fetch cap still
-# guard every network transfer.
-_THUMBNAIL_WORKERS = CDN_CONCURRENCY + CDN_PREPARATION_SLOTS
+_THUMBNAIL_WORKERS = max(DISPLAY_IMAGE_CONCURRENCY) + CDN_PREPARATION_SLOTS
 
 
 class ListThumbnailCancelled(ClientClosed, RuntimeError):
@@ -29,8 +26,9 @@ class _List:
 
 
 class ListThumbnailPrefetch:
-    def __init__(self, registry):
+    def __init__(self, registry, concurrency):
         self.registry = registry
+        self.concurrency = concurrency
         self.lock = RLock()
         self.lists = OrderedDict()
         self.workers = set()
@@ -51,17 +49,23 @@ class ListThumbnailPrefetch:
             current.visible = frozenset(shown)
             current.pending = deque(wid for wid in shown if wid not in current.started)
             self.lists.move_to_end(owner)
-            count = min(CDN_CONCURRENCY - self._running, len(current.pending))
-            if count and self._executor is None:
-                self._executor = ThreadPoolExecutor(_THUMBNAIL_WORKERS, thread_name_prefix='pv-list-thumbnails')
-            self._start_workers(count)
+            self._start_workers(min(self.concurrency.limit - self._running, len(current.pending)))
 
     def _start_workers(self, count):
+        if count <= 0:
+            return
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(_THUMBNAIL_WORKERS, thread_name_prefix='pv-list-thumbnails')
         for _ in range(count):
             worker = self._executor.submit(self._work)
             self._running += 1
             self.workers.add(worker)
             worker.add_done_callback(self._worker_done)
+
+    def refresh_limit(self):
+        with self.lock:
+            pending = sum(len(current.pending) for current in self.lists.values())
+            self._start_workers(min(self.concurrency.limit - self._running, pending))
 
     def _worker_done(self, worker):
         with self.lock:
@@ -92,15 +96,16 @@ class ListThumbnailPrefetch:
             while True:
                 with self.lock:
                     current = next((item for item in reversed(self.lists.values()) if item.pending), None)
-                    if current is None:
+                    if current is None or self._running > self.concurrency.limit + CDN_PREPARATION_SLOTS:
                         self._running -= 1
                         return
                     wid = current.pending.popleft()
                     current.started.add(wid)
                 self._load(current, wid)
                 with self.lock:
-                    if current.pending:
-                        self._start_workers(min(_THUMBNAIL_WORKERS - self._running, len(current.pending)))
+                    # Overlap decoding/cache writes with admission of the next wave.
+                    capacity = self.concurrency.limit + CDN_PREPARATION_SLOTS
+                    self._start_workers(min(capacity - self._running, len(current.pending)))
         except BaseException:
             with self.lock:
                 self._running -= 1

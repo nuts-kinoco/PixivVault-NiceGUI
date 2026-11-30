@@ -27,7 +27,7 @@ def serve(args):
     counts = deny_external_connections()
     base = args.out
     wire = fixture.Wire(base, args.delay)
-    port = PORTS[args.side]
+    port = args.port or PORTS[args.side]
     bookmark_ready = args.side == 'flet' or not args.bookmark_cache
 
     def evidence():
@@ -97,6 +97,8 @@ def serve(args):
     profile, shared, credentials = linked_owners(base / 'owners')
     with closing(PreferencesStore(base / 'preferences' / 'preferences.sqlite3')) as preferences:
         preferences.set_setting('local_tagger_path', str(base / 'no-model'))
+        if args.image_concurrency is not None:
+            preferences.set_setting('display_image_concurrency', str(args.image_concurrency))
     group = RecommendationGroup('bulk-added', 'bulk-added', tuple(
         RecommendationWork(str(wid), fixture.title(wid), '57', 'Bulk Remote', fixture.url(wid), 1, 0)
         for wid in range(740000, 740024)))
@@ -256,6 +258,8 @@ def measure(page, base, side, case, origin, *, decode_all=False):
 
     start_time = time.perf_counter()
     result = {}
+    actions = []
+    more_started = None
     try:
         action()
         if case == 'library':
@@ -275,7 +279,10 @@ def measure(page, base, side, case, origin, *, decode_all=False):
         if case == 'ranking':
             for number in (50, 100, 150, 200):
                 visible_text(re.compile(rf'(?:取得時刻: .*\s| · ){number}\s?件')).wait_for(timeout=20000)
+                if more_started is not None:
+                    actions.append((more_started, time.perf_counter()))
                 if number < 200:
+                    more_started = time.perf_counter()
                     more('gallery-scroll')
             result['items'] = 200
             result['cards_ms'] = 1000 * (time.perf_counter() - start_time)
@@ -296,7 +303,10 @@ def measure(page, base, side, case, origin, *, decode_all=False):
                     drain(scroll, fixture.SAVED_FIRST, number, saved=True)
                 else:
                     visible_text(re.compile(pattern)).wait_for(timeout=20000)
+                if more_started is not None:
+                    actions.append((more_started, time.perf_counter()))
                 if number < amount:
+                    more_started = time.perf_counter()
                     more(scroll, testid=button)
             result['items'] = amount
             result['cards_ms'] = 1000 * (time.perf_counter() - start_time)
@@ -335,7 +345,9 @@ def measure(page, base, side, case, origin, *, decode_all=False):
                 page.wait_for_timeout(50)
             result['image_count'] = len(images)
         paint()
-        result['complete_ms'] = 1000 * (time.perf_counter() - start_time)
+        completed = time.perf_counter()
+        result['complete_ms'] = 1000 * (completed - start_time)
+        result['more_ms'] = [1000 * (shown - clicked) for clicked, shown in actions]
         if case in ('ranking', 'author', 'bookmarks'):
             first, amount, viewport = {
                 'ranking': (fixture.RANK_FIRST, fixture.RANK, 'gallery-scroll'),
@@ -358,7 +370,22 @@ def measure(page, base, side, case, origin, *, decode_all=False):
         if not flet:
             (base / f'{side}-{case}-dom.txt').write_text(page.locator('body').inner_text(), encoding='utf-8')
         page.screenshot(path=base / f'{side}-{case}.png', timeout=10000)
-    return dict(result, wire=counts())
+    wire = counts()
+    result['operation_peak'] = wire['case_peak'].get(case, 0)
+    if 'complete_ms' in result:
+        timing = wire['api_timing']
+        result['api_timing_ms'] = [
+            {'kind': kind, 'start': 1000 * (started - start_time), 'duration': 1000 * (ended - started)}
+            for kind, started, ended in timing if start_time <= started <= completed
+        ]
+        api_kind = {'ranking': 'ranking', 'author': 'author_batch'}.get(case)
+        result['more_to_api_ms'] = [
+            1000 * (min(sends) - clicked)
+            for clicked, shown in actions if (sends := [
+                started for kind, started, _ in timing if clicked <= started <= shown and kind == api_kind
+            ])
+        ]
+    return dict(result, wire=wire)
 
 
 def main():
@@ -366,6 +393,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--delay', type=int, choices=(40, 300), required=True)
     parser.add_argument('--side', choices=PORTS)
+    parser.add_argument('--image-concurrency', type=int, choices=(8, 9, 10))
+    parser.add_argument('--port', type=int)
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--bookmark-cache', action='store_true')
     parser.add_argument('--decode-all', action='store_true')
@@ -376,6 +405,8 @@ def main():
     args.nice_source = args.nice_source.resolve()
     if base.drive.upper() != 'S:' or args.nice_source.drive.upper() != 'S:':
         parser.error('output and candidate source must stay on S:')
+    if args.port and args.side is None:
+        parser.error('--port requires --side')
     if args.serve:
         return serve(args)
 
@@ -405,7 +436,11 @@ def main():
         command = [str(python), '-B', __file__, '--serve', '--out', str(base), '--side', side, '--delay', str(args.delay)]
         if args.bookmark_cache:
             command.append('--bookmark-cache')
-        with p6.server(base, side, command, base, env, PORTS[side]) as origin, sync_playwright() as runtime:
+        if args.image_concurrency is not None:
+            command.extend(('--image-concurrency', str(args.image_concurrency)))
+        if args.port is not None:
+            command.extend(('--port', str(args.port)))
+        with p6.server(base, side, command, base, env, args.port or PORTS[side]) as origin, sync_playwright() as runtime:
             if side == 'nice' and args.bookmark_cache:
                 deadline = time.monotonic() + 25
                 while True:
@@ -445,6 +480,8 @@ def main():
                     finally:
                         context.close()
                     result.update(case=case, side=side, delay_ms=args.delay, blocked_browser=len(denied))
+                    if side == 'nice':
+                        result['image_concurrency'] = args.image_concurrency
                     incomplete |= 'complete_ms' not in result
                     with (base / 'measurements.jsonl').open('a', encoding='utf-8') as out:
                         out.write(json.dumps(result, ensure_ascii=False) + '\n')

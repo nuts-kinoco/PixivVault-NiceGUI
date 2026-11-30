@@ -147,12 +147,18 @@ def test_request_safety_survives_two_profile_replacements(tmp_path, monkeypatch,
                 await save_settings(cookie=cookie)
             second = getattr(app.state, _APP_KEY)
             assert second is not first and first.closed and second.live_client is not None
+            assert {'auto_following_sync', 'display_image_concurrency'} <= second.preference_consumers()
+            second.preferences.set_setting('display_image_concurrency', '10')
+            second.apply_preferences()
             await binding.startup_auth_task
             first_activation_sends = len(wire.requests)
 
             await save_settings(folder=folder)
             third = getattr(app.state, _APP_KEY)
             assert third is not second and second.closed and third.managed_downloads is not None
+            assert third.preferences.get_setting('display_image_concurrency') == '10'
+            assert third._display_image_concurrency.limit == 10
+            assert third.live_client._transport.cdn.concurrency.limit == 10
             assert binding.store.snapshot().cookie_file == cookie
             assert binding.store.snapshot().save_parent == folder
             await binding.startup_auth_task
@@ -316,7 +322,6 @@ def test_first_settings_apply_inside_same_application(tmp_path, monkeypatch, ord
 
 def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path, monkeypatch):
     from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
-    from pixivvault_nicegui.remote_media import RemoteBookmarkImages
     from test_bookmark_native_startup_20261130 import PNG
 
     register = bootstrap.register_pages
@@ -339,7 +344,7 @@ def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path
             return normal_response(method, url, headers, data)
         with sent_lock:
             sent.append(urlsplit(url).path)
-            if len(sent) == 8:
+            if len(sent) == 10:
                 batch_started.set()
         assert release.wait(15), 'test did not release the image batch'
         return 200, 'image/png', PNG
@@ -356,6 +361,8 @@ def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path
         monkeypatch.setattr(app, '_state', State.STARTED)
         await save_settings(cookie=cookie)
         old = getattr(app.state, _APP_KEY)
+        old.preferences.set_setting('display_image_concurrency', '10')
+        old.apply_preferences()
         binding = old.native_profile
         await binding.startup_auth_task
         display = old.live_client._transport.cdn
@@ -365,7 +372,7 @@ def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path
                            f'https://i.pximg.net/thumbnail/{wid}.png', '', 1, 0, 0)
             for wid in range(1, 13)
         )
-        pin = old.images.acquire_catalog(RemoteBookmarkImages(old.live_client, records))
+        pin = old.acquire_ranking_images(records)
         owner = object()
         activation = binding.apply_profile_settings.__self__
         settings_for, replace, close = activation._settings_for, activation._replace, prefetch.close
@@ -403,9 +410,11 @@ def test_profile_replacement_drains_old_thumbnail_workers_and_cdn_batch(tmp_path
         new = getattr(app.state, _APP_KEY)
         assert new is not old and old.closed
         assert new.managed_downloads is not None
+        assert new._display_image_concurrency.limit == 10
+        assert new.live_client._transport.cdn.concurrency.limit == 10
         assert not prefetch.workers and not prefetch.lists
         assert display.batch is None
-        assert set(sent) == {f'/thumbnail/{wid}.png' for wid in range(1, 9)}
+        assert set(sent) == {f'/thumbnail/{wid}.png' for wid in range(1, 11)}
         await binding.startup_auth_task
 
     monkeypatch.setattr(ui, 'run', lambda **_: asyncio.run(exercise()))

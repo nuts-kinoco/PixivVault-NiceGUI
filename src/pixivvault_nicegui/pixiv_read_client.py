@@ -2003,6 +2003,13 @@ class LivePixivReadClient:
         return data
 
 
+    def set_display_image_concurrency(self, limit: int) -> None:
+        from .managed_network_stop_cdn_batch import ParallelCdnRequests
+
+        cdn = getattr(self._transport, 'cdn', None)
+        if isinstance(cdn, ParallelCdnRequests):
+            cdn.concurrency.resize(limit)
+
     def get_display_image_bytes(self, url: str) -> bytes:
         """Read display media with the shared parallel STOP boundary when bound."""
         self._ensure_open()
@@ -2027,6 +2034,7 @@ class PublicImageReadClient:
     _retry_policy=LivePixivReadClient._retry_policy
     _get_once=LivePixivReadClient._get_once
     get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
+    set_display_image_concurrency=LivePixivReadClient.set_display_image_concurrency
     get_image_bytes=LivePixivReadClient.get_image_bytes
     def _get(self,kind,url,*,deadline,display_cdn=False):
         if kind!='image':raise DestinationRejected()
