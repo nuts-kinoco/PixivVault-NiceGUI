@@ -18,7 +18,8 @@ def vault_unlock_error_message(code):
         return '以前に設定したパスワードを入力してください。'
     if code == 'premium-material-stale':
         return '上のトグルを ON にしてパスワードを入力してください。'
-    if code in VAULT_INTEGRITY_ERRORS or code in ('premium-recovery-failed', 'premium-restore-unconfirmed'):
+    if code in VAULT_INTEGRITY_ERRORS or code in (
+            'premium-recovery-failed', 'premium-restore-unconfirmed', 'vault-permission-denied', 'vault-io-error'):
         return BORROW_STATE_ERROR
     if code in ('unlock-failed','premium-password-rejected'):
         return 'パスワードが一致しません。入力を確認して、もう一度試してください。'

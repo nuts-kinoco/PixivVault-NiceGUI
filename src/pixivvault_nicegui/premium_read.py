@@ -56,7 +56,7 @@ def unavailable_message(code, *, reason=None):
         'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
         'pixiv-network-stopped':'通信の停止状態を確認しました。取得の状態を確認してください。自動で再送しません。',
-        'pixiv-outcome-uncertain':'借用アカウントを利用できませんでした。',
+        'pixiv-outcome-uncertain':'前回の通信結果を確認できないため、借用を止めました。',
     }.get(code)
 
 def borrowed_ready(vault):

@@ -69,8 +69,7 @@ class PremiumAuthorization:
             self._enabled=self._remembered=True
             self._load_material()
             try:
-                if not self.restore_vault() and self.vault.status()['initialized']:
-                    self._enabled=False
+                self.restore_vault()
             except VaultError as error:
                 if error.code!='unlock-failed':raise
                 self._material=None
