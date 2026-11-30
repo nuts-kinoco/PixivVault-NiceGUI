@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-30 10:22",
+  "updated": "2026-11-30 17:37",
   "phases": [
     {
       "id": "P0",
@@ -726,8 +726,18 @@
       "stage": 4,
       "stage_name": "局所成立",
       "checker": "全体テスト 6,211 件成功、Claude の独立レビュー受入（high 0・medium 0）",
-      "real_app": "a360e3be は実機未起動（ブクマ追加・解除の実機確認は 3c0fb343 の版）",
+      "real_app": "ブクマ追加・解除と画像の読込表示は 22014252 で実機確認済み。a360e3be の版を含む",
       "evidence": "a360e3be。S:/Work/_tmp/PV/sup/merge/RESULT2.md、REPORT_20261130_0800.md。速度は偽通信の値で実回線は未測定"
+    },
+    {
+      "phase": "P8",
+      "id": "U1130B",
+      "title": "借用経路での閲覧（段1）・表示画像の取得上限の一本化・借用0.3秒間隔・保管庫の未確認からの回復",
+      "stage": 4,
+      "stage_name": "局所成立",
+      "checker": "全体テスト 6,270 件成功、Claude の独立レビュー受入（high 0）",
+      "real_app": "5265621b は実機未確認",
+      "evidence": "5265621b。S:/Work/_tmp/PV/sup/merge1130/RESULT2.md、docs/known_issues_20261130.md"
     }
   ],
   "decisions": [
@@ -891,12 +901,12 @@
     "errors": 0,
     "seconds": 653.13
   },
-  "head": "ed2daf6b 進捗: 11-30 の改善の統合を記録する",
+  "head": "e194c762 進捗: 借用経路と保管庫の回復の統合を記録する",
   "worktrees": [
     {
       "path": "work",
       "branch": "pv-dev-baseline",
-      "head": "ed2daf6"
+      "head": "e194c76"
     },
     {
       "path": "cos-fixed-8450991a-20261127",
@@ -907,6 +917,21 @@
       "path": "wt",
       "branch": "bookmark-20261130",
       "head": "c3de36a"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "2201425"
+    },
+    {
+      "path": "wt",
+      "branch": "borrowfix-20261130",
+      "head": "7467723"
+    },
+    {
+      "path": "wt",
+      "branch": "borrowroute-20261130",
+      "head": "375cc73"
     },
     {
       "path": "wt",
@@ -926,7 +951,7 @@
     {
       "path": "wt",
       "branch": "",
-      "head": "ed2daf6"
+      "head": "e194c76"
     },
     {
       "path": "wt",
@@ -942,6 +967,11 @@
       "path": "wt",
       "branch": "parity678-20261128",
       "head": "4307b34"
+    },
+    {
+      "path": "wt",
+      "branch": "",
+      "head": "2201425"
     },
     {
       "path": "wt",
@@ -962,6 +992,11 @@
       "path": "wt",
       "branch": "sharedget-20261128",
       "head": "26d3c97"
+    },
+    {
+      "path": "wt",
+      "branch": "vaultfix-20261130",
+      "head": "978f54f"
     },
     {
       "path": "wt",
