@@ -64,6 +64,48 @@ async def test_author_search_keeps_representative_and_detail_contains_all_pages(
 
 
 @pytest.mark.asyncio
+async def test_one_capacity_action_measures_both_sources(library, monkeypatch):
+    from types import SimpleNamespace
+    from pixivvault_nicegui import managed_capacity
+
+    view, services, client = library
+    targets = tuple(author.author_id for author in view.state.visible_authors)
+    author_id = targets[0]
+    active = object()
+    calls = []
+
+    def managed(owner, ids):
+        calls.append(('managed', ids))
+        return {author_id: 100}, (), active
+
+    def legacy(ids):
+        calls.append(('legacy', ids))
+        return {author_id: 200}
+
+    cache = SimpleNamespace(commit_batch=lambda values, _revisions, *, decide: values if decide() else {})
+    monkeypatch.setattr(managed_capacity, 'measure_managed_capacities', managed)
+    monkeypatch.setattr(services, 'managed_downloads',
+                        SimpleNamespace(_generations=SimpleNamespace(entries=lambda: active), close=lambda: None))
+    monkeypatch.setattr(services, 'legacy_capacity',
+                        SimpleNamespace(cached=lambda _aid: (0, None), measure=legacy, cache=cache,
+                                        close=lambda: None))
+    restores = []
+    monkeypatch.setattr(view, '_schedule_legacy_capacity_restore', lambda: restores.append(True))
+    with client:
+        view._sync_panels()
+        actions = [element for element in view.authors_panel.descendants()
+                   if isinstance(element, ui.button) and '再計測' in element.text]
+        assert actions == [view.capacity_button]
+        assert view.capacity_button.enabled
+        await view.measure_capacity()
+        assert calls == [('managed', targets), ('legacy', targets)]
+        assert '管理保存 1作者' in view.capacity_status.text
+        assert '作者保存先 1作者' in view.legacy_capacity_status.text
+        assert view.state.snapshot.author_capacities[author_id] == 200
+        assert view.capacity_button.enabled and restores == [True]
+
+
+@pytest.mark.asyncio
 async def test_search_does_not_reset_closed_viewer_but_invalidates_open_request(library):
     view, _, _ = library
     initial_zoom = view.viewer.root.props['data-zoom-generation']
@@ -119,7 +161,7 @@ async def test_quick_auto_capacity_keeps_start_notice_out_of_ui_updates(library,
     view._legacy_restore_needed = False
     updates = []
     status = view.legacy_auto_capacity_status
-    button = view.legacy_capacity_button
+    button = view.capacity_button
     view._sync_panels()
     assert button.enabled
 
@@ -169,16 +211,16 @@ async def test_slow_auto_capacity_shows_progress_and_cleans_up(library, monkeypa
     try:
         async with asyncio.timeout(1):
             await entered.wait()
-            assert not view.legacy_capacity_button.enabled
+            assert not view.capacity_button.enabled
             assert view.legacy_auto_capacity_status.text == ''
-            await view.measure_legacy_capacity()
+            await view.measure_capacity()
             while not view.legacy_auto_capacity_status.text:
                 await asyncio.sleep(.01)
-        assert not view.legacy_capacity_button.enabled
+        assert not view.capacity_button.enabled
     finally:
         release.set()
         await task
-    assert view.legacy_capacity_button.enabled
+    assert view.capacity_button.enabled
     assert view.legacy_auto_capacity_status.text == ''
 
 

@@ -212,9 +212,8 @@ class LibraryView(ViewerController):
                 with ui.row().classes("pv-library-summary w-full"):
                     self.filter_toggle = ui.button("絞り込み ›").classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-filter-toggle")
-                    self.capacity_button = ui.button("管理保存容量を再計測", on_click=self.measure_capacity).classes('pv-hit28').props("flat dense data-testid=library-capacity-measure")
+                    self.capacity_button = ui.button("容量を再計測", on_click=self.measure_capacity).classes('pv-hit28').props("flat dense data-testid=library-capacity-measure")
                     self.capacity_status = ui.label("").props("role=status data-testid=library-capacity-status")
-                    self.legacy_capacity_button = ui.button('作者保存先の容量を再計測',on_click=self.measure_legacy_capacity).classes('pv-hit28').props('flat dense data-testid=library-legacy-capacity-measure')
                     self.legacy_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-status')
                     self.legacy_auto_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-auto-status')
                     ui.space()
@@ -368,10 +367,11 @@ class LibraryView(ViewerController):
         selected = self.state.selected_author_id is not None
         self.root.props["data-library-generation"] = str(self.state.generation)
         downloaded = self.subview == "downloaded"
-        self.capacity_button.set_enabled(downloaded and not selected and self.active and not self.closed and not self.load_error and not self._capacity_busy and self.services.managed_downloads is not None)
-        self.legacy_capacity_button.set_enabled(
+        self.capacity_button.set_enabled(
             downloaded and not selected and self.active and not self.closed and not self.load_error
-            and not self._legacy_capacity_busy and getattr(self.services, 'legacy_capacity', None) is not None)
+            and not self._capacity_busy and not self._legacy_capacity_busy
+            and (self.services.managed_downloads is not None
+                 or getattr(self.services, 'legacy_capacity', None) is not None))
         self.authors_panel.set_visibility(downloaded and not selected and not self.load_error)
         self.pages_panel.set_visibility(downloaded and selected and not self.load_error)
         enabled = (bool(getattr(self.services, 'legacy_zip_export_available', False))
@@ -393,8 +393,7 @@ class LibraryView(ViewerController):
         self.scope_library.set_visibility(downloaded)
         self.scope_pixiv.set_visibility(downloaded)
         self.scope_pixiv.set_enabled(ready)
-        self.pixiv_submit.set_visibility(bool(self.navigation_view == "downloaded" and downloaded and self.search_scope == "pixiv"))
-        self.pixiv_submit.set_enabled(ready and not self.pixiv_loading)
+        self._sync_pixiv_submit(ready)
         self.scope_pending.set_visibility(downloaded and not ready)
         self.scope_library.props(f"aria-pressed={'true' if self.search_scope == 'library' else 'false'}")
         self.scope_pixiv.props(f"aria-pressed={'true' if self.search_scope == 'pixiv' else 'false'}")
@@ -577,7 +576,7 @@ class LibraryView(ViewerController):
         if not targets:return
         from nicegui import background_tasks
         self._legacy_capacity_busy=True
-        self.legacy_capacity_button.disable()
+        self.capacity_button.disable()
         self._legacy_auto_task=background_tasks.create(self._measure_unmeasured_capacity(
             service,state,state.generation,self._capacity_epoch,targets,self._legacy_auto_attempted))
 
@@ -644,17 +643,39 @@ class LibraryView(ViewerController):
                 # cancelled worker was draining. Never overlap disk measurements.
                 self._schedule_legacy_capacity_restore()
 
-    async def measure_legacy_capacity(self):
-        service=getattr(self.services,'legacy_capacity',None)
-        if (service is None or self.closed or not self.active or self.subview!='downloaded'
-                or self.state.selected_author_id is not None or self.load_error or self._legacy_capacity_busy):return
-        targets=tuple(a.author_id for a in self.state.visible_authors[:50])
+    async def measure_capacity(self):
+        owner = self.services.managed_downloads
+        legacy = getattr(self.services, 'legacy_capacity', None)
+        state = self.state
+        generation, epoch = state.generation, self._capacity_epoch
+        if (not self._legacy_current(state, generation, epoch) or self.load_error
+                or self._capacity_busy or self._legacy_capacity_busy
+                or (owner is None and legacy is None)):
+            return
+        targets = tuple(author.author_id for author in state.visible_authors[:50])
         if not targets:
-            self.legacy_capacity_status.set_text('表示中の作者がいません。');return
+            self.capacity_status.set_text('表示中の作者がいません。')
+            self.legacy_capacity_status.set_text('')
+            return
+        self._capacity_busy = True
+        self.capacity_button.disable()
+        try:
+            if owner is not None:
+                await self._measure_managed_capacity(owner, targets, state, generation, epoch)
+            if (legacy is not None and not self.load_error
+                    and getattr(self.services, 'legacy_capacity', None) is legacy
+                    and self._legacy_current(state, generation, epoch)):
+                await self._measure_legacy_capacity(legacy, targets, state, generation, epoch)
+        finally:
+            self._capacity_busy = False
+            if not self.closed:
+                self._sync_panels()
+                self._schedule_legacy_capacity_restore()
+
+    async def _measure_legacy_capacity(self, service, targets, state, generation, epoch):
         from ..legacy_capacity import MeasurementLease
-        state=self.state;generation=state.generation;epoch=self._capacity_epoch
-        lease=MeasurementLease();self._legacy_lease=lease;self._legacy_capacity_busy=True
-        self.legacy_capacity_button.disable();self.legacy_capacity_status.set_text('作者保存先の容量を再計測しています…')
+        lease = self._legacy_lease = MeasurementLease()
+        self.legacy_capacity_status.set_text('作者保存先の容量を再計測しています…')
         try:
             revisions=await asyncio.to_thread(lambda:{aid:service.cached(aid)[0] for aid in targets})
             values=await asyncio.to_thread(service.measure,targets)
@@ -664,24 +685,13 @@ class LibraryView(ViewerController):
             self._apply_legacy_capacities(state,committed)
             self.legacy_capacity_status.set_text(f'作者保存先 {len(committed)}作者を再計測。未計測 {len(targets)-len(committed)}作者。')
         except Exception:
-            if self._legacy_current(state,generation,epoch):self.legacy_capacity_status.set_text('容量を確認できません。以前の値を保持します。')
+            if self._legacy_current(state, generation, epoch):
+                self.legacy_capacity_status.set_text('作者保存先の容量を確認できません。以前の値を保持します。')
         finally:
-            if self._legacy_lease is lease:self._legacy_lease=None
-            self._legacy_capacity_busy=False
-            if not self.closed:
-                self._sync_panels()
-                self._schedule_legacy_capacity_restore()
+            if self._legacy_lease is lease:
+                self._legacy_lease = None
 
-    async def measure_capacity(self):
-        owner=self.services.managed_downloads
-        if (owner is None or self.closed or not self.active or self.subview != 'downloaded'
-                or self.state.selected_author_id is not None or self.load_error or self._capacity_busy):
-            return
-        targets=tuple(author.author_id for author in self.state.visible_authors[:50])
-        if not targets:
-            self.capacity_status.set_text('表示中の作者がいません。');return
-        state=self.state;generation=state.generation;epoch=self._capacity_epoch
-        self._capacity_busy=True;self.capacity_button.disable()
+    async def _measure_managed_capacity(self, owner, targets, state, generation, epoch):
         self.capacity_status.set_text('管理保存作品を再計測しています…')
         try:
             from ..managed_capacity import measure_managed_capacities
@@ -700,11 +710,6 @@ class LibraryView(ViewerController):
                     and state.generation==generation and epoch==self._capacity_epoch):
                 self.capacity_status.set_text('管理保存の容量を確認できません。以前の表示を保持します。')
             elif not self.closed:self.capacity_status.set_text('')
-        finally:
-            self._capacity_busy=False
-            if not self.closed:
-                self._sync_panels()
-                self._schedule_legacy_capacity_restore()
 
     def _projected_library_snapshot(self):
         if self.navigation_view == 'bookmarks' and self._rendered_source is not None:
@@ -1489,6 +1494,7 @@ class LibraryView(ViewerController):
                 else:
                     self._pixiv_epoch += 1
                     self._pixiv_records = self._pixiv_works = ()
+                    self._requested_pixiv_query = None
                     self.pixiv_error = self.pixiv_loading = False
                     self.pixiv_query = None
                     self.reload(preserve=True)
@@ -1525,6 +1531,7 @@ class LibraryView(ViewerController):
         self._pixiv_epoch += 1
         self._pixiv_works = ()
         self._pixiv_records = ()
+        self._requested_pixiv_query = None
         self.pixiv_query = None
         self.pixiv_error = False
         self.pixiv_loading = False
@@ -1537,6 +1544,14 @@ class LibraryView(ViewerController):
         catalog = self.services.images.library
         pages = getattr(catalog, 'source_pages', {}) if catalog is not None else {}
         return {work_id for work_id, visible in pages.items() if not visible}
+
+    def _sync_pixiv_submit(self, ready):
+        query = self.state.query.strip()
+        self.pixiv_submit.set_visibility(
+            ready and self.active and not self.load_error and not self._remote_retired
+            and self.navigation_view == 'downloaded' and self.subview == 'downloaded'
+            and self.search_scope == 'pixiv' and not self.pixiv_loading and not self.pixiv_error
+            and bool(query) and query != self._requested_pixiv_query)
 
     def refresh_search_scope(self):
         from ..premium_read import borrowed_ready
@@ -1556,6 +1571,7 @@ class LibraryView(ViewerController):
             self._retire_remote_images()
         if self._remote_retired and self.search_scope == 'pixiv' and not self._viewer_state.viewer_open:
             self.set_search_scope('library')
+        self._sync_pixiv_submit(ready)
 
     def _retire_remote_images(self):
         if self._remote_retired:
@@ -1590,6 +1606,7 @@ class LibraryView(ViewerController):
         self._pixiv_records = ()
         query = self.state.query.strip()
         self._requested_pixiv_query = query
+        self.pixiv_submit.set_visibility(False)
         self.pixiv_loading = bool(query)
         self.reload(preserve=True)
         if not query:
