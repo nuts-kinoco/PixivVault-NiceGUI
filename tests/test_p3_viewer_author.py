@@ -382,9 +382,11 @@ async def test_author_missing_preview_render_and_unadopted_pin_cleanup():
             await overlay.retry_load()
             assert overlay.gallery.cards['102'].data['src'] is None
             assert len(overlay.gallery.cards) == 50 and overlay.gallery._viewer_active
-            assert overlay.gallery.cards['102'].data['menu'] == []
+            assert [entry['key'] for entry in overlay.gallery.cards['102'].data['menu']] == [
+                'bookmark', 'queue', 'hide', 'boost', 'hide-author', 'follow', 'pixiv']
             overlay.gallery.open('102')
-            assert not overlay.gallery.state.viewer_open
+            assert overlay.gallery.state.selected_id == '102'
+            assert overlay.gallery.state.viewer_open
             overlay.close()
             assert all(pin.closed for pin in svc.pins)
     finally:

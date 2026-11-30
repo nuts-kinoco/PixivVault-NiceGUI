@@ -198,7 +198,7 @@ class GalleryView(ViewerController):
                 card.data = data
             cards[work_id] = card
         self.cards, self._card_artworks = cards, artworks
-        self.grid.publish([card.data for card in cards.values()], action_fields=('src', 'author_id', 'menu', 'actions'))
+        self.grid.publish([card.data for card in cards.values()], action_fields=('src', 'author_id', 'menu', 'actions', 'open_without_image'))
         self.empty.set_visibility(not cards)
         self.more_cell.set_visibility(self.state.has_more)
         self.counter.set_text(f"{self.state.shown_count} / {self.state.total_count} 件表示")

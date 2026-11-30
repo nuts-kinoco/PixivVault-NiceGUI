@@ -196,6 +196,7 @@ async def test_author_card_save_reports_result_after_acceptance(saved):
 @pytest.mark.asyncio
 async def test_author_placeholder_has_bookmark_and_save_actions():
     from nicegui import Client, ui
+    from pixivvault_nicegui.viewer_metadata import AuthorWork
 
     saved = []
 
@@ -218,12 +219,20 @@ async def test_author_placeholder_has_bookmark_and_save_actions():
             browser = AuthorBrowseView(services, services.live_client)
             record = RemoteBookmark(WORK, 'illustration', 'show', 'Sample', AUTHOR, 'Artist',
                                     (), '', '', 1, 0, 0)
-            browser.cache[AUTHOR] = (record,)
+            unavailable = AuthorWork('800004', 'illustration', 'show', 'Unavailable', AUTHOR,
+                                     'Artist', (), '', '', 1, 0, 0, unavailable=True)
+            browser.cache[AUTHOR] = (record, unavailable)
             await browser.show(AUTHOR, 'Artist')
             card = browser.gallery.cards[WORK].data
             assert card['src'] is None
             assert [item['key'] for item in card['actions']] == ['quick-bookmark', 'save']
             assert [item['icon'] for item in card['actions']] == ['favorite_border', 'download']
+            browser.gallery.open(unavailable.work_id)
+            assert not browser.gallery.state.viewer_open
+            assert not browser.gallery.cards[unavailable.work_id].data['open_without_image']
+            browser.gallery.open(WORK)
+            assert browser.gallery.state.selected_id == WORK
+            assert browser.gallery._viewer_work_ids() == (WORK,)
             await browser.gallery.dispatch_card_event(dict(epoch=browser.gallery.grid.render_epoch,
                                                            action='save', work_id=WORK))
             assert saved == [WORK]

@@ -1,4 +1,5 @@
 """Explicit viewer reads via the existing identity-bound GET client."""
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
 
@@ -53,6 +54,11 @@ def read_details(reader, work_id, author_id):
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class AuthorWork(RemoteBookmark):
+    unavailable: bool = False
+
+
 def read_author(reader, author_id, *, on_batch=None):
     """Keep source order and missing-preview cards; never invent remote URLs."""
     aid = positive_id(author_id)
@@ -91,9 +97,9 @@ def read_author(reader, author_id, *, on_batch=None):
                 thumb = thumbnail_url(thumb)
             if unavailable:
                 title, tags, thumb = '非公開または削除済みの作品', [], ''
-            records.append(RemoteBookmark(wid, 'illustration', 'show', title, aid, name,
+            records.append(AuthorWork(wid, 'illustration', 'show', title, aid, name,
                 tuple(tags), thumb, created, count, kind, restriction,
-                page_count_known=not unavailable and 'page_count' in row))
+                page_count_known=not unavailable and 'page_count' in row, unavailable=unavailable))
             seen.add(wid)
         if notify and len(records) != start:
             if reader.require_identity() != account:

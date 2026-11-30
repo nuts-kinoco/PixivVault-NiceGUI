@@ -48,6 +48,14 @@ class _Gallery(GalleryView):
     def _card_quick_actions(self, art):
         return self.owner._quick_card_actions(art)
 
+    def _card_data(self, art, rank):
+        data = super()._card_data(art, rank)
+        data['open_without_image'] = art.work_id not in self.owner.unavailable_works
+        return data
+
+    def _viewer_work_ids(self):
+        return tuple(wid for wid in super()._viewer_work_ids() if wid not in self.owner.unavailable_works)
+
     def _card_source(self, art):
         if art.work_id in self.owner.missing_previews:
             return None
@@ -59,7 +67,7 @@ class _Gallery(GalleryView):
         self.owner.open_request += 1
         request = self.owner.open_request
         provider = self.services.images
-        if not provider.can_open(work_id):
+        if work_id in self.owner.unavailable_works or not provider.can_open(work_id):
             self.owner.status.set_text('この作品の画像を表示できません。')
             return
         if not self._uses_stage2(work_id) and provider.needs_metadata(work_id):
@@ -91,6 +99,7 @@ class AuthorBrowseView:
         self.cache, self.pending = {}, {}
         self._rendered_author_id = self._rendered_records = None
         self.missing_previews = set()
+        self.unavailable_works = set()
         self.author_download = None
         self._card_actions = CardActions(services, self._say_action, lambda: self.visible and not self.closed)
         with ui.column().classes('pv-viewer pv-viewer-overlay hidden').props(
@@ -212,6 +221,7 @@ class AuthorBrowseView:
                 candidate.append_author_records(records[len(early_prefix):])
             self.proxy.images = candidate
             self.missing_previews = {r.work_id for r in records if not r.thumbnail}
+            self.unavailable_works = {r.work_id for r in records if getattr(r, 'unavailable', False)}
             state = GalleryState(tuple(r.as_artwork() for r in records), page_size=self.gallery.state.page_size)
             state.set_card_size(self.gallery.state.card_size)
             self.gallery.state.close()
