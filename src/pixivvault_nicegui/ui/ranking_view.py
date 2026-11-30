@@ -8,8 +8,9 @@ from .manual_toolbar import manual_toolbar
 from nicegui import ui
 
 from .management_dialog import focus_after_dialog, managed_dialog
-from ..ranking_source import RankingQuery, RankingUnavailable, MODES, CONTENTS, SORTS, merge_pages, sorted_items
-from ..premium_read import BorrowedReadUnavailable
+from ..ranking_source import (RankingQuery, RankingUnavailable,
+                              MODES, CONTENTS, SORTS, merge_pages, sorted_items)
+from ..premium_read import BorrowedReadUnavailable, VaultError
 from .artwork_page import PageLabel
 from .gallery import GalleryView
 from .ranking_card_menus import RankingCardMenus
@@ -352,8 +353,14 @@ class RankingView(RankingCardMenus):
         rebuild_preferences = refresh_preferences or not self._preferred_built
         published = False
         old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
+
+        def check_current():
+            if self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False):
+                raise VaultError('stale-page')
+
         try:
             candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
+                read_checkpoint=check_current,
                 **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
                 **({'borrow_only':True} if borrow_only else {}))
             if self.closed or not self.active or epoch!=self.epoch:return

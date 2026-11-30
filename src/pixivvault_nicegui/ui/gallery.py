@@ -11,6 +11,7 @@ from ..models import Artwork
 from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
 from ..state import GalleryState
+from ..viewer_metadata import author_browse_available
 from .grid_layout import MAX_COLUMNS
 from .card_context_menu import MenuEntry
 from .card_grid import CardGrid, MoreCell
@@ -76,7 +77,7 @@ class GalleryView(ViewerController):
         state = self.state
         return f'gallery-ctx-{art.work_id}', (
             MenuEntry('author', '作者ページを開く', on_click=lambda: self.open_card_author(art, state),
-                      enabled=bool(art.author_id and self._viewer_reader() is not None),
+                      enabled=author_browse_available(self.services, self._viewer_reader(), art.author_id),
                       testid='gallery-author-open'),
         )
 

@@ -7,7 +7,7 @@ import asyncio
 from ..image_events import source_matches
 from ..services import ApplicationServices
 from ..state import GalleryState
-from ..viewer_metadata import viewer_borrow_enabled
+from ..viewer_metadata import author_browse_available, viewer_borrow_enabled
 from .artwork_viewer import ArtworkViewer
 from .global_shortcuts import install_global_shortcuts
 
@@ -168,8 +168,8 @@ class ViewerController:
         self.viewer.set_metadata(art, state.selected_page)
         self._sync_work_navigation()
         self._set_page_saved(None)
-        from ..viewer_metadata import pixiv_url
-        self.viewer.author_button.set_enabled(self._viewer_reader() is not None and pixiv_url(art.author_id,author=True) is not None)
+        self.viewer.author_button.set_enabled(
+            author_browse_available(self.services, self._viewer_reader(), art.author_id))
         self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
                                        folder_ok=False)
         page_no = state.selected_page
@@ -822,7 +822,9 @@ class ViewerController:
 
     async def _open_author_art(self,art):
         reader=self._viewer_reader()
-        if art is None or not art.author_id or reader is None or not self._viewer_active or self._viewer_state.closed:return
+        if (art is None or not self._viewer_active or self._viewer_state.closed
+                or not author_browse_available(self.services, reader, art.author_id)):
+            return
         if self._author_browser is not None and self._author_browser.reader is not reader:
             self._author_browser.close();self._author_browser=None
         if self._author_browser is None:

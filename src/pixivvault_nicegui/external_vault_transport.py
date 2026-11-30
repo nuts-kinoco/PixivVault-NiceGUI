@@ -31,8 +31,9 @@ SEARCH='https://app-api.pixiv.net/v1/search/illust'
 RANKING='https://app-api.pixiv.net/v1/illust/ranking'
 DETAIL='https://app-api.pixiv.net/v1/illust/detail'
 UGOIRA_METADATA='https://app-api.pixiv.net/v1/ugoira/metadata'
-APP_READ_ROUTES=(SEARCH,RANKING,DETAIL,UGOIRA_METADATA)
-_VIEWER_APP_ROUTES=(DETAIL,UGOIRA_METADATA)
+USER_ILLUSTS='https://app-api.pixiv.net/v1/user/illusts'
+APP_READ_ROUTES=(SEARCH,RANKING,DETAIL,UGOIRA_METADATA,USER_ILLUSTS)
+_VIEWER_APP_ROUTES=(DETAIL,UGOIRA_METADATA,RANKING,USER_ILLUSTS)
 _PUBLIC_ILLUST='https://www.pixiv.net/ajax/illust/'
 _PUBLIC_ILLUST_ROUTE=re.compile(re.escape(_PUBLIC_ILLUST)+r'[1-9][0-9]{0,19}(?:/pages)?\Z')
 
@@ -98,6 +99,17 @@ def ranking_params(*,mode='day',date=None,offset=0):
         params['date']=parsed.strftime('%Y-%m-%d')
     if offset:params['offset']=offset
     return params
+
+def user_illusts_params(user_id, *, offset=0):
+    from .bookmark_remote_adapter import positive_id
+    aid = positive_id(user_id)
+    if aid is None or type(offset) is not int or not 0 <= offset <= 30000:
+        raise VaultError('invalid-author')
+    params = {'user_id': aid, 'type': 'illust', 'filter': 'for_ios'}
+    if offset:
+        params['offset'] = offset
+    return params
+
 
 def app_next_offset(value, route, params, *, after):
     """Read only the next offset. Never send the URL supplied by the server."""
@@ -746,6 +758,9 @@ class ShaftTransport:
         return self._app_read(SEARCH,access_token,params)
     def ranking(self,access_token,*,mode='day',date=None,offset=0):
         return self._app_read(RANKING,access_token,ranking_params(mode=mode,date=date,offset=offset))
+    def user_illusts(self, access_token, *, user_id, offset=0):
+        return self._app_read(USER_ILLUSTS, access_token, user_illusts_params(user_id, offset=offset))
+
     def illust_detail(self,access_token,*,illust_id):
         return self._app_read(DETAIL,access_token,{'illust_id':illust_id})
 

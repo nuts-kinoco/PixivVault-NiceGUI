@@ -6,7 +6,8 @@ identity is borrowed by its tag-search branch.
 from dataclasses import dataclass,field,replace
 from datetime import datetime
 import time
-from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS
+from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS, read_deadline_scope
+from .request_policy import request_scope
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
 from .premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled, borrowed_search_order_label,
     borrow_failure, own_read_scope, own_search_note, require_borrow_ready)
@@ -212,7 +213,7 @@ class RankingSource:
             note += ' 本人のタグ検索では作品種別を絞り込めません。'
         return note
 
-    def fetch(self,query,page=1,*,previous=None,own_once=False,borrow_only=False):
+    def fetch(self,query,page=1,*,previous=None,own_once=False,borrow_only=False,read_checkpoint=None):
         if not isinstance(query,RankingQuery) or type(page) is not int or not 1<=page<=1000:raise ValueError('invalid ranking request')
         # Do not silently route novel tags to search_illusts; R-18 mode syntax
         # for the dedicated novel endpoint has not been observed.
@@ -248,12 +249,19 @@ class RankingSource:
                     epoch = self._borrow_epoch()
                     if previous is not None and previous.borrow_epoch != epoch:
                         raise VaultError('stale-page')
-                    result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
+                    def check_session():
+                        if not borrow_enabled(self.vault) or self._borrow_epoch() != epoch:
+                            raise VaultError('stale-page')
+
+                    with (read_deadline_scope(deadline),
+                          request_scope(checkpoint=read_checkpoint,before_send=check_session,allow_retry=False)):
+                        if read_checkpoint is not None:
+                            read_checkpoint()
+                        result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
                     self.require_current(result)
                     return result
                 except VaultError as error:
                     raise borrow_failure(self.vault,error,self.reader,self._own_note(query)) from None
-            from .request_policy import request_scope
             def check_own_route():
                 if route == 'own' and borrow_enabled(self.vault):
                     raise VaultError('stale-page')
@@ -331,6 +339,9 @@ class RankingSource:
         if page.route == 'borrowed':
             if not enabled or page.borrow_epoch != self._borrow_epoch():
                 raise VaultError('stale-page')
+            validate_session = getattr(self.vault,'require_current_page_session',None)
+            if page.page_session is not None and validate_session is not None:
+                validate_session(page.page_session)
         elif page.route == 'own' and enabled:
             raise VaultError('stale-page')
 
@@ -381,7 +392,7 @@ class RankingSource:
                            packet.get('_borrow_session'),'borrowed',next_offset)
 
 
-def borrowed_illustration(raw):
+def borrowed_illustration(raw, *, record_type=RemoteBookmark):
     """Normalize the optional parts of an App API illustration without inventing counts."""
     if type(raw) is not dict:
         return None
@@ -419,7 +430,7 @@ def borrowed_illustration(raw):
     kind = {'illust':0,'manga':1,'ugoira':2}.get(kind) if type(kind) is str else None
     restriction = number(raw.get('x_restrict'))
     ai = number(raw.get('illust_ai_type'))
-    record = RemoteBookmark(wid, 'illustration', 'show', text(raw.get('title')), aid,
+    record = record_type(wid, 'illustration', 'show', text(raw.get('title')), aid,
         text(user.get('name')), tags, thumb, text(raw.get('create_date')),
         count if count_known else 1, kind, restriction if restriction in (0, 1, 2) else None,
         page_count_known=count_known, bookmark_count=number(raw.get('total_bookmarks')))

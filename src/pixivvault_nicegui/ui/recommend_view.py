@@ -551,8 +551,9 @@ class RecommendView:
         await self._show_author_page(work.author_id,work.author_name)
 
     async def _show_author_page(self,author_id,author_name):
+        from ..viewer_metadata import author_browse_available
         reader=self._recommend_viewer._viewer_reader()
-        if reader is None:
+        if not author_browse_available(self.services, reader, author_id):
             self.notice.set_text('作者ページには読取接続の設定が必要です。');return
         if self._author_browser is not None and self._author_browser.reader is not reader:
             self._author_browser.close();self._author_browser=None

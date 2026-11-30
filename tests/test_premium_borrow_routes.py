@@ -625,3 +625,79 @@ def test_undated_ranking_failure_never_uses_own(failure_code):
         RankingSource(own, ConfiguredPremium(failure_code)).fetch(RankingQuery())
     assert getattr(failure.value, 'code', None) == failure_code
     assert own.calls == []
+
+
+_AUTHOR_ROUTE = 'https://app-api.pixiv.net/v1/user/illusts'
+_AUTHOR_ACCESS = 'fixture-author-wire-access'
+
+
+def test_borrowed_author_get_is_pinned_and_uses_stop_gate(tmp_path):
+    from test_oauth_send_boundary import make_vault
+    v, request, scope = make_vault(tmp_path, [
+        wire.VaultResponse(200, dict(uid=1,
+            account=dict(access_token=_AUTHOR_ACCESS, user=dict(id=99)), expiresAt=4600000)),
+        wire.VaultResponse(200, {'illusts': [row()]}),
+        wire.VaultResponse(403, {}),
+    ])
+    try:
+        v.refresh(1)
+        page = v.user_illusts('7', with_page_session=True)
+        session = page['_borrow_session']
+        count = len(request.calls)
+        with pytest.raises(VaultError, match='stale-page'):
+            v.user_illusts('8', offset=3, page_session=session)
+        assert len(request.calls) == count
+        with pytest.raises(VaultError, match='pixiv-network-stopped'):
+            v.user_illusts('7', offset=3, page_session=session)
+        assert scope.gate.snapshot().blocked
+        assert len(request.calls) == count + 1
+        with pytest.raises(VaultError):
+            v.user_illusts('7', offset=3, page_session=session)
+        assert len(request.calls) == count + 1
+    finally:
+        v.close()
+
+
+def test_borrowed_author_wire_is_get_only_and_cookie_free():
+    seen = []
+
+    def request(method, url, **kwargs):
+        seen.append((method, url, kwargs['headers']))
+        return wire.VaultResponse(200, {'illusts': []})
+
+    t = transport(request)
+    t.user_illusts(_AUTHOR_ACCESS, user_id='7', offset=3)
+    (method, url, headers), = seen
+    assert method == 'GET' and url.split('?')[0] == _AUTHOR_ROUTE
+    assert parse_qs(urlsplit(url).query) == {
+        'user_id': ['7'], 'type': ['illust'], 'filter': ['for_ios'], 'offset': ['3']}
+    assert all(key.lower() != 'cookie' for key in headers)
+    assert headers['Authorization'] == 'Bearer ' + _AUTHOR_ACCESS
+    with pytest.raises(VaultError, match='pixiv-method-rejected'):
+        t._request('POST', _AUTHOR_ROUTE, {}, b'')
+    assert len(seen) == 1
+
+
+def test_cancelled_author_get_never_counts_as_a_borrowed_account_failure(tmp_path):
+    from test_oauth_send_boundary import make_vault
+    from pixivvault_nicegui.request_policy import request_scope
+
+    v, request, _ = make_vault(tmp_path, [
+        wire.VaultResponse(200, dict(uid=1,
+            account=dict(access_token=_AUTHOR_ACCESS, user=dict(id=99)), expiresAt=4600000)),
+        wire.VaultResponse(200, {'illusts': []}),
+    ])
+
+    def cancelled():
+        raise VaultError('stale-page')
+
+    try:
+        v.refresh(1)
+        count = len(request.calls)
+        with request_scope(before_send=cancelled):
+            with pytest.raises(VaultError, match='stale-page'):
+                v.user_illusts('7')
+        assert len(request.calls) == count
+        assert v._snapshot()[1]['slots']['1']['consecutive_failures'] == 0
+    finally:
+        v.close()

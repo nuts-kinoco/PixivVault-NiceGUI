@@ -3,7 +3,10 @@ import asyncio
 from nicegui import ui
 
 from .management_dialog import dismiss_focus_js, remember_focus
-from ..viewer_metadata import pixiv_url, read_author
+from ..viewer_metadata import BorrowedAuthorRead, pixiv_url, read_author
+from ..premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled,
+                            own_read_scope, unavailable_message)
+from ..request_policy import request_scope
 from ..state import GalleryState
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
@@ -61,9 +64,27 @@ class _Gallery(GalleryView):
             return None
         return super()._card_source(art)
 
+    def render_gallery(self):
+        super().render_gallery()
+        owner = getattr(self, 'owner', None)
+        if owner is not None and owner.has_borrowed_more:
+            self.more_button.set_visibility(True)
+
+    def more(self):
+        if not self.state.has_more and self.owner.has_borrowed_more:
+            asyncio.create_task(self.owner.load_more())
+        else:
+            super().more()
+
     def open(self, work_id, page_no=0):
         if self.owner.closed or not self.owner.visible or not self._viewer_active or self.state.closed:
             return
+        if self.owner._borrowed_read is not None:
+            try:
+                self.owner._borrowed_read.require_current(self.owner._borrowed_page)
+            except VaultError as error:
+                self.owner._show_failure(error, borrowed=True)
+                return
         self.owner.open_request += 1
         request = self.owner.open_request
         provider = self.services.images
@@ -98,6 +119,9 @@ class AuthorBrowseView:
         self.author_name = ''
         self.cache, self.pending = {}, {}
         self._rendered_author_id = self._rendered_records = None
+        self._borrowed_read = self._borrowed_page = None
+        self._more_epoch = None
+        self._retry_borrowed = False
         self.missing_previews = set()
         self.unavailable_works = set()
         self.author_download = None
@@ -113,11 +137,16 @@ class AuthorBrowseView:
                 close.on('click', self.hide, js_handler=dismiss_focus_js(self.root))
             self.status = ui.label().props('role=status data-testid=author-browse-status')
             self.retry = ui.button('再取得').props('flat data-testid=author-browse-retry')
-            self.retry.on('click', self._retry_clicked, js_handler=f"""() => {{
+            choice_event = f"""() => {{
                 const root = document.getElementById('{self.root.html_id}');
                 if (root) emit({{author: root.dataset.authorId,
                                  epoch: root.dataset.authorEpoch}});
-            }}""")
+            }}"""
+            self.retry.on('click', self._retry_clicked, js_handler=choice_event)
+            self.own_choice = ui.button('今回だけ自分の Cookie で開く').props(
+                'flat data-testid=author-browse-own')
+            self.own_choice.on('click', self._own_clicked, js_handler=choice_event)
+            self.own_choice.set_visibility(False)
             if getattr(services,'author_media',None) is not None:
                 from .author_media_view import AuthorMediaView
                 with ui.expansion('この作者の差分ダウンロード').classes('w-full shrink-0'):
@@ -130,19 +159,35 @@ class AuthorBrowseView:
             self.gallery.owner = self
         self.retry.set_visibility(False)
 
-    async def _records(self, author_id, on_batch):
+    async def _records(self, author_id, on_batch, *, vault, own_once):
+        loop = asyncio.get_running_loop()
+        options = {}
+        if callable(getattr(self.reader, 'get_user_work_batches', None)):
+            options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
+
+        def check():
+            if (getattr(self.services, 'external_vault', None) is not vault
+                    or not own_once and borrow_enabled(vault)):
+                raise VaultError('stale-page')
+
+        def load():
+            check()
+            with own_read_scope(vault, explicit=own_once), request_scope(before_send=check):
+                records = read_author(self.reader, author_id, **options)
+            check()
+            return records
+
+        if own_once:
+            return await asyncio.to_thread(load)
         if author_id in self.cache:
             return self.cache[author_id]
         task = self.pending.get(author_id)
         if task is None:
-            loop = asyncio.get_running_loop()
-            options = {}
-            if callable(getattr(self.reader, 'get_user_work_batches', None)):
-                options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
-            task = asyncio.create_task(asyncio.to_thread(read_author, self.reader, author_id, **options))
+            task = asyncio.create_task(asyncio.to_thread(load))
             self.pending[author_id] = task
         try:
             records = await asyncio.shield(task)
+            check()
             if not self.closed and self.pending.get(author_id) is task:
                 self.cache[author_id] = records
             return records
@@ -150,21 +195,43 @@ class AuthorBrowseView:
             if task.done() and self.pending.get(author_id) is task:
                 self.pending.pop(author_id)
 
-    async def show(self, author_id, name):
+    async def show(self, author_id, name, *, own_once=False, borrow_only=False, refresh=False):
         if (self.closed or getattr(self.services, 'closing', False)
                 or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
             return
-        cached = self.cache.get(author_id)
-        reuse = (author_id == self._rendered_author_id
-                 and cached is not None and cached is self._rendered_records
-                 and self.pin is not None and not self.pin.closed
-                 and self.proxy.images is self.pin and not self.gallery.state.closed)
+        vault = getattr(self.services, 'external_vault', None)
+        routing_error = None
+        try:
+            enabled = borrow_enabled(vault)
+        except VaultError as error:
+            enabled, routing_error = True, error
+        if borrow_only and not enabled:
+            routing_error = VaultError('premium-disabled')
+        borrowed = (enabled or borrow_only) and not own_once
+        read = self._borrowed_read
+        cached = None
+        if not own_once and routing_error is None:
+            if borrowed and read is not None and read.vault is vault and read.author_id == author_id:
+                try:
+                    read.require_current(self._borrowed_page)
+                except VaultError:
+                    pass
+                else:
+                    cached = self._rendered_records
+            elif not borrowed and read is None:
+                cached = self.cache.get(author_id)
+        reusable = (author_id == self._rendered_author_id
+                    and cached is not None and cached is self._rendered_records
+                    and self.pin is not None and not self.pin.closed
+                    and self.proxy.images is self.pin and not self.gallery.state.closed)
+        reuse = reusable and not refresh
+        retain = reusable and borrowed and refresh
         if not reuse or not self.visible:
             self.epoch += 1
         epoch = self.epoch
         self.author_id, self.author_name, self.visible = author_id, name, True
         self.follow_actions.bind(None, author_id, author_name=name,
-            is_current=lambda: self._usable(epoch))
+            confirm_unknown=enabled, is_current=lambda: self._usable(epoch))
         self.root.props['data-epoch']=str(self.epoch)
         if self.author_download is not None:
             self.author_download._changed()
@@ -175,6 +242,8 @@ class AuthorBrowseView:
         self.root.classes(remove='hidden')
         self.title.set_text(f'{name} ({author_id})')
         self.retry.set_visibility(False)
+        self.own_choice.set_visibility(False)
+        self.gallery.more_button.set_enabled(self._more_epoch != epoch)
         if reuse:
             # Keep the expanded/search state and the existing scroll/card DOM.
             # Reopening a hidden author still has a new author epoch.
@@ -182,10 +251,12 @@ class AuthorBrowseView:
             self.gallery.set_viewer_active(True)
             self.gallery.root.set_visibility(True)
             return
-        self._rendered_author_id = self._rendered_records = None
+        if not retain:
+            self._rendered_author_id = self._rendered_records = None
+            self._borrowed_read = self._borrowed_page = None
         self.status.set_text('作者の作品を取得しています…')
         self.gallery.set_viewer_active(False)
-        self.gallery.root.set_visibility(False)
+        self.gallery.root.set_visibility(retain)
         candidate, previous = None, self.pin
         early_prefix = ()
         receiving = True
@@ -209,7 +280,15 @@ class AuthorBrowseView:
             self.gallery.prefetch_thumbnails(pin, (record.work_id for record in previews))
 
         try:
-            records = await self._records(author_id, start_previews)
+            if routing_error is not None:
+                raise routing_error
+            if borrowed:
+                read = BorrowedAuthorRead(vault, self.reader, author_id)
+                page = await self._fetch_borrowed(read, epoch)
+                records = page.records
+            else:
+                records = await self._records(author_id, start_previews, vault=vault, own_once=own_once)
+                read = page = None
             receiving = False
             if not self._usable(epoch):
                 return
@@ -227,18 +306,20 @@ class AuthorBrowseView:
             self.gallery.state.close()
             self.gallery.state = self.gallery._viewer_state = state
             self.gallery.search_input.set_value('')
+            self._borrowed_read, self._borrowed_page = read, page
             self.gallery.render_gallery()
             self.gallery.set_viewer_active(True)
             self.gallery.root.set_visibility(True)
             self.pin, candidate = candidate, None
             self.status.set_text('')
             self._rendered_author_id, self._rendered_records = author_id, records
-        except Exception:
+        except Exception as error:
             if self._usable(epoch):
+                if not retain:
+                    self._borrowed_read = self._borrowed_page = None
                 self.proxy.images = previous or self.services.images
-                self.gallery.set_viewer_active(False)
-                self.status.set_text('作者の作品を取得できませんでした。再取得できます。')
-                self.retry.set_visibility(True)
+                self.gallery.set_viewer_active(retain)
+                self._show_failure(error, borrowed=borrowed)
         finally:
             receiving = False
             if self._usable(epoch):
@@ -249,17 +330,89 @@ class AuthorBrowseView:
             if self.pin is not previous and previous is not None:
                 previous.close()
 
-    async def _retry_clicked(self, event):
-        # The packet belongs to the failure view at click time. A delayed
-        # button event must never evict a different/newer author's cache.
-        args = event.args
-        if (self.closed or not self.visible or not self.retry.visible
-                or getattr(self.services, 'closing', False)
-                or self.author_id is None or type(args) is not dict
-                or args.get('author') != self.author_id
-                or args.get('epoch') != str(self.epoch)):
+    @property
+    def has_borrowed_more(self):
+        return self._borrowed_page is not None and self._borrowed_page.next_offset is not None
+
+    async def _fetch_borrowed(self, read, epoch, previous=None):
+        def check():
+            if (not self._usable(epoch)
+                    or getattr(self.services, 'external_vault', None) is not read.vault):
+                raise VaultError('stale-page')
+
+        page = await asyncio.to_thread(read.fetch, previous, checkpoint=check)
+        check()
+        read.require_current(page)
+        return page
+
+    async def load_more(self):
+        epoch = self.epoch
+        if (not self._usable(epoch) or not self.has_borrowed_more
+                or self._more_epoch == epoch):
             return
-        await self.retry_load()
+        self._more_epoch = epoch
+        self.gallery.more_button.disable()
+        self.retry.set_visibility(False)
+        self.own_choice.set_visibility(False)
+        replacement = None
+        try:
+            page = await self._fetch_borrowed(self._borrowed_read, epoch, self._borrowed_page)
+            existing = {record.work_id for record in self._rendered_records}
+            records = tuple(record for record in page.records if record.work_id not in existing)
+            combined = self._rendered_records + records
+            if records:
+                append = getattr(self.pin, 'append_author_records', None)
+                if append is not None and self._rendered_records:
+                    append(records)
+                else:
+                    replacement = self.services.acquire_ranking_images(combined)
+                    self.proxy.images = replacement
+                self.missing_previews.update(r.work_id for r in records if not r.thumbnail)
+                self.unavailable_works.update(r.work_id for r in records if r.unavailable)
+                self.gallery.state.append_artworks(tuple(r.as_artwork() for r in records))
+                self.gallery.state.load_more()
+            self._rendered_records, self._borrowed_page = combined, page
+            self.gallery.render_gallery()
+            if replacement is not None:
+                old, self.pin, replacement = self.pin, replacement, None
+                old.close()
+            self.status.set_text('')
+        except Exception as error:
+            if self._usable(epoch):
+                self._show_failure(error, borrowed=True)
+        finally:
+            if replacement is not None:
+                self.proxy.images = self.pin
+                replacement.close()
+            if self._more_epoch == epoch:
+                self._more_epoch = None
+            if self._usable(epoch):
+                self.gallery.more_button.enable()
+
+    def _show_failure(self, error, *, borrowed):
+        code = getattr(error, 'code', None)
+        self.status.set_text(unavailable_message(code, reason=getattr(error, 'reason', None))
+                             or '作者の作品を取得できませんでした。再取得できます。')
+        self._retry_borrowed = borrowed
+        self.retry.set_text('借用で再試行' if borrowed else '再取得')
+        self.retry.set_visibility(True)
+        self.own_choice.set_visibility(isinstance(error, BorrowedReadUnavailable) and error.may_use_own)
+
+    def _choice_current(self, event, button):
+        # The packet belongs to the failure view at click time.
+        args = event.args
+        return (self._usable(self.epoch) and button.visible
+                and self.author_id is not None and type(args) is dict
+                and args.get('author') == self.author_id
+                and args.get('epoch') == str(self.epoch))
+
+    async def _retry_clicked(self, event):
+        if self._choice_current(event, self.retry):
+            await self.retry_load()
+
+    async def _own_clicked(self, event):
+        if self._choice_current(event, self.own_choice):
+            await self.show(self.author_id, self.author_name, own_once=True)
 
     async def retry_load(self):
         if (self.visible and not self.closed
@@ -268,7 +421,7 @@ class AuthorBrowseView:
             # may finish, but _records will not let it replace the new cache.
             self.cache.pop(self.author_id, None)
             self.pending.pop(self.author_id, None)
-            await self.show(self.author_id, self.author_name)
+            await self.show(self.author_id, self.author_name, borrow_only=self._retry_borrowed, refresh=True)
 
     async def open_unknown(self, work_id, provider, epoch, request):
         def current():

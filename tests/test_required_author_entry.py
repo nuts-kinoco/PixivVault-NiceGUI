@@ -151,3 +151,38 @@ async def test_author_overlay_close_during_preview_does_not_enqueue():
             view.close();release.set()
             assert not await task and not accepted
     finally:release.set();client.delete();s.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entry', ['viewer', 'recommendation'])
+async def test_author_entry_can_browse_borrowed_without_an_own_reader(entry, monkeypatch):
+    from pixivvault_nicegui.ui.gallery import GalleryView
+    from test_p3_viewer_author import AuthorPremium
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    s, calls, accepted = setup()
+    s.live_client.close()
+    s.live_client = None
+    vault = s.external_vault = AuthorPremium()
+    art = replace(s.artworks[0], author_id='91')
+    s.artworks = (art,)
+    client = Client(ui.page(f'/_borrowed_author_entry_{entry}'))
+    try:
+        with client:
+            if entry == 'viewer':
+                view = GalleryView(s)
+                assert view.cards[art.work_id].data['menu'][0]['enabled']
+                await view.dispatch_card_event(dict(work_id=art.work_id, action='author',
+                                                    epoch=view.grid.render_epoch))
+            else:
+                view = RecommendView(s)
+                view.active = True
+                await view.refresh()
+                await view.open_author_page('11', generation=view._render_generation)
+            assert tuple(view._author_browser.gallery.cards) == ('101',)
+            assert vault.calls == [('91', 0, None, True)] and calls == accepted == []
+            view.close()
+    finally:
+        s.external_vault = None
+        client.delete()
+        s.close()

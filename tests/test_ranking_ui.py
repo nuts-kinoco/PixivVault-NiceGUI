@@ -262,3 +262,41 @@ async def test_ranking_borrow_failure_has_no_route_choice_buttons():
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_ranking_view_cancels_pre_send_after_conditions_change():
+    from threading import Event
+    from pixivvault_nicegui.request_policy import request_checkpoint
+    from test_premium_borrow_routes import ConfiguredPremium
+
+    services, reader, pins = setup()
+    entered, release = Event(), Event()
+    sends = []
+
+    class PendingRank(ConfiguredPremium):
+        def ranking(self, **kwargs):
+            entered.set()
+            assert release.wait(5)
+            request_checkpoint()
+            sends.append(kwargs)
+            return {'illusts': []}
+
+    services.ranking_source.vault = PendingRank()
+    client = Client(ui.page('/_ranking_borrow_pre_send'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            pending = asyncio.create_task(view.load())
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                view.set_active(False)
+            finally:
+                release.set()
+                await pending
+            assert not sends and not reader.calls and view.page is None
+            view.close()
+    finally:
+        client.delete()
+        services.close()

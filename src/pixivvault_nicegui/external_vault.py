@@ -1252,6 +1252,14 @@ class ExternalVaultService:
         from .external_vault_transport import ranking_params
         ranking_params(mode=mode,date=date,offset=offset)
         return self._app_read('ranking',dict(mode=mode,date=date,offset=offset),page_session=page_session,with_page_session=with_page_session)
+    def user_illusts(self, user_id, *, offset=0, page_session=None, with_page_session=False):
+        from .external_vault_transport import user_illusts_params
+        params = user_illusts_params(user_id, offset=offset)
+        if bool(offset) != (page_session is not None):
+            raise VaultError('stale-page')
+        return self._app_read('user_illusts', {'user_id': params['user_id'], 'offset': offset},
+                              page_session=page_session, with_page_session=with_page_session)
+
     def viewer_read_epoch(self):
         self._require_running()
         self._require_premium()
@@ -1291,6 +1299,25 @@ class ExternalVaultService:
             raise VaultError('invalid-work')
         return self._app_read('ugoira_metadata',{'illust_id':wid})
 
+    def _page_slot(self, data, session):
+        slot = data['slots'].get(str(session.requester_uid), {})
+        account, token = slot.get('account_uid'), slot.get('access_token', '')
+        same = (account==session.account_uid if session.account_uid is not None else
+                hmac.compare_digest(hashlib.sha256(token.encode()).digest(),session.token_digest))
+        left = remaining(slot,self.clock())
+        if (not token or not same or slot.get('consecutive_failures',0)>=3
+                or (left is not None and left<=0)):
+            raise VaultError('paging-account-unavailable')
+        return slot
+
+    def require_current_page_session(self, session):
+        self._require_premium()
+        with self._mutex:
+            if (type(session) is not _BorrowedPageSession or session.owner is not self._paging_owner
+                    or session.epoch != self._epoch or self._closed or self._data is None):
+                raise VaultError('stale-page')
+            self._page_slot(self._data, session)
+
     def _app_read(self,operation,params,*,page_session=None,with_page_session=False):
         self._require_running()
         self._require_premium()
@@ -1300,15 +1327,16 @@ class ExternalVaultService:
             wait_epoch=self._epoch;stop=self._keeper_stop;was_stopped=stop.is_set()
         deadline=time.monotonic()+self._read_busy_timeout
         viewer_read=operation in ('detail','ugoira_metadata')
-        detail_deadline=None
-        if viewer_read:
+        bounded_read=viewer_read or operation in ('ranking','user_illusts')
+        read_deadline=None
+        if bounded_read:
             from .pixiv_read_client import _READ_DEADLINE
             from .request_policy import request_checkpoint
-            detail_deadline=_READ_DEADLINE.get()
+            read_deadline=_READ_DEADLINE.get()
         while True:
-            if viewer_read:
+            if bounded_read:
                 request_checkpoint()
-                if detail_deadline is not None and time.monotonic()>=detail_deadline:
+                if read_deadline is not None and time.monotonic()>=read_deadline:
                     raise VaultError('read-deadline')
             with self._mutex:
                 self._require_transport_healthy()
@@ -1336,14 +1364,7 @@ class ExternalVaultService:
                         or page_session.owner is not self._paging_owner
                         or page_session.epoch!=epoch or page_session.operation!=operation
                         or page_session.query!=query):raise VaultError('stale-page')
-                uid=page_session.requester_uid;slot=data['slots'].get(str(uid),{})
-                account=slot.get('account_uid');token=slot.get('access_token','')
-                same=(account==page_session.account_uid if page_session.account_uid is not None else
-                      hmac.compare_digest(hashlib.sha256(token.encode()).digest(),page_session.token_digest))
-                left=remaining(slot,self.clock())
-                if (not token or not same or slot.get('consecutive_failures',0)>=3
-                        or (left is not None and left<=0)):
-                    raise VaultError('paging-account-unavailable')
+                uid=page_session.requester_uid;slot=self._page_slot(data,page_session)
                 if self._request_budget is not None:
                     retry_at=self._request_budget.blocked_until(slot)
                     if retry_at>self.clock():
@@ -1395,6 +1416,8 @@ class ExternalVaultService:
                                 result=self.transport.ugoira_metadata(slot['access_token'],**params)
                             elif operation=='search':
                                 result=self.transport.search(slot['access_token'],params)
+                            elif operation=='user_illusts':
+                                result=self.transport.user_illusts(slot['access_token'],**params)
                             else:
                                 result=self.transport.ranking(slot['access_token'],**params)
                         if viewer_read:
@@ -1407,7 +1430,10 @@ class ExternalVaultService:
                             return result[key]
                         if type(result) is not dict or type(result.get('illusts')) is not list:raise VaultError('invalid-response')
                         slot['consecutive_failures']=0;self._publish(epoch,data)
-                        self._cache_pages(epoch,result['illusts'])
+                        # Author metadata is validated against the selected author at
+                        # the reader boundary before its cards are published.
+                        if operation != 'user_illusts':
+                            self._cache_pages(epoch,result['illusts'])
                         if with_page_session or pinned:
                             account=slot.get('account_uid')
                             account=account if type(account) is int and account>0 else None
@@ -1437,7 +1463,8 @@ class ExternalVaultService:
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
-                        if isinstance(error,VaultError) and error.code in ('read-deadline','vault-closing'):
+                        if isinstance(error,VaultError) and error.code in (
+                                'read-deadline','vault-closing','stale-page','premium-disabled'):
                             raise
                         slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
                         invalid=isinstance(error,VaultError) and error.code=='invalid-grant'

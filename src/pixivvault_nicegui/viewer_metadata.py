@@ -1,5 +1,5 @@
 """Explicit viewer reads via the existing identity-bound GET client."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
 
@@ -116,6 +116,87 @@ def read_author(reader, author_id, *, on_batch=None):
     if reader.require_identity() != account:
         raise ValueError('author account identity changed')
     return tuple(records)
+
+
+@dataclass(frozen=True, slots=True)
+class BorrowedAuthorPage:
+    records: tuple[AuthorWork, ...]
+    next_offset: int | None
+    session: object = field(repr=False)
+
+
+class BorrowedAuthorRead:
+    """A single author browse with one vault generation and one paging account."""
+
+    def __init__(self, vault, own_reader, author_id):
+        self.vault = vault
+        self.own_reader = own_reader
+        self.author_id = positive_id(author_id)
+        self.epoch = None
+
+    def require_current(self, page=None):
+        from .premium_read import VaultError, borrow_enabled
+        if (not borrow_enabled(self.vault)
+                or self.vault.viewer_read_epoch() != self.epoch):
+            raise VaultError('stale-page')
+        validate_session = getattr(self.vault, 'require_current_page_session', None)
+        if page is not None and page.session is not None and validate_session is not None:
+            validate_session(page.session)
+
+    def fetch(self, previous=None, *, checkpoint):
+        import time
+        from .external_vault_transport import USER_ILLUSTS, app_next_offset, user_illusts_params
+        from .pixiv_read_client import MAX_OPERATION_SECONDS, read_deadline_scope
+        from .premium_read import VaultError, borrow_failure, require_borrow_ready
+        from .ranking_source import borrowed_illustration
+        from .request_policy import request_scope
+
+        if self.author_id is None or (previous is not None and previous.next_offset is None):
+            raise VaultError('stale-page')
+        try:
+            checkpoint()
+            require_borrow_ready(self.vault)
+            if self.epoch is None:
+                self.epoch = self.vault.viewer_read_epoch()
+            self.require_current()
+            offset = previous.next_offset if previous is not None else 0
+            session = previous.session if previous is not None else None
+            with (read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS),
+                  request_scope(checkpoint=checkpoint, before_send=self.require_current, allow_retry=False)):
+                packet = self.vault.user_illusts(self.author_id, offset=offset,
+                                                page_session=session, with_page_session=True)
+            checkpoint()
+            self.require_current()
+            next_offset = app_next_offset(packet.get('next_url'), USER_ILLUSTS,
+                                          user_illusts_params(self.author_id), after=offset)
+            next_session = packet.get('_borrow_session')
+            if (next_offset is not None and next_session is None
+                    or session is not None and next_session is not session):
+                raise VaultError('paging-account-unavailable')
+            records = {}
+            for raw in packet['illusts']:
+                item = borrowed_illustration(raw, record_type=AuthorWork)
+                if item is None:
+                    continue
+                record = item.record
+                if record.author_id != self.author_id:
+                    raise VaultError('invalid-response')
+                if raw.get('is_masked') is True or raw.get('is_deleted') is True:
+                    record = replace(record, title='非公開または削除済みの作品', tags=(), thumbnail='',
+                                     page_count_known=False, unavailable=True)
+                elif raw.get('visible') is False:
+                    record = replace(record, title='表示できない作品', tags=(), thumbnail='',
+                                     page_count_known=False, unavailable=True)
+                records.setdefault(record.work_id, record)
+            return BorrowedAuthorPage(tuple(records.values()), next_offset, next_session)
+        except VaultError as error:
+            raise borrow_failure(self.vault, error, self.own_reader,
+                                 '本人の Cookie で作者の作品一覧を先頭から開きます。') from None
+
+
+def author_browse_available(services, reader, author_id):
+    return bool(positive_id(author_id) and
+                (reader is not None or viewer_borrow_enabled(services, author_id)))
 
 
 def viewer_borrow_enabled(services, work_id):
