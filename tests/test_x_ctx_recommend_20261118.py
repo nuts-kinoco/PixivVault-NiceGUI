@@ -80,7 +80,7 @@ async def test_existing_inline_buttons_and_testids_remain(tmp_path, monkeypatch)
         with client:
             view = await open_view(services, on_enqueue=lambda *a, **k: None, on_open=lambda w: None)
             texts = {b.text for b in view.body.descendants() if isinstance(b, ui.button)}
-            for expected in ('保存済みを開く', 'キューに追加', 'SuperLikeを取り下げる', '出さない', '作者を出さない',
+            for expected in ('保存済みを開く', '保存する', 'SuperLikeを取り下げる', '出さない', '作者を出さない',
                              '作者をもっと見る', 'ブクマ', 'フォロー'):
                 assert expected in texts, expected
             ids = {n.props.get('data-testid') for n in view.body.descendants()}
@@ -133,10 +133,20 @@ async def test_boost_tag_search_queue_and_prefer(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
     queued, tags = [], []
+    waiting, committed = asyncio.Event(), asyncio.Event()
+    save = None
 
     async def enqueue(work_id, operation, *, is_current=None):
         queued.append(work_id)
-        return object()
+        return NS(work_id=work_id, operation=operation)
+
+    async def wait_for_save(job):
+        assert job.work_id == '11'
+        waiting.set()
+        await committed.wait()
+        return True
+
+    monkeypatch.setattr(services, 'wait_for_explicit_save', wait_for_save)
     client = Client(ui.page('/_x_ctx_rec_actions'))
     try:
         with client:
@@ -147,13 +157,23 @@ async def test_boost_tag_search_queue_and_prefer(tmp_path, monkeypatch):
             assert tags == ['猫']  # 元と同じく先頭のタグ
             await click(item(view, 'certain', '12', 'ダウンロードキューへ積む'))
             assert queued == ['12']
-            # 好み（保存する）: 保存を受理し、SuperLike の棚からは取り下げる（元の _on_save_superlike）。
-            await click(item(view, 'superlike', '11', '好み（保存する）'))
+            save = asyncio.create_task(click(item(view, 'superlike', '11', '好み（保存する）')))
+            await asyncio.wait_for(waiting.wait(), timeout=3)
             assert queued == ['12', '11']
-            shown = {w.work_id for g in view.data['sections']['superlike'] for w in g.works}
-            assert shown == set()
+            shelf = lambda: {w.work_id for g in view.data['sections']['superlike'] for w in g.works}
+            assert shelf() == {'11'}
+            committed.set()
+            await save
+            assert not {w.work_id for g in services.recommendations.snapshot()['sections']['superlike'] for w in g.works}
+            async with asyncio.timeout(3):
+                while shelf():
+                    await asyncio.sleep(.01)
+            assert view.undo_button.visible
             view.close()
     finally:
+        committed.set()
+        if save is not None:
+            await asyncio.gather(save, return_exceptions=True)
         client.delete()
         services.close()
 
