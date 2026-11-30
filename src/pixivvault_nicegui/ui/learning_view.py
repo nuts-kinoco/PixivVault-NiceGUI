@@ -1453,7 +1453,7 @@ class LearningView:
         for element in (self.candidate_header, self.progress, self.judgment_controls, self.judgment_help,
                         self.retry_button, self.bookmark_button, self.managed_button):
             element.set_visibility(not no_candidate)
-        self.fetch_button.set_visibility(not show_status)
+        self.fetch_button.set_visibility(not show_status and (policy.gave_up or policy.last_failed))
         self.refill_status.set_visibility(not show_status)
         if not show_status:
             self.candidate_status_retry.set_visibility(False)
@@ -2494,14 +2494,14 @@ class LearningView:
         if self.discovery is None:return
         policy=self._refill
         if not policy.armed:text='設定された取得元から初回候補を読み込んでいます。'
-        elif not self.active:text='この画面を離れている間は自動補充を停止しています。'
+        elif not self.active:text=''
         elif policy.gave_up:
             text=('候補の取得に失敗しました。' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした。')+' 自動補充は停止しています。「候補を取得」で再開できます。'
-        elif policy.running:text='次の候補を取得しています。'
+        elif policy.running:text=''
         elif self._remaining_candidates()==0:
             text=('候補を取得できませんでした。' if policy.last_failed else '現在は新しい候補がありません。')+' 30秒間隔で再取得します。'
-        elif not self._topup_has_room():text='画像キャッシュが満杯のため補充を待っています。候補が尽きた場合は再取得します。'
-        elif policy.empty_topups>=3:text='候補の補充をいったん止めています。候補が尽きると再取得します。'
+        elif not self._topup_has_room():text='画像キャッシュが満杯です。'
+        elif policy.empty_topups>=3:text=''
         else:text=''
         self.refill_status.set_text(text)
         self._render_candidate_status()
