@@ -90,24 +90,58 @@ def test_public_stop_latches_for_every_pixiv_read_route(tmp_path, status):
         vault.close()
 
 
-def test_public_unknown_result_stops_following_gets(tmp_path):
-    from test_oauth_send_boundary import make_vault
+@pytest.mark.parametrize("route", ["public", "app", "animation"])
+@pytest.mark.parametrize("status", [None, 408, 425, 500, 503, "partial"])
+def test_viewer_wire_failure_matches_other_borrowed_gets(tmp_path, monkeypatch, route, status):
+    from pixivvault_nicegui.external_vault_transport import ShaftTransport, UrlopenVaultRequest
+    from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+    from stage5_generated_shared_owner import generated_shared_scope
+    from test_external_vault import profile
+    from test_shared_get_faults import fake_wire
 
-    vault, wire, scope = make_vault(tmp_path, [VaultError("transport-failed")])
-    try:
+    scope = generated_shared_scope(tmp_path)
+    shaft = ShaftTransport(UrlopenVaultRequest(), oauth_profiles=[profile()])
+    shaft.bind_shared_pixiv_stop(scope)
+    shaft.bind_premium_authorization(lambda: None)
+    if status == "partial":
+        reply = b"HTTP/1.1 4"
+    elif status is None:
+        reply = b""
+    else:
+        reply = f"HTTP/1.1 {status} Fixture\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii")
+
+    def read():
+        if route == "public":
+            return shaft.public_illust(WORK)
+        if route == "animation":
+            return shaft.ugoira_metadata(ACCESS, illust_id=WORK)
+        return shaft.illust_detail(ACCESS, illust_id=WORK)
+
+    with monkeypatch.context() as patch, shaft.session_guard(lambda: True):
+        state = fake_wire(patch, reply)
         with pytest.raises(VaultError, match="pixiv-outcome-uncertain"):
-            vault.public_illust(WORK)
-        assert scope.preview_uncertain_get_recovery() is not None
-        with pytest.raises(VaultError, match="pixiv-network-stopped"):
-            vault.public_illust(WORK, pages=True)
-        assert len(wire.calls) == 1
-    finally:
-        vault.close()
+            read()
+        assert sum(part.startswith(b"GET ") for part in state.sends) == 1
+        if status == "partial":
+            assert scope.gate.inflight_path.exists()
+            with pytest.raises(SharedGetOutcomeUncertain):
+                scope.require_allowed()
+            with pytest.raises(VaultError, match="pixiv-network-stopped"):
+                read()
+            assert sum(part.startswith(b"GET ") for part in state.sends) == 1
+        else:
+            assert not scope.gate.inflight_path.exists()
+            scope.require_allowed()
+            body = b'{"error":false,"body":{"sample":true}}'
+            success = fake_wire(patch, f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            assert shaft.public_illust(WORK) == {"sample": True}
+            assert sum(part.startswith(b"GET ") for part in success.sends) == 1
 
 
 def test_public_and_app_gets_share_pacing_without_auth_on_public():
     from time import monotonic
     from pixivvault_nicegui import external_vault_transport as wire
+    from pixivvault_nicegui.pixiv_read_client import _JSON_HEADERS
     from test_premium_borrow_routes import transport
 
     sent = []
@@ -122,6 +156,8 @@ def test_public_and_app_gets_share_pacing_without_auth_on_public():
     shaft.illust_detail(ACCESS, illust_id=WORK)
     assert [entry[0] for entry in sent] == ["GET", "GET"]
     assert "cookie" not in sent[0][2] and "authorization" not in sent[0][2]
+    assert sent[0][2].get("user-agent") == _JSON_HEADERS["User-Agent"]
+    assert sent[0][2].get("referer") == _JSON_HEADERS["Referer"]
     assert "cookie" not in sent[1][2] and sent[1][2]["authorization"] == "Bearer " + ACCESS
     assert sent[1][3] - sent[0][3] >= 0.299
     with pytest.raises(VaultError, match="pixiv-method-rejected"):
@@ -349,3 +385,127 @@ def test_unknown_public_manga_can_start_first_image_before_the_full_list():
     assert reader.get_artwork_pages(WORK) == (CDN + "p0.jpg", CDN + "p1.jpg")
     assert reader.pages_complete
     assert vault.calls == [("public", WORK, False), ("public", WORK, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("known, restriction", [(False, None), (True, 1)])
+async def test_borrowed_animation_displays_using_app_metadata_and_cookieless_cdn(known, restriction):
+    from fastapi import FastAPI, Request
+    from httpx import ASGITransport, AsyncClient
+    from nicegui import Client, ui
+    from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.pixiv_read_client import PublicImageReadClient
+    from pixivvault_nicegui.recommendation_media import RecommendationSelection
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.recommendation_viewer import RecommendationViewer
+    from pixivvault_nicegui.ugoira_fixtures import FixtureUgoiraReader
+
+    fixture = FixtureUgoiraReader()
+    manifest = fixture.get_ugoira_manifest(WORK)
+    archive = fixture.get_ugoira_archive(manifest)
+
+    class AnimationVault(FakeVault):
+        def public_illust(self, work, *, pages=False):
+            self.calls.append(("public", work, pages))
+            return {"id": WORK, "userId": AUTHOR, "illustType": 2, "pageCount": 1}
+
+        def illust_detail(self, work):
+            self.calls.append(("app", work))
+            return {"id": WORK, "user": {"id": AUTHOR}, "type": "ugoira"}
+
+        def ugoira_metadata(self, work):
+            self.calls.append(("animation", work))
+            return {"zip_urls": {"medium": manifest.archive_url},
+                    "frames": [{"file": frame.filename, "delay": frame.delay_ms}
+                               for frame in manifest.frames]}
+
+    def own_get(_):
+        pytest.fail("Borrowed viewing attempted an own-account GET")
+
+    sent = []
+
+    def cdn(request, _timeout, limit, _deadline):
+        assert not request.has_header("Cookie") and not request.has_header("Authorization")
+        assert limit >= len(archive)
+        sent.append(request.full_url)
+        return archive
+
+    services = ApplicationServices(1)
+    own = SimpleNamespace(get_ugoira_manifest=own_get, get_ugoira_archive=own_get)
+    services.live_client = own
+    services._public_images = PublicImageReadClient(transport=cdn)
+    vault = AnimationVault()
+    services.external_vault = vault
+    record = RemoteBookmark(WORK, "illustration", "show", "sample", AUTHOR, "author",
+                            (), CDN + "thumb.jpg", "", 1, 2 if known else 0, restriction)
+    pin = services.acquire_ranking_images((record,)) if known else None
+    app = FastAPI()
+    register_media_routes(app, services.images)
+    request = Request({"type": "http", "path": "/", "headers": [], "app": app})
+    client = Client(ui.page("/_borrow_stage2_animation"), request=request)
+    try:
+        with client:
+            viewer = RecommendationViewer(services, ui.column(), on_close=lambda: None)
+            viewer.show(RecommendationSelection(record.as_artwork(), pin), card_size="large")
+            try:
+                await viewer._stage2_task
+                await viewer._animation_task
+                detail = ("public", WORK, False) if restriction is None else ("app", WORK)
+                assert vault.calls == [detail, ("animation", WORK)]
+                assert sent == [manifest.archive_url]
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+                    response = await http.get(viewer.viewer_image.props["src"])
+                assert response.status_code == 200
+                assert response.headers["content-type"] == "image/gif"
+                assert response.content == viewer._displayed_gif.data
+            finally:
+                viewer.close()
+    finally:
+        client.delete()
+        if pin is not None:
+            pin.close()
+        services.external_vault = None
+        services.live_client = None
+        services.close()
+
+
+def test_vault_reads_ugoira_metadata_with_the_borrowed_app_route(tmp_path):
+    from pixivvault_nicegui.external_vault_transport import ACCOUNT, UGOIRA_METADATA, VaultResponse
+    from test_oauth_send_boundary import make_vault
+
+    metadata = {"zip_urls": {}, "frames": []}
+    vault, wire, scope = make_vault(tmp_path, [
+        VaultResponse(200, {"account": {"access_token": ACCESS}, "expiresAt": 9000000}),
+        VaultResponse(200, {"ugoira_metadata": metadata}),
+        VaultResponse(403, {}),
+    ])
+    try:
+        vault.refresh(1)
+        assert vault.ugoira_metadata(WORK) == metadata
+        with pytest.raises(VaultError, match="pixiv-network-stopped"):
+            vault.ugoira_metadata(WORK)
+        assert scope.gate.snapshot().status_code == 403
+        with pytest.raises(VaultError, match="pixiv-network-stopped"):
+            vault.public_illust(WORK)
+        endpoint = f"{UGOIRA_METADATA}?illust_id={WORK}"
+        assert wire.calls == [ACCOUNT, endpoint, endpoint]
+    finally:
+        vault.close()
+
+
+def test_unknown_image_source_does_not_use_the_own_viewer_path():
+    from pixivvault_nicegui.ui.viewer_controller import ViewerController
+
+    def own_path(_):
+        pytest.fail("Unknown image source reached the own-account viewer path")
+
+    selected = SimpleNamespace(work_id=WORK)
+    starts = []
+    viewer = SimpleNamespace(
+        _viewer_state=SimpleNamespace(selected_artwork=selected, closed=False, begin_request=own_path),
+        _viewer_active=True, _stage2_pin=None, _stage2_task=None, _stage2_failure=None,
+        _uses_stage2=lambda _: True, _viewer_provider=object, _start_stage2=lambda: starts.append(WORK),
+    )
+    ViewerController.request_image(viewer)
+    assert starts == [WORK]

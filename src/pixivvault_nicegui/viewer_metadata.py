@@ -365,6 +365,30 @@ class ViewerRead:
             return self._originals
         return self._run(read)
 
+    def get_ugoira_manifest(self, work_id):
+        from .media_parity_policy import parse_ugoira_manifest
+        from .premium_read import VaultError
+        if work_id != self.work_id:
+            raise ValueError('viewer work identity changed')
+
+        def read():
+            if self.own_once:
+                return self.own_reader.get_ugoira_manifest(work_id)
+            raw = self.vault.ugoira_metadata(work_id)
+            urls = raw.get('zip_urls')
+            if type(urls) is not dict:
+                raise VaultError('invalid-response')
+            return parse_ugoira_manifest(
+                {'originalSrc': urls.get('medium'), 'frames': raw.get('frames')}, work_id=work_id)
+        return self._run(read)
+
+    def get_ugoira_archive(self, manifest):
+        if manifest.work_id != self.work_id:
+            raise ValueError('viewer work identity changed')
+        if self.own_once:
+            return self._run(lambda: self.own_reader.get_ugoira_archive(manifest))
+        return self._run(lambda: self.images.get_ugoira_archive(manifest.archive_url))
+
     def require_current_view(self):
         self._check()
 

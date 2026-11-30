@@ -2035,7 +2035,7 @@ class LivePixivReadClient:
 
 
 class PublicImageReadClient:
-    """CDN-only borrowed-ranking images; no Cookie source or API capability."""
+    """CDN-only viewer media; no Cookie source or API capability."""
     def __init__(self, *, transport=None):
         self._closed=False
         self._owned_transport = _OwnedReadTransport() if transport is None else None
@@ -2050,8 +2050,11 @@ class PublicImageReadClient:
     get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
     set_display_image_concurrency=LivePixivReadClient.set_display_image_concurrency
     get_image_bytes=LivePixivReadClient.get_image_bytes
+    def get_ugoira_archive(self, url):
+        return self._get('ugoira_zip',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+
     def _get(self,kind,url,*,deadline,display_cdn=False):
-        if kind!='image':raise DestinationRejected()
+        if kind not in ('image', 'ugoira_zip'):raise DestinationRejected()
         return LivePixivReadClient._get(self,kind,url,deadline=deadline,display_cdn=display_cdn)
     def close(self):
         self._closed=True

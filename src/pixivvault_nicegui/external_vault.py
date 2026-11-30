@@ -1269,6 +1269,13 @@ class ExternalVaultService:
             raise VaultError('invalid-work')
         return self._app_read('detail',{'illust_id':wid})
 
+    def ugoira_metadata(self,work_id):
+        from .bookmark_remote_adapter import positive_id
+        wid=positive_id(work_id)
+        if wid is None:
+            raise VaultError('invalid-work')
+        return self._app_read('ugoira_metadata',{'illust_id':wid})
+
     def _app_read(self,operation,params,*,page_session=None,with_page_session=False):
         self._require_running()
         self._require_premium()
@@ -1277,13 +1284,14 @@ class ExternalVaultService:
             if self._closed or self._data is None:raise VaultError('locked')
             wait_epoch=self._epoch;stop=self._keeper_stop;was_stopped=stop.is_set()
         deadline=time.monotonic()+self._read_busy_timeout
+        viewer_read=operation in ('detail','ugoira_metadata')
         detail_deadline=None
-        if operation=='detail':
+        if viewer_read:
             from .pixiv_read_client import _READ_DEADLINE
             from .request_policy import request_checkpoint
             detail_deadline=_READ_DEADLINE.get()
         while True:
-            if operation=='detail':
+            if viewer_read:
                 request_checkpoint()
                 if detail_deadline is not None and time.monotonic()>=detail_deadline:
                     raise VaultError('read-deadline')
@@ -1364,17 +1372,20 @@ class ExternalVaultService:
                         with guard(current_session),account_guard(account) if callable(account_guard) else nullcontext():
                             if operation=='detail':
                                 result=self.transport.illust_detail(slot['access_token'],**params)
+                            elif operation=='ugoira_metadata':
+                                result=self.transport.ugoira_metadata(slot['access_token'],**params)
                             elif operation=='search':
                                 result=self.transport.search(slot['access_token'],params)
                             else:
                                 result=self.transport.ranking(slot['access_token'],**params)
-                        if operation=='detail':
-                            if type(result) is not dict or type(result.get('illust')) is not dict:
+                        if viewer_read:
+                            key='illust' if operation=='detail' else 'ugoira_metadata'
+                            if type(result) is not dict or type(result.get(key)) is not dict:
                                 raise VaultError('invalid-response')
                             if slot.get('consecutive_failures',0):
                                 slot['consecutive_failures']=0
                                 self._publish(epoch,data)
-                            return result['illust']
+                            return result[key]
                         if type(result) is not dict or type(result.get('illusts')) is not list:raise VaultError('invalid-response')
                         slot['consecutive_failures']=0;self._publish(epoch,data)
                         self._cache_pages(epoch,result['illusts'])

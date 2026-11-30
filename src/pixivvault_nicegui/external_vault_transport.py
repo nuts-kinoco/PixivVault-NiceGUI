@@ -18,7 +18,7 @@ from time import monotonic, sleep
 from urllib.parse import urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     VAULT_HTTP_TIMEOUT, remaining, normalize_data)
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _READ_DEADLINE
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
 from .request_policy import (
     _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
 )
@@ -30,7 +30,9 @@ OAUTH='https://oauth.secure.pixiv.net/auth/token'
 SEARCH='https://app-api.pixiv.net/v1/search/illust'
 RANKING='https://app-api.pixiv.net/v1/illust/ranking'
 DETAIL='https://app-api.pixiv.net/v1/illust/detail'
-APP_READ_ROUTES=(SEARCH,RANKING,DETAIL)
+UGOIRA_METADATA='https://app-api.pixiv.net/v1/ugoira/metadata'
+APP_READ_ROUTES=(SEARCH,RANKING,DETAIL,UGOIRA_METADATA)
+_VIEWER_APP_ROUTES=(DETAIL,UGOIRA_METADATA)
 _PUBLIC_ILLUST='https://www.pixiv.net/ajax/illust/'
 _PUBLIC_ILLUST_ROUTE=re.compile(re.escape(_PUBLIC_ILLUST)+r'[1-9][0-9]{0,19}(?:/pages)?\Z')
 
@@ -315,7 +317,6 @@ class ShaftTransport:
         self._check_session()
         route=url.split('?',1)[0]
         public_get=_public_illust_route(url)
-        viewer_get=public_get or route==DETAIL
         paced_get=public_get or route in APP_READ_ROUTES
         direct_pixiv=paced_get or route==OAUTH
         if not _allowed_route(url):
@@ -399,16 +400,11 @@ class ShaftTransport:
                         if method == 'GET' and not 200 <= result.status <= 599:
                             unverified_reply=True
                             raise VaultError('pixiv-outcome-uncertain')
-                        # A complete 408/425/5xx HTTP response does not establish
-                        # whether the already-sent Pixiv operation took effect.
-                        # For viewer GETs keep the shared intent until an explicit
-                        # recovery. Preserve existing handling on other routes.
-                        if ((viewer_get or isinstance(self.request,UrlopenVaultRequest))
-                                and route!=OAUTH and send_attempted
+                        # Report uncertainty to the caller without retaining the
+                        # shared intent for a complete temporary failure response.
+                        if (owned_wire and route!=OAUTH and send_attempted
                                 and (result.status in (408,425) or
                                      500<=result.status<=599)):
-                            if viewer_get:
-                                unverified_reply=True
                             raise VaultError('pixiv-outcome-uncertain')
                     except VaultError as error:
                         if not direct_pixiv and not self.revocation_unverified:
@@ -432,9 +428,7 @@ class ShaftTransport:
                             if (send_attempted
                                     and error.code!='stale-session'):
                                 error=VaultError('pixiv-outcome-uncertain')
-                            unverified = (viewer_get and send_attempted and (
-                                status_seen is None or status_seen in (408,425) or status_seen>=500
-                            )) or unverified_reply or (
+                            unverified = unverified_reply or (
                                 status_seen is not None and (not status_complete or status_seen < 200))
                             raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                         raise
@@ -729,10 +723,13 @@ class ShaftTransport:
     def illust_detail(self,access_token,*,illust_id):
         return self._app_read(DETAIL,access_token,{'illust_id':illust_id})
 
+    def ugoira_metadata(self,access_token,*,illust_id):
+        return self._app_read(UGOIRA_METADATA,access_token,{'illust_id':illust_id})
+
     def public_illust(self,work_id,*,pages=False):
         from .managed_network_stop_gate import STOP_STATUSES
         url=_PUBLIC_ILLUST+work_id+('/pages' if pages else '')
-        response=self._request('GET',url,{'Accept':'application/json'})
+        response=self._request('GET',url,dict(_JSON_HEADERS))
         if response.status in STOP_STATUSES:
             raise VaultError('pixiv-network-stopped')
         if response.status in (400,404):
@@ -796,7 +793,7 @@ class UrlopenVaultRequest:
             raise VaultError('pixiv-method-rejected')
         if public_get and any(k.lower()=='authorization' for k in headers):
             raise VaultError('authorization-rejected')
-        viewer_get=public_get or route==DETAIL
+        viewer_get=public_get or route in _VIEWER_APP_ROUTES
         deadline=_READ_DEADLINE.get() if viewer_get else None
 
         def remaining():

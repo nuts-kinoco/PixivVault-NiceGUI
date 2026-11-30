@@ -201,13 +201,7 @@ class ViewerController:
         return self._stage2_pin or getattr(self, '_image_provider', self.services.images)
 
     def _uses_stage2(self, work_id):
-        if not viewer_borrow_enabled(self.services, work_id):
-            return False
-        provider = getattr(self, '_image_provider', self.services.images)
-        try:
-            return not getattr(provider, 'is_animation', lambda _wid: False)(work_id)
-        except (KeyError, ValueError, RuntimeError):
-            return True
+        return viewer_borrow_enabled(self.services, work_id)
 
     def _clear_stage2(self):
         self._stage2_selection = None
@@ -350,7 +344,11 @@ class ViewerController:
         if self._uses_stage2(art.work_id) and self._stage2_pin is None:
             provider = self._viewer_provider()
             is_remote = getattr(provider, 'is_remote_view', None)
-            if provider is None or callable(is_remote) and is_remote(art.work_id):
+            try:
+                local_view = callable(is_remote) and is_remote(art.work_id) is False
+            except (KeyError, ValueError, RuntimeError):
+                local_view = False
+            if not local_view:
                 if self._stage2_task is None and self._stage2_failure is None:
                     self._start_stage2()
                 return

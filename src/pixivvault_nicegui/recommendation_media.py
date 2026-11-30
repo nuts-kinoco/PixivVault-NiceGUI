@@ -443,8 +443,7 @@ class RecommendationMediaSnapshot:
     def select_borrowed_viewer(self, work_id):
         from .viewer_metadata import viewer_borrow_enabled
         work = self._require(work_id)
-        if (work_id in self.reserved or work.illust_type == 2
-                or not viewer_borrow_enabled(self.services, work_id)):
+        if work_id in self.reserved or not viewer_borrow_enabled(self.services, work_id):
             return None
         self.ensure_source(work_id)
         artwork = replace(_record(work).as_artwork(), x_restrict=work.x_restrict)

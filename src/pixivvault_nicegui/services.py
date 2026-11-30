@@ -2988,16 +2988,13 @@ class ApplicationServices:
     def acquire_viewer_images(self, artwork, read, pages, *, view_observer=None):
         from .bookmark_remote_adapter import RemoteBookmark
         from .remote_media import RemoteBookmarkImages
-        animation = pages is None and read.kind == 2
-        client = self.live_client if animation else read
-        if self.closing or client is None or (not animation and self._public_images is None):
+        if self.closing or self._public_images is None:
             raise RuntimeError('viewer image source unavailable')
-        if not animation:
-            read.images = self._public_images
+        read.images = self._public_images
         record = RemoteBookmark(artwork.work_id, 'illustration', 'show', artwork.title,
             artwork.author_id or '', artwork.author, artwork.tags, pages[0] if pages else '',
             artwork.create_date or '', artwork.page_count, read.kind or 0, artwork.x_restrict or 0)
-        remote = RemoteBookmarkImages(client, (record,),
+        remote = RemoteBookmarkImages(read, (record,),
             display_concurrency=self._display_image_concurrency,
             verified_pages={artwork.work_id: pages} if pages else None)
         if view_observer is not None:
