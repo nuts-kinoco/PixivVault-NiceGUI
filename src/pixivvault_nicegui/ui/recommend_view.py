@@ -235,9 +235,14 @@ class RecommendView:
                 busy_text='SuperLikeのおすすめから取り下げています…'):
             self.notice.set_text('おすすめから取り下げました。作品の判定は変更していません。')
             if self.data is not None and self.data['revision']!=revision:
-                self.undo=('superlike',work_id,self.data['revision'])
-                self.undo_button.set_text('SuperLikeの取り下げを取り消す')
-                self.undo_button.set_visibility(True);self.undo_button.set_enabled(True)
+                self._offer_superlike_undo(work_id, self.data['revision'])
+
+    def _offer_superlike_undo(self, work_id, revision):
+        self.undo = ('superlike', work_id, revision)
+        self.undo_button.set_text('SuperLikeの取り下げを取り消す')
+        self.undo_button.set_visibility(True)
+        self.undo_button.set_enabled(not self.busy)
+
     async def update(self):
         if self.data is None:return
         revision=self.data['revision']
@@ -1054,14 +1059,16 @@ class RecommendView:
 
     async def _dismiss_saved_superlike(self, work_id):
         try:
-            await asyncio.to_thread(self.controller.dismiss_superlike, work_id, None)
+            data = await asyncio.to_thread(self.controller.dismiss_superlike, work_id, None)
         except Exception:
             if self.active and not self.closed:
                 self.notice.set_text('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
         else:
-            if self.active and not self.closed:
-                with self.client:
-                    notify_action('作品を保存し、SuperLikeから取り下げました。', type='positive')
+            if not self.closed:
+                self._offer_superlike_undo(work_id, data['revision'])
+                if self.active:
+                    with self.client:
+                        notify_action('作品を保存し、SuperLikeから取り下げました。', type='positive')
             self._queue_refresh(preserve_viewer=True)
 
     def _has_action_card(self,work_id,card_current):
