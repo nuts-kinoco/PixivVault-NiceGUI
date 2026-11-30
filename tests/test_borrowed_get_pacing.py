@@ -13,7 +13,7 @@ from test_premium_borrow_routes import transport
 FIXTURE_ACCESS = 'fixture-access'
 
 
-def test_search_and_ranking_share_the_original_interval_across_transports():
+def test_search_ranking_and_author_share_the_original_interval_across_transports():
     sent = []
 
     def request(method, url, **_):
@@ -22,10 +22,11 @@ def test_search_and_ranking_share_the_original_interval_across_transports():
 
     transport(request).search(FIXTURE_ACCESS, wire.search_params('sample'))
     transport(request).ranking(FIXTURE_ACCESS)
+    transport(request).user_illusts(FIXTURE_ACCESS, user_id='7')
     assert [(method, route) for method, route, _ in sent] == [
-        ('GET', wire.SEARCH), ('GET', wire.RANKING),
+        ('GET', wire.SEARCH), ('GET', wire.RANKING), ('GET', wire.USER_ILLUSTS),
     ]
-    assert sent[1][2] - sent[0][2] >= 0.299
+    assert all(later[2] - earlier[2] >= 0.299 for earlier, later in zip(sent, sent[1:]))
 
 
 def test_borrowed_wait_does_not_send_after_read_deadline():

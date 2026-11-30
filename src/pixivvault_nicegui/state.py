@@ -76,6 +76,23 @@ class GalleryState:
         self.generation += 1
         self._pending_token = None
 
+    def _matching_artworks(self, artworks):
+        needle = self.query.casefold()
+        return tuple(item for item in artworks if not needle or any(
+            needle in value.casefold()
+            for value in (item.title, item.author, item.description, *item.tags)
+        ))
+
+    def append_artworks(self, artworks) -> None:
+        if self.closed:
+            return
+        by_id = {item.work_id: item for item in artworks}
+        if len(by_id) != len(artworks) or self._by_id.keys() & by_id.keys():
+            raise ValueError('duplicate work_id')
+        self.artworks += artworks
+        self._by_id.update(by_id)
+        self._matching += self._matching_artworks(artworks)
+
     def set_query(self, query: str, *, preserve_if_unchanged: bool = False) -> None:
         if self.closed:
             return
@@ -83,11 +100,7 @@ class GalleryState:
             raise TypeError("query must be str")
         if query != self.query:
             self.query = query
-            needle = query.casefold()
-            matching = tuple(item for item in self.artworks if not needle or any(
-                needle in value.casefold()
-                for value in (item.title, item.author, item.description, *item.tags)
-            ))
+            matching = self._matching_artworks(self.artworks)
             if (preserve_if_unchanged and matching == self._matching
                     and matching[:self.page_size] == self.visible_items):
                 return

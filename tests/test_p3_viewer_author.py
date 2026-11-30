@@ -578,3 +578,184 @@ async def test_retry_click_requires_current_visible_owner_and_valid_retry_runs_o
             overlay.close()
         client.delete()
 
+
+
+class AuthorPremium:
+    def __init__(self, *, opened=True):
+        self.enabled, self.opened = True, opened
+        self.generation = 1
+        self.session = object()
+        self.calls = []
+        self.failure = None
+        self.entered = self.release = None
+        self.premium_authorization = SimpleNamespace(status=lambda: {'enabled': self.enabled})
+
+    def status(self):
+        return dict(open=self.opened, mode='nana7mi', transport_available=True)
+
+    def viewer_read_epoch(self):
+        return self.generation
+
+    def user_illusts(self, author_id, *, offset=0, page_session=None, with_page_session=False):
+        self.calls.append((author_id, offset, page_session, with_page_session))
+        if self.entered:
+            self.entered.set()
+            assert self.release.wait(5)
+        if self.failure:
+            raise self.failure
+        if offset:
+            return {'illusts': [{'id': 102, 'user': {'id': int(author_id)}, 'type': 'manga'}],
+                    '_borrow_session': self.session}
+        return {
+            'illusts': [{'id': 101, 'user': {'id': int(author_id), 'is_followed': True},
+                         'title': 'First', 'type': 'illust', 'is_bookmarked': True, 'page_count': 2}],
+            'next_url': f'https://app-api.pixiv.net/v1/user/illusts?user_id={author_id}&offset=3',
+            '_borrow_session': self.session,
+        }
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_overlay_reads_only_requested_pages_and_keeps_source_order():
+    reader = Reader()
+    svc = services(reader)
+    vault = svc.external_vault = AuthorPremium()
+    client = Client(ui.page('/_author_borrow_paging'))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            await overlay.show('91', 'Author')
+            assert tuple(overlay.gallery.cards) == ('101',)
+            assert not reader.authors and vault.calls == [('91', 0, None, True)]
+            assert overlay.gallery.more_button.visible
+            before = asyncio.all_tasks()
+            overlay.gallery.more()
+            await asyncio.gather(*(asyncio.all_tasks() - before))
+            assert tuple(overlay.gallery.cards) == ('101', '102')
+            assert overlay.gallery.state.artworks[0].page_count == 2
+            assert overlay.gallery.state.artworks[1].x_restrict is None
+            assert vault.calls[-1] == ('91', 3, vault.session, True) and not reader.authors
+            assert not overlay.gallery.more_button.visible
+
+            overlay.hide()
+            await overlay.show('91', 'Author')
+            assert len(vault.calls) == 2
+            vault.generation += 1
+            overlay.hide()
+            await overlay.show('91', 'Author')
+            assert len(vault.calls) == 3 and vault.calls[-1][1] == 0
+            vault.enabled = False
+            overlay.hide()
+            await overlay.show('91', 'Author')
+            assert reader.authors == [('91', 'interactive')]
+            overlay.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_unavailable_requires_explicit_own_choice():
+    reader = Reader()
+    svc = services(reader)
+    svc.external_vault = AuthorPremium(opened=False)
+    client = Client(ui.page('/_author_borrow_locked'))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            await overlay.show('91', 'Author')
+            assert reader.authors == []
+            assert overlay.retry.visible and not overlay.gallery.root.visible
+            await overlay.retry_load()
+            assert reader.authors == []
+            await overlay._own_clicked(SimpleNamespace(args={'author': '91', 'epoch': str(overlay.epoch)}))
+            assert reader.authors == [('91', 'interactive')]
+            overlay.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_drops_late_response_after_toggle_off():
+    reader = Reader()
+    svc = services(reader)
+    vault = svc.external_vault = AuthorPremium()
+    vault.entered, vault.release = Event(), Event()
+    client = Client(ui.page('/_author_borrow_late'))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            pending = asyncio.create_task(overlay.show('91', 'Author'))
+            try:
+                assert await asyncio.to_thread(vault.entered.wait, 1)
+                vault.enabled = False
+            finally:
+                vault.release.set()
+                await pending
+            assert overlay.pin is None and reader.authors == []
+            overlay.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cursor', [
+    'https://other.invalid/v1/user/illusts?offset=3',
+    'https://app-api.pixiv.net/v1/user/illusts?user_id=92&offset=3',
+    'https://app-api.pixiv.net/v1/user/illusts?offset=3&offset=4',
+    'https://app-api.pixiv.net/v1/user/illusts?offset=0',
+])
+async def test_borrowed_author_never_uses_unvalidated_cursor(cursor):
+    from pixivvault_nicegui.viewer_metadata import BorrowedAuthorRead
+    from pixivvault_nicegui.external_vault import VaultError
+
+    class InvalidCursor(AuthorPremium):
+        def user_illusts(self, *args, **kwargs):
+            return dict(super().user_illusts(*args, **kwargs), next_url=cursor)
+
+    reader, vault = Reader(), InvalidCursor()
+    with pytest.raises(VaultError, match='invalid-response'):
+        await asyncio.to_thread(BorrowedAuthorRead(vault, reader, '91').fetch, checkpoint=lambda: None)
+    assert len(vault.calls) == 1 and not reader.authors
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_later_failure_keeps_cards_and_refuses_own_on_stop():
+    from pixivvault_nicegui.external_vault import VaultError
+
+    reader = Reader()
+    svc = services(reader)
+    vault = svc.external_vault = AuthorPremium()
+    client = Client(ui.page('/_author_borrow_later_stop'))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            await overlay.show('91', 'Author')
+            card, pin = overlay.gallery.cards['101'], overlay.pin
+            vault.failure = VaultError('pixiv-network-stopped')
+            await overlay.load_more()
+            assert overlay.pin is pin and not pin.closed
+            assert overlay.gallery.cards['101'] is card and not overlay.own_choice.visible
+            assert overlay.gallery.root.visible and not reader.authors
+            overlay.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_retry_after_off_never_dispatches_own():
+    reader = Reader()
+    svc = services(reader)
+    vault = svc.external_vault = AuthorPremium(opened=False)
+    client = Client(ui.page('/_author_borrow_retry_after_off'))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            await overlay.show('91', 'Author')
+            assert overlay.retry.visible and not reader.authors
+            vault.enabled = False
+            await overlay.retry_load()
+            assert not reader.authors and not vault.calls
+            await overlay.show('91', 'Author')
+            assert reader.authors == [('91', 'interactive')]
+            overlay.close()
+    finally:
+        client.delete()

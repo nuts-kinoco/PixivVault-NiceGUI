@@ -360,3 +360,39 @@ async def test_unfollowed_close_during_follow_preflight_does_not_send(action_sta
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
         client.delete()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_author_follow_ignores_lender_state_and_writes_as_owner(action_stack, monkeypatch):
+    from test_p3_viewer_author import AuthorPremium
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    stack = action_stack
+    account = await stack.actions.verify_account()
+    svc = services(stack.reader)
+    svc.external_vault = vault = AuthorPremium()
+    svc.pixiv_actions = stack.actions
+    svc.following_sync = SimpleNamespace(snapshot=lambda aid: SimpleNamespace(
+        account_id=aid, last_synced_at=time.strftime('%Y-%m-%dT%H:%M:%S'), authors=(),
+    ))
+    client = Client(ui.page('/_borrowed_author_follow_state'))
+    initial_reads = tuple(stack.http.reads)
+    try:
+        with client:
+            view = AuthorBrowseView(svc, stack.reader)
+            await view.show('91', 'Author')
+            assert account and tuple(stack.http.reads) == initial_reads and not stack.http.posts
+            binding = view.follow_actions
+            for _ in range(100):
+                if binding._following_snapshot is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert binding._following_snapshot is not None
+            assert binding.follow.text == 'フォロー'
+            assert await binding.click('follow', token(binding))
+            assert stack.http.following == {'91': 0}
+            assert len(stack.http.posts) == 1 and len(vault.calls) == 1
+            assert binding.follow.text == 'フォロー解除'
+            view.close()
+    finally:
+        client.delete()

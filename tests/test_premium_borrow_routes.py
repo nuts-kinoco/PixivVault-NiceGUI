@@ -547,3 +547,157 @@ def test_stop_and_unknown_never_start_own_fallback(error):
     own=OwnReader()
     with pytest.raises(Exception):RankingSource(own,Premium(error)).fetch(RankingQuery(tag='sample'))
     assert own.calls==[]
+
+
+@pytest.mark.parametrize('mode,r18,app_mode', [
+    ('daily', False, 'day'), ('weekly', True, 'week_r18'),
+    ('monthly', False, 'month'), ('rookie', False, 'week_rookie'),
+])
+def test_undated_ranking_uses_borrowed_api(mode, r18, app_mode):
+    class RankingPremium(ConfiguredPremium):
+        def ranking(self, **kwargs):
+            self.calls.append(kwargs)
+            values = dict(row(), x_restrict=int(r18), total_view=24,
+                          total_bookmarks=7, illust_ai_type=1, create_date='2020-01-01')
+            return {'illusts': [values]}
+
+    own, premium = OwnReader(), RankingPremium()
+    page = RankingSource(own, premium).fetch(RankingQuery(mode=mode, r18=r18, exclude_ai=True))
+    item, = page.items
+    assert page.route == 'borrowed'
+    assert premium.calls == [dict(mode=app_mode, date=None, offset=0)]
+    assert own.calls == []
+    assert item.rank == 1 and item.view_count == 24
+    assert item.record.bookmark_count == 7 and item.record.created_at == '2020-01-01'
+    assert item.previous_rank is item.rating_count is None
+
+
+def test_borrowed_ranking_preserves_cursor_positions_and_filters_unknown_ai():
+    class RankingPremium(ConfiguredPremium):
+        supports_page_sessions = True
+        session = object()
+
+        def ranking(self, **kwargs):
+            self.calls.append(kwargs)
+            if not kwargs['offset']:
+                unknown_ai = row(13)
+                unknown_ai.pop('illust_ai_type')
+                return {'illusts': [dict(row(), illust_ai_type=2), unknown_ai],
+                        'next_url': 'https://app-api.pixiv.net/v1/illust/ranking?mode=day&filter=for_ios&offset=2',
+                        '_borrow_session': self.session}
+            return {'illusts': [dict(row(), illust_ai_type=1)], '_borrow_session': self.session}
+
+    own, premium = OwnReader(), RankingPremium()
+    source = RankingSource(own, premium)
+    query = RankingQuery(exclude_ai=True)
+    first = source.fetch(query)
+    assert first.items == () and not first.exhausted
+    second = source.fetch(query, 2, previous=first)
+    item, = second.items
+    assert item.rank == 3 and second.exhausted
+    assert premium.calls[-1]['offset'] == 2
+    assert premium.calls[-1]['page_session'] is premium.session
+    assert own.calls == []
+    premium.enabled = False
+    with pytest.raises(ValueError):
+        source.fetch(query, 2, previous=first)
+    assert own.calls == []
+
+
+@pytest.mark.parametrize('content', ['manga', 'ugoira', 'novel'])
+def test_unsupported_borrowed_ranking_does_not_send_own(content):
+    own, premium = OwnReader(), ConfiguredPremium()
+    source = RankingSource(own, premium)
+    with pytest.raises(ValueError) as failure:
+        source.fetch(RankingQuery(content=content))
+    assert getattr(failure.value, 'code', None) == 'borrow-unsupported'
+    assert own.calls == premium.calls == []
+    premium.enabled = False
+    if content != 'novel':
+        assert source.fetch(RankingQuery(content=content)).route == 'own'
+        assert own.calls
+
+
+@pytest.mark.parametrize('failure_code', ['pixiv-network-stopped', 'payout-failed'])
+def test_undated_ranking_failure_never_uses_own(failure_code):
+    own = OwnReader()
+    with pytest.raises(ValueError) as failure:
+        RankingSource(own, ConfiguredPremium(failure_code)).fetch(RankingQuery())
+    assert getattr(failure.value, 'code', None) == failure_code
+    assert own.calls == []
+
+
+_AUTHOR_ROUTE = 'https://app-api.pixiv.net/v1/user/illusts'
+_AUTHOR_ACCESS = 'fixture-author-wire-access'
+
+
+def test_borrowed_author_get_is_pinned_and_uses_stop_gate(tmp_path):
+    from test_oauth_send_boundary import make_vault
+    v, request, scope = make_vault(tmp_path, [
+        wire.VaultResponse(200, dict(uid=1,
+            account=dict(access_token=_AUTHOR_ACCESS, user=dict(id=99)), expiresAt=4600000)),
+        wire.VaultResponse(200, {'illusts': [row()]}),
+        wire.VaultResponse(403, {}),
+    ])
+    try:
+        v.refresh(1)
+        page = v.user_illusts('7', with_page_session=True)
+        session = page['_borrow_session']
+        count = len(request.calls)
+        with pytest.raises(VaultError, match='stale-page'):
+            v.user_illusts('8', offset=3, page_session=session)
+        assert len(request.calls) == count
+        with pytest.raises(VaultError, match='pixiv-network-stopped'):
+            v.user_illusts('7', offset=3, page_session=session)
+        assert scope.gate.snapshot().blocked
+        assert len(request.calls) == count + 1
+        with pytest.raises(VaultError):
+            v.user_illusts('7', offset=3, page_session=session)
+        assert len(request.calls) == count + 1
+    finally:
+        v.close()
+
+
+def test_borrowed_author_wire_is_get_only_and_cookie_free():
+    seen = []
+
+    def request(method, url, **kwargs):
+        seen.append((method, url, kwargs['headers']))
+        return wire.VaultResponse(200, {'illusts': []})
+
+    t = transport(request)
+    t.user_illusts(_AUTHOR_ACCESS, user_id='7', offset=3)
+    (method, url, headers), = seen
+    assert method == 'GET' and url.split('?')[0] == _AUTHOR_ROUTE
+    assert parse_qs(urlsplit(url).query) == {
+        'user_id': ['7'], 'type': ['illust'], 'filter': ['for_ios'], 'offset': ['3']}
+    assert all(key.lower() != 'cookie' for key in headers)
+    assert headers['Authorization'] == 'Bearer ' + _AUTHOR_ACCESS
+    with pytest.raises(VaultError, match='pixiv-method-rejected'):
+        t._request('POST', _AUTHOR_ROUTE, {}, b'')
+    assert len(seen) == 1
+
+
+def test_cancelled_author_get_never_counts_as_a_borrowed_account_failure(tmp_path):
+    from test_oauth_send_boundary import make_vault
+    from pixivvault_nicegui.request_policy import request_scope
+
+    v, request, _ = make_vault(tmp_path, [
+        wire.VaultResponse(200, dict(uid=1,
+            account=dict(access_token=_AUTHOR_ACCESS, user=dict(id=99)), expiresAt=4600000)),
+        wire.VaultResponse(200, {'illusts': []}),
+    ])
+
+    def cancelled():
+        raise VaultError('stale-page')
+
+    try:
+        v.refresh(1)
+        count = len(request.calls)
+        with request_scope(before_send=cancelled):
+            with pytest.raises(VaultError, match='stale-page'):
+                v.user_illusts('7')
+        assert len(request.calls) == count
+        assert v._snapshot()[1]['slots']['1']['consecutive_failures'] == 0
+    finally:
+        v.close()
