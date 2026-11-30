@@ -251,7 +251,6 @@ class NativeProfileView:
                 if self._active and result in ('storage', 'failed', 'cookie'):
                     self.snapshot = self.store.snapshot()
                     self.draft_cookie = self.snapshot.cookie_file
-                    self.draft_parent = self.snapshot.save_parent
                 return result
 
             await self._apply_settings(import_selected)
