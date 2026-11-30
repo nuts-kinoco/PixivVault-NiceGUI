@@ -295,3 +295,21 @@ def test_failed_401_restore_keeps_marker_for_retry(tmp_path, monkeypatch):
     with pytest.raises(ManagedNetworkStopped) as stopped:
         scope.require_allowed()
     assert stopped.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_stop_summary_keeps_details_in_expandable_section(tmp_path):
+    from pixivvault_nicegui.ui.shared_get_recovery_view import SharedGetRecoveryView
+    scope = generated_shared_scope(tmp_path)
+    client = Client(ui.page('/stop-compact-summary'))
+    try:
+        with client:
+            view = SharedGetRecoveryView(scope)
+            try:
+                assert view.entry.parent_slot.parent is view.summary_reason.parent_slot.parent
+                assert view.summary.parent_slot.parent is view.summary_details
+                assert not view.summary_details.value
+            finally:
+                view.close()
+    finally:
+        client.delete()
