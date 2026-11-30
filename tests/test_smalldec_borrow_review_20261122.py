@@ -53,9 +53,8 @@ def app_vault(tmp_path, monkeypatch):
     return root, protection, launch
 
 
-@pytest.mark.parametrize('session_only', [True, False], ids=['session', 'persistent'])
 @pytest.mark.asyncio
-async def test_shell_off_choice_stops_real_service_keeper_and_controls_restart(app_vault, session_only):
+async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vault):
     root, protection, launch = app_vault
     vault, gate, _ = create(root, protection, [1000])
     enable(gate, True)
@@ -78,25 +77,12 @@ async def test_shell_off_choice_stops_real_service_keeper_and_controls_restart(a
             try:
                 assert shell.borrow_switch.value
                 await shell.borrow_changed(SimpleNamespace(value=False))
-                assert shell.borrow_switch.value
-                dialog = shell.borrow_dialog
-                assert dialog.off_choices.visible
-                await dialog.request_disable(session_only=session_only)
-                assert not dialog.off_choices.visible
                 assert not shell.borrow_switch.value and not vault.status()['open']
+                controls = {element.props.get('data-testid') for element in shell.root.descendants()}
+                assert not controls & {'premium-setup-shell', 'premium-recovery-shell', 'premium-off-choices'}
                 await asyncio.to_thread(keeper.join, 5)
                 assert not keeper.is_alive()
                 assert len(transport.calls) == 1
-                if session_only:
-                    await asyncio.wait_for(shell.borrow_changed(SimpleNamespace(value=True)), 5)
-                    assert shell.borrow_switch.value and not dialog.password_dialog.value
-                    resumed_keeper = vault._keeper
-                    assert resumed_keeper is not keeper and resumed_keeper.is_alive()
-                    await shell.borrow_changed(SimpleNamespace(value=False))
-                    await dialog.request_disable(session_only=True)
-                    await asyncio.to_thread(resumed_keeper.join, 5)
-                    assert not resumed_keeper.is_alive()
-                    assert len(transport.calls) == 1
             finally:
                 shell.close()
     finally:
@@ -106,12 +92,9 @@ async def test_shell_off_choice_stops_real_service_keeper_and_controls_restart(a
 
     services, transport = launch()
     try:
-        assert services.premium_authorization.status()['enabled'] is session_only
-        if session_only:
-            assert services.external_vault._keeper is not None
-        else:
-            assert services.external_vault._keeper is None and transport.calls == []
-            assert not (root / 'premium-material.dpapi').exists()
+        assert not services.premium_authorization.status()['enabled']
+        assert services.external_vault._keeper is None and transport.calls == []
+        assert not (root / 'premium-material.dpapi').exists()
     finally:
         vault = services.external_vault
         services.close()
@@ -142,7 +125,7 @@ def test_benchmark_override_never_starts_service_keeper(app_vault, monkeypatch, 
 
 @pytest.mark.parametrize('revoked', [False, True], ids=['missing-proof', 'old-off'])
 @pytest.mark.asyncio
-async def test_locked_initialized_vault_off_has_non_modal_setup(app_vault, revoked):
+async def test_locked_initialized_vault_opens_password_dialog_from_toggle(app_vault, revoked):
     root, protection, launch = app_vault
     vault, gate, _ = create(root, protection, [1000])
     vault.initialize('fixture-vault-password', '1', 'fixture-signing-key')
@@ -158,8 +141,12 @@ async def test_locked_initialized_vault_off_has_non_modal_setup(app_vault, revok
             try:
                 assert not shell.borrow_switch.value
                 assert not shell.borrow_dialog.password_dialog.value
-                assert shell.borrow_setup_button.visible
-                assert shell.borrow_dialog.notice.text
+                task = asyncio.create_task(shell.borrow_changed(SimpleNamespace(value=True)))
+                await asyncio.sleep(0)
+                assert shell.borrow_dialog.password_dialog.value
+                assert not shell.borrow_dialog.setup_note.visible
+                shell.borrow_dialog.cancel_password_prompt()
+                await task
                 assert services.external_vault._keeper is None and transport.calls == []
             finally:
                 shell.close()

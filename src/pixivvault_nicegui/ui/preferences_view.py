@@ -6,7 +6,6 @@ from .management_dialog import managed_dialog
 from .action_controls import (
     danger_button, dialog_actions, dialog_card, notify_action, outlined_input, outlined_select, primary_button, secondary_button,
 )
-from .premium_recovery_view import PremiumRecoveryPanel
 from .. import __version__
 from ..preferences import SPECS, SPEC_BY_KEY, PreferencesError
 from ..legacy_metadata_export import LegacyMetadataExportError
@@ -143,7 +142,7 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, vault=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
@@ -166,7 +165,6 @@ class PreferencesView:
         self._tagger_verifying=0
         self._tagger_pending=False
         self._tagger_verification_failed = False
-        self.vault=vault
         self.enabled_keys=frozenset(enabled_keys)
         if not self.enabled_keys.issubset(SPEC_BY_KEY):
             raise ValueError('unknown preference consumer')
@@ -205,24 +203,6 @@ class PreferencesView:
         self._cache_limit_fields={}
         self.dialog=managed_dialog().props('persistent no-shake data-testid=preferences-dialog')
         self.dialog.on('keyup', self._on_dialog_key, js_handler="(event) => { if (event.key === 'Escape') emit({key: event.key}); }")
-
-    def _vault_state_changed(self, label, group):
-        if self.closed:
-            return
-        try:
-            state = self.vault.status()
-            message = ('ロック解除済み・検索時にトークンの有効期限を確認します。' if state.get('open') else
-                       'ロック中' if state.get('initialized') else '保管庫は未設定です。')
-            alert = bool(state.get('oauth_review_required'))
-            if alert:
-                message += ' 更新結果の確認が必要です。'
-        except Exception:
-            message = '状態を確認できません。'
-            alert = True
-        _set_status_alert(label, alert)
-        label.set_text(message)
-        if alert:
-            group.open()
 
     def open(self):
         if self.closed or (self.learning_reset is not None and self.learning_reset.busy):
@@ -271,7 +251,6 @@ class PreferencesView:
                     message = '設定を読み込めません。保存は行いません。'
                 if self.snapshot is not None:
                     self._build_settings(epoch)
-                self._build_vault_settings()
                 if self.build_learning_reset is not None:
                     with settings_group('学習状況', heading_testid='preferences-learning-heading'):
                         self.learning_reset = self.build_learning_reset(
@@ -370,25 +349,6 @@ class PreferencesView:
             lambda _: self._sync_cache_limit_visibility()
             if self.opened and not self.closed and self._epoch == epoch else None)
         self._sync_cache_limit_visibility()
-
-    def _build_vault_settings(self):
-        if self.vault is None:
-            return
-        with settings_group('借用プレミアムの状態', collapsible=True, default_open=False) as group:
-            state_label = ui.label('').classes('pv-subtitle').props('data-testid=premium-vault-state')
-            self._vault_state_changed(state_label, group)
-            try:
-                pool = self.vault.premium_pool_status()
-            except Exception:
-                group.open()
-                ui.label('利用回数を確認できません。').classes('pv-subtitle pv-alert-banner').props(
-                    'role=alert data-testid=premium-vault-budget-error')
-            else:
-                for slot in pool:
-                    ui.label(f"登録{slot['index']}：払い出し5時間 {slot['payouts']}/{slot['payout_limit']}件・借用1分 {slot['borrowed']}/{slot['borrow_limit']}件・待機 {int(slot['wait'])}秒").props('data-testid=premium-request-budget')
-            self.vault_recovery = PremiumRecoveryPanel(
-                self.vault, gate=getattr(self.vault, 'premium_authorization', None),
-                on_change=lambda: self._vault_state_changed(state_label, group))
 
     def _build_preference_group(self, title, specs, *, hint=None):
         visual = title == '絵柄・構図の推論' and self.visual_service is not None

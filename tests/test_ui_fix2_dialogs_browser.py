@@ -38,7 +38,7 @@ def serve(scratch, port):
 
     @ui.page(ROUTE)
     def view(theme: str = 'light', export_error: bool = False, initialized: bool = False,
-             stops: str = '', pending_vault: bool = False):
+             stops: str = ''):
         ui.add_css(CSS)
         ui.dark_mode(theme == 'dark')
 
@@ -52,16 +52,6 @@ def serve(scratch, port):
             begin_prompt=lambda: 1, end_prompt=lambda *_args, **_kwargs: None,
             vault=SimpleNamespace(status=lambda: dict(initialized=initialized)),
         )
-        if pending_vault:
-            from tempfile import mkdtemp
-            from pixivvault_nicegui.external_vault import VaultError
-            from test_oauth_send_boundary import make_vault, payout
-            gate.vault, _, _ = make_vault(Path(mkdtemp(dir=scratch)), [payout(), VaultError('transport-failed')])
-            try:
-                gate.vault.refresh(1)
-            except VaultError as error:
-                assert error.code == 'pixiv-outcome-uncertain'
-            ui.context.client.on_delete(gate.vault.close)
         premium = PremiumGateDialog(gate, default_uid_path=None)
         migration = StopMigrationView(None)
         profile = NativeProfileView(NativeProfileStore(scratch / 'profile'))
@@ -112,7 +102,6 @@ def serve(scratch, port):
         SharedGetRecoveryView(SimpleNamespace(preview_uncertain_get_recovery=lambda: plan))
         StopRecoveryPanel(SimpleNamespace(create_migration_view=lambda: migration))
         ui.button('借用プレミアム', on_click=premium.request_enable).props('data-testid=ui-fix2-open-premium')
-        ui.button('通信結果', on_click=premium.open_recovery).props('data-testid=ui-fix2-open-communication')
         ui.button('正式移行', on_click=migration.open).props('data-testid=ui-fix2-open-migration')
         ui.button('起動と保存先', on_click=profile.open).props('data-testid=ui-fix2-open-profile')
         ui.button('設定', on_click=preferences.open).props('data-testid=ui-fix2-open-preferences')
@@ -186,34 +175,6 @@ def dialog_page(dialog_browser):
         page.goto(url, wait_until='domcontentloaded')
         page.wait_for_function('window.did_handshake === true')
         yield page, expect
-    finally:
-        page.close()
-
-
-@pytest.mark.parametrize('theme', ('light', 'dark'))
-def test_vault_recovery_has_outlined_buttons_and_confirmed_discard(dialog_browser, theme):
-    expect, context, url = dialog_browser
-    page = context.new_page()
-    try:
-        page.goto(f'{url}?theme={theme}&pending_vault=true')
-        page.get_by_test_id('ui-fix2-open-communication').click()
-        panel = page.get_by_test_id('premium-recovery')
-        expect(panel.get_by_test_id('premium-recovery-guide')).to_contain_text('更新結果が未確認')
-        discard = panel.get_by_test_id('premium-recovery-discard')
-        expect(discard).to_be_disabled()
-        panel.get_by_test_id('premium-recovery-confirm-discard').click()
-        expect(discard).to_be_enabled()
-        for action in ('reopen', 'recover', 'discard'):
-            button = panel.get_by_test_id(f'premium-recovery-{action}')
-            expect(button).to_have_class(re.compile('q-btn--outline'))
-            assert button.evaluate("el => getComputedStyle(el, '::before').borderTopWidth") == '1px'
-        if output := os.environ.get('VAULTFIX_SHOT_DIR'):
-            page.screenshot(path=str(Path(output) / f'recovery-{theme}.png'), animations='disabled')
-        panel.locator('input[data-testid=premium-recovery-password], [data-testid=premium-recovery-password] input').fill(
-            'generated-password')
-        discard.click()
-        expect(panel.get_by_test_id('premium-recovery-result')).to_contain_text('1 件破棄しました')
-        expect(panel.get_by_test_id('premium-recovery-guide')).to_contain_text('確認できません')
     finally:
         page.close()
 
@@ -440,7 +401,6 @@ def test_settings_export_success_notification_has_readable_text(dialog_page):
 
 
 @pytest.mark.parametrize(('opener_id', 'dialog_id'), [
-    ('ui-fix2-open-communication', 'premium-recovery-dialog'),
     ('ui-fix2-open-profile', 'native-profile-dialog'),
     ('shared-get-recovery-open', 'shared-get-recovery-dialog'),
     ('stop-recovery-open', 'stop-recovery-dialog'),
@@ -539,7 +499,6 @@ def test_settings_tab_cycles_and_escape_restores_opener(dialog_browser, theme):
 
 
 @pytest.mark.parametrize(('opener_id', 'dialog_id'), [
-    ('ui-fix2-open-communication', 'premium-recovery-dialog'),
     ('ui-fix2-open-profile', 'native-profile-dialog'),
     ('shared-get-recovery-open', 'shared-get-recovery-dialog'),
     ('stop-recovery-open', 'stop-recovery-dialog'),

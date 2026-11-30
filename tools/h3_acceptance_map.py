@@ -13,7 +13,7 @@ SCREENS = {
          'library', 'bookmarks', 'recommend'), 1)},
     'U-S11-backup': 'history', 'U-S12-history': 'view-history',
     'U-S15-settings': 'settings', 'U-S16-settings': 'extension',
-    'U-S17-settings': 'premium-recovery', 'U-S18': 'automation',
+    'U-S17-settings': 'settings', 'U-S18': 'automation',
     'U-S18-automation': 'automation', 'U-S18-scheduler': 'scheduler',
     'U-S19-metadata': 'metadata', 'U-S20': 'request-limit',
     'U-S20-stop-details': 'stop-details', 'U-S26-bulk-confirm': 'queue-delete-confirm',

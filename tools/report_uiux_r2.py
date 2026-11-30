@@ -45,8 +45,8 @@ def owner(row):
             or re.search(r'\[data-testid="(?:tab-|theme-toggle|cookie-banner|auth-status|db-status-banner|pixiv-home)', selector)
             or screen.startswith(('shared-log', 'request-'))):
         return 0
-    if screen in {'settings', 'extension', 'extension-confirm', 'communication-result', 'borrow-on',
-                  'premium-recovery', 'toast-success', 'toast-error'} or screen.startswith(('startup-', 'stop-')):
+    if screen in {'settings', 'extension', 'extension-confirm', 'borrow-on',
+                  'toast-success', 'toast-error'} or screen.startswith(('startup-', 'stop-')):
         return 1
     if screen.startswith(('download', 'queue', 'failed', 'dedup', 'scheduler', 'metadata')):
         return 2

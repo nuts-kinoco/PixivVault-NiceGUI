@@ -66,8 +66,6 @@ SCREENS = {
     'stop-recovery': 'error',
     'stop-uncertain': 'error',
     'borrow-on': 'normal',
-    'premium-recovery': 'normal',
-    'communication-result': 'normal',
     'request-wait': 'loading',
     'request-limit': 'error',
     'shared-log': 'normal empty',

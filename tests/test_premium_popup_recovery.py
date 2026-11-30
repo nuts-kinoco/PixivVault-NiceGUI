@@ -1,6 +1,5 @@
 """Premium ON popup recovery: default UID file, uncertain send, legacy vault password."""
 import asyncio
-import copy
 import pytest
 from nicegui import Client, ui, core
 from pixivvault_nicegui.premium_gate import PremiumGateError
@@ -155,35 +154,6 @@ async def test_signing_key_input_is_recreated_each_time_popup_opens(tmp_path, mo
 
 
 @pytest.mark.asyncio
-async def test_uncertain_send_does_not_block_on_and_explains_when_it_does(tmp_path, monkeypatch):
-    h = Harness(tmp_path, monkeypatch)
-    try:
-        h.open_dialog()
-        await h.submit(TEST_PASSWORD, 'first-key', b'12345\n67890')
-        with h.vault._mutex:
-            data = copy.deepcopy(h.vault._data)
-            data['slots']['12345']['oauth_send_pending'] = True
-            h.vault._commit(data, h.vault._key, h.vault._meta, h.vault._revision)
-            h.vault._data = data
-        h.gate.disable()
-        h.keeper.clear()
-        await h.submit(TEST_PASSWORD)  # plain ON works and starts nothing
-        assert h.gate.status()['enabled'] and h.vault.status()['open'] and h.keeper == []
-        assert '停止したまま' in h.dialog.notice.text
-        assert h.vault._snapshot()[1]['slots']['12345']['oauth_send_pending'] is True
-        h.gate.disable()
-        await h.submit(TEST_PASSWORD, 'new-key')  # explicit change is refused with an explanation
-        assert not h.gate.status()['enabled']
-        text = h.dialog.notice.text
-        assert 'OFFのまま' in text and '変更を加えていません' in text and text.startswith(vault_unlock_error_message('pixiv-outcome-uncertain'))
-        h.vault.unlock(TEST_PASSWORD)  # inspect stored state locally; nothing was discarded
-        assert h.vault._snapshot()[1]['slots']['12345']['oauth_send_pending'] is True
-        assert h.vault._snapshot()[1]['secret_key'] == 'first-key'
-    finally:
-        h.close()
-
-
-@pytest.mark.asyncio
 async def test_legacy_vault_password_second_field_enables(tmp_path, monkeypatch):
     h = Harness(tmp_path, monkeypatch)
     try:
@@ -195,7 +165,7 @@ async def test_legacy_vault_password_second_field_enables(tmp_path, monkeypatch)
         assert h.gate.status()['enabled'] and h.vault.status()['open']
         assert h.vault._snapshot()[1]['secret_key'] == 'legacy-key'
         assert not d.legacy_box.visible and d.main_box.visible and d.legacy is None
-        assert 'ON' in d.notice.text
+        assert not d.notice.text
         # OFF removes the derived material, so the earlier password is asked again
         h.gate.disable()
         await h.submit(TEST_PASSWORD, legacy=LEGACY_PASSWORD)
@@ -280,9 +250,8 @@ def test_messages_no_longer_point_to_removed_shaft_tab():
              'pixiv-network-stopped', 'pixiv-outcome-uncertain')
     for code in codes:
         text = unavailable_message(code)
-        assert text and 'Shaft連携' not in text and '外部連携' not in text
-        assert '借用プレミアム' in text
+        assert text and 'Shaft連携' not in text and '借用プレミアムの状態' not in text
     # shown while the switch may be ON: must not claim the switch is OFF
     assert 'OFFのまま' not in unavailable_message('pixiv-outcome-uncertain')
     text = unavailable_message('borrow-accounts-unavailable', reason='not-premium')
-    assert 'Shaft連携' not in text and '借用プレミアム' in text
+    assert 'Shaft連携' not in text and '借用プレミアムの状態' not in text

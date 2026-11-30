@@ -18,4 +18,5 @@ def test_load_classification(monkeypatch,failure,code):
 def test_unknown_and_lock():
     assert vault_unlock_error_message(None) is None
     assert 'パスワード' in vault_unlock_error_message('unlock-failed')
-    assert '復号' in vault_unlock_error_message('invalid-ciphertext')
+    for code in ('invalid-ciphertext', 'vault-permission-denied', 'vault-io-error'):
+        assert vault_unlock_error_message(code) == '借用プレミアムを利用できないため、OFF にしました。'

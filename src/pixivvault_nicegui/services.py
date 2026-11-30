@@ -938,10 +938,7 @@ class ApplicationServices:
                 self._public_images.set_retry_policy(self._request_retry)
                 if self.ranking_source is not None:
                     self.ranking_source.vault = self.external_vault
-                if (self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']
-                        and not self.external_vault.status().get('oauth_review_required')):
-                    # A stopped pending vault still needs the local recovery UI.
-                    # Do not turn its intentional keeper refusal into app failure.
+                if self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']:
                     self.external_vault.start_keeper()
             if self.managed_downloads is not None and (self.novel_jobs is not None or self.ugoira is not None):
                 from .author_media import AuthorMediaService

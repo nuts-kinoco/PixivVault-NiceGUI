@@ -723,60 +723,72 @@ class ExternalVaultService:
                     if len(pending)!=1:raise VaultError('known-result-unavailable')
                     uid=pending[0];current=self._revision
                     candidate,base,directory=self._verified_known_result(uid,current)
-                    self._commit(candidate,self._key,self._meta,current)
-                    self._data=candidate;self._pages.clear();self._round=0;self._epoch+=1
-                    try:
-                        self._known_result_retention.release_failed(base,
-                            hashlib.sha256(_read_bounded(directory/'proof.enc',LIMIT+28)).hexdigest(),
-                            self._key,self.crypto)
-                    except Exception:self._known_result_retention_state='unavailable'
+                    self._publish_resolved_updates(candidate,(base,directory))
                     return False  # The only pending slot has been resolved.
                 except Exception:
                     self.lock()
                     raise
         finally:self._busy.release()
-    def discard_unconfirmed_updates(self,password):
-        """Publish one authenticated generation retiring every pending credential."""
-        self._require_running()
-        if not self._busy.acquire(False):raise VaultError('busy')
-        try:
-            with self._mutex:
-                self.lock()
-                try:
-                    self._unlock_password(password)
-                    pending=[uid for uid in self._data['shaft_uids']
-                             if self._data['slots'][str(uid)].get('oauth_send_pending')]
-                    if len(pending)==1:
-                        try:self._verified_known_result(pending[0],self._revision)
-                        except VaultError as error:
-                            if error.code!='known-result-unavailable':raise
-                        else:raise VaultError('known-result-available')
-                    candidate=copy.deepcopy(self._data)
-                    digests=[]
-                    count=0
-                    for slot in candidate['slots'].values():
-                        if not slot.pop('oauth_send_pending',False):continue
-                        count+=1
-                        submitted=slot.pop('oauth_send_digest',None)
-                        if submitted is not None:
-                            digests.append(submitted)
-                        else:
-                            # Older pending generations never recorded the sent
-                            # fingerprint. Require a usable payout without OAuth.
-                            slot['require_fresh_payout']=True
-                        if slot.get('refresh_token'):
-                            digests.append(hashlib.sha256(slot['refresh_token'].encode('utf-8')).hexdigest())
-                        for field in TOKEN_FIELDS+('account_uid','token_expires_at_ms','token_fetched_at'):
-                            slot.pop(field,None)
-                    if count:
-                        self._compact_rejections(candidate,self._key,extra_digests=digests)
-                        self._commit(candidate,self._key,self._meta,self._revision)
-                        self._data=candidate;self._round=0
-                    return count
-                except BaseException:
-                    self.lock()
-                    raise
-        finally:self._busy.release()
+    def _retire_pending_credentials(self,data):
+        digests=[]
+        for slot in data['slots'].values():
+            if not slot.pop('oauth_send_pending',False):continue
+            submitted=slot.pop('oauth_send_digest',None)
+            if submitted is not None:
+                digests.append(submitted)
+            else:
+                # Older records have no fingerprint for the sent credential.
+                slot['require_fresh_payout']=True
+            if slot.get('refresh_token'):
+                digests.append(hashlib.sha256(slot['refresh_token'].encode('utf-8')).hexdigest())
+            for field in TOKEN_FIELDS+('account_uid','token_expires_at_ms','token_fetched_at'):
+                slot.pop(field,None)
+        if digests:self._compact_rejections(data,self._key,extra_digests=digests)
+
+    def _publish_resolved_updates(self,data,record=None):
+        self._commit(data,self._key,self._meta,self._revision)
+        self._data=data;self._pages.clear();self._round=0;self._epoch+=1
+        if record is not None:
+            base,directory=record
+            try:
+                self._known_result_retention.release_failed(base,
+                    hashlib.sha256(_read_bounded(directory/'proof.enc',LIMIT+28)).hexdigest(),
+                    self._key,self.crypto)
+            except Exception:self._known_result_retention_state='unavailable'
+
+    def _resolve_pending_borrow(self,*,busy_held=False):
+        """Resolve an authenticated generation without sending any requests."""
+        with self._mutex:
+            if self._data is None:return
+            pending=[uid for uid in self._data['shaft_uids']
+                     if self._data['slots'][str(uid)].get('oauth_send_pending')]
+            if not pending:return
+            self._require_running()
+            # The foreground operation owns this lock through response and save.
+            # Never wait on it while holding the vault mutex.
+            if not busy_held and not self._busy.acquire(False):raise VaultError('busy')
+            try:
+                self._require_transport_healthy()
+                candidate=record=None
+                for uid in pending:
+                    try:candidate,base,directory=self._verified_known_result(uid,self._revision)
+                    except VaultError as error:
+                        if error.code!='known-result-unavailable':raise
+                    else:
+                        record=(base,directory)
+                        break
+                if candidate is None:candidate=copy.deepcopy(self._data)
+                self._retire_pending_credentials(candidate)
+                self._publish_resolved_updates(candidate,record)
+            except Exception:
+                raise VaultError('premium-recovery-failed') from None
+            finally:
+                if not busy_held:self._busy.release()
+
+    def _prepare_borrow(self,*,busy_held=False):
+        gate=getattr(self,'premium_authorization',None)
+        prepare=getattr(gate,'prepare_borrow',None)
+        if prepare is not None:prepare(busy_held=busy_held)
     def update_config(self,*,secret_key='',uid_text=''):
         """Update an opened vault from explicit text; no file import or fetch."""
         if not self._busy.acquire(False):raise VaultError('busy')
@@ -962,7 +974,7 @@ class ExternalVaultService:
         self._collect_completed_records()
         if uid is None:uid=keeper_plan(data,now)[0]
         if uid not in data['shaft_uids']:raise VaultError('unknown-slot')
-        # Fail closed globally until a separately reviewed explicit resolution.
+        # The keeper never resolves a pending update on an automatic tick.
         if any(s.get('oauth_send_pending',False) for s in data['slots'].values()):
             raise VaultError('pixiv-outcome-uncertain')
         slot=data['slots'][str(uid)]
@@ -1169,6 +1181,7 @@ class ExternalVaultService:
         self._require_running()
         if not self._busy.acquire(False):raise VaultError('busy')
         try:
+            if not proactive:self._prepare_borrow(busy_held=True)
             epoch,data=self._snapshot();self._refresh(epoch,data,uid,proactive)
             return self.status()
         finally:self._busy.release()
@@ -1218,14 +1231,16 @@ class ExternalVaultService:
                 while not stop.is_set():
                     try:wait=self.keeper_tick(_stop=stop)
                     except VaultError as error:
-                        # A sent Pixiv request with no observed status may
-                        # have succeeded. Do not replay it on the next
-                        # automatic keeper tick; only an explicit later
-                        # operation can start another keeper.
-                        if error.code in ('keeper-stopped','vault-closing','pixiv-outcome-uncertain','pixiv-network-stopped',
+                        # A pending OAuth update pauses the keeper until a foreground
+                        # borrow resolves it. While paused, keeper_tick sends nothing.
+                        if (error.code=='pixiv-outcome-uncertain'
+                                and getattr(self,'premium_authorization',None) is not None
+                                and self.status()['oauth_review_required']):
+                            wait=300
+                        elif error.code in ('keeper-stopped','vault-closing','pixiv-outcome-uncertain','pixiv-network-stopped',
                                 'vault-persistence-failed','vault-too-large','rejected-history-unavailable',
                                 'generation-conflict','socket-shutdown-unverified'):return
-                        wait=self._keeper_next_wait()
+                        else:wait=self._keeper_next_wait()
                     except Exception:wait=300
                     if stop.wait(max(1,min(wait,900))):return
             self._keeper=threading.Thread(target=run,name='pixivvault-external-token-keeper',daemon=True);self._keeper.start()
@@ -1258,8 +1273,12 @@ class ExternalVaultService:
         try:
             self._require_running()
             self._require_premium()
+            with self._mutex:
+                if self._epoch!=wait_epoch:raise VaultError('stale-session')
+            self._prepare_borrow(busy_held=True)
             epoch,data=self._snapshot()
-            if epoch!=wait_epoch:raise VaultError('stale-session')
+            if any(slot.get('oauth_send_pending') for slot in data['slots'].values()):
+                raise VaultError('pixiv-outcome-uncertain')
             if self.transport is None:raise VaultError('transport-unavailable')
             query=tuple(sorted((k,v) for k,v in params.items() if k!='offset'))
             pinned=page_session is not None

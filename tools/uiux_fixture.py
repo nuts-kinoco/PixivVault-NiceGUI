@@ -323,7 +323,7 @@ def open_port(page, cell, specs):
         p5.smoke.set_theme(page, cell.theme)
         return True, None
     if key in {'settings', 'extension', 'extension-confirm', 'toast-success', 'toast-error',
-               'premium-recovery', 'startup-and-storage', 'learning-reset'}:
+               'startup-and-storage', 'learning-reset'}:
         opener = settings(page)
         if key in {'extension', 'extension-confirm'}:
             if not page.get_by_test_id('extension-status').filter(visible=True).count():
@@ -342,14 +342,12 @@ def open_port(page, cell, specs):
             ready(page, 'learning-reset-confirm')
         if key == 'startup-and-storage':
             ready(page, 'native-profile-pick-folder').scroll_into_view_if_needed()
-        if key == 'premium-recovery':
-            ready(page, 'premium-recovery').scroll_into_view_if_needed()
         if key == 'settings' and state == 'error':
             wait_label(ready(page, 'preferences-status'), re.compile('設定を読み込めません'))
         return True, opener
-    if key in {'borrow-on', 'communication-result'}:
-        opener = click(page, 'premium-borrow-toggle' if key == 'borrow-on' else 'premium-recovery-shell')
-        ready(page, 'premium-password-confirm' if key == 'borrow-on' else 'premium-recovery-close')
+    if key == 'borrow-on':
+        opener = click(page, 'premium-borrow-toggle')
+        ready(page, 'premium-password-confirm')
         return True, opener
     if key in {'view-history', 'metadata-ledger', 'shared-log', 'shared-log-collapsed'}:
         if key == 'view-history':
