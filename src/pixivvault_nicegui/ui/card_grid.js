@@ -213,7 +213,7 @@ export default {
         </div>
       </div>
       </template>
-      <slot name="more" :active="grid_active" :send="() => send(null, 'more')" />
+      <div class="pv-more-anchor" style="display:contents"></div>
       <span v-for="session in menuSession ? [menuSession] : []" :key="session.sequence"
             class="pv-card-menu-anchor" :style="{left: session.x + 'px', top: session.y + 'px'}">
         <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu"
