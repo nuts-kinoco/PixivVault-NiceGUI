@@ -14,7 +14,9 @@ from nicegui import background_tasks, ui
 
 from .management_dialog import managed_dialog
 
-from .action_controls import dialog_actions, dialog_card, outlined_select, primary_button, secondary_button
+from .action_controls import (
+    dialog_actions, dialog_card, notify_action, outlined_select, primary_button, secondary_button,
+)
 
 from ..native_profile import NativeProfileConflict, NativeProfileError, default_save_parent
 
@@ -42,10 +44,14 @@ class NativeProfileView:
         self.apply_profile_settings = None
         self.dialog = managed_dialog().props('persistent no-shake data-testid=native-profile-dialog')
 
-        self.dialog.on('keyup.esc.stop', self.cancel)
+        @background_tasks.await_on_shutdown
+        async def finish_on_escape():
+            await self.finish_editing()
+        self.dialog.on('keyup.esc.stop', finish_on_escape)
         self.snapshot = None
         self.draft_cookie = None
         self.draft_parent = None
+        self.default_parent = None
         self.status = None
         self.cookie_value = None
         self.folder_value = None
@@ -62,6 +68,8 @@ class NativeProfileView:
         self._active = False
         self._closed = False
         self._standalone = False
+        self.on_conflict = None
+        self.reload_button = None
         self._request_status = None
 
     def open(self) -> None:
@@ -87,6 +95,9 @@ class NativeProfileView:
         self._active = True
         self._busy = False
         self._picking = False
+        self._activation_pending = False
+        self._expected_revision = None
+        self.reload_button = None
         epoch = self._epoch
         self._stop_request_status()
         policy = getattr(self, 'request_retry_policy', None)
@@ -108,6 +119,7 @@ class NativeProfileView:
                 await self.choose_model()
         try:
             self.snapshot = self.store.snapshot()
+            self._expected_revision = self.snapshot.revision
         except NativeProfileError:
             self.snapshot = None
         self.draft_cookie = self.snapshot.cookie_file if self.snapshot else None
@@ -119,7 +131,13 @@ class NativeProfileView:
         self.folder_button = None
         self.auth_button = None
         self.save_button = None
-        with ui.column().classes('w-full pv-native-profile gap-2'):
+        if not standalone and not embedded:
+            if not hasattr(self, 'container'):
+                self.container = ui.column().classes('w-full')
+            target = self.container
+        else:
+            target = ui.context.slot.parent
+        with target, ui.column().classes('w-full pv-native-profile gap-2'):
             with ui.element('div').classes('pv-settings-fields'):
                 with ui.column().classes('pv-settings-field'):
                     ui.label('Pixiv Cookieファイル').classes('pv-section-heading pv-serif-heading')
@@ -140,7 +158,10 @@ class NativeProfileView:
                         self.folder_button = secondary_button('保存先を選択', choose_folder, icon='folder_open',
                             testid='native-profile-pick-folder')
                         self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
-                        secondary_button('選択解除', lambda:self.clear_folder() if self._epoch == epoch else None,
+                        async def clear_folder():
+                            if self._epoch == epoch:
+                                await self.clear_folder()
+                        secondary_button('選択解除', clear_folder,
                             testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(
                     'w-full pv-settings-expansion').props('dense header-class=pv-focus-ring data-testid=native-gpu-section'):
@@ -160,30 +181,33 @@ class NativeProfileView:
             self.status = ui.label('' if self.snapshot else '設定を読み込めません。旧設定は保持されています。').classes(
                 'pv-subtitle pv-compact-status').props(
                 'data-testid=native-profile-status role=status')
-            self.auth_button = None
-            with dialog_actions():
-                if self.verify_auth is not None or self.reserve_auth_button:
-                    self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
-                        testid='native-profile-auth-check')
-                    self.auth_button.set_visibility(self.verify_auth is not None)
-                    self.auth_button.set_enabled(self.verify_auth is not None and self.draft_cookie is not None)
-                secondary_button('取消', lambda:self.cancel() if self._epoch == epoch else None,
-                                 testid='native-profile-cancel')
-                @background_tasks.await_on_shutdown
-                async def save():
-                    if self._epoch != epoch or self._busy or self._picking:
-                        return
-                    if self.save_profile_settings is None:
-                        self.save()
-                        return
-                    await self._apply_settings(lambda: self.save_profile_settings(self._persist))
+            if self.import_cookie is None or not embedded:
+                with dialog_actions():
+                    if self.import_cookie is None and (self.verify_auth is not None or self.reserve_auth_button):
+                        self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
+                            testid='native-profile-auth-check')
+                        self.auth_button.set_visibility(self.verify_auth is not None)
+                    if not embedded:
+                        reload_profile = self.open if standalone else self.reload_inline
+                        self.reload_button = secondary_button('変更を破棄して再読込', reload_profile,
+                            icon='refresh', testid='native-profile-reload')
+                        self.reload_button.set_visibility(False)
 
-                if embedded:
-                    self.save_button = secondary_button('起動設定を保存', save, icon='save',
-                                                        testid='native-profile-save', outline=True)
-                else:
-                    self.save_button = primary_button('保存', save, icon='save', testid='native-profile-save')
-                self.save_button.set_enabled(self.snapshot is not None)
+                        @background_tasks.await_on_shutdown
+                        async def finish():
+                            if self._epoch == epoch:
+                                await self.finish_editing()
+                        self.save_button = primary_button(
+                            '閉じる' if standalone else '保存', finish,
+                            testid='native-profile-close' if standalone else 'native-profile-save')
+            self._sync_values()
+
+    def reload_inline(self) -> None:
+        if not self.editing_busy:
+            self.container.clear()
+            with self.container:
+                self.build()
+
     def set_auth_verifier(self, verify_auth):
         self.verify_auth = verify_auth
         if self.auth_button is not None:
@@ -196,21 +220,22 @@ class NativeProfileView:
         if self.folder_value is not None:
             parent = self.draft_parent
             if parent is None and self.import_cookie is not None:
-                parent = default_save_parent(self.store.root)
+                parent = self.default_parent or default_save_parent(self.store.root)
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')
         if self.model_value is not None:
             self.model_value.set_text(str(self.draft_model) if self.draft_model else '解析モデル未設定')
         if self.model_button is not None:
-            self.model_button.set_enabled(self.pick_model is not None and not self._picking and not self._busy and self._active)
+            self.model_button.set_enabled(self.snapshot is not None and self.pick_model is not None and not self._picking and not self._busy and self._active)
         if self.auth_button is not None:
             self.auth_button.set_enabled(self.verify_auth is not None and self.draft_cookie is not None
                                          and not self._busy and not self._picking and self._active)
         if self.cookie_button is not None:
-            self.cookie_button.set_enabled(self.pick_file is not None and not self._picking and not self._busy and self._active)
+            self.cookie_button.set_enabled(self.snapshot is not None and self.pick_file is not None and not self._picking and not self._busy and self._active)
         if self.folder_button is not None:
-            self.folder_button.set_enabled(self.pick_folder is not None and not self._picking and not self._busy and self._active)
+            self.folder_button.set_enabled(self.snapshot is not None and self.pick_folder is not None and not self._picking and not self._busy and self._active)
         if self.save_button is not None:
-            self.save_button.set_enabled(self.snapshot is not None and not self._picking and not self._busy and self._active)
+            self.save_button.set_enabled((self.snapshot is not None or self._standalone)
+                                         and not self.editing_busy and self._active)
 
     async def _choose(self, callback):
         if callback is None or self.snapshot is None or self._busy or self._picking or not self._active:
@@ -246,15 +271,16 @@ class NativeProfileView:
         if value is None:
             return
         if self.import_cookie is not None:
-            async def import_selected():
-                result = await self.import_cookie(value, self.snapshot)
-                if self._active and result in ('storage', 'failed', 'cookie'):
-                    self.snapshot = self.store.snapshot()
-                    self.draft_cookie = self.snapshot.cookie_file
-                    self.draft_parent = self.snapshot.save_parent
-                return result
+            def saved(snapshot):
+                self._set_snapshot(snapshot)
+                self.draft_cookie = snapshot.cookie_file
+                self.draft_parent = snapshot.save_parent
 
-            await self._apply_settings(import_selected)
+            changes = {}
+            if self.draft_parent != self.snapshot.save_parent:
+                changes['save_parent'] = self.draft_parent
+            await self._apply_settings(lambda: self.import_cookie(
+                value, replace(self.snapshot, revision=self._expected_revision), on_saved=saved, **changes))
             return
         self.draft_cookie = value
         self._auth_revision += 1
@@ -264,7 +290,15 @@ class NativeProfileView:
         value = await self._choose(self.pick_folder)
         if value is not None:
             self.draft_parent = value
-            self._sync_values()
+            await self._save_folder()
+
+    async def _save_folder(self) -> bool:
+        if self.draft_parent == self.snapshot.save_parent and not self._activation_pending:
+            return True
+        persist = lambda: self._persist({'save_parent': self.draft_parent})
+        if self.save_profile_settings is None:
+            return persist() is not None
+        return await self._apply_settings(lambda: self.save_profile_settings(persist))
 
     async def choose_model(self) -> None:
         value = await self._choose(self.pick_model)
@@ -273,62 +307,122 @@ class NativeProfileView:
             self._sync_values()
 
     def clear_model(self) -> None:
-        if self.snapshot is not None and self._active:
+        if self.snapshot is not None and self._active and not self.editing_busy:
             self.draft_model = None
             # モデルを外すと自動解析は動かない（設定の入切は残るが何もしない）。
             # 保存時に旧 profile の「自動」印も外す（save を参照）。
             self._sync_values()
 
     def clear_cookie(self) -> None:
-        if self.snapshot is not None and self._active:
+        if self.snapshot is not None and self._active and not self.editing_busy:
             self._cancel_auth_task()
             self.draft_cookie = None
             self._auth_revision += 1
             self._busy = False
             self._sync_values()
 
-    def clear_folder(self) -> None:
-        if self.snapshot is not None and self._active:
+    async def clear_folder(self) -> None:
+        if self.snapshot is not None and self._active and not self.editing_busy:
             self.draft_parent = None
-            self._sync_values()
+            await self._save_folder()
 
-    def save(self) -> bool:
-        if self.snapshot is None or self._busy or self._picking or not self._active:
-            return False
-        return self._persist() is not None
+    @property
+    def editing_busy(self) -> bool:
+        return self._busy or self._picking
 
-    def _persist(self):
+    def pending_changes(self):
+        if self.snapshot is None:
+            return {}
+        values = dict(cookie_file=self.draft_cookie, save_parent=self.draft_parent,
+                      similarity_model_file=self.draft_model,
+                      similarity_provider=self.provider_select.value)
+        return {key: value for key, value in values.items() if value != getattr(self.snapshot, key)}
+
+    def capture_draft(self):
+        return self._expected_revision, self.pending_changes()
+
+    def restore_draft(self, draft):
+        revision, changes = draft
+        if self.snapshot is None or not changes:
+            return
+        self.draft_cookie = changes.get('cookie_file', self.draft_cookie)
+        self.draft_parent = changes.get('save_parent', self.draft_parent)
+        self.draft_model = changes.get('similarity_model_file', self.draft_model)
+        if 'similarity_provider' in changes:
+            self.provider_select.value = changes['similarity_provider']
+        self._sync_values()
+        if self.snapshot.revision != revision:
+            self._expected_revision = revision
+            self._show_conflict()
+
+    def _show_conflict(self):
+        self.status.set_text('別の画面で設定が変わりました。入力を確認して再読込してください。')
+        if self.reload_button is not None:
+            self.reload_button.set_visibility(True)
+        if self.on_conflict is not None:
+            self.on_conflict()
+
+    def _set_snapshot(self, snapshot):
+        self.snapshot = snapshot
+        self._expected_revision = snapshot.revision
+
+    def _persist(self, changes):
         if self.snapshot is None or not self._active:
             return None
+        if changes.get('similarity_model_file', self.snapshot.similarity_model_file) is None:
+            # The setting controlling automatic analysis lives in preferences.
+            # Remove the old profile flag when removing its model.
+            if 'similarity_model_file' in changes or self.snapshot.similarity_auto:
+                changes = dict(changes, similarity_auto=False)
         try:
-            snapshot = self.store.update(cookie_file=self.draft_cookie,
-                save_parent=self.draft_parent, expected_revision=self.snapshot.revision,
-                similarity_model_file=self.draft_model,
-                similarity_provider=self.provider_select.value if self.provider_select else 'auto',
-                # 自動実行の入切は設定の embed_auto_on_download が持つ。モデルを外すときだけ、
-                # 旧 profile の「自動」印も外す（モデル無しの自動は profile として不正なため）。
-                **({'similarity_auto': False} if self.draft_model is None else {}))
+            snapshot = self.store.update(expected_revision=self._expected_revision, **changes)
         except NativeProfileConflict:
-            self.status.set_text('別の画面で設定が変わりました。取消して開き直してください。')
+            self._show_conflict()
             return None
         except NativeProfileError as exc:
             self.status.set_text(str(exc))
             return None
         except Exception:
-            self.status.set_text('保存できませんでした。旧設定は保持されています。')
+            self.status.set_text('設定を保存できません。入力を保持しています。')
             return None
-        self.snapshot = snapshot
+        self._set_snapshot(snapshot)
         message = ('保存しました。反映中です。' if self.save_profile_settings is not None
                    else '保存しました。再起動後に反映されます。')
         self.status.set_text(message)
+        return snapshot
+
+    def save(self) -> bool:
+        """Persist local settings for the offline recovery view."""
+        if self.editing_busy or not self._active:
+            return False
+        snapshot = self._persist(self.pending_changes())
+        if snapshot is None:
+            return False
         if self.on_saved is not None and snapshot.cookie_file is not None:
             try:
                 self.on_saved()
             except Exception:
-                pass  # The header check must never turn a saved setting into a failure.
-        return snapshot
+                pass  # A header refresh failure does not undo a saved profile.
+        return True
 
-    async def _apply_settings(self, apply):
+    async def finish_editing(self) -> bool:
+        if not self._active or self.editing_busy:
+            return False
+        changes = self.pending_changes()
+        if changes or self._activation_pending:
+            persist = lambda: self._persist(changes)
+            if self.save_profile_settings is not None:
+                if not await self._apply_settings(lambda: self.save_profile_settings(persist),
+                                                  finishing=True):
+                    return False
+            elif not self.save():
+                return False
+        if self._standalone and self._active:
+            self.deactivate()
+            self.dialog.close()
+        return True
+
+    async def _apply_settings(self, apply, *, finishing=False) -> bool:
         epoch = self._epoch
         self._busy = True
         self._sync_values()
@@ -338,48 +432,32 @@ class NativeProfileView:
             if self._active and self._epoch == epoch:
                 self._busy = False
                 self._sync_values()
+        succeeded = result in ('applied', 'unchanged', 'restart')
         if not self._active or self._epoch != epoch:
-            return
+            return succeeded
+        if succeeded:
+            self._activation_pending = False
+        elif result in ('storage', 'cookie', 'failed'):
+            self._activation_pending = True
         if result == 'applied':
             ui.navigate.reload()
+        elif result == 'conflict':
+            self._show_conflict()
         elif result != 'save_failed':
-            self.status.set_text({
+            message = {
                 'unchanged': '設定の変更はありません。',
                 'restart': '保存しました。使用中の保存先を変更するにはアプリを起動し直してください。',
                 'cookie': '保存しました。Cookieを読み込めません。ファイルを選び直してください。',
                 'cookie_rejected': 'Cookieを読み込めません。ファイルを選び直してください。',
-                'conflict': '別の画面で設定が変わりました。設定を開き直してください。',
                 'selection_failed': 'Cookieまたは保存先を確認できません。',
                 'storage': '保存しました。停止履歴と保存先の所有を確認してください。',
                 'jobs_busy': '処理中のジョブがあります。完了後にもう一度お試しください。',
                 'closed': '設定は保存しました。終了処理中です。',
-            }.get(result, '保存しましたが反映を確認できません。「起動設定を保存」で再試行できます。'))
-
-    def cancel(self) -> None:
-        if not self._active or (self._busy and self._auth_task is None):
-            return
-        # Cancel touches neither the profile database nor the current runtime.
-        # Inline controls must keep their mounted handlers' _epoch. Invalidate
-        # only pending picker/auth work, so a delayed OS result cannot restore
-        # a discarded draft or overwrite a new selection.
-        self._cancel_auth_task()
-        self._picker_revision += 1
-        self._auth_revision += 1
-        self._busy = False
-        self._picking = False
-        self.draft_cookie = self.snapshot.cookie_file if self.snapshot else None
-        self.draft_parent = self.snapshot.save_parent if self.snapshot else None
-        self.draft_model = self.snapshot.similarity_model_file if self.snapshot else None
-        if self.provider_select is not None:
-            self.provider_select.set_value(self.snapshot.similarity_provider if self.snapshot else 'auto')
-        self._sync_values()
-        if self.status is not None:
-            self.status.set_text('変更を破棄しました。')
-        if self._standalone:
-            # Standalone has no containing PreferencesView; closing invalidates
-            # all old event handlers until the next explicit open()/build().
-            self.deactivate()
-            self.dialog.close()
+            }.get(result, '保存しましたが反映を確認できません。もう一度お試しください。')
+            self.status.set_text(message)
+            if finishing and result == 'restart':
+                notify_action(message, type='warning')
+        return succeeded
 
     async def check_auth(self) -> bool:
         """Only the explicit button invokes the supplied bounded GET callback."""
@@ -427,7 +505,7 @@ class NativeProfileView:
                         if (current.cookie_file == chosen
                                 and replace(current, revision=self.snapshot.revision,
                                             cookie_file=self.snapshot.cookie_file) == self.snapshot):
-                            self.snapshot = current
+                            self._set_snapshot(current)
                 self.status.set_text(result.message if type(result) is NativeAuthResult else
                     '認証を確認できました。' if ok else '認証を確認できませんでした。')
                 self._sync_values()

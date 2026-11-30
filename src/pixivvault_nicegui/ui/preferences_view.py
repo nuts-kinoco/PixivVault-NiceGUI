@@ -1,13 +1,13 @@
 """Per-client explicit settings form; unsupported consumers remain unavailable."""
 import asyncio
 from contextlib import contextmanager
-from nicegui import ui
+from nicegui import background_tasks, ui
 from .management_dialog import managed_dialog
 from .action_controls import (
     danger_button, dialog_actions, dialog_card, notify_action, outlined_input, outlined_select, primary_button, secondary_button,
 )
 from .. import __version__
-from ..preferences import SPECS, SPEC_BY_KEY, PreferencesError
+from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError
 from ..legacy_metadata_export import LegacyMetadataExportError
 
 
@@ -197,6 +197,10 @@ class PreferencesView:
         self._epoch=0
         self.opened=False
         self.snapshot=None
+        self._pending_apply=set()
+        self._carried_values={}
+        self._expected_revision=None
+        self._finishing=False
         self.controls={}
         self._cache_limit_notes={}
         self._cache_limit_fields={}
@@ -204,7 +208,9 @@ class PreferencesView:
         self.dialog.on('keyup', self._on_dialog_key, js_handler="(event) => { if (event.key === 'Escape') emit({key: event.key}); }")
 
     def open(self):
-        if self.closed or (self.learning_reset is not None and self.learning_reset.busy):
+        if self._finishing or (self.native_profile is not None and self.native_profile.editing_busy):
+            return
+        if self.closed or self.export_busy or (self.learning_reset is not None and self.learning_reset.busy):
             return
         if self.learning_reset is not None:
             self.learning_reset.close()
@@ -224,6 +230,10 @@ class PreferencesView:
         self._epoch+=1
         epoch=self._epoch
         self.snapshot=None
+        self._pending_apply=set()
+        self._carried_values={}
+        self._expected_revision=None
+        self._finishing=False
         self.controls={}
         self._cache_limit_notes={}
         if self.native_profile is not None:
@@ -246,6 +256,7 @@ class PreferencesView:
                         self.following_sync.build(embedded=True)
                 try:
                     self.snapshot = self.store.snapshot()
+                    self._expected_revision = self.snapshot.revision
                 except Exception:
                     message = '設定を読み込めません。保存は行いません。'
                 if self.snapshot is not None:
@@ -260,12 +271,13 @@ class PreferencesView:
                 ui.label(f'ver {__version__}').props('data-testid=preferences-version').style(
                     'font-size:11px;color:var(--pv-muted);text-align:center;width:100%')
                 with dialog_actions():
-                    secondary_button('変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')
-                    secondary_button('閉じる', self.close_dialog, icon='close', testid='preferences-close-top')
-                    save_button = primary_button(
-                        '保存', lambda:self.save() if self._epoch == epoch and self.opened else None,
-                        icon='save', testid='preferences-save')
-                    save_button.set_enabled(self.snapshot is not None and (bool(self.enabled_keys) or self.tagger is not None))
+                    self.reload_button = secondary_button(
+                        '変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')
+                    self.reload_button.set_visibility(False)
+                    close = self.finish_from_ui if self.native_profile is not None else self.close_dialog
+                    primary_button('閉じる', close, testid='preferences-close-top')
+            if self.native_profile is not None:
+                self.native_profile.on_conflict = lambda: self.reload_button.set_visibility(True)
         self.dialog.open()
 
     def _build_settings(self, epoch):
@@ -625,33 +637,50 @@ class PreferencesView:
                             ui.run_javascript(
                                 f"document.getElementById('{alert.html_id}')?.scrollIntoView({{block:'nearest'}})")
 
-    def save(self):
-        if self.closed or not self.opened or self.snapshot is None: return False
-        changes={key:self.controls[key].value for key in self.enabled_keys if self.controls[key].value!=self.snapshot.values[key]}
+    def pending_changes(self):
+        if self.snapshot is None:
+            return {}
+        values = dict(self._carried_values)
+        values.update({key: self.controls[key].value for key in self.enabled_keys})
         if self.tagger is not None:
-            for key, value in (('local_tagger_path', self.tagger_path.value or ''),
-                               ('local_tagger_enabled', '1' if self.tagger_enabled.value else '0')):
-                if value != self.snapshot.values[key]: changes[key]=value
+            values.update(local_tagger_path=self.tagger_path.value or '',
+                          local_tagger_enabled='1' if self.tagger_enabled.value else '0')
+        return {key: value for key, value in values.items() if value != self.snapshot.values[key]}
+
+    def save(self):
+        if self.closed or not self.opened or self.snapshot is None:
+            return False
+        changes = self.pending_changes()
         try:
-            snapshot=self.store.update(changes,expected_revision=self.snapshot.revision)
+            snapshot = self.store.update(changes, expected_revision=self._expected_revision)
+        except PreferencesConflict as exc:
+            self.reload_button.set_visibility(True)
+            self.status.set_text(str(exc))
+            return False
         except PreferencesError as exc:
             self.status.set_text(str(exc))
             return False
         except Exception:
             self.status.set_text('設定を保存できません。入力を保持しています。')
             return False
-        self.snapshot=snapshot
-        if self.tagger is not None and any(key.startswith('local_tagger_') for key in changes):
-            self._tagger_pending=True
+        self.snapshot = snapshot
+        self._expected_revision = snapshot.revision
+        self._carried_values.clear()
+        self._pending_apply.update(changes)
+        tagger_keys = {'local_tagger_path', 'local_tagger_enabled'}
+        if self.tagger is not None and tagger_keys.intersection(changes):
+            self._tagger_pending = True
             self._display_tagger_status('検証中')
             ui.timer(0.1, lambda: self._verify_tagger(self._epoch), once=True)
         try:
-            if self.on_change and changes: self.on_change(snapshot)
-            if self.on_tagger_change and any(key in changes for key in ('local_tagger_path', 'local_tagger_enabled')):
+            if self.on_change and self._pending_apply:
+                self.on_change(snapshot)
+            if self.on_tagger_change and tagger_keys.intersection(self._pending_apply):
                 self.on_tagger_change()
         except Exception:
-            self.status.set_text('設定は保存されましたが、適用を確認できません。再読込してください。')
+            self.status.set_text('設定は保存されましたが、適用を確認できません。もう一度閉じてください。')
             return False
+        self._pending_apply.clear()
         self.status.set_text('設定を保存しました。' if changes else '設定の変更はありません。')
         return True
 
@@ -684,10 +713,54 @@ class PreferencesView:
                 primary_button('有効にする', lambda:apply(True))
         dialog.open()
 
+    def capture_draft(self):
+        return self._expected_revision, self.pending_changes()
+
+    def restore_draft(self, draft):
+        revision, changes = draft
+        if self.snapshot is None or not changes:
+            return
+        self._carried_values.update(changes)
+        for key, value in changes.items():
+            if key in self.controls:
+                self.controls[key].value = value
+            elif self.tagger is not None and key == 'local_tagger_path':
+                self.tagger_path.value = value
+            elif self.tagger is not None and key == 'local_tagger_enabled':
+                self.tagger_enabled.value = value == '1'
+        if self.snapshot.revision != revision:
+            self._expected_revision = revision
+            self.reload_button.set_visibility(True)
+            self.status.set_text('別の画面で設定が変わりました。入力を確認して再読込してください。')
+
+    @background_tasks.await_on_shutdown
+    async def finish_from_ui(self):
+        await self.finish_editing()
+
+    async def finish_editing(self):
+        if (self.closed or not self.opened or self._finishing or self.export_busy
+                or self._visual_confirm is not None
+                or (self.learning_reset is not None and self.learning_reset.busy)):
+            return
+        if self.native_profile is not None and self.native_profile.editing_busy:
+            return
+        if (self.pending_changes() or self._pending_apply) and not self.save():
+            return
+        self._finishing = True
+        try:
+            if self.native_profile is None or await self.native_profile.finish_editing():
+                if not self.closed:
+                    self._dismiss()
+        finally:
+            self._finishing = False
+
     def _on_dialog_key(self, event):
         if (self.opened and not self.closed and not self.export_busy
                 and self._visual_confirm is None and event.args == {'key': 'Escape'}):
-            self.close_dialog()
+            if self.native_profile is None:
+                self.close_dialog()
+            else:
+                self.finish_from_ui()
 
     def _refresh_similarity_status(self):
         from .similar_view import SimilarView
@@ -714,11 +787,12 @@ class PreferencesView:
             self._refresh_similarity_status()
 
     def close_dialog(self):
-        if (not self.closed and self.opened and self.snapshot is not None
-                and any(self.controls[key].value != self.snapshot.values[key]
-                        for key in self.enabled_keys)):
-            if not self.save():
-                return
+        if (not self.closed and self.opened and (self.pending_changes() or self._pending_apply)
+                and not self.save()):
+            return
+        self._dismiss()
+
+    def _dismiss(self):
         self.opened=False
         if self.learning_reset is not None:
             self.learning_reset.dialog.close()

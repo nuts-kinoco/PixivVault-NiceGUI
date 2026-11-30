@@ -40,7 +40,8 @@ def check(page, port):
         expect(label('duplicate-status')).to_contain_text(re.compile('失敗|エラー|でき'))
     elif port == 22707:
         click('preferences-open')
-        click('preferences-save')
+        click('preference-bookmark_auto_refresh')
+        click('preferences-close-top')
         expect(label('preferences-status')).to_contain_text('設定を保存できません。入力を保持しています。')
     elif port == 22708:
         click('view-history-open')

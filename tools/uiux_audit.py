@@ -551,7 +551,7 @@ def capture_port(page, url, cell, out, folder, specs, record, *, prime_zoom=Fals
             trigger = fixture.ready(page, 'preferences-open')
             trigger.press('Enter')
             try:
-                fixture.ready(page, 'preferences-save')
+                fixture.ready(page, 'preferences-close-top')
                 record['enter_opens_settings'] = True
             except Exception as error:
                 from playwright.sync_api import TimeoutError
