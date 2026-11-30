@@ -406,8 +406,15 @@ class ViewerRead:
             urls = raw.get('zip_urls')
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
-            return parse_ugoira_manifest(
+            manifest = parse_ugoira_manifest(
                 {'originalSrc': urls.get('medium'), 'frames': raw.get('frames')}, work_id=work_id)
+            path, separator, query = manifest.archive_url.partition('?')
+            suffix = '_ugoira600x600.zip'
+            if path.endswith(suffix):
+                original = path[:-len(suffix)] + '_ugoira1920x1080.zip' + separator + query
+                return parse_ugoira_manifest(
+                    {'originalSrc': original, 'frames': raw.get('frames')}, work_id=work_id)
+            return manifest
         return self._run(read)
 
     def get_ugoira_archive(self, manifest):

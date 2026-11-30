@@ -401,6 +401,8 @@ async def test_borrowed_animation_displays_using_app_metadata_and_cookieless_cdn
     fixture = FixtureUgoiraReader()
     manifest = fixture.get_ugoira_manifest(WORK)
     archive = fixture.get_ugoira_archive(manifest)
+    medium_url = manifest.archive_url.replace('_ugoira.zip', '_ugoira600x600.zip')
+    original_url = manifest.archive_url.replace('_ugoira.zip', '_ugoira1920x1080.zip')
 
     class AnimationVault(FakeVault):
         def public_illust(self, work, *, pages=False):
@@ -413,7 +415,7 @@ async def test_borrowed_animation_displays_using_app_metadata_and_cookieless_cdn
 
         def ugoira_metadata(self, work):
             self.calls.append(("animation", work))
-            return {"zip_urls": {"medium": manifest.archive_url},
+            return {"zip_urls": {"medium": medium_url},
                     "frames": [{"file": frame.filename, "delay": frame.delay_ms}
                                for frame in manifest.frames]}
 
@@ -450,7 +452,7 @@ async def test_borrowed_animation_displays_using_app_metadata_and_cookieless_cdn
                 await viewer._animation_task
                 detail = ("public", WORK, False) if restriction is None else ("app", WORK)
                 assert vault.calls == [detail, ("animation", WORK)]
-                assert sent == [manifest.archive_url]
+                assert sent == [original_url]
                 async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
                     response = await http.get(viewer.viewer_image.props["src"])
                 assert response.status_code == 200
