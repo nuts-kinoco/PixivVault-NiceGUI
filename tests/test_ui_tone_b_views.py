@@ -38,11 +38,12 @@ async def test_scheduler_primary_actions_share_toolbar_and_keep_control_ids(clie
         assert has_heading(view.root, 'お気に入り作者の定期チェック', 'pv-library-heading', 'pv-serif-heading')
         toolbar = view.run_button.parent_slot.parent
         assert 'pv-toolbar' in toolbar.classes
-        assert view.save_button.parent_slot.parent is toolbar
-        assert view.refresh_button.props['aria-label'] == '状態更新'
+        assert view.save_button.parent_slot.parent is not toolbar
+        settings = next(e for e in view.root.descendants() if e.props.get('data-testid') == 'scheduler-settings')
+        assert view.save_button in settings.descendants() and not settings.value
         assert 'pv-filter-switch' in view.startup.classes
         assert view.startup.props['data-testid'] == 'scheduler-startup'
-        assert not view.open_button.visible
+        assert not view.ack_button.visible
     finally:
         view.close()
 
@@ -157,7 +158,7 @@ async def test_metadata_groups_primary_controls_and_compacts_ledger(client):
         toolbar = view.run_all_button.parent_slot.parent
         assert 'pv-toolbar' in toolbar.classes
         assert view.stop_button.parent_slot.parent is toolbar
-        assert view.refresh_button.props['aria-label'] == '状態更新'
+        assert not view.details.value
         assert view.work_id.props['outlined'] and view.work_id.props['dense']
         for button in (view.inspect_button, view.ack_button, view.resume_interrupted_button,
                        view.resume_blocked_button, view.run_button):

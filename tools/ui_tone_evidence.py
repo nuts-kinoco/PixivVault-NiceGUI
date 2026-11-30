@@ -140,7 +140,7 @@ def navigate_extra(page, key, kind):
     page.get_by_test_id(expected).wait_for(state='visible', timeout=5000)
     if key == 'metadata-ledger':
         page.get_by_text('台帳の詳細・保留と中断の確認', exact=True).click(timeout=5000)
-        page.get_by_test_id('metadata-open').wait_for(state='visible', timeout=5000)
+        page.get_by_test_id('metadata-progress').wait_for(state='visible', timeout=5000)
         page.get_by_test_id('metadata-view').evaluate('e => e.scrollTop = 0')
     if key == 'personal-results':
         page.get_by_test_id('personal-fetch').click(timeout=5000)
