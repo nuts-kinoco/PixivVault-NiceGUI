@@ -215,7 +215,7 @@ async def test_scheduler_view_distinguishes_unverified_reader_and_other_history(
                 await view.refresh()
                 assert '紐づけアカウント ID' in view.account_label.text
                 assert view.authors.value == X and view.run_button.enabled
-                assert view.interval.enabled and not view.open_button.enabled
+                assert view.interval.enabled and view.revision is not None
                 switch(store, reader)
                 assert reader._verified_identity == B
                 await view.refresh()

@@ -25,7 +25,7 @@
       "testids": ["unified-download-view", "unified-mode-followed", "unified-mode-bookmark", "unified-run"],
       "texts": ["マイブックマーク", "フォロー中の作者"],
       "absent_testids": ["library-view", "queue-view", "ranking-view", "recommend-view", "failed-records-view",
-                         "duplicate-view", "metadata-view", "backup-history", "personal-ranking-view", "scheduler-open"]
+                         "duplicate-view", "metadata-view", "backup-history", "personal-ranking-view", "scheduler-view"]
     },
     "download": {
       "label": "ダウンロード",

@@ -1368,6 +1368,8 @@ def test_neon_scheduler_content_reachable(zoom_page, height):
     page.get_by_test_id('automation-scheduler').click()
     view = page.locator('.pv-automation-dialog .pv-scheduler-view')
     expect(view).to_be_visible()
+    view.get_by_text('定期チェックの設定', exact=True).click()
+    expect(view.get_by_test_id('scheduler-interval')).to_be_visible()
     print('scheduler', height, view.bounding_box())
     assert view.bounding_box()['height'] > 200
     for control in view.locator('button:visible, input:visible, [role=checkbox]:visible').all():

@@ -11,7 +11,7 @@ import re
 
 from nicegui import ui
 
-from .action_controls import outlined_input, primary_button, refresh_button, secondary_button
+from .action_controls import outlined_input, primary_button, secondary_button
 
 
 def _feedback(label, text, *, error=False):
@@ -28,8 +28,8 @@ def _run_failed(summary):
 class MetadataView:
     """Per-client view backed by an application-owned managed side-ledger.
 
-    Merely opening this tab never initializes storage, reads credentials or
-    contacts Pixiv. 「いま埋める」は明示操作、自動実行は設定の入切に従う。
+    The ledger is initialized locally when its details are expanded.
+    「いま埋める」は明示操作、自動実行は設定の入切に従う。
     """
 
     STOP_TEXTS = {
@@ -70,13 +70,10 @@ class MetadataView:
                     'data-testid=metadata-run-status role=status')
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=metadata-action-notice role=status')
-            with ui.expansion('台帳の詳細・保留と中断の確認', icon='fact_check').props('dense').classes('w-full'):
+            with ui.expansion('台帳の詳細・保留と中断の確認', icon='fact_check').props('dense').classes('w-full') as self.details:
                 with ui.column().classes('w-full gap-2'):
                     with ui.row().classes('w-full items-center gap-x-3 gap-y-1'):
-                        self.open_button = secondary_button('専用メタデータ台帳を開く', self.open, outline=True,
-                                                            testid='metadata-open')
-                        self.refresh_button = refresh_button(self.refresh, label='状態更新', testid='metadata-refresh')
-                        self.status = ui.label('専用メタデータ台帳は未起動です').classes('pv-subtitle').props(
+                        self.status = ui.label('').classes('pv-subtitle').props(
                             'data-testid=metadata-status role=status')
                         self.progress_label = ui.label('台帳の作品状態: 未読込').classes('pv-subtitle').props(
                             'data-testid=metadata-progress role=status')
@@ -103,6 +100,7 @@ class MetadataView:
                             self.run_button = secondary_button('指定した保存済み1作品を取得', self.run_one, icon='cloud_download',
                                                                testid='metadata-run-one')
             self.stop_button.set_enabled(False)
+        self.details.on('show', self.refresh)
         self._set_controls(False)
         self._timer = ui.timer(5.0, self._tick, active=not hosted, immediate=not hosted)
 
@@ -127,7 +125,7 @@ class MetadataView:
             await self.refresh()
 
     def _set_controls(self, enabled: bool):
-        for widget in (self.refresh_button, self.work_id, self.inspect_button,
+        for widget in (self.work_id, self.inspect_button,
                        self.ack_button, self.resume_interrupted_button,
                        self.resume_blocked_button, self.run_button):
             widget.set_enabled(enabled)
@@ -221,7 +219,7 @@ class MetadataView:
     def _load(self, settings):
         # 台帳の enabled は内部の門。自動実行の入切は設定画面が持つ。
         self.revision = settings.revision
-        _feedback(self.status, '専用メタデータ台帳: 開いています')
+        _feedback(self.status, '')
 
     def _load_progress(self, counts):
         if counts is None:
@@ -231,48 +229,27 @@ class MetadataView:
             f'完了 {counts.done} / 保留 {counts.blocked} / 中断不明 {counts.unknown} / '
             f'打切り {counts.gave_up}（現在世代との照合件数ではありません）')
 
-    async def open(self):
-        if self.closed:
-            return
-        if self._busy:
-            self._busy_feedback()
-            return
-        self._busy = True
-        self.action_notice.set_text('')
-        try:
-            ledger = await asyncio.to_thread(self.services.enable_managed_metadata)
-            if self.closed:
-                return
-            settings = await asyncio.to_thread(ledger.settings)
-            if self.closed:
-                return
-            self.open_button.set_enabled(False)
-            self._set_controls(True)
-            self._load(settings)
-            counts = await asyncio.to_thread(self.services.managed_metadata_progress)
-            if not self.closed:
-                self._load_progress(counts)
-        except Exception:
-            if not self.closed:
-                _feedback(self.status, '専用メタデータ台帳を開けませんでした', error=True)
-        finally:
-            self._busy = False
-
     async def refresh(self):
-        if self.closed or not self._detail_active or self._busy or self.revision is None:
+        if self.closed or not self._detail_active or self._busy or not self.details.value:
             return
         self._busy = True
         epoch = self._detail_epoch
         try:
             settings = await asyncio.to_thread(self.services.managed_metadata_settings)
-            if not self.closed and settings is not None:
+            if self.closed or epoch != self._detail_epoch:
+                return
+            if settings is None:
+                ledger = await asyncio.to_thread(self.services.enable_managed_metadata)
+                settings = await asyncio.to_thread(ledger.settings)
+            if not self.closed and epoch == self._detail_epoch:
                 self._load(settings)
+                self._set_controls(True)
                 counts = await asyncio.to_thread(self.services.managed_metadata_progress)
                 if not self.closed and epoch == self._detail_epoch:
                     self._load_progress(counts)
         except Exception:
             if not self.closed and epoch == self._detail_epoch:
-                _feedback(self.status, '後埋め設定の状態を取得できませんでした', error=True)
+                _feedback(self.status, '台帳の状態を取得できませんでした', error=True)
         finally:
             self._busy = False
 

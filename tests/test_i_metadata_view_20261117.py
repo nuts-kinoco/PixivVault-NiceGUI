@@ -33,6 +33,40 @@ def fake_services(status, summary=None):
     return services, calls
 
 
+@pytest.mark.asyncio
+async def test_ledger_details_load_internally_without_acknowledging_or_fetching():
+    services, calls = fake_services(MetadataStatus(1, 3, 1, 0, 1))
+    settings = SimpleNamespace(revision=2)
+    counts = SimpleNamespace(total=3, pending=1, in_flight=0, done=1, blocked=0, unknown=1, gave_up=0)
+
+    def initialize():
+        calls.append('init')
+        services.managed_metadata = SimpleNamespace(settings=lambda: settings)
+        return services.managed_metadata
+
+    services.enable_managed_metadata = initialize
+    services.managed_metadata_settings = lambda: settings if services.managed_metadata else None
+    services.managed_metadata_progress = lambda: counts
+    client = Client(ui.page('/_metadata_detail_load'))
+    try:
+        with client:
+            view = MetadataView(services)
+            await view._tick()
+            assert calls == []
+            view.details.set_value(True)
+            await view._tick()
+            assert calls == ['init']
+            assert view.inspect_button.enabled and view.ack_button.enabled
+            assert '中断不明 1' in view.progress_label.text
+            await view._tick()
+            assert calls == ['init']
+            ids = {element.props.get('data-testid') for element in client.elements.values()}
+            assert not {'metadata-open', 'metadata-refresh'} & ids
+    finally:
+        view.close()
+        client.delete()
+
+
 def texts(view):
     return [e.text for e in view.root.descendants() if hasattr(e, "text") and isinstance(e.text, str)]
 

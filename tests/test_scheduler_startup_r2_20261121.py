@@ -293,19 +293,20 @@ async def test_scheduler_view_explicitly_confirms_the_live_reader(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_configured_view_disables_open_even_when_first_refresh_fails(tmp_path, monkeypatch):
+async def test_configured_view_reports_failed_refresh_without_reinitializing(tmp_path, monkeypatch):
     with native(tmp_path, monkeypatch) as (_, services, _):
         def unavailable():
             raise RuntimeError('synthetic unavailable')
 
         monkeypatch.setattr(services, 'reconcile_managed_scheduler', unavailable)
+        reopens = []
+        monkeypatch.setattr(services, 'enable_managed_scheduler', lambda: reopens.append(True))
         client = Client(ui.page('/_r2_scheduler_failed_refresh'))
         try:
             with client:
                 view = SchedulerView(services)
-                assert not view.open_button.enabled
                 await view.refresh()
-                assert not view.open_button.enabled
+                assert not reopens
                 assert '状態を取得できませんでした' in view.status.text
                 view.close()
         finally:

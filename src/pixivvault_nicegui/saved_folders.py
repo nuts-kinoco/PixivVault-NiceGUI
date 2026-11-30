@@ -77,9 +77,15 @@ def saved_folder_choices(services):
         result = (SavedFolderChoice('native', '保存フォルダ', base,
                   services, desktop, profile, revision, owners),)
     else:
-        result = tuple(SavedFolderChoice(key, label, root,
-                       services, desktop, profile, revision, ((key, owner, root),))
-                       for key, label, owner, root, _ in members)
+        by_root = {}
+        for key, label, owner, root, _ in members:
+            by_root.setdefault(root, []).append((key, label, owner, root))
+        result = tuple(
+            SavedFolderChoice(group[0][0], '・'.join(label for _, label, _, _ in group), root,
+                              services, desktop, profile, revision,
+                              tuple((key, owner, path) for key, _, owner, path in group))
+            for root, group in by_root.items()
+        )
     if services.closing or services.closed or services.desktop is not desktop:
         raise DesktopActionRejected('保存先が変更されました。もう一度選択してください。')
     return result

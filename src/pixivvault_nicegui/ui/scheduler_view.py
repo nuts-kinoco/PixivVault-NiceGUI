@@ -13,7 +13,7 @@ from ..managed_scheduler import ScheduleAccountError, ScheduleConfirmationUnavai
 
 from nicegui import ui
 
-from .action_controls import notify_action, outlined_input, outlined_select, primary_button, refresh_button, secondary_button
+from .action_controls import notify_action, outlined_input, outlined_select, primary_button, secondary_button
 
 STATUS_LABELS = {
     'never': '未実行', 'saved': '完了', 'queued': '受付済み', 'running': '実行中',
@@ -51,54 +51,54 @@ class SchedulerView:
         self._settings_dirty = False
         self._loading_settings = False
         self._refresh_pending = False
-        with ui.column().classes('pv-scheduler-view w-full gap-2') as self.root:
+        with ui.column().classes('pv-scheduler-view w-full gap-2').props('data-testid=scheduler-view') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
                      '作品は専用管理フォルダーに保存します。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar'):
-                self.open_button = primary_button('管理スケジューラを開く', self.open, testid='scheduler-open')
                 self.confirm_account_button = secondary_button('定期チェックの認証を確認', self.confirm_account,
                                                                outline=True, testid='scheduler-confirm-account')
                 self.confirm_account_button.set_visibility(False)
                 self.run_button = primary_button('実行（今すぐチェック）', self.run_once, testid='scheduler-run')
-                self.save_button = secondary_button('設定を保存', self.save, outline=True, testid='scheduler-save')
-                self.discard_button = secondary_button('編集を破棄して再読込', self.discard_changes, testid='scheduler-discard')
                 self.ack_button = secondary_button('中断状態を確認して解除', self.acknowledge, testid='scheduler-ack')
+                self._show_acknowledgement(False)
                 if hosted:
                     self.stop_button = secondary_button('取得の停止を要求', self.request_dispatch_stop,
                                                         testid='scheduler-stop')
                     self.stop_button.disable()
-                self.refresh_button = refresh_button(lambda: self.refresh(ensure_after_current=True),
-                                                     label='状態更新', testid='scheduler-refresh')
-            with ui.row().classes('w-full items-center gap-3'):
-                self.interval = outlined_select({'0': '自動チェックしない', '6': '6時間', '12': '12時間',
-                                           '24': '24時間', '48': '48時間'}, value='24',
-                                          label='自動チェック間隔').classes('w-48 max-w-full').props(
-                                              'data-testid=scheduler-interval')
-                self.startup = ui.switch('起動時にもチェック').classes('pv-filter-switch').props(
-                    'role=checkbox data-testid=scheduler-startup')
-                self.authors = outlined_input(label='お気に入り（☆）作者ID（カンマ区切り）').classes('pv-search pv-scheduler-authors').props(
-                    'data-testid=scheduler-authors')
-                self.authors.props['title'] = 'お気に入り（☆）作者ID（カンマ区切り）'
-            self.interval.on_value_change(lambda _: self._mark_settings_dirty())
-            self.startup.on_value_change(lambda _: self._mark_settings_dirty())
-            self.authors.on_value_change(lambda _: self._mark_settings_dirty())
-            status = ('未起動' if getattr(services, 'managed_scheduler', None) is None else '状態を確認中')
             with ui.row().classes('w-full items-baseline gap-x-4 gap-y-1'):
-                self.status = ui.label(f'定期状態: {status}').classes('pv-subtitle').props('role=status data-testid=scheduler-status')
+                self.status = ui.label('定期状態: 状態を確認中').classes('pv-subtitle').props('role=status data-testid=scheduler-status')
                 self.history_label = ui.label('実行履歴はありません').classes('pv-subtitle').props(
                     'data-testid=scheduler-history')
-                self.account_label = ui.label('紐づけアカウントを確認できません').classes('pv-subtitle').props(
-                    'data-testid=scheduler-account')
             if hosted:
                 self.automation_status = ui.label('').classes('pv-subtitle').props(
                     'data-testid=scheduler-automation-status')
-            self.star_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
-                'data-testid=scheduler-star-import role=status')
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=scheduler-action-notice role=status')
+            with ui.expansion('定期チェックの設定', icon='settings').props(
+                    'dense data-testid=scheduler-settings').classes('w-full'):
+                with ui.row().classes('w-full items-center gap-3'):
+                    self.interval = outlined_select({'0': '自動チェックしない', '6': '6時間', '12': '12時間',
+                                                      '24': '24時間', '48': '48時間'}, value='24',
+                                                    label='自動チェック間隔').classes('w-48 max-w-full').props(
+                                                        'data-testid=scheduler-interval')
+                    self.startup = ui.switch('起動時にもチェック').classes('pv-filter-switch').props(
+                        'role=checkbox data-testid=scheduler-startup')
+                    self.authors = outlined_input(label='お気に入り（☆）作者ID（カンマ区切り）').classes(
+                        'pv-search pv-scheduler-authors').props('data-testid=scheduler-authors')
+                    self.authors.props['title'] = 'お気に入り（☆）作者ID（カンマ区切り）'
+                with ui.row().classes('pv-toolbar'):
+                    self.save_button = secondary_button('設定を保存', self.save, outline=True, testid='scheduler-save')
+                    self.discard_button = secondary_button('編集を破棄して再読込', self.discard_changes,
+                                                           testid='scheduler-discard')
+                    self.discard_button.set_visibility(False)
+                self.account_label = ui.label('紐づけアカウントを確認できません').classes('pv-subtitle').props(
+                    'data-testid=scheduler-account')
+                self.star_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
+                    'data-testid=scheduler-star-import role=status')
+            for control in (self.interval, self.startup, self.authors):
+                control.on_value_change(lambda _: self._mark_settings_dirty())
         self._set_controls(False)
-        self._show_open_button(getattr(services, 'managed_scheduler', None) is None)
         self._refreshing = False
         self._background_refresh_tasks: set[asyncio.Task] = set()
         self._timer = ui.timer(5.0, self.refresh, active=not hosted, immediate=not hosted)
@@ -140,10 +140,6 @@ class SchedulerView:
             self._hide_account_data()
             self._show_notice(self.action_notice, '現在の定期チェックを確認できません', error=True)
 
-    def _show_open_button(self, visible):
-        self.open_button.set_enabled(visible)
-        self.open_button.set_visibility(visible)
-
     def _show_status(self, text, *, error=False):
         self._show_notice(self.status, text, error=error)
 
@@ -165,7 +161,7 @@ class SchedulerView:
 
     def _set_controls(self, enabled):
         for widget in (self.interval, self.startup, self.authors, self.save_button, self.discard_button,
-                       self.run_button, self.refresh_button, self.ack_button):
+                       self.run_button):
             widget.set_enabled(enabled)
 
     def _mark_settings_dirty(self):
@@ -174,6 +170,7 @@ class SchedulerView:
             self._enable_save()
 
     def _enable_save(self):
+        self.discard_button.set_visibility(self._settings_dirty)
         ledger = self.services.managed_scheduler
         if ledger is None or self.revision is None:
             return
@@ -206,26 +203,6 @@ class SchedulerView:
             self.run_button.set_enabled(True)
         elif self._settings_owner is not None:
             self._show_account(ledger)
-
-    async def open(self):
-        if self.closed:
-            return
-        if self._busy:
-            self._show_notice(self.action_notice, '処理中です。完了後に設定を開いてください')
-            return
-        self._busy = True
-        try:
-            ledger = await asyncio.to_thread(self.services.enable_managed_scheduler)
-            if self.closed:
-                return
-            self._show_open_button(False)
-            self._set_controls(True)
-            self._load(ledger)
-            await self.refresh(ensure_after_current=True)
-        except Exception:
-            self._show_status('専用管理モードのスケジューラを開始できませんでした', error=True)
-        finally:
-            self._finish_action()
 
     def _load(self, ledger):
         guarded = getattr(ledger, '_account_guard', False)
@@ -262,16 +239,26 @@ class SchedulerView:
         self._show_notice(self.star_notice,
             '☆の一覧を読み込めません。読み込めるまで、☆の設定は保存できません（保留中の取得は消しません）。'
             if self._stars_unknown_in_form else '', error=self._stars_unknown_in_form)
+        self._enable_save()
         if guarded and not self._show_editor(editor):
             return
         owns_history = editor is None or editor.owns_history
-        self.ack_button.set_enabled(owns_history and state.last_status == 'interrupted')
+        self._show_acknowledgement(owns_history and state.last_status == 'interrupted')
+        self._show_retry(state.last_status)
         if not owns_history and (not editor.unbound or state.last_status != 'never'):
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(state.last_status, '状態不明')
         self._show_status(f'定期状態: {status_label} / 次回UTC: {state.next_due_utc or "未設定"}',
                           error=state.last_status in FAILED_STATUSES)
+
+    def _show_acknowledgement(self, visible):
+        self.ack_button.set_visibility(visible)
+        self.ack_button.set_enabled(visible)
+
+    def _show_retry(self, status):
+        self.run_button.set_text('再試行（今すぐチェック）' if status in {'failed', 'error'}
+                                 else '実行（今すぐチェック）')
 
     def _editor(self, ledger, account_id):
         try:
@@ -372,7 +359,7 @@ class SchedulerView:
         self.confirm_account_button.set_enabled(show_confirm and not self._busy)
         status = CONFIRMATION_STATUS.get(blocker, '紐づけアカウントを確認できません')
         self._show_status(f'定期状態: {status}')
-        self.ack_button.set_enabled(False)
+        self._show_acknowledgement(False)
         self.run_button.set_enabled(False)
         self._hide_history()
         self._enable_save()
@@ -410,7 +397,7 @@ class SchedulerView:
         self.authors.set_visibility(True)
         if not editor.owns_history:
             self._hide_history()
-            self.ack_button.set_enabled(False)
+            self._show_acknowledgement(False)
         self.run_button.set_enabled(not self._busy and (editor.owns_history or editor.unbound))
         self._enable_save()
         if not (editor.owns_history or editor.unbound):
@@ -478,7 +465,7 @@ class SchedulerView:
             self._finish_action()
 
     async def refresh(self, *, ensure_after_current: bool = False):
-        if self.closed or not self._detail_active or self.services.managed_scheduler is None:
+        if self.closed or not self._detail_active:
             return
         if self._refreshing:
             # Queue explicit user/manual-run refreshes, but do not let every
@@ -489,15 +476,22 @@ class SchedulerView:
         epoch = self._detail_epoch
         self._refreshing = True
         try:
-            self._show_account(self.services.managed_scheduler)
+            ledger = self.services.managed_scheduler
+            if ledger is None:
+                initialize = getattr(self.services, 'enable_managed_scheduler', None)
+                if initialize is None:
+                    self._show_status('定期状態: 利用できません')
+                    return
+                ledger = await asyncio.to_thread(initialize)
+                if self.closed or epoch != self._detail_epoch:
+                    return
+            self._show_account(ledger)
             if not self.hosted:
                 await asyncio.to_thread(self.services.reconcile_managed_scheduler)
             if self.closed or epoch != self._detail_epoch:
                 return
-            ledger = self.services.managed_scheduler
-            if ledger is None:
+            if self.services.managed_scheduler is not ledger:
                 return
-            self._show_open_button(False)
             if not self.interval.enabled:
                 self._set_controls(True)
             self._load(ledger)
@@ -551,11 +545,8 @@ class SchedulerView:
             if history:
                 latest = history[0]
                 status_label = STATUS_LABELS.get(latest['status'], '状態不明')
-                # The periodic schedule and a manually dispatched check have
-                # separate durable state. Show both without replacing the
-                # schedule's interrupted/running status with an old history row.
-                self._show_status(f'{self.status.text} / 最終チェック: {status_label}',
-                                  error=latest['status'] in FAILED_STATUSES or 'pv-tone-b-error' in self.status.classes)
+                if latest['status'] in {'failed', 'error'}:
+                    self._show_retry(latest['status'])
                 finished = latest['finished_utc'] or ('実行中' if latest['status'] == 'running' else '完了日時なし')
                 self._show_notice(self.history_label,
                     f'最終実行: {status_label} / 受付 {latest["accepted"]}件 / '

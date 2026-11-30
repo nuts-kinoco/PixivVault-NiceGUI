@@ -297,10 +297,11 @@ class UnifiedDownloadView:
                 ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
                 ui.element("div").classes("pv-ud-grow")
                 self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
-                    "type=button data-testid=unified-details-open title=作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認")
+                    "type=button data-testid=unified-details-open")
+                self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
+                self.details_button.props["title"] = "作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認"
                 with self.details_button:
                     ui.icon("tune")
-                    ui.label("作品単位で選ぶ（詳細）…")
                 self.details_button.on("click", lambda _e: self.open_details())
             with ui.element("div").classes("pv-ud-body").props("data-testid=unified-body"):
                 self._build_left()

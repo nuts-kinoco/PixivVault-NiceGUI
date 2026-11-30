@@ -16,15 +16,20 @@ async def test_open_renders_existing_history_without_waiting_for_timer():
         def history(self):
             return [{'status':'saved','accepted':2,'deferred':0,'finished_utc':'generated'}]
     ledger=Ledger()
-    services=SimpleNamespace(managed_scheduler=ledger,enable_managed_scheduler=lambda:ledger,
-                             reconcile_managed_scheduler=lambda:None)
+    services=SimpleNamespace(managed_scheduler=None, reconcile_managed_scheduler=lambda:None)
+    def initialize():
+        services.managed_scheduler = ledger
+        return ledger
+    services.enable_managed_scheduler = initialize
     client=Client(ui.page('/generated-fixloop2-history'))
     view=None
     try:
         with client:view=SchedulerView(services)
-        await view.open()
+        await view.refresh()
         assert '最終実行: 完了' in view.history_label.text
         assert '受付 2件' in view.history_label.text
+        ids = {element.props.get('data-testid') for element in client.elements.values()}
+        assert not {'scheduler-open', 'scheduler-refresh'} & ids
     finally:
         if view:view.close()
         client.delete()
