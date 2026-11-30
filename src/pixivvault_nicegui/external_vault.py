@@ -1209,6 +1209,8 @@ class ExternalVaultService:
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
+                        if isinstance(error,VaultError) and error.code=='read-deadline':
+                            raise
                         slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
                         invalid=isinstance(error,VaultError) and error.code=='invalid-grant'
                         if invalid:slot['token_expires_at_ms']=self.clock()*1000

@@ -538,7 +538,11 @@ class ApplicationServices:
         self.download_writer = None
         self.artworks = generate_demo_artworks(count)
         self.library = build_library_fixture(self.artworks)
-        self._display_image_concurrency = DisplayImageConcurrency()
+        own_cdn = getattr(getattr(live_client, '_transport', None), 'cdn', None)
+        # Reuse the already bound reader's capacity so in-flight exchanges
+        # keep their accounting when the service attaches its public reader.
+        self._display_image_concurrency = (
+            own_cdn.concurrency if own_cdn is not None else DisplayImageConcurrency())
         self.images = LibraryImageRegistry(DemoImageCatalog(self.artworks),
                                            display_concurrency=self._display_image_concurrency)
         self.library_repository = None
@@ -926,8 +930,8 @@ class ApplicationServices:
                 from .pixiv_read_client import PublicImageReadClient, VaultImageReader
                 from .managed_network_stop_public_cdn import bind_public_cdn_shared_stop
                 self._public_images = PublicImageReadClient()
-                bind_public_cdn_shared_stop(self._public_images, shared_network_stop_scope)
-                self._public_images.set_display_image_concurrency(self._display_image_concurrency.limit)
+                bind_public_cdn_shared_stop(self._public_images, shared_network_stop_scope,
+                                            concurrency=self._display_image_concurrency)
                 self._vault_images = VaultImageReader(self.external_vault, self._public_images)
                 if self.preferences is not None:
                     self._public_images.set_request_admission(self._request_admission)
@@ -1402,12 +1406,7 @@ class ApplicationServices:
     def _apply_display_image_concurrency(self, snapshot):
         concurrency = self._display_image_concurrency
         limit = int(snapshot.get_setting('display_image_concurrency'))
-        # Wire admission changes before offering additional work to producers.
-        # Already admitted exchanges settle under the existing STOP batch.
-        for reader in (self.live_client, self._public_images):
-            configure = getattr(reader, 'set_display_image_concurrency', None)
-            if callable(configure):
-                configure(limit)
+        # Update both wire paths before waking the thumbnail producers.
         if limit != concurrency.limit:
             concurrency.resize(limit)
             self.images.refresh_thumbnail_prefetch_limit()

@@ -17,7 +17,8 @@ from .pixiv_read_client import PublicImageReadClient
 
 
 def bind_public_cdn_shared_stop(client: PublicImageReadClient,
-                                scope: ManagedUserNetworkStopScope | None) -> None:
+                                scope: ManagedUserNetworkStopScope | None, *,
+                                concurrency=None) -> None:
     """Bind before publishing the client; never allow an unguarded fallback.
 
     It is intentionally distinct from a credential reader: CDN requests
@@ -46,5 +47,5 @@ def bind_public_cdn_shared_stop(client: PublicImageReadClient,
     sealed = _SealedOwnerTransport(
         scope, ManagedNetworkStopTransport(scope.gate, transport))
     sealed.cdn = ParallelCdnRequests(sealed, transport, scope.gate,
-                                     validate_owner=scope._check_owner)
+                                     validate_owner=scope._check_owner, concurrency=concurrency)
     client._transport = sealed

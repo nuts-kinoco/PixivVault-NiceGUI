@@ -12,6 +12,7 @@ class DisplayImageConcurrency:
     def __init__(self):
         self.changed = Condition()
         self.limit = DEFAULT_DISPLAY_IMAGE_CONCURRENCY
+        self.sending = 0  # Count claimed wire slots under changed.
 
     def resize(self, limit):
         if type(limit) is not int or limit not in DISPLAY_IMAGE_CONCURRENCY:

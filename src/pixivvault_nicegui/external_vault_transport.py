@@ -5,7 +5,7 @@ happens on construction. Profiles are explicit deployment inputs; credentials
 are never put in a repr, exception, log, UI status, or source defaults.
 """
 from dataclasses import dataclass, field
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from types import SimpleNamespace
 import hashlib
@@ -13,10 +13,15 @@ import hmac
 import json
 import math
 import threading
+from time import monotonic
 from urllib.parse import urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     remaining, normalize_data)
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError
+from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _READ_DEADLINE, _check_time
+from .request_policy import (
+    RequestAdmission, _SerialGetNotSent, lane_scope, request_checkpoint,
+    request_scope, request_send_checkpoint, serial_get_wait,
+)
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
 INVALID='https://pixshaft.com/v1/account/nana7mi/invalid'
@@ -25,6 +30,10 @@ OAUTH='https://oauth.secure.pixiv.net/auth/token'
 SEARCH='https://app-api.pixiv.net/v1/search/illust'
 RANKING='https://app-api.pixiv.net/v1/illust/ranking'
 APP_READ_ROUTES=(SEARCH,RANKING)
+# Dedicated process-wide clock, as in the original borrow coordinator.
+_BORROWED_GET_INTERVAL = 0.3
+_BORROWED_GET_ADMISSION = RequestAdmission(
+    lambda: _BORROWED_GET_INTERVAL, jitter=lambda *_: _BORROWED_GET_INTERVAL)
 
 def ranking_params(*,mode='day',date=None,offset=0):
     if mode not in ('day','week','month','week_rookie','day_r18','week_r18'):
@@ -232,6 +241,22 @@ class ShaftTransport:
         if callback is not None:
             if token is None:callback()
             else:callback(token)
+    def _check_borrowed_send(self):
+        self._check_session()
+        if self._premium_authorized is not None:
+            self._premium_authorized()
+
+    def _wait_for_borrowed_send(self, deadline):
+        try:
+            with request_scope(checkpoint=self._check_borrowed_send), lane_scope('background'):
+                _BORROWED_GET_ADMISSION(deadline)
+                request_checkpoint()
+                request_send_checkpoint()
+                _check_time(deadline)
+        except Exception as error:
+            # Refusals before HTTP bytes must close the shared GET intent.
+            raise _SerialGetNotSent(error) from None
+
     def _request(self,method,url,headers,body=None,*,reserve=None):
         """Admit Pixiv and Shaft requests through the sealed shared STOP.
 
@@ -246,13 +271,14 @@ class ShaftTransport:
         )
         self._check_session()
         route=url.split('?',1)[0]
-        direct_pixiv=route in (*APP_READ_ROUTES,OAUTH)
+        borrowed_get=route in APP_READ_ROUTES
+        direct_pixiv=borrowed_get or route==OAUTH
         if not direct_pixiv and route not in (ACCOUNT,INVALID,ONLINE):
             raise VaultError('destination-rejected')
         # These are deterministic local refusals, before any attempt to emit
         # HTTP. A malformed request must not leave an in-flight marker that
         # would permanently poison the user's unrelated Native/CLI GETs.
-        if ((route in APP_READ_ROUTES and (method!='GET' or body is not None)) or
+        if ((borrowed_get and (method!='GET' or body is not None)) or
                 (route==OAUTH and (method!='POST' or type(body) is not bytes))):
             raise VaultError('pixiv-method-rejected')
         if (type(headers) is not dict or
@@ -262,16 +288,13 @@ class ShaftTransport:
                 getattr(self._session,'socket_epoch',None) is None):
             raise VaultError('session-required')
         scope=self._pixiv_shared_stop
-        if not self._pixiv_stop_bound:
-            # A directly constructed real transport must never become an
-            # alternate unowned Pixiv network entry. Fake injected callable
-            # transports are usable without real HTTP in standalone tests.
-            if isinstance(self.request,UrlopenVaultRequest):
-                raise VaultError('shared-stop-migration-required')
-            if reserve is not None:reserve()
-            return self._request_unfenced(method,url,headers,body)
-        if scope is None:
-            raise VaultError('shared-stop-migration-required')
+        owned_wire=isinstance(self.request,UrlopenVaultRequest)
+        deadline=None
+        if borrowed_get:
+            deadline=monotonic()+10.0
+            scoped_deadline=_READ_DEADLINE.get()
+            if scoped_deadline is not None:
+                deadline=min(deadline,scoped_deadline)
         status_seen=None
         status_complete=False
         send_attempted=False
@@ -289,6 +312,7 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
+            if borrowed_get:self._wait_for_borrowed_send(deadline)
             if route==OAUTH:self._before_oauth_send()
             send_attempted=True
 
@@ -301,10 +325,19 @@ class ShaftTransport:
                 Exception.__init__(self,'bounded Pixiv response nonfatal')
 
         try:
+            if not self._pixiv_stop_bound:
+                # Standalone fakes still exercise the same borrow pacing.
+                if owned_wire:raise VaultError('shared-stop-migration-required')
+                if reserve is not None:reserve()
+                if borrowed_get:self._wait_for_borrowed_send(deadline)
+                return self._request_unfenced(method,url,headers,body)
+            if scope is None:raise VaultError('shared-stop-migration-required')
             scope._check_owner()
-            with scope.gate.request():
+            admission = serial_get_wait(deadline, self._check_borrowed_send) if borrowed_get else nullcontext()
+            with admission, scope.gate.request():
                 try:
                     if reserve is not None:reserve()
+                    if borrowed_get and not owned_wire:self._wait_for_borrowed_send(deadline)
                     result=self._request_unfenced(method,url,headers,body,
                         observe_status=observe_status,observe_send=observe_send)
                     if not direct_pixiv:
@@ -358,6 +391,10 @@ class ShaftTransport:
                 return result
         except _NonfatalCarrier as carrier:
             raise carrier.original from None
+        except _SerialGetNotSent as refusal:
+            if isinstance(refusal.error, ReadDeadlineExceeded):
+                raise VaultError('read-deadline') from None
+            raise refusal.error from None
         except ManagedNetworkGateBusy:
             # A different reader owns the short-lived process/thread GET lock.
             # This is not a latched 401/403/429 and must not be reported as one.
@@ -390,7 +427,7 @@ class ShaftTransport:
                 response=self.request(method,url,headers=headers,body=body,timeout=10)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
             return response
-        except (VaultError, HTTPStatusRejected):raise
+        except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:raise VaultError('transport-failed') from None
     def _signed(self,url,payload,secret,*,reserve=None):
         body=canonical(payload)
@@ -761,7 +798,7 @@ class UrlopenVaultRequest:
                 response.resolve_stop_body(decoded, _is_vault_challenge)
             return VaultResponse(response.status,decoded,dict(response.getheaders()))
         except SocketFenceError:raise VaultError('stale-session') from None
-        except (VaultError, HTTPStatusRejected):raise
+        except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:
             # Invalidation may shut down the registered socket while
             # getresponse() is pending. Preserve the stale-session signal

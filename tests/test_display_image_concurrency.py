@@ -11,14 +11,94 @@ from PIL import Image
 import pytest
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+from pixivvault_nicegui import managed_network_stop_public_cdn as public_cdn
+from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
 from pixivvault_nicegui.preferences import PreferencesError, PreferencesStore, SPEC_BY_KEY
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.preferences_view import PreferencesView
 from test_fix_notice_round7_20261122 import linked_owners
 from test_fix_notice_round9_20261122 import guarded_reader
+from test_external_vault import FixtureCrypto, FixtureTransport
 
 
 KEY = 'display_image_concurrency'
+
+
+def test_own_and_borrowed_cdn_share_one_live_limit_after_service_rebuild(tmp_path):
+    local, shared, credential = linked_owners(tmp_path)
+    previous = None
+    for limit in (9, 10):
+        with guarded_reader(local, shared, credential, lambda *_: b'fixture') as reader:
+            with closing(ApplicationServices(
+                live_client=reader, preferences_root=tmp_path / 'preferences',
+                managed_network_stop_scope=local, shared_network_stop_scope=shared,
+                external_vault_root=tmp_path / 'vault', external_vault_crypto=FixtureCrypto(),
+                external_vault_transport=FixtureTransport(), _previous_services=previous,
+            )) as services:
+                assert services._display_image_concurrency.limit == limit - 1
+                services.preferences.set_setting(KEY, str(limit))
+                services.apply_preferences()
+                own = reader._transport.cdn
+                public = services._public_images._transport.cdn
+                assert own.concurrency is public.concurrency is services._display_image_concurrency
+                assert own.concurrency.limit == limit
+                previous = services
+
+
+@pytest.mark.parametrize('status', (None, 401, 403, 429))
+def test_own_and_borrowed_cdn_drain_or_stop_without_a_second_send(tmp_path, monkeypatch, status):
+    local, shared, credential = linked_owners(tmp_path)
+    own_sent, public_batch, release = Event(), Event(), Event()
+    sent = []
+
+    def wire(request, *_):
+        sent.append(request.full_url)
+        if len(sent) == 1:
+            own_sent.set()
+            assert release.wait(5)
+            if status is not None:
+                raise HTTPStatusRejected(status)
+        return b'fixture'
+
+    parallel = public_cdn.ParallelCdnRequests
+
+    class FakePublicWire(parallel):
+        def __init__(self, adapter, transport, shared_gate, **options):
+            super().__init__(adapter, wire, shared_gate, **options)
+
+        def _start_batch(self):
+            exchange = super()._start_batch()
+            public_batch.set()
+            return exchange
+
+    monkeypatch.setattr(public_cdn, 'ParallelCdnRequests', FakePublicWire)
+    own_url = 'https://i.pximg.net/generated/own.png'
+    public_url = 'https://i.pximg.net/generated/public.png'
+    with guarded_reader(local, shared, credential, wire) as reader, closing(ApplicationServices(
+        live_client=reader, managed_network_stop_scope=local, shared_network_stop_scope=shared,
+        external_vault_root=tmp_path / 'vault', external_vault_crypto=FixtureCrypto(),
+        external_vault_transport=FixtureTransport(), preferences_root=tmp_path / 'preferences',
+    )) as services, ThreadPoolExecutor(2) as workers:
+        first = workers.submit(reader.get_display_image_bytes, own_url)
+        try:
+            assert own_sent.wait(5)
+            second = workers.submit(services._public_images.get_display_image_bytes, public_url)
+            assert public_batch.wait(5)
+            assert sent == [own_url]
+        finally:
+            release.set()
+        if status is None:
+            assert first.result(5) == second.result(5) == b'fixture'
+            assert sent == [own_url, public_url]
+            assert shared.preview_uncertain_get_recovery() is None
+        else:
+            for result in (first, second):
+                with pytest.raises(ManagedNetworkStopped) as stopped:
+                    result.result(5)
+                assert stopped.value.status_code == status
+            assert sent == [own_url]
+        assert services._display_image_concurrency.sending == 0
 
 
 @pytest.mark.parametrize('corrupt', ('7', '11', 'broken', b'10'))
@@ -77,6 +157,7 @@ async def test_saved_setting_resizes_running_prefetch_without_restarting(tmp_pat
             control = view.controls[KEY]
             assert control.enabled and control.value == '8'
             assert tuple(control.options) == SPEC_BY_KEY[KEY].choices == ('8', '9', '10')
+            assert control.options == {'8': '8（推奨）', '9': '9（自己責任）', '10': '10（自己責任）'}
             pin = services.acquire_ranking_images(records)
             try:
                 pin.prefetch_thumbnails(object(), (record.work_id for record in records))

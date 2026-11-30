@@ -43,7 +43,9 @@ UNAVAILABLE_REASONS = {
 }
 # 元 gui.py の _settings_item_desc 相当（項目の下に出す説明）。
 DESCRIPTIONS = {
-    'display_image_concurrency': '保存すると表示用の画像にすぐ反映します。数を増やすと、アクセス制限（429）がかかりやすくなります。',
+    'display_image_concurrency': (
+        '画面に表示する画像を一度に何枚まで読み込むかを、自分のアカウントと借用で合計して設定します。'
+        '保存するとすぐに反映されます。数を増やすと、Pixivのアクセス制限がかかりやすくなります。'),
     'meta_backfill_enabled': (
         'ブックマーク数・いいね数・閲覧数などは、作品ごとに詳細を1回ずつ取りに行かないと分かりません。'
         'ダウンロード中・取得停止中は動かず、終わるまで待ちます。'),
@@ -59,6 +61,7 @@ CHOICE_LABELS = {
 # 値だけのラベル表（CHOICE_LABELS）は '1' '6' '12' '24' を ON/OFF・回数・容量の項目と共有するため、
 # 項目ごとの表示は別に持つ（元 gui.py:1290-1297 の文言）。
 KEY_CHOICE_LABELS = {
+    'display_image_concurrency': {'8': '8（推奨）', '9': '9（自己責任）', '10': '10（自己責任）'},
     'visual_preference_mode': {'idle': 'アイドル時に少しずつ', 'manual': '手動のみ'},
     'nana7mi_shaft_refresh_interval_hours': {
         '1':'1時間ごと', '6':'6時間ごと', '12':'12時間ごと', '24':'24時間ごと (1日)', '48':'48時間ごと (2日)',

@@ -64,9 +64,10 @@ class _Exchange:
         with batch.changed:
             batch.require_open()
             if claim and not self.sending:
-                if batch.sending >= batch.admission.concurrency.limit:
+                capacity = batch.admission.concurrency
+                if capacity.sending >= capacity.limit:
                     raise _DisplayCapacityChanged()
-                batch.sending += 1
+                capacity.sending += 1
                 self.sending = True
             yield
 
@@ -87,7 +88,6 @@ class _Batch:
         self.ready, self.empty, self.done = Event(), Event(), Event()
         self.exchanges = set()
         self.preparing = set()
-        self.sending = 0
         self.owner_check = None
         self.stop = None
         self.failure = None
@@ -232,12 +232,13 @@ class _Batch:
 
 
 class ParallelCdnRequests:
-    def __init__(self, adapter, transport, shared, *, local=None, validate_owner=None):
+    def __init__(self, adapter, transport, shared, *, local=None, validate_owner=None,
+                 concurrency=None):
         self.adapter, self.transport = adapter, transport
         self.shared, self.local = shared, local
         self.validate_owner = validate_owner
         self.authority = 'both' if local is not None else 'shared'
-        self.concurrency = DisplayImageConcurrency()
+        self.concurrency = concurrency if concurrency is not None else DisplayImageConcurrency()
         self.changed = self.concurrency.changed
         self.batch = None
         self._owned_wire = isinstance(transport, _OwnedReadTransport)
@@ -326,7 +327,7 @@ class ParallelCdnRequests:
         batch = exchange.batch
         with self.changed:
             batch.exchanges.remove(exchange)
-            batch.sending -= exchange.sending
+            self.concurrency.sending -= exchange.sending
             last = not batch.exchanges
             if last:
                 batch.empty.set()
