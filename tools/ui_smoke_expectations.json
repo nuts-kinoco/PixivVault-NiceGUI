@@ -37,8 +37,7 @@
                   "unified-details-open"],
       "texts": ["ダウンロード", "作者を選ぶか、IDを入れて実行します", "フォロー中の作者", "マイブックマーク",
                 "絞り込み", "表示中を全部選ぶ", "選択を全部外す", "☆のみ", "フォロー登録順", "作者名", "保存済み",
-                "最後に取得した日", "この回の対象", "自動監視", "☆を対象にする", "待機中", "クリックで詳細を開く",
-                "作品単位で選ぶ（詳細）"],
+                "最後に取得した日", "この回の対象", "自動監視", "☆を対象にする", "待機中", "クリックで詳細を開く"],
       "absent_testids": ["managed-download-view"]
     },
     "queue": {
@@ -97,8 +96,8 @@
     },
     "recommend": {
       "label": "おすすめ", "steps": ["toolbar-toggle-recommend"],
-      "testids": ["recommend-view", "recommend-update", "recommend-refresh", "recommend-order-reset",
-                  "recommend-size-large"],
+      "testids": ["recommend-work-certain-901", "recommend-view", "recommend-update", "recommend-order-reset",
+                  "recommend-size-large", "recommend-section-certain", "recommend-work-certain-902"],
       "texts": ["おすすめを更新", "順序を既定に戻す", "好みの傾向"]
     },
     "personal": {
@@ -110,11 +109,12 @@
       "absent_testids": ["shared-log-host"]
     },
     "scheduler": {
-      "label": "定期チェック", "open": "automation-open", "steps": ["automation-scheduler"],
-      "testids": ["scheduler-interval", "automation-dialog", "automation-close",
+      "label": "定期チェック", "open": "automation-open", "steps": ["automation-scheduler", "scheduler-settings"],
+      "testids": ["scheduler-interval", "scheduler-settings", "automation-dialog", "automation-close",
                   "automation-scheduler", "automation-metadata", "scheduler-save", "scheduler-run",
                   "scheduler-startup", "scheduler-status", "scheduler-account", "shared-log-host"],
-      "texts": ["自動処理", "お気に入り作者の定期チェック", "今すぐチェック", "☆を付けた作者全員をチェックします"],
+      "texts": ["自動処理", "お気に入り作者の定期チェック", "今すぐチェック", "☆を付けた作者全員をチェックします",
+                "定期チェックの設定", "自動チェック間隔", "起動時にもチェック", "設定を保存"],
       "absent_testids": ["tab-scheduler", "tab-metadata"]
     },
     "metadata": {
@@ -127,10 +127,10 @@
     "settings": {
       "label": "設定", "open": "preferences-open",
       "text_fonts": {".pv-dialog-title": "Yu Mincho", "[data-testid=preferences-export-heading]": "Yu Mincho"},
-      "testids": ["preferences-dialog", "preferences-save", "preferences-reload", "native-profile-pick-cookie",
-                  "native-profile-pick-folder", "native-profile-save", "preference-download_interval",
+      "testids": ["preferences-dialog", "preferences-close-top", "native-profile-pick-cookie",
+                  "native-profile-pick-folder", "native-gpu-section", "preference-download_interval",
                   "preferences-version"],
-      "texts": ["Pixiv Cookieファイル", "作品の保存先（親フォルダ）", "旧ライブラリ（任意・読取専用）",
+      "texts": ["Pixiv Cookieファイル", "作品の保存先（親フォルダ）", "画像解析・GPU",
                 "フォロー中リストの同期"]
     }
   }

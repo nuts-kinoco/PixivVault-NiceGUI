@@ -45,7 +45,10 @@ def test_every_screen_has_a_label_and_the_nav_tabs_are_in_global():
     for key in ("scheduler", "metadata"):
         assert f"tab-{key}" not in data["global"]["testids"]
         assert data["screens"][key]["open"] == "automation-open"
-        assert data["screens"][key]["steps"] == [f"automation-{key}"]
+        steps = [f"automation-{key}"]
+        if key == "scheduler":
+            steps.append("scheduler-settings")
+        assert data["screens"][key]["steps"] == steps
     assert "library-subview-bookmarks" in data["screens"]["library"]["absent_testids"]
 
 

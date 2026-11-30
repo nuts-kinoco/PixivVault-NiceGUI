@@ -381,6 +381,41 @@ def check_download_type(page):
     return {"cycle": titles, "press_color_changed_and_restored": True}
 
 
+def check_download_details(page):
+    from playwright.sync_api import expect
+
+    opener = page.get_by_test_id('unified-details-open')
+    opener.click()
+    dialog = page.get_by_test_id('unified-details-dialog')
+    expect(dialog.get_by_text('作品単位で選ぶ（詳細）', exact=True)).to_be_visible()
+    expect(dialog.get_by_test_id('managed-download-mode-author')).to_be_visible()
+    expect(dialog.get_by_test_id('managed-download-mode-bookmark')).to_be_visible()
+    dialog.get_by_test_id('unified-details-close').click()
+    expect(dialog).to_be_hidden()
+    expect(opener).to_be_focused()
+    return {'details_opened_and_closed': True}
+
+
+def check_settings_save(page):
+    from playwright.sync_api import expect
+
+    dialog = page.get_by_test_id('preferences-dialog')
+    interval = dialog.get_by_test_id('preference-download_interval')
+    close = dialog.get_by_test_id('preferences-close-top')
+    expect(interval).to_have_attribute('data-value', '0.6')
+    interval.click()
+    page.get_by_role('option', name='0.5', exact=True).click()
+    expect(interval).to_have_attribute('data-value', '0.5')
+    close.click()
+    expect(dialog).to_be_hidden()
+    page.get_by_test_id('preferences-open').click()
+    expect(interval).to_have_attribute('data-value', '0.5')
+    interval.click()
+    page.get_by_role('option', name='0.6', exact=True).click()
+    expect(interval).to_have_attribute('data-value', '0.6')
+    return {'saved_on_close_and_reopened': True}
+
+
 def check_library_pan(page):
     page.get_by_test_id("library-author-open").first.click()
     opener = page.locator(".pv-library-page-card").first
@@ -604,6 +639,9 @@ def run_matrix(pw, url, out: Path, expectations, screens, wait_ms, get_net, star
                             open_screen(page, name, spec, wait_ms)
                             if name == "download":
                                 operation = check_download_type(page)
+                                operation.update(check_download_details(page))
+                            elif name == "settings":
+                                operation = check_settings_save(page)
                             elif name == "library":
                                 operation = check_library_pan(page)
                             elif name == "personal":
