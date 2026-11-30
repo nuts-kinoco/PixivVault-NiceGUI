@@ -15,7 +15,7 @@ from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
 from ..recommendation_media import RecommendationDisplayGroup, RecommendationMediaSnapshot, RecommendationVisual
 from ..viewer_metadata import pixiv_url
-from .action_controls import notify_action, primary_button, refresh_button
+from .action_controls import notify_action, primary_button
 from .card_size_control import size_buttons, update_size_buttons
 from .grid_layout import DEFAULT_CARD_SIZE, MAX_COLUMNS
 from .recommendation_viewer import RecommendationViewer
@@ -61,7 +61,6 @@ class RecommendView:
                 ui.space()
                 self.size_buttons=size_buttons(self.change_card_size, prefix='recommend')
                 update_size_buttons(self.size_buttons,self.card_size)
-                self.refresh_button=refresh_button(self.refresh,label='保存済み結果を再読込',testid='recommend-refresh')
                 self.update_button=primary_button('おすすめを更新',on_click=self.update,testid='recommend-update')
                 self.reset_button=ui.button('順序を既定に戻す',on_click=self.reset_order).props('flat dense no-caps data-testid=recommend-order-reset')
             _, _, display_settings = manual_toolbar(
@@ -93,7 +92,6 @@ class RecommendView:
         self._recommend_viewer=RecommendationViewer(services,self.root,
             on_close=self._viewer_closed,on_hidden=self._viewer_hidden,on_author=self._show_author_page)
         self.client.on_delete(self.close)
-        self.refresh_button.set_enabled(self.controller is not None)
         self.update_button.disable()
         self.reset_button.disable()
         if self.controller is None:self.notice.set_text('おすすめの保存結果が未接続です。')
@@ -116,14 +114,12 @@ class RecommendView:
         if value:
             self._lock_rendered_buttons()
             self.update_button.disable()
-            self.refresh_button.disable()
             self.undo_button.disable()
             self.reset_button.disable()
         elif not self.closed:
             for button,enabled in self._busy_buttons:button.set_enabled(enabled)
             self._busy_buttons=[]
             self.undo_button.set_enabled(self.undo is not None)
-            self.refresh_button.set_enabled(self.controller is not None)
             self.update_button.set_enabled(bool(self.data and self.data.get('can_acquire',False)))
             self.reset_button.set_enabled(bool(self.data and self.data.get('writable')
                                                and tuple(self.data['order'])!=ORDER))
