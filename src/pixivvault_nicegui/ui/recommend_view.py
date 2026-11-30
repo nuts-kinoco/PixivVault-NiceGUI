@@ -946,7 +946,7 @@ class RecommendView:
                             with ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
                                 if self.on_open is not None:ui.button('保存済みを開く',
                                     on_click=lambda e,w=work.work_id,g=generation:self.open_saved_work(w,generation=g)).props('flat dense no-caps')
-                                if self.on_enqueue is not None:ui.button('キューに追加',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')
+                                if self.on_enqueue is not None:ui.button('保存する',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')
                                 from .pixiv_action_buttons import PixivActionButtons
                                 controls=PixivActionButtons(self.services,
                                     prefix=f'recommend-action-{kind}-{work.work_id}')
@@ -1029,7 +1029,7 @@ class RecommendView:
         entries+=[
             MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid,is_current=current)),enabled=writable),
             MenuEntry('hide-reason','出さない（理由をつける）','edit_note',guard(lambda:self.ask_hide_reason(wid,card_current=current)),enabled=writable),
-            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current)),
+            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current,wait_for_save=False)),
                       enabled=self.on_enqueue is not None),
             MenuEntry('boost','この作者をもっと見る','person_add_alt',guard(lambda:self.boost(aid,name,True,is_current=current)),
                       enabled=writable and bool(aid)),
@@ -1049,17 +1049,24 @@ class RecommendView:
     def _search_tag(self,tag):
         if tag and self._on_search_tag is not None and self.active and not self.closed:self._on_search_tag(tag)
     async def save_preferred(self,work_id,kind,*,card_current=None):
-        """元の「好み（保存する）」: 保存して、SuperLike の棚からは取り下げる（保存が受理されたときだけ）。"""
-        generation=self._render_generation
-        if not await self.save_work(work_id,card_current=card_current):return
-        if kind=='superlike' and self.data is not None and generation==self._render_generation:
-            await self.dismiss_superlike(work_id,generation=generation)
+        if await self.save_work(work_id, card_current=card_current) and kind == 'superlike':
+            await self._dismiss_saved_superlike(work_id)
+
+    async def _dismiss_saved_superlike(self, work_id):
+        try:
+            await asyncio.to_thread(self.controller.dismiss_superlike, work_id, None)
+        except Exception:
+            if self.active and not self.closed:
+                self.notice.set_text('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
+        else:
+            self._queue_refresh(preserve_viewer=True)
+
     def _has_action_card(self,work_id,card_current):
         if card_current is not None:return card_current()
         return self.data is not None and any(w.work_id==work_id for groups in self.data['sections'].values()
                                             for group in groups for w in group.works)
 
-    async def save_work(self,work_id,*,card_current=None):
+    async def save_work(self,work_id,*,card_current=None,wait_for_save=True):
         if not self.active or self.closed or self.on_enqueue is None or work_id in self._saving:return False
         if not self._has_action_card(work_id,card_current):return False
         operation=self._save_operations.setdefault(work_id,uuid4().hex)
@@ -1073,9 +1080,20 @@ class RecommendView:
 
         try:
             job=await self.on_enqueue(work_id,operation,is_current=current)
-            if job is not None and current():
-                self.notice.set_text('保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。')
+            if job is None:
+                return False
+            if not wait_for_save:
+                if current():
+                    self.notice.set_text('ダウンロードキューへ積みました。')
                 return True
+            if current():
+                self.notice.set_text('作品を保存しています…')
+            saved = await self.services.wait_for_explicit_save(job)
+            if saved:
+                self._save_operations.pop(work_id, None)
+            if self.active and not self.closed:
+                self.notice.set_text('作品を保存しました。' if saved else '作品を保存できませんでした。')
+            return saved
         except Exception:
             if current():
                 self.notice.set_text('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')

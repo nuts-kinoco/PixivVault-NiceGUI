@@ -175,6 +175,7 @@ class ViewerRead:
         self.kind = None
         self.title = None
         self.author = None
+        self.thumbnail_url = None
         self._epoch = None
 
     def _check(self):
@@ -248,10 +249,21 @@ class ViewerRead:
         self.author_id = aid or self.author_id
         self.author = _optional_text(author.get('name')) if type(author) is dict else None
         self.title = _optional_text(raw.get('title'))
+        self._remember_thumbnail(raw.get('image_urls' if app else 'urls'))
         self.kind = ({'illust': 0, 'manga': 1, 'ugoira': 2}.get(_optional_text(raw.get('type')))
                      if app else _optional_number(raw.get('illustType')))
         self._app = app
         self._raw = raw
+
+    def _remember_thumbnail(self, urls):
+        if self.thumbnail_url or type(urls) is not dict:
+            return
+        for name in ('square_medium', 'small', 'thumb', 'mini', 'medium'):
+            try:
+                self.thumbnail_url = thumbnail_url(urls.get(name))
+            except ValueError:
+                continue
+            break
 
     def details(self):
         raw = self._raw
@@ -307,6 +319,7 @@ class ViewerRead:
             urls = row.get(url_key) if type(row) is dict else None
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
+            self._remember_thumbnail(urls)
             try:
                 pages.append(thumbnail_url(urls.get(view_key) or urls.get('original')))
             except ValueError:

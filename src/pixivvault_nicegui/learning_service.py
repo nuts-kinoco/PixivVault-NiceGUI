@@ -365,22 +365,55 @@ class LearningService:
         finally:
             self._executor.shutdown(wait=True, cancel_futures=False)
 
-    async def record_view(self, work_id, *, is_current=None):
+    view_history_revision = 0
+    view_history_counts = None
+    view_history_includes_legacy = False
+
+    def _load_view_history_counts(self, db):
+        if self.view_history_counts is None:
+            self.view_history_counts = dict(db.conn.execute(
+                'SELECT work_id, open_count FROM discovery_view_history'))
+            self.view_history_revision += 1
+
+    async def record_view(self, work_id, *, artwork=None, is_current=None):
+        from .bookmark_remote_adapter import thumbnail_url
+
         def write():
             if is_current is not None and not is_current():
                 return
-            if work_id not in self._metadata or work_id.startswith('mock-'):
-                raise ValueError('unknown learning work')
+            candidate = self._metadata.get(work_id, {})
+            if (artwork is None and work_id not in self._metadata or work_id.startswith('mock-')
+                    or artwork is not None and artwork.work_id != work_id):
+                raise ValueError('unknown viewing history work')
+            url = getattr(artwork, 'thumbnail_url', None) or candidate.get('thumbnail_url')
+            try:
+                url = thumbnail_url(url)
+            except ValueError:
+                url = None
             db = self._database()
+            self._load_view_history_counts(db)
             if is_current is None or is_current():
-                db.record_discovery_open(work_id, self._metadata[work_id].get('thumbnail_url'))
+                db.record_discovery_open(work_id, url,
+                    title=getattr(artwork, 'title', '') or candidate.get('title') or None,
+                    author_name=getattr(artwork, 'author', '') or candidate.get('author_name') or None,
+                    author_id=getattr(artwork, 'author_id', None) or candidate.get('author_id'))
+                counts = self.view_history_counts
+                self.view_history_counts = {**counts, work_id: counts.get(work_id, 0) + 1}
+                self.view_history_revision += 1
         return await self._wait(self._submit(write))
 
     def _view_rows(self):
-        rows = self._database().get_discovery_view_history()
-        titles = {a.work_id:a.title for a in self.artworks}
+        db = self._database()
+        self._load_view_history_counts(db)
+        rows = db.get_discovery_view_history()
+        artworks = {a.work_id: a for a in self.artworks}
+        saved_works = getattr(self, 'saved_works', None)
+        if saved_works is not None:
+            artworks.update((w.work_id, w.artwork) for w in saved_works())
         for row in rows:
-            row['title'] = row.get('title') or titles.get(row['work_id']) or row['work_id']
+            art = artworks.get(row['work_id'])
+            row['title'] = row.get('title') or getattr(art, 'title', '') or row['work_id']
+            row['author_name'] = row.get('author_name') or getattr(art, 'author', '')
         return rows
 
     async def view_history(self):
@@ -428,6 +461,8 @@ class LearningService:
                 if self._view_rows() != expected:
                     raise ValueError('history changed; refresh before clearing')
                 self._database().clear_discovery_view_history()
+                self.view_history_counts = {}
+                self.view_history_revision += 1
             except Exception:
                 emit_shared(owner, '閲覧履歴: 全件削除に失敗しました。', level='error')
                 raise

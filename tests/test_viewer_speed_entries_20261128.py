@@ -398,26 +398,27 @@ async def test_learning_reload_closes_viewer_opened_before_history_write_finishe
 
     view, _, service, cleanup = await open_discovery_view(tmp_path, monkeypatch)
     recorded, release = asyncio.Event(), asyncio.Event()
-    pending = None
     try:
-        original_record = view.view_history.record_open
+        original_record = service.record_view
 
-        async def record(wid, *, is_current=None):
-            await original_record(wid, is_current=is_current)
+        async def record(wid, **kwargs):
+            await original_record(wid, **kwargs)
             recorded.set()
             await release.wait()
 
         async def broken_session():
             raise OSError("fixture reload failed")
 
-        monkeypatch.setattr(view.view_history, "record_open", record)
+        monkeypatch.setattr(service, "record_view", record)
         monkeypatch.setattr(service, "open_session", broken_session)
         event = SimpleNamespace(args=dict(
             work_id=view.state.current_artwork.work_id,
             generation=view.state.generation,
         ))
         with view.client:
-            pending = asyncio.create_task(view._open_learning_picture(event))
+            await view._open_learning_picture(event)
+            viewer = view.view_history.viewer
+            viewer._image_loaded(SimpleNamespace(args=viewer._image_url))
             async with asyncio.timeout(3):
                 await recorded.wait()
                 assert view.view_history.viewer._viewer_state.viewer_open
@@ -427,13 +428,11 @@ async def test_learning_reload_closes_viewer_opened_before_history_write_finishe
                 while view._storage_busy:
                     await asyncio.sleep(0.01)
                 release.set()
-                await pending
+                await asyncio.sleep(0)
         assert not view.view_history.viewer._viewer_state.viewer_open
         assert (await service.view_history())[0]["open_count"] == 1
     finally:
         release.set()
-        if pending is not None:
-            await pending
         await cleanup()
 
 

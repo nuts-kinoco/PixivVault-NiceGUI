@@ -273,9 +273,10 @@ class ReadonlyLibraryRepository:
             pages = pages if known else 1
             author_id = str(row["user_id"] or "")
             author_name = str(row["author_name"] or author_id)
+            thumbnail = self._thumbnail_url(row["work_meta"])
             artwork = Artwork(self._ui_work_id(row["work_id"], row["content_type"]),
                               str(row["title"] or ""),
-                              author_name, page_count=pages, tags=tags,
+                              author_name, page_count=pages, tags=tags, thumbnail_url=thumbnail,
                               **self._metadata(row,viewed=None if viewed_ids is None else row["work_id"] in viewed_ids))
             works.append(LibraryWork(artwork, author_id,
                                      last_backup=row["last_backup"],
@@ -284,10 +285,8 @@ class ReadonlyLibraryRepository:
                                      work_type=str(row["content_type"] or "illust"),
                                      has_thumbnail_url=self._has_thumbnail_url(row["work_meta"]),
                                      author_name=author_name))
-            if include_novel_previews and row['content_type'] == 'novel':
-                url = self._thumbnail_url(row['work_meta'])
-                if url is not None:
-                    previews[artwork.work_id] = url
+            if include_novel_previews and row['content_type'] == 'novel' and thumbnail is not None:
+                previews[artwork.work_id] = thumbnail
         snapshot = LibrarySnapshot(tuple(works), author_capacities=capacity_by_author,author_names=author_names)
         return (snapshot, previews) if include_novel_previews else snapshot
 

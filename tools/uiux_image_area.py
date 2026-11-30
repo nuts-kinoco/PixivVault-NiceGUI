@@ -47,7 +47,7 @@ TARGETS = {
     'bookmarks': ('[data-testid=bookmark-scroll]', '.pv-card', '.pv-card img'),
     'recommend': ('.pv-recommend-shelves', '[data-testid^=recommend-work-]',
                   '[data-testid^=recommend-thumb-] .q-img__image'),
-    'view-history': ('.pv-tone-b-history-list', '[data-testid=view-history-row]', '.pv-tone-b-thumb .q-img__image'),
+    'view-history': ('.pv-tone-b-history-list', '[data-testid=view-history-row]', '.pv-grid-image img, .pv-tone-b-thumb .q-img__image'),
     'metadata': (None, None, None),
     'scheduler': (None, None, None),
 }

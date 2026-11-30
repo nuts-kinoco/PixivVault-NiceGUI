@@ -1749,6 +1749,10 @@ class LibraryView(ViewerController):
             self.bookmarks.apply_card_size(size)
         update_size_buttons(self.size_buttons, size)
 
+    def refresh_view_history(self):
+        if self.active and not self.closed and self.subview == 'downloaded':
+            self.reload(preserve=True, after_viewer=True)
+
     def set_active(self, active: bool) -> None:
         if self.active != bool(active):
             self._pixiv_epoch += 1

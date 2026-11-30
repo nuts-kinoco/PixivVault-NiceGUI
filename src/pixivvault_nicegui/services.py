@@ -905,6 +905,15 @@ class ApplicationServices:
                 from .recommendation_state import EmptyRecommendationSource, RecommendationController, RecommendationPreferences
                 self.recommendations = RecommendationController(
                     EmptyRecommendationSource(), RecommendationPreferences(recommendation_preferences_root))
+            if external_vault_root is not None or self.discovery is not None:
+                from .pixiv_read_client import PublicImageReadClient
+                from .managed_network_stop_public_cdn import bind_public_cdn_shared_stop
+                self._public_images = PublicImageReadClient()
+                bind_public_cdn_shared_stop(self._public_images, shared_network_stop_scope,
+                                            concurrency=self._display_image_concurrency)
+                if self.preferences is not None:
+                    self._public_images.set_request_admission(self._request_admission)
+                self._public_images.set_retry_policy(self._request_retry)
             if external_vault_root is not None:
                 from .external_vault import ExternalVaultService
                 from .external_vault_transport import default_transport
@@ -928,15 +937,8 @@ class ApplicationServices:
                 # authoritative; own-account/OAuth/401/403 are unchanged.
                 quota_policy=getattr(self.external_vault.transport,'set_borrowed_429_scope',None)
                 if callable(quota_policy):quota_policy('account')
-                from .pixiv_read_client import PublicImageReadClient, VaultImageReader
-                from .managed_network_stop_public_cdn import bind_public_cdn_shared_stop
-                self._public_images = PublicImageReadClient()
-                bind_public_cdn_shared_stop(self._public_images, shared_network_stop_scope,
-                                            concurrency=self._display_image_concurrency)
+                from .pixiv_read_client import VaultImageReader
                 self._vault_images = VaultImageReader(self.external_vault, self._public_images)
-                if self.preferences is not None:
-                    self._public_images.set_request_admission(self._request_admission)
-                self._public_images.set_retry_policy(self._request_retry)
                 if self.ranking_source is not None:
                     self.ranking_source.vault = self.external_vault
                 if (self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']
@@ -2076,6 +2078,21 @@ class ApplicationServices:
         finally:
             self.release_managed_owner(owner)
 
+    async def wait_for_explicit_save(self, accepted):
+        """A successful queue receipt is published after files and ledger commit."""
+        owner = (self.ugoira.jobs if accepted.kind.startswith('ugoira-') and self.ugoira is not None
+                 else self.static_jobs if accepted.kind == 'pixiv-illust' else None)
+        if owner is None:
+            return False
+        while not self.closing:
+            job = await asyncio.to_thread(owner.retained_job, accepted.job_id)
+            if job is None or job.attempt != accepted.attempt:
+                return False
+            if job.state not in ('queued', 'running'):
+                return job.state == 'done' and bool(job.result)
+            await asyncio.sleep(.25)
+        return False
+
     def author_media_preview(self, author_id, target_type=None, *, novel_format=None, ugoira_format=None,
                              new_only=False, expected_account=None):
         return self.author_media_preview_owned(author_id, target_type, novel_format=novel_format,
@@ -2844,7 +2861,29 @@ class ApplicationServices:
         """Return the last successful immutable snapshot; never read SQLite on the UI loop."""
         if self.closing:
             raise RuntimeError("application services are closed")
-        return self.library
+        history = getattr(self, 'discovery', None) or getattr(self, 'learning', None)
+        counts = getattr(history, 'view_history_counts', None)
+        if counts is None:
+            return self.library
+        previous = getattr(self, '_library_with_history', None)
+        if previous is not None and previous[0] is self.library and previous[1] is counts:
+            return previous[2]
+        from dataclasses import replace
+
+        works = []
+        for work in self.library.works:
+            count = counts.get(work.work_id, 0)
+            if not history.view_history_includes_legacy:
+                if not count:
+                    works.append(work)
+                    continue
+                count += work.view_count
+            works.append(replace(work, view_count=count,
+                                 artwork=replace(work.artwork, viewed=bool(count))))
+        projected = LibrarySnapshot(tuple(works), self.library.author_capacities,
+                                    self.library.author_names)
+        self._library_with_history = (self.library, counts, projected)
+        return projected
 
     def _validate_library_ids(self, snapshot):
         demo_ids = {art.work_id for art in self.artworks}
@@ -3004,6 +3043,29 @@ class ApplicationServices:
             from .recommendation_media import RecommendationRemoteImages
             remote = RecommendationRemoteImages(remote, self.images)
             remote.view_observer = view_observer
+        try:
+            return self.images.acquire_catalog(remote)
+        except BaseException:
+            remote.close()
+            raise
+
+    def acquire_history_thumbnails(self, rows):
+        """Publish only listed thumbnails through the shared, Cookie-free CDN reader."""
+        from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
+        from .remote_media import RemoteBookmarkImages
+
+        if self.closing or self._public_images is None:
+            return None
+        records = []
+        for row in rows:
+            url = thumbnail_url(row['thumbnail_url'])
+            work_id = row['work_id']
+            novel = work_id.startswith('novel:')
+            records.append(RemoteBookmark(work_id.removeprefix('novel:'),
+                'novel' if novel else 'illustration', 'show', row.get('title') or '',
+                row.get('author_id') or '', row.get('author_name') or '', (), url, '', 1, None, None))
+        remote = RemoteBookmarkImages(self._public_images, tuple(records),
+                                     display_concurrency=self._display_image_concurrency)
         try:
             return self.images.acquire_catalog(remote)
         except BaseException:

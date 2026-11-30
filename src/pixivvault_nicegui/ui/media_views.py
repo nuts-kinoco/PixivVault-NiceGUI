@@ -75,6 +75,11 @@ class MediaLibraryView(MediaView):
     def __init__(self, services, **kwargs):
         super().__init__(services, library=True, **kwargs)
 
+    def refresh_view_history(self):
+        view = self.views.get('illustration')
+        if view is not None:
+            view.refresh_view_history()
+
     def open_saved_work(self, work_id, page=1):
         if not self.active or self.closed or 'illustration' not in self.views:
             return False

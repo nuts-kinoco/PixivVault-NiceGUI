@@ -185,6 +185,19 @@ export default {
           </div>
           <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
+          <template v-if="layout === 'history'">
+            <div class="pv-card-author pv-history-facts" :title="card.facts">{{ card.facts }}</div>
+            <div v-if="card.badge" data-testid="view-history-badge">{{ card.badge }}</div>
+            <q-btn v-if="card.pixiv" data-testid="view-history-pixiv" label="Pixivで開く…" :href="grid_active ? card.pixiv : undefined"
+                   target="_blank" rel="noopener noreferrer" flat dense no-caps @click.stop @keydown.stop />
+          </template>
+          <div v-if="card.actions?.length" class="row items-center no-wrap">
+            <q-btn v-for="action in card.actions" :key="action.key" :icon="action.icon"
+                   :aria-label="action.label" :data-testid="action.testid" :disable="!grid_active || !action.enabled"
+                   flat dense round @click.stop="send(card, action.key)" @keydown.stop>
+              <q-tooltip>{{ action.disabled_reason || action.label }}</q-tooltip>
+            </q-btn>
+          </div>
           <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="bookmark-card-count">
             {{ card.count }}
           </div>
@@ -192,9 +205,10 @@ export default {
       </template>
       <template v-else>
       <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card"
-           :data-work-id="card.work_id" :role="card.src ? 'button' : undefined"
-           :tabindex="card.src ? (grid_active ? 0 : -1) : undefined"
-           :aria-disabled="card.src && !grid_active || undefined"
+           :data-work-id="card.work_id" :data-testid="layout === 'history' ? 'view-history-row' : undefined"
+           :role="card.src || card.open_without_image ? 'button' : undefined"
+           :tabindex="card.src || card.open_without_image ? (grid_active ? 0 : -1) : undefined"
+           :aria-disabled="(card.src || card.open_without_image) && !grid_active || undefined"
            :aria-haspopup="card.menu?.length ? 'menu' : undefined"
            @click="openCard(card)" @keydown="onKey($event, card)"
            @contextmenu="contextMenu($event, card)">
@@ -203,13 +217,26 @@ export default {
           <q-icon name="favorite" size="12px" class="pv-card-heart" aria-label="好みのタグを含む作品"
                   :data-testid="'ranking-heart-' + card.work_id" />
         </div>
-        <div v-else class="pv-card-rank">{{ card.rank }}</div>
+        <div v-else-if="card.rank" class="pv-card-rank">{{ card.rank }}</div>
         <pv-card-thumbnail :key="card.src" :missing="!card.src"
                            :src="deferredSiblingIds?.has(card.work_id) ? undefined : imageSource(card.src)"
-                           :eager="index < columns * 3" :first="index === 0" :retry="retry_epoch" />
+                           :eager="layout !== &quot;history&quot; && index < columns * 3" :first="layout !== &quot;history&quot; && index === 0" :retry="retry_epoch" />
         <div class="pv-card-meta">
           <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
+          <template v-if="layout === 'history'">
+            <div class="pv-card-author pv-history-facts" :title="card.facts">{{ card.facts }}</div>
+            <div v-if="card.badge" data-testid="view-history-badge">{{ card.badge }}</div>
+            <q-btn v-if="card.pixiv" data-testid="view-history-pixiv" label="Pixivで開く…" :href="grid_active ? card.pixiv : undefined"
+                   target="_blank" rel="noopener noreferrer" flat dense no-caps @click.stop @keydown.stop />
+          </template>
+          <div v-if="card.actions?.length" class="row items-center no-wrap">
+            <q-btn v-for="action in card.actions" :key="action.key" :icon="action.icon"
+                   :aria-label="action.label" :data-testid="action.testid" :disable="!grid_active || !action.enabled"
+                   flat dense round @click.stop="send(card, action.key)" @keydown.stop>
+              <q-tooltip>{{ action.disabled_reason || action.label }}</q-tooltip>
+            </q-btn>
+          </div>
         </div>
       </div>
       </template>
@@ -395,7 +422,7 @@ export default {
       if (this.grid_active) this.$emit('card-action', {work_id: card?.work_id ?? null, action, epoch, value});
     },
     openCard(card) {
-      if (!card.disabled && (card.src || this.layout === 'bookmark')) this.send(card, 'open');
+      if (!card.disabled && (card.src || card.open_without_image || this.layout === 'bookmark')) this.send(card, 'open');
     },
     onKey(event, card) {
       if (event.repeat || event.isComposing) return;

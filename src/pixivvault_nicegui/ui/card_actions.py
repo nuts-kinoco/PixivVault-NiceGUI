@@ -123,7 +123,7 @@ class CardActions:
             self._busy.discard(key)
         return False
 
-    async def enqueue(self, work_id: str, *, is_current=None) -> bool:
+    async def enqueue(self, work_id: str, *, is_current=None, wait_for_save=False) -> bool:
         """Queue an explicit save while the originating card is current."""
         current = self._operation_current(is_current)
 
@@ -145,8 +145,16 @@ class CardActions:
         try:
             job = await self.services.save_explicit_work(work_id, operation, is_current=current)
             if job is not None:
-                notify('ダウンロードキューへ積みました。')
-                return True
+                if not wait_for_save:
+                    notify('ダウンロードキューへ積みました。')
+                    return True
+                notify('作品を保存しています…')
+                saved = await self.services.wait_for_explicit_save(job)
+                if self._current():
+                    self._say('作品を保存しました。' if saved else '作品を保存できませんでした。')
+                if saved:
+                    self._save_operations.pop(work_id, None)
+                return saved
         except Exception:
             notify('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
         finally:

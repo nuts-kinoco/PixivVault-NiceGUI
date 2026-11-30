@@ -174,7 +174,7 @@ class DemoShell:
                         with self.view_history_button:
                             self.view_history_badge = ui.badge('').props('floating color=primary')
                             self.view_history_badge.set_visibility(False)
-                            self.view_history_tooltip = ui.tooltip('閲覧履歴（学習タブ）')
+                            self.view_history_tooltip = ui.tooltip('閲覧履歴')
                         from .saved_folder_button import SavedFolderButton
                         self.saved_folder_button = SavedFolderButton(services)
                         self.saved_folder_button.button.classes('pv-hbtn').props('round')
@@ -486,8 +486,13 @@ class DemoShell:
             return
         self.view_history_badge.set_text(str(count))
         self.view_history_badge.set_visibility(count > 0)
-        # 元 gui.py:2466 の文言。
-        self.view_history_tooltip.set_text(f'閲覧履歴（学習タブ・{count}件）')
+        self.view_history_tooltip.set_text(f'閲覧履歴 · {count}件')
+        history = self.view_history.storage
+        revision = getattr(history, 'view_history_revision', None)
+        if revision != getattr(self, '_view_history_revision', None):
+            self._view_history_revision = revision
+            if self.library is not None:
+                self.library.refresh_view_history()
 
     def sync_borrow(self):
         if self.closed or self.borrow_switch is None:return

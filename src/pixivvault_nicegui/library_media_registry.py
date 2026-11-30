@@ -521,6 +521,19 @@ class LibraryImageRegistry:
             token = self._current
         return self.url_for(token, work_id, page_no, variant)
 
+    def local_url(self, work_id, *, variant='thumb'):
+        """Locate an image in the current local or synthetic catalog only."""
+        with self._lock:
+            token = self._current
+            version = self._version(token)
+            provider = self._provider(version, work_id, variant)
+            if provider not in (version.local, self.demo):
+                return None
+            try:
+                return self.url_for(token, work_id, 0, variant)
+            except (KeyError, ValueError, RuntimeError):
+                return None
+
     def local_bytes(self, work_id):
         """Read only the current local catalog, never a remote or demo fallback."""
         return self._local_image(work_id, 'get_fresh', lambda blob: blob.data)

@@ -67,8 +67,8 @@ def calendar_order(screen, today):
 
 
 PRODUCT_TAB_ORDER = {
-    'view-history': (control('view-history-close'), control('view-history-row') + ' .pv-tone-b-history-title',
-                     control('view-history-row') + ' .pv-tone-b-history-external',
+    'view-history': (control('view-history-close'), control('view-history-layout'),
+                     control('view-history-row'), control('view-history-pixiv'),
                      control('toolbar-toggle-view-history'), control('view-history-export')),
     'dedup-trash': (control('duplicate-trash-close'), control('duplicate-trash-details') + ' [role=button]'),
     'queue-delete-confirm': ('button:has-text("キャンセル")', control('queue-bulk-delete-confirm')),

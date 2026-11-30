@@ -295,7 +295,7 @@ async def test_saved_label_checks_exact_page_and_keeps_work_folder(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_failed_learning_viewer_preparation_still_records_the_click():
+async def test_failed_learning_viewer_preparation_leaves_history_unchanged():
     services = ApplicationServices(count=1)
     recorded = []
 
@@ -312,7 +312,7 @@ async def test_failed_learning_viewer_preparation_still_records_the_click():
             history = _history(services, SimpleNamespace(resolve_history_candidate=resolve))
             history.record_open = record
             await history.open_work('800001', record=True)
-            assert recorded == ['800001']
+            assert recorded == []
             assert not history.viewer._viewer_state.viewer_open
             history.close()
     finally:
