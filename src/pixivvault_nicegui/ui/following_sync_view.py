@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 from datetime import datetime
 import math
 import re
@@ -137,7 +136,7 @@ class FollowingSyncView:
         with ui.column().classes('w-full gap-2').props('data-testid=following-sync-view') as self.root:
             if not embedded:
                 ui.label('フォロー中リストの同期').classes('pv-library-heading pv-serif-heading')
-            ui.label('ログイン中のアカウントの公開・非公開フォローを取得して保存します。').classes('pv-subtitle')
+            ui.label('公開・非公開のフォローを保存します。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                 self.sync_button = primary_button('Pixivから同期', synchronize, icon='sync', testid='following-sync-button')
                 self.cancel_button = secondary_button('同期を取消', cancel, icon='close', testid='following-sync-cancel')
@@ -146,8 +145,8 @@ class FollowingSyncView:
                 self.summary = ui.label('').classes('pv-subtitle').props('data-testid=following-sync-summary')
                 self.status = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                     'role=status data-testid=following-sync-status')
-            disclosure = nullcontext() if embedded else ui.expansion('同期済みの作者一覧を見る').props('dense').classes('w-full')
-            with disclosure:
+            with ui.expansion('同期済みの作者一覧を見る').props(
+                    'dense data-testid=following-sync-list').classes('w-full'):
                 self.rows = ui.column().classes('pv-tone-b-following-list pv-tone-b-list w-full gap-1').props(
                     'data-testid=following-sync-rows')
                 self.more_button = secondary_button('もっと見る', more, testid='following-sync-more')
@@ -184,6 +183,7 @@ class FollowingSyncView:
         self.status.classes(add='pv-tone-b-error' if self._message_is_error else None,
                             remove=None if self._message_is_error else 'pv-tone-b-error')
         self.sync_button.set_enabled(not self._busy and self._can_get())
+        self.cancel_button.set_visibility(self._busy)
         self.cancel_button.set_enabled(self._busy and self._cancel_event is not None
                                        and not self._cancel_event.is_set())
         key = None if snapshot is None else (snapshot.account_id, snapshot.revision, self._limit)
