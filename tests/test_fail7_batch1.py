@@ -180,7 +180,7 @@ def test_s14_foreign_modified_zip_not_overwritten(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_recommend_loads_saved_results_without_manual_reload_button():
+async def test_recommend_loads_saved_results_without_manual_reload_button(monkeypatch):
     from nicegui import core
     from pixivvault_nicegui.recommendation_state import RecommendationSnapshot
     class Connected:
@@ -188,7 +188,7 @@ async def test_recommend_loads_saved_results_without_manual_reload_button():
         def load(self):
             self.calls += 1
             return RecommendationSnapshot(unavailable=())
-    core.loop = asyncio.get_running_loop()
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     source = Connected()
     client = Client(ui.page('/recommend-internal-reload'))
     try:
