@@ -84,8 +84,6 @@ class DemoShell:
         self.borrow_switch=None
         self._borrow_timer=None
         self.borrow_dialog=None
-        self.borrow_recovery_button=None
-        self.borrow_setup_button=None
         self.buttons: dict[str, ui.button] = {}
         self.auth_label = None
         self.cookie_banner = None
@@ -133,13 +131,6 @@ class DemoShell:
                                 # .props の文字列は全角括弧を含む値を捨てる（Props.parse）。完全な値を直接代入する。
                                 self.borrow_switch.props['aria-label'] = '借用プレミアム（API切り替え）'
                                 with self.borrow_switch:ui.tooltip('借用プレミアム')
-                                if self.borrow_dialog is not None:
-                                    self.borrow_setup_button=ui.button(
-                                        '初期設定を開く',on_click=self.borrow_dialog.request_enable).props(
-                                            'flat dense no-caps data-testid=premium-setup-shell')
-                                    # Shown only while a Pixiv result is unconfirmed (the Shaft tab no longer exists).
-                                    self.borrow_recovery_button=ui.button('通信結果を確認',on_click=self.borrow_dialog.open_recovery).props(
-                                        'flat dense no-caps data-testid=premium-recovery-shell')
                                 self._borrow_timer=ui.timer(1,self.sync_borrow)
                                 self.sync_borrow()
                             else:
@@ -422,7 +413,6 @@ class DemoShell:
                 extension_status=lambda:getattr(self.services,"extension_bridge_status","disabled"),
                 extension_snapshot=lambda: self.services.extension_bridge.response_snapshot() if self.services.extension_bridge is not None else ({}, {}),
                 native_profile=self.profile_view, following_sync=self.following_view,
-                vault=getattr(self.services, 'external_vault', None),
                 tagger=getattr(self.services, 'local_tagger', None),
                 on_tagger_change=self._tagger_settings_changed,
                 pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'),
@@ -497,12 +487,9 @@ class DemoShell:
         self._syncing_borrow=True
         try:self.borrow_switch.set_value(bool(status.get('enabled') if gate is not None else status.get('open')))
         finally:self._syncing_borrow=False
-        if self.borrow_setup_button is not None:
-            self.borrow_setup_button.set_visibility(self.borrow_dialog.setup_required())
-            if not status['enabled']:
-                self.borrow_dialog.off_choices.set_visibility(False)
-        if self.borrow_recovery_button is not None and self.borrow_dialog is not None:
-            self.borrow_recovery_button.set_visibility(self.borrow_dialog.recovery_visible())
+        if self.borrow_dialog is not None and status.get('error') == 'premium-recovery-failed':
+            from ..premium_read import BORROW_STATE_ERROR
+            self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
         library = self.library
         if library is not None:
             library = getattr(library, 'views', {}).get('illustration', library)
@@ -516,9 +503,10 @@ class DemoShell:
         if gate is not None:
             if bool(event.value)==gate.status()['enabled']:return
             if event.value:
+                self.sync_borrow()
                 await self.borrow_dialog.request_enable()
             else:
-                self.borrow_dialog.off_choices.set_visibility(not self.borrow_dialog.off_choices.visible)
+                await self.borrow_dialog.request_disable()
             self.sync_borrow();return
         if bool(event.value)==bool(vault.status().get('open')):return
         if event.value:
@@ -528,7 +516,7 @@ class DemoShell:
         else:
             import asyncio
             try:await asyncio.to_thread(vault.lock_explicitly)
-            except Exception:notify_action('ロックの完了を確認できません。設定の借用プレミアムの状態を確認してください。',type='warning', important=True)
+            except Exception:notify_action('次回も OFF にする設定を保存できませんでした。',type='warning', important=True)
         self.sync_borrow()
     def open_premium_search(self,word):
         self.show('personal')

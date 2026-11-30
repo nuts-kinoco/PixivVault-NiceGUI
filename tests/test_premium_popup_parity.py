@@ -248,7 +248,7 @@ def make_pending(h):
 
 
 @pytest.mark.asyncio
-async def test_pending_send_plus_different_file_does_not_block_on_or_change_uids(tmp_path, monkeypatch):
+async def test_pending_send_is_resolved_before_updating_uids(tmp_path, monkeypatch):
     h = Harness(tmp_path, monkeypatch)
     try:
         d = await seed(h)
@@ -257,10 +257,10 @@ async def test_pending_send_plus_different_file_does_not_block_on_or_change_uids
         make_pending(h)
         h.gate.disable()
         set_default(h, '99999\n')
-        await h.submit(TEST_PASSWORD)  # plain ON: the file is not applied, ON is not blocked
-        assert h.gate.status()['enabled'] and h.keeper == []
-        assert saved(h)['shaft_uids'] == [12345, 67890]
-        assert saved(h)['slots']['12345']['oauth_send_pending'] is True
+        await h.submit(TEST_PASSWORD)
+        assert h.gate.status()['enabled'] and h.keeper == [1]
+        assert saved(h)['shaft_uids'] == [99999]
+        assert not h.vault.status()['oauth_review_required']
     finally:
         h.close()
 
@@ -321,7 +321,7 @@ async def test_on_is_always_kept_for_next_launch_without_a_save_question(tmp_pat
         assert not hasattr(d, 'save_dialog')
         await h.submit(TEST_PASSWORD, 'keep-key', b'12345')
         assert h.gate.status()['enabled'] and h.gate.status()['remembered']
-        assert 'このセッション限り' not in d.notice.text and '次回起動後も維持' in d.notice.text
+        assert not d.notice.text
         # a fresh start of the same vault restores ON by itself
         from test_premium_authorization import create
         h.gate.close(); h.vault.close()

@@ -1,14 +1,11 @@
 """Exercise the real generation store and Shaft policy with synthetic replies."""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from types import SimpleNamespace
 
 import pytest
-from nicegui import Client, core, ui
 
 from pixivvault_nicegui.external_vault import VaultError
 from pixivvault_nicegui.external_vault_transport import ACCOUNT, OAUTH, VaultResponse
-from pixivvault_nicegui.ui.premium_recovery_view import PremiumRecoveryPanel
 from test_oauth_send_boundary import make_vault, payout, reopened
 
 
@@ -37,10 +34,10 @@ def test_discard_all_pending_preserves_history_stop_and_payout_limits(tmp_path, 
         before = generation.read_bytes()
         scope.gate.trip(status)
         stopped = scope.gate.snapshot()
-        with pytest.raises(VaultError, match='unlock-failed'):
-            vault.discard_unconfirmed_updates('fixture-wrong')
-        assert vault.discard_unconfirmed_updates('generated-password') == 2
-        assert vault.discard_unconfirmed_updates('generated-password') == 0
+        vault._resolve_pending_borrow()
+        resolved = vault._revision
+        vault._resolve_pending_borrow()
+        assert vault._revision == resolved
         assert generation.read_bytes() == before and scope.gate.snapshot() == stopped
         assert wire.calls == [ACCOUNT, OAUTH] and budget == [('payout', 1)]
         slots = vault._snapshot()[1]['slots']
@@ -60,7 +57,7 @@ def test_next_payout_cannot_replay_the_unknown_request(tmp_path):
         with pytest.raises(VaultError, match='pixiv-outcome-uncertain'):
             vault.refresh(1)
         vault = reopened(vault)
-        vault.discard_unconfirmed_updates('generated-password')
+        vault._resolve_pending_borrow()
         wire.responses.extend([payout(), FRESH])
         vault.refresh(1)
         assert wire.calls == [ACCOUNT, OAUTH, ACCOUNT, ACCOUNT]
@@ -75,7 +72,7 @@ def test_legacy_pending_requires_a_fresh_payout_without_oauth(tmp_path):
         epoch, data = vault._snapshot()
         data['slots']['1']['oauth_send_pending'] = True
         vault._publish(epoch, data)
-        assert vault.discard_unconfirmed_updates('generated-password') == 1
+        vault._resolve_pending_borrow()
         vault = reopened(vault)
         vault.refresh(1)
         assert wire.calls == [ACCOUNT, ACCOUNT]
@@ -84,20 +81,19 @@ def test_legacy_pending_requires_a_fresh_payout_without_oauth(tmp_path):
         vault.close()
 
 
-def test_discard_leaves_verified_result_for_restore(tmp_path, monkeypatch):
+def test_automatic_resolution_prefers_verified_result_and_keeps_records(tmp_path, monkeypatch):
     from test_vault_known_result_recovery import interrupted_result
     vault, wire, _ = interrupted_result(tmp_path, monkeypatch)
     before = (vault.root / 'CURRENT').read_bytes()
     records = {path: path.read_bytes() for path in (vault.root / 'known-results').glob('*/*.enc')}
     assert len(records) == 2
     try:
-        with pytest.raises(VaultError, match='known-result-available'):
-            vault.discard_unconfirmed_updates('generated-password')
-        assert (vault.root / 'CURRENT').read_bytes() == before
+        vault._resolve_pending_borrow()
+        assert (vault.root / 'CURRENT').read_bytes() != before
         assert all(path.read_bytes() == value for path, value in records.items())
         assert wire.calls == [ACCOUNT, OAUTH]
-        vault.recover_known_result('generated-password')
         assert not vault.status()['oauth_review_required']
+        assert vault._snapshot()[1]['slots']['1'].get('access_token') == 'generated-recovered-access'
     finally:
         vault.close()
 
@@ -118,10 +114,11 @@ def test_discard_can_retry_an_interrupted_generation_commit(tmp_path, monkeypatc
             vault.refresh(1)
         with monkeypatch.context() as fault:
             fault.setattr(external_vault.os, 'replace', interrupt)
-            with pytest.raises((OSError, VaultError)):
-                vault.discard_unconfirmed_updates('generated-password')
+            with pytest.raises(VaultError, match='premium-recovery-failed'):
+                vault._resolve_pending_borrow()
         vault = reopened(vault)
-        assert vault.discard_unconfirmed_updates('generated-password') == (0 if after_pointer else 1)
+        assert vault.status()['oauth_review_required'] is (not after_pointer)
+        vault._resolve_pending_borrow()
         assert not vault.status()['oauth_review_required'] and wire.calls == [ACCOUNT, OAUTH]
     finally:
         vault.close()
@@ -234,36 +231,4 @@ def test_off_and_expired_shutdown_wait_revoke_without_replay(tmp_path, monkeypat
     try:
         assert vault.status()['oauth_review_required'] and wire.calls == [ACCOUNT, OAUTH]
     finally:
-        vault.close()
-
-
-@pytest.mark.asyncio
-async def test_reopen_reports_pending_before_off_relocks_and_discard_requires_confirmation(tmp_path, monkeypatch):
-    import asyncio
-    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
-    vault, wire, _ = make_vault(tmp_path, [payout(), VaultError('transport-failed')])
-    client = Client(ui.page('/_vault_discard_regression'))
-    try:
-        with pytest.raises(VaultError, match='pixiv-outcome-uncertain'):
-            vault.refresh(1)
-        vault.lock()
-        with client:
-            panel = PremiumRecoveryPanel(vault, gate=SimpleNamespace(status=lambda: {'enabled': False}))
-        assert '確認できません' in panel.guide.text
-        panel.password.set_value('generated-password')
-        await panel.action('reopen_saved')
-        assert not vault.status()['open'] and '未確認のまま' in panel.result.text
-        assert '確認できません' in panel.guide.text
-        panel.password.set_value('generated-password')
-        await panel.action('discard_unconfirmed')
-        assert '確認' in panel.result.text
-        panel.discard_confirmation.set_value(True)
-        panel.password.set_value('generated-password')
-        await panel.action('discard_unconfirmed')
-        assert '破棄しました' in panel.result.text and not vault.status()['open']
-        assert wire.calls == [ACCOUNT, OAUTH]
-        vault.unlock('generated-password')
-        assert not vault.status()['oauth_review_required']
-    finally:
-        client.delete()
         vault.close()

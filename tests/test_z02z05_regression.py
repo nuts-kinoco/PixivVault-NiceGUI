@@ -48,7 +48,6 @@ async def test_invalid_borrow_keeps_search_controls_and_can_retry_after_reunlock
 async def test_restarted_locked_vault_shows_choices_and_unlock_instructions(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from pixivvault_nicegui.external_vault import ExternalVaultService
-    from pixivvault_nicegui.ui.premium_recovery_view import PremiumRecoveryPanel
     from test_external_vault import FixtureCrypto
 
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -75,21 +74,17 @@ async def test_restarted_locked_vault_shows_choices_and_unlock_instructions(tmp_
             view.add_tag('tag')
             initial = view._context_task
             await view.load()
-            assert 'ロックされています' in view.notice.text
-            assert '借用プレミアムの状態' in view.notice.text
-            assert '保存済み状態を再確認（通信なし）' in view.notice.text
+            assert '上のトグルを ON にしてパスワードを入力してください。' in view.notice.text
             assert view._borrow_controls.visible
             buttons = {item.text for item in view._borrow_controls.descendants() if isinstance(item, ui.button)}
             assert buttons == {'借用で再試行', '今回だけ自分の Cookie で開く'}
             assert not own.calls and not transport.calls
 
             await view.load(own_once=True)
-            assert '保管庫' in view.notice.text and 'ロック' in view.notice.text
+            assert '上のトグルを ON にしてパスワードを入力してください。' in view.notice.text
             assert not own.calls and not transport.calls
 
-            recovery = PremiumRecoveryPanel(vault)
-            recovery.password.set_value('fixture-password')
-            await recovery.action('reopen_saved')
+            vault.unlock('fixture-password')
             assert vault.status()['open']
             assert not own.calls and not transport.calls
             await view.load(own_once=True)

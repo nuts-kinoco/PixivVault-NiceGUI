@@ -126,9 +126,9 @@ U-S13 startup-and-storage
 U-S15 settings
 U-S18 scheduler
 U-S19 metadata metadata-ledger
-U-S20 stop-recovery stop-uncertain communication-result request-wait request-limit
+U-S20 stop-recovery stop-uncertain request-wait request-limit
 U-S21 startup-stop-migration stop-history-guide stop-migration-dialog
-U-S22 borrow-on premium-recovery
+U-S22 borrow-on
 U-S23 extension extension-confirm
 U-S24 shared-log shared-log-collapsed
 U-S25 download-details

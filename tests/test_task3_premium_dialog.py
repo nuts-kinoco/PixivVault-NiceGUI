@@ -61,18 +61,15 @@ async def test_dialog_initializes_updates_and_rejects_wrong_password(tmp_path, m
         client.delete();gate.close();vault.close()
 
 
-def test_preferences_status_displays_only_budget(tmp_path):
-    class Vault:
-        def status(self): return {'open': True, 'initialized': True, 'secret_key':'secret-value'}
-        def premium_pool_status(self): return [dict(index=1,payouts=2,payout_limit=5,borrowed=1,borrow_limit=4,wait=0,uid='123456')]
+def test_preferences_has_no_borrow_status_or_recovery_panel(tmp_path):
     client=Client(ui.page('/_task3_status')); view=None
     try:
         with client:
-            view=PreferencesView(PreferencesStore(tmp_path/'prefs'),vault=Vault())
+            view=PreferencesView(PreferencesStore(tmp_path/'prefs'))
             view.open()
         texts=[getattr(element,'text','') for element in view.dialog.descendants()]
         visible=' '.join(str(text) for text in texts)
-        assert '\u501f\u7528\u30d7\u30ec\u30df\u30a2\u30e0\u306e\u72b6\u614b' in visible and '2/5' in visible
+        assert '\u501f\u7528\u30d7\u30ec\u30df\u30a2\u30e0\u306e\u72b6\u614b' not in visible and '2/5' not in visible
         assert 'secret-value' not in visible and '123456' not in visible
     finally:
         if view:view.close()

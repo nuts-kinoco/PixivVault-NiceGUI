@@ -5,10 +5,8 @@ import time
 
 from .external_vault import VaultError
 
-_LOCKED_VAULT_GUIDANCE = (
-    '借用アカウントの保管庫がロックされています。設定の「借用プレミアムの状態」で'
-    '保管庫のパスワードを入力し、「保存済み状態を再確認（通信なし）」を押してください。'
-)
+_LOCKED_VAULT_GUIDANCE = '上のトグルを ON にしてパスワードを入力してください。'
+BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF にしました。'
 
 WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
     'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
@@ -22,11 +20,9 @@ def borrow_wait_message(code):
     if code == 'busy':
         return '借用アカウントの準備中です。しばらくしてから再試行してください。'
     if code in ('account-cooldown', 'borrowed-rate-limited', 'borrow-accounts-cooling-down'):
-        return ('借用アカウントの利用枠が空くまで通信を止めました。しばらくしてから再試行してください。'
-                '設定の「借用プレミアムの状態」で待ち時間を確認できます。')
+        return '借用の利用枠が空くまで、しばらくしてから再試行してください。'
     if code in ('payout-limit', 'rate-limited', 'backoff'):
-        return ('借用アカウントの取得枠が空くまで通信を止めました。しばらくしてから再試行してください。'
-                '設定の「借用プレミアムの状態」で待ち時間を確認できます。')
+        return '借用の取得枠が空くまで、しばらくしてから再試行してください。'
     return None
 
 def unavailable_message(code, *, reason=None):
@@ -34,34 +30,31 @@ def unavailable_message(code, *, reason=None):
     if waiting:
         return waiting
     if code == 'borrow-accounts-unavailable' and reason == 'not-premium':
-        return '利用可能な借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。設定の借用プレミアムの状態を確認してください。'
+        return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
-        'not-premium':'返された借用アカウントは非プレミアムです。設定の借用プレミアムの状態を確認してください。',
-        'expired-payout':'Shaftが失効済みアカウントを返しました。借用プレミアムのON画面と設定の借用プレミアムの状態を確認してから再試行してください。',
+        'not-premium':'返された借用アカウントは非プレミアムです。',
+        'expired-payout':'借用アカウントの有効期限が切れています。',
         'fallback-date-range-unavailable':'本人の経路では期間指定を適用できません。借用プレミアムを有効にしてください。',
         'invalid-search-date':'検索期間を YYYY-MM-DD で指定し、開始日を終了日以前にしてください。',
         'paging-account-unavailable':'この検索で使用した借用アカウントを利用できないため、続きの取得を止めました。先頭から再検索してください。',
-        'stale-page':'検索条件または保管庫の状態が変わりました。先頭から再検索してください。',
-        'premium-disabled':'借用プレミアムはOFFです。ONにする場合はパスワードを確認してください。',
-        'borrow-accounts-unavailable': (
-            '借用アカウントの取得枠またはトークンが利用できないため、通信を止めました。'
-            '設定の「借用プレミアムの状態」で待ち時間を確認し、しばらくしてから再試行してください。'),
-        'premium-budget-unavailable':'利用回数の保管状態を確認できないため、通信を止めました。保管庫を確認してください。',
-        'vault-state-unavailable':'借用の保管状態を確認できないため、通信を止めました。保管庫の状態を確認してください。',
+        'stale-page':'検索条件または借用の状態が変わりました。先頭から再検索してください。',
+        'premium-disabled': _LOCKED_VAULT_GUIDANCE,
+        'borrow-accounts-unavailable':'借用アカウントを利用できません。しばらくしてから再試行してください。',
+        'premium-budget-unavailable':'借用の利用回数を確認できませんでした。',
+        'vault-state-unavailable':'借用プレミアムの状態を確認できませんでした。',
+        'premium-recovery-failed': BORROW_STATE_ERROR,
         'socket-shutdown-unverified':'前の借用通信が終了したか確認できないため、通信を止めました。',
         'borrow-stop-unverified':'取得停止や前回の通信結果を確認できないため、通信を止めました。取得の状態を確認してください。',
         'locked': _LOCKED_VAULT_GUIDANCE,
-        'vault-unlock-required': (
-            '自分の Cookie で開くには、保存済みの更新結果を先に確認する必要があります。'
-            + _LOCKED_VAULT_GUIDANCE),
+        'vault-unlock-required': _LOCKED_VAULT_GUIDANCE,
         'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
         'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
-        'invalid-grant':'借用アカウントの認証が無効です。設定で借用アカウントを確認してください。',
-        'token-unavailable':'いま使える借用アカウントがありません。設定の借用プレミアムの状態を確認してください。',
+        'invalid-grant':'借用アカウントの認証が無効です。',
+        'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
-        'pixiv-network-stopped':'通信の停止状態を確認しました。設定の借用プレミアムの状態で停止状態を確認してください。自動で再送しません。',
-        'pixiv-outcome-uncertain':'通信結果を確認できないため、追加の通信を止めました。保管された状態を確認できるまで借用の通信は停止したままです（保管データは変更していません）。設定の借用プレミアムの状態を確認してください。',
+        'pixiv-network-stopped':'通信の停止状態を確認しました。取得の状態を確認してください。自動で再送しません。',
+        'pixiv-outcome-uncertain':'借用アカウントを利用できませんでした。',
     }.get(code)
 
 def borrowed_ready(vault):
@@ -78,6 +71,8 @@ def borrow_enabled(vault):
     gate = getattr(vault, 'premium_authorization', None)
     if gate is not None:
         state = gate.status()
+        if state.get('error') == 'premium-recovery-failed':
+            raise VaultError('premium-recovery-failed')
         if state.get('error') in ('premium-restore-unconfirmed', 'invalid-ciphertext',
                                  'invalid-generation', 'invalid-vault'):
             raise VaultError('vault-state-unavailable')
@@ -147,6 +142,10 @@ def _require_known_vault(status):
 
 def require_borrow_ready(vault):
     status = vault.status()
+    prepare = getattr(vault, '_prepare_borrow', None)
+    if status.get('oauth_review_required') and callable(prepare):
+        prepare()
+        status = vault.status()
     _require_known_vault(status)
     if not status.get('open'):
         raise VaultError('locked')
