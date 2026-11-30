@@ -79,7 +79,7 @@
       "label": "ランキング", "steps": ["toolbar-toggle-ranking"],
       "note": "First open fetches the official ranking by design (元 on_tab_open).",
       "allowed_calls": ["require_identity", "get_ranking"],
-      "testids": ["ranking-view", "ranking-fetch", "ranking-mode", "ranking-date", "ranking-tag", "ranking-sort",
+      "testids": ["ranking-view", "ranking-fetch", "ranking-mode", "ranking-date-calendar", "ranking-tag", "ranking-sort",
                   "gallery-search"],
       "texts": ["作品種別", "取得・更新", "タグ検索"]
     },

@@ -62,7 +62,9 @@ def calendar_order(screen, today):
     controls.append(f'{picker} .q-date__navigation button:has-text("{today.year}")')
     controls.extend(f'{picker} .q-date__calendar-item--in button:has(:text-is("{day}"))' for day in range(1, today.day + 1))
     if name == 'ranking-date':
-        controls.append(control('ranking-date-today'))
+        manual = control('ranking-date')
+        controls.extend((f'input{manual}, {manual} input', control('ranking-date-apply'),
+                         control('ranking-date-today')))
     return (control(f'{name}-cancel'), *controls)
 
 
