@@ -31,6 +31,10 @@ class _RankingGallery(GalleryView):
             title.bind_text_from(self.viewer.title, 'text')
         self.viewer.page.bind(title)
 
+    def _card_data(self, art, rank):
+        rank = getattr(self.owner, '_borrowed_ranks', {}).get(art.work_id, rank)
+        return super()._card_data(art, rank)
+
     def _card_heart(self, art):
         return self.owner.preferred_tags_in(art.tags)
     def _card_menu(self, art):
@@ -353,6 +357,9 @@ class RankingView(RankingCardMenus):
                 **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
                 **({'borrow_only':True} if borrow_only else {}))
             if self.closed or not self.active or epoch!=self.epoch:return
+            require_current = getattr(self.services.ranking_source, 'require_current', None)
+            if require_current is not None:
+                require_current(candidate)
             merged=merge_pages(self.page if append else None,candidate)
             records = {item.record.work_id: item.record for item in merged.items}
             candidate_provider, reader = self._ranking_image_candidate(records)
@@ -372,7 +379,7 @@ class RankingView(RankingCardMenus):
                       if query.mode in ('monthly','rookie') and not query.tag else '')
             self.notice.set_text(f'{merged.order_label} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
-                +r18_note)
+                +r18_note + self._borrowed_ranking_note(merged))
             if rebuild_preferences:
                 # Cards already have their gated media URLs. Preference
                 # bookkeeping can finish while the browser requests images.
@@ -432,6 +439,16 @@ class RankingView(RankingCardMenus):
             logging.getLogger(__name__).warning('ランキング: 好みタグの集合を読めませんでした。',exc_info=True)
             self._preferred=frozenset()
         self._preferred_built=True
+    @staticmethod
+    def _borrowed_ranking_note(page):
+        if page.route != 'borrowed' or page.query.tag:
+            return ''
+        missing = [label for field,label in (
+            ('rating_count','評価数'), ('view_count','閲覧数'), ('previous_rank','前回順位・伸びしろ'))
+            if any(getattr(item,field) is None for item in page.items)]
+        note = f' · {"・".join(missing)}に未取得の項目あり' if missing else ''
+        return note + (' · AI判定が不明な作品も除外' if page.query.exclude_ai else '')
+
     def render(self):
         if self.closed or self.page is None:return
         if not self._result_matches_conditions():
@@ -439,8 +456,11 @@ class RankingView(RankingCardMenus):
         viewer_state=self.gallery._viewer_state
         hidden=self.hidden_work_ids()
         keep_viewer=viewer_state.viewer_open and viewer_state.selected_id in hidden
-        items=self.page.items if self.page.query.tag else sorted_items(self.page.items,self.sort.value)
+        items=self.page.items if self.page.query.tag else sorted_items(
+            self.page.items,self.sort.value,borrowed=self.page.route=='borrowed')
         if hidden:items=tuple(i for i in items if i.record.work_id not in hidden)
+        self._borrowed_ranks = ({item.record.work_id: item.rank for item in items}
+                                if self.page.route=='borrowed' and not self.page.query.tag else {})
         self.gallery.empty.set_text('取得した条件に該当する作品がありません。')
         # The hidden work leaves the ranking while its open viewer retains the selection.
         self.gallery.replace_artworks(tuple(i.record.as_artwork() for i in items), keep_viewer=keep_viewer)

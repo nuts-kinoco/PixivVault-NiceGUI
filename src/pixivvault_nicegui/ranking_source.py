@@ -3,7 +3,7 @@
 No HTTP client, cookies, DB, model, or renderer is constructed here. The optional premium vault is a separate original operation; no main Cookie
 identity is borrowed by its tag-search branch.
 """
-from dataclasses import dataclass,field
+from dataclasses import dataclass,field,replace
 from datetime import datetime
 import time
 from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS
@@ -57,6 +57,8 @@ class RankingPage:
     order_label: str
     page_session: object=field(default=None,repr=False,compare=False)
     route: str='own'
+    next_offset: int|None=None
+    borrow_epoch: int|None=None
 
 def _number(value,*,default=None):
     if value is None:return default
@@ -174,9 +176,18 @@ def parse_novel_item(raw):
                             created,1,None,int(x_restrict))
     return RankingItem(record,rank,None,bookmarks,None,int(ai_type))
 
-def sorted_items(items,sort='rank'):
+def sorted_items(items,sort='rank',*,borrowed=False):
     if sort not in SORTS:raise ValueError('invalid ranking sort')
     if sort=='rank':return tuple(sorted(items,key=lambda i:i.rank or 0))
+    if borrowed:
+        def metric(item):
+            if sort=='momentum':
+                return None if item.previous_rank is None else (
+                    item.previous_rank-item.rank if item.previous_rank else 10**9)
+            return getattr(item,sort)
+        # Retain source order for unknown values, including when no row has the metric.
+        return tuple(sorted(items,key=lambda item: (
+            (value := metric(item)) is not None, value),reverse=True))
     if sort=='momentum':return tuple(sorted(items,key=lambda i:10**9 if not i.previous_rank else i.previous_rank-(i.rank or 0),reverse=True))
     return tuple(sorted(items,key=lambda i:getattr(i,sort) or 0,reverse=True))
 
@@ -186,7 +197,7 @@ def merge_pages(previous,page):
     if previous is None and page.page!=1:raise ValueError('missing ranking first page')
     rows={i.record.work_id:i for i in (() if previous is None else previous.items)}
     for item in page.items:rows.setdefault(item.record.work_id,item)
-    return RankingPage(page.query,page.page,tuple(rows.values()),page.exhausted,page.order_label,page.page_session,page.route)
+    return replace(page,items=tuple(rows.values()))
 
 class RankingSource:
     def __init__(self,reader,vault=None):self.reader=reader;self.vault=vault
@@ -208,6 +219,7 @@ class RankingSource:
         if query.content=='novel' and (query.tag or query.r18):
             raise RankingUnavailable()
         scoped = bool(query.tag or (query.date and query.content=='illust'))
+        borrowable = bool(query.tag or query.content=='illust')
         if previous is not None and (previous.query!=query or previous.exhausted or page!=previous.page+1):
             raise RankingReadFailed('stale-page')
         if own_once and (not scoped or page!=1 or previous is not None or borrow_only):
@@ -215,28 +227,37 @@ class RankingSource:
         route = 'own'
         try:
             deadline=time.monotonic()+MAX_OPERATION_SECONDS
-            if scoped:
-                enabled = borrow_enabled(self.vault)
-                if previous is not None:
-                    route = previous.route
-                    if borrow_only and route != 'borrowed':
-                        raise VaultError('stale-page')
-                    if route == 'own' and enabled:
-                        raise borrow_failure(self.vault, VaultError('restart-borrowed-read'),
-                                             self.reader, self._own_note(query))
-                elif own_once:
-                    route = 'own-once'
-                elif enabled or borrow_only:
-                    route = 'borrowed'
+            enabled = borrow_enabled(self.vault)
+            if (enabled or borrow_only) and not borrowable:
+                raise VaultError('borrow-unsupported')
+            if previous is not None:
+                route = previous.route
+                if borrow_only and route != 'borrowed':
+                    raise VaultError('stale-page')
+                if route == 'own' and enabled:
+                    raise VaultError('stale-page')
+            elif own_once:
+                route = 'own-once'
+            elif enabled or borrow_only:
+                route = 'borrowed'
             if route == 'borrowed':
                 try:
                     if not enabled:
                         raise VaultError('premium-disabled')
                     require_borrow_ready(self.vault)
-                    return self._borrowed_page(query,page,previous)
+                    epoch = self._borrow_epoch()
+                    if previous is not None and previous.borrow_epoch != epoch:
+                        raise VaultError('stale-page')
+                    result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
+                    self.require_current(result)
+                    return result
                 except VaultError as error:
                     raise borrow_failure(self.vault,error,self.reader,self._own_note(query)) from None
-            with own_read_scope(self.vault,explicit=route=='own-once'):
+            from .request_policy import request_scope
+            def check_own_route():
+                if route == 'own' and borrow_enabled(self.vault):
+                    raise VaultError('stale-page')
+            with own_read_scope(self.vault,explicit=route=='own-once'), request_scope(before_send=check_own_route):
                 return self._own_page(query,page,deadline,route,scoped)
         except BorrowedReadUnavailable:
             raise
@@ -301,8 +322,19 @@ class RankingSource:
              else '公式ランキング（本人の経路）' if scoped
              else '公式ランキング'),route=route)
 
+    def _borrow_epoch(self):
+        epoch = getattr(self.vault,'viewer_read_epoch',None)
+        return epoch() if callable(epoch) else None
+
+    def require_current(self, page):
+        enabled = borrow_enabled(self.vault)
+        if page.route == 'borrowed':
+            if not enabled or page.borrow_epoch != self._borrow_epoch():
+                raise VaultError('stale-page')
+        elif page.route == 'own' and enabled:
+            raise VaultError('stale-page')
+
     def _borrowed_page(self,query,page,previous):
-        from dataclasses import replace
         from .personal_ranking import normalize_item
         paging = {}
         if getattr(self.vault,'supports_page_sessions',False):
@@ -316,17 +348,81 @@ class RankingSource:
             packet = self.vault.search(query.tag,0,sort='popular_desc',
                 r18=query.r18,exclude_ai=query.exclude_ai,offset=offset,**paging)
             label = borrowed_search_order_label('popular_desc')
-        else:
-            mode = {'daily':'day','weekly':'week','monthly':'month','rookie':'week_rookie'}[query.mode]
-            if query.r18:
-                mode += '_r18'
-            packet = self.vault.ranking(mode=mode,date=query.date,offset=offset,**paging)
-            label = '公式ランキング（借用プレミアム）'
-        rows = tuple(normalize_item(raw)['item'] for raw in packet['illusts'])
-        if not query.tag:
-            rows = tuple(replace(item,rank=offset+index) for index,item in enumerate(rows,1))
-        kind = {'illust':0,'manga':1,'ugoira':2}[query.content]
-        rows = tuple(item for item in rows if item.record.illustration_type==kind
-                     and (not query.exclude_ai or item.ai_type!=2))
-        return RankingPage(query,page,rows,not bool(packet.get('next_url')),label,
-                           packet.get('_borrow_session'),'borrowed')
+            kind = {'illust':0,'manga':1,'ugoira':2}[query.content]
+            rows = tuple(normalize_item(raw)['item'] for raw in packet['illusts'])
+            rows = tuple(item for item in rows if item.record.illustration_type==kind
+                         and (not query.exclude_ai or item.ai_type!=2))
+            return RankingPage(query,page,rows,not bool(packet.get('next_url')),label,
+                               packet.get('_borrow_session'),'borrowed')
+
+        from .external_vault_transport import RANKING, app_next_offset, ranking_params
+        if page > 1 and (previous is None or previous.next_offset is None):
+            raise VaultError('stale-page')
+        offset = previous.next_offset if previous is not None else 0
+        mode = {'daily':'day','weekly':'week','monthly':'month','rookie':'week_rookie'}[query.mode]
+        if query.r18:
+            mode += '_r18'
+        packet = self.vault.ranking(mode=mode,date=query.date,offset=offset,**paging)
+        params = ranking_params(mode=mode,date=query.date)
+        next_offset = app_next_offset(packet.get('next_url'), RANKING, params, after=offset)
+        rows = []
+        for rank, raw in enumerate(packet['illusts'], offset+1):
+            item = borrowed_illustration(raw)
+            if item is None or item.record.illustration_type != 0:
+                continue
+            restriction = item.record.x_restrict
+            if restriction is not None and bool(restriction) != query.r18:
+                continue
+            if query.exclude_ai and item.ai_type != 1:
+                continue
+            rows.append(replace(item, rank=rank))
+        label = 'ランキング（借用プレミアム）'
+        return RankingPage(query,page,tuple(rows),next_offset is None,label,
+                           packet.get('_borrow_session'),'borrowed',next_offset)
+
+
+def borrowed_illustration(raw):
+    """Normalize the optional parts of an App API illustration without inventing counts."""
+    if type(raw) is not dict:
+        return None
+    user = raw.get('user')
+    if type(user) is not dict:
+        return None
+    wid, aid = positive_id(raw.get('id')), positive_id(user.get('id'))
+    if wid is None or aid is None:
+        return None
+
+    def text(value):
+        if isinstance(value, str) and not any(ord(c)<32 or ord(c)==127 for c in value):
+            return value
+        return ''
+
+    def number(value):
+        return value if type(value) is int and value >= 0 else None
+
+    urls = raw.get('image_urls')
+    thumb = ''
+    if type(urls) is dict:
+        for name in ('square_medium', 'medium'):
+            try:
+                thumb = thumbnail_url(urls.get(name))
+            except ValueError:
+                continue
+            if thumb:
+                break
+    tags = raw.get('tags')
+    tags = tuple(tag for entry in tags if type(entry) is dict
+                 and (tag := text(entry.get('name')))) if type(tags) is list else ()
+    count = number(raw.get('page_count'))
+    count_known = count is not None and 1 <= count <= 1000
+    kind = raw.get('type')
+    kind = {'illust':0,'manga':1,'ugoira':2}.get(kind) if type(kind) is str else None
+    restriction = number(raw.get('x_restrict'))
+    ai = number(raw.get('illust_ai_type'))
+    record = RemoteBookmark(wid, 'illustration', 'show', text(raw.get('title')), aid,
+        text(user.get('name')), tags, thumb, text(raw.get('create_date')),
+        count if count_known else 1, kind, restriction if restriction in (0, 1, 2) else None,
+        page_count_known=count_known, bookmark_count=number(raw.get('total_bookmarks')))
+    return RankingItem(record, previous_rank=number(raw.get('yes_rank')),
+                       rating_count=number(raw.get('rating_count')),
+                       view_count=number(raw.get('total_view')), ai_type=ai)

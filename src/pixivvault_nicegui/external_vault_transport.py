@@ -15,7 +15,7 @@ import math
 import re
 import threading
 from time import monotonic, sleep
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
     VAULT_HTTP_TIMEOUT, remaining, normalize_data)
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
@@ -98,6 +98,32 @@ def ranking_params(*,mode='day',date=None,offset=0):
         params['date']=parsed.strftime('%Y-%m-%d')
     if offset:params['offset']=offset
     return params
+
+def app_next_offset(value, route, params, *, after):
+    """Read only the next offset. Never send the URL supplied by the server."""
+    if value is None or value == '':
+        return None
+    if type(value) is not str or len(value) > 2048 or not value.isascii() or any(
+            ord(char) <= 32 or ord(char) == 127 for char in value):
+        raise VaultError('invalid-response')
+    try:
+        target, separator, query = value.partition('?')
+        if target != route or not separator or '#' in query:
+            raise ValueError()
+        pairs = parse_qsl(query, strict_parsing=True, max_num_fields=len(params) + 1)
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError()
+        raw = fields.pop('offset')
+        if (not 1 <= len(raw) <= 5 or not raw.isascii() or not raw.isdecimal()
+                or raw.startswith('0') or not after < int(raw) <= 30000):
+            raise ValueError()
+        if any(key not in params or str(params[key]) != val for key, val in fields.items()):
+            raise ValueError()
+    except (KeyError, ValueError):
+        raise VaultError('invalid-response') from None
+    return int(raw)
+
 
 @dataclass(frozen=True,repr=False)
 class VaultResponse:
