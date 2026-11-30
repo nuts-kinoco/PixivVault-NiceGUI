@@ -54,7 +54,7 @@ class SchedulerView:
         with ui.column().classes('pv-scheduler-view w-full gap-2') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
-                     '保存先は専用管理フォルダーで、旧DB・画像・Cookieは更新しません。').classes('pv-subtitle')
+                     '作品は専用管理フォルダーに保存します。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar'):
                 self.open_button = primary_button('管理スケジューラを開く', self.open, testid='scheduler-open')
                 self.confirm_account_button = secondary_button('定期チェックの認証を確認', self.confirm_account,
@@ -771,7 +771,7 @@ class SchedulerView:
 def check_failure_message(error):
     # Never display raw exception text: it may contain paths or credentials.
     if isinstance(error, LegacyAuthorSourceError):
-        return '旧DBまたは画像の保存元を確認できません。停止した旧DBのコピーと保存元を確認してください'
+        return '参照用データベースまたは画像フォルダーを確認できません。参照先を確認してください'
     from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError
     from ..pixiv_read_client import HTTPStatusRejected, AuthenticationMissing
     if isinstance(error, ScheduleConfirmationUnavailable):

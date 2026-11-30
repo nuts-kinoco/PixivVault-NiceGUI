@@ -101,13 +101,13 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
     parser.add_argument("--download-sandbox", type=_sandbox_path,
                         help="架空画像の保存・キュー復旧を専用フォルダーで検証（絶対パス）")
     parser.add_argument("--pixiv-download-root", type=_sandbox_path,
-                        help="通常イラスト・漫画の原寸画像を新しい専用管理フォルダーへ保存。Cookieと旧DBの場所は指定不可")
+                        help="通常イラスト・漫画の原寸画像を新しい専用管理フォルダーへ保存。Cookieと参照元の場所は指定不可")
     parser.add_argument("--failed-queue-readonly-db", type=_sandbox_path,
                         help="静止した旧失敗キューDBコピーを読取専用参照し、明示操作で通常作品のみ管理キューへ投入")
     parser.add_argument("--legacy-zip-export-root", type=_sandbox_path,
                         help="管理保存済みの画像を旧形式作者ZIPとして新たな専用rootへ非破壊で書き出す（明示opt-in）")
     parser.add_argument("--legacy-diff-image-root", type=_sandbox_path,
-                        help="静止した旧DBコピーに対応する旧画像/ZIPの読取専用root（旧DBコピーと管理保存を併用する場合のみ）")
+                        help="参照用データベースのコピーに対応する画像/ZIPの読取専用root")
     parser.add_argument("--novel-fixture-root", type=_sandbox_path,
                         help="合成小説の入力・形式選択・保存UIを専用rootで検証（実サービス接続なし）")
     parser.add_argument('--novel-download-root', type=_sandbox_path,
@@ -808,6 +808,7 @@ def register_pages(learning_sandbox: Path | None = None,
             activation = NativeProfileActivation(app, native_profile, options)
             native_profile.save_profile_settings = activation.save
             native_profile.apply_profile_settings = activation.apply
+            native_profile.import_cookie = activation.import_cookie
             register_media_routes(app, services.images, current_catalog=activation.media_catalog)
         else:
             register_media_routes(app, services.images)

@@ -5,7 +5,7 @@
 実行は `services.start_batch_run`（BatchRunEngine）へ渡す。一時停止・停止・再開もエンジンへ。
 判断は `unified_download_state` の純関数に任せ、この画面は描くだけにする。
 
-移植版独自の機能（作品単位の確認、IDから作品を確認、作者個別設定、旧DBと照合、未フォロー作者を確認、
+移植版独自の機能（作品単位の確認、IDから作品を確認、作者個別設定、未フォロー作者を確認、
 ブックマークの選択など）は、これまでの `ManagedDownloadView`（または複数媒体のときは
 `MediaDownloadView`）をそのまま「作品単位で選ぶ（詳細）」ダイアログの中に残した。
 画面を開いただけでは通信しない（作者表はフォロー台帳のローカル読みだけ）。
@@ -22,6 +22,7 @@ from datetime import datetime
 from nicegui import ui
 
 from ..account_scope import AccountMismatch
+from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
 from .management_dialog import focus_after_dialog, managed_dialog
 
@@ -212,6 +213,7 @@ class UnifiedDownloadView:
         self._mirrored: set[str] = set()
         self._counts_at = float("-inf")
         self._unsubscribe = None
+        self._unsubscribe_following = None
         self._rows: dict[str, dict] = {}
         self._empty_author_row = None
         self._loaded = False
@@ -250,6 +252,14 @@ class UnifiedDownloadView:
         subscribe = getattr(self.services, "subscribe_batch_events", None)
         if callable(subscribe):
             self._unsubscribe = subscribe(self._events.put)
+        following = getattr(self.services, 'following_sync', None)
+        if callable(getattr(following, 'subscribe_owner', None)):
+            self._unsubscribe_following = subscribe_owner_on_loop(
+                following, self._following_owner_changed)
+
+    def _following_owner_changed(self, _epoch):
+        # On first use the sync may commit after the download screen mounts.
+        self._schedule_reload()
 
     def _adopt_active_run(self, handle):
         """Load the progress of the execution shown in this account's view."""
@@ -287,7 +297,7 @@ class UnifiedDownloadView:
                 ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
                 ui.element("div").classes("pv-ud-grow")
                 self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
-                    "type=button data-testid=unified-details-open title=作品単位の確認・IDから作品を確認・作者個別設定・旧DBと照合・未フォロー作者を確認")
+                    "type=button data-testid=unified-details-open title=作品単位の確認・IDから作品を確認・作者個別設定・未フォロー作者を確認")
                 with self.details_button:
                     ui.icon("tune")
                     ui.label("作品単位で選ぶ（詳細）…")
@@ -1750,6 +1760,9 @@ class UnifiedDownloadView:
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
+        if self._unsubscribe_following is not None:
+            self._unsubscribe_following()
+            self._unsubscribe_following = None
         if self.unfollowed_view is not None:
             self.unfollowed_view.close()
         if self.legacy is not None:

@@ -20,7 +20,7 @@ async def test_legacy_source_failure_gives_local_guidance(monkeypatch):
     try:
         with client:view=SchedulerView(service)
         await view.run_once()
-        assert '旧' in view.action_notice.text
+        assert '参照用データベースまたは画像フォルダー' in view.action_notice.text
         assert '確認' in view.action_notice.text
         assert 'synthetic-private-path' not in view.action_notice.text
     finally:

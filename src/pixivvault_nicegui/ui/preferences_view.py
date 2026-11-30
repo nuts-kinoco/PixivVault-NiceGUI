@@ -306,25 +306,26 @@ class PreferencesView:
         if self.build_automation is not None:
             with settings_group('自動処理', heading_testid='preferences-automation-heading'):
                 self.build_automation()
-        with settings_group('エクスポート', heading_testid='preferences-export-heading'):
-            ui.label('データベースのエクスポート').classes('pv-field-hint')
-            ui.label('データベースと作品メタデータをZIPに保存します（画像は含まれません）。').classes('pv-field-hint')
-            self.export_metadata_button=secondary_button('エクスポートを実行', self.run_metadata_export, icon='archive',
-                testid='preferences-export-metadata')
-            self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
-            metadata_result = ui.column().classes('w-full gap-0 pv-hide-empty')
-            ui.label('旧データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
-            ui.label('同じ画像は1回だけ保存します。全ての元のパスに復元するには、ZIP内の RESTORE_IMAGES.txt の手順を使ってください。').classes('pv-field-hint')
-            self.export_button=secondary_button('DBと画像をZIPへ保存', self.run_legacy_export, icon='archive',
-                testid='preferences-export-db')
-            self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
-            archive_result = ui.column().classes('w-full gap-0 pv-hide-empty')
-            if self.export_legacy is None:
-                ui.label('この起動では読取専用の旧DBと専用設定保存先の両方が必要です。').classes('pv-field-hint')
-            self.export_results = {False: metadata_result, True: archive_result}
-            with self.export_results[self.export_includes_images], ui.column().classes('w-full gap-0') as self.export_result:
-                self.export_status=ui.label(self.export_message).classes('pv-compact-status').props('data-testid=preferences-export-status role=status')
-                self.export_notices=ui.column().classes('w-full gap-0 pv-hide-empty')
+        if self.native_profile is None or self.export_legacy is not None or self.export_metadata is not None:
+            with settings_group('エクスポート', heading_testid='preferences-export-heading'):
+                ui.label('データベースのエクスポート').classes('pv-field-hint')
+                ui.label('データベースと作品メタデータをZIPに保存します（画像は含まれません）。').classes('pv-field-hint')
+                self.export_metadata_button=secondary_button('エクスポートを実行', self.run_metadata_export, icon='archive',
+                    testid='preferences-export-metadata')
+                self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
+                metadata_result = ui.column().classes('w-full gap-0 pv-hide-empty')
+                ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
+                ui.label('同じ画像は1回だけ保存します。全ての元のパスに復元するには、ZIP内の RESTORE_IMAGES.txt の手順を使ってください。').classes('pv-field-hint')
+                self.export_button=secondary_button('DBと画像をZIPへ保存', self.run_legacy_export, icon='archive',
+                    testid='preferences-export-db')
+                self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
+                archive_result = ui.column().classes('w-full gap-0 pv-hide-empty')
+                if self.export_legacy is None:
+                    ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
+                self.export_results = {False: metadata_result, True: archive_result}
+                with self.export_results[self.export_includes_images], ui.column().classes('w-full gap-0') as self.export_result:
+                    self.export_status=ui.label(self.export_message).classes('pv-compact-status').props('data-testid=preferences-export-status role=status')
+                    self.export_notices=ui.column().classes('w-full gap-0 pv-hide-empty')
 
         self._build_preference_group('詳細設定', groups.pop('詳細設定', ()))
         with settings_group('ブラウザ拡張機能', collapsible=True, default_open=False):
@@ -635,7 +636,7 @@ class PreferencesView:
             result=await asyncio.to_thread(export)
             cleanup_warning=bool(getattr(result,'cleanup_warning',False))
             prefix='[完了・一時フォルダーの後始末要確認]' if cleanup_warning else '[完了]'
-            contents = '旧DB・メタデータ・画像フォルダー' if include_images else '旧DB・メタデータのみ'
+            contents = 'データベース・メタデータ・画像フォルダー' if include_images else 'データベース・メタデータのみ'
             self.export_message=f'{prefix} {result.path}（{contents}、作品 {result.works} 件）'
             succeeded=True
         except LegacyMetadataExportError as error:
@@ -643,7 +644,7 @@ class PreferencesView:
             # SQLite contents or an arbitrary exception stack.
             self.export_message='[失敗] '+str(error)
         except Exception:
-            self.export_message='[失敗] エクスポートを完了できませんでした。元DBと保存先を確認してください。'
+            self.export_message='[失敗] エクスポートを完了できませんでした。参照元と保存先を確認してください。'
         finally:
             self.export_busy=False
             if not self.closed:

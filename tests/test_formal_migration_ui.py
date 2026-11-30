@@ -70,18 +70,35 @@ async def test_edit_after_preview_clears_confirmation(tmp_path):
     finally:panel.close();client.delete();store.close()
 
 
-def test_settings_entry_uses_same_offline_flow(tmp_path):
-    store,_,_=setup(tmp_path)
-    binding=NativeProfileBinding(store)
-    binding.create_migration_service=lambda:service(tmp_path,store)
-    client=Client(Page('/generated-settings'))
-    with client:
-        view=binding.create_view(allow_auth=False);view.build()
-        view.open_migration()
+def test_settings_omit_migration_but_startup_recovery_can_open_it(tmp_path):
+    from pixivvault_nicegui.ui.stop_recovery_view import StopRecoveryPanel
+
+    store, _, _ = setup(tmp_path)
+    binding = NativeProfileBinding(store)
+    binding.create_migration_service = lambda: service(tmp_path, store)
+    client = Client(Page('/generated-settings'))
+    view = recovery = None
     try:
-        assert isinstance(view.migration_view,StopMigrationView)
-        assert view.verify_auth is None and view.migration_view.dialog.value
-    finally:view.close();client.delete();binding.close()
+        with client:
+            view = binding.create_view(allow_auth=False)
+            view.build()
+            controls = {element.props.get('data-testid') for element in client.elements.values()}
+            assert 'native-profile-migration' not in controls
+            assert 'migration-execute' not in controls
+            assert view.verify_auth is None
+            recovery = StopRecoveryPanel(binding)
+            recovery.open()
+            assert recovery.entry.enabled and recovery.dialog.value
+            recovery.open_migration()
+            assert isinstance(recovery.migration_view, StopMigrationView)
+            assert recovery.migration_view.dialog.value
+    finally:
+        if recovery is not None:
+            recovery.close()
+        if view is not None:
+            view.close()
+        client.delete()
+        binding.close()
 
 
 @pytest.mark.parametrize('phase',['success','failed','cancelled'])

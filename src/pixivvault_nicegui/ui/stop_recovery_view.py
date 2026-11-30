@@ -94,7 +94,7 @@ class StopRecoveryPanel:
         self.migration_view = None
         self.help_text = '\n'.join((RATE_LIMIT_GUIDANCE, *STEPS))
         with ui.column().classes('w-full gap-2') as self.root:
-            self.entry = secondary_button('停止履歴の確認と移行手順を開く', self.open, testid='stop-recovery-open')
+            self.entry = secondary_button('停止履歴を確認', self.open, testid='stop-recovery-open')
             with managed_dialog().props('data-testid=stop-recovery-dialog') as self.dialog, dialog_card(size='lg', classes='pv-settings-modal'):
                 title = ui.label('通信を再開する前の確認').classes('pv-dialog-title').props(
                     'role=heading aria-level=1 tabindex=-1 data-autofocus')

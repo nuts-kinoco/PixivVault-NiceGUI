@@ -153,7 +153,7 @@ def export_frozen_legacy_metadata(db_path: Path, output_directory: Path, *, imag
     source = Path(db_path)
     output = Path(output_directory)
     if not source.is_absolute() or not source.is_file() or not output.is_absolute():
-        raise LegacyMetadataExportError('明示された旧DBコピーと専用保存先が必要です。')
+        raise LegacyMetadataExportError('明示された参照用データベースコピーと専用保存先が必要です。')
     _reject_links(source)
     images = None if image_root is None else Path(image_root)
     if images is not None:
@@ -163,12 +163,12 @@ def export_frozen_legacy_metadata(db_path: Path, output_directory: Path, *, imag
         if output == images or images in output.parents or output in images.parents:
             raise LegacyMetadataExportError('画像の保存元と保存先を分離してください。')
     if any(Path(str(source) + suffix).exists() for suffix in ('-wal', '-shm', '-journal')):
-        raise LegacyMetadataExportError('使用中の旧DBは不可です。停止した独立コピーを指定してください。')
+        raise LegacyMetadataExportError('使用中の参照用データベースは不可です。停止した独立コピーを指定してください。')
     if output == source.parent or source.parent in output.parents:
         raise LegacyMetadataExportError('元DBと同じ保存階層には出力できません。')
     initial = source.stat()
     if not 0 < initial.st_size <= MAX_DB_BYTES:
-        raise LegacyMetadataExportError('旧DBサイズが安全上限を超えています。')
+        raise LegacyMetadataExportError('参照用データベースサイズが安全上限を超えています。')
     before = _digest(source)
     check_cancelled()
     _ensure_output_directory(output)
@@ -300,7 +300,7 @@ def export_frozen_legacy_metadata(db_path: Path, output_directory: Path, *, imag
             if (current.st_size != initial.st_size or current.st_mtime_ns != initial.st_mtime_ns
                     or current.st_ino != initial.st_ino or _digest(source) != before
                     or any(Path(str(source) + suffix).exists() for suffix in ('-wal','-shm','-journal'))):
-                raise LegacyMetadataExportError('エクスポート中に旧DBが変更されました。')
+                raise LegacyMetadataExportError('エクスポート中に参照用データベースが変更されました。')
             for existing in output.glob('PixivVault_Export_*.zip'):
                 check_cancelled()
                 if _same_archive_payload(existing, temporary_zip, check_cancelled):

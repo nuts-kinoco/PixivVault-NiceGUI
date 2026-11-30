@@ -126,10 +126,12 @@ class ManagedDownloadView:
                         "flat no-caps data-testid=managed-download-author-fetch")
                     self.author_fetch_button.on("click", self._author_fetch_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,authorRevision:d.authorRevision}})}}")
-                    self.author_scan_button = ui.button('旧DBと照合して欠落を確認', color=None).props(
-                        'flat no-caps data-testid=managed-download-author-scan')
-                    self.author_scan_button.on('click', self._author_scan_event,
-                        js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,authorRevision:d.authorRevision}})}}")
+                    self.author_scan_button = None
+                    if getattr(self.services, 'legacy_author_bridge', None) is not None:
+                        self.author_scan_button = ui.button('作品の欠落を確認', color=None).props(
+                            'flat no-caps data-testid=managed-download-author-scan')
+                        self.author_scan_button.on('click', self._author_scan_event,
+                            js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,authorRevision:d.authorRevision}})}}")
                 self.author_selected_label = ui.label("選択作者 0 件").props(
                     "data-testid=managed-download-author-selection")
                 self.author_chips = ui.column().classes('w-full gap-1').props(
@@ -560,9 +562,9 @@ class ManagedDownloadView:
         self.author_selected_label.set_text(f'選択作者 {len(self.author_targets)} 件')
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets)
                                              and not self.author_loading)
-        self.author_scan_button.set_enabled(
-            self.active and not self.author_loading and len(self.author_targets) == 1
-            and getattr(self.services, 'legacy_author_bridge', None) is not None)
+        if self.author_scan_button is not None:
+            self.author_scan_button.set_enabled(
+                self.active and not self.author_loading and len(self.author_targets) == 1)
         self.author_chips.clear()
         with self.author_chips:
             for author in self.author_targets[:self.author_chips_shown]:
@@ -861,7 +863,8 @@ class ManagedDownloadView:
         issued_epoch, issued_revision = self.epoch, self.author_revision
         scan_id = self._legacy_scan_operations.setdefault(uid, uuid4().hex)
         self.author_loading = True
-        self.author_scan_button.set_enabled(False)
+        if self.author_scan_button is not None:
+            self.author_scan_button.set_enabled(False)
         try:
             result = await self.services.confirm_legacy_author_inventory(
                 uid, owner=self._owner, scan_id=scan_id)
@@ -873,7 +876,7 @@ class ManagedDownloadView:
             if not self._valid(issued_epoch) or issued_revision != self.author_revision:
                 return False
             self.author_status_label.set_text(
-                f'完全な作者一覧を照合しました。旧DBの遠隔欠落: 保留 {result.remote_missing_pending} 件・'
+                f'完全な作者一覧を照合しました。Pixivにない作品: 保留 {result.remote_missing_pending} 件・'
                 f'削除確定 {result.remote_missing_confirmed} 件。差分確認で最新状態を表示します')
             return True
         except Exception as exc:
@@ -885,14 +888,12 @@ class ManagedDownloadView:
                     self._legacy_scan_operations.pop(uid, None)
             if self._valid(issued_epoch) and issued_revision == self.author_revision:
                 self.author_status_label.set_text(
-                    '作者全件の確認が成立しませんでした。旧DBは変更していません。再実行できます')
+                    '作者全件の確認が成立しませんでした。再実行できます')
             return False
         finally:
             self.author_loading = False
             if not self.closed:
                 self._render_author_targets()
-                self.author_scan_button.set_enabled(self.active and len(self.author_targets) == 1
-                    and getattr(self.services, 'legacy_author_bridge', None) is not None)
 
     async def fetch_author_differences(self, epoch=None):
         """Select new/verified-updated works; unknown v1 generations stay untouched."""
@@ -1035,9 +1036,9 @@ class ManagedDownloadView:
             self.author_status_label.set_text(
                 f'新規 {added} 件・更新 {updated} 件・復帰 {restored} 件・実物欠損 {missing} 件を選択。'
                 f'判定保留・対象外 {deferred} 件、旧失敗履歴 {len(old_failures)} 件。'
-                + (f'旧DB登録・Pixiv一覧不在: 保留 {absent_pending}・削除確定 {absent_confirmed} 件。'
+                + (f'保存済み・Pixiv一覧に見つからない作品: 保留 {absent_pending}・削除確定 {absent_confirmed} 件。'
                    if incomplete_authors == 0 else
-                   f'全件一覧の確認不可 {incomplete_authors} 作者。旧DBの欠落判定は保留。')
+                   f'全件一覧の確認不可 {incomplete_authors} 作者。作品の欠落判定は保留。')
                 + (f' 表示 {len(classified)}/{classified_total} 件（表示上限）。'
                    if classified_total > len(classified) else '')
                 + '保存は「キューへ追加」で開始します')
@@ -1201,9 +1202,6 @@ class ManagedDownloadView:
         self.direct_button.set_enabled(self.active and not self.looking_up)
         self.author_add_button.set_enabled(self.active and not self.author_loading)
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets) and not self.author_loading)
-        self.author_scan_button.set_enabled(
-            self.active and len(self.author_targets) == 1 and not self.author_loading
-            and getattr(self.services, 'legacy_author_bridge', None) is not None)
         self.follow_refresh_button.set_enabled(self.active and not self.author_loading)
         self._render_author_targets()
         self._render_author_differences()

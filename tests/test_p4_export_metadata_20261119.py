@@ -39,7 +39,7 @@ async def test_settings_metadata_export_skips_image_tree_and_publishes_exactly_t
             view.open()
             await view.run_metadata_export()
             assert view.export_status.text.startswith('[完了]')
-            assert '旧DB・メタデータのみ' in view.export_status.text
+            assert 'データベース・メタデータのみ' in view.export_status.text
             assert view.export_button.enabled and view.export_metadata_button.enabled
             first, = (Path(services.preferences_root) / 'exports').glob('*.zip')
             with zipfile.ZipFile(first) as archive:
