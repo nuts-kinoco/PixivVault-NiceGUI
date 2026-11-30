@@ -296,6 +296,19 @@ class Premium:
         if self.error:raise VaultError(self.error)
         return {'illusts':[row()], 'next_url':None}
 
+class ConfiguredPremium(Premium):
+    def __init__(self,error=None,**state):
+        from types import SimpleNamespace
+        super().__init__(error)
+        self.enabled=True
+        self.state=dict(open=True,mode='nana7mi',transport_available=True)
+        self.state.update(state)
+        self.premium_authorization=SimpleNamespace(status=lambda: {'enabled':self.enabled})
+
+    def status(self):
+        return self.state
+
+
 def test_date_ranking_uses_premium_and_keeps_own_session_separate():
     own=OwnReader();premium=Premium()
     page=RankingSource(own,premium).fetch(RankingQuery(date='20200102'))
@@ -307,10 +320,141 @@ def test_tag_ranking_retains_next_page():
     page=RankingSource(own,premium).fetch(RankingQuery(tag='sample'),page=2)
     assert len(page.items)==1 and premium.calls[0][2]['offset']==30
 
-@pytest.mark.parametrize('error',['rate-limited','backoff','payout-failed'])
-def test_borrow_unavailable_falls_back_to_own_with_honest_order(error):
-    own=OwnReader();page=RankingSource(own,Premium(error)).fetch(RankingQuery(tag='sample'))
-    assert own.calls and '新着' in page.order_label and '人気順' in page.order_label
+@pytest.mark.parametrize('error',['rate-limited','backoff','payout-failed','locked','busy'])
+@pytest.mark.parametrize('query',[RankingQuery(tag='sample'),RankingQuery(date='20200102')])
+def test_borrow_unavailable_never_sends_own_api_without_choice(error,query):
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
+    own=OwnReader()
+    with pytest.raises(BorrowedReadUnavailable) as failure:
+        RankingSource(own,Premium(error)).fetch(query)
+    assert failure.value.may_use_own
+    assert own.calls==[]
+
+
+@pytest.mark.parametrize('opened',[False,True])
+def test_personal_borrow_on_does_not_send_own_api_without_choice(opened):
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
+    own=OwnReader()
+    vault=ConfiguredPremium('payout-failed',open=opened)
+    with pytest.raises(BorrowedReadUnavailable,match='payout-failed' if opened else 'locked'):
+        PremiumSearch(vault,own).search('sample')
+    assert own.calls==[]
+
+
+def test_own_choice_applies_to_one_ranking_and_keeps_its_continuation():
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
+    from pixivvault_nicegui.ranking_source import merge_pages
+
+    class Own(OwnReader):
+        def get_ranking(self,**kw):
+            super().get_ranking(**kw)
+            return [dict(illust_id=101+kw['page'],user_id=99,url='https://i.pximg.net/fixture.png')]
+
+    query=RankingQuery(date='20200102')
+    own=Own()
+    vault=ConfiguredPremium('busy')
+    source=RankingSource(own,vault)
+    with pytest.raises(BorrowedReadUnavailable):
+        source.fetch(query)
+    first=source.fetch(query,own_once=True)
+    vault.error=None
+    second=source.fetch(query,2,previous=first)
+    assert merge_pages(first,second).route=='own-once'
+    assert '本人の経路' in second.order_label
+    assert [call[1]['page'] for call in own.calls if isinstance(call,tuple)]==[1,2]
+    assert source.fetch(query).route=='borrowed'
+    assert len(own.calls)==4
+
+
+def test_ranking_borrowed_retry_cannot_send_own_api_even_after_off():
+    from pixivvault_nicegui.ranking_source import RankingReadFailed
+
+    own=OwnReader()
+    vault=ConfiguredPremium()
+    vault.enabled=False
+    source=RankingSource(own,vault)
+    query=RankingQuery(tag='sample')
+    with pytest.raises(RankingReadFailed) as error:
+        source.fetch(query,borrow_only=True)
+    assert error.value.code=='premium-disabled'
+    assert not own.calls
+    assert source.fetch(query).route=='own'
+    assert own.calls and not vault.calls
+
+
+def test_personal_choice_shows_unsupported_conditions_before_sending():
+    from pixivvault_nicegui.personal_ranking import PersonalRankingSource
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
+
+    own=OwnReader()
+    vault=ConfiguredPremium('borrow-accounts-cooling-down')
+    vault.premium_pool_status=lambda: ({'wait':102}, {'wait':42.5})
+    source=PersonalRankingSource(PremiumSearch(vault,own))
+    with pytest.raises(BorrowedReadUnavailable) as failure:
+        source.fetch(['sample'],{'sort':'date_asc','bookmark_min':100})
+    assert failure.value.may_use_own and failure.value.retry_seconds==43
+    assert all(label in failure.value.own_note for label in ('投稿が古い順','ブクマ数下限','先頭ページ'))
+    assert own.calls==[]
+    page=source.fetch(['sample'],{'sort':'date_asc','bookmark_min':100},own_once=True)
+    assert page.exhausted and page.route=='own' and len(own.calls)==2
+    with pytest.raises(BorrowedReadUnavailable) as failure:
+        source.fetch(['sample'],{},start_date='2026-10-01')
+    assert not failure.value.may_use_own and '期間を指定できません' in failure.value.own_note
+    with pytest.raises(VaultError,match='fallback-date-range-unavailable'):
+        source.fetch(['sample'],{},start_date='2026-10-01',own_once=True)
+    assert len(own.calls)==2
+
+
+@pytest.mark.parametrize(('state','code'),[
+    ('stopped','pixiv-network-stopped'),('unavailable','borrow-stop-unverified'),
+    ('oauth','pixiv-outcome-uncertain'),('vault','vault-state-unavailable'),
+])
+def test_stale_own_choice_rechecks_stop_outcome_and_storage(state,code):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
+
+    own=OwnReader()
+    vault=ConfiguredPremium('busy')
+    adapter=PremiumSearch(vault,own)
+    with pytest.raises(BorrowedReadUnavailable):
+        adapter.search('sample')
+    if state in ('stopped','unavailable'):
+        vault.transport=SimpleNamespace(inspect_network_stop=lambda: {'state':state})
+    elif state=='oauth':
+        vault.state['oauth_review_required']=True
+    else:
+        vault.state['inspection_error']='invalid-generation'
+    with pytest.raises(VaultError,match=code):
+        adapter.search('sample',own_once=True)
+    with pytest.raises(VaultError,match=code):
+        adapter.search('sample')
+    assert not own.calls
+
+
+def test_confirmed_vault_lock_and_uncertain_vault_lock_differ(tmp_path):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
+
+    vault=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=FixtureTransport())
+    vault.premium_authorization=SimpleNamespace(status=lambda: {'enabled':True})
+    own=OwnReader()
+    adapter=PremiumSearch(vault,own)
+    try:
+        vault.initialize('synthetic-password','1','synthetic-signing')
+        vault.lock()
+        with pytest.raises(BorrowedReadUnavailable,match='locked') as failure:
+            adapter.search('sample')
+        assert failure.value.may_use_own and not own.calls
+        adapter.search('sample',own_once=True)
+        assert len(own.calls)==2
+        vault.unlock('synthetic-password')
+        vault._data['slots']['1']['oauth_send_pending']=True
+        vault.lock()
+        with pytest.raises(VaultError,match='vault-state-unavailable'):
+            adapter.search('sample',own_once=True)
+        assert len(own.calls)==2
+    finally:
+        vault.close()
 
 @pytest.mark.parametrize('error',['pixiv-network-stopped','pixiv-outcome-uncertain','socket-shutdown-unverified'])
 def test_stop_and_unknown_never_start_own_fallback(error):

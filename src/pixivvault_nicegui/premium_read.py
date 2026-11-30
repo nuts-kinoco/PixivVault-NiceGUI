@@ -1,11 +1,16 @@
 """Borrowed read routing; own Cookie sessions never receive borrowed tokens."""
+import math
+import time
+
 from .external_vault import VaultError
 
-# Only resolved availability failures may start the ordinary own-account read.
-# STOP, unknown send outcomes, stale sessions and persistence faults propagate.
-FALLBACK_CODES=frozenset(('locked','rate-limited','backoff','token-unavailable',
+WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
+    'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
+AVAILABILITY_CODES = WAIT_CODES | frozenset(('busy','locked','token-unavailable',
     'payout-failed','expired-payout','short-payout','oauth-failed','not-premium',
-    'transport-unavailable','invalid-payout','refresh-token-rejected','premium-read-rejected'))
+    'transport-unavailable','invalid-payout','refresh-token-rejected','premium-read-rejected',
+    'borrow-accounts-unavailable','paging-account-unavailable','stale-page','invalid-grant',
+    'borrow-unsupported','restart-borrowed-read'))
 
 def borrow_wait_message(code):
     if code == 'busy':
@@ -36,6 +41,15 @@ def unavailable_message(code, *, reason=None):
             '借用アカウントの取得枠またはトークンが利用できないため、通信を止めました。'
             '設定の「借用プレミアムの状態」で待ち時間を確認し、しばらくしてから再試行してください。'),
         'premium-budget-unavailable':'利用回数の保管状態を確認できないため、通信を止めました。保管庫を確認してください。',
+        'vault-state-unavailable':'借用の保管状態を確認できないため、通信を止めました。保管庫の状態を確認してください。',
+        'socket-shutdown-unverified':'前の借用通信が終了したか確認できないため、通信を止めました。',
+        'borrow-stop-unverified':'取得停止や前回の通信結果を確認できないため、通信を止めました。取得の状態を確認してください。',
+        'locked':'借用アカウントの保管庫がロックされています。保管庫を開いてから再試行できます。',
+        'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
+        'transport-unavailable':'借用アカウントとの接続を利用できません。',
+        'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
+        'token-unavailable':'いま使える借用アカウントがありません。設定の借用プレミアムの状態を確認してください。',
+        'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
         'pixiv-network-stopped':'通信の停止状態を確認しました。設定の借用プレミアムの状態で停止状態を確認してください。自動で再送しません。',
         'pixiv-outcome-uncertain':'通信結果を確認できないため、追加の通信を止めました。保管された状態を確認できるまで借用の通信は停止したままです（保管データは変更していません）。設定の借用プレミアムの状態を確認してください。',
     }.get(code)
@@ -47,41 +61,166 @@ def borrowed_ready(vault):
     return bool((gate is None or gate.status()['enabled']) and status.get('open') and status.get('mode')=='nana7mi'
                 and status.get('transport_available',True))
 
+
+def borrow_enabled(vault):
+    if vault is None:
+        return False
+    gate = getattr(vault, 'premium_authorization', None)
+    if gate is not None:
+        state = gate.status()
+        if state.get('error') in ('premium-restore-unconfirmed', 'invalid-ciphertext',
+                                 'invalid-generation', 'invalid-vault'):
+            raise VaultError('vault-state-unavailable')
+        return state['enabled']
+    # The bare vault is also used by callers that provide their own activation.
+    return borrowed_ready(vault)
+
+
+class BorrowedReadUnavailable(VaultError):
+    def __init__(self, code, *, reason=None, may_use_own=False, own_note='', retry_seconds=None):
+        super().__init__(code)
+        self.reason = reason
+        self.may_use_own = may_use_own
+        self.own_note = own_note
+        self.retry_seconds = retry_seconds
+
+    def message(self):
+        return unavailable_message(self.code, reason=self.reason) or '借用アカウントで取得できませんでした。'
+
+    def wait_message(self):
+        if self.retry_seconds is not None:
+            return f'取得時の待ち時間の目安：あと {self.retry_seconds} 秒。'
+        if self.code == 'busy':
+            return '準備が終わるまでお待ちください（残り時間は未定です）。'
+        return ''
+
+
+def require_own_read_safe(vault):
+    """Preflight for an explicit route choice. The reader still checks at send."""
+    if vault is None:
+        return
+    inspect = getattr(getattr(vault, 'transport', None), 'inspect_network_stop', None)
+    if callable(inspect):
+        state = inspect()['state']
+        if state == 'stopped':
+            raise VaultError('pixiv-network-stopped')
+        if state != 'clear':
+            raise VaultError('borrow-stop-unverified')
+    verify = getattr(vault, 'require_own_read_safe', None)
+    if callable(verify):
+        verify()
+    else:
+        _require_known_vault(vault.status())
+
+
+def _require_known_vault(status):
+    if status.get('oauth_review_required'):
+        raise VaultError('pixiv-outcome-uncertain')
+    if (status.get('inspection_error') or status.get('socket_shutdown_unverified')
+            or status.get('auto_unlock_state') == 'unknown' or status.get('auto_unlock_save_failed')):
+        raise VaultError('vault-state-unavailable')
+
+
+def require_borrow_ready(vault):
+    status = vault.status()
+    _require_known_vault(status)
+    if not status.get('open'):
+        raise VaultError('locked')
+    if not status.get('transport_available', True):
+        raise VaultError('transport-unavailable')
+    if status.get('mode') != 'nana7mi':
+        raise VaultError('token-unavailable')
+    if status.get('busy'):
+        raise VaultError('busy')
+
+
+def borrow_failure(vault, error, reader, own_note, *, own_supported=True):
+    """Offer a fresh choice only for a known availability failure."""
+    if error.code not in AVAILABILITY_CODES:
+        raise error
+    require_own_read_safe(vault)
+    wait = None
+    reason = getattr(error, 'reason', None)
+    if (reason or error.code) in WAIT_CODES or error.code in ('paging-account-unavailable','token-unavailable'):
+        retry_at = getattr(error, 'retry_at', None)
+        if retry_at is not None:
+            wait = retry_at - getattr(vault, 'clock', time.time)()
+        elif error.code != 'paging-account-unavailable' and callable(pool_status := getattr(vault, 'premium_pool_status', None)):
+            waits = [slot['wait'] for slot in pool_status() if slot['wait'] > 0]
+            if waits:
+                wait = min(waits)
+    return BorrowedReadUnavailable(error.code, reason=reason, may_use_own=reader is not None and own_supported,
+                                   own_note=own_note if reader is not None else '',
+                                   retry_seconds=math.ceil(wait) if wait is not None and wait > 0 else None)
+
+
+def own_search_note(sort, bookmark_min, *, date_range=False):
+    if date_range:
+        return '本人の経路では期間を指定できません。期間を解除すると本人の経路を選べます。'
+    ignored = []
+    if sort == 'popular_desc':
+        ignored.append('人気順')
+    elif sort == 'date_asc':
+        ignored.append('投稿が古い順')
+    if bookmark_min:
+        ignored.append('ブクマ数下限')
+    scope = '本人の Cookie では新着順の先頭ページを開きます。'
+    return scope + (f'「{"」「".join(ignored)}」は適用されません。' if ignored else '')
+
+
+def borrowed_search_order_label(sort):
+    return ('人気順（プレミアム）・借用アカウント・R-18 絞り込み未適用（原 API）' if sort=='popular_desc'
+            else '借用プレミアム検索・R-18 絞り込み未適用（原 API）')
+
+
 class PremiumSearch:
-    """Search adapter used by personal search and tag rankings, including fallback."""
+    """Search adapter used by personal search and tag rankings."""
     def __init__(self,vault,reader=None,*,preserve_expiry=False):
         self.vault=vault;self.reader=reader;self.preserve_expiry=preserve_expiry
     def available(self):return borrowed_ready(self.vault) or self.reader is not None
-    def search(self,word,bookmark_min=0,*,sort='popular_desc',r18=False,exclude_ai=False,offset=0,start_date=None,end_date=None,page_session=None):
+    def requestable(self):
+        try:
+            return borrow_enabled(self.vault)
+        except VaultError:
+            return True  # Surface the saved-state error through load().
+    def search(self,word,bookmark_min=0,*,sort='popular_desc',r18=False,exclude_ai=False,offset=0,start_date=None,end_date=None,page_session=None,own_once=False,borrow_only=False):
         from .external_vault_transport import search_params
         validated=search_params(word,bookmark_min,sort=sort,r18=r18,exclude_ai=exclude_ai,offset=offset,start_date=start_date,end_date=end_date)
         dates={k:validated[k] for k in ('start_date','end_date') if k in validated}
-        ready=borrowed_ready(self.vault)
-        if page_session is not None and not ready:raise VaultError('paging-account-unavailable')
-        if ready:
+        enabled=borrow_enabled(self.vault)
+        if own_once and (page_session is not None or offset or borrow_only):
+            raise VaultError('stale-page')
+        if borrow_only or page_session is not None or (enabled and not own_once):
             try:
+                if not enabled:
+                    raise VaultError('paging-account-unavailable' if page_session is not None else 'premium-disabled')
+                require_borrow_ready(self.vault)
                 paging={'with_page_session':True} if getattr(self.vault,'supports_page_sessions',False) else {}
+                if paging and offset and page_session is None:
+                    raise VaultError('paging-account-unavailable')
                 if page_session is not None:paging['page_session']=page_session
                 packet=self.vault.search(word,bookmark_min,sort=sort,r18=r18,exclude_ai=exclude_ai,offset=offset,**dates,**paging)
                 if self.preserve_expiry and packet.get('_borrow_warning')=='expired-payout':
                     import logging
                     logging.getLogger(__name__).warning('個人検索: Shaftの払い出しが失効済みです（expired-payout）。別の登録で検索を継続しました。')
-                return dict(packet,order_label=(
-                    '人気順（プレミアム）・R-18 絞り込み未適用（原 API）' if sort=='popular_desc'
-                    else '借用プレミアム検索・R-18 絞り込み未適用（原 API）'))
+                return dict(packet,order_label=borrowed_search_order_label(sort), _read_route='borrowed')
             except VaultError as error:
                 if self.preserve_expiry and (getattr(error,'warning',None)=='expired-payout'
                         or (getattr(error,'reason',None) or error.code)=='expired-payout'):
                     import logging
                     logging.getLogger(__name__).warning('個人検索: Shaftの払い出しが失効済みです（expired-payout）。')
                     if (getattr(error,'reason',None) or error.code)=='expired-payout':
-                        raise VaultError('expired-payout') from None
-                    raise  # Preserve STOP/network codes alongside the bounded warning.
-                if page_session is not None and error.code in FALLBACK_CODES:raise VaultError('paging-account-unavailable') from None
-                if error.code not in FALLBACK_CODES:raise
+                        error = VaultError('expired-payout')
+                if page_session is not None and error.code == 'locked':
+                    error = VaultError('paging-account-unavailable')
+                raise borrow_failure(self.vault, error, self.reader,
+                                     own_search_note(sort,bookmark_min,date_range=bool(dates)),
+                                     own_supported=not dates) from None
         if dates:raise VaultError('fallback-date-range-unavailable')
         if self.reader is None:raise VaultError('token-unavailable')
         if offset:raise VaultError('fallback-page-unavailable')
+        if own_once:
+            require_own_read_safe(self.vault)
         self.reader.require_identity()
         packet=self.reader.search_illusts(word,page=1,order='date_d',mode='r18' if r18 else 'safe')
         if type(packet) is not dict or type(packet.get('works')) is not list:raise VaultError('invalid-response')
@@ -95,5 +234,5 @@ class PremiumSearch:
                 tags=[dict(name=t) for t in raw.get('tags',[])],
                 **{k:raw[k] for k in ('page_count','x_restrict','create_date') if k in raw},
                 **({'illust_ai_type':raw['ai_type']} if 'ai_type' in raw else {})))
-        return dict(illusts=rows,next_url=None,
+        return dict(illusts=rows,next_url=None,_read_route='own',
             order_label='新着順のみ（本人の経路）・人気順／ブクマ数下限は未適用')
