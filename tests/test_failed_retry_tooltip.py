@@ -69,3 +69,24 @@ async def test_busy_retry_button_does_not_claim_connection_is_unaccepted(tmp_pat
     finally:
         client.delete()
         service.close()
+
+@pytest.mark.asyncio
+async def test_bulk_button_matches_original_count_for_all_filtered_pages(tmp_path):
+    service, reader, db = create(tmp_path, 11)
+    client = Client(ui.page('/_retry_original_count'))
+    try:
+        with client:
+            view = FailedRecordsView(service)
+            try:
+                await view._refresh(view.state.begin_refresh())
+                view.search('selected')
+                view.change_page(1)
+                assert len(view.state.visible_records) == 2
+                assert view.retry_all.text == '10件を再試行'
+                view.search('no-match')
+                assert view.retry_all.text == '再試行できるものがありません'
+            finally:
+                view.close()
+    finally:
+        client.delete()
+        service.close()

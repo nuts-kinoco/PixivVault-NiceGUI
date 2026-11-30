@@ -67,7 +67,7 @@ async def test_retry_counts_use_filtered_records_and_rows_explain_exclusions(mon
                 assert captured == list(eligible)
 
                 view.search('サンプル')
-                assert view.retry_all.text == '全 8 件中 8 件を再試行（0 件は対象外）'
+                assert view.retry_all.text == '8件を再試行'
                 assert not view.retry_exclusions.visible
                 assert not row_guidance(view)
             finally:
@@ -102,7 +102,7 @@ async def test_empty_filter_shows_disabled_retry_message():
             try:
                 view.search('一致しない試験文字列')
                 assert not view.retry_all.enabled
-                assert view.retry_all.text == '再試行できる対応作品がありません'
+                assert view.retry_all.text == '再試行できるものがありません'
             finally:
                 view.close()
     finally:

@@ -252,7 +252,9 @@ class FailedRecordsView:
         if not self._loaded:
             self.retry_all.set_text('失敗記録は未取得です')
         elif not matched:
-            self.retry_all.set_text('再試行できる対応作品がありません')
+            self.retry_all.set_text('再試行できるものがありません')
+        elif eligible_count == len(matched):
+            self.retry_all.set_text(f'{len(matched)}件を再試行')
         else:
             self.retry_all.set_text(
                 f'全 {len(matched)} 件中 {eligible_count} 件を再試行（{len(matched) - eligible_count} 件は対象外）')
