@@ -65,6 +65,15 @@ SPECS = (
     PreferenceSpec('enable_notifications', '通知', '1', ('0','1'), 'Windows'),
 )
 SPEC_BY_KEY = MappingProxyType({spec.key: spec for spec in SPECS})
+LEGACY_GENERAL_PREFERENCE_KEYS = (
+    'grid_card_size_mode', 'use_work_folder', 'novel_save_format', 'ugoira_save_format',
+    'zip_all_after_download', 'bookmark_download_mode',
+    'nana7mi_shaft_refresh_interval_hours', 'download_interval', 'api_retry_count', 'api_retry_wait',
+    'meta_backfill_enabled', 'embed_auto_on_download',
+    'discovery_cache_limit_mode', 'discovery_cache_size_mb', 'discovery_cache_size_count',
+    'pixiv_shared_image_cache_size_mb', 'pixiv_disk_thumbnail_cache_size_gb',
+    'minimize_to_tray', 'enable_notifications',
+)
 
 
 class PreferencesError(RuntimeError):
@@ -87,7 +96,7 @@ class PreferencesSnapshot:
 class PreferencesStore:
     """Explicit dedicated path only; existing unmarked SQLite files are refused."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, legacy_settings=None):
         self.path = Path(path).absolute()
         # stat() follows Windows junctions and observes the target directory,
         # losing FILE_ATTRIBUTE_REPARSE_POINT. Reject the path component itself
@@ -120,6 +129,8 @@ class PreferencesStore:
                 self._conn.executescript("BEGIN IMMEDIATE; CREATE TABLE preferences_identity(kind TEXT NOT NULL); INSERT INTO preferences_identity VALUES('pixivvault-nicegui-preferences-v1'); CREATE TABLE preferences_revision(value INTEGER NOT NULL); INSERT INTO preferences_revision VALUES(0); CREATE TABLE preferences_values(key TEXT PRIMARY KEY,value TEXT NOT NULL); COMMIT;")
             self.snapshot()
             self._migrate_pixiv_actions()
+            if legacy_settings:
+                self._seed_legacy_settings(legacy_settings)
         except Exception:
             self._conn.close()
             self._closed = True
@@ -142,6 +153,25 @@ class PreferencesStore:
             if self._conn.in_transaction:
                 self._conn.execute('ROLLBACK')
             logging.getLogger(__name__).warning('pixiv_actions_preference_migration_deferred')
+
+    def _seed_legacy_settings(self, settings):
+        """Fill unset preferences once, in the same transaction as the migration version."""
+        self._conn.execute('BEGIN IMMEDIATE')
+        try:
+            if self._conn.execute('PRAGMA user_version').fetchone()[0] == 1:
+                before = self._conn.total_changes
+                self._conn.executemany(
+                    'INSERT OR IGNORE INTO preferences_values VALUES (?,?)',
+                    ((key, settings[key]) for key in LEGACY_GENERAL_PREFERENCE_KEYS
+                     if settings.get(key) in SPEC_BY_KEY[key].choices))
+                if self._conn.total_changes != before:
+                    self._conn.execute('UPDATE preferences_revision SET value=value+1')
+                self._conn.execute('PRAGMA user_version=2')
+            self._conn.execute('COMMIT')
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute('ROLLBACK')
+            raise
 
     def snapshot(self):
         with self._lock:

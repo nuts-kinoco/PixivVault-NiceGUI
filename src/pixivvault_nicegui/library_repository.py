@@ -76,6 +76,17 @@ class ReadonlyLibraryRepository:
         if self._closed:
             raise RuntimeError("repository closed")
 
+    def settings_values(self, keys):
+        """Read only the settings named by the caller from the legacy copy."""
+        with self._lock:
+            self._ensure_open()
+            columns = {row[1] for row in self._conn.execute('PRAGMA table_info(settings)')}
+            if not {'key', 'value'} <= columns:
+                return {}
+            placeholders = ','.join('?' for _ in keys)
+            return dict(self._conn.execute(
+                f'SELECT key,value FROM settings WHERE key IN ({placeholders})', tuple(keys)))
+
     def bookmark_cache_fetched_at(self):
         """Read the timestamp belonging to the legacy cache, without writing it."""
         with self._lock:

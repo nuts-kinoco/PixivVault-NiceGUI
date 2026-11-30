@@ -1258,7 +1258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args_for_uri.append('--enable-pixiv-actions')
                 if config.bookmark_account_id is not None:
                     args_for_uri.extend(['--bookmark-account-id',config.bookmark_account_id])
-                launcher = Path(__file__).resolve().parents[2] / 'tools' / 'launch_owned_candidate.py'
+                launcher = Path(__file__).resolve().with_name('__main__.py')
                 registration['protocol_command'] = build_protocol_command(sys.executable,
                     script=None if getattr(sys, 'frozen', False) else str(launcher),
                     frozen=bool(getattr(sys, 'frozen', False)), startup_args=tuple(args_for_uri))

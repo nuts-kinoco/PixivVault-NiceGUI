@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 
 import pytest
 
@@ -30,6 +31,25 @@ def test_exact_empty_test_workspace_opens_normal_page_on_both_launches(tmp_path,
             assert not binding.shared_network_stop_scope.gate.snapshot().blocked
         snap = NativeProfileStore.peek(tmp_path/'profile')
         assert snap.revision == 0 and snap.cookie_file is None and snap.save_parent is None
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows protocol command')
+def test_protocol_registration_points_to_source_entry_usable_without_pythonpath(tmp_path, monkeypatch):
+    import subprocess
+
+    _, recovered, registered = _stub_native(monkeypatch)
+    with isolated_test_workspace(workspace(tmp_path)):
+        assert bootstrap.main(['--native', '--profile-root', str(tmp_path / 'profile')]) == 0
+    assert not recovered
+    command = registered[0]['protocol_command']
+    assert command.endswith(' -- "%1"')
+    assert str(tmp_path / 'profile') in command
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
+    env.pop('PYTHONPATH', None)
+    completed = subprocess.run(command.removesuffix(' -- "%1"') + ' --help',
+                               cwd=tmp_path, env=env, capture_output=True, timeout=30)
+    assert completed.returncode == 0
+    assert b'--profile-root' in completed.stdout
 
 
 @pytest.mark.parametrize('failure', ['empty-owner', 'permission', 'io'])

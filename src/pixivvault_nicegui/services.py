@@ -847,8 +847,11 @@ class ApplicationServices:
                 from .following_sync import FollowingSyncStore
                 self.following_sync = FollowingSyncStore(following_sync_root)
             if preferences_root is not None:
-                from .preferences import PreferencesStore
-                self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3')
+                from .preferences import LEGACY_GENERAL_PREFERENCE_KEYS, PreferencesStore
+                legacy_settings = (self._read_legacy_source('settings_values', LEGACY_GENERAL_PREFERENCE_KEYS)
+                                   if self.library_repository is not None else None)
+                self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3',
+                                                    legacy_settings=legacy_settings)
                 self._apply_display_image_concurrency(self.preferences.snapshot())
                 from .local_tagger import TaggerManager
                 self.local_tagger = TaggerManager(self.preferences, provider=lambda: self._egara_provider)
@@ -2938,11 +2941,11 @@ class ApplicationServices:
             if immutable_copy_signature(self.library_readonly_db) != self._legacy_copy_signature:
                 raise ValueError('frozen legacy source changed; select a new snapshot')
 
-    def _read_legacy_source(self, method):
+    def _read_legacy_source(self, method, *args):
         if self.library_repository is None:
             raise RuntimeError('legacy library unavailable')
         self._assert_legacy_library_source()
-        result = getattr(self.library_repository, method)()
+        result = getattr(self.library_repository, method)(*args)
         self._assert_legacy_library_source()
         if method in ('library_snapshot', 'library_snapshot_with_previews'):
             self._validate_library_ids(result[0] if method == 'library_snapshot_with_previews' else result)
