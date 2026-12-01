@@ -53,6 +53,7 @@ def observe_serial_wait(monkeypatch, prefix):
 def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation, mode):
     local, shared, credential = linked_owners(tmp_path)
     entered, release, cancelled = (Event() for _ in range(3))
+    late_finished = Event()
     sent = []
 
     def wire(request, *_):
@@ -91,6 +92,15 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
         reader = resources.enter_context(candidate)
         policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5))
         reader.set_retry_policy(policy)
+        if mode == 'healthy' and operation in ('identity', 'draft-auth'):
+            get_json = reader._json
+
+            def read_extra_after_display(*args, **kwargs):
+                # The home GET has returned and no second GET has queued yet.
+                assert late_finished.wait(5), 'late image did not finish between identity GETs'
+                return get_json(*args, **kwargs)
+
+            monkeypatch.setattr(reader, '_json', read_extra_after_display)
         if operation in ('api', 'ugoira'):
             reader._verified_identity = '55'
         if operation == 'csrf':
@@ -101,6 +111,11 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
         def checkpoint():
             if cancelled.is_set():
                 raise Cancelled()
+
+        def read_late_image():
+            result = display.get_display_image_bytes(LATE)
+            late_finished.set()
+            return result
 
         def read(deadline):
             with request_scope(checkpoint=checkpoint), read_deadline_scope(deadline):
@@ -132,7 +147,7 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
             elif mode == 'close':
                 reader.close()
             elif mode == 'healthy':
-                late = image_pool.submit(display.get_display_image_bytes, LATE)
+                late = image_pool.submit(read_late_image)
             if mode != 'healthy':
                 expected = {'cancel': Cancelled, 'close': ClientClosed, 'deadline': ReadDeadlineExceeded}
                 with pytest.raises(expected[mode]):
@@ -141,10 +156,14 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
             release.set()
         assert held.result(5) == b'fixture'
         if mode == 'healthy':
-            work.result(5)
+            result = work.result(5)
             assert late.result(5) == b'fixture'
-            assert sent[0] == FIRST and sent[-1] == LATE
-            assert len(sent) == (4 if operation in ('identity', 'draft-auth') else 3)
+            if operation in ('identity', 'draft-auth'):
+                assert result == '55'
+                assert sent == [FIRST, HOME, LATE, HOME + 'ajax/user/extra']
+            else:
+                assert len(sent) == 3
+                assert sent[0] == FIRST and sent[-1] == LATE
         else:
             assert sent == [FIRST]
             assert not policy._records
