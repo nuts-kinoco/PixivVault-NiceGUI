@@ -199,3 +199,27 @@ async def test_unified_author_hub_reads_public_only_on_explicit_tab(tmp_path):
         svc.images.close()
         svc.preferences.close()
         cache.close()
+
+
+def test_shelf_probe_does_not_promote_speculation_above_displayed_page(tmp_path):
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    pin = svc.images.acquire()
+    try:
+        displayed = catalog.get_fresh('101', 0)
+        speculative = catalog.get_fresh('101', 1)
+        next_view = catalog.get_fresh('102', 0)
+        cache.configure(len(displayed.data) + max(len(speculative.data), len(next_view.data)))
+        assert pin.get('101', 0).etag == displayed.etag
+        assert pin.warm_shelf_page('101', 1, lambda: True)
+        key = ('101', 1, 'view')
+        assert catalog._shared_cache.peek_memory(key).etag == speculative.etag
+        assert pin.warm_shelf_page('101', 1, lambda: True)
+        assert pin.get('102', 0).etag == next_view.etag
+        assert catalog._shared_cache.peek_memory(('101', 0, 'view')) is not None
+        assert catalog._shared_cache.peek_memory(key) is None
+        assert cache.stats()['bytes'] <= cache.stats()['limit']
+    finally:
+        pin.close()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()

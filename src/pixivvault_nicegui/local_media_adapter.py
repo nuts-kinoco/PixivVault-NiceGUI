@@ -854,12 +854,17 @@ class ReadonlyLocalMediaCatalog:
     def get_fresh(self, work_id, page_no=0, variant='view'):
         return self.get(work_id, page_no, variant, _fresh=True)
 
-    def peek(self, work_id: str, page_no: int, variant: str):
-        """Cached HTTP metadata only; never scan or open files for HEAD."""
+    def peek(self, work_id: str, page_no: int, variant: str, *, promote=True):
+        """Cached metadata only; a speculative probe need not touch recency."""
+        key = (work_id, page_no, variant)
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")
-            return self._shared_cache.get((work_id,page_no,variant)) if self._shared_cache is not None else self._cache.get((work_id, page_no, variant))
+            if self._shared_cache is None:
+                return self._cache.get(key)
+            if not promote:
+                return self._shared_cache.peek_memory(key)
+            return self._shared_cache.get(key)
 
     def close(self) -> None:
         with self._lock:

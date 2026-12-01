@@ -491,12 +491,14 @@ class LibraryImageRegistry:
                 cache = self.shared_cache
                 if cache is None or not warm():
                     return False
+                if source.peek(work_id, page_no, 'view', promote=False) is not None:
+                    return warm()
                 stats = cache.stats()
                 if stats['bytes'] >= stats['limit']:
                     return False
                 with shelf_cache_warm(warm):
                     source.get(work_id, page_no, 'view')
-                return warm() and source.peek(work_id, page_no, 'view') is not None
+                return warm() and source.peek(work_id, page_no, 'view', promote=False) is not None
             identity = shelf_identity(
                 type(source).__name__, source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
