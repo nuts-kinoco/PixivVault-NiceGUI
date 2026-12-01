@@ -3,6 +3,7 @@ import asyncio
 from datetime import date as calendar_date, datetime
 import json
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
@@ -134,7 +135,7 @@ class RankingView(RankingCardMenus):
         self.tag.on('keydown.enter',lambda _:self.changed(refresh=True))
         self._local_revision_task=None
         self._local_revision_timer=ui.timer(1.0, self._sync_local_revision) if getattr(services, 'local_tag_view', None) is not None else None
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def local_tags_changed(self):
         self._preferred_revision = None

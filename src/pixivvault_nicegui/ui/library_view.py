@@ -6,6 +6,7 @@ import asyncio
 import json
 from dataclasses import replace
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
@@ -322,7 +323,7 @@ class LibraryView(ViewerController):
                 resume_analysis=services.resume_similarity_analysis if services.similarity_analysis_enabled else None,
                 reset_analysis=services.reset_similarity_analysis if services.similarity_analysis_enabled else None,
                 rescan_analysis=services.rescan_similarity_analysis if services.similarity_analysis_enabled else None)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.apply_card_size(card_size)
         if navigation_view == 'bookmarks':
             self.active = opening_bookmarks

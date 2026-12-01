@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .action_controls import notify_action
 
 from ..desktop_integration import DesktopActionRejected, DesktopUnavailable
@@ -27,7 +28,7 @@ class SavedFolderButton:
             self.menu = ui.menu().props('no-parent-event data-testid=saved-folder-menu')
         self.button.on('click', self._clicked, js_handler=(
             f'() => emit({{token: document.getElementById("c{self.button.id}")?.dataset.folderToken}})'))
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.refresh()
 
     def _rotate(self):

@@ -3,6 +3,7 @@ import asyncio
 from pathlib import Path
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
 from .action_controls import dialog_actions, dialog_card, outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, VAULT_INTEGRITY_ERRORS
@@ -75,7 +76,7 @@ class PremiumGateDialog:
                     self.confirm_button=primary_button('有効にする', lambda:self.password_dialog.submit(True), testid='premium-password-confirm')
         message = vault_unlock_error_message(gate.status().get('error'))
         self.notice=ui.label(message or '').props('role=status data-testid=premium-permission-status')
-        ui.context.client.on_delete(self.close)
+        register_view_cleanup(ui.context.client, self.close)
 
     async def request_disable(self):
         if self.closed:return

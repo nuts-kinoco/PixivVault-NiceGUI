@@ -7,6 +7,7 @@ from inspect import isawaitable
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from ..models import Artwork
 from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
@@ -42,7 +43,7 @@ class GalleryView(ViewerController):
         self._thumbnail_pin = None
         self._resolved_page_counts: dict[str, int] = {}
         self.client = ui.context.client
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-gallery w-full gap-3") as self.root:
             with ui.element("div").classes("pv-toolbar") as self.toolbar:

@@ -5,6 +5,7 @@ import logging
 from base64 import b64encode
 from dataclasses import replace
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
 
 from nicegui import background_tasks, core, ui
@@ -31,6 +32,13 @@ _SECTION_DESCRIPTIONS={
     'boosted':'個別に登録した作者の新着',
     'superlike':'自分が強く反応した作品',
 }
+
+_MANAGEMENT_LISTS = {
+    'works': ('hidden_works', '出さない一覧', '件', '出さない登録された作品はありません。'),
+    'boosted': ('boosted', 'もっと見る作者', '人', 'もっと見る登録中の作者はいません。'),
+    'authors': ('hidden_authors', '出さない作者一覧', '人', '出さない登録された作者はいません。'),
+}
+
 
 class RecommendView:
     def __init__(self,services,*,on_open=None,on_enqueue=None,card_size="large",on_size_change=None,on_navigate_to_learning=None,on_search_tag=None):
@@ -62,6 +70,7 @@ class RecommendView:
                 self.size_buttons=size_buttons(self.change_card_size, prefix='recommend')
                 update_size_buttons(self.size_buttons,self.card_size)
                 self.update_button=primary_button('おすすめを更新',on_click=self.update,testid='recommend-update')
+                self._build_management()
                 self.reset_button=ui.button('順序を既定に戻す',on_click=self.reset_order).props('flat dense no-caps data-testid=recommend-order-reset')
             _, _, display_settings = manual_toolbar(
                 tools, 'recommend', (*self.size_buttons.values(), self.reset_button),
@@ -91,14 +100,15 @@ class RecommendView:
         # it is never deleted when a shelf's body is re-rendered.
         self._recommend_viewer=RecommendationViewer(services,self.root,
             on_close=self._viewer_closed,on_hidden=self._viewer_hidden,on_author=self._show_author_page)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.update_button.disable()
         self.reset_button.disable()
         if self.controller is None:self.notice.set_text('おすすめの保存結果が未接続です。')
     def _lock_rendered_buttons(self):
         # Preserve capability restrictions when restoring after a mutation.
         previous = dict(self._busy_buttons)
-        self._busy_buttons = [(b, previous.get(b, b.enabled)) for b in self.body.descendants()
+        self._busy_buttons = [(b, previous.get(b, b.enabled))
+                              for host in (self.body, self._management_body) for b in host.descendants()
                               if isinstance(b, ui.button)]
         for button,_ in self._busy_buttons:button.disable()
 
@@ -149,6 +159,8 @@ class RecommendView:
         self.active=active;self.epoch+=1
         self._recommend_viewer.set_viewer_active(active)
         if not active:
+            self._management_menu.close()
+            self._management_dialog.close()
             self._cancel_shelf_prefetch(self._shelf_media)
             self._visual_display=None
             if self._author_browser is not None:self._author_browser.hide()
@@ -710,6 +722,7 @@ class RecommendView:
 
     def render(self, *, preserve_viewer=False, visual_preparation=None, shelves=None):
         if self.data is None or self.closed:return
+        self._render_management_count()
         if not preserve_viewer:self._recommend_viewer.close_viewer(restore_focus=False)
         protected=set(self._saving)
         if self._opening is not None:protected.add(self._opening[0])
@@ -771,7 +784,6 @@ class RecommendView:
         self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
-        has_hidden = bool(data['hidden_works'] or data['hidden_authors'])
         with self.body:
             if not data['writable']:ui.label('おすすめの登録設定は閲覧のみです。専用設定の保存先が未指定です。').classes('pv-subtitle')
             elif not data.get('can_acquire'):ui.label('取得元が未接続です。保存済み結果と登録設定を操作できます。').classes('pv-subtitle')
@@ -783,9 +795,6 @@ class RecommendView:
                     if self._on_navigate_to_learning is not None:
                         ui.button('学習タブへ',on_click=lambda e=None:self._on_navigate_to_learning()).props(
                             'outline data-testid=recommend-go-learning')
-                if not has_hidden:
-                    self._record_visual(visual,slate,stamp)
-                    return
             else:
                 any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
                 for kind in data['order']:
@@ -795,19 +804,83 @@ class RecommendView:
                         self._shelf_boxes[kind] = ui.column().classes('pv-recommend-shelf w-full').props(
                             f'data-testid=recommend-section-{kind}')
                     self._render_shelf(kind, slots)
-            with ui.expansion('出さない一覧').classes('w-full'):
-                if not has_hidden:
-                    ui.label('出さない登録された作品・作者はありません。').classes('pv-subtitle')
-                for kind,targets in (('work',data['hidden_works']),('author',data['hidden_authors'])):
-                    for target in targets:
-                        with ui.row().classes('items-center'):
-                            ui.label(('作品 ' if kind=='work' else '作者 ')+target)
-                            b=ui.button('元に戻す',on_click=lambda e,k=kind,t=target:self.hide(k,t,False)).props('flat');b.set_enabled(data['writable'])
         if self.busy:
             self._lock_rendered_buttons()
             self.update_button.disable()
         self._prefetch_shelves(data['order'])
         self._record_visual(visual,slate,stamp)
+
+    def _build_management(self):
+        label = '出さない一覧・もっと見る作者・出さない作者一覧の管理'
+        button = ui.button(icon='tune', color=None, on_click=lambda: self._management_menu.open()).props(
+            'flat round data-testid=recommend-management-open aria-haspopup=menu')
+        button.props['aria-label'] = label
+        button.tooltip(label)
+        with button:
+            self._management_badge = ui.badge('').props('floating data-testid=recommend-management-badge')
+            self._management_badge.set_visibility(False)
+            with ui.menu().props('no-parent-event data-testid=recommend-management-menu') as self._management_menu:
+                self._management_items = {}
+                for kind, (_, title, unit, _) in _MANAGEMENT_LISTS.items():
+                    with ui.menu_item(on_click=lambda _, k=kind: self._open_management(k)).props(
+                            f'data-testid=recommend-management-{kind}'):
+                        self._management_items[kind] = ui.item_section(f'{title}（0{unit}）')
+        with managed_dialog(return_focus=button).props(
+                'data-testid=recommend-management-dialog') as self._management_dialog:
+            with ui.card().classes('w-full'):
+                with ui.row().classes('w-full items-center'):
+                    self._management_title = ui.label().props('role=heading aria-level=2')
+                    self._management_dialog.props['aria-labelledby'] = self._management_title.html_id
+                    ui.space()
+                    ui.button('閉じる', on_click=self._management_dialog.close).props(
+                        'flat data-testid=recommend-management-close')
+                self._management_body = ui.column().classes('w-full')
+
+    def _open_management(self, kind):
+        self._management_kind = kind
+        self._render_management_list(kind)
+        self._management_dialog.open()
+        if self.busy:
+            self._lock_rendered_buttons()
+
+    def _render_management_count(self):
+        count = 0
+        for kind, (key, title, unit, _) in _MANAGEMENT_LISTS.items():
+            size = len(self.data.get(key, ()))
+            self._management_items[kind].set_text(f'{title}（{size}{unit}）')
+            count += size
+        self._management_badge.set_text(str(count))
+        self._management_badge.set_visibility(count > 0)
+        if self._management_dialog.value:
+            self._render_management_list(self._management_kind)
+
+    def _render_management_list(self, kind):
+        key, title, _, empty = _MANAGEMENT_LISTS[kind]
+        self._management_title.set_text(title)
+        self._management_body.clear()
+        data = self.data or {}
+        rows = data.get(key, ())
+        with self._management_body:
+            if not rows:
+                ui.label(empty).classes('pv-subtitle')
+            for row in rows:
+                if kind == 'boosted':
+                    author_id, name = row
+                    label = name or author_id
+                    action = '取り下げる'
+                    callback = lambda _, a=author_id, n=name: self.boost(a, n, False)
+                else:
+                    if kind == 'works':
+                        label = data.get('hidden_work_titles', {}).get(row) or f'作品 {row}'
+                    else:
+                        label = data.get('hidden_author_names', {}).get(row) or f'作者 {row}'
+                    action = '取り消す'
+                    target_kind = 'work' if kind == 'works' else 'author'
+                    callback = lambda _, k=target_kind, t=row: self.hide(k, t, False)
+                with ui.row().classes('items-center'):
+                    ui.label(label)
+                    ui.button(action, on_click=callback).props(
+                        'flat data-testid=recommend-management-restore').set_enabled(data['writable'])
 
     def _render_shelf(self, kind, slots):
         data = self.data
@@ -1137,3 +1210,5 @@ class RecommendView:
             for controls in bindings:controls.close()
         self._action_bindings.clear()
         self.hide_dialog.close()
+        self._management_menu.close()
+        self._management_dialog.close()

@@ -147,11 +147,18 @@ class DiskThumbnailCache:
     def clear(self):
         with self._lock:
             self._guard()
+            deleted = 0
             for name in tuple(self._entries):
                 path=self.root/name
                 if not _safe_node(path):raise ImageCacheError('cache entry changed')
-                path.unlink(missing_ok=True)
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                else:
+                    deleted += 1
                 self._entries.pop(name)
+            return deleted
 
     @property
     def bytes(self):
@@ -250,9 +257,10 @@ class SharedImageCache:
         with self._lock:
             if self._closed:raise ImageCacheError('image cache closed')
             self._generation = object()
+            memory_count = len(self._entries)
             self._entries.clear();self._bytes=0
             self._shared_index.clear();self._key_shared.clear();self._meta.clear()
-            if self.disk is not None:self.disk.clear()
+            return self.disk.clear() if self.disk is not None else memory_count
 
     def stats(self):
         with self._lock:return {'bytes':self._bytes,'limit':self.max_bytes,'entries':len(self._entries),'namespaces':len(self._namespaces)}

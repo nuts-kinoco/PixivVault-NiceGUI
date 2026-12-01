@@ -40,9 +40,15 @@ class NativeProfileActivation:
             else:
                 client = ui.context.client
                 client.pixivvault_profile_page = ui.element('div').classes('contents')
+                # Register the page owner before any per-shell view hooks.
+                def close_current_shell():
+                    shell = getattr(client, 'pixivvault_shell', None)
+                    if shell is not None:
+                        shell.close()
+
+                client.on_delete(close_current_shell)
                 with client.pixivvault_profile_page:
                     build_demo_page(track_client=False)
-                client.on_delete(lambda: client.pixivvault_shell.close())
 
     def _settings_for(self, snapshot):
         from .pixiv_read_client import _read_cookies

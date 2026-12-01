@@ -10,6 +10,7 @@ import time
 
 from nicegui import background_tasks, ui
 
+from .view_lifetime import register_view_cleanup
 from ..account_scope import require_same_account
 from ..following_sync import (FollowingSyncCancelled, FollowingSyncConflict,
     FollowingSyncError, FollowingSyncTimedOut)
@@ -60,7 +61,7 @@ class FollowingSyncView:
         self._message_is_error = False
         self._cancel_event = self._worker = self._initial_task = None
         self._timer = ui.timer(1.0, self.refresh, active=False)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def _cached_account(self, reader):
         if reader is None or getattr(reader, '_closed', False):

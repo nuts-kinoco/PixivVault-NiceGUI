@@ -1,6 +1,7 @@
 """Original personal ranking operations over the isolated vault search adapter."""
 import asyncio
 from pathlib import Path
+from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
 from .navigation_labels import PERSONAL_RANKING_LABEL
 
@@ -190,7 +191,7 @@ class PersonalRankingView(RankingView):
         for control in (self.bookmarks,self.sort,self.r18,self.ai):control.on_value_change(lambda _:self.server_changed())
         for control in (self.date,self.include,self.exclude,self.author_max,*self.exclusions.values()):control.on_value_change(lambda _:self.local_changed())
         self._local_revision_timer=ui.timer(1.0, self._sync_local_context) if getattr(services, 'local_tag_view', None) is not None else None
-        self.client.on_delete(self.close);self.availability();self._refresh_chips()
+        register_view_cleanup(self.client, self.close);self.availability();self._refresh_chips()
 
     def _toggle_filters(self):
         if self.closed or not self.active:

@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 from threading import Event
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from ..account_scope import AccountMismatch, require_same_account
 from ..following_sync import subscribe_owner_on_loop
 from ..legacy_author_sync import LegacyAuthorSourceError
@@ -104,7 +105,7 @@ class SchedulerView:
         self._timer = ui.timer(5.0, self.refresh, active=not hosted, immediate=not hosted)
         self._unsubscribe_owner = None
         self._subscribe_to_owner()
-        ui.context.client.on_delete(self.close)
+        register_view_cleanup(ui.context.client, self.close)
 
     def set_detail_active(self, active):
         if self.closed or active == self._detail_active:

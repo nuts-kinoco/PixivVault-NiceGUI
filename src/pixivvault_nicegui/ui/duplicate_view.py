@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .manual_toolbar import manual_toolbar
 
@@ -169,7 +170,7 @@ class DuplicateView:
                         'data-testid=duplicate-restore-execute')
 
         self.restore_dialog.on('hide',self._focus_after_restore)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self._progress_timer=ui.timer(.2,self.refresh_scan_progress)
         self.render_undecidable()
         self.sync()

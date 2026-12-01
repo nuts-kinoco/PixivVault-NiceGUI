@@ -21,6 +21,7 @@ from datetime import datetime
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from ..account_scope import AccountMismatch
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
@@ -222,7 +223,7 @@ class UnifiedDownloadView:
         ui.add_css(CSS)
         self._build()
         self._subscribe()
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.sync_engine()
         self.render_all()
         self.refresh_resumable()

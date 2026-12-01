@@ -232,7 +232,11 @@ def test_ticket_close_releases_lock_when_explicit_unlock_fails(isolated, monkeyp
     _FileLock(path).close()
 
 
-def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(isolated, monkeypatch):
+@pytest.mark.parametrize(('expires_while_saving', 'cancel_during_snapshot'), [
+    (False, False), (True, False), (True, True),
+])
+def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(
+        isolated, monkeypatch, expires_while_saving, cancel_during_snapshot):
     from nicegui import ui
     from pixivvault_nicegui import managed_network_stop_gate as gate_module
     from pixivvault_nicegui.native_profile import STORAGE_FOLDER
@@ -249,21 +253,42 @@ def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(isol
     monkeypatch.setattr(startup, '_STARTUP_LOCK_POLL_SECONDS', .025)
     real_lock = gate_module._set_stop_byte_lock
     rechecking = False
+    clock = 0.
+    cancel = Event()
 
     def release_after_change(stream, *, lock):
+        nonlocal clock
         try:
             return real_lock(stream, lock=lock)
         except OSError:
             if rechecking:
                 store.update(save_parent=new_parent, expected_revision=store.snapshot().revision)
                 ticket.close()
+                if expires_while_saving:
+                    clock = .15
             raise
 
     def serve(**_):
         nonlocal rechecking
         binding, _ = recovery[0]
         rechecking = True
-        assert asyncio.run(binding.check_startup_stop(Event()))[1] == 'profile_changed'
+        monkeypatch.setattr(startup, 'monotonic', lambda: clock)
+        if cancel_during_snapshot:
+            read = binding.store.snapshot
+
+            def snapshot():
+                result = read()
+                if clock == .15:
+                    cancel.set()
+                return result
+
+            monkeypatch.setattr(binding.store, 'snapshot', snapshot)
+        before_scopes = binding.managed_network_stop_scope, binding.shared_network_stop_scope
+        expected = 'closed' if cancel_during_snapshot else 'profile_changed'
+        assert asyncio.run(binding.check_startup_stop(cancel)) == (None, expected)
+        assert binding.startup_stop_recheck_result() == (
+            None, 'busy' if cancel_during_snapshot else expected)
+        assert (binding.managed_network_stop_scope, binding.shared_network_stop_scope) == before_scopes
         assert not (old_parent / STORAGE_FOLDER).exists()
 
     monkeypatch.setattr(gate_module, '_set_stop_byte_lock', release_after_change)

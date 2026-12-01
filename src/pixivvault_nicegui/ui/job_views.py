@@ -6,6 +6,7 @@ import asyncio
 import math
 import re
 from threading import Event
+from .view_lifetime import register_view_cleanup
 from .shared_log_view import render_log_entries
 
 from uuid import uuid4
@@ -126,7 +127,7 @@ class DownloadView:
                     ui.label("保存先のファイルはキューの削除では消えません").classes("pv-subtitle")
         self.root.props["data-epoch"] = str(self.epoch)
         self.root.props["data-selection-revision"] = str(self.selection_revision)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.render()
 
     def _valid(self, epoch=None):
@@ -386,7 +387,7 @@ class QueueView:
         # The explicit refresh below is the one immediate initial snapshot;
         # the timer starts with its first delayed tick to avoid a duplicate.
         self.timer = ui.timer(self.REFRESH_INTERVAL_SECONDS, self.refresh, immediate=False)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.refresh()
 
     def _valid(self, epoch=None):
