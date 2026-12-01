@@ -1379,6 +1379,26 @@ def test_neon_scheduler_content_reachable(zoom_page, height):
         assert control.evaluate('''e => { const r=e.getBoundingClientRect(); const d=e.closest('.pv-automation-dialog').getBoundingClientRect(); return r.top >= d.top && r.bottom <= d.bottom; }''')
 
 
+def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-personal').click()
+    root = page.get_by_test_id('personal-ranking-view')
+    expect(root).to_be_visible()
+    field = root.get_by_role('textbox', name='含むタグ（1 件ずつ改行）', exact=True)
+    expect(root.get_by_test_id('personal-tags-include')).to_have_count(0)
+    toggle = root.get_by_test_id('personal-filter-toggle')
+    toggle.click()
+    expect(field).to_be_visible()
+    field.fill('synthetic tag')
+    toggle.click()
+    expect(field).to_be_hidden()
+    toggle.click()
+    expect(field).to_have_value('synthetic tag')
+
+
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_neon_library_and_card_selection_styles(zoom_page, theme):
     from playwright.sync_api import expect
