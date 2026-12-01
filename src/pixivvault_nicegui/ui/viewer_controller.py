@@ -228,9 +228,16 @@ class ViewerController:
             if source_check is not None:
                 source_check(art.work_id)
 
+        known_animation = False
+        is_animation = getattr(self._viewer_provider(), 'is_animation', None)
+        if callable(is_animation):
+            try:
+                known_animation = is_animation(art.work_id) is True
+            except (KeyError, ValueError, RuntimeError):
+                pass
         self._stage2_read = read = ViewerRead(vault, reader, art.work_id, art.author_id,
             restriction=art.x_restrict, known_multiple=art.page_count > 1,
-            checkpoint=check)
+            known_animation=known_animation, checkpoint=check)
         if details_only:
             self._request_stage2_details()
             return
@@ -291,8 +298,12 @@ class ViewerController:
         try:
             data = await asyncio.to_thread(read.details)
             if self._stage2_current(selection) and self.detail_open:
-                self._show_detail(data)
                 art = self._viewer_state.selected_artwork
+                for key, value in (('tags', art.tags or None), ('create_date', art.create_date),
+                                   ('bookmarkCount', art.bookmark_count)):
+                    if data[key] is None:
+                        data[key] = value
+                self._show_detail(data)
                 if read.author_id and not art.author_id:
                     self._pixiv_actions.bind(art.work_id, read.author_id, author_name=read.author or art.author,
                         confirm_unknown=True, is_current=lambda: self._stage2_current(selection))

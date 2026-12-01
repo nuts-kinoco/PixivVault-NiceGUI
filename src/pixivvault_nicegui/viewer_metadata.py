@@ -210,6 +210,16 @@ def _optional_number(value):
     return value if type(value) is int and value >= 0 else None
 
 
+def _first_valid_image(urls, *variants):
+    if type(urls) is dict:
+        for variant in variants:
+            try:
+                return thumbnail_url(urls.get(variant))
+            except ValueError:
+                continue
+    return None
+
+
 def _viewer_details(raw, *, app):
     description = _optional_text(raw.get('caption' if app else 'description'))
     if description is not None:
@@ -221,9 +231,8 @@ def _viewer_details(raw, *, app):
         tags = tags.get('tags')
     if type(tags) is list:
         tag_key = 'name' if app else 'tag'
-        tags = tuple(t.get(tag_key) if type(t) is dict else t for t in tags)
-        if any(type(t) is not str for t in tags):
-            tags = None
+        values = (t.get(tag_key) if type(t) is dict else t for t in tags)
+        tags = tuple(value for value in values if type(value) is str) or (None if tags else ())
     else:
         tags = None
     return {
@@ -241,7 +250,7 @@ class ViewerRead:
     """One work and one route choice, with no account state in its metadata."""
 
     def __init__(self, vault, own_reader, work_id, author_id, *, restriction=None,
-                 known_multiple=False, own_once=False, checkpoint=None):
+                 known_multiple=False, known_animation=False, own_once=False, checkpoint=None):
         from threading import RLock
         self.vault = vault
         self.own_reader = own_reader
@@ -251,6 +260,7 @@ class ViewerRead:
             raise ValueError('viewer work identity unavailable')
         self.restriction = restriction
         self.known_multiple = known_multiple
+        self.known_animation = known_animation
         self.own_once = own_once
         self._checkpoint = checkpoint
         self._lock = RLock()
@@ -304,6 +314,7 @@ class ViewerRead:
 
     def _load_detail(self):
         from .premium_read import VaultError
+        from .ranking_source import borrowed_work_unavailable
         if self._raw is not None:
             return
         app = self.restriction in (1, 2)
@@ -320,7 +331,8 @@ class ViewerRead:
                 if (raw is None or raw == {} or (type(raw) is dict
                         and (raw.get('isMasked') is True or raw.get('xRestrict') in (1, 2)
                              or (self.restriction is None and raw.get('pageCount') == 1
-                                 and not raw.get('urls') and raw.get('illustType') != 2)))):
+                                 and not raw.get('urls') and raw.get('illustType') != 2
+                                 and not self.known_animation)))):
                     raise VaultError('public-illust-unavailable')
             except VaultError as error:
                 if self.restriction is not None or error.code != 'public-illust-unavailable':
@@ -330,6 +342,8 @@ class ViewerRead:
             raw = self.vault.illust_detail(self.work_id)
         if type(raw) is not dict or positive_id(raw.get('id')) != self.work_id:
             raise VaultError('invalid-response')
+        if app and borrowed_work_unavailable(raw):
+            raise VaultError('borrow-unsupported')
         author = raw.get('user') if app else {'id': raw.get('userId'), 'name': raw.get('userName')}
         aid = positive_id(author.get('id')) if type(author) is dict else None
         if self.author_id is not None and aid is not None and aid != self.author_id:
@@ -338,20 +352,15 @@ class ViewerRead:
         self.author = _optional_text(author.get('name')) if type(author) is dict else None
         self.title = _optional_text(raw.get('title'))
         self._remember_thumbnail(raw.get('image_urls' if app else 'urls'))
-        self.kind = ({'illust': 0, 'manga': 1, 'ugoira': 2}.get(_optional_text(raw.get('type')))
-                     if app else _optional_number(raw.get('illustType')))
+        kind = ({'illust': 0, 'manga': 1, 'ugoira': 2}.get(_optional_text(raw.get('type')))
+                if app else _optional_number(raw.get('illustType')))
+        self.kind = kind if kind in (0, 1, 2) else (2 if self.known_animation else None)
         self._app = app
         self._raw = raw
 
     def _remember_thumbnail(self, urls):
-        if self.thumbnail_url or type(urls) is not dict:
-            return
-        for name in ('square_medium', 'small', 'thumb', 'mini', 'medium'):
-            try:
-                self.thumbnail_url = thumbnail_url(urls.get(name))
-            except ValueError:
-                continue
-            break
+        if not self.thumbnail_url:
+            self.thumbnail_url = _first_valid_image(urls, 'square_medium', 'small', 'thumb', 'mini', 'medium')
 
     def details(self):
         raw = self._raw
@@ -373,7 +382,7 @@ class ViewerRead:
             self._pages = self.own_reader.get_artwork_pages(self.work_id)
             return
         count = None
-        if self.known_multiple and self.restriction == 0:
+        if self.known_multiple and self.restriction == 0 and not self.known_animation and self._raw is None:
             # The page response already contains the first image and every
             # subsequent URL. Leave description/counters to the details pane.
             rows = self.vault.public_illust(self.work_id, pages=True)
@@ -392,7 +401,9 @@ class ViewerRead:
                     urls = dict(urls) if type(urls) is dict else {}
                     single = raw.get('meta_single_page')
                     if type(single) is dict:
-                        urls['original'] = single.get('original_image_url')
+                        original = _first_valid_image(single, 'original_image_url')
+                        if original:
+                            urls['original'] = original
                     rows = [{'image_urls': urls}]
             else:
                 count = _optional_number(raw.get('pageCount'))
@@ -408,14 +419,12 @@ class ViewerRead:
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
             self._remember_thumbnail(urls)
-            try:
-                pages.append(thumbnail_url(urls.get(view_key) or urls.get('original')))
-            except ValueError:
-                raise VaultError('invalid-response') from None
-            try:
-                originals.append(thumbnail_url(urls.get('original')))
-            except ValueError:
-                originals.append(None)
+            original = _first_valid_image(urls, 'original')
+            view = _first_valid_image(urls, view_key) or original
+            if view is None:
+                raise VaultError('invalid-response')
+            pages.append(view)
+            originals.append(original)
         if len(set(pages)) != len(pages) or self.first_page is not None and pages[0] != self.first_page:
             raise VaultError('invalid-response')
         self._pages = tuple(pages)
@@ -426,18 +435,15 @@ class ViewerRead:
         from .pixiv_read_client import MAX_ARTWORK_PAGES
 
         def read():
-            if (page_no == 0 and not self.own_once and self.restriction is None
-                    and not self.known_multiple):
+            if (page_no == 0 and self._pages is None and not self.own_once
+                    and self.restriction is None and not self.known_multiple):
                 self._load_detail()
                 count = _optional_number(self._raw.get('pageCount'))
                 urls = self._raw.get('urls')
                 if (not self._app and self.kind != 2 and count is not None
                         and 1 < count <= MAX_ARTWORK_PAGES and type(urls) is dict):
-                    try:
-                        self.first_page = thumbnail_url(urls.get('regular'))
-                    except ValueError:
-                        pass
-                    else:
+                    self.first_page = _first_valid_image(urls, 'regular', 'original')
+                    if self.first_page is not None:
                         self.page_count = count
                         return (self.first_page,)
             self._load_pages()
@@ -467,7 +473,7 @@ class ViewerRead:
         return self._run(read)
 
     def get_ugoira_manifest(self, work_id):
-        from .media_parity_policy import parse_ugoira_manifest
+        from .media_parity_policy import MediaPayloadRejected, parse_ugoira_manifest
         from .premium_read import VaultError
         if work_id != self.work_id:
             raise ValueError('viewer work identity changed')
@@ -476,18 +482,20 @@ class ViewerRead:
             if self.own_once:
                 return self.own_reader.get_ugoira_manifest(work_id)
             raw = self.vault.ugoira_metadata(work_id)
-            urls = raw.get('zip_urls')
-            if type(urls) is not dict:
+            urls = raw.get('zip_urls') if type(raw) is dict else None
+            original = _first_valid_image(urls, 'original')
+            url = original or _first_valid_image(urls, 'medium')
+            if url is None:
                 raise VaultError('invalid-response')
-            manifest = parse_ugoira_manifest(
-                {'originalSrc': urls.get('medium'), 'frames': raw.get('frames')}, work_id=work_id)
-            path, separator, query = manifest.archive_url.partition('?')
+            path, separator, query = url.partition('?')
             suffix = '_ugoira600x600.zip'
-            if path.endswith(suffix):
-                original = path[:-len(suffix)] + '_ugoira1920x1080.zip' + separator + query
+            if original is None and path.endswith(suffix):
+                url = path[:-len(suffix)] + '_ugoira1920x1080.zip' + separator + query
+            try:
                 return parse_ugoira_manifest(
-                    {'originalSrc': original, 'frames': raw.get('frames')}, work_id=work_id)
-            return manifest
+                    {'originalSrc': url, 'frames': raw.get('frames')}, work_id=work_id)
+            except MediaPayloadRejected:
+                raise VaultError('invalid-response') from None
         return self._run(read)
 
     def get_ugoira_archive(self, manifest):
@@ -518,5 +526,5 @@ class ViewerRead:
     @property
     def supports_original(self):
         if self.first_page is not None and self._originals is None:
-            return bool(self._raw.get('urls', {}).get('original'))
+            return _first_valid_image(self._raw.get('urls'), 'original') is not None
         return self.own_once or bool(self._originals and all(self._originals))
