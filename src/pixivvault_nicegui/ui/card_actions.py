@@ -144,6 +144,11 @@ class CardActions:
         operation = self._save_operations.setdefault(work_id, uuid4().hex)
         try:
             job = await self.services.save_explicit_work(work_id, operation, is_current=current)
+            if getattr(job, 'state', None) in ('error', 'stopped') and current():
+                # A new click may requeue a confirmed terminal failure. Keep
+                # reusing the ID while acceptance or the outcome is unresolved.
+                operation = self._save_operations[work_id] = uuid4().hex
+                job = await self.services.save_explicit_work(work_id, operation, is_current=current)
             if job is not None:
                 if not wait_for_save:
                     notify('ダウンロードキューへ積みました。')

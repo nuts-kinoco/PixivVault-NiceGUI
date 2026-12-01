@@ -172,18 +172,19 @@ class PinnedNovelSource:
             raise ManagedNovelError() from None
 
 
-    def catalog(self, author_id=None, rest='show'):
+    def catalog(self, author_id=None, rest='show', *, include_account=False):
+        account = None
         if author_id is not None:
             ids = self._reader.get_author_novel_ids(author_id)
             rows = [(wid, author_id, wid) for wid in ids]
         else:
-            uid = self._reader.require_identity()
+            account = self._reader.require_identity()
             rows = []
-            for item in self._reader.get_bookmarked_novels(uid, rest):
+            for item in self._reader.get_bookmarked_novels(account, rest):
                 _require(len(rows) < 256)
                 rows.append((item['id'], item['user_id'], item['title']))
         # Catalog rows do not enqueue or pin every item; the user selects one.
-        return tuple(rows)
+        return (tuple(rows), account) if include_account else tuple(rows)
 
     def bundle(self, body, intent, context):
         from .novel_practical_export import NovelAsset, render_practical_bundle
