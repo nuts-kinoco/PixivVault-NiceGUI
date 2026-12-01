@@ -704,7 +704,7 @@ class JobService:
                             self._replace(next_job, state="paused", paused_from="queued",
                                           error_code="admission_blocked")
                             continue
-                    job = self._replace(next_job, state="running")
+                    job = self._replace(next_job, state="running", error_code="")
                     self._active = (job.job_id, job.attempt)
                 except JobStorageError:
                     self._fatal = True

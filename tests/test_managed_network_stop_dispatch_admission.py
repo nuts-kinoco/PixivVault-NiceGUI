@@ -129,3 +129,29 @@ def test_admission_fault_fails_closed_without_runner_or_implicit_retry():
 def test_non_callable_dispatch_admission_is_rejected():
     with pytest.raises(ValueError, match="configuration"):
         JobService(lambda _job, _context: "generated-receipt", dispatch_admission=True)
+
+
+def test_resumed_queue_clears_old_stop_reason_after_fresh_admission(tmp_path):
+    allowed = Event()
+    started = Event()
+    release = Event()
+
+    def run(job, _context):
+        started.set()
+        assert release.wait(5)
+        return 'generated-receipt'
+
+    queue = JobService(run, tmp_path / 'queue.sqlite3', dispatch_admission=lambda _job: allowed.is_set())
+    try:
+        job = queue.enqueue('pixiv-illust', 'generated')
+        paused = _await_state(queue, job.job_id, 'paused')
+        allowed.set()
+        assert queue.control(job.job_id, 'resume', paused.revision)
+        assert started.wait(5)
+        running = _await_state(queue, job.job_id, 'running')
+        assert running.error_code == ''
+        release.set()
+        _await_state(queue, job.job_id, 'done')
+    finally:
+        release.set()
+        queue.close()
