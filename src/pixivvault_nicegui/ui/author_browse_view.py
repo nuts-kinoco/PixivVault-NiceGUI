@@ -127,6 +127,7 @@ class AuthorBrowseView:
         self.author_download = None
         self.saved_gallery = None
         self._shelf_mode = 'public'
+        self._public_read_generation = 0
         self._card_actions = CardActions(services, self._say_action, lambda: self.visible and not self.closed)
         with ui.column().classes('pv-viewer pv-viewer-overlay hidden').props(
                 'data-testid=author-browse-overlay') as self.root:
@@ -197,6 +198,8 @@ class AuthorBrowseView:
         # Changing tabs invalidates pending remote events before any local UI
         # is displayed. Saved entry never binds networking or download actions.
         self.epoch += 1
+        self._public_read_generation += 1
+        self.pending.clear()
         self.author_id, self.author_name = author_id, name
         self.root.props['data-epoch'] = str(self.epoch)
         self.root.props['data-author-epoch'] = str(self.epoch)
@@ -245,12 +248,14 @@ class AuthorBrowseView:
 
     async def _records(self, author_id, on_batch, *, vault, own_once):
         loop = asyncio.get_running_loop()
+        generation = self._public_read_generation
         options = {}
         if callable(getattr(self.reader, 'get_user_work_batches', None)):
             options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
 
         def check():
-            if (getattr(self.services, 'external_vault', None) is not vault
+            if (generation != self._public_read_generation
+                    or getattr(self.services, 'external_vault', None) is not vault
                     or not own_once and borrow_enabled(vault)):
                 raise VaultError('stale-page')
 

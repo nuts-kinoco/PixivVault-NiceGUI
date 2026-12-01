@@ -260,6 +260,58 @@ def test_shelf_probe_does_not_promote_speculation_above_displayed_page(tmp_path)
         cache.close()
 
 
+@pytest.mark.asyncio
+async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
+    import asyncio
+    from threading import Event
+    from nicegui import Client, ui
+    from pixivvault_nicegui.request_policy import request_send_checkpoint
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+    from test_p3_viewer_author import Images, Reader
+
+    entered, release = Event(), Event()
+    calls = []
+
+    class BatchReader(Reader):
+        def get_user_work_batches(self, author_id, on_batch, *, lane):
+            request_send_checkpoint()
+            calls.append('first')
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(5)
+            request_send_checkpoint()
+            calls.append('next')
+            return self.get_user_works(author_id, lane=lane)
+
+    svc, _, cache = _fixture_shelf(tmp_path)
+    reader = svc.live_client = BatchReader()
+    svc.acquire_ranking_images = lambda records: Images()
+    client = Client(ui.page('/_author_shelf_cancel_public'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, reader)
+            hub.show_saved('92', 'Archive')
+            loading = asyncio.create_task(hub._show_public_tab())
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                hub._show_saved_tab()
+            finally:
+                release.set()
+                await loading
+            assert calls == ['first']
+            assert hub.saved_gallery._viewer_active and not hub.gallery._viewer_active
+            assert not hub.cache
+            await hub._show_public_tab()
+            assert calls == ['first', 'first', 'next']
+            assert hub.gallery._viewer_active
+            hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()
+
+
 def test_saved_shelf_reuses_one_renderer_preload_only_after_local_decode(monkeypatch):
     from types import SimpleNamespace
     from pixivvault_nicegui.ui.author_saved_gallery import SavedAuthorGallery
