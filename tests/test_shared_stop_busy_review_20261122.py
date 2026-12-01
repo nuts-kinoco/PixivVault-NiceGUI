@@ -232,7 +232,9 @@ def test_ticket_close_releases_lock_when_explicit_unlock_fails(isolated, monkeyp
     _FileLock(path).close()
 
 
-def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(isolated, monkeypatch):
+@pytest.mark.parametrize('expires_while_saving', [False, True])
+def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(
+        isolated, monkeypatch, expires_while_saving):
     from nicegui import ui
     from pixivvault_nicegui import managed_network_stop_gate as gate_module
     from pixivvault_nicegui.native_profile import STORAGE_FOLDER
@@ -249,6 +251,7 @@ def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(isol
     monkeypatch.setattr(startup, '_STARTUP_LOCK_POLL_SECONDS', .025)
     real_lock = gate_module._set_stop_byte_lock
     rechecking = False
+    clock = [0.]
 
     def release_after_change(stream, *, lock):
         try:
@@ -257,12 +260,15 @@ def test_recheck_profile_change_while_waiting_does_not_provision_old_parent(isol
             if rechecking:
                 store.update(save_parent=new_parent, expected_revision=store.snapshot().revision)
                 ticket.close()
+                if expires_while_saving:
+                    clock[0] = .15
             raise
 
     def serve(**_):
         nonlocal rechecking
         binding, _ = recovery[0]
         rechecking = True
+        monkeypatch.setattr(startup, 'monotonic', lambda: clock[0])
         assert asyncio.run(binding.check_startup_stop(Event()))[1] == 'profile_changed'
         assert not (old_parent / STORAGE_FOLDER).exists()
 

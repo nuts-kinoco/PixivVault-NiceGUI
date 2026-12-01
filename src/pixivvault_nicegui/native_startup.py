@@ -944,7 +944,7 @@ class NativeProfileBinding:
             except StartupStopProfileChanged:
                 code = 'profile_changed'
             except ManagedNetworkGateBusy:
-                return None, 'busy'
+                code = 'busy'
             except ManagedNetworkStopped:
                 code = 'stopped'
             except SharedGetOutcomeUncertain:
@@ -956,21 +956,23 @@ class NativeProfileBinding:
             with self._reader_lock:
                 if self._closed or cancel.is_set():
                     return None, 'closed'
-                if code == 'stop_rechecked':
+                # The profile can change on the attempt that exhausts the
+                # lock deadline, before another attempt can check its revision.
+                if code in ('busy', 'stop_rechecked'):
                     try:
                         if self.store.snapshot().revision != self._auth_profile_revision:
                             code = 'profile_changed'
                     except NativeProfileError:
                         code = 'local_unavailable'
-                    if code == 'stop_rechecked':
-                        old = self.managed_network_stop_scope, self.shared_network_stop_scope
-                        profile_scope.shared_owner = scope
-                        self.managed_network_stop_scope = profile_scope
-                        self.shared_network_stop_scope = scope
-                        self.auth_retry_policy.replace_notice_gates(
-                            tuple(owner.gate if owner is not None else None for owner in old),
-                            (profile_scope.gate, scope.gate),
-                        )
+                if code == 'stop_rechecked':
+                    old = self.managed_network_stop_scope, self.shared_network_stop_scope
+                    profile_scope.shared_owner = scope
+                    self.managed_network_stop_scope = profile_scope
+                    self.shared_network_stop_scope = scope
+                    self.auth_retry_policy.replace_notice_gates(
+                        tuple(owner.gate if owner is not None else None for owner in old),
+                        (profile_scope.gate, scope.gate),
+                    )
                 self._stop_recheck_result = (scope if code == 'uncertain' else None, code)
                 return self._stop_recheck_result
         finally:
