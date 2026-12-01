@@ -16,6 +16,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -458,9 +459,12 @@ class BatchRunLedger:
             if verified_bookmark_account or not stamp:
                 connection.execute('INSERT INTO run_flags(run_id,verified_bookmark_account,stamp_following) VALUES(?,?,?)',
                                    (run_id, verified_bookmark_account, stamp))
-            connection.executemany(
-                'INSERT INTO run_authors(run_id,seq,author_id,state) VALUES(?,?,?,?)',
-                [(run_id, seq, author, 'pending') for seq, author in enumerate(authors)])
+            # The JSON array index is the original zero-based run order.
+            # Register all authors in the same durable transaction with one SQL statement.
+            connection.execute(
+                "INSERT INTO run_authors(run_id,seq,author_id,state) "
+                "SELECT ?, key, value, 'pending' FROM json_each(?)",
+                (run_id, json.dumps(authors)))
             return RunHandle(run_id, account_id)
         return self._transaction(create)
 

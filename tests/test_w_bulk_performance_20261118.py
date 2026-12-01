@@ -44,9 +44,28 @@ async def test_many_targets_keep_chip_element_count_bounded(tmp_path):
         view.select_all_shown()
         assert len(view._chips) == 400
         # Static author text does not need thousands of individually reactive elements.
-        assert len(client.elements) - before <= 2100
+        assert len(client.elements) - before <= 1700
     finally:
         finish(services, client)
+
+
+def test_bulk_run_registers_ordered_pending_authors_with_one_insert(tmp_path):
+    from pixivvault_nicegui.batch_runs import BatchRunLedger
+
+    ledger = BatchRunLedger(tmp_path / 'runs')
+    author_ids = tuple(str(index) for index in range(1001, 6001))
+    inserts = []
+    try:
+        ledger._connection.set_trace_callback(
+            lambda sql: inserts.append(True) if sql.startswith('INSERT INTO run_authors') else None)
+        handle = ledger.begin_run('authors', 'manual', 'both', (*author_ids, author_ids[0]),
+                                  account_id=ACCOUNT)
+        rows = ledger.authors(handle.run_id)
+        assert tuple((row.seq, row.author_id, row.state) for row in rows) == tuple(
+            (index, author, 'pending') for index, author in enumerate(author_ids))
+        assert len(inserts) == 1
+    finally:
+        ledger.close()
 
 
 @pytest.mark.asyncio

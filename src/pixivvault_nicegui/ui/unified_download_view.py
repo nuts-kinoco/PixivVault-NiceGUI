@@ -1499,8 +1499,9 @@ class UnifiedDownloadView:
     def _chip(self, target):
         uid = str(target["user_id"])
         kind, text = self._chip_status(uid)
-        row = ui.element("div").classes("pv-ud-chip").props(
-            f"data-testid=unified-chip data-user-id={uid} data-origin={target.get('origin')} data-status={kind}")
+        row = ui.element("div").classes("pv-ud-chip")
+        row.props.update({"data-testid": "unified-chip", "data-user-id": uid,
+                          "data-origin": target["origin"], "data-status": kind})
         with row:
             # Both strings are static for this chip; render them together instead of
             # creating two reactive server elements per visible target.
@@ -1508,10 +1509,9 @@ class UnifiedDownloadView:
             ui.html(f'<div class="nm" title="{name}">{name}</div><div class="id">{escape(uid)}</div>',
                     sanitize=False).classes("who")
             status = ui.label(text).classes("st").props(f"data-kind={kind}")
-            drop = ui.element("button").classes("x pv-focus-ring").props(
+            drop = ui.html('<i class="q-icon notranslate material-icons" aria-hidden="true">close</i>',
+                           tag="button", sanitize=False).classes("x pv-focus-ring").props(
                 "type=button data-testid=unified-chip-remove title=取り消す aria-label=取り消す")
-            with drop:
-                ui.icon("close")
             drop.on("click", lambda _e, u=uid: self.drop_target(u))
         self._chips[uid] = dict(row=row, status=status)
 
@@ -1521,7 +1521,7 @@ class UnifiedDownloadView:
         self.bookmark_chip.set_visibility(not followed)
         self.targets_empty.set_visibility(followed and not self.targets)
         if followed:
-            self.target_count.set_text(f"{U.summarize_targets(self.targets)['total']} 人")
+            self.target_count.set_text(f"{len(self.targets)} 人")
         else:
             self.target_count.set_text("全体")
 
