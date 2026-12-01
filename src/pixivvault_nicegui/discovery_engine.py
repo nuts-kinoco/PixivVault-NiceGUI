@@ -109,6 +109,10 @@ def _get_client(client, db):
     return client
 
 
+class DiscoveryAcquisitionStopped(RuntimeError):
+    """The current acquisition lost all live claims before dispatch."""
+
+
 def _source_following(n=20, exclude_ids=None, db=None, client=None, **_kwargs):
     """フォロー中作者の新着作品を候補として返す（フェーズ1、following_users テーブル起点）。
 
@@ -191,6 +195,8 @@ def _source_following(n=20, exclude_ids=None, db=None, client=None, **_kwargs):
 
         try:
             works = client.get_user_works(user_id, early_exit_checker=_early_exit, lane="interactive")
+        except DiscoveryAcquisitionStopped:
+            raise
         except Exception:
             logger.warning("discovery source status")
             continue
@@ -257,6 +263,8 @@ def _source_ranking(n=20, exclude_ids=None, db=None, client=None, **_kwargs):
 
     try:
         items = client.get_ranking(mode=mode, content="illust", page=page, lane="interactive")
+    except DiscoveryAcquisitionStopped:
+        raise
     except Exception as exc:
         # ⚠️ **404を「そういうもの」として握りつぶさない**（フェーズ7-1-2）。
         # 無いページは何度叩いても無い。覚えないと毎回同じ穴を叩き、そのたびに
@@ -384,6 +392,8 @@ def _source_related_authors(n=20, exclude_ids=None, db=None, client=None, **_kwa
         attempted += 1
         try:
             result = client.get_recommended_users(str(seed_id), lane="background")
+        except DiscoveryAcquisitionStopped:
+            raise
         except Exception:
             logger.warning("discovery source status")
             continue
@@ -509,6 +519,8 @@ def _source_tag_search(n=20, exclude_ids=None, db=None, client=None, **_kwargs):
         attempted += 1
         try:
             result = client.search_illusts(word, mode=mode, lane="background")
+        except DiscoveryAcquisitionStopped:
+            raise
         except Exception:
             logger.warning("discovery source status")
             continue
@@ -592,9 +604,10 @@ class BatchResult:
     ⚠️ **黙って空扱いになるのが、いちばん危ない失敗のしかた。**
     """
 
-    __slots__ = ("items", "ok", "failed")
+    __slots__ = ("items", "ok", "failed", "cancelled")
 
-    def __init__(self, items, ok, failed):
+    def __init__(self, items, ok, failed, *, cancelled=False):
+        self.cancelled = cancelled
         self.items = list(items or [])
         #: 例外を出さずに返したソース名（0件を返したものも**成功**に数える）
         self.ok = list(ok or [])
@@ -637,6 +650,7 @@ def get_next_batch(n=20, sources=None, exclude_ids=None, db=None, client=None):
     names = sources if sources is not None else list(CANDIDATE_SOURCES)
     batch = []
     ok, failed = [], []
+    cancelled = False
     for name in names:
         fn = CANDIDATE_SOURCES.get(name)
         if not fn:
@@ -644,6 +658,9 @@ def get_next_batch(n=20, sources=None, exclude_ids=None, db=None, client=None):
             continue
         try:
             batch.extend(fn(n=n, exclude_ids=exclude_ids, db=db, client=client))
+        except DiscoveryAcquisitionStopped:
+            cancelled = True
+            break
         except Exception:
             logger.warning("discovery source status")
             failed.append(name)
@@ -652,4 +669,4 @@ def get_next_batch(n=20, sources=None, exclude_ids=None, db=None, client=None):
     random.shuffle(batch)
     if failed:
         logger.warning("discovery source status")
-    return BatchResult(batch[:n], ok, failed)
+    return BatchResult(batch[:n], ok, failed, cancelled=cancelled)

@@ -42,19 +42,33 @@ class _SourceDatabase:
 
 class _Reader:
     """Original lane names are advisory; bounded reader owns actual admission."""
-    def __init__(self, reader, is_current=None): self.reader = reader; self.is_current=is_current
+    def __init__(self, reader, is_current=None):
+        self.reader = reader
+        self.is_current = is_current
+        self.stopped = False
     def __getattr__(self, name):
         target = getattr(self.reader, "search_recommendation_illusts" if name == "search_illusts" and hasattr(self.reader, "search_recommendation_illusts") else name)
         def checkpoint():
-            if self.is_current is not None and not self.is_current():
-                raise RuntimeError('discovery acquisition stopped')
+            if self.stopped or (self.is_current is not None and not self.is_current()):
+                self.stopped = True
+                raise discovery_engine.DiscoveryAcquisitionStopped('discovery acquisition stopped')
 
         def call(*args, **kwargs):
             from .request_policy import lane_scope, request_scope
             checkpoint()
             lane = kwargs.pop('lane', None)
-            with lane_scope(lane), request_scope(checkpoint=checkpoint):
-                return target(*args, **kwargs)
+            # The transport can translate a checkpoint error. Once stopped,
+            # this reader must hand off even if a new view has since attached.
+            try:
+                with lane_scope(lane), request_scope(checkpoint=checkpoint):
+                    result = target(*args, **kwargs)
+            except Exception as exc:
+                if self.stopped and not isinstance(exc, discovery_engine.DiscoveryAcquisitionStopped):
+                    raise discovery_engine.DiscoveryAcquisitionStopped('discovery acquisition stopped') from exc
+                raise
+            if self.stopped:
+                checkpoint()
+            return result
         return call
 
 class DiscoveryLearningService(LearningService):
@@ -382,7 +396,10 @@ class DiscoveryLearningService(LearningService):
         if is_current is not None and not is_current():
             return None
         reader = _Reader(self.reader, is_current)
-        reader.require_identity()
+        try:
+            reader.require_identity()
+        except discovery_engine.DiscoveryAcquisitionStopped:
+            return None
         following = self.following() if callable(self.following) else self.following
         saved = self.saved_ids() if callable(self.saved_ids) else self.saved_ids
         saved = frozenset(str(x) for x in saved) | self._seed_saved
@@ -411,6 +428,8 @@ class DiscoveryLearningService(LearningService):
                     (candidate['work_id'], json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
         for candidate in valid:
             if candidate['work_id'] not in self._candidates: self._accept_metadata(candidate)
+        if getattr(result, 'cancelled', False):
+            return None
         unique = {c['work_id']:c for c in pending+valid}.values()
         records = tuple(self._record_for(c) for c in unique)
         return DiscoveryBatch(tuple(self._artwork_for(c) for c in unique), records, {},
