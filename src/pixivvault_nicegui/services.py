@@ -3944,11 +3944,12 @@ class ApplicationServices:
         """Clear the owned cache and record only the confirmed outcome."""
         from .shared_events import emit_shared
         try:
-            self.shared_image_cache.clear()
+            count = self.shared_image_cache.clear()
         except Exception:
             emit_shared(self, '画像キャッシュを削除できませんでした。', level='error')
             raise
-        emit_shared(self, '画像キャッシュを削除しました。', level='success')
+        emit_shared(self, f'画像のキャッシュを削除しました ({count}件)', level='success')
+        return count
 
     def scheduler_favourite_authors(self, *, ledger=None, displayed_owner=None, include_owner=False):
         """Read all local stars for the currently verified account."""

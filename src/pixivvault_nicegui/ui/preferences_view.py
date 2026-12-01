@@ -688,8 +688,8 @@ class PreferencesView:
     def _clear_cache(self,epoch):
         if self.closed or not self.opened or epoch!=self._epoch or self.clear_cache is None:return
         try:
-            self.clear_cache()
-            self.status.set_text('画像キャッシュを削除しました。')
+            count = self.clear_cache()
+            self.status.set_text(f'キャッシュを削除しました ({count}件)' if count else 'キャッシュはありませんでした。')
         except Exception:
             self.status.set_text('画像キャッシュを削除できません。')
 

@@ -7,12 +7,58 @@ from pixivvault_nicegui.queue_log import QueueLog
 from pixivvault_nicegui.services import ApplicationServices
 
 
+@pytest.mark.asyncio
+async def test_owned_cache_clear_reports_disk_count_empty_and_regeneration(tmp_path):
+    from io import BytesIO
+
+    from PIL import Image
+    from pixivvault_nicegui.media import ImageBlob
+    from pixivvault_nicegui.preferences import PreferencesStore
+    from pixivvault_nicegui.shared_image_cache import DiskThumbnailCache, SharedImageCache
+    from pixivvault_nicegui.ui.preferences_view import PreferencesView
+
+    image = BytesIO()
+    Image.new('RGB', (2, 2)).save(image, format='PNG')
+    data = image.getvalue()
+    saved = tmp_path / 'saved.png'
+    saved.write_bytes(data)
+    disk = DiskThumbnailCache(tmp_path / 'thumbs', max_bytes=4096)
+    cache = SharedImageCache(max_bytes=4096, disk=disk)
+    owner = NS(shared_image_cache=cache, shared_log=QueueLog())
+    store = PreferencesStore(tmp_path / 'preferences.sqlite3')
+    client = Client(ui.page('/_s20_cache_count'))
+    try:
+        with client:
+            clear = lambda: ApplicationServices.clear_shared_image_cache(owner)
+            view = PreferencesView(store, clear_cache=clear)
+            view.open()
+            thumbnail = ImageBlob(data, 'image/png', 'thumbnail')
+            disk.put('synthetic-thumb', thumbnail)
+            view._clear_cache(view._epoch)
+            assert view.status.text == 'キャッシュを削除しました (1件)'
+            assert disk.get('synthetic-thumb') is None
+            assert saved.read_bytes() == data
+
+            view._clear_cache(view._epoch)
+            assert view.status.text == 'キャッシュはありませんでした。'
+            disk.put('synthetic-thumb', thumbnail)
+            assert disk.get('synthetic-thumb').data == data
+            view.close()
+    finally:
+        client.delete()
+        cache.close()
+        store.close()
+
+
 def test_owned_cache_clear_logs_confirmed_and_fixed_failure():
     log=QueueLog(); calls=[]
-    cache=NS(clear=lambda:calls.append('cleared'))
+    def clear():
+        calls.append('cleared')
+        return 1
+    cache=NS(clear=clear)
     owner=NS(shared_image_cache=cache,shared_log=log)
-    ApplicationServices.clear_shared_image_cache(owner)
-    assert calls==['cleared'] and log.snapshot()[-1].message=='画像キャッシュを削除しました。'
+    assert ApplicationServices.clear_shared_image_cache(owner) == 1
+    assert calls==['cleared'] and log.snapshot()[-1].message=='画像のキャッシュを削除しました (1件)'
     def fail():raise OSError('synthetic-private-path')
     cache.clear=fail
     with pytest.raises(OSError):ApplicationServices.clear_shared_image_cache(owner)
