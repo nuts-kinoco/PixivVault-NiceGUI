@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from threading import Event
 from contextlib import closing
 import json
@@ -50,8 +50,9 @@ def test_bookmark_mismatch_is_visible_in_progress_band():
 
 
 @pytest.mark.parametrize('export_account, marker_count', [('12', 1), ('77', 0), (None, 0)])
+@pytest.mark.parametrize('retire_before_marker', [False, True])
 def test_novel_bookmark_catalog_only_records_markers_for_its_verified_account(
-    tmp_path, export_account, marker_count,
+    tmp_path, monkeypatch, export_account, marker_count, retire_before_marker,
 ):
     from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
     from pixivvault_nicegui.services import ApplicationServices
@@ -73,9 +74,18 @@ def test_novel_bookmark_catalog_only_records_markers_for_its_verified_account(
         novel_fixture_source=PinnedNovelSource(reader, {}),
     )) as services:
         services.configure_save_exports(exports, export_account)
+        if retire_before_marker:
+            owner = services.save_exports
+            remember = owner.remember_bookmark
+
+            def retire(kind, work_id, author_id):
+                owner.close()
+                return remember(kind, work_id, author_id)
+
+            monkeypatch.setattr(owner, 'remember_bookmark', retire)
         assert services.novel_catalog(rest='hide') == (('920', '23', '生成した非公開ブックマーク'),)
         markers = tuple(exports.glob('*.bookmark.json'))
-        assert len(markers) == marker_count
+        assert len(markers) == (0 if retire_before_marker else marker_count)
         if markers:
             assert json.loads(markers[0].read_bytes())['account'] == '12'
         assert not services.save_exports.jobs.snapshot()

@@ -718,16 +718,18 @@ class SaveExports:
 
     def remember_bookmark(self,kind,wid,aid):
         import re
-        account=self.account
-        if account is None:return
-        if kind not in ('novel','ugoira') or any(re.fullmatch(r'[1-9][0-9]{0,19}',value) is None for value in (wid,aid)):
-            raise ValueError('invalid bookmark source')
-        identity=dict(media=kind,work_id=wid,author_id=aid,account=account)
-        path=self.root/(digest(identity)+'.bookmark.json')
         from .bookmark_projection import publish_bytes
-        def verify(node):
-            if _read_bounded(node,4096)!=packet(identity):raise ValueError('bookmark source changed')
-        with self.lock:publish_bytes(path,packet(identity),verify)
+        # An admitted marker finishes before close can retire this owner.
+        with self._account_lock, self.lock:
+            account=self.account
+            if account is None or self.stop.is_set() or getattr(self.s,'closing',False):return
+            if kind not in ('novel','ugoira') or any(re.fullmatch(r'[1-9][0-9]{0,19}',value) is None for value in (wid,aid)):
+                raise ValueError('invalid bookmark source')
+            identity=dict(media=kind,work_id=wid,author_id=aid,account=account)
+            path=self.root/(digest(identity)+'.bookmark.json')
+            def verify(node):
+                if _read_bounded(node,4096)!=packet(identity):raise ValueError('bookmark source changed')
+            publish_bytes(path,packet(identity),verify)
 
     def enqueue_media(self,kind,wid,fmt,expected_author_id=None,*,dependencies=...):
         from .bookmark_projection import snapshot
