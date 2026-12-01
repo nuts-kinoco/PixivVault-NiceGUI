@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from uuid import uuid4
 from .manual_toolbar import manual_toolbar
@@ -276,6 +277,7 @@ class LibraryView(ViewerController):
                     image_url=lambda work_id: self._image_provider.bookmark_url(work_id),
                     prefetch_images=self._prefetch_bookmark_thumbnails,
                     can_open=lambda work_id: self._image_provider.can_open(work_id),
+                    card_urls=self._card_urls,
                     cache_persistence_unconfirmed=lambda: not services.bookmark_persistence_confirmed(
                         self._bookmark_snapshot_token),
                     with_filter_toggle=True,
@@ -1175,6 +1177,10 @@ class LibraryView(ViewerController):
                              if author_id in self._managed_capacities else None),
                     menu_id='library-author-similar-context', menu=menu)
 
+    def _card_urls(self):
+        legacy = getattr(self.services, 'legacy_quarantine', None)
+        return getattr(legacy, 'card_urls', nullcontext)()
+
     async def _on_author_grid_event(self, event):
         await self._author_grid_event(event.args)
 
@@ -1269,14 +1275,15 @@ class LibraryView(ViewerController):
             return
         visible = self.state.visible_authors
         previous = self.author_cards
-        self.author_cards = {
-            author.author_id: (previous[author.author_id]
-                               if changed_author_ids is not None
-                               and author.author_id not in changed_author_ids
-                               and author.author_id in previous
-                               else self._make_author_card(author))
-            for author in visible
-        }
+        with self._card_urls():
+            self.author_cards = {
+                author.author_id: (previous[author.author_id]
+                                   if changed_author_ids is not None
+                                   and author.author_id not in changed_author_ids
+                                   and author.author_id in previous
+                                   else self._make_author_card(author))
+                for author in visible
+            }
         if self.author_grid.publish(list(self.author_cards.values()),
                                     action_fields=('representative_id', 'src', 'profile', 'menu'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
@@ -1463,10 +1470,11 @@ class LibraryView(ViewerController):
         if author is None:
             return
         cards = {}
-        for page in self.state.visible_pages:
-            previous = self.page_cards.get(page.key)
-            data = self._make_page_card(page)
-            cards[page.key] = previous if previous == data else data
+        with self._card_urls():
+            for page in self.state.visible_pages:
+                previous = self.page_cards.get(page.key)
+                data = self._make_page_card(page)
+                cards[page.key] = previous if previous == data else data
         self.page_cards = cards
         if self.page_grid.publish(list(self.page_cards.values()),
                                    action_fields=('src', 'disabled', 'external', 'similar', 'menu')):

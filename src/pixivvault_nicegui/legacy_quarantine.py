@@ -14,7 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-from threading import RLock
+from threading import RLock, local
 from uuid import uuid4
 from zipfile import ZipFile
 from PIL import Image
@@ -76,6 +76,7 @@ class LegacyQuarantine:
             raise ValueError('legacy and managed storage overlap')
         self.identity=_quarantine_identity(sha256(str(self.catalog.root).casefold().encode()).hexdigest())
         self._mutex=RLock();self._closed=False;self._rows={}
+        self._card_batch = local()
         self._physical=None
         self._recovery_page_bindings={}
         if owner is not None:
@@ -161,6 +162,26 @@ class LegacyQuarantine:
         if self._physical is not None:
             self._physical.restores.require_settled()
         return state
+
+    @contextmanager
+    def card_urls(self):
+        """Reuse one exclusion read while building a synchronous card list."""
+        if getattr(self._card_batch, 'snapshot', None) is not None:
+            yield
+            return
+        self._card_batch.snapshot = {}
+        try:
+            yield
+        finally:
+            del self._card_batch.snapshot
+
+    def _url_state(self):
+        batch = getattr(self._card_batch, 'snapshot', None)
+        if batch is None:
+            return self.state(verify_outputs=False)
+        if 'state' not in batch:
+            batch['state'] = self.state(verify_outputs=False)
+        return batch['state']
 
     def _ensure(self):
         self._check()
@@ -544,12 +565,13 @@ class LegacyQuarantineCatalog:
     def __init__(self,store,original,visible,mapping,state):
         self.store=store;self.leaf=ReadonlyLocalMediaCatalog(store.catalog.root,original)
         self.works={w.work_id:w for w in visible.works};self.source_pages=mapping;self.state=state
-    def _page(self,wid,page):
+    def _page(self,wid,page,*,for_url=False):
         if wid not in self.works or type(page) is not int or not 0<=page<len(self.source_pages[wid]):
             raise MediaMissing('legacy page excluded')
         original=self.source_pages[wid][page]
         # Old viewer pins may retain the old visible map after publication.
-        if f'{wid}:{original+1}' in self.store.state(verify_outputs=False)['exclusions']:
+        state = self.store._url_state() if for_url else self.store.state(verify_outputs=False)
+        if f'{wid}:{original+1}' in state['exclusions']:
             raise MediaMissing('legacy page excluded')
         self.store.require_available(wid,original)
         return original
@@ -558,7 +580,7 @@ class LegacyQuarantineCatalog:
     def check_novel_preview(self,wid,page_no):
         self._page(wid,page_no)
     def url(self,wid,page_no=0,variant='view'):
-        self._page(wid,page_no)
+        self._page(wid,page_no,for_url=True)
         if variant not in ('thumb','cover','view','original'):raise MediaMissing('invalid variant')
         return f'/media/{wid}/{page_no}/{variant}.png'
     def supports_original(self,wid):return wid in self.works and self.leaf.supports_original(wid)

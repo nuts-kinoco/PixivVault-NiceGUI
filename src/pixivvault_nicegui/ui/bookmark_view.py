@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import datetime
 import inspect
 import json
@@ -48,6 +49,7 @@ class BookmarkView:
                  image_url: Callable[[str], str] | None = None,
                  prefetch_images: Callable | None = None,
                  can_open: Callable[[str], bool] | None = None,
+                 card_urls: Callable = nullcontext,
                  cache_persistence_unconfirmed: Callable[[], bool] | None = None,
                  with_filter_toggle: bool = False, standalone: bool = False, on_size_change=None) -> None:
         self.state = state
@@ -59,6 +61,7 @@ class BookmarkView:
         self.image_url = image_url
         self.prefetch_images = prefetch_images
         self.can_open = can_open
+        self.card_urls = card_urls
         self.cache_persistence_unconfirmed = cache_persistence_unconfirmed
         self.with_filter_toggle = with_filter_toggle
         self.standalone = standalone
@@ -196,7 +199,8 @@ class BookmarkView:
         visible = matches[:self.state.shown_count]
         if self.prefetch_images is not None:
             self.prefetch_images((item.work_id for item in visible) if self.state.active else None)
-        self.cards = {item.work_id: self._make_card(item) for item in visible}
+        with self.card_urls():
+            self.cards = {item.work_id: self._make_card(item) for item in visible}
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
         active_changed = self.grid.set_active(self.state.active)
