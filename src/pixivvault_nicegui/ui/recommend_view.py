@@ -303,17 +303,35 @@ class RecommendView:
         revision=self.data['revision']
         accepted = await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason),
                                       is_current=is_current)
-        if accepted and self.data is not None and self.data['revision']!=revision and hidden:
-            self.undo=(kind,target,self.data['revision'])
+        if not accepted or self.data is None or self.data['revision'] == revision:
+            return
+        new_revision = self.data['revision']
+        if hidden:
+            self.undo=(kind,target,new_revision)
             self.undo_button.set_text('出さないを取り消す')
             self.undo_button.set_visibility(True)
             self.undo_button.set_enabled(True)
+        else:
+            self.notice.set_text('出さないを取り消しました。')
+            if self.undo is not None:
+                undo_kind, undo_target, undo_revision = self.undo
+                if (undo_kind, undo_target) == (kind, target):
+                    self._clear_undo()
+                elif undo_revision == revision:
+                    self.undo = undo_kind, undo_target, new_revision
+
+    def _clear_undo(self):
+        self.undo = None
+        self.undo_button.set_visibility(False)
+
     async def undo_hide(self):
         if self.undo is None or self.busy or self.closed or not self.active:return
         kind,target,revision=self.undo
         accepted=await self._change(lambda:self.controller.hide(kind,target,False,revision))
         if accepted and self.data is not None and self.data["revision"]!=revision:
-            self.undo=None;self.undo_button.set_visibility(False);self.undo_button.set_text('出さないを取り消す')
+            self._clear_undo()
+            if kind != 'superlike':
+                self.notice.set_text('元に戻しました。')
     async def collapse(self,kind):
         if self.data is None:return
         values=set(self.data['collapsed'])

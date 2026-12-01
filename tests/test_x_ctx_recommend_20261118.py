@@ -187,6 +187,67 @@ async def test_management_menu_and_lists_stay_available_when_all_recommendations
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(('kind', 'menu', 'shelf', 'work_id'), [
+    ('works', '出さない', 'certain', '12'),
+    ('authors', 'この作者を出さない', 'superlike', '11'),
+])
+async def test_management_restore_consumes_visible_undo(tmp_path, monkeypatch, kind, menu, shelf, work_id):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = make(tmp_path)
+    client = Client(ui.page('/_recommend_restore_undo'))
+    try:
+        with client:
+            view = await open_view(services)
+
+            def find(testid):
+                return next(node for node in client.elements.values()
+                            if node.props.get('data-testid') == testid)
+
+            await click(item(view, shelf, work_id, menu))
+            assert view.undo_button.visible
+            await click(find('recommend-management-open'))
+            await click(find(f'recommend-management-{kind}'))
+            restore = find('recommend-management-restore')
+            await asyncio.gather(click(restore), click(restore))
+            state = services.recommendations.snapshot()
+            assert state[f'hidden_{kind}'] == ()
+            assert view.notice.text == '出さないを取り消しました。'
+            assert not view.undo_button.visible
+            await view.undo_hide()
+            await view.refresh()
+            reloaded = services.recommendations.snapshot()
+            assert reloaded['revision'] == state['revision']
+            assert [work.work_id for group in reloaded['sections'][shelf]
+                    for work in group.works].count(work_id) == 1
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_management_restoring_another_row_keeps_last_hide_reversible(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = make(tmp_path)
+    client = Client(ui.page('/_recommend_restore_other_then_undo'))
+    try:
+        with client:
+            view = await open_view(services)
+            await click(item(view, 'certain', '12', '出さない'))
+            await click(item(view, 'superlike', '11', 'この作者を出さない'))
+            await view.hide('work', '12', False)
+            await asyncio.gather(view.undo_hide(), view.undo_hide())
+            state = services.recommendations.snapshot()
+            assert state['hidden_works'] == ()
+            assert state['hidden_authors'] == ()
+            assert not view.undo_button.visible
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_hide_with_reason_item_opens_reason_dialog_without_hiding(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
