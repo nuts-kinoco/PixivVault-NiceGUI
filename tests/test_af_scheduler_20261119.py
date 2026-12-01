@@ -182,3 +182,45 @@ def test_requested_stop_targets_only_the_current_automatic_dispatch(tmp_path):
     assert not worker.is_alive()
     assert runner.display_phase == 'stopped'
     assert not runner.request_dispatch_stop()
+
+
+def test_saving_unchanged_interval_keeps_due_after_sleep(tmp_path):
+    from datetime import datetime, timedelta
+
+    ledger = ManagedScheduler(tmp_path)
+    try:
+        before = ledger.snapshot()
+        resumed = datetime.fromisoformat(before.next_due_utc) + timedelta(hours=49)
+        saved = ledger.configure(interval_hours=before.interval_hours, startup_check=True,
+                                 expected_revision=before.revision, now=resumed, account_id=None)
+        assert saved.next_due_utc == before.next_due_utc
+        slot = ledger._claim_due(resumed)
+        assert datetime.fromisoformat(slot) == resumed
+        ledger._complete(slot, succeeded=True)
+        assert ledger._claim_due(resumed) is None
+    finally:
+        ledger.close()
+
+
+def test_graceful_stop_before_dispatch_does_not_leave_interrupted_claim(tmp_path):
+    from datetime import datetime
+
+    ledger = ManagedScheduler(tmp_path)
+    seen = []
+    try:
+        now = datetime.fromisoformat(ledger.snapshot().next_due_utc)
+        runner = ManagedScheduleRunner(ledger, lambda slot, _cancel: seen.append(slot), clock=lambda: now)
+        slot = runner._claim_reserved(now)
+        assert slot
+        runner.stop()
+        runner._dispatch_slot(slot)
+        assert seen == []
+    finally:
+        ledger.close()
+
+    reopened = ManagedScheduler(tmp_path)
+    try:
+        assert reopened.snapshot().last_status != 'interrupted'
+        assert reopened._claim_due(now) is not None
+    finally:
+        reopened.close()
