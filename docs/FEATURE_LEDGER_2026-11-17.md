@@ -170,7 +170,7 @@
 | ID | 元の操作・機能 | 元の場所 | 移植版の場所 | 状態 | 根拠 / 備考 |
 |---|---|---|---|---|---|
 | FL-I01 | 判定 4 種（見送る←/A/1、合わない↓/S/2、いいね→/D/3、SuperLike↑/W/4） | gui.py:6027-6063、discovery_tab.py:2585-2770 | ui/learning_view.py:26-28, 280-300（JS の `map`）、173 | 有 | キー対応表が一致。`SuperLike` の 4 つ目は JS 側（learning_view.py:287-291）で確認 |
-| FL-I02 | Ctrl+Z で直前の判定を取り消す、取り消すボタン（ツールチップ「直前の判定を取り消す Ctrl+Z」） | gui.py:6047-6050、discovery_tab.py:2510-2553 | learning_view.py:177-178, 236-250（`ctrlKey && z`） | 有 | FOLLOWUP D06 で決着済み |
+| FL-I02 | Ctrl+Z / Meta+Z で直前の判定を取り消す、取り消すボタン（ツールチップ「直前の判定を取り消す Ctrl+Z」） | gui.py:6047-6050、discovery_tab.py:2510-2553 | `ui/learning_view.py` の `_key_js`、`ui/global_shortcuts.js` | 有 | 2026-12-02 隔離再照合。台帳に無かった Meta+Z を元の `e.meta` 分岐に合わせた。学習欄内とヘッダーにフォーカスがあるときの配送を、入力欄・モーダル・ビューアのガードと併せてヘッドレスで確認（`test_parity_p8_global_shortcuts_20261128.py`）。 |
 | FL-I03 | Esc で概要の板を閉じる（他は判定に落とさない） | gui.py:6053-6059 | learning_view.py:280-292 | 有 | |
 | FL-I04 | 学習タブ以外ではキーを無視、入力欄・IME 中は無視 | gui.py:6038-6043 | learning_view.py:236-262（`isComposing`/`tag` 判定） | 有 | 要素単位の `keydown`（ページ全体フックではない） |
 | FL-I05 | 「合わない」後の理由 2 択チップ「何が合いませんでしたか？ 絵柄／ジャンル」（任意・無視すると「タグだけ下げる」） | discovery_tab.py:1701-1765 | `ui/learning_view.py:962,975`（`_show_judgment_toast`、`_pick_reason`）、`ui/learning_toast.py:88`（`show_reason`） | 有 | wt-lrn でコード・隔離試験を確認。絵柄／ジャンルのチップを6秒表示する。`tests/test_z_learning_reason_20261118.py`。実機受入未確認 |
