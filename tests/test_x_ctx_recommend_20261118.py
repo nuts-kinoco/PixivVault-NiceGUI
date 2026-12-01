@@ -208,9 +208,28 @@ async def test_management_restore_consumes_visible_undo(tmp_path, monkeypatch, k
             await click(find('recommend-management-open'))
             await click(find(f'recommend-management-{kind}'))
             restore = find('recommend-management-restore')
+            before = services.recommendations.snapshot()['revision']
+            restore_hidden = view.hide
+            first_done = asyncio.Event()
+            started = 0
+
+            async def deliver_restore(*args, **kwargs):
+                nonlocal started
+                started += 1
+                if started == 2:
+                    await first_done.wait()
+                    return await restore_hidden(*args, **kwargs)
+                try:
+                    return await restore_hidden(*args, **kwargs)
+                finally:
+                    first_done.set()
+
+            monkeypatch.setattr(view, 'hide', deliver_restore)
             await asyncio.gather(click(restore), click(restore))
             state = services.recommendations.snapshot()
+            assert started == 2
             assert state[f'hidden_{kind}'] == ()
+            assert state['revision'] == before + 1
             assert view.notice.text == '出さないを取り消しました。'
             assert not view.undo_button.visible
             await view.undo_hide()
@@ -240,6 +259,28 @@ async def test_management_restoring_another_row_keeps_last_hide_reversible(tmp_p
             state = services.recommendations.snapshot()
             assert state['hidden_works'] == ()
             assert state['hidden_authors'] == ()
+            assert not view.undo_button.visible
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_folding_a_shelf_keeps_last_hide_reversible(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = make(tmp_path)
+    client = Client(ui.page('/_recommend_fold_then_undo'))
+    try:
+        with client:
+            view = await open_view(services)
+            await click(item(view, 'certain', '12', '出さない'))
+            await view.collapse('certain')
+            assert view.undo_button.visible
+            await click(view.undo_button)
+            state = services.recommendations.snapshot()
+            assert state['hidden_works'] == ()
+            assert 'certain' in state['collapsed']
             assert not view.undo_button.visible
             view.close()
     finally:
