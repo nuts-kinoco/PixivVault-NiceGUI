@@ -590,7 +590,7 @@ def audit_port(page):
       const band = rect('[data-testid=unified-band]');
       const jobList = rect('[data-testid=queue-list]');
       const cards = [...document.querySelectorAll(
-        '.pv-bookmarks .pv-card-title, [data-testid=recommend-view] .pv-card-title'
+        '.pv-bookmarks .pv-grid .pv-card-title, [data-testid=recommend-view] .pv-card-meta > .pv-card-title'
       )].filter(el => el.getClientRects().length);
       return {
         failure_categories_below_search: search?.height && category?.height ? search.bottom <= category.top : null,

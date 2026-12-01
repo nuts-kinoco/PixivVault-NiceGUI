@@ -72,6 +72,22 @@ def test_nav_sample_uses_the_fill_and_skips_an_obscured_tab(design_page, tmp_pat
     assert 'selected tab background' in design.mechanics({'port': obscured}, 'dark', 'metadata')
 
 
+def test_recommendation_card_rows_exclude_the_shelf_heading(design_page):
+    from tools.p5_design_evidence import audit_port
+
+    design_page.evaluate("""() => document.body.innerHTML = `
+        <section data-testid="recommend-view">
+          <div class="pv-recommend-shelf pv-grid">
+            <div class="pv-card-title">棚の見出し</div>
+            <div class="pv-card-meta"><div class="pv-card-title">作品名</div></div>
+          </div>
+        </section>`""")
+    assert audit_port(design_page)['display_contract']['single_line_cards'] is True
+    design_page.locator('.pv-card-meta .pv-card-title').evaluate(
+        "(el) => { el.style.whiteSpace = 'normal'; el.style.webkitLineClamp = '2'; }")
+    assert audit_port(design_page)['display_contract']['single_line_cards'] is False
+
+
 def test_default_tour_excludes_download_and_keeps_explicit_replay():
     assert 'download' not in selected_screens(None, include_download=False)
     assert set(selected_screens(None, include_download=True)) == set(SCREENS)
