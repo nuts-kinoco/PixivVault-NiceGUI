@@ -204,6 +204,37 @@ def test_shelf_pin_refuses_speculation_after_library_publish(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_library_author_card_opens_the_same_shelf_offline(tmp_path):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    fixture, catalog, cache = _fixture_shelf(tmp_path)
+    services = ApplicationServices(0)
+    services.library = fixture.library_snapshot()
+    services.images.publish(catalog, None)
+    client = Client(ui.page('/_offline_library_author_card'))
+    try:
+        with client:
+            library = LibraryView(services)
+            author = library.author_cards['92']
+            assert next(item for item in author['menu'] if item['key'] == 'author')['enabled']
+            await library._author_grid_event({
+                'work_id': '92', 'action': 'author', 'epoch': library.author_grid.render_epoch,
+            })
+            hub = library._author_browser
+            assert hub.visible and hub.saved_tab.props['aria-pressed'] == 'true'
+            assert tuple(hub.saved_gallery.cards) == ('101',)
+            library.close()
+    finally:
+        client.delete()
+        services.close()
+        fixture.preferences.close()
+        fixture.images.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
 async def test_unified_author_hub_reads_public_only_on_explicit_tab(tmp_path):
     from nicegui import Client, ui
     from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView

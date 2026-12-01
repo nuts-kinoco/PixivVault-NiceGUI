@@ -19,7 +19,7 @@ from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRe
 from ..library_state import LibraryState
 from ..services import ApplicationServices
 from ..state import GalleryState
-from ..viewer_metadata import pixiv_url
+from ..viewer_metadata import author_browse_available, pixiv_url
 from .bookmark_view import BookmarkView, add_library_card_titles
 from .card_grid import CardGrid, MoreCell
 from .card_size_control import size_buttons, update_size_buttons
@@ -1153,11 +1153,20 @@ class LibraryView(ViewerController):
                 if self.db_refresh_button is not None and not self.closed:
                     self.db_refresh_button.enable()
 
+    def _can_open_author_shelf(self, author: AuthorSummary) -> bool:
+        pin = self._image_provider
+        if isinstance(pin, _SearchImages):
+            pin = pin.local
+        can_open = getattr(pin, 'shelf_can_open', None)
+        return bool(callable(can_open) and any(can_open(work.work_id) for work in author.works))
+
     def _make_author_card(self, author: AuthorSummary) -> dict:
         author_id = author.author_id
         representative = author.representative.work_id
         menu = [
-            dict(key='author', label='作者ページを開く', enabled=self._viewer_reader() is not None,
+            dict(key='author', label='作者ページを開く',
+                 enabled=(author_browse_available(self.services, self._viewer_reader(), author_id)
+                          or self._can_open_author_shelf(author)),
                  testid='library-author-open-remote'),
             dict(key='saved', label='保存先を開く', icon='folder_open',
                  enabled=getattr(self.services.desktop, 'launcher', None) is not None,
@@ -1262,7 +1271,10 @@ class LibraryView(ViewerController):
         author=next((a for a in self.state.visible_authors if a.author_id==author_id),None)
         if author is None:return
         if menu is not None:menu.close()
-        await self._open_author_art(author.representative.artwork)
+        public = author_browse_available(self.services, self._viewer_reader(), author_id)
+        if public or self._can_open_author_shelf(author):
+            artwork = replace(author.representative.artwork, author_id=author_id, author=author.name)
+            await self._open_author_art(artwork, saved_first=not public)
 
     def render_authors(self, *, changed_author_ids=None) -> None:
         if self.navigation_view == 'bookmarks':
@@ -1736,7 +1748,6 @@ class LibraryView(ViewerController):
             }})()""")
 
     async def open_author_hub(self):
-        from dataclasses import replace
         if (not self.active or self.closed or self.subview != 'downloaded'
                 or self.state.selected_author_id is None):
             return
