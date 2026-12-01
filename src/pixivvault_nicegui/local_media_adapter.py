@@ -199,9 +199,10 @@ class ReadonlyLocalMediaCatalog:
                     wrapper = name.startswith("☆ブックマーク(")
                     is_zip = name.lower().endswith(".zip")
                     match = _STORE_AUTHOR_ID.search(name[:-4] if is_zip else name)
-                    if depth == 2 and not wrapper and match is None:
-                        continue
                     try:
+                        if not wrapper and match is None and (
+                                depth == 2 or not entry.is_dir(follow_symlinks=False)):
+                            continue
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue

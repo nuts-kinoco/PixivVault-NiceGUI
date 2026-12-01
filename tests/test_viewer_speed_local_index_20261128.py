@@ -73,6 +73,9 @@ def test_storage_discovery_skips_stat_for_unrelated_root_names(tmp_path, monkeyp
         def __init__(self, entry):
             self.name, self.path, self._entry = entry.name, entry.path, entry
 
+        def is_dir(self, **kwargs):
+            return self._entry.is_dir(**kwargs)
+
         def stat(self, **kwargs):
             called.append(self.name)
             return self._entry.stat(**kwargs)
