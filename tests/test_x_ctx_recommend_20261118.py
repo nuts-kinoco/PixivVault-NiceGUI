@@ -3,13 +3,14 @@
 既存のインラインボタン・data-testid は残したまま、無かった 4 項目を足したことを確かめる。通信なし。
 """
 import asyncio
+import sqlite3
 from types import SimpleNamespace as NS
 
 import pytest
 from nicegui import Client, background_tasks, core, ui
 
 from pixivvault_nicegui.recommendation_state import (
-    RecommendationController, RecommendationGroup, RecommendationPreferences,
+    FrozenRecommendationSource, RecommendationController, RecommendationGroup, RecommendationPreferences,
     RecommendationSnapshot, RecommendationWork)
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.recommend_view import RecommendView
@@ -18,6 +19,25 @@ from test_x_ctx_ranking_20261118 import FakeActions, click, label_of
 FULL = ['ブックマークする', '好み（保存する）', '取り下げる', '出さない', '出さない（理由をつける）',
         'ダウンロードキューへ積む', 'この作者をもっと見る', 'この作者を出さない', 'このタグで検索',
         '作者の作品一覧へ飛ぶ', 'pixivでフォローする', 'pixivで作品ページを開く']
+
+
+def test_frozen_hidden_lists_keep_legacy_titles_with_id_fallback(tmp_path):
+    path = tmp_path / 'frozen.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.executescript('''
+            CREATE TABLE discovery_hidden_works(work_id TEXT, title TEXT);
+            INSERT INTO discovery_hidden_works VALUES('12', '保存された題名'), ('13', NULL);
+            CREATE TABLE discovery_hidden_authors(author_id TEXT, display_name TEXT);
+            INSERT INTO discovery_hidden_authors VALUES('91', '保存された作者名');
+        ''')
+    db.close()
+    before = path.read_bytes()
+    controller = RecommendationController(FrozenRecommendationSource(path))
+    data = controller.refresh()
+    assert data['hidden_work_titles'] == {'12': '保存された題名'}
+    assert data['hidden_author_names'] == {'91': '保存された作者名'}
+    assert data['hidden_works'] == ('12', '13')
+    assert path.read_bytes() == before
 
 
 def make(tmp_path, writable=True):
@@ -112,7 +132,7 @@ async def test_hide_items_write_the_shared_hidden_data(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_combined_hidden_list_stays_available_when_all_recommendations_are_hidden(tmp_path, monkeypatch):
+async def test_management_menu_and_lists_stay_available_when_all_recommendations_are_hidden(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services = make(tmp_path)
     client = Client(ui.page('/_x_ctx_rec_restore_all'))
@@ -120,30 +140,44 @@ async def test_combined_hidden_list_stays_available_when_all_recommendations_are
         with client:
             view = await open_view(services)
 
-            def panel():
-                expansion = next((node for node in view.body.descendants()
-                                  if isinstance(node, ui.expansion)
-                                  and node.props.get('label') == '出さない一覧'), None)
-                assert expansion is not None
-                return expansion
+            def find(testid):
+                return next(node for node in client.elements.values()
+                            if node.props.get('data-testid') == testid)
 
-            def empty():
-                return any(isinstance(node, ui.label) and node.text == '出さない登録された作品・作者はありません。'
-                           for node in panel().descendants())
+            def label_in_panel(text):
+                return any(isinstance(node, ui.label) and node.text == text
+                           for node in find('recommend-management-dialog').descendants())
 
-            def restore_buttons():
-                return [node for node in panel().descendants()
-                        if isinstance(node, ui.button) and node.text == '元に戻す']
+            async def open_list(kind):
+                await click(find('recommend-management-open'))
+                assert find('recommend-management-menu').value
+                await click(find(f'recommend-management-{kind}'))
+                assert find('recommend-management-dialog').value
 
-            assert empty()
+            await open_list('works')
+            assert label_in_panel('出さない登録された作品はありません。')
+            await click(find('recommend-management-close'))
             await click(item(view, 'certain', '12', '出さない'))
             await click(item(view, 'superlike', '11', 'この作者を出さない'))
-            assert not empty()
-            assert len(restore_buttons()) == 2
-            for key in ('hidden_works', 'hidden_authors'):
-                await click(restore_buttons()[0])
+            assert find('recommend-management-badge').text == '2'
+            for kind, key, label, empty in (
+                ('works', 'hidden_works', '確実作品', '出さない登録された作品はありません。'),
+                ('authors', 'hidden_authors', '作者', '出さない登録された作者はいません。'),
+            ):
+                await open_list(kind)
+                assert label_in_panel(label)
+                assert find('recommend-management-restore').enabled
+                await click(find('recommend-management-restore'))
                 assert not services.recommendations.snapshot()[key]
-            assert empty()
+                assert label_in_panel(empty)
+                await click(find('recommend-management-close'))
+            assert not find('recommend-management-badge').visible
+            await click(item(view, 'certain', '12', 'この作者をもっと見る'))
+            await open_list('boosted')
+            assert label_in_panel('別作者')
+            await click(find('recommend-management-restore'))
+            assert not services.recommendations.snapshot()['boosted']
+            assert label_in_panel('もっと見る登録中の作者はいません。')
             assert item(view, 'certain', '12', '出さない')
             assert item(view, 'superlike', '11', 'この作者を出さない')
             view.close()

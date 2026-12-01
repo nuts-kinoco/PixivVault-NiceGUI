@@ -102,7 +102,15 @@ class RecommendationAcquisition:
             # Preserve old carryover without a registry table; apply explicit removals.
             sections['boosted']=tuple(g for g in sections['boosted']
                 if g.key not in env['boosts'] or env['boosts'][g.key]['enabled'])
+        work_titles = {key: name for key, name in source.hidden_work_titles if key in hidden and name}
+        author_names = {key: name for key, name in source.hidden_author_names if key in authors and name}
         for kind,groups in sections.items():
+            for group in groups:
+                for work in group.works:
+                    if work.work_id in hidden and work.title:
+                        work_titles.setdefault(work.work_id, work.title)
+                    if work.author_id in authors and work.author_name:
+                        author_names.setdefault(work.author_id, work.author_name)
             sections[kind]=tuple(RecommendationGroup(g.key,g.title,
                 tuple(w for w in g.works if w.work_id not in hidden and w.author_id not in authors),
                 g.page,g.total,g.exhausted) for g in groups)
@@ -121,6 +129,7 @@ class RecommendationAcquisition:
             unavailable.discard('trend_added')
         acquisition_connected = self.source is not None
         state.update(sections=sections,unavailable=tuple(sorted(unavailable)),
+            hidden_work_titles=work_titles,hidden_author_names=author_names,
             trends=trends,added_tags=tuple(env['added']),boosted=tuple(registry.items()),
             errors=dict(self.errors),acquisition_connected=acquisition_connected,
             can_acquire=acquisition_connected and state['writable'])

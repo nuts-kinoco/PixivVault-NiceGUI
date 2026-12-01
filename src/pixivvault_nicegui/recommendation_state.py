@@ -110,6 +110,8 @@ class RecommendationSnapshot:
     added_tags:tuple[tuple[str,str],...]=()
     search_mode:str='all'
     certain_group_collapsed:frozenset[str]=frozenset()
+    hidden_work_titles:tuple[tuple[str,str],...]=()
+    hidden_author_names:tuple[tuple[str,str],...]=()
 
 
 def _rows(conn,sql):
@@ -119,6 +121,15 @@ def _rows(conn,sql):
         if len(result)>=MAX_RECORDS or size>MAX_TOTAL_UTF8_BYTES:raise RecommendationError()
         result.append(row)
     return result
+
+def _hidden_rows(conn, tables, table, id_column, name_column):
+    if table not in tables:
+        return ()
+    columns = {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}
+    name = name_column if name_column in columns else 'NULL'
+    return tuple((identifier(key), text(label)) for key, label in
+                 _rows(conn, f'SELECT {id_column},{name} FROM {table}'))
+
 
 class FrozenRecommendationSource:
     """Explicit standalone legacy DB copy; no schema creation, migration, or GET."""
@@ -164,8 +175,8 @@ class FrozenRecommendationSource:
                     title=text(group.get('display') if kind=='certain' else group.get('display_name'))
                     groups.append(RecommendationGroup(key,title,tuple(works),int(group.get('page',1)),int(group.get('total',len(works))),bool(group.get('exhausted',False))))
                 sections.append((kind,tuple(groups)))
-            hidden_work=(frozenset(identifier(r[0]) for r in _rows(conn,'SELECT work_id FROM discovery_hidden_works')) if 'discovery_hidden_works' in tables else frozenset())
-            hidden_author=(frozenset(identifier(r[0]) for r in _rows(conn,'SELECT author_id FROM discovery_hidden_authors')) if 'discovery_hidden_authors' in tables else frozenset())
+            hidden_works = _hidden_rows(conn, tables, 'discovery_hidden_works', 'work_id', 'title')
+            hidden_authors = _hidden_rows(conn, tables, 'discovery_hidden_authors', 'author_id', 'display_name')
             settings=dict(_rows(conn,"SELECT key,value FROM settings WHERE key IN ('recommend_section_order','recommend_section_collapsed','recommend_certain_group_collapsed','recommend_trend_added_tags','discovery_search_mode')")) if 'settings' in tables else {}
             order=ORDER;collapsed=frozenset()
             try:
@@ -183,7 +194,9 @@ class FrozenRecommendationSource:
             mode=settings.get('discovery_search_mode','all')
             if mode not in ('all','safe','r18'):mode='all'
             group_collapsed=_collapsed_groups(settings.get('recommend_certain_group_collapsed','[]'))
-            result=RecommendationSnapshot(tuple(sections),hidden_work,hidden_author,order,collapsed,tuple(unavailable),boosted,judged,added,mode,group_collapsed)
+            result=RecommendationSnapshot(tuple(sections), frozenset(key for key, _ in hidden_works),
+                frozenset(key for key, _ in hidden_authors), order, collapsed, tuple(unavailable),
+                boosted, judged, added, mode, group_collapsed, hidden_works, hidden_authors)
         finally:conn.close()
         if immutable_copy_signature(self.path)!=self.signature:raise RecommendationError()
         return result
@@ -325,8 +338,7 @@ class RecommendationController:
             order=tuple(json.loads(settings['recommend_section_order'])) if 'recommend_section_order' in settings else source.order
             collapsed=frozenset(json.loads(settings['recommend_section_collapsed'])) if 'recommend_section_collapsed' in settings else source.collapsed
             group_collapsed=_collapsed_groups(settings['recommend_certain_group_collapsed']) if 'recommend_certain_group_collapsed' in settings else source.certain_group_collapsed
-            groups={kind:tuple(RecommendationGroup(g.key,g.title,tuple(w for w in g.works if w.work_id not in works and w.author_id not in authors),g.page,g.total,g.exhausted) for g in rows) for kind,rows in source.sections}
-            state=dict(revision=revision,sections=groups,order=order,collapsed=collapsed,certain_group_collapsed=group_collapsed,hidden_works=tuple(sorted(works)),hidden_authors=tuple(sorted(authors)),unavailable=source.unavailable,writable=self.preferences is not None)
+            state=dict(revision=revision,sections=dict(source.sections),order=order,collapsed=collapsed,certain_group_collapsed=group_collapsed,hidden_works=tuple(sorted(works)),hidden_authors=tuple(sorted(authors)),unavailable=source.unavailable,writable=self.preferences is not None)
             state=self.acquisition.decorate(state,source,settings)
             # Shelf-only withdrawal is independent of both learning verdicts and
             # global work/author hiding, including cached acquired shelves.
@@ -410,4 +422,5 @@ class CombinedRecommendationSource:
         sections['superlike']=(RecommendationGroup('superlike',LABELS['superlike'],tuple(works)),)
         return RecommendationSnapshot(tuple(sections.items()),old.hidden_works,old.hidden_authors,
             old.order,old.collapsed,tuple(k for k in old.unavailable if k!='superlike'),
-            old.boosted,old.judged|new.judged,old.added_tags,new.search_mode,old.certain_group_collapsed)
+            old.boosted,old.judged|new.judged,old.added_tags,new.search_mode,old.certain_group_collapsed,
+            old.hidden_work_titles,old.hidden_author_names)

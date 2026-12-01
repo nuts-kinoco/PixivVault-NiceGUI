@@ -413,7 +413,30 @@ def check_settings_save(page):
     interval.click()
     page.get_by_role('option', name='0.6', exact=True).click()
     expect(interval).to_have_attribute('data-value', '0.6')
-    return {'saved_on_close_and_reopened': True}
+    clear = dialog.get_by_test_id('preferences-clear-cache')
+    clear.click()
+    expect(dialog.get_by_test_id('preferences-status')).to_have_text('キャッシュはありませんでした。')
+    return {'saved_on_close_and_reopened': True, 'cache_empty_result': True}
+
+
+def check_recommend_management(page):
+    from playwright.sync_api import expect
+
+    opener = page.get_by_test_id('recommend-management-open')
+    dialog = page.get_by_test_id('recommend-management-dialog')
+    for key, title, empty in (
+        ('works', '出さない一覧', '出さない登録された作品はありません。'),
+        ('boosted', 'もっと見る作者', 'もっと見る登録中の作者はいません。'),
+        ('authors', '出さない作者一覧', '出さない登録された作者はいません。'),
+    ):
+        opener.click()
+        page.get_by_test_id(f'recommend-management-{key}').click()
+        expect(dialog.get_by_role('heading', name=title, exact=True)).to_be_visible()
+        expect(dialog.get_by_text(empty, exact=True)).to_be_visible()
+        dialog.get_by_test_id('recommend-management-close').click()
+        expect(dialog).to_be_hidden()
+        expect(opener).to_be_focused()
+    return {'management_lists_opened_and_closed': True}
 
 
 def check_library_pan(page):
@@ -644,6 +667,8 @@ def run_matrix(pw, url, out: Path, expectations, screens, wait_ms, get_net, star
                                 operation = check_settings_save(page)
                             elif name == "library":
                                 operation = check_library_pan(page)
+                            elif name == "recommend":
+                                operation = check_recommend_management(page)
                             elif name == "personal":
                                 operation = check_personal_tag_commit(page)
                                 filter_snapshot, filter_operations = open_personal_filters(page)
