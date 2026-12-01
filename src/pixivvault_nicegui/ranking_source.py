@@ -389,11 +389,19 @@ class RankingSource:
         if (paging.get('with_page_session') and next_offset is not None and session is None
                 or paging.get('page_session') is not None and session is not paging['page_session']):
             raise VaultError('paging-account-unavailable')
+        listed = {item.record.work_id for item in previous.items} if previous is not None else set()
         rows = []
         for rank, raw in enumerate(packet['illusts'], offset+1):
             item = borrowed_illustration(raw)
-            if (item is None or item.record.illustration_type != 0
-                    and not (item.unavailable and item.record.illustration_type is None)):
+            if item is None:
+                continue
+            # Revocation of an already displayed record still applies when
+            # the redacted row omits fields required by the current filter.
+            if item.unavailable and item.record.work_id in listed:
+                rows.append(replace(item, rank=rank))
+                continue
+            if item.record.illustration_type != 0 and not (
+                    item.unavailable and item.record.illustration_type is None):
                 continue
             restriction = item.record.x_restrict
             if restriction is not None and bool(restriction) != query.r18:

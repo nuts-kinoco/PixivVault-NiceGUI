@@ -109,6 +109,46 @@ def test_later_ranking_mask_replaces_visible_card_in_its_original_position():
     assert [item.rank for item in merged.items] == [1, 2]
 
 
+def test_ranking_continuation_masks_previously_visible_work_with_ai_filter():
+    from pixivvault_nicegui.ranking_source import merge_pages
+
+    class Premium(ConfiguredPremium):
+        supports_page_sessions = True
+        session = object()
+
+        def ranking(self, **kwargs):
+            self.calls.append(kwargs)
+            if kwargs["offset"]:
+                assert kwargs["page_session"] is self.session
+                return {
+                    "illusts": [
+                        {"id": 12, "is_masked": True},
+                        {"id": 14, "is_masked": True},
+                        dict(row(15), illust_ai_type=None),
+                    ],
+                    "_borrow_session": self.session,
+                }
+            return {
+                "illusts": [row(), row(13)],
+                "next_url": "https://app-api.pixiv.net/v1/illust/ranking?mode=day&offset=2",
+                "_borrow_session": self.session,
+            }
+
+    own, vault = OwnReader(), Premium()
+    source = RankingSource(own, vault)
+    query = RankingQuery(exclude_ai=True)
+    first = source.fetch(query)
+    assert first.items[0].record.thumbnail
+    continuation = source.fetch(query, 2, previous=first)
+    merged = merge_pages(first, continuation)
+    assert [(item.record.work_id, item.rank, item.unavailable) for item in merged.items] == [
+        ("12", 1, True), ("13", 2, False),
+    ]
+    assert not merged.items[0].record.thumbnail
+    assert merged.items[0].record.title != first.items[0].record.title
+    assert len(vault.calls) == 2 and not own.calls
+
+
 @pytest.mark.asyncio
 async def test_later_author_mask_replaces_already_visible_card_and_closes_old_pin():
     class Premium(AuthorPremium):
