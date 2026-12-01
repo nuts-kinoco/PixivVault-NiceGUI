@@ -352,6 +352,27 @@ async def test_viewer_reopens_from_unchanged_card_after_view_history_refresh(lib
 
 
 @pytest.mark.asyncio
+async def test_non_history_reload_retires_page_actions_when_also_waiting_for_history(library):
+    from dataclasses import replace
+
+    view, services, _ = library
+    view.open_author('demo-author-01')
+    card = view.page_cards['demo-0060', 2]
+    packet = dict(work_id=card['work_id'], action='open', epoch=view.page_grid.render_epoch)
+    await view._page_grid_event(packet)
+    view._image_loaded(event_for(view))
+    services.library = replace(services.library, works=tuple(
+        replace(work, view_count=work.view_count + 1) if work.work_id == 'demo-0060' else work
+        for work in services.library.works))
+    view.refresh_view_history()
+    view.reload(preserve=True, after_viewer=True)
+    view.close_viewer()
+    assert view.state.selected_author_id == 'demo-author-01'
+    await view._page_grid_event(packet)
+    assert not view._viewer_state.viewer_open
+
+
+@pytest.mark.asyncio
 async def test_old_more_button_cannot_expand_another_detail(library):
     view, _, _ = library
     view.open_author("demo-author-01")

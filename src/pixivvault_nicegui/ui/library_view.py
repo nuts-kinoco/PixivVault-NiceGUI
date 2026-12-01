@@ -81,6 +81,7 @@ class LibraryView(ViewerController):
         self.pixiv_loading = False
         self._pixiv_epoch = 0
         self._reload_after_viewer = False
+        self._history_only_after_viewer = False
         self._viewer_focus_page = None
         self._remote_retired = False
         self._pixiv_records = ()
@@ -839,7 +840,7 @@ class LibraryView(ViewerController):
             if self._remote_retired:
                 self.set_search_scope('library')
             elif self._reload_after_viewer:
-                self.reload(preserve=True)
+                self.reload(preserve=True, history_only=self._history_only_after_viewer)
         if returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
 
@@ -1015,10 +1016,12 @@ class LibraryView(ViewerController):
                 if self.search_scope == 'pixiv' else ())
 
     def reload(self, *, preserve: bool = False, after_viewer: bool = False,
-               refresh_bookmark_view: bool = True) -> None:
+               refresh_bookmark_view: bool = True, history_only: bool = False) -> None:
         if self.closed or not self.active:
             return
         if after_viewer and self._viewer_state.viewer_open:
+            self._history_only_after_viewer = history_only and (
+                not self._reload_after_viewer or self._history_only_after_viewer)
             self._reload_after_viewer = True
             return
         if preserve and self._rendered_source is not None and not self.load_error:
@@ -1032,12 +1035,14 @@ class LibraryView(ViewerController):
                 source = None  # Let the normal reload path report the read failure.
             if source == self._rendered_source:
                 self._reload_after_viewer = False
+                self._history_only_after_viewer = False
                 self.refresh_error = False
                 self.error_row.set_visibility(False)
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
                 return
         self._reload_after_viewer = False
+        self._history_only_after_viewer = False
         if self.similarity is not None:self.similarity.invalidate()
         self.filter_panel.invalidate()
         self._invalidate_capacity(clear_values=True)
@@ -1109,7 +1114,7 @@ class LibraryView(ViewerController):
         self._rendered_source = self._reload_source(base_snapshot, local.token)
         # A history refresh can update counts while leaving every page action
         # unchanged. Let CardGrid compare the new cards before retiring clicks.
-        if (not preserve or saved_author is None or state.selected_author_id != saved_author
+        if (not history_only or not preserve or saved_author is None or state.selected_author_id != saved_author
                 or previous.token != local.token):
             self._clear_pages()
         previous.close()
@@ -1789,7 +1794,7 @@ class LibraryView(ViewerController):
 
     def refresh_view_history(self):
         if self.active and not self.closed and self.subview == 'downloaded':
-            self.reload(preserve=True, after_viewer=True)
+            self.reload(preserve=True, after_viewer=True, history_only=True)
 
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
@@ -1810,7 +1815,7 @@ class LibraryView(ViewerController):
         if active:
             self.refresh_search_scope()
             if self._reload_after_viewer:
-                self.reload(preserve=True, after_viewer=True)
+                self.reload(preserve=True, after_viewer=True, history_only=self._history_only_after_viewer)
         self._zip_export_epoch = uuid4().hex
         self.root.props['data-zip-export-epoch'] = self._zip_export_epoch
         self.zip_export_status.set_text('')
