@@ -178,6 +178,15 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
             profile_revision = snapshot.revision
         except Exception:
             parser.error('起動設定を読み込めません。設定フォルダーと保存先を確認してください。')
+    elif args.library_readonly_db is not None and args.library_image_root is None:
+        import sqlite3
+
+        from .library_repository import legacy_library_image_root
+
+        try:
+            args.library_image_root = legacy_library_image_root(args.library_readonly_db)
+        except (OSError, ValueError, sqlite3.Error):
+            parser.error('旧DBの保存先を確認できません。--library-image-root で明示してください。')
     args.similarity_provider = args.similarity_provider or 'auto'
     args.similarity_auto = bool(args.similarity_auto)
     from .similarity_configuration import validate_similarity_configuration
