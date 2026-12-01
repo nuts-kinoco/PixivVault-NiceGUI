@@ -64,7 +64,8 @@ def install_bookmark_fixture(base, fake):
     fixture = RankingFixture(base / 'library')
     records = tuple(RemoteBookmark(str(row['illust_id']), 'illustration', 'show', row['title'],
                                    str(row['user_id']), row['user_name'], ('bench',), row['url'],
-                                   '2026-10-22', row['illust_page_count'], 0, 0) for row in fixture.rows)
+                                   '2026-10-23' if row['illust_id'] == 100000 else '2026-10-22',
+                                   row['illust_page_count'], 0, 0) for row in fixture.rows)
     fake._verified_identity = fixture.require_identity()
     learning_images = {thumbnail(path.name): path for path in (base / 'learning').glob('*.png')}
     def read_image(url):

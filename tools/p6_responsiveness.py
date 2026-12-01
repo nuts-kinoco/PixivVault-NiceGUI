@@ -155,6 +155,7 @@ def serve_nice(base, offline=False, managed_fixture=False, personal_fixture=Fals
         from pixivvault_nicegui.ui.library_view import LibraryView
         from pixivvault_nicegui.ui.viewer_controller import ViewerController
         from pixivvault_nicegui.ui.artwork_viewer import ArtworkViewer
+        from pixivvault_nicegui.ui.viewer_backup_view import ViewerBackupView
 
         def instrument(owner, name):
             original = getattr(owner, name)
@@ -167,6 +168,23 @@ def serve_nice(base, offline=False, managed_fixture=False, personal_fixture=Fals
                     segments.setdefault(f'{owner.__name__}.{name}', []).append(
                         (time.perf_counter_ns() - start) / 1_000_000)
             setattr(owner, name, timed)
+
+        def instrument_async(owner, name):
+            original = getattr(owner, name)
+
+            @wraps(original)
+            async def timed(*args, **kwargs):
+                start = time.perf_counter_ns()
+                try:
+                    return await original(*args, **kwargs)
+                finally:
+                    segments.setdefault(f'{owner.__name__}.{name}', []).append(
+                        (time.perf_counter_ns() - start) / 1_000_000)
+
+            setattr(owner, name, timed)
+
+        instrument_async(ViewerBackupView, 'refresh')
+        instrument_async(services.ApplicationServices, 'recent_legacy_backup_authors')
         for owner, methods in ((LearningView, ('judge', '_start_save', 'refresh', 'request_image')),
                                (learning_service.LearningService, ('_record',)),
                                (LibraryView, ('reload', 'search', 'render_authors', '_make_author_card',
@@ -551,13 +569,13 @@ def measure(page, base, name, repetitions, cases, offline=False):
 
         if 'viewer_open' in cases:
             for _ in range(repetitions):
-                elapsed('viewer_open', lambda: click(card), ready_first)
+                elapsed('viewer_open', card.click, ready_first)
                 page.keyboard.press('Escape')
                 card.wait_for(state='visible')
                 first_counter.wait_for(state='hidden')
         if not {'viewer_next', 'viewer_burst'}.intersection(cases):
             return
-        click(card)
+        card.click()
         ready_first()
         def armed():
             if not original:
@@ -582,7 +600,7 @@ def measure(page, base, name, repetitions, cases, offline=False):
             from tools.d6_primary import measure_viewer_burst
             try:
                 measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed,
-                                     lambda: click(card), ready_first)
+                                     card.click, ready_first)
             except Exception as exc:
                 failures['viewer_burst'] = f'{type(exc).__name__}: {exc}'
 
