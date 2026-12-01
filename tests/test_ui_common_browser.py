@@ -314,8 +314,9 @@ def test_nonmodal_notice_has_a_safe_fallback(zoom_page, mode):
     expect(page.get_by_test_id('notice-fallback')).to_be_focused()
 
 
-@pytest.mark.parametrize('zoom_page', (100, 200), indirect=True)
-def test_automation_metadata_actions_are_reachable(zoom_page):
+@pytest.mark.parametrize(('zoom_page', 'hold_ms'), [(100, 0), (200, 0), (200, 600)],
+                         indirect=['zoom_page'])
+def test_automation_metadata_actions_are_reachable(zoom_page, hold_ms):
     from playwright.sync_api import expect
 
     page, origin, zoom = zoom_page
@@ -325,7 +326,8 @@ def test_automation_metadata_actions_are_reachable(zoom_page):
     opener = page.get_by_test_id('automation-open')
     opener.press('Enter')
     tab = page.get_by_test_id('automation-metadata')
-    tab.press('Enter')
+    # A key press may span the dialog's opening transition.
+    tab.press('Enter', delay=hold_ms)
     expect(tab).to_have_attribute('aria-selected', 'true')
     action = page.get_by_test_id('metadata-run-all')
     expect(action).to_be_visible(timeout=2000)

@@ -231,8 +231,8 @@ class AutomationDialog:
         self.return_button = self.settings_button if from_settings else self.button
         self.dialog.props['data-pv-focus-origin'] = self.return_button.html_id
         self.button.props['aria-controls'] = self.dialog.html_id
-        self.dialog.open()
         self.select(key)
+        self.dialog.open()
 
     def build(self):
         self.labels, self.ack_buttons, self.confirmed, self.recover_buttons = {}, {}, {}, {}
@@ -242,7 +242,7 @@ class AutomationDialog:
                 title = ui.label('自動処理').classes('pv-dialog-title').props('role=heading aria-level=2')
                 self.dialog.props['aria-labelledby'] = title.html_id
                 self.dialog.props['aria-modal'] = 'true'
-                secondary_button('閉じる', self.dialog.close, testid='automation-close')
+                self.close_button = secondary_button('閉じる', self.dialog.close, testid='automation-close')
             for key in PROCESSES:
                 with ui.row().classes('w-full items-center gap-1'):
                     self.labels[key] = ui.label('').classes('pv-subtitle')
@@ -275,7 +275,6 @@ class AutomationDialog:
                     self.tabs[key].set_enabled(self.available(key))
                 self.log = SharedLogView(self.services.shared_log, following=self.services.following_sync)
                 self.log.show_tab('download')
-        self.dialog.on('show', self.focus_tab)
         self.dialog.on('keydown', js_handler='''event => {
             if (event.key === 'Escape' && (event.isComposing || event.keyCode === 229))
                 event.stopPropagation();
@@ -295,6 +294,8 @@ class AutomationDialog:
         if not self.available(key) and any(self.available(k) for k in PROCESSES):
             return
         self.selected = key
+        # QDialog applies initial focus without interrupting focus already inside.
+        self.close_button.props['data-autofocus'] = '' if not self.tabs[key].enabled else None
         if key not in self.views and self.available(key):
             with self.panels[key]:
                 factory = SchedulerView if key == 'scheduler' else MetadataView
@@ -305,7 +306,9 @@ class AutomationDialog:
         for name, panel in self.panels.items():
             active = key == name
             panel.set_visibility(active)
-            self.tabs[name].props.update({'aria-selected': str(active).lower(), 'tabindex': 0 if active else -1})
+            tab = self.tabs[name]
+            tab.props.update({'aria-selected': str(active).lower(), 'tabindex': 0 if active else -1,
+                              'data-autofocus': '' if active and tab.enabled else None})
             if name in self.views:
                 self.views[name].set_detail_active(active)
         self.log.show_tab('scheduler')
