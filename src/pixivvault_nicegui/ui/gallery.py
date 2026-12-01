@@ -282,9 +282,9 @@ class GalleryView(ViewerController):
     def _update_size_buttons(self) -> None:
         update_size_buttons(self.size_buttons, self.state.card_size)
 
-    def close_viewer(self, *, restore_focus: bool = True) -> None:
+    def close_viewer(self, *, restore_focus: bool = True, park_decoded: bool = False) -> None:
         if self.viewer is not None:
-            super().close_viewer(restore_focus=restore_focus)
+            super().close_viewer(restore_focus=restore_focus, park_decoded=park_decoded)
 
     def close(self) -> None:
         self._stop_thumbnail_prefetch()
