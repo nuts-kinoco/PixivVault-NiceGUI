@@ -309,6 +309,27 @@ async def test_library_id_and_url_search_open_the_recorded_work(tmp_path, term):
         services.close()
 
 
+@pytest.mark.asyncio
+async def test_history_rows_with_saved_metadata_skip_catalog_projection(tmp_path):
+    services = ApplicationServices(0, learning_sandbox=tmp_path)
+    history = services.learning
+
+    def seed():
+        history._database().record_discovery_open(WORK, title='Saved title', author_name='Saved author')
+
+    def unnecessary_projection():
+        pytest.fail('complete history rows do not need the library projection')
+
+    try:
+        await asyncio.wrap_future(history._submit(seed))
+        history.saved_works = unnecessary_projection
+        row, = await history.view_history()
+        assert (row['work_id'], row['title'], row['author_name'], row['open_count']) == (
+            WORK, 'Saved title', 'Saved author', 1)
+    finally:
+        services.close()
+
+
 def test_history_projection_keeps_unaffected_work_objects():
     from dataclasses import replace
     from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
