@@ -833,6 +833,9 @@ class NativeProfileBinding:
                 else:
                     reader = LivePixivReadClient(cookie_file)
                 reader.set_retry_policy(self.auth_retry_policy)
+                # Native identity GETs share the configured pacing with the
+                # application readers, without changing their STOP policy.
+                self.followup._pace(reader)
                 self._requests[stopped] = reader
                 if stopped.is_set():
                     return NativeAuthResult('closed'), None

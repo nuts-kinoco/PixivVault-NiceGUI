@@ -7,6 +7,7 @@ from collections import OrderedDict
 import logging
 from pathlib import Path
 import re
+import sqlite3
 from threading import Event, Lock, RLock
 
 from .fixtures import generate_demo_artworks
@@ -848,8 +849,17 @@ class ApplicationServices:
                 self.following_sync = FollowingSyncStore(following_sync_root)
             if preferences_root is not None:
                 from .preferences import LEGACY_GENERAL_PREFERENCE_KEYS, PreferencesStore
-                legacy_settings = (self._read_legacy_source('settings_values', LEGACY_GENERAL_PREFERENCE_KEYS)
-                                   if self.library_repository is not None else None)
+                legacy_settings = None
+                if self.library_repository is not None:
+                    try:
+                        legacy_settings = self._read_legacy_source(
+                            'settings_values', LEGACY_GENERAL_PREFERENCE_KEYS)
+                    except sqlite3.Error:
+                        # Optional settings are retried on next launch. A bad
+                        # read must not overwrite settings or seal migration.
+                        # Source integrity/ownership errors still fail closed.
+                        self._assert_legacy_library_source()
+                        _LOG.warning('legacy_general_preferences_read_deferred')
                 self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3',
                                                     legacy_settings=legacy_settings)
                 self._apply_display_image_concurrency(self.preferences.snapshot())

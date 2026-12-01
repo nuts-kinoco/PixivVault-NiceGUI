@@ -64,7 +64,7 @@ SPECS = (
     PreferenceSpec('legacy_novel_thumbnail_auto', '旧ライブラリの小説サムネイルを自動取得', '1', ('0','1'), '通信'),
     PreferenceSpec('pixiv_actions_enabled', 'Pixiv操作（ブクマ・フォロー）', '1', ('0','1'), '通信'),
     PreferenceSpec('extension_bridge_enabled', 'ブラウザ拡張機能の受信（Pixivページからの保存指示・Cookie同期）', '1', ('0','1'), '通信'),
-    PreferenceSpec('download_interval', 'ダウンロード待機時間（秒）', '0.6', ('0.3','0.4','0.5','0.6','1.0','1.5','3.0','5.0'), '通信'),
+    PreferenceSpec('download_interval', 'ダウンロード待機時間（秒）', '0.6', ('0.3','0.4','0.5','0.6','1.0','1.5'), '通信'),
     PreferenceSpec('api_retry_count', '通信エラー時リトライ上限回数', '3', ('1','3','5','10'), '通信'),
     PreferenceSpec('api_retry_wait', '429レート制限時待機時間（秒）', '5.0', ('3.0','5.0','10.0','30.0'), '通信'),
     PreferenceSpec('display_image_concurrency', '画像の同時取得数', str(DEFAULT_DISPLAY_IMAGE_CONCURRENCY),
