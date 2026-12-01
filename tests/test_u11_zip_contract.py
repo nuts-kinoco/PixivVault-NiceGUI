@@ -195,3 +195,40 @@ def test_accepted_zip_survives_later_setting_change_without_duplicate(tmp_path, 
             assert archive.read_bytes() == existing_bytes and intent.read_bytes() == accepted_bytes
         finally:
             release.set()
+
+
+def test_unavailable_legacy_zip_flag_does_not_block_bookmark_projection(tmp_path, monkeypatch):
+    import sqlite3
+    from test_u11_legacy_flag import generated_repository
+
+    legacy_db, repo = generated_repository(tmp_path, True)
+    before = legacy_db.read_bytes()
+    with generated_exports(tmp_path, False, None) as fixture:
+        exports = fixture.exports
+        exports.bind_verified_account('55')
+        exports.s.bookmark_download_candidates = lambda: (record(),)
+        exports.s.library_repository = repo
+        exports.s._assert_legacy_library_source = lambda: None
+        originals = fixture.managed.saved_receipts()
+
+        def unavailable(*args, **kwargs):
+            raise sqlite3.OperationalError('generated legacy read failure')
+
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(repo, 'author_zip_flags', unavailable)
+                exports.scan()
+                projection, = settled(exports)
+                assert projection.kind == 'bookmark-projection' and projection.state == 'done'
+                assert exports.scan_errors
+                assert fixture.managed.saved_receipts() == originals
+
+            exports.scan()
+            jobs = {job.kind: job for job in settled(exports)}
+            assert jobs['bookmark-projection'].job_id == projection.job_id
+            verify_archive(exports, fixture.managed, jobs['auto-zip'])
+            assert not exports.scan_errors
+            assert fixture.managed.saved_receipts() == originals
+        finally:
+            repo.close()
+    assert legacy_db.read_bytes() == before
