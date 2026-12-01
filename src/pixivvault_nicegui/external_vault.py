@@ -52,6 +52,10 @@ class _FirstPayoutGateBusy(_SharedGateBusy):
     """The first ACCOUNT could not enter the shared gate."""
 
 
+class _ScopedReadNotSent(VaultError):
+    """A bounded browsing request stopped before sending this transport call."""
+
+
 VAULT_INTEGRITY_ERRORS = frozenset(('invalid-ciphertext', 'invalid-generation', 'invalid-vault'))
 
 class CryptoUnavailable(VaultError):
@@ -1149,7 +1153,10 @@ class ExternalVaultService:
                 raise
             if isinstance(error,VaultError) and error.code=='invalid-token-fields':
                 raise VaultError('invalid-response') from None
-            slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
+            # A cancelled follow-up is no account failure. Publish any
+            # quota or credential outcome already observed earlier.
+            if not isinstance(error, _ScopedReadNotSent):
+                slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
             retry=getattr(error,'retry_at',None)
             if type(retry) in (int,float) and math.isfinite(retry):slot['backoff_until']=max(now,retry)
             try:self._publish(epoch,data)

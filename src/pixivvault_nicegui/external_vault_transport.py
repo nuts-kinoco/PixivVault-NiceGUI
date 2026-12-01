@@ -16,7 +16,7 @@ import re
 import threading
 from time import monotonic, sleep
 from urllib.parse import parse_qsl, urlencode, urlsplit
-from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, TOKEN_FIELDS,
+from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSent, _SharedGateBusy, TOKEN_FIELDS,
     VAULT_HTTP_TIMEOUT, remaining, normalize_data)
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
 from .request_policy import (
@@ -384,10 +384,15 @@ class ShaftTransport:
 
         def check_scoped_refresh():
             if not paced_get and scoped_deadline is not None:
-                request_checkpoint()
-                request_send_checkpoint()
+                try:
+                    request_checkpoint()
+                    request_send_checkpoint()
+                except VaultError as error:
+                    if error.code in ('stale-page', 'stale-session', 'read-deadline', 'premium-disabled'):
+                        raise _ScopedReadNotSent(error.code) from None
+                    raise
                 if monotonic() >= scoped_deadline:
-                    raise VaultError('read-deadline')
+                    raise _ScopedReadNotSent('read-deadline')
 
         check_scoped_refresh()
         status_seen=None
@@ -455,6 +460,10 @@ class ShaftTransport:
                                      500<=result.status<=599)):
                             raise VaultError('pixiv-outcome-uncertain')
                     except VaultError as error:
+                        if (not paced_get and scoped_deadline is not None
+                                and not send_attempted and not self.revocation_unverified
+                                and error.code=='read-deadline'):
+                            error=_ScopedReadNotSent(error.code)
                         if not direct_pixiv and not self.revocation_unverified:
                             raise _NonfatalCarrier(error) from None
                         if direct_pixiv and status_seen in STOP_STATUSES and not (route==OAUTH and status_seen in (400,403)):
@@ -559,9 +568,11 @@ class ShaftTransport:
                 # A shared STOP/storage fault after send can surface only
                 # while releasing the gate. Do not send the same OAuth
                 # refresh through a second profile after that outcome.
-                if error.code in ('vault-closing','stale-session','stale-page','read-deadline',
-                                  'pixiv-outcome-uncertain','pixiv-network-stopped',
-                                  'oauth-send-fence-failed','oauth-result-fence-failed'):raise
+                if (isinstance(error, _ScopedReadNotSent)
+                        or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
+                                          'pixiv-outcome-uncertain','pixiv-network-stopped',
+                                          'oauth-send-fence-failed','oauth-result-fence-failed')):
+                    raise
                 continue
             error=response.body.get('error');errors=response.body.get('errors')
             system=errors.get('system') if isinstance(errors,dict) else None
@@ -625,9 +636,11 @@ class ShaftTransport:
                     raise VaultError('expired-payout')
                 try:token,online=self._refresh_oauth(refresh,slot)
                 except VaultError as error:
-                    if error.code in ('vault-closing','stale-session','stale-page','read-deadline',
-                                      'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
-                                      'oauth-result-fence-failed','rejected-history-unavailable'):raise
+                    if (isinstance(error, _ScopedReadNotSent)
+                            or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
+                                              'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
+                                              'oauth-result-fence-failed','rejected-history-unavailable')):
+                        raise
                     if error.code=='invalid-grant':self._report_invalid(secret,borrowed_uid,refresh,slot,now)
                     if not attempt:continue
                     raise VaultError('expired-payout') from None
@@ -650,7 +663,7 @@ class ShaftTransport:
             if key in self._pending_invalid:return
             generation=self._online_generation
         try:self._signed(INVALID,{'uid':account_uid,'refreshTokenHash':digest},secret)
-        except _SharedGateBusy:
+        except (_SharedGateBusy, _ScopedReadNotSent):
             with self._online_lock:
                 if generation==self._online_generation:
                     self._pending_invalid.setdefault(key,_PendingInvalid(secret))
@@ -678,7 +691,7 @@ class ShaftTransport:
                 account_uid,digest=key
                 with self.session_guard(current_task):
                     self._signed(INVALID,{'uid':account_uid,'refreshTokenHash':digest},task.secret)
-            except (_SharedGateBusy,_SharedGateStopped):
+            except (_SharedGateBusy,_SharedGateStopped,_ScopedReadNotSent):
                 retry=True
                 raise
             except VaultError as error:

@@ -1,7 +1,7 @@
 import pytest
 
 from pixivvault_nicegui.external_vault import VaultError
-from pixivvault_nicegui.external_vault_transport import ACCOUNT, VaultResponse
+from pixivvault_nicegui.external_vault_transport import ACCOUNT, INVALID, OAUTH, VaultResponse
 from pixivvault_nicegui.request_policy import request_scope
 from test_borrow_viewer_stage2 import ACCESS, AUTHOR, WORK
 from test_oauth_send_boundary import make_vault
@@ -111,15 +111,16 @@ def test_expired_browsing_deadline_does_not_start_another_request(tmp_path, rout
         vault.close()
 
 
-@pytest.mark.parametrize("reason", ["stale-session", "read-deadline"])
+@pytest.mark.parametrize("reason", ["stale-page", "stale-session", "read-deadline"])
 def test_cancelled_borrowed_payout_cannot_start_oauth(tmp_path, reason):
     from time import monotonic
 
     from pixivvault_nicegui.pixiv_read_client import _READ_DEADLINE, read_deadline_scope
     from test_oauth_send_boundary import payout
 
+    account = dict(payout().body, quotas=[{"remaining": 0, "resetsAt": 4000000}])
     vault, wire, _ = make_vault(tmp_path, [
-        payout(),
+        VaultResponse(200, account),
         VaultResponse(200, {"access_token": ACCESS, "expires_in": 3600}),
     ])
     cancelled = False
@@ -128,14 +129,14 @@ def test_cancelled_borrowed_payout_cannot_start_oauth(tmp_path, reason):
     def after_payout_send(url):
         nonlocal cancelled, deadline_token
         if url == ACCOUNT:
-            if reason == "stale-session":
+            if reason != "read-deadline":
                 cancelled = True
             else:
                 deadline_token = _READ_DEADLINE.set(monotonic() - 1)
 
     def checkpoint():
         if cancelled:
-            raise VaultError("stale-session")
+            raise VaultError(reason)
 
     wire.before_send = after_payout_send
     try:
@@ -144,10 +145,53 @@ def test_cancelled_borrowed_payout_cannot_start_oauth(tmp_path, reason):
                 with pytest.raises(VaultError, match=reason):
                     vault.illust_detail(WORK)
                 assert wire.calls == [ACCOUNT]
-                assert not vault._snapshot()[1]["slots"]["1"].get("oauth_send_pending")
+                slot = vault._snapshot()[1]["slots"]["1"]
+                assert not slot.get("oauth_send_pending")
+                assert slot["consecutive_failures"] == 0
+                assert slot["payout_not_before"] == 4000
             finally:
                 if deadline_token is not None:
                     _READ_DEADLINE.reset(deadline_token)
+    finally:
+        vault.close()
+
+
+def test_cancelled_browsing_keeps_unsent_invalid_report_for_keeper(tmp_path):
+    from time import monotonic
+
+    from pixivvault_nicegui.pixiv_read_client import read_deadline_scope
+    from test_oauth_send_boundary import payout
+
+    vault, wire, _ = make_vault(tmp_path, [
+        payout(),
+        VaultResponse(400, {"error": "invalid_grant"}),
+        VaultResponse(200, {}),
+    ])
+    cancelled = False
+
+    def after_send(url):
+        nonlocal cancelled
+        if url == OAUTH:
+            cancelled = True
+
+    def checkpoint():
+        if cancelled:
+            raise VaultError("stale-page")
+
+    wire.before_send = after_send
+    try:
+        with read_deadline_scope(monotonic() + 30), request_scope(checkpoint=checkpoint, allow_retry=False):
+            with pytest.raises(VaultError, match="stale-page"):
+                vault.illust_detail(WORK)
+            with pytest.raises(VaultError, match="stale-page"):
+                vault.transport.online_tick(1000)
+        assert wire.calls == [ACCOUNT, OAUTH]
+        slot = vault._snapshot()[1]["slots"]["1"]
+        assert slot["rejected_refresh_hashes"] and not slot.get("oauth_send_pending")
+        assert not slot.get("reported_refresh_hash")
+        for _ in range(2):
+            vault.transport.online_tick(1000)
+        assert wire.calls == [ACCOUNT, OAUTH, INVALID]
     finally:
         vault.close()
 
