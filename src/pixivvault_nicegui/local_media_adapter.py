@@ -297,9 +297,10 @@ class ReadonlyLocalMediaCatalog:
                 return match.group(1)
         return None
 
-    def _index(self, works, file_mtimes) -> tuple[dict, set, set, set, dict]:
+    def _index(self, works) -> tuple[dict, set, set, set, dict, dict | None]:
         locations = defaultdict(list)
         covers = defaultdict(list)
+        file_mtimes = {} if self._file_mtimes is not None else None
         failed_authors: set[str] = set()
         ambiguous: set[tuple[str, int]] = set()
         uncertain_authors: set[str] = set()
@@ -453,7 +454,7 @@ class ReadonlyLocalMediaCatalog:
                 continue
         return ({key: tuple(items) for key, items in locations.items()},
                 failed_authors, ambiguous, uncertain_authors,
-                {key: tuple(items) for key, items in covers.items()})
+                {key: tuple(items) for key, items in covers.items()}, file_mtimes)
 
     def _discover_stores_cached(self) -> tuple[dict[str, list[Path]], list[Path]]:
         generation = self._active_index_generation
@@ -494,9 +495,8 @@ class ReadonlyLocalMediaCatalog:
                     works = {wid: w for wid, w in self.works.items()
                              if w.author_id not in self._indexed_authors}
             self._active_index_generation = generation
-            file_mtimes = {} if self._file_mtimes is not None else None
             try:
-                locations, failures, ambiguous, uncertain_authors, covers = self._index(works, file_mtimes)
+                locations, failures, ambiguous, uncertain_authors, covers, file_mtimes = self._index(works)
             finally:
                 self._active_index_generation = None
             self._analysis_checkpoint()
