@@ -14,9 +14,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from threading import Event, Lock, Thread
+from time import monotonic, time as wall_time
 from typing import Callable
 
 from .metadata_runner import MetadataRunSummary
+from .request_policy import request_checkpoint
 
 DEFAULT_INTERVALS = {
     'idle': 1800.0,          # 対象が無い、または一巡して残りが無い
@@ -76,10 +78,12 @@ class FencedTransport:
 
     def verify_identity(self):
         with self._lock:
+            request_checkpoint()
             return self._inner.verify_identity()
 
     def fetch_detail(self, work_id, expected_author_id):
         with self._lock:
+            request_checkpoint()
             return self._inner.fetch_detail(work_id, expected_author_id)
 
 
@@ -131,7 +135,15 @@ class MetadataAutoRunner:
 
     def _sleep(self, seconds: float) -> None:
         self.next_run_display = (datetime.now() + timedelta(seconds=seconds)).isoformat(timespec="minutes", sep=" ")
-        self._wake.wait(seconds)
+        wall_deadline = wall_time() + seconds
+        elapsed_deadline = monotonic() + seconds
+        remaining = seconds
+        # Windows event waits can exclude suspended time. Check the wall deadline
+        # periodically and use elapsed time to bound the wait if the clock goes back.
+        while not self._wake.wait(min(remaining, 60.0)):
+            remaining = min(wall_deadline - wall_time(), elapsed_deadline - monotonic())
+            if remaining <= 0:
+                break
         self._wake.clear()
         self.next_run_display = None
 

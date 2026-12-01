@@ -23,11 +23,18 @@ from .metadata_transport import (
 )
 
 
+from .request_policy import request_scope
+
+
 _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
 
 
 class _ActiveUnavailable(MetadataLedgerError):
     """The saved state of one work could not be read; the run skips that work."""
+
+
+class _MetadataCancelled(Exception):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +127,10 @@ class ManagedMetadataBackfillRunner:
             'skipped_busy': 0, 'stopped': '',
         }
 
+        def checkpoint():
+            if stop_event is not None and stop_event.is_set():
+                raise _MetadataCancelled()
+
         if stop_event is not None and stop_event.is_set():
             return self._stopped(summary, 'cancelled')
 
@@ -131,9 +142,13 @@ class ManagedMetadataBackfillRunner:
             if not ready:
                 return self._stopped(summary, 'cancelled' if stop_event and stop_event.is_set()
                                      else 'download_busy')
-            identity = self._transport.verify_identity()
+            with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+                checkpoint()
+                identity = self._transport.verify_identity()
             if type(identity) is not str or _ID.fullmatch(identity) is None:
                 return self._stopped(summary, 'authentication_unverified')
+        except _MetadataCancelled:
+            return self._stopped(summary, 'cancelled')
         except Exception:
             return self._stopped(summary, 'authentication_or_state_unavailable')
 
@@ -174,7 +189,9 @@ class ManagedMetadataBackfillRunner:
                 return self._stopped(summary, 'managed_state_changed')
 
             try:
-                result = self._transport.fetch_detail(candidate.work_id, candidate.user_id)
+                with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+                    checkpoint()
+                    result = self._transport.fetch_detail(candidate.work_id, candidate.user_id)
                 if (not isinstance(result, MetadataFetchResult)
                         or result.work_id != candidate.work_id
                         or result.author_id != candidate.user_id):
@@ -202,6 +219,12 @@ class ManagedMetadataBackfillRunner:
                     verified_active_receipt_sha256=active_after)
                 summary['filled'] += 1
                 consecutive_unknown = 0
+            except _MetadataCancelled:
+                try:
+                    self._ledger.release_unpublished(candidate.work_id, digest, lease)
+                except MetadataLedgerError:
+                    return self._stopped(summary, 'managed_state_changed')
+                return self._stopped(summary, 'cancelled')
             except Exception as exc:
                 # No exception text or response content is displayed or persisted.
                 try:

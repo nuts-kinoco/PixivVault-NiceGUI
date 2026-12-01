@@ -45,11 +45,15 @@ class _Reader:
     def __init__(self, reader, is_current=None): self.reader = reader; self.is_current=is_current
     def __getattr__(self, name):
         target = getattr(self.reader, "search_recommendation_illusts" if name == "search_illusts" and hasattr(self.reader, "search_recommendation_illusts") else name)
+        def checkpoint():
+            if self.is_current is not None and not self.is_current():
+                raise RuntimeError('discovery acquisition stopped')
+
         def call(*args, **kwargs):
-            if self.is_current is not None and not self.is_current():raise RuntimeError('discovery acquisition stopped')
-            from .request_policy import lane_scope
+            from .request_policy import lane_scope, request_scope
+            checkpoint()
             lane = kwargs.pop('lane', None)
-            with lane_scope(lane):
+            with lane_scope(lane), request_scope(checkpoint=checkpoint):
                 return target(*args, **kwargs)
         return call
 
@@ -265,15 +269,21 @@ class DiscoveryLearningService(LearningService):
         policy, or explicit retry, owns recovery instead of repeating startup.
         """
         import asyncio
-        if self._close_future is not None:raise RuntimeError('learning service is closed')
-        claim=is_current if is_current is not None else lambda:True
-        if self._initial_task is None or (self._initial_task.done() and not self._initial_finished):
-            self._initial_claims=[claim]
-            self._initial_task=asyncio.create_task(self._initialize_worker(refresh_context_callback))
-            self._initial_task.add_done_callback(self._initial_settled)
-        elif not self._initial_task.done():
-            self._initial_claims.append(claim)
-        return await asyncio.shield(self._initial_task)
+        claim = is_current if is_current is not None else lambda: True
+        for _ in range(2):
+            if self._close_future is not None:
+                raise RuntimeError('learning service is closed')
+            if self._initial_task is None or (self._initial_task.done() and not self._initial_finished):
+                self._initial_claims = [claim]
+                self._initial_task = asyncio.create_task(self._initialize_worker(refresh_context_callback))
+                self._initial_task.add_done_callback(self._initial_settled)
+            elif not self._initial_task.done():
+                self._initial_claims.append(claim)
+            result = await asyncio.shield(self._initial_task)
+            # A predecessor can have decided to stop before this view joined.
+            if result is not None or self._close_future is not None or not claim():
+                return result
+        return None
 
     def _initial_current(self):
         return self._close_future is None and any(claim() for claim in tuple(self._initial_claims))
@@ -309,17 +319,23 @@ class DiscoveryLearningService(LearningService):
     async def fetch_candidates(self, *, exclude_ids=(), recent_author_ids=(), is_current=None):
         # Multiple active views share one accepted source acquisition. Cancelling
         # a waiter cannot cancel the FIFO worker or start another concurrent GET.
-        claim=is_current if is_current is not None else lambda:True
-        with self._lifecycle_lock:
-            if self._close_future is not None:raise RuntimeError('learning service is closed')
-            if self._candidate_fetch_future is None or self._candidate_fetch_future.done():
-                self._candidate_fetch_claims=[claim]
-                self._candidate_fetch_future=self._executor.submit(self._fetch_claimed,tuple(exclude_ids))
-            else:
-                self._candidate_fetch_claims.append(claim)
-            future=self._candidate_fetch_future
-        future.add_done_callback(self._release_fetch_claims)
-        batch = await self._wait(future)
+        claim = is_current if is_current is not None else lambda: True
+        for _ in range(2):
+            with self._lifecycle_lock:
+                if self._close_future is not None:
+                    raise RuntimeError('learning service is closed')
+                future = self._candidate_fetch_future
+                if future is None or future.done():
+                    self._candidate_fetch_claims = [claim]
+                    future = self._candidate_fetch_future = self._executor.submit(
+                        self._fetch_claimed, tuple(exclude_ids))
+                else:
+                    self._candidate_fetch_claims.append(claim)
+            future.add_done_callback(self._release_fetch_claims)
+            batch = await self._wait(future)
+            # None signifies that no live claim reached identity or source admission.
+            if batch is not None or self._close_future is not None or not claim():
+                break
         if batch is None or not batch.artworks:
             return batch
         order, frames = await self.rank_pending(tuple(a.work_id for a in batch.artworks), recent_author_ids)
@@ -338,7 +354,10 @@ class DiscoveryLearningService(LearningService):
         return self._fetch_candidates(exclude_ids,is_current=self._fetch_has_claim)
 
     def _fetch_has_claim(self):
-        with self._lifecycle_lock:claims=tuple(self._candidate_fetch_claims)
+        with self._lifecycle_lock:
+            if self._close_future is not None:
+                return False
+            claims = tuple(self._candidate_fetch_claims)
         return any(claim() for claim in claims)
 
     async def refill_snapshot(self):
@@ -360,7 +379,10 @@ class DiscoveryLearningService(LearningService):
 
     def _fetch_candidates(self, exclude_ids, *, is_current=None):
         db = self._database()
-        self.reader.require_identity()
+        if is_current is not None and not is_current():
+            return None
+        reader = _Reader(self.reader, is_current)
+        reader.require_identity()
         following = self.following() if callable(self.following) else self.following
         saved = self.saved_ids() if callable(self.saved_ids) else self.saved_ids
         saved = frozenset(str(x) for x in saved) | self._seed_saved
@@ -374,7 +396,7 @@ class DiscoveryLearningService(LearningService):
         excluded = set(exclude_ids) | saved | self._seed_known | set(judged) | set(db.get_hidden_work_ids())
         pending = [c for wid,c in self._candidates.items() if wid not in excluded and c.get('author_id') not in hidden_authors]
         result = discovery_engine.get_next_batch(n=30, sources=SOURCES,
-                    exclude_ids=excluded | {c['work_id'] for c in pending}, db=facade, client=_Reader(self.reader,is_current))
+                    exclude_ids=excluded | {c['work_id'] for c in pending}, db=facade, client=reader)
         valid, rejected = [], False
         for candidate in result.items:
             if candidate.get('author_id') in hidden_authors: continue

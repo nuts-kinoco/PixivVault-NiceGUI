@@ -4758,7 +4758,7 @@ class ApplicationServices:
                 continue
         return select_candidates(tuple(rows))[:limit]
 
-    def run_managed_metadata_all(self, *, transport=None, limit: int | None = None):
+    def run_managed_metadata_all(self, *, transport=None, limit: int | None = None, automatic=False):
         """保存済み作品を一巡で後埋めする（「いま埋める」と自動実行の共通の口）。
 
         取得停止ゲートが閉じているとき、ダウンロードが走っているときは、通信どころか
@@ -4780,8 +4780,10 @@ class ApplicationServices:
         try:
             if self.closing or self.managed_downloads is None or self.jobs is None:
                 return MetadataRunSummary(stopped='unavailable')
-            # 古い停止要求（実行と実行のあいだに残ったもの）は持ち越さない。
-            self._metadata_cancel_event.clear()
+            if self._metadata_cancel_event.is_set():
+                return MetadataRunSummary(stopped='cancelled')
+            if automatic and not self.metadata_auto_enabled():
+                return MetadataRunSummary(stopped='disabled')
             ledger = self._provision_metadata_for_run()
             current = ledger.settings()
             if not current.enabled:
@@ -4789,9 +4791,12 @@ class ApplicationServices:
 
             def busy():
                 return (self.closing or self.jobs is None
+                        or (automatic and not self.metadata_auto_enabled())
                         or self._download_busy()
                         or self._metadata_network_blocked())
             if busy():
+                if automatic and not self.metadata_auto_enabled():
+                    return MetadataRunSummary(stopped='disabled')
                 return MetadataRunSummary(
                     stopped='network_stopped' if self._metadata_network_blocked() else 'download_busy')
             ledger.resume_all_blocked()
@@ -4814,8 +4819,11 @@ class ApplicationServices:
             with request_scope(allow_retry=False):
                 summary = runner.run_once(candidates, stop_event=self._metadata_cancel_event,
                                           wait_for_idle=False)
-            if summary.stopped == 'download_busy' and self._metadata_network_blocked():
-                summary = replace(summary, stopped='network_stopped')
+            if summary.stopped == 'download_busy':
+                if self._metadata_network_blocked():
+                    summary = replace(summary, stopped='network_stopped')
+                elif automatic and not self.metadata_auto_enabled():
+                    summary = replace(summary, stopped='disabled')
             self._record_metadata_automation(summary, owner)
             return summary
         except Exception:
@@ -4866,7 +4874,7 @@ class ApplicationServices:
             event = getattr(self, '_metadata_cancel_event', None)
             return bool(getattr(self, 'closing', False) or (event is not None and event.is_set()))
         try:
-            summary = self.run_managed_metadata_all(transport=transport)
+            summary = self.run_managed_metadata_all(transport=transport, automatic=True)
         except ManagedNetworkStopped:
             if not shutting_down():
                 emit_shared(self, 'メタデータ自動処理は取得停止により中断しました。')
@@ -4910,7 +4918,7 @@ class ApplicationServices:
         current = self.metadata_auto_enabled()
         previous = getattr(self, '_metadata_auto_seen', None)
         self._metadata_auto_seen = current
-        if not current:
+        if previous and not current:
             self.stop_managed_metadata()
         # 入切が変わったときだけ起こす。関係のない設定の保存で、失敗後の待ち時間を飛ばさない。
         if current != previous:

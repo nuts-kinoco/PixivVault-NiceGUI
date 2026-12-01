@@ -414,7 +414,7 @@ class ManagedScheduler:
                 self._db.execute('ROLLBACK')
                 raise
 
-    def _complete(self, slot: str, *, succeeded: bool) -> None:
+    def _complete(self, slot: str, *, succeeded: bool, retry_unstarted: bool = False) -> None:
         with self._lock:
             self._ensure_open()
             self._db.execute('BEGIN IMMEDIATE')
@@ -422,8 +422,14 @@ class ManagedScheduler:
                 state = self.snapshot()
                 if state.last_due_utc != slot or state.last_status != 'interrupted':
                     raise ScheduleError('stale schedule completion')
-                self._db.execute('UPDATE schedule SET last_status=?,revision=? WHERE id=1',
-                                 ('queued' if succeeded else 'error', state.revision + 1))
+                next_due = state.next_due_utc
+                if retry_unstarted and state.interval_hours and next_due == _timestamp(
+                        _parse(slot) + timedelta(hours=state.interval_hours)):
+                    # The timer reserved the slot but shutdown proved no dispatch started.
+                    # Keep an interval edited after the claim, including OFF.
+                    next_due = slot
+                self._db.execute('UPDATE schedule SET last_status=?,revision=?,next_due_utc=? WHERE id=1',
+                                 ('queued' if succeeded else 'error', state.revision + 1, next_due))
                 self._db.execute('COMMIT')
             except BaseException:
                 self._db.execute('ROLLBACK')
@@ -821,8 +827,10 @@ class ManagedScheduler:
             applied, retained = (), ()
             if ids is not None:
                 applied, retained = self._store_favourites(ids, attached_account=account)
-            next_due = (None if interval_hours == 0 else
-                        _timestamp(current_time + timedelta(hours=interval_hours)))
+            next_due = previous.next_due_utc
+            if interval_hours != previous.interval_hours:
+                next_due = (None if interval_hours == 0 else
+                            _timestamp(current_time + timedelta(hours=interval_hours)))
             self._db.execute('UPDATE schedule SET interval_hours=?,startup_check=?,revision=?,next_due_utc=? WHERE id=1',
                              (interval_hours, int(startup_check), expected_revision + 1, next_due))
             state = self.snapshot()
@@ -1385,14 +1393,18 @@ class ManagedScheduleRunner:
             self.display_phase = 'stopping'
             return True
 
-    def _dispatch_slot(self, slot: str, *, claimed: bool = True) -> None:
+    def _dispatch_slot(self, slot: str, *, claimed: bool = True, startup: bool = False) -> bool:
         from .managed_network_stop_gate import ManagedNetworkStopped
 
         succeeded = False
         outcome = 'waiting'
         with self._state_lock:
             if self.stop_event.is_set():
-                self._claim_active = False
+                try:
+                    if claimed:
+                        self.ledger._complete(slot, succeeded=False, retry_unstarted=not startup)
+                finally:
+                    self._claim_active = False
                 return False
             cancellation = self._dispatch_cancel = Event()
             self.display_phase = 'running'
@@ -1453,7 +1465,7 @@ class ManagedScheduleRunner:
                 try:
                     startup_slot = self._claim_reserved(_utc(self.clock()), startup=True)
                     if startup_slot is not None:
-                        self._dispatch_slot(startup_slot)
+                        self._dispatch_slot(startup_slot, startup=True)
                 except (ScheduleError, sqlite3.Error):
                     pass
             self._wake_event.clear()

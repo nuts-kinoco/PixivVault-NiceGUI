@@ -506,3 +506,60 @@ def test_real_reader_follows_an_adopted_cookie_but_not_a_stale_path(tmp_path):
         binding.followup._open_reader(cookie)
     credentials.close()
     binding.close()
+
+
+@pytest.mark.asyncio
+async def test_disabling_follow_sync_during_public_list_preserves_saved_state(tmp_path, monkeypatch):
+    enabled = True
+    calls = []
+
+    class TurnOffAfterPublic(FakeFollowReader):
+        def get_following_users_detailed(self, account_id, rest_type='show'):
+            nonlocal enabled
+            calls.append(rest_type)
+            rows = super().get_following_users_detailed(account_id, rest_type)
+            enabled = False
+            return rows
+
+    binding, following, _ = make(tmp_path, monkeypatch, reader_factory=lambda _: TurnOffAfterPublic('777'))
+    binding.followup.auto_sync_enabled = lambda: enabled
+    try:
+        seed_account(following, '777', hours_ago=25)
+        before = following.snapshot('777')
+        await go(binding)
+        assert calls == ['show']
+        assert following.snapshot('777') == before
+        assert not binding.followup._running
+        assert all(reader.closed for reader in FakeFollowReader.runs)
+    finally:
+        binding.close()
+        following.close()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_follow_checks_cannot_reuse_a_stale_due_snapshot(tmp_path, monkeypatch):
+    from threading import Event
+
+    binding, following, _ = make(tmp_path, monkeypatch)
+    first_snapshot = Event()
+    release = Event()
+    read_snapshot = following.snapshot
+
+    def snapshot(account):
+        value = read_snapshot(account)
+        if not first_snapshot.is_set():
+            first_snapshot.set()
+            assert release.wait(5)
+        return value
+
+    monkeypatch.setattr(following, 'snapshot', snapshot)
+    first = asyncio.create_task(binding.followup.after_confirmed('777'))
+    try:
+        assert await asyncio.to_thread(first_snapshot.wait, 5)
+        await binding.followup.after_confirmed('777')
+    finally:
+        release.set()
+        await first
+        binding.close()
+        following.close()
+    assert len(FakeFollowReader.runs) == 1
