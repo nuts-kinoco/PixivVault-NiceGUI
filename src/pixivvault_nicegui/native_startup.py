@@ -954,7 +954,7 @@ class NativeProfileBinding:
             except (ManagedNetworkGateStorageError, NativeProfileError, OSError):
                 code = 'local_unavailable'
             with self._reader_lock:
-                if self._closed or cancel.is_set():
+                if self._closing.is_set() or cancel.is_set():
                     return None, 'closed'
                 # The profile can change on the attempt that exhausts the
                 # lock deadline, before another attempt can check its revision.
@@ -964,6 +964,8 @@ class NativeProfileBinding:
                             code = 'profile_changed'
                     except NativeProfileError:
                         code = 'local_unavailable'
+                    if self._closing.is_set() or cancel.is_set():
+                        return None, 'closed'
                 if code == 'stop_rechecked':
                     old = self.managed_network_stop_scope, self.shared_network_stop_scope
                     profile_scope.shared_owner = scope
