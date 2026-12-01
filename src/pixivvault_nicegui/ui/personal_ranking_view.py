@@ -11,6 +11,7 @@ from ..personal_ranking import (PersonalRankingSource,normalize_personal_filters
 from ..external_vault import RANKING_CANDIDATES_OPEN_KEY
 from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready
 from .action_controls import refresh_button
+from .deferred_slot import DeferredSlot
 from .library_filter_panel import LibraryFilterPanel
 from .ranking_view import RankingView,_ViewServices,_RankingGallery
 
@@ -159,7 +160,11 @@ class PersonalRankingView(RankingView):
                 self._build_hide_status()
             self._build_borrow_choice()
             with ui.row().classes('pv-library-body pv-personal-body w-full no-wrap'):
-                with LibraryFilterPanel.container(testid='personal-filter-panel',label=f'{PERSONAL_RANKING_LABEL}の絞り込み') as self.filter_panel:
+                self.filter_panel = LibraryFilterPanel.container(
+                    testid='personal-filter-panel', label=f'{PERSONAL_RANKING_LABEL}の絞り込み')
+                with self.filter_panel:
+                    self.filter_controls = DeferredSlot()
+                with self.filter_controls:
                     ui.label('絞り込み').classes('pv-library-heading pv-serif-heading')
                     self.bookmarks=ui.select(dict(_BOOKMARK_PRESETS),value=self.filters['bookmark_min'],label='ブクマ数下限').props('outlined dense data-testid=personal-bookmarks')
                     self.sort=ui.select(dict(_SORT_PRESETS),value=self.filters['sort'],label='並び順').props('outlined dense data-testid=personal-sort')
@@ -179,7 +184,9 @@ class PersonalRankingView(RankingView):
                         ui.button('条件をクリア',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-clear-filters')
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
-                self.gallery=_RankingGallery(self.proxy,card_size=card_size,on_size_change=on_size_change);self.gallery.owner=self
+                self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
+                                               defer_empty_viewer=True)
+                self.gallery.owner = self
                 for control in tuple(self.gallery.toolbar.default_slot.children):
                     control.move(panel)
                 self.gallery.toolbar.delete()
@@ -197,6 +204,8 @@ class PersonalRankingView(RankingView):
         if self.closed or not self.active:
             return
         opened = not self.filter_panel.visible
+        if opened:
+            self.filter_controls.mount()
         self.filter_panel.set_visibility(opened)
         self.filter_toggle.props['aria-expanded'] = str(opened).lower()
 

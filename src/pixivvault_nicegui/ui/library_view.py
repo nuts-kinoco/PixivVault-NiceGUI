@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from uuid import uuid4
 from .view_lifetime import register_view_cleanup
@@ -81,6 +82,7 @@ class LibraryView(ViewerController):
         self.pixiv_loading = False
         self._pixiv_epoch = 0
         self._reload_after_viewer = False
+        self._history_only_after_viewer = False
         self._viewer_focus_page = None
         self._remote_retired = False
         self._pixiv_records = ()
@@ -279,6 +281,7 @@ class LibraryView(ViewerController):
                     image_url=lambda work_id: self._image_provider.bookmark_url(work_id),
                     prefetch_images=self._prefetch_bookmark_thumbnails,
                     can_open=lambda work_id: self._image_provider.can_open(work_id),
+                    card_urls=self._card_urls,
                     cache_persistence_unconfirmed=lambda: not services.bookmark_persistence_confirmed(
                         self._bookmark_snapshot_token),
                     with_filter_toggle=True,
@@ -810,14 +813,15 @@ class LibraryView(ViewerController):
             self._bookmark_snapshot_token = snapshot_token
             self.bookmark_state.adopt_cache(remote, self.services.bookmark_local_snapshot(), fetched_at)
             self._refresh_bookmark_projection()
-            if self.bookmarks is not None:
+            if self._viewer_state.viewer_open and self.bookmarks is not None:
                 self.bookmarks.refresh()
 
     def _refresh_bookmark_projection(self):
         if self._viewer_state.viewer_open:
             self._bookmark_projection_pending = True
             return
-        self.reload(preserve=True, after_viewer=True)
+        # An unchanged library can skip the reload. Publish the bookmark list once either way.
+        self.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
         if self.bookmarks is not None:
             self.bookmarks.refresh()
 
@@ -839,7 +843,7 @@ class LibraryView(ViewerController):
             if self._remote_retired:
                 self.set_search_scope('library')
             elif self._reload_after_viewer:
-                self.reload(preserve=True)
+                self.reload(preserve=True, history_only=self._history_only_after_viewer)
         if returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
 
@@ -1014,10 +1018,13 @@ class LibraryView(ViewerController):
         return (snapshot, local_token, self.search_scope, self._pixiv_records, self._excluded_search_ids()
                 if self.search_scope == 'pixiv' else ())
 
-    def reload(self, *, preserve: bool = False, after_viewer: bool = False) -> None:
+    def reload(self, *, preserve: bool = False, after_viewer: bool = False,
+               refresh_bookmark_view: bool = True, history_only: bool = False) -> None:
         if self.closed or not self.active:
             return
         if after_viewer and self._viewer_state.viewer_open:
+            self._history_only_after_viewer = history_only and (
+                not self._reload_after_viewer or self._history_only_after_viewer)
             self._reload_after_viewer = True
             return
         if preserve and self._rendered_source is not None and not self.load_error:
@@ -1031,12 +1038,14 @@ class LibraryView(ViewerController):
                 source = None  # Let the normal reload path report the read failure.
             if source == self._rendered_source:
                 self._reload_after_viewer = False
+                self._history_only_after_viewer = False
                 self.refresh_error = False
                 self.error_row.set_visibility(False)
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
                 return
         self._reload_after_viewer = False
+        self._history_only_after_viewer = False
         if self.similarity is not None:self.similarity.invalidate()
         self.filter_panel.invalidate()
         self._invalidate_capacity(clear_values=True)
@@ -1051,7 +1060,6 @@ class LibraryView(ViewerController):
             self.close_viewer(restore_focus=False, apply_deferred=False)
         self.state.close()
         self._viewer_state.close()
-        self._clear_pages()
         self._bookmark_open_epoch += 1
         self._resolved_bookmark_artwork.clear()
         self.state = LibraryState(LibrarySnapshot(()))
@@ -1081,6 +1089,7 @@ class LibraryView(ViewerController):
                             else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
+            self._clear_pages()
             if self.author_grid.publish([]):
                 self._author_session = object()
             self.author_cards.clear()
@@ -1106,8 +1115,13 @@ class LibraryView(ViewerController):
         else:
             self._image_provider = local
         self._rendered_source = self._reload_source(base_snapshot, local.token)
+        # A history refresh can update counts while leaving every page action
+        # unchanged. Let CardGrid compare the new cards before retiring clicks.
+        if (not history_only or not preserve or saved_author is None or state.selected_author_id != saved_author
+                or previous.token != local.token):
+            self._clear_pages()
         previous.close()
-        if self.bookmarks is not None:
+        if self.bookmarks is not None and refresh_bookmark_view:
             self.bookmarks.refresh(reset_controls=not after_viewer)
         # The dedicated bookmark tab constructs its viewer state on open.
         if self.navigation_view != 'bookmarks':
@@ -1184,6 +1198,10 @@ class LibraryView(ViewerController):
                     managed=('管理保存 ' + format_capacity(self._managed_capacities[author_id])
                              if author_id in self._managed_capacities else None),
                     menu_id='library-author-similar-context', menu=menu)
+
+    def _card_urls(self):
+        legacy = getattr(self.services, 'legacy_quarantine', None)
+        return getattr(legacy, 'card_urls', nullcontext)()
 
     async def _on_author_grid_event(self, event):
         await self._author_grid_event(event.args)
@@ -1282,14 +1300,15 @@ class LibraryView(ViewerController):
             return
         visible = self.state.visible_authors
         previous = self.author_cards
-        self.author_cards = {
-            author.author_id: (previous[author.author_id]
-                               if changed_author_ids is not None
-                               and author.author_id not in changed_author_ids
-                               and author.author_id in previous
-                               else self._make_author_card(author))
-            for author in visible
-        }
+        with self._card_urls():
+            self.author_cards = {
+                author.author_id: (previous[author.author_id]
+                                   if changed_author_ids is not None
+                                   and author.author_id not in changed_author_ids
+                                   and author.author_id in previous
+                                   else self._make_author_card(author))
+                for author in visible
+            }
         if self.author_grid.publish(list(self.author_cards.values()),
                                     action_fields=('representative_id', 'src', 'profile', 'menu'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
@@ -1476,10 +1495,11 @@ class LibraryView(ViewerController):
         if author is None:
             return
         cards = {}
-        for page in self.state.visible_pages:
-            previous = self.page_cards.get(page.key)
-            data = self._make_page_card(page)
-            cards[page.key] = previous if previous == data else data
+        with self._card_urls():
+            for page in self.state.visible_pages:
+                previous = self.page_cards.get(page.key)
+                data = self._make_page_card(page)
+                cards[page.key] = previous if previous == data else data
         self.page_cards = cards
         if self.page_grid.publish(list(self.page_cards.values()),
                                    action_fields=('src', 'disabled', 'external', 'similar', 'menu')):
@@ -1801,10 +1821,11 @@ class LibraryView(ViewerController):
 
     def refresh_view_history(self):
         if self.active and not self.closed and self.subview == 'downloaded':
-            self.reload(preserve=True, after_viewer=True)
+            self.reload(preserve=True, after_viewer=True, history_only=True)
 
     def set_active(self, active: bool) -> None:
-        if self.active != bool(active):
+        changed = self.active != bool(active)
+        if changed:
             self._pixiv_epoch += 1
             self._invalidate_capacity()
             self.filter_panel.invalidate()
@@ -1821,7 +1842,7 @@ class LibraryView(ViewerController):
         if active:
             self.refresh_search_scope()
             if self._reload_after_viewer:
-                self.reload(preserve=True, after_viewer=True)
+                self.reload(preserve=True, after_viewer=True, history_only=self._history_only_after_viewer)
         self._zip_export_epoch = uuid4().hex
         self.root.props['data-zip-export-epoch'] = self._zip_export_epoch
         self.zip_export_status.set_text('')
@@ -1838,7 +1859,7 @@ class LibraryView(ViewerController):
                 self._bookmark_projection_pending = False
                 self._refresh_bookmark_projection()
             if self.subview == 'bookmarks':
-                if self.navigation_view == 'bookmarks':
+                if self.navigation_view == 'bookmarks' and changed:
                     self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
                     self._refresh_bookmark_projection()
                 self._maybe_auto_refresh_bookmarks()

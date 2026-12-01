@@ -9,6 +9,43 @@ from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
 from pixivvault_nicegui.models import Artwork
 
 
+@pytest.mark.asyncio
+async def test_library_card_batch_reads_legacy_quarantine_once(tmp_path, monkeypatch):
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    source, legacy, owner, snapshot, *_ = setup(tmp_path)
+    services = ApplicationServices(0)
+    client = Client(ui.page('/_library_card_quarantine_batch'))
+    visible, catalog = legacy.project(snapshot)
+    services.library = visible
+    services.images.publish(catalog, None)
+    monkeypatch.setattr(services, 'legacy_quarantine', legacy)
+    reads = []
+    read = legacy.state
+
+    def record(**kwargs):
+        reads.append(kwargs)
+        return read(**kwargs)
+
+    monkeypatch.setattr(legacy, 'state', record)
+    try:
+        with client:
+            view = LibraryView(services, navigation_view='downloaded')
+            assert len(view.author_cards) == len(visible.authors) >= 2
+            assert len(reads) == 1
+            url = next(iter(view.author_cards.values()))['src']
+            assert url.startswith('/media/')
+            view._image_provider.url(visible.works[0].work_id, 0, 'view')
+            assert len(reads) == 2
+    finally:
+        client.delete()
+        services.legacy_quarantine = None
+        services.close()
+        source.close()
+        owner.close()
+
+
 def test_x01_missing_logical_pages_do_not_consume_physical_scan_limit(tmp_path):
     source,legacy,owner,snapshot,*_=setup(tmp_path)
     try:

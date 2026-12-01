@@ -156,6 +156,8 @@ async def test_hide_removes_card_lists_it_and_restores_shared_with_recommend(tmp
             assert view.manage_label.text == '出さない一覧（1件）'
             assert view.action_status.text == '次回から表示しません。'
             assert view.undo_button.visible
+            assert not any(e.props.get('data-testid') == 'ranking-hidden-dialog'
+                           for e in client.elements.values())
             # おすすめ側にも反映（共有）。
             rec = RecommendView(services)
             rec.active = True

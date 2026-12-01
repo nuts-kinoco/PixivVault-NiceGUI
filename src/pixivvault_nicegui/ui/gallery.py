@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from inspect import isawaitable
 
@@ -17,6 +18,7 @@ from .grid_layout import MAX_COLUMNS
 from .card_context_menu import MenuEntry
 from .card_grid import CardGrid, MoreCell
 from .card_size_control import size_buttons, update_size_buttons
+from .deferred_slot import DeferredSlot
 from .viewer_controller import ViewerController
 
 
@@ -32,7 +34,7 @@ class GalleryView(ViewerController):
     SIZE_COLS = MAX_COLUMNS
 
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
-                 on_size_change=None) -> None:
+                 on_size_change=None, defer_empty_viewer=False) -> None:
         self.services = services
         self.state = GalleryState(services.artworks)
         self.state.set_card_size(card_size)
@@ -65,7 +67,9 @@ class GalleryView(ViewerController):
                 self.more_cell = self.more_button = MoreCell(self.grid)
             self.empty = ui.label("該当する作品がありません").classes("pv-empty")
 
-        self._init_viewer(services, self.state, self.root)
+        self._viewer_slot = DeferredSlot() if defer_empty_viewer else None
+        with self._viewer_slot if self._viewer_slot is not None else nullcontext():
+            self._init_viewer(services, self.state, self.root)
         self.render_gallery()
 
     def _card_source(self, art: Artwork):
@@ -188,6 +192,8 @@ class GalleryView(ViewerController):
     def render_gallery(self) -> None:
         if self.state.closed:
             return
+        if self._viewer_slot is not None and self.state.artworks:
+            self._viewer_slot.mount()
         artworks = {art.work_id: art for art in self.state.visible_items}
         prepared = [(work_id, self._card_data(art, rank))
                     for rank, (work_id, art) in enumerate(artworks.items(), start=1)]

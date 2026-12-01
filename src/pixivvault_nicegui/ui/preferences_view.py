@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 from nicegui import background_tasks, ui
+from .deferred_slot import DeferredSlot
 from .management_dialog import managed_dialog
 from .action_controls import (
     danger_button, dialog_actions, dialog_card, notify_action, outlined_input, outlined_select, primary_button, secondary_button,
@@ -86,7 +87,11 @@ def settings_group(title, *, collapsible=False, default_open=True, heading_testi
                     with expansion.add_slot('header'), ui.item_section():
                         heading = ui.label(title).classes('q-item__label')
                         heading.props['data-testid'] = heading_testid
-                yield expansion
+                if default_open:
+                    yield expansion
+                else:
+                    with DeferredSlot().mount_when_expanded(expansion):
+                        yield expansion
         else:
             heading = ui.label(title).classes('pv-section-heading pv-serif-heading')
             if heading_testid is not None:
@@ -304,7 +309,7 @@ class PreferencesView:
                 ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
                 self.export_images = ui.expansion('画像付きエクスポート').props(
                     'dense header-class=pv-focus-ring data-testid=preferences-export-images').classes('w-full pv-settings-expansion')
-                with self.export_images:
+                with self.export_images, DeferredSlot().mount_when_expanded(self.export_images):
                     ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
                     ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
                     self.export_button = secondary_button(

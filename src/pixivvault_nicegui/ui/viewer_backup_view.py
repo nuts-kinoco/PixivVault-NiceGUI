@@ -1,7 +1,7 @@
 """Original author backup history or recent managed individual exports."""
 import asyncio
 from nicegui import ui, background_tasks
-from .image_failure import loading_image
+from .image_failure import native_loading_image
 from .action_controls import refresh_button
 from .card_size_control import size_buttons,update_size_buttons
 from .grid_layout import MAX_COLUMNS
@@ -76,7 +76,7 @@ class ViewerBackupView:
                             opener.on('keydown.enter',open_event)
                             opener.on('keydown.space',open_event)
                         with opener:
-                            loading_image(thumbnail).classes('pv-thumb').props('fit=cover loading=lazy no-transition')
+                            native_loading_image(thumbnail)
                             ui.label(author_name).classes('pv-backup-name')
                         self.openers[author_id]=opener
             if self.legacy_mode:

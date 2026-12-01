@@ -57,6 +57,18 @@ async def test_standalone_bookmarks_build_viewer_state_only_when_opened(monkeypa
         with client:
             view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
             view.set_active(True)
+            refresh = view.bookmarks.refresh
+            redraws = []
+
+            def record_redraw(**kwargs):
+                redraws.append(kwargs.get('reset_controls', False))
+                refresh(**kwargs)
+
+            monkeypatch.setattr(view.bookmarks, 'refresh', record_redraw)
+            newly_saved = Artwork('303', 'another saved work', 'saved author')
+            services.library = LibrarySnapshot((*services.library.works, LibraryWork(newly_saved, '17')))
+            view._refresh_bookmark_projection()
+            assert redraws == [False]
             assert '202' in view.bookmarks.cards
             assert not view.author_cards
             assert not view._viewer_state.artworks
@@ -64,6 +76,31 @@ async def test_standalone_bookmarks_build_viewer_state_only_when_opened(monkeypa
             view.open_bookmark('202')
             assert view._viewer_state.selected_id == '202'
             assert saved in view._viewer_state.artworks
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_standalone_bookmarks_publish_card_once_on_first_activation(monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = ApplicationServices(live_client=FakeSource())
+    client = Client(ui.page('/_standalone_bookmark_initial'))
+    built = []
+    make_card = BookmarkView._make_card
+
+    def record_card(view, item):
+        built.append(item.work_id)
+        return make_card(view, item)
+
+    monkeypatch.setattr(BookmarkView, '_make_card', record_card)
+    try:
+        await services.refresh_bookmark_cache()
+        with client:
+            view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
+            view.set_active(True)
+            assert '202' in view.bookmarks.cards
+            assert built == list(view.bookmarks.cards)
     finally:
         client.delete()
         services.close()

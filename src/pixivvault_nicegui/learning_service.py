@@ -406,11 +406,15 @@ class LearningService:
         db = self._database()
         self._load_view_history_counts(db)
         rows = db.get_discovery_view_history()
-        artworks = {a.work_id: a for a in self.artworks}
+        incomplete = [row for row in rows if not row.get('title') or not row.get('author_name')]
+        if not incomplete:
+            return rows
+        needed = {row['work_id'] for row in incomplete}
+        artworks = {a.work_id: a for a in self.artworks if a.work_id in needed}
         saved_works = getattr(self, 'saved_works', None)
         if saved_works is not None:
-            artworks.update((w.work_id, w.artwork) for w in saved_works())
-        for row in rows:
+            artworks.update((w.work_id, w.artwork) for w in saved_works() if w.work_id in needed)
+        for row in incomplete:
             art = artworks.get(row['work_id'])
             row['title'] = row.get('title') or getattr(art, 'title', '') or row['work_id']
             row['author_name'] = row.get('author_name') or getattr(art, 'author', '')

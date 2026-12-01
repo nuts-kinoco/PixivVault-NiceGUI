@@ -105,6 +105,7 @@ def verify_copies(base, database_paths, image_roots):
 def measure_first_open(page, base, original, repetitions, cases, elapsed, color):
     """Use each new page's first visit. The application servers stay running."""
     from PIL import Image
+    from tools.original_run.capture_original import enable_semantics
 
     if not {'recommend', 'bookmarks'}.intersection(cases):
         return
@@ -112,29 +113,32 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
     failures = {}
     targets = {
         'recommend': ('Bench Learn 800059', color(800059), 'おすすめ', 'tab-recommend'),
-        'bookmarks': ('Bench Work 100000', color(100000), 'マイブックマーク',
-                      'library-subview-bookmarks'),
+        'bookmarks': ('Bench Work 100000', color(100000), 'マイブックマーク', 'tab-bookmarks'),
     }
     for _ in range(repetitions):
         trial = context.new_page()
-        trial.set_default_timeout(6000)
+        trial.set_default_timeout(9000)
         try:
             trial.goto(url, timeout=12000)
             if original:
-                trial.locator('flt-semantics-placeholder').evaluate('e => e.click()', timeout=12000)
+                enable_semantics(trial)
             else:
                 trial.wait_for_function('window.did_handshake === true', timeout=12000)
             for operation, (title, expected, label, testid) in targets.items():
                 if operation not in cases or operation in failures:
                     continue
                 try:
-                    if operation == 'bookmarks':
-                        tab = (trial.get_by_role('button', name='ライブラリ', exact=True).first
-                               if original else trial.get_by_test_id('tab-library'))
-                        tab.click()
-                    button = (trial.get_by_role('button', name=label, exact=True).first
-                              if original else trial.get_by_test_id(testid))
-                    button.wait_for()
+                    if original and operation == 'bookmarks':
+                        trial.get_by_role('button', name='ライブラリ', exact=True).first.click()
+                        trial.locator('flt-semantics[aria-label^="Bench Author 000"]').first.wait_for()
+                    if original:
+                        button = trial.get_by_role('button', name=label, exact=True).first
+                    else:
+                        button = trial.get_by_test_id(testid)
+                    # Let the prerequisite navigation and its Flutter semantics
+                    # settle before dispatching the measured pointer event.
+                    button.click(trial=True)
+                    trial.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
                     if original and operation == 'bookmarks':
                         card = trial.locator(f'flt-semantics[role=group][aria-label*="{title}"]').first
                     elif original:
@@ -143,6 +147,20 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                         card = trial.get_by_text(title, exact=True).first
                     if card.is_visible():
                         raise RuntimeError('candidate card already visible before click')
+
+                    if operation == 'bookmarks':
+                        # Flutter's accessibility overlay can receive a browser
+                        # automation click while its canvas is in the background.
+                        # Both versions receive the pointer at the verified center.
+                        trial.bring_to_front()
+                        bounds = button.bounding_box()
+                        if bounds is None:
+                            raise RuntimeError('bookmark opener has no pointer target')
+                        center = (bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
+                        def click_opener():
+                            trial.mouse.click(*center)
+                    else:
+                        click_opener = button.click
 
                     def ready():
                         card.wait_for()
@@ -154,9 +172,9 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                                     return
                         raise RuntimeError('expected cache thumbnail did not paint')
 
-                    elapsed(operation, button.click, ready, active_page=trial)
+                    elapsed(operation, click_opener, ready, active_page=trial)
                 except Exception as exc:
-                    failures[operation] = f'{type(exc).__name__}: {str(exc).splitlines()[0]}'
+                    failures[operation] = f'{type(exc).__name__}: {exc}'
                     trial.screenshot(path=base /
                                      f'{"original" if original else "nice"}-{operation}-failed.png')
                     dump = trial.evaluate("""() => [...document.querySelectorAll('flt-semantics')]

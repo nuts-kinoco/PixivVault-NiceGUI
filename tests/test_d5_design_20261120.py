@@ -110,8 +110,9 @@ async def test_settings_common_actions_have_pale_icon_buttons(tmp_path):
             primary = controls['preferences-export-metadata']
             assert primary.text == 'DBを書き出す'
             assert not isinstance(primary.parent_slot.parent, ui.expansion)
-            images = controls['preferences-export-db'].parent_slot.parent
+            images = view.export_images
             assert isinstance(images, ui.expansion) and not images.value
+            assert controls['preferences-export-db'] in images.descendants()
             assert any('RESTORE_IMAGES.txt' in getattr(e, 'text', '') for e in images.descendants())
             view.close()
     finally:

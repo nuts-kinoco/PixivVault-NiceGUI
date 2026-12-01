@@ -30,6 +30,28 @@ def choose(view, *keys):
 
 
 @pytest.mark.asyncio
+async def test_duplicate_tab_creates_confirmation_on_demand(owned):
+    _, source, _ = owned
+    client, view = await opened(source, '/_x07_lazy_confirmation')
+    try:
+        with client:
+            test_ids = {element.props.get('data-testid') for element in client.elements.values()}
+            assert 'duplicate-confirm-dialog' not in test_ids
+            assert 'duplicate-restore-dialog' not in test_ids
+            assert 'duplicate-trash-dialog' not in test_ids
+
+            await view.open_trash()
+            assert view.trash_dialog.value
+            view.close_trash()
+            choose(view, '123:2')
+            await view.confirm()
+            assert view.confirm_dialog.value
+            assert '1枚' in view.confirm_title.text
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
 async def test_single_and_batch_share_confirmation_and_cancel_has_no_effect(owned):
     writer, source, remote = owned
     before = proof_bytes(writer)

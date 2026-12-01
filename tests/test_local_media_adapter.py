@@ -448,11 +448,12 @@ def test_index_construction_never_holds_ui_url_lock(tmp_path, monkeypatch):
     catalog.close()
 
 
-def test_index_replaced_during_scan_cannot_publish_obsolete_locations(tmp_path, monkeypatch):
+@pytest.mark.parametrize('capture_file_mtimes', [False, True])
+def test_index_replaced_during_scan_cannot_publish_obsolete_locations(tmp_path, monkeypatch, capture_file_mtimes):
     folder = tmp_path / "作者(12)"
     folder.mkdir()
     (folder / "題名(101)_1.png").write_bytes(png("red"))
-    catalog = ReadonlyLocalMediaCatalog(tmp_path, snapshot())
+    catalog = ReadonlyLocalMediaCatalog(tmp_path, snapshot(), capture_file_mtimes=capture_file_mtimes)
     entered, release = Event(), Event()
     original_index = catalog._index
 
@@ -472,6 +473,7 @@ def test_index_replaced_during_scan_cannot_publish_obsolete_locations(tmp_path, 
         with pytest.raises(MediaUnavailable, match="obsolete"):
             get_result.result(timeout=5)
     assert catalog._locations == {} and not catalog._indexed
+    assert catalog._file_mtimes == ({} if capture_file_mtimes else None)
     catalog.close()
 
 

@@ -61,7 +61,8 @@ def test_personal_filter_drawer_preserves_search_controls():
             assert view.filter_panel.parent_slot.parent is view.gallery.root.parent_slot.parent
             controls = [view.bookmarks, view.sort, view.start_date, view.end_date,
                         view.date, view.include, view.exclude, view.author_max, *view.exclusions.values()]
-            assert all(control.parent_slot.parent is view.filter_panel for control in controls)
+            assert view.filter_controls.parent_slot.parent is view.filter_panel
+            assert all(control.parent_slot.parent is view.filter_controls for control in controls)
             previous = view.current_filters(), view._server_key()
             view._toggle_filters()
             assert not view.filter_panel.visible and view.filter_toggle.props['aria-expanded'] == 'false'

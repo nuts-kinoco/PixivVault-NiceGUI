@@ -41,7 +41,10 @@ BOUND_ASSET = re.compile(r'\b(?:v-bind:src|:src|srcset)\s*=|\s:src\s*=')
 JS_DELEGATORS = {'run_javascript', 'add_head_html', 'add_body_html', 'html'}
 BROWSER_DELEGATORS = {'image', 'link', 'set_source', 'set_preload_source', 'to', 'props', 'style'}
 IMAGE_LOADING_WRAPPER = 'image_failure.loading_image'
-IMAGE_LOADING_WRAPPERS = {IMAGE_LOADING_WRAPPER, f'pixivvault_nicegui.ui.{IMAGE_LOADING_WRAPPER}'}
+IMAGE_LOADING_WRAPPERS = {
+    IMAGE_LOADING_WRAPPER, f'pixivvault_nicegui.ui.{IMAGE_LOADING_WRAPPER}',
+    'image_failure.native_loading_image', 'pixivvault_nicegui.ui.image_failure.native_loading_image',
+}
 IMAGE_FACTORIES = IMAGE_LOADING_WRAPPERS | {'nicegui.ui.image'}
 
 
@@ -192,8 +195,8 @@ class Visitor(ast.NodeVisitor):
     def visit_Subscript(self, node):
         if (isinstance(node.ctx, ast.Store) and isinstance(node.value, ast.Attribute)
                 and node.value.attr in {'props', '_props'} and isinstance(node.slice, ast.Constant)
-                and node.slice.value == 'href'):
-            self.add(node, 'browser.href')
+                and node.slice.value in {'href', 'src'}):
+            self.add(node, 'browser.href' if node.slice.value == 'href' else 'browser.image.src')
         self.generic_visit(node)
 
     def visit_Attribute(self, node):
