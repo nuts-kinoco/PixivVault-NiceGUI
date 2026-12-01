@@ -971,9 +971,17 @@ class ApplicationServices:
                 raise
 
     def novel_catalog(self,author_id=None,rest='show'):
-        rows=self.novel_fixture_source.catalog(author_id,rest)
-        if author_id is None and rest in ('show','hide') and self.save_exports is not None:
-            for wid,aid,_title in rows:self.save_exports.remember_bookmark('novel',wid,aid)
+        from .managed_novel_jobs import PinnedNovelSource
+
+        source = self.novel_fixture_source
+        exports = self.save_exports
+        if (exports is None or author_id is not None or rest not in ('show', 'hide')
+                or not isinstance(source, PinnedNovelSource)):
+            return source.catalog(author_id, rest)
+        rows, account = source.catalog(author_id, rest, include_account=True)
+        if account is not None and exports.account == account and not self.closing:
+            for wid, aid, _title in rows:
+                exports.remember_bookmark('novel', wid, aid)
         return rows
 
     def configure_similarity_index(self, root, *, model_file=None, provider='auto'):

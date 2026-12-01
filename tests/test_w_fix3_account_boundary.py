@@ -1,5 +1,7 @@
 ﻿import asyncio
 from threading import Event
+from contextlib import closing
+import json
 
 import pytest
 
@@ -45,3 +47,35 @@ async def test_new_bookmark_run_records_verified_bookmark_account(tmp_path, monk
 def test_bookmark_mismatch_is_visible_in_progress_band():
     message = status_text('interrupted', outcome_code='bookmark_account_mismatch')
     assert 'アカウント' in message
+
+
+@pytest.mark.parametrize('export_account, marker_count', [('12', 1), ('77', 0), (None, 0)])
+def test_novel_bookmark_catalog_only_records_markers_for_its_verified_account(
+    tmp_path, export_account, marker_count,
+):
+    from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
+    from pixivvault_nicegui.services import ApplicationServices
+    from test_managed_download_services import FakeSource
+
+    class Reader(FakeSource):
+        def require_identity(self):
+            return self.verify_identity()
+
+        def get_bookmarked_novels(self, identity, rest_type):
+            assert identity == '12' and rest_type == 'hide'
+            yield {'id': '920', 'user_id': '23', 'title': '生成した非公開ブックマーク'}
+
+    reader = Reader()
+    exports = tmp_path / 'exports'
+    with closing(ApplicationServices(
+        live_client=reader, pixiv_download_root=tmp_path / 'managed',
+        preferences_root=tmp_path / 'prefs', novel_fixture_root=tmp_path / 'novels',
+        novel_fixture_source=PinnedNovelSource(reader, {}),
+    )) as services:
+        services.configure_save_exports(exports, export_account)
+        assert services.novel_catalog(rest='hide') == (('920', '23', '生成した非公開ブックマーク'),)
+        markers = tuple(exports.glob('*.bookmark.json'))
+        assert len(markers) == marker_count
+        if markers:
+            assert json.loads(markers[0].read_bytes())['account'] == '12'
+        assert not services.save_exports.jobs.snapshot()
