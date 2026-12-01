@@ -5,6 +5,7 @@ import logging
 from base64 import b64encode
 from dataclasses import replace
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
 
 from nicegui import background_tasks, core, ui
@@ -99,7 +100,7 @@ class RecommendView:
         # it is never deleted when a shelf's body is re-rendered.
         self._recommend_viewer=RecommendationViewer(services,self.root,
             on_close=self._viewer_closed,on_hidden=self._viewer_hidden,on_author=self._show_author_page)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.update_button.disable()
         self.reset_button.disable()
         if self.controller is None:self.notice.set_text('おすすめの保存結果が未接続です。')

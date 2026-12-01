@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from ..bookmark_remote_adapter import RemoteBookmark
 from ..author_download import AuthorTarget, Difference, filter_authors, select_author
 from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, select_many_authors
@@ -204,7 +205,7 @@ class ManagedDownloadView:
                     self.author_media_view = AuthorMediaView(self)
         else:
             self.author_media_slot = None
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self.render()
         self._sync_target_mode()
 

@@ -4,6 +4,7 @@ from sqlite3 import Error as SQLiteError
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .action_controls import secondary_button, status_label
 from ..following_sync import subscribe_owner_on_loop
 
@@ -54,7 +55,7 @@ class SharedLogView:
         self.timer = ui.timer(2, self.refresh, active=False, immediate=False)
         self._unsubscribe = (subscribe_owner_on_loop(following, self._owner_changed)
                              if following is not None else None)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def _owner_changed(self, _epoch):
         if self.closed:

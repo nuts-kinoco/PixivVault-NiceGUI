@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
 
@@ -78,7 +79,7 @@ class NovelDownloadView:
                     with ui.row().classes('items-center'):
                         self.pixiv_actions = PixivActionButtons(services, prefix='novel-preview-pixiv')
             self.preview_root.set_visibility(False)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
         self._sync()
 
     async def load_catalog(self, mode):
@@ -340,7 +341,7 @@ class NovelLibraryView:
             if (button && root.contains(button))
                 window.pvFocus.restore({{origin: button, near: root}});
         }}""")
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def _js(self):
         return (f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;"

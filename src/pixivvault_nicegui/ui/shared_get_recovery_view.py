@@ -2,6 +2,7 @@
 import asyncio
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
 
 from .action_controls import danger_button, dialog_actions, dialog_card, secondary_button
@@ -73,7 +74,7 @@ class SharedGetRecoveryView:
         if recovered_401 is not None:
             self._unsubscribe_recovery = recovered_401.subscribe(self._recovery_notified)
         self._initial_check = ui.timer(.1, self._initial_inspect, once=True)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     async def _initial_inspect(self):
         if (self.recovered_401 is not None

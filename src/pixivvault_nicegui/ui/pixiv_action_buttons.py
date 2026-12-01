@@ -13,6 +13,7 @@ from weakref import WeakKeyDictionary
 
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
 from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message, pixiv_action_services
@@ -72,7 +73,7 @@ class _ClientActions:
         # survives. Its timer belongs to the client layout, never a card slot.
         self.timer = None
         self._sync_timer()
-        client.on_delete(self.close)
+        register_view_cleanup(client, self.close)
 
     def _sync_timer(self):
         if self.closed:
@@ -131,6 +132,13 @@ def _client_hub(services, client):
         hub = _ClientActions(services, client)
         hubs[key] = hub
     return hub
+
+
+def close_client_pixiv_actions(services, client):
+    hubs = _HUBS.get(client)
+    hub = hubs.get(id(pixiv_action_services(services))) if hubs is not None else None
+    if hub is not None:
+        hub.close()
 
 
 def refresh_client_pixiv_actions(services, client=None):

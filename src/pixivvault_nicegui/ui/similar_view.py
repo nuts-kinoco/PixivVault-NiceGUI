@@ -5,6 +5,7 @@ import inspect
 import secrets
 from nicegui import Client, ui
 
+from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from .action_controls import retry_button
@@ -85,7 +86,7 @@ class SimilarView:
                           }""")
                 button.set_enabled(False)
         self.dialog.on('hide',self._hide)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
     def _stop_status_timer(self):
         if self._status_timer is not None:
             timer=self._status_timer

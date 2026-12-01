@@ -6,6 +6,7 @@ from threading import Event
 from PIL import Image
 from nicegui import ui
 
+from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from ..pixiv_read_client import read_display_image
@@ -53,7 +54,7 @@ class UnfollowedAuthorsView:
                     self.more.set_visibility(False)
                     secondary_button('閉じる', self.hide)
         self.dialog.on('hide',self.hide)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def _set_notice(self, text, *, empty=False, error=False):
         self.notice.set_text(text)

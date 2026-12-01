@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from nicegui import background_tasks, ui
 
+from .view_lifetime import register_view_cleanup
 from ..failed_records_fixtures import build_failed_records_fixture
 from ..failed_records_state import CATEGORIES, MAX_RECORDS, PAGE_SIZE, FailedRecordsState, classify_reason, csv_bytes
 from ..job_service import JobServiceError
@@ -165,7 +166,7 @@ class FailedRecordsView:
         self._invalidate()
         self.render()
         self._retry_timer = ui.timer(0.5, self._refresh_retry_states)
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
     def _allowed(self) -> bool:
         return self.active and not self.closed

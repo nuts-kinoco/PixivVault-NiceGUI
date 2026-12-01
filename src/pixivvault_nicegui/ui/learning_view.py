@@ -10,6 +10,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
+from .view_lifetime import register_view_cleanup
 from ..learning_review import ReviewFilter, PAGE_SIZE, requeue_outcome, review_trace
 from ..learning_trend_layout import PreferenceCapacity, displayed_rows, layout_mode
 from ..discovery_refill import DiscoveryRefill
@@ -162,7 +163,7 @@ class LearningView:
         self._image_token = None
         self._image_url = ""
         self.client = ui.context.client
-        self.client.on_delete(self.close)
+        register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-learning pv-tone-learning pv-focus-ring w-full") as self.root:
             if self.discovery is None:

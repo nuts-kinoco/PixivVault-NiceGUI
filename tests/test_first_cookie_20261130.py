@@ -153,9 +153,11 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
             with client:
                 if case == 'folder-first':
                     from pixivvault_nicegui.ui.gallery import GalleryView
+                    from pixivvault_nicegui.ui.pixiv_action_buttons import _HUBS
                     from pixivvault_nicegui.ui.ranking_view import RankingView
 
                     close_calls = []
+                    client_cleanup = []
                     gallery_type = RankingView if initial.ranking_source is not None else GalleryView
                     close_gallery = gallery_type.close
 
@@ -166,6 +168,8 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                     monkeypatch.setattr(gallery_type, 'close', record_close)
                     await activation.build_page()
                     initial_shell = client.pixivvault_shell
+                    old_hub = _HUBS[client][id(initial)]
+                    client.on_delete(lambda: client_cleanup.append('deleted'))
                 else:
                     initial_shell = client.pixivvault_shell = DemoShell(initial)
                 initial_shell.open_preferences()
@@ -190,6 +194,7 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                     assert not wire.requests
                     shell = client.pixivvault_shell
                     assert shell is not initial_shell and shell.preferences_view.opened
+                    assert old_hub.closed and id(initial) not in _HUBS[client]
                     assert shell.preferences_view.controls['auto_following_sync'].value == '0'
                     view = shell.profile_view
                     assert view.provider_select.value == 'cpu'
@@ -292,6 +297,8 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                 client.delete()
                 if case == 'folder-first':
                     assert close_calls.count(initial_shell.gallery) == 1
+                    assert client_cleanup == ['deleted']
+                    assert client not in _HUBS
             finally:
                 await activation.shutdown()
 
