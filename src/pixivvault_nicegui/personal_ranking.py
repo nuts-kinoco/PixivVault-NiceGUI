@@ -3,6 +3,7 @@
 Pure helpers intentionally retain the adopted day-boundary and missing-date rules.
 """
 from datetime import datetime
+import json
 _DATE_PRESETS = (
     ("all", "すべて", None),
     ("1week", "1週間", 7),
@@ -23,6 +24,35 @@ _EXCLUDE_ITEMS = (
     ("exclude_hidden_works", "「出さない」登録の作品", "出さない作品を除外"),
     ("exclude_hated", "学習で「合わない」にした作品", "学習NGを除外"),
 )
+
+LEGACY_RANKING_KEYS = (
+    'ranking_personal_tags', 'ranking_personal_filters', 'ranking_personal_candidates_open',
+)
+
+
+def legacy_ranking_preferences(settings):
+    values = {}
+    for key in LEGACY_RANKING_KEYS:
+        raw = settings.get(key)
+        if not isinstance(raw, str) or len(raw) > 65536:
+            continue
+        try:
+            values[key] = json.loads(raw)
+        except (ValueError, RecursionError):
+            continue
+    if not values:
+        return {}
+    raw_tags = values.get('ranking_personal_tags')
+    tags = []
+    if isinstance(raw_tags, list):
+        stripped = (tag.strip() for tag in raw_tags if isinstance(tag, str))
+        tags = list(dict.fromkeys(tag for tag in stripped if 0 < len(tag) <= 256))
+    defaults = {'tags': tags, 'filters': normalize_personal_filters(values.get('ranking_personal_filters'))}
+    opened = values.get('ranking_personal_candidates_open')
+    if type(opened) is bool:
+        defaults['ranking_personal_candidates_open'] = opened
+    return defaults
+
 
 def default_personal_filters():
     """絞り込み条件の既定値。
@@ -62,14 +92,14 @@ def normalize_personal_filters(raw):
         if key == "bookmark_min" or key == "per_author_max":
             try:
                 n = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             out[key] = max(0, n)
         elif key == "date_preset":
-            if value in valid_presets:
+            if isinstance(value, str) and value in valid_presets:
                 out[key] = value
         elif key == "sort":
-            if value in {k for k, _label in _SORT_PRESETS}:
+            if isinstance(value, str) and value in {k for k, _label in _SORT_PRESETS}:
                 out[key] = value
         elif key in ("tags_include", "tags_exclude"):
             if isinstance(value, (list, tuple)):

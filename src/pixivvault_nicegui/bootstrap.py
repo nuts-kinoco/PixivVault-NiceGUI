@@ -55,6 +55,7 @@ class RunConfig:
     startup_tab: str | None = None
     legacy_copy_root: Path | None = None
     implicit_profile: bool = False
+    no_extension_bridge: bool = False
 
 
 def _port(value: str) -> int:
@@ -178,6 +179,15 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
             profile_revision = snapshot.revision
         except Exception:
             parser.error('起動設定を読み込めません。設定フォルダーと保存先を確認してください。')
+    elif args.library_readonly_db is not None and args.library_image_root is None:
+        import sqlite3
+
+        from .library_repository import legacy_library_image_root
+
+        try:
+            args.library_image_root = legacy_library_image_root(args.library_readonly_db)
+        except (OSError, ValueError, sqlite3.Error):
+            parser.error('旧DBの保存先を確認できません。--library-image-root で明示してください。')
     args.similarity_provider = args.similarity_provider or 'auto'
     args.similarity_auto = bool(args.similarity_auto)
     from .similarity_configuration import validate_similarity_configuration
@@ -364,7 +374,8 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
                      args.failed_queue_readonly_db, args.legacy_zip_export_root,
                      args.legacy_diff_image_root, args.novel_fixture_root, args.novel_download_root,args.ugoira_root,args.ugoira_fixture_root,args.ugoira_codec_python,args.recommendation_preferences_root,args.preferences_root,args.discovery_root,args.external_vault_root,args.image_cache_root,args.startup_uri,args.extension_bridge,args.save_export_root,args.bookmark_account_id,args.profile_root,profile_revision,profile_reference_unavailable,args.following_sync_root,args.enable_pixiv_actions,
                      args.similarity_index_root,args.similarity_model_file,args.similarity_provider,args.similarity_auto,
-                     extension_bridge_auto, args.tab, args.legacy_copy_root)
+                     extension_bridge_auto, args.tab, args.legacy_copy_root,
+                     no_extension_bridge=args.no_extension_bridge)
 
 
 _registered = False
@@ -931,6 +942,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config.native and importlib.util.find_spec("webview") is None:
         raise SystemExit("native用のpywebviewは未導入です。Windows配布検証の段階で専用環境へ追加します。")
 
+    if (config.native and config.startup_uri is not None and config.profile_root is not None
+            and config.profile_root.drive.upper() == 'S:'):
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError
+        from .native_startup import prepare_uri_runtime
+
+        try:
+            prepare_uri_runtime(config.profile_root)
+        except (OSError, ValueError, ManagedNetworkGateStorageError):
+            print('URI 起動用のプロファイルと取得停止の保存先を確認してください。', file=sys.stderr)
+            return 2
+
     multiprocessing.freeze_support()
     from nicegui import ui
 
@@ -1254,6 +1276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args_for_uri.extend(['--similarity-provider', config.similarity_provider])
                         if config.similarity_auto:
                             args_for_uri.append('--similarity-auto')
+                if config.no_extension_bridge:
+                    args_for_uri.append('--no-extension-bridge')
                 if config.enable_pixiv_actions:
                     args_for_uri.append('--enable-pixiv-actions')
                 if config.bookmark_account_id is not None:

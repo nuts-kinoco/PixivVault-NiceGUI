@@ -47,6 +47,7 @@ def _legacy_download_interval(value):
 
 
 SPECS = (
+    PreferenceSpec('auto_archive_new_users', 'legacy new author archive default', '0', ('0', '1'), 'ui_internal'),
     PreferenceSpec('automation_nav_hint_seen', 'automation navigation hint', '0', ('0', '1'), 'ui_internal'),
     PreferenceSpec('local_tagger_path', 'model path', r'S:\EMAKINOCO-Models\tagger\wd-swinv2-tagger-v3', (), 'local_tagger_internal'),
     PreferenceSpec('local_tagger_enabled', 'enabled', '1', ('0','1'), 'local_tagger_internal'),
@@ -87,7 +88,7 @@ SPECS = (
 SPEC_BY_KEY = MappingProxyType({spec.key: spec for spec in SPECS})
 LEGACY_GENERAL_PREFERENCE_KEYS = (
     'grid_card_size_mode', 'use_work_folder', 'novel_save_format', 'ugoira_save_format',
-    'zip_all_after_download', 'bookmark_download_mode',
+    'zip_all_after_download', 'bookmark_download_mode', 'auto_archive_new_users',
     'nana7mi_shaft_refresh_interval_hours', 'download_interval', 'api_retry_count', 'api_retry_wait',
     'meta_backfill_enabled', 'embed_auto_on_download',
     'discovery_cache_limit_mode', 'discovery_cache_size_mb', 'discovery_cache_size_count',
@@ -186,11 +187,17 @@ class PreferencesStore:
         self._conn.execute('BEGIN IMMEDIATE')
         try:
             version = self._conn.execute('PRAGMA user_version').fetchone()[0]
-            if version in (1, 2):
+            if version in (1, 2, 3):
                 before = self._conn.total_changes
                 historical = _legacy_download_interval(settings.get('download_interval'))
+                repairs = {'auto_archive_new_users': settings.get('auto_archive_new_users')}
+                for key, convert in (('api_retry_count', int), ('api_retry_wait', float)):
+                    try:
+                        repairs[key] = str(convert(settings.get(key)))
+                    except (TypeError, ValueError, OverflowError):
+                        pass
                 if version == 1:
-                    values = dict(settings)
+                    values = dict(settings) | repairs
                     if historical is not None:
                         values['download_interval'] = historical
                     self._conn.executemany(
@@ -198,16 +205,20 @@ class PreferencesStore:
                         ((key, values[key]) for key in LEGACY_GENERAL_PREFERENCE_KEYS
                          if values.get(key) in SPEC_BY_KEY[key].choices
                          or (key == 'download_interval' and historical is not None)))
-                elif historical is not None and settings.get('download_interval') not in (
+                elif version == 2 and historical is not None and settings.get('download_interval') not in (
                         '0.3', '0.4', '0.5', '0.6', '1.0', '1.5'):
                     # Repair only values that the previous version would have
                     # dropped. Do not overwrite a newer explicit choice.
                     self._conn.execute(
                         "INSERT OR IGNORE INTO preferences_values VALUES ('download_interval', ?)",
                         (historical,))
+                if version > 1:
+                    self._conn.executemany(
+                        'INSERT OR IGNORE INTO preferences_values VALUES (?,?)',
+                        ((key, value) for key, value in repairs.items() if value in SPEC_BY_KEY[key].choices))
                 if self._conn.total_changes != before:
                     self._conn.execute('UPDATE preferences_revision SET value=value+1')
-                self._conn.execute('PRAGMA user_version=3')
+                self._conn.execute('PRAGMA user_version=4')
             self._conn.execute('COMMIT')
         except BaseException:
             if self._conn.in_transaction:

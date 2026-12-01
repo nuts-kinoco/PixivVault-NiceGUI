@@ -55,6 +55,42 @@ def test_u11_missing_legacy_flag_is_false_without_mutation(tmp_path, column, aut
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize('has_legacy_author,override,expected', [
+    (False, None, True), (True, None, False), (False, False, False),
+])
+def test_legacy_new_author_zip_default_reaches_managed_archive(
+    tmp_path, has_legacy_author, override, expected,
+):
+    from contextlib import closing
+    from pixivvault_nicegui.preferences import PreferencesStore
+
+    path, repo = generated_repository(tmp_path, False, author=has_legacy_author)
+    repo.close()
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT)')
+        conn.execute('INSERT INTO settings VALUES (?,?)', ('auto_archive_new_users', '1'))
+    before = path.read_bytes()
+    preferences_path = tmp_path / 'prefs' / 'preferences.sqlite3'
+    with closing(PreferencesStore(preferences_path)):
+        pass
+    with closing(sqlite3.connect(preferences_path)) as conn:
+        conn.execute('PRAGMA user_version=3')
+    with closing(ReadonlyLibraryRepository(path, immutable=True)) as repo:
+        settings = repo.settings_values(('auto_archive_new_users',))
+        with (closing(PreferencesStore(preferences_path, legacy_settings=settings)) as preferences,
+              generated_exports(tmp_path, False, override) as fixture):
+            fixture.exports.s.preferences = preferences
+            fixture.exports.s.library_repository = repo
+            fixture.exports.s._assert_legacy_library_source = lambda: None
+            fixture.exports.scan()
+            jobs = settled(fixture.exports)
+            assert len(jobs) == int(expected)
+            assert not fixture.exports.scan_errors
+            if expected:
+                verify_archive(fixture.exports, fixture.managed, jobs[0])
+    assert path.read_bytes() == before
+
+
 def test_u11_changed_frozen_source_does_not_enqueue(tmp_path):
     path, repo = generated_repository(tmp_path, True)
     def changed():

@@ -1,11 +1,12 @@
-"""Opt-in, read-only local media from ID-identified legacy folders and ZIPs.
+"""Read-only legacy media from author folders and ZIPs.
 
-Unidentified legacy filenames are intentionally unsupported; guessing could
-display another artwork or a different page as if it were the requested one.
+Resolve a work ID first. Older title-only names need unique attribution
+within the author and the same page-number rules as current names.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict, OrderedDict
 from contextlib import contextmanager
 from io import BytesIO
@@ -36,7 +37,7 @@ _MAX_STORES = 20_000
 _DECODE_SLOTS = BoundedSemaphore(2)
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|]+')
 _PAGE_SUFFIX = re.compile(r'^(.*)_(\d{1,5})$')
-_STORE_AUTHOR_ID = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)(?:\.zip)?\Z")
+_STORE_AUTHOR_ID = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)\Z")
 _DIRECT_AUTHOR_MARKER = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)_")
 
 
@@ -186,7 +187,7 @@ class ReadonlyLocalMediaCatalog:
         if not _safe_file(self.root, self.root):
             return stores, wrappers
 
-        def scan_parent(parent: Path, *, nested: bool = False) -> None:
+        def scan_parent(parent: Path, depth: int) -> None:
             nonlocal count
             with os.scandir(parent) as entries:
                 for entry in entries:
@@ -195,28 +196,32 @@ class ReadonlyLocalMediaCatalog:
                     if count > _MAX_STORES:
                         raise MediaUnavailable("too many storage entries")
                     name = entry.name
-                    wrapper = not nested and name.startswith("☆ブックマーク(")
-                    match = _STORE_AUTHOR_ID.search(name)
-                    if not wrapper and match is None:
-                        continue
+                    wrapper = name.startswith("☆ブックマーク(")
+                    is_zip = name.lower().endswith(".zip")
+                    match = _STORE_AUTHOR_ID.search(name[:-4] if is_zip else name)
                     try:
+                        if not wrapper and match is None and (
+                                depth == 2 or not entry.is_dir(follow_symlinks=False)):
+                            continue
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
                     if not _safe_stat(info):
                         continue
+                    node = Path(entry.path)
                     is_dir = stat.S_ISDIR(info.st_mode)
                     if is_dir and wrapper:
-                        wrappers.append(Path(entry.path))
+                        wrappers.append(node)
+                    elif match and (is_dir or (is_zip and stat.S_ISREG(info.st_mode))):
+                        stores[match.group(1)].append(node)
                         continue
-                    if not (is_dir or (stat.S_ISREG(info.st_mode) and name.lower().endswith(".zip"))):
-                        continue
-                    if match:
-                        stores[match.group(1)].append(Path(entry.path))
+                    if is_dir and depth < 2 and _safe_file(node, self.root):
+                        try:
+                            scan_parent(node, depth + 1)
+                        except OSError:
+                            continue
 
-        scan_parent(self.root)
-        for wrapper in wrappers:
-            scan_parent(wrapper, nested=True)
+        scan_parent(self.root, 0)
         return stores, wrappers
 
     @staticmethod
@@ -255,7 +260,7 @@ class ReadonlyLocalMediaCatalog:
         return None
 
     @staticmethod
-    def _legacy_pages(name: str, author_works: dict, unique_titles: dict) -> tuple[tuple[str, int], ...]:
+    def _legacy_pages(name: str, titles: dict, ordered_titles: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
         """Resolve ID-less old names only when no alternative attribution exists."""
         path = PurePosixPath(name)
         if len(path.parts) != 1 or path.suffix.lower() not in _IMAGE:
@@ -263,14 +268,26 @@ class ReadonlyLocalMediaCatalog:
         stem = path.stem
         if re.search(r"\([A-Za-z0-9_-]{1,128}\)(?:_\d+)?$", stem):
             return ()
+        def match_title(head):
+            if head in titles:
+                return titles[head]
+            if len(head) < 10:
+                return None
+            index = bisect_left(ordered_titles, head)
+            if index == len(ordered_titles) or not ordered_titles[index].startswith(head):
+                return None
+            if index + 1 < len(ordered_titles) and ordered_titles[index + 1].startswith(head):
+                return None
+            return titles[ordered_titles[index]]
+
         matches = set()
-        exact = unique_titles.get(stem)
+        exact = match_title(stem)
         if exact is not None and exact.page_count == 1 and (
                 exact.page_count_known or _PAGE_SUFFIX.fullmatch(stem) is None):
             matches.add((exact.work_id, 0))
         suffix = _PAGE_SUFFIX.fullmatch(stem)
         if suffix is not None:
-            work = unique_titles.get(suffix.group(1))
+            work = match_title(suffix.group(1))
             if work is not None:
                 number = int(suffix.group(2)) - 1
                 if 0 <= number < work.page_count and (
@@ -297,7 +314,7 @@ class ReadonlyLocalMediaCatalog:
         uncertain_authors: set[str] = set()
         grouped = defaultdict(dict)
         novels = defaultdict(dict)
-        unique_titles = {}
+        title_indexes = {}
         examined = 0
         stores_by_author, wrappers = self._discover_stores_cached()
         for work in works.values():
@@ -313,8 +330,9 @@ class ReadonlyLocalMediaCatalog:
             self._analysis_checkpoint()
             for work in author_works.values():
                 by_title[_saved_title(work.artwork.title)].append(work)
-            unique_titles[author_id] = {title: items[0] for title, items in by_title.items()
-                                        if title and len(items) == 1}
+            titles = {title: items[0] if len(items) == 1 else None
+                      for title, items in by_title.items() if title}
+            title_indexes[author_id] = titles, tuple(sorted(titles))
 
         def append(location: tuple[Path, str | None], matches) -> None:
             matches = tuple(matches)
@@ -336,7 +354,7 @@ class ReadonlyLocalMediaCatalog:
                     # proof the work is absent: its page index is uncertain.
                     uncertain_authors.add(author_id)
                 return () if page is None else ((work.work_id, page),)
-            matches = self._legacy_pages(name, author_works, titles)
+            matches = self._legacy_pages(name, *titles)
             if PurePosixPath(name).suffix.lower() in _IMAGE and len(matches) != 1:
                 # A legacy name may belong to a same-title work even when
                 # the viewer intentionally has no safe attribution for it.
@@ -372,7 +390,7 @@ class ReadonlyLocalMediaCatalog:
                                     raise MediaUnavailable("archive entry exceeds limits")
                                 if not info.is_dir():
                                     append((store, info.filename), resolve(
-                                        info.filename, author_id, author_works, unique_titles[author_id]))
+                                        info.filename, author_id, author_works, title_indexes[author_id]))
                     except (BadZipFile, MediaUnavailable, OSError, ValueError, RuntimeError,
                             NotImplementedError, zlib.error):
                         failed_authors.add(author_id)
@@ -408,7 +426,7 @@ class ReadonlyLocalMediaCatalog:
                                         if novel_id is not None:
                                             covers[(novel_id, 0)].append((path, None))
                                     append((path, None), resolve(rel_name, author_id, author_works,
-                                                                 unique_titles[author_id]))
+                                                                 title_indexes[author_id]))
                         except OSError:
                             continue
         # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
@@ -438,7 +456,7 @@ class ReadonlyLocalMediaCatalog:
                                 continue
                             suffix_name = path.stem[match.end():] + path.suffix
                             append((path, None), resolve(suffix_name, author_id, author_works,
-                                                         unique_titles[author_id]))
+                                                         title_indexes[author_id]))
             except OSError:
                 continue
         return ({key: tuple(items) for key, items in locations.items()},

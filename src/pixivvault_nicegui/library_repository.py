@@ -40,6 +40,37 @@ def require_frozen_library_copy(db_path: str | Path) -> Path:
     return path
 
 
+def legacy_library_image_root(db_path: Path) -> Path:
+    """Resolve the selected frozen DB's save path for a read-only attachment.
+
+    A relative Flet path is relative to its application directory. For a
+    relocated copy, the caller must keep that layout beside the DB or select
+    the media root explicitly.
+    """
+    from contextlib import closing
+
+    from .managed_downloads import _safe_path
+    from .test_owner_runtime import require_inside
+
+    require_inside(db_path)
+    with closing(ReadonlyLibraryRepository(db_path, immutable=True)) as repository:
+        raw = repository.settings_values(('save_path',)).get('save_path') or 'Images'
+    if not isinstance(raw, str) or '\x00' in raw:
+        raise ValueError('invalid legacy save path')
+    candidate = Path(raw)
+    if '..' in candidate.parts or (candidate.anchor and not candidate.is_absolute()):
+        raise ValueError('select the legacy image root explicitly')
+    if not candidate.is_absolute():
+        candidate = db_path.parent / candidate
+    if candidate == candidate.parent or candidate.drive.startswith('\\\\'):
+        raise ValueError('select the legacy image root explicitly')
+    require_inside(candidate)
+    _safe_path(candidate)
+    if not candidate.is_dir():
+        raise ValueError('legacy image root unavailable')
+    return candidate
+
+
 class ReadonlyLibraryRepository:
     """A snapshot-per-query reader; never initializes or migrates the legacy DB."""
 
@@ -169,23 +200,23 @@ class ReadonlyLibraryRepository:
         """Original following_users flag; explicit author overrides live elsewhere."""
         return self.author_zip_flags((author_id,))[author_id]
 
-    def author_zip_flags(self, author_ids) -> dict[str, bool]:
-        """One read batch, bounded SQL parameters; no cache across scans."""
+    def author_zip_flags(self, author_ids, *, new_author_default=False) -> dict[str, bool]:
+        """Read old flags in batches; apply the new-author default only to absent authors."""
         author_ids = tuple(set(author_ids))
         if any(type(aid) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', aid) is None
                for aid in author_ids):
             raise ValueError('invalid author ID')
         with self._lock:
             self._ensure_open()
-            result = dict.fromkeys(author_ids, False)
+            result = dict.fromkeys(author_ids, new_author_default)
             if not author_ids:
                 return result
             columns = {row[1] for row in self._conn.execute('PRAGMA table_info(following_users)')}
-            if 'is_zipped' not in columns:
-                return result
+            flag = 'is_zipped' if 'is_zipped' in columns else '0 AS is_zipped'
             for offset in range(0, len(author_ids), 900):
                 batch = author_ids[offset:offset + 900]
-                query = 'SELECT user_id,is_zipped FROM following_users WHERE user_id IN (' + ','.join('?' for _ in batch) + ')'
+                slots = ','.join('?' for _ in batch)
+                query = f'SELECT user_id,{flag} FROM following_users WHERE user_id IN ({slots})'
                 for row in self._conn.execute(query, batch):
                     result[str(row['user_id'])] = bool(row['is_zipped'])
             return result

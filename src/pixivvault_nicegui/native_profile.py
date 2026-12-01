@@ -8,7 +8,7 @@ module unless their launcher explicitly opts in.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import re
 from pathlib import Path
@@ -480,6 +480,14 @@ class NativeProfileStore:
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
                      similarity_provider, similarity_auto)))
+                if candidate.library_readonly_db is not None and candidate.library_image_root is None:
+                    from .library_repository import legacy_library_image_root
+                    try:
+                        images = legacy_library_image_root(candidate.library_readonly_db)
+                        validate_readonly_boundaries((self.root,), (images,))
+                    except (OSError, ValueError, sqlite3.Error):
+                        raise NativeProfileError('旧DBの保存先を確認できません。画像フォルダーを明示してください。') from None
+                    candidate = replace(candidate, library_image_root=images)
                 _check_config(candidate, self.root, live_paths=True, legacy_live_paths=not cookie_only)
                 if candidate == previous:
                     self._connection.execute('COMMIT')

@@ -22,6 +22,15 @@ from .account_scope import AccountMismatch, AccountScope, BoundSchedulerLedger, 
 
 
 VALID_INTERVALS = frozenset({0, 6, 12, 24, 48})
+
+
+def legacy_schedule_preferences(settings):
+    interval = settings.get('auto_check_interval_hours')
+    startup = settings.get('check_on_startup')
+    hours = next((hours for hours in VALID_INTERVALS if str(hours) == interval), None)
+    if hours is None and startup not in ('0', '1'):
+        return None
+    return (24 if hours is None else hours, startup == '1')
 # The original had no limit on the star authors of the periodic check (scheduler.py:182). The 128
 # here only guarded the hand-typed ID box; the ledger's own limit is the follow list (10,000).
 MAX_FAVOURITES = 100_000
@@ -255,7 +264,7 @@ class ManagedScheduler:
             return (tuple(row[0] for row in self._db.execute('SELECT author_id FROM favourite_authors ORDER BY author_id'))
                     if exists else ())
 
-    def __init__(self, managed_root: Path):
+    def __init__(self, managed_root: Path, *, legacy_defaults=None):
         root = Path(managed_root)
         if not root.is_absolute() or not root.is_dir() or root.is_symlink():
             raise ScheduleError('scheduler requires existing isolated managed root')
@@ -298,6 +307,16 @@ class ManagedScheduler:
                  None if existing_database else 'app'))
             self._db.execute("UPDATE schedule SET next_due_utc=? WHERE id=1 AND interval_hours=24 AND last_due_utc IS NULL AND next_due_utc IS NULL AND last_status='never'",
                              (_timestamp(datetime.now(timezone.utc) + timedelta(hours=24)),))
+            if legacy_defaults is not None:
+                hours, startup = legacy_defaults
+                due = _timestamp(datetime.now(timezone.utc) + timedelta(hours=hours)) if hours else None
+                # Only a pristine application default can be replaced. An
+                # older unbound ledger still follows the account guard.
+                self._db.execute(
+                    "UPDATE schedule SET interval_hours=?,startup_check=?,next_due_utc=?,revision=revision+1 "
+                    "WHERE id=1 AND settings_origin='app' AND revision=1 AND last_due_utc IS NULL "
+                    "AND last_status='never' AND interval_hours=24 AND startup_check=0",
+                    (hours, int(startup), due))
             self._db.execute('CREATE TABLE IF NOT EXISTS dispatch_history (slot TEXT PRIMARY KEY, status TEXT NOT NULL, started_utc TEXT NOT NULL, finished_utc TEXT, authors INTEGER NOT NULL DEFAULT 0, accepted INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, error_code TEXT)')
             self._db.execute('CREATE TABLE IF NOT EXISTS dispatch_items (slot TEXT NOT NULL, work_id TEXT NOT NULL, author_id TEXT NOT NULL, operation_id TEXT NOT NULL UNIQUE, job_id TEXT, accepted_fingerprint TEXT, state TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(slot,work_id))')
             item_columns = {row[1] for row in self._db.execute('PRAGMA table_info(dispatch_items)')}

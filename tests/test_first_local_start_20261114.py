@@ -39,17 +39,59 @@ def test_protocol_registration_points_to_source_entry_usable_without_pythonpath(
 
     _, recovered, registered = _stub_native(monkeypatch)
     with isolated_test_workspace(workspace(tmp_path)):
-        assert bootstrap.main(['--native', '--profile-root', str(tmp_path / 'profile')]) == 0
+        assert bootstrap.main(['--native', '--no-extension-bridge',
+                               '--profile-root', str(tmp_path / 'profile')]) == 0
     assert not recovered
     command = registered[0]['protocol_command']
+    assert '--no-extension-bridge' in command
     assert command.endswith(' -- "%1"')
     assert str(tmp_path / 'profile') in command
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', PYTHONUTF8='1')
     env.pop('PYTHONPATH', None)
-    completed = subprocess.run(command.removesuffix(' -- "%1"') + ' --help',
+    from json import loads
+
+    completed = subprocess.run(command.removesuffix(' -- "%1"') + ' --check -- "pixivvault://start"',
                                cwd=tmp_path, env=env, capture_output=True, timeout=30)
     assert completed.returncode == 0
-    assert b'--profile-root' in completed.stdout
+    info = loads(completed.stdout)
+    assert info['native_requested'] and info['pixiv_actions_policy'] == 'preferences'
+    assert (tmp_path / 'profile' / 'logs' / 'crash_log.txt').is_file()
+
+
+@pytest.mark.parametrize('existing_shared_owner', [False, True])
+def test_uri_cold_start_prepares_the_owned_s_drive_runtime(tmp_path, monkeypatch, existing_shared_owner):
+    import tempfile
+    from pathlib import PureWindowsPath
+    from pixivvault_nicegui import native_startup
+
+    profile = tmp_path / 'standalone profile'
+    store = NativeProfileStore(profile)
+    store.close()
+    probes = []
+    monkeypatch.setattr(shared, 'shared_owner_root',
+                        lambda: PureWindowsPath('C:/synthetic/shared-owner'))
+
+    def open_existing():
+        probes.append(True)
+        if not existing_shared_owner:
+            raise shared.SharedStopOwnerAbsent('synthetic missing owner')
+
+    monkeypatch.setattr(shared, 'open_existing_windows_user_stop', open_existing)
+    for key in ('TEMP', 'TMP', 'TMPDIR', 'NICEGUI_STORAGE_PATH', 'WEBVIEW2_USER_DATA_FOLDER'):
+        monkeypatch.setenv(key, str(tmp_path / 'previous-environment'))
+    monkeypatch.setattr(tempfile, 'tempdir', tempfile.tempdir)
+    if not existing_shared_owner:
+        with pytest.raises(shared.SharedStopOwnerAbsent):
+            native_startup.prepare_uri_runtime(profile)
+        assert not (profile / 'runtime').exists()
+    else:
+        native_startup.prepare_uri_runtime(profile)
+        runtime = profile / 'runtime'
+        assert runtime.is_dir()
+        assert Path(tempfile.gettempdir()) == runtime
+        assert Path(os.environ['NICEGUI_STORAGE_PATH']) == runtime / 'nicegui'
+        assert Path(os.environ['WEBVIEW2_USER_DATA_FOLDER']) == runtime / 'webview2'
+    assert probes == [True]
 
 
 @pytest.mark.parametrize('failure', ['empty-owner', 'permission', 'io'])
