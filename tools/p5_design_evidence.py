@@ -535,7 +535,15 @@ DOM_AUDIT = r"""serifSelectors => {
       if (beyondY && /auto|scroll/.test(y) && p.scrollHeight > p.clientHeight+1) return 'scroll';
       if (beyondX && /auto|scroll/.test(x) && p.scrollWidth > p.clientWidth+1) return 'scroll';
       if (beyondX && /hidden|clip/.test(x)) return s.textOverflow === 'ellipsis' ? 'ellipsis' : name(p);
-      if (beyondY && /hidden|clip/.test(y)) return name(p);
+      if (beyondY && /hidden|clip/.test(y)) {
+        // Chromium reports the legacy clamped box as flow-root.
+        const rankingTitleEllipsis = p.matches('.pv-ranking-view .pv-grid .pv-card-title')
+          && ['-webkit-box', 'flow-root'].includes(s.display)
+          && p.clientHeight >= Math.floor(2 * parseFloat(s.lineHeight));
+        if (rankingTitleEllipsis && s.webkitBoxOrient === 'vertical' && s.webkitLineClamp === '2'
+            && p.title && p.title === p.textContent.trim() && box.top >= r.top - 2) return 'ellipsis';
+        return name(p);
+      }
     }
     if (box.right > innerWidth+2 || box.left < -2 || box.bottom > innerHeight+2 || box.top < -2) {
       return 'viewport';

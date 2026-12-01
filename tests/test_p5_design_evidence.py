@@ -88,6 +88,30 @@ def test_recommendation_card_rows_exclude_the_shelf_heading(design_page):
     assert audit_port(design_page)['display_contract']['single_line_cards'] is False
 
 
+def test_ranking_clamp_requires_a_recoverable_full_title(design_page):
+    from tools.p5_design_evidence import audit_port
+
+    title = '長い作品名を原寸で表示する' * 20
+    design_page.evaluate("""title => {
+      document.body.innerHTML = `<section class="pv-ranking-view">
+        <div class="pv-grid"><div class="pv-card-meta">
+          <div class="pv-card-title" style="width:100px"></div>
+        </div></div></section>`;
+      const card = document.querySelector('.pv-card-title');
+      card.textContent = title;
+      card.title = title;
+    }""", title)
+    audit = audit_port(design_page)
+    assert not audit['clipped']
+    assert audit['ellipses']
+    design_page.locator('.pv-card-title').evaluate("(el) => { el.style.maxHeight = '10px'; }")
+    assert audit_port(design_page)['clipped']
+    design_page.locator('.pv-card-title').evaluate("(el) => { el.style.maxHeight = ''; }")
+    design_page.locator('.pv-card-title').evaluate("(el) => el.removeAttribute('title')")
+    audit = audit_port(design_page)
+    assert audit['clipped']
+
+
 def test_default_tour_excludes_download_and_keeps_explicit_replay():
     assert 'download' not in selected_screens(None, include_download=False)
     assert set(selected_screens(None, include_download=True)) == set(SCREENS)
