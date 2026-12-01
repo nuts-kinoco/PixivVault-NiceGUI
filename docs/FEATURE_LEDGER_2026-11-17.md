@@ -247,7 +247,7 @@
 | ID | 元の操作・機能 | 元の場所 | 移植版の場所 | 状態 | 根拠 / 備考 |
 |---|---|---|---|---|---|
 | FL-M01 | キー: →次ページ／←前／i・Tab で詳細／Esc（詳細が開いていれば詳細だけ閉じ、閉じていればビューアを閉じる） | artbook_viewer.py:1100-1146 | ui/viewer_controller.py:71-80, 82-83 | 有 | `['arrowleft','arrowright','i','tab','escape']` |
-| FL-M02 | 詳細パネル（説明・タグ・ブクマ/閲覧/いいね数・遅延取得） | artbook_viewer.py:1333-1440 | ui/artwork_viewer.py:114-115, 384-386 | 有 | 投稿日・ブクマ・閲覧・解像度を表示（artwork_viewer.py:386）。説明文・タグは別実装（viewer_metadata.py） |
+| FL-M02 | 詳細パネル（説明・タグ・ブクマ/閲覧数・遅延取得、説明文が空のときの案内） | artbook_viewer.py:1333-1440 | `ui/artwork_viewer.py`、`ui/viewer_controller.py` の `_show_detail`、`viewer_metadata.py` | 有 | 元の表示は投稿日・ブクマ・閲覧・解像度・保存状態。2026-12-02 隔離再照合。台帳に無かった空の説明文の案内「説明文はありません。」を復元し、取得中と不明を区別した（`test_p3_viewer_author.py`）。 |
 | FL-M03 | ヘッダー 3 ボタン（ブクマ／フォロー／個別 DL）と状態表示 | artbook_viewer.py:587-760, 928-1100 | artwork_viewer.py:41-43、pixiv_action_buttons.py:101-300 | 条件付きで有 | ブクマ・フォローは `pixiv_actions` 接続時（実状態確認付き、上位）。個別 DL は `_unavailable_action`（artwork_viewer.py:41, 127-131）＝保存先未接続では無効 |
 | FL-M04 | 右クリックメニュー 4 項目（pixivで作品ページを開く／作者ページを開く／出さない／保存フォルダを開く） | artbook_viewer.py:849-870 | artwork_viewer.py:44-48（`⋮` に「Pixivで作品を開く」）、author_button（109-112）、ヘッダーの保存フォルダ（FL-B04） | 有 | 「出さない」がビューア内に無し。保存フォルダはヘッダー側。小 **2026-11-18 再ステータス（work dbece97 で確認）**: 今も開いている。ui/artwork_viewer.py に右クリックメニューが無い（grep） **2026-11-19 再ステータス（work 2842b6c、候補・実機未確認）**: ビューアの右クリック（wt-x、tests/test_x_ctx_viewer_20261118.py） |
 | FL-M05 | うごイラ再生（GIF 化）・個別 GIF 保存 | artbook_viewer.py:55-95, 371-440, 1028-1100 | ui/ugoira_view.py、viewer_gif.py、ugoira_gif.py | 条件付きで有 | 旧 M10 部分確認 |

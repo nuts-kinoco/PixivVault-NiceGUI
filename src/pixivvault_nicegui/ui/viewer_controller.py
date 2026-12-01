@@ -702,8 +702,11 @@ class ViewerController:
         return getattr(self.services,'live_client',None) or getattr(getattr(self.services,'ranking_source',None),'reader',None)
 
     def _show_detail(self, data):
+        description = data['description']
+        if description is None:
+            description = '説明は不明'
         self.viewer.set_detail_values(
-            '説明は不明' if data['description'] is None else data['description'],
+            description or '説明文はありません。',
             ('タグは不明',) if data['tags'] is None else data['tags'], data['create_date'],
             data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
 
