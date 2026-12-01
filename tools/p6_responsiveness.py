@@ -567,16 +567,20 @@ def measure(page, base, name, repetitions, cases, offline=False):
             first_counter.wait_for()
             image_ready(100000)
 
+        need_navigation = bool({'viewer_next', 'viewer_burst'}.intersection(cases))
         if 'viewer_open' in cases:
-            for _ in range(repetitions):
+            for index in range(repetitions):
                 elapsed('viewer_open', card.click, ready_first)
+                if need_navigation and index == repetitions - 1:
+                    break
                 page.keyboard.press('Escape')
-                card.wait_for(state='visible')
                 first_counter.wait_for(state='hidden')
-        if not {'viewer_next', 'viewer_burst'}.intersection(cases):
+                card.click(trial=True)
+        if not need_navigation:
             return
-        card.click()
-        ready_first()
+        if 'viewer_open' not in cases:
+            card.click()
+            ready_first()
         def armed():
             if not original:
                 # Pixel paint precedes the verified-image load event's return

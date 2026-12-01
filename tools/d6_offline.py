@@ -105,7 +105,7 @@ def verify_copies(base, database_paths, image_roots):
 def measure_first_open(page, base, original, repetitions, cases, elapsed, color):
     """Use each new page's first visit. The application servers stay running."""
     from PIL import Image
-    from tools.original_run.capture_original import text_control
+    from tools.original_run.capture_original import enable_semantics
 
     if not {'recommend', 'bookmarks'}.intersection(cases):
         return
@@ -121,7 +121,7 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
         try:
             trial.goto(url, timeout=12000)
             if original:
-                trial.locator('flt-semantics-placeholder').evaluate('e => e.click()', timeout=12000)
+                enable_semantics(trial)
             else:
                 trial.wait_for_function('window.did_handshake === true', timeout=12000)
             for operation, (title, expected, label, testid) in targets.items():
@@ -131,13 +131,14 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                     if original and operation == 'bookmarks':
                         trial.get_by_role('button', name='ライブラリ', exact=True).first.click()
                         trial.locator('flt-semantics[aria-label^="Bench Author 000"]').first.wait_for()
-                    if original and operation == 'bookmarks':
-                        button = text_control(trial, label)
-                    elif original:
+                    if original:
                         button = trial.get_by_role('button', name=label, exact=True).first
                     else:
                         button = trial.get_by_test_id(testid)
-                    button.wait_for()
+                    # Let the prerequisite navigation and its Flutter semantics
+                    # settle before dispatching the measured pointer event.
+                    button.click(trial=True)
+                    trial.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
                     if original and operation == 'bookmarks':
                         card = trial.locator(f'flt-semantics[role=group][aria-label*="{title}"]').first
                     elif original:
