@@ -93,7 +93,7 @@ class LegacyQuarantine:
 
     @contextmanager
     def _guard(self):
-        # Readers may recover an interrupted write. All paths acquire the same
+        # Recovery and mutations acquire the same
         # OS fences before the local mutex; never wait on a writer while holding it.
         if self.owner is None:
             with self._mutex:yield
@@ -178,9 +178,9 @@ class LegacyQuarantine:
     def _url_state(self):
         batch = getattr(self._card_batch, 'snapshot', None)
         if batch is None:
-            return self.state(verify_outputs=False)
+            return self.state(verify_outputs=False, recover=False)
         if 'state' not in batch:
-            batch['state'] = self.state(verify_outputs=False)
+            batch['state'] = self.state(verify_outputs=False, recover=False)
         return batch['state']
 
     def _ensure(self):
@@ -343,8 +343,8 @@ class LegacyQuarantine:
                     else any(key.rsplit(':',1)[0]==work_id for key in pages)):
                 raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(intent['source']).name)
 
-    def excluded_pages(self,work_id):
-        state=self.state(verify_outputs=False)
+    def excluded_pages(self,work_id,*,recover=True):
+        state=self.state(verify_outputs=False,recover=recover)
         self.require_available(work_id)
         return frozenset(item['page']-1 for item in state['exclusions'].values()
                          if item['work_id']==work_id)
@@ -565,12 +565,12 @@ class LegacyQuarantineCatalog:
     def __init__(self,store,original,visible,mapping,state):
         self.store=store;self.leaf=ReadonlyLocalMediaCatalog(store.catalog.root,original)
         self.works={w.work_id:w for w in visible.works};self.source_pages=mapping;self.state=state
-    def _page(self,wid,page,*,recover=True,for_url=False):
+    def _page(self,wid,page,*,for_url=False):
         if wid not in self.works or type(page) is not int or not 0<=page<len(self.source_pages[wid]):
             raise MediaMissing('legacy page excluded')
         original=self.source_pages[wid][page]
         # Old viewer pins may retain the old visible map after publication.
-        state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=recover)
+        state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
         if f'{wid}:{original+1}' in state['exclusions']:
             raise MediaMissing('legacy page excluded')
         self.store.require_available(wid,original)
@@ -606,12 +606,7 @@ class LegacyQuarantineCatalog:
         data=out.getvalue()
         return ImageBlob(data,'image/png','"'+sha256(data).hexdigest()+'"')
     def image_token(self,wid,page_no=0,variant='view'):
-        if wid not in self.works or type(page_no) is not int or not 0<=page_no<len(self.source_pages[wid]):
-            raise MediaMissing('legacy page excluded')
-        page=self.source_pages[wid][page_no]
-        state=self.store.state(verify_outputs=False,recover=False)
-        if f'{wid}:{page+1}' in state['exclusions']:
-            raise MediaMissing('legacy page excluded')
+        page=self._page(wid,page_no)
         self.leaf._ensure_index()
         with self.leaf._lock:
             path,member=self.leaf._source(wid,page,variant)
@@ -644,7 +639,7 @@ class LegacyQuarantineCatalog:
     def peek(self, wid, page_no, variant, *, promote=True):
         if promote:
             return None
-        page = self._page(wid, page_no, recover=False)
+        page = self._page(wid, page_no)
         self.leaf._ensure_index(self.works[wid].author_id)
         with self.leaf._lock:
             path, member = self.leaf._source(wid, page, variant)

@@ -302,7 +302,7 @@ class ManagedPixivDownloads:
         cached = getattr(self, '_receipt_cache', {}).get(relative)
         return cached is not None and cached[2] == digest and cached[3]
 
-    def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None):
+    def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True):
         pieces = relative.split("/")
         if (len(pieces) != 3 or pieces[0] not in ("outputs", "generations")
                 or pieces[2] != "receipt.json"
@@ -382,7 +382,7 @@ class ManagedPixivDownloads:
                 exists = native_io_path(item).exists()
                 if not exists:
                     if relocated is None:
-                        relocated = self._generations.relocation_proofs()
+                        relocated = self._generations.relocation_proofs(recover=recover)
                     proof = relocated.get((relative, index - 1))
                     if proof is None or any(proof['item'][key] != entry[key]
                                             for key in ('sha256', 'bytes', 'format', 'width', 'height')):
@@ -604,20 +604,22 @@ class ManagedPixivDownloads:
             raise ManagedPageSelectionChanged('managed page snapshot changed')
         return token
 
-    def _assert_not_stand_in(self, state, work_id: str, page_no: int) -> None:
+    def _assert_not_stand_in(self, state, work_id: str, page_no: int, *, recover=True) -> None:
         current = state['entries'].get(work_id)
         if current is None:
             return
-        receipt, _ = self._receipt(current['relative_receipt'], verify_pages=False)
+        receipt, _ = self._receipt(current['relative_receipt'], verify_pages=False, recover=recover)
         if page_no in _stand_in_pages(receipt):
             raise ManagedPageQuarantined('managed page is quarantined')
 
     def assert_page_visible(self, work_id: str, page_no: int) -> None:
         if self.closed:
             raise ManagedDownloadError('managed download is closed')
-        self._generations.assert_page_visible(work_id, page_no)
-        self._assert_not_stand_in(self._generations.state_snapshot(), work_id, page_no)
-        if self.legacy_quarantine is not None and page_no in self.legacy_quarantine.excluded_pages(work_id):
+        self._generations.assert_page_visible(work_id, page_no, recover=False)
+        state = self._generations.state_snapshot(recover=False)
+        self._assert_not_stand_in(state, work_id, page_no, recover=False)
+        if (self.legacy_quarantine is not None
+                and page_no in self.legacy_quarantine.excluded_pages(work_id, recover=False)):
             raise ManagedPageQuarantined('managed page is quarantined')
 
     def save_pinned_page(self, identity: ManagedPageIdentity):
@@ -701,7 +703,7 @@ class ManagedPixivDownloads:
                         for field in ('sha256', 'bytes', 'format', 'width', 'height')))
 
     def read_saved_page(self, relative_receipt: str, page_no: int, expected_receipt_sha256: str) -> bytes:
-        receipt, digest = self._receipt(relative_receipt, verify_pages=False)
+        receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if digest != expected_receipt_sha256:
             raise ManagedDownloadError('saved page snapshot changed')
         self.assert_page_visible(receipt['work_id'], page_no)
@@ -722,7 +724,7 @@ class ManagedPixivDownloads:
         # The full receipt set is checked at publication / library refresh.
         # For a pinned image request, re-check its manifest and requested bytes
         # only, rather than decoding every page for every thumbnail (O(n²)).
-        receipt, digest = self._receipt(relative_receipt, verify_pages=False)
+        receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if digest != expected_receipt_sha256 or not 0 <= page_no < receipt["page_count"]:
             raise ManagedDownloadError("saved page snapshot changed")
         folder = self.root / relative_receipt.rsplit("/", 1)[0]
@@ -731,7 +733,7 @@ class ManagedPixivDownloads:
         if native_io_path(path).exists():
             data = _read_bounded(path, MAX_PAGE_BYTES)
         else:
-            proof = self._generations.relocation_proofs().get((relative_receipt, page_no))
+            proof = self._generations.relocation_proofs(recover=False).get((relative_receipt, page_no))
             entry = receipt["files"][page_no]
             if proof is None or any(proof['item'][field] != entry[field]
                                     for field in ('sha256', 'bytes', 'format', 'width', 'height')):
@@ -747,16 +749,15 @@ class ManagedPixivDownloads:
     def saved_page_token(self, relative_receipt, page_no, expected_receipt_sha256):
         if self.closed:
             raise ManagedDownloadError('managed download is closed')
-        receipt, digest = self._receipt(relative_receipt, verify_pages=False)
+        receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if (digest != expected_receipt_sha256 or not 0 <= page_no < receipt['page_count']
                 or page_no in _stand_in_pages(receipt)):
             raise ManagedDownloadError('saved page snapshot changed')
         wid = receipt['work_id']
-        self._generations.assert_page_visible(wid, page_no, verify_payloads=False)
-        if self.legacy_quarantine is not None:
-            state = self.legacy_quarantine.state(verify_outputs=False, recover=False)
-            if f'{wid}:{page_no+1}' in state['exclusions']:
-                raise ManagedPageQuarantined('managed page is quarantined')
+        self._generations.assert_page_visible(wid, page_no, verify_payloads=False, recover=False)
+        if (self.legacy_quarantine is not None
+                and page_no in self.legacy_quarantine.excluded_pages(wid, recover=False)):
+            raise ManagedPageQuarantined('managed page is quarantined')
         entry = receipt['files'][page_no]
         path = native_io_path(self.root / relative_receipt).parent / entry['name']
         _safe_path(path, file=True)

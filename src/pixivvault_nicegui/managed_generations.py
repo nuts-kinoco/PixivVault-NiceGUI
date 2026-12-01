@@ -590,11 +590,14 @@ class ManagedGenerations:
         except (OSError, ValueError, TypeError, KeyError, UnicodeError):
             raise ManagedDownloadError('active generation index rejected') from None
 
-    def _recover_if_pending(self):
+    def _recover_if_pending(self, *, recover=True):
         self._pending_fold = None
         head = self._read_head()
         floor = self._read_floor()
         if floor is not None and (head is None or floor['generation'] > head['generation']):
+            if not recover:
+                self._pending_fold = floor
+                return
             try:
                 self._recover_head()
             except ManagedDownloadError as error:
@@ -621,6 +624,11 @@ class ManagedGenerations:
         if (_identity(self.index_path) is not None and
                 hashlib.sha256(_read_shared(self.index_path, _MAX_INDEX_BYTES)).hexdigest()
                 == head['digest']):
+            return
+        if not recover:
+            # A viewer may use the previous index only if assert_consistent
+            # proves that the committed fold has identical logical state.
+            self._pending_fold = floor
             return
         try:
             self._recover_head()
@@ -1195,7 +1203,7 @@ class ManagedGenerations:
         except Exception:
             pass
 
-    def _refresh(self, **quarantine_checks) -> _Loaded:
+    def _refresh(self, *, recover=True, **quarantine_checks) -> _Loaded:
         with self._lock:
             deadline = None
             for attempt in range(8):
@@ -1233,17 +1241,19 @@ class ManagedGenerations:
                 # Keep a cached reader's journal witness until its index moves.
                 if deadline is None:
                     deadline = time.monotonic() + 2.0
-                self._recover_if_pending()
+                self._recover_if_pending(recover=recover)
                 time.sleep(0.01 * (attempt + 1))
             raise ManagedDownloadError('active generation index rejected')
 
-    def _checked(self, *, verify_quarantine_payloads=True, tolerate_missing=False):
+    def _checked(self, *, verify_quarantine_payloads=True, tolerate_missing=False, recover=True):
         """Fresh state plus the quarantine check the old per-call `_index()` did."""
         with self._lock:
             checks = {}
             if not verify_quarantine_payloads or tolerate_missing:
                 checks = dict(verify_quarantine_payloads=verify_quarantine_payloads,
                               tolerate_missing=tolerate_missing)
+            if not recover:
+                checks["recover"] = False
             loaded = self._refresh(**checks)
             packet = loaded.qpacket()
             if packet is None:
@@ -1823,12 +1833,12 @@ class ManagedGenerations:
                          separators=(',', ':')).encode('ascii')
         return hashlib.sha256(raw).hexdigest()
 
-    def state_snapshot(self, *, verify_quarantine_payloads=True, tolerate_missing=False):
+    def state_snapshot(self, *, verify_quarantine_payloads=True, tolerate_missing=False, recover=True):
         """Entries as a read-only view; the revision is an order-free digest kept incrementally."""
-        self._recover_if_pending()
+        self._recover_if_pending(recover=recover)
         with self._lock:
             loaded, (exclusions, operations, enabled) = self._checked(
-                verify_quarantine_payloads=verify_quarantine_payloads, tolerate_missing=tolerate_missing)
+                verify_quarantine_payloads=verify_quarantine_payloads, tolerate_missing=tolerate_missing, recover=recover)
             unconfirmed = frozenset(self._unconfirmed_operations)
             active = loaded.active
             if any(wid not in active for wid in exclusions):
@@ -1840,15 +1850,15 @@ class ManagedGenerations:
                     'revision': revision, 'quarantine_enabled': enabled,
                     'unconfirmed_operations': unconfirmed}
 
-    def relocation_proofs(self):
+    def relocation_proofs(self, *, recover=True):
         """Exact source receipt/page -> verified managed backup for v4 moves.
 
         Never use this to excuse a missing unselected page. Every returned proof
         comes from a validated manifest and immutable original receipt.
         """
-        self._recover_if_pending()
+        self._recover_if_pending(recover=recover)
         with self._lock:
-            loaded, _ = self._checked()
+            loaded, _ = self._checked(recover=recover)
             if loaded.qversion != 4:
                 return {}
             result = {}
@@ -2187,13 +2197,13 @@ class ManagedGenerations:
         return (value.st_dev, value.st_ino, value.st_size,
                 value.st_mtime_ns, value.st_ctime_ns)
 
-    def _visibility_signature(self, *, verify_payloads):
-        self._checked(verify_quarantine_payloads=verify_payloads)
+    def _visibility_signature(self, *, verify_payloads, recover):
+        self._checked(verify_quarantine_payloads=verify_payloads, recover=recover)
         head = self._read_head()
         anchor = None if head is None else (head['generation'], head['id'], head['digest'])
         return self._file_identity(self.index_path), anchor
 
-    def assert_page_visible(self, work_id: str, page_no: int, *, verify_payloads=True) -> None:
+    def assert_page_visible(self, work_id: str, page_no: int, *, verify_payloads=True, recover=True) -> None:
         """Check exclusions without rescanning all artwork for every image.
 
         Only a previously validated index can be cached. Relevant quarantine
@@ -2203,12 +2213,12 @@ class ManagedGenerations:
         wid = _id(work_id)
         if type(page_no) is not int or not 0 <= page_no < MAX_PAGES:
             raise ManagedDownloadError('managed page identity rejected')
-        self._recover_if_pending()
+        self._recover_if_pending(recover=recover)
         with self._lock:
             try:
-                signature = self._visibility_signature(verify_payloads=verify_payloads)
+                signature = self._visibility_signature(verify_payloads=verify_payloads, recover=recover)
             except FileNotFoundError:
-                self._checked(verify_quarantine_payloads=verify_payloads)
+                self._checked(verify_quarantine_payloads=verify_payloads, recover=recover)
                 self._visibility_cache.pop(verify_payloads, None)
                 return
             cached = self._visibility_cache.get(verify_payloads)
@@ -2223,7 +2233,7 @@ class ManagedGenerations:
                         raise ManagedPageQuarantined('managed page is quarantined')
                     return
             self._visibility_cache.pop(verify_payloads, None)
-            _, (exclusions, operations, _) = self._checked(verify_quarantine_payloads=verify_payloads)
+            _, (exclusions, operations, _) = self._checked(verify_quarantine_payloads=verify_payloads, recover=recover)
             watched = {}
             verified_proofs = {}
             for operation_id, operation in operations.items():
@@ -2251,7 +2261,7 @@ class ManagedGenerations:
                             raise ManagedDownloadError('quarantine source proof changed')
                         verified_proofs[key] = proof_identity
                     paths[proof_relative] = verified_proofs[key]
-            if self._visibility_signature(verify_payloads=verify_payloads) != signature:
+            if self._visibility_signature(verify_payloads=verify_payloads, recover=recover) != signature:
                 raise ManagedDownloadError('quarantine index changed')
             self._visibility_cache[verify_payloads] = (signature, exclusions, watched)
             if str(page_no) in exclusions.get(wid, {}):
