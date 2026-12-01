@@ -2,6 +2,7 @@
 
 import json
 import base64
+import ctypes
 import os
 import runpy
 import sqlite3
@@ -19,6 +20,13 @@ def main():
         raise RuntimeError('isolated S: working directory and disabled browser Cookie extraction required')
     if (base / 'cookies.txt').exists():
         raise RuntimeError('Cookie file in Flet fixture')
+    # Match the Flet entry point's runtime preload before our earlier imports.
+    # A WinRT extension can otherwise select its older MSVCP140.dll before
+    # main.py starts and ONNX Runtime loads the environment's companion DLL.
+    runtime = Path(sys.prefix) / 'MSVCP140.dll'
+    if sys.platform == 'win32' and runtime.is_file():
+        ctypes.WinDLL(str(runtime))
+
     (base / 'cache' / 'thumbnails').mkdir(parents=True, exist_ok=True)
     sys.path.insert(0, str(base))
     import flet

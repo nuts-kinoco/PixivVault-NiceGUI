@@ -3,9 +3,13 @@
 No notification is sent at import/construction, and missing native dependency
 never triggers installation or a substitute subprocess.
 """
+import ctypes
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 from importlib import import_module
+from pathlib import Path
 from threading import RLock
 
 
@@ -13,10 +17,31 @@ class NotificationUnavailable(RuntimeError):
     pass
 
 
+@cache
+def _preload_msvc_runtime(runtime_dir):
+    # WinRT bundles an older MSVCP140.dll. If it loads first, ONNX Runtime
+    # can bind it alongside a newer MSVCP140_1.dll and crash the process.
+    runtime = Path(runtime_dir) / 'MSVCP140.dll'
+    if runtime.is_file():
+        ctypes.WinDLL(str(runtime))
+    else:
+        try:
+            ctypes.WinDLL(runtime.name, winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        except FileNotFoundError:
+            # WinRT can still provide notifications on a toast-only install.
+            pass
+
+
+def _prepare_winrt_import():
+    if sys.platform == 'win32':
+        _preload_msvc_runtime(getattr(sys, '_MEIPASS', sys.base_prefix))
+
+
 def windows_notifications_available():
     # A discoverable win11toast module may still be unusable when a WinRT
     # dependency is missing, including in a partially assembled build.
     try:
+        _prepare_winrt_import()
         return callable(getattr(import_module('win11toast'), 'toast', None))
     except (ImportError, OSError):
         return False
@@ -40,8 +65,9 @@ class WindowsToastBackend:
 
     def send_authorized(self, title, body, *, authorize):
         try:
+            _prepare_winrt_import()
             from win11toast import toast
-        except ImportError:
+        except (ImportError, OSError):
             raise NotificationUnavailable('Windows通知の実行依存がありません。') from None
         _authorize_delivery(authorize)
         toast(title,body,app_id='PixivVault')

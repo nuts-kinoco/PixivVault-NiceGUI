@@ -997,37 +997,45 @@ class ManagedGenerations:
         cached = (loaded.witness_directory == directory and
                   all(_identity(path) == signature for path, signature, _ in loaded.witness_entries))
         if not cached:
-            found = []
-            for path in self.root.glob('active-generations-*.*'):
-                match = _JOURNAL_NAME.fullmatch(path.name)
-                if match is None:
-                    continue
-                signature = _identity(path)
-                if match.group(2) == 'journal':
-                    _safe_path(path, file=True)
-                    with _open_shared(path) as stream:
-                        raw_header = stream.readline(4097)
-                    if len(raw_header) > 4096 or not raw_header.endswith(b'\n'):
+            # A queue DB in this root can create or remove a rollback journal
+            # during the scan. Retry the whole witness enumeration if the
+            # directory moved, keeping every witness identity check in place.
+            for _ in range(3):
+                found = []
+                for path in self.root.glob('active-generations-*.*'):
+                    match = _JOURNAL_NAME.fullmatch(path.name)
+                    if match is None:
+                        continue
+                    signature = _identity(path)
+                    if match.group(2) == 'journal':
+                        _safe_path(path, file=True)
+                        with _open_shared(path) as stream:
+                            raw_header = stream.readline(4097)
+                        if len(raw_header) > 4096 or not raw_header.endswith(b'\n'):
+                            raise ValueError()
+                        record = json.loads(raw_header, object_pairs_hook=_json_unique)
+                        if (type(record) is not dict
+                                or record.keys() != {'id', 'kind', 'version', 'generation', 'parent'}
+                                or record['id'] != match.group(1) or record['kind'] != _JOURNAL_KIND
+                                or record['version'] != 3 or type(record['parent']) is not str
+                                or not _SHA.fullmatch(record['parent'])):
+                            raise ValueError()
+                    else:
+                        record = json.loads(_read_shared(path, 4096), object_pairs_hook=_json_unique)
+                        if (type(record) is not dict or record.keys() != {'id', 'records', 'chain', 'generation'}
+                                or record['id'] != match.group(1)):
+                            raise ValueError()
+                    generation = record.get('generation')
+                    if type(generation) is not int or generation < 1 or _identity(path) != signature:
                         raise ValueError()
-                    record = json.loads(raw_header, object_pairs_hook=_json_unique)
-                    if (type(record) is not dict
-                            or record.keys() != {'id', 'kind', 'version', 'generation', 'parent'}
-                            or record['id'] != match.group(1) or record['kind'] != _JOURNAL_KIND
-                            or record['version'] != 3 or type(record['parent']) is not str
-                            or not _SHA.fullmatch(record['parent'])):
-                        raise ValueError()
-                else:
-                    record = json.loads(_read_shared(path, 4096), object_pairs_hook=_json_unique)
-                    if (type(record) is not dict or record.keys() != {'id', 'records', 'chain', 'generation'}
-                            or record['id'] != match.group(1)):
-                        raise ValueError()
-                generation = record.get('generation')
-                if type(generation) is not int or generation < 1 or _identity(path) != signature:
-                    raise ValueError()
-                found.append((path, signature, generation))
-            if _identity(self.root) != directory:
+                    found.append((path, signature, generation))
+                observed_directory = _identity(self.root)
+                if observed_directory == directory:
+                    loaded.witness_directory, loaded.witness_entries = directory, tuple(found)
+                    break
+                directory = observed_directory
+            else:
                 raise ValueError()
-            loaded.witness_directory, loaded.witness_entries = directory, tuple(found)
         if any(generation > loaded.generation and not
                (folding and generation == floor['generation']
                 and _JOURNAL_NAME.fullmatch(path.name).group(1) == floor['id'])
