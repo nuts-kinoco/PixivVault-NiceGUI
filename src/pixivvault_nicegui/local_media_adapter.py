@@ -94,7 +94,7 @@ def _saved_title(title: str) -> str:
 class ReadonlyLocalMediaCatalog:
     """Identifies exact ID/page still images only; never writes or extracts ZIPs."""
 
-    def __init__(self, image_root: Path, snapshot: LibrarySnapshot):
+    def __init__(self, image_root: Path, snapshot: LibrarySnapshot, *, capture_file_mtimes=False):
         root = Path(image_root).absolute()
         if not root.is_dir() or root.is_symlink():
             raise ValueError("explicit existing non-symlink image root required")
@@ -104,6 +104,7 @@ class ReadonlyLocalMediaCatalog:
         self._index_lock = Lock()
         self._closed = False
         self._locations: dict[tuple[str, int], tuple[tuple[Path, str | None], ...]] = {}
+        self._file_mtimes: dict[Path, int] | None = {} if capture_file_mtimes else None
         self._novel_covers: dict[tuple[str, int], tuple[tuple[Path, str | None], ...]] = {}
         self._failed_authors: set[str] = set()
         self._ambiguous: set[tuple[str, int]] = set()
@@ -296,7 +297,7 @@ class ReadonlyLocalMediaCatalog:
                 return match.group(1)
         return None
 
-    def _index(self, works) -> tuple[dict, set, set, set, dict]:
+    def _index(self, works, file_mtimes) -> tuple[dict, set, set, set, dict]:
         locations = defaultdict(list)
         covers = defaultdict(list)
         failed_authors: set[str] = set()
@@ -323,8 +324,10 @@ class ReadonlyLocalMediaCatalog:
             unique_titles[author_id] = {title: items[0] for title, items in by_title.items()
                                         if title and len(items) == 1}
 
-        def append(location: tuple[Path, str | None], matches) -> None:
+        def append(location: tuple[Path, str | None], matches, mtime=None) -> None:
             matches = tuple(matches)
+            if matches and mtime is not None and file_mtimes is not None:
+                file_mtimes[location[0]] = mtime
             if len(matches) > 1:
                 ambiguous.update(matches)
             for key in matches:
@@ -415,7 +418,7 @@ class ReadonlyLocalMediaCatalog:
                                         if novel_id is not None:
                                             covers[(novel_id, 0)].append((path, None))
                                     append((path, None), resolve(rel_name, author_id, author_works,
-                                                                 unique_titles[author_id]))
+                                                                 unique_titles[author_id]), info.st_mtime_ns)
                         except OSError:
                             continue
         # Legacy direct bookmark placement: ☆ブックマーク(owner)/作者(uid)_題名(workid)_N.png
@@ -445,7 +448,7 @@ class ReadonlyLocalMediaCatalog:
                                 continue
                             suffix_name = path.stem[match.end():] + path.suffix
                             append((path, None), resolve(suffix_name, author_id, author_works,
-                                                         unique_titles[author_id]))
+                                                         unique_titles[author_id]), info.st_mtime_ns)
             except OSError:
                 continue
         return ({key: tuple(items) for key, items in locations.items()},
@@ -491,8 +494,9 @@ class ReadonlyLocalMediaCatalog:
                     works = {wid: w for wid, w in self.works.items()
                              if w.author_id not in self._indexed_authors}
             self._active_index_generation = generation
+            file_mtimes = {} if self._file_mtimes is not None else None
             try:
-                locations, failures, ambiguous, uncertain_authors, covers = self._index(works)
+                locations, failures, ambiguous, uncertain_authors, covers = self._index(works, file_mtimes)
             finally:
                 self._active_index_generation = None
             self._analysis_checkpoint()
@@ -500,6 +504,8 @@ class ReadonlyLocalMediaCatalog:
                 if self._closed or self._generation != generation:
                     raise MediaUnavailable("obsolete library index")
                 self._locations.update(locations)
+                if self._file_mtimes is not None:
+                    self._file_mtimes.update(file_mtimes)
                 self._novel_covers.update(covers)
                 self._failed_authors.update(failures)
                 self._ambiguous.update(ambiguous)
@@ -873,6 +879,8 @@ class ReadonlyLocalMediaCatalog:
             self._closed = True
             if self._shared_cache is not None:self._shared_cache.close()
             self._locations.clear()
+            if self._file_mtimes is not None:
+                self._file_mtimes.clear()
             self._novel_covers.clear()
             self._failed_authors.clear()
             self._ambiguous.clear()
@@ -891,6 +899,8 @@ class ReadonlyLocalMediaCatalog:
                 raise MediaUnavailable("catalog closed")
             self.works = {work.work_id: work for work in snapshot.works}
             self._locations.clear()
+            if self._file_mtimes is not None:
+                self._file_mtimes.clear()
             self._novel_covers.clear()
             self._failed_authors.clear()
             self._ambiguous.clear()

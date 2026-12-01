@@ -137,8 +137,8 @@ async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_p
     image_root.mkdir()
     with database.conn as db:
         db.executemany('INSERT INTO works(work_id, title, user_id, page_count, content_type, last_backup) '
-                       'VALUES (?, ?, ?, 1, ?, ?)', [
-                           (str(10000 + index), 'Fixture', str(index), 'illust', '2026-11-20')
+                       'VALUES (?, ?, ?, ?, ?, ?)', [
+                           (str(10000 + index), 'Fixture', str(index), 2, 'illust', '2026-11-20')
                            for index in range(100, 161)])
     database.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     database.conn.execute('PRAGMA journal_mode=DELETE')
@@ -146,7 +146,10 @@ async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_p
     for author_id in (100, 160):
         folder = image_root / f'Author({author_id})'
         folder.mkdir()
-        Image.new('RGB', (4, 4)).save(folder / f'Fixture({10000 + author_id}).png')
+        for page in (1, 2):
+            path = folder / f'Fixture({10000 + author_id})_{page}.png'
+            Image.new('RGB', (4, 4)).save(path)
+            os.utime(path, (1000 + page, 1000 + page))
     copies = tmp_path / 'legacy-snapshots'
     copies.mkdir()
     services = ApplicationServices(0, library_readonly_db=db_path,
@@ -161,13 +164,23 @@ async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_p
         return scandir(path)
 
     monkeypatch.setattr(os, 'scandir', record)
+    backup_stats = []
+    original_stat = Path.lstat
+
+    def record_stat(path):
+        backup_stats.append(path)
+        return original_stat(path)
+
+    monkeypatch.setattr(Path, 'lstat', record_stat)
     try:
         rows, missing, images = await services.recent_legacy_backup_authors()
         try:
-            assert [(row.author_id, row.work_id) for row in rows] == [('160', '10160')]
+            assert [(row.author_id, row.work_id, row.page_no) for row in rows] == [('160', '10160', 1)]
             assert missing == 59
             assert image_root / 'Author(160)' in scanned
             assert image_root / 'Author(100)' not in scanned
+            assert image_root / 'Author(160)' / 'Fixture(10160)_1.png' not in backup_stats
+            assert image_root / 'Author(160)' / 'Fixture(10160)_2.png' in backup_stats
         finally:
             images.close()
 

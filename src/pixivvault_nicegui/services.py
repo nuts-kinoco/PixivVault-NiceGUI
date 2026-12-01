@@ -1992,7 +1992,7 @@ class ApplicationServices:
                 raise RuntimeError('legacy backup history unavailable')
             snapshot = await asyncio.to_thread(read_history_snapshot)
             from .local_media_adapter import ReadonlyLocalMediaCatalog
-            catalog = ReadonlyLocalMediaCatalog(self.library_image_root, snapshot)
+            catalog = ReadonlyLocalMediaCatalog(self.library_image_root, snapshot, capture_file_mtimes=True)
             try:
                 if self.closing:
                     raise RuntimeError('application closing')

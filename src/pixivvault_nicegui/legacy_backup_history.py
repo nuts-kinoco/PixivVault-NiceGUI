@@ -13,7 +13,7 @@ import re
 from zipfile import BadZipFile, ZipFile
 
 from .library_models import LibrarySnapshot
-from .local_media_adapter import ReadonlyLocalMediaCatalog, _safe_path_stat
+from .local_media_adapter import ReadonlyLocalMediaCatalog
 
 
 _AUTHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -116,6 +116,7 @@ def legacy_backup_authors(snapshot: LibrarySnapshot, images, image_root: Path,
     with catalog._lock:
         locations = tuple((key, paths) for key, paths in catalog._locations.items()
                           if key[0] in works_by_id)
+        file_mtimes = dict(catalog._file_mtimes)
 
     zip_dates = {}
     by_author = {author.author_id: [] for author in authors}
@@ -124,10 +125,9 @@ def legacy_backup_authors(snapshot: LibrarySnapshot, images, image_root: Path,
         for path, member in sources:
             try:
                 if member is None:
-                    info = _safe_path_stat(path, catalog.root)
-                    if info is None:
-                        continue
-                    score = (1, info.st_mtime_ns)
+                    # Checked during this refresh's scan. The selected page
+                    # still goes through external_target's checked open.
+                    score = (1, file_mtimes[path])
                 else:
                     if path not in zip_dates:
                         with catalog._checked_open(path) as file, ZipFile(file) as archive:
