@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 import pytest
 from nicegui import Client,ui
-from pixivvault_nicegui.managed_scheduler import ManagedScheduler,submit_author_batch
+from pixivvault_nicegui.managed_scheduler import ManagedScheduleRunner,ManagedScheduler,submit_author_batch
 from pixivvault_nicegui.account_scope import AccountScope, OwnedListing
 from pixivvault_nicegui.author_media import AuthorMediaCandidate
 from pixivvault_nicegui.author_download import Difference
@@ -55,6 +55,12 @@ async def test_accepted_count_visible_before_next_author_finishes(tmp_path,route
         task=asyncio.create_task(asyncio.to_thread(submit_author_batch,services,('11','12'),
             cancellation=cancel,ledger=ledger,slot='generated-progress'))
         assert await asyncio.to_thread(entered.wait,5)
+        # The first saved receipt can be verified while the next author is
+        # still being listed. Keep the batch running until admission ends.
+        fingerprint, = ledger.reconcile_expected_fingerprints({})['123']
+        assert ledger.reconcile_jobs(queue, {'123': fingerprint}, account_id=None) == ('123',)
+        during, = ledger.history()
+        assert (during['status'], during['accepted'], during['finished_utc']) == ('running', 1, None)
         await view.refresh()
         assert len(queue)==1
         assert ledger.history()[0]['accepted']==1
@@ -74,5 +80,32 @@ async def test_accepted_count_visible_before_next_author_finishes(tmp_path,route
             try:await asyncio.wait_for(task,12)
             except ValueError:pass
         if view is not None:view.close()
+        client.delete()
+        ledger.close()
+
+
+@pytest.mark.asyncio
+async def test_active_claim_is_not_shown_as_a_recovered_interrupt(tmp_path):
+    ledger = ManagedScheduler(tmp_path)
+    runner = ManagedScheduleRunner(ledger, lambda *_: None)
+    now = datetime.now(timezone.utc)
+    client = Client(ui.page('/generated-flr01-active-claim'))
+    view = None
+    try:
+        ledger.configure_all(
+            author_ids=('11', '12'), interval_hours=24, startup_check=True,
+            expected_revision=ledger.snapshot().revision, now=now, account_id=None)
+        assert runner._claim_reserved(now, startup=True)
+        assert ledger.snapshot().last_status == 'interrupted'
+        services = SimpleNamespace(managed_scheduler=ledger, managed_schedule_runner=runner,
+                                   reconcile_managed_scheduler=lambda: None)
+        with client:
+            view = SchedulerView(services)
+        await view.refresh()
+        assert '定期状態: 実行中' in view.status.text
+        assert not view.ack_button.visible
+    finally:
+        if view is not None:
+            view.close()
         client.delete()
         ledger.close()
