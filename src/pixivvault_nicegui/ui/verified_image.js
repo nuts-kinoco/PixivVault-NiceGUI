@@ -49,6 +49,8 @@ export default {
     alt: { type: String, default: '' },
     retain_previous: { type: Boolean, default: false },
     preload_src: { type: String, default: '' },
+    alternate_preload_src: { type: String, default: '' },
+    alternate_preload_step: { type: Number, default: 0 },
     use_preload: { type: Boolean, default: false },
     park_decoded: { type: Boolean, default: false },
     auto_reveal: { type: Boolean, default: false },
@@ -63,7 +65,7 @@ export default {
       return [this.src, this.request_id, this.retain_previous, this.awaiting_source];
     },
     preloadRequest() {
-      return [this.preload_src, this.request_id];
+      return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id];
     },
     renderedFrames() {
       return this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
@@ -75,11 +77,16 @@ export default {
     preloadRequest: { flush: 'post', handler() { this.preload(); } },
   },
   mounted() {
-    if (this.auto_reveal) this.floatingTarget = this.$el.closest('.pv-viewer-overlay')?.parentElement;
+    this.viewerOverlay = this.$el.closest('.pv-viewer-overlay');
+    if (this.auto_reveal) this.floatingTarget = this.viewerOverlay?.parentElement;
+    this.viewerOverlay?.addEventListener('pointerover', this.preloadForNavigation, true);
+    this.viewerOverlay?.addEventListener('keydown', this.preloadForNavigation, true);
     this.verify();
     this.preload();
   },
   beforeUnmount() {
+    this.viewerOverlay?.removeEventListener('pointerover', this.preloadForNavigation, true);
+    this.viewerOverlay?.removeEventListener('keydown', this.preloadForNavigation, true);
     this.version += 1;
     clearTimeout(this.elapsedTimer);
     this.frames = [];
@@ -111,27 +118,60 @@ export default {
       expectedResource.hash = '';
       return actualResource.href === expectedResource.href;
     },
+    preloadForNavigation(event) {
+      if (!this.alternate_preload_step || this.state !== 'ready') return;
+      let step;
+      if (event.type === 'keydown') {
+        if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing ||
+            event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+        step = {ArrowLeft: -1, ArrowRight: 1}[event.key];
+      } else {
+        const button = event.target.closest('.pv-viewer-page-prev, .pv-viewer-page-next');
+        if (!button || button.matches(':disabled, .disabled, [aria-disabled="true"]')) return;
+        step = button.matches('.pv-viewer-page-prev') ? -1 : 1;
+      }
+      if (!step) return;
+      this.navigationHint = {owner: this.request_id, step};
+      this.preload();
+    },
+    async decodeFrame(frame) {
+      await this.$nextTick();
+      const image = this.imageNodes.get(frame.id);
+      if (!image) throw new Error('candidate image was not mounted');
+      await image.decode();
+      if (image !== this.imageNodes.get(frame.id) || image.getAttribute('src') !== frame.url ||
+          !image.complete || !image.naturalWidth || !image.naturalHeight ||
+          !this.resourceMatches(image, frame.url)) {
+        throw new Error('candidate image changed before verification');
+      }
+      return image;
+    },
     async preload() {
       // While the shelf viewer is closed this same slot can hold its last
       // verified first page; it is not a second prefetch allocation.
       if (!this.preload_src && this.park_decoded && this.preloadFrame?.parked &&
           this.preloadFrame.owner === this.request_id) return;
+      const step = this.navigationHint?.owner === this.request_id ? this.navigationHint.step : 0;
+      const source = step && step === this.alternate_preload_step && this.alternate_preload_src
+        ? this.alternate_preload_src : this.preload_src;
+      const url = this.imageUrl(source);
+      if (source && this.preloadFrame?.url === url && this.preloadFrame.owner === this.request_id) {
+        if (this.alternate_preload_step) this.preloadFrame.reusableWhileDecoding = true;
+        return;
+      }
+      if (this.preloadFrame && !this.preloadFrame.ready) {
+        this.imageNodes.get(this.preloadFrame.id)?.removeAttribute('src');
+      }
       this.preloadFrame = null;
-      const source = this.preload_src;
       if (!source.startsWith('/media/')) return;
-      const frame = {id: --this.preloadSerial, url: this.imageUrl(source),
-                     owner: this.request_id, ready: false};
+      const frame = {id: --this.preloadSerial, url, owner: this.request_id, ready: false,
+                     reusableWhileDecoding: Boolean(this.alternate_preload_step)};
       this.preloadFrame = frame;
+      frame.decoded = this.decodeFrame(frame);
       const current = () => this.preloadFrame?.id === frame.id && frame.owner === this.request_id;
       try {
-        await this.$nextTick();
-        if (!current()) return;
-        const image = this.imageNodes.get(frame.id);
-        await image.decode();
-        if (current() && image === this.imageNodes.get(frame.id) && image.complete &&
-            image.naturalWidth && image.naturalHeight && this.resourceMatches(image, frame.url)) {
-          this.preloadFrame.ready = true;
-        }
+        await frame.decoded;
+        if (current()) this.preloadFrame.ready = true;
       } catch (_) {
         if (current()) this.preloadFrame = null;
       }
@@ -186,27 +226,35 @@ export default {
       // hidden node's src untouched so promotion cannot cause another fetch.
       // The verified-view query only restricts whether that route can read
       // metadata. It does not change the requested catalog, page or bytes.
-      const warmed = this.use_preload && preloaded?.ready &&
+      const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) &&
         preloaded.owner + 1 === this.request_id &&
         preloaded.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
-      const candidate = warmed ? preloaded : {id: version, url};
+      let candidate = warmed ? preloaded : {id: version, url};
       this.frames = [...this.frames, candidate];
       try {
-        if (!warmed) await this.$nextTick();
-        if (version !== this.version) return;
-        const image = this.imageNodes.get(candidate.id);
-        if (!image) throw new Error('candidate image was not mounted');
-        // Decode the actual mounted candidate while it remains invisible.
-        // Promotion keeps this exact keyed node, so no second undecoded img is created.
-        if (!warmed) await image.decode();
+        let image;
+        if (warmed) {
+          try {
+            image = candidate.ready ? this.imageNodes.get(candidate.id) : await candidate.decoded;
+          } catch (_) {
+            // The cache-only endpoint may miss after an eviction. Only the
+            // confirmed foreground selection may retry through the normal route.
+            if (version !== this.version || source !== this.src) return;
+            candidate = {id: version, url};
+            this.frames = front ? [front, candidate] : [candidate];
+            image = await this.decodeFrame(candidate);
+          }
+        } else {
+          image = await this.decodeFrame(candidate);
+        }
         if (version !== this.version || source !== this.src) return;
-        if (image !== this.imageNodes.get(candidate.id) || image.getAttribute('src') !== candidate.url ||
+        if (!image || image !== this.imageNodes.get(candidate.id) || image.getAttribute('src') !== candidate.url ||
             !image.complete || !image.naturalWidth || !image.naturalHeight) {
           throw new Error('candidate image changed before verification');
         }
         // 画素のHTTP資源も照合する。ブラウザが保持する古いfragmentだけを除く。
         // サーバーへは引き続き捕捉した要求のfragmentを送り、世代検証を維持する。
-        if (!this.resourceMatches(image, warmed ? preloaded.url : url)) {
+        if (!this.resourceMatches(image, candidate.url)) {
           throw new Error('decoded image resource does not match request');
         }
         this.displayVersion = candidate.id;

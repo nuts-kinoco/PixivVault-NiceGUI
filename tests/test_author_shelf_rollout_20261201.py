@@ -31,7 +31,7 @@ def test_shelf_neighbor_priority_is_bounded_and_does_not_repeat_displayed_page()
 
 
 
-def _fixture_shelf(tmp_path):
+def _fixture_shelf(tmp_path, *, third_page=False):
     from zipfile import ZipFile
     from types import SimpleNamespace
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
@@ -48,8 +48,10 @@ def _fixture_shelf(tmp_path):
     with ZipFile(tmp_path / 'Archive(92).zip', 'w') as archive:
         archive.writestr('Art(101)/101_p0.png', png('red'))
         archive.writestr('Art(101)/101_p1.png', png('blue'))
+        if third_page:
+            archive.writestr('Art(101)/101_p2.png', png('yellow'))
     snapshot = LibrarySnapshot((
-        LibraryWork(Artwork('101', 'ZIP', 'Archive', author_id='92', page_count=2), '92'),
+        LibraryWork(Artwork('101', 'ZIP', 'Archive', author_id='92', page_count=2 + third_page), '92'),
         LibraryWork(Artwork('102', 'Folder', 'Shelf', author_id='91'), '91'),
     ))
     prefs = PreferencesStore(tmp_path / 'shelf.sqlite3')
@@ -355,7 +357,7 @@ async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_a
     from nicegui import Client, ui
     from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
 
-    svc, catalog, cache = _fixture_shelf(tmp_path)
+    svc, catalog, cache = _fixture_shelf(tmp_path, third_page=True)
     client = Client(ui.page('/_author_shelf_cache_only'))
     try:
         with client:
@@ -384,9 +386,15 @@ async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_a
             shelf.move_page(1)
             shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
             await shelf._lookahead
-            assert '/101/0/view.png' in shelf.viewer_image.props['preload_src']
+            assert '/101/2/view.png' in shelf.viewer_image.props['preload_src']
+            assert '/101/0/view.png' in shelf.viewer_image.props['alternate_preload_src']
+            assert shelf.viewer_image.props['alternate_preload_step'] == -1
             shelf.move_page(-1)
             assert shelf.viewer_image.props['use_preload'] is True
+            assert shelf.viewer_image.props['alternate_preload_src'] == ''
+            # Page one is already cached. Offer it with the foreground request
+            # instead of waiting for a browser paint and a second socket update.
+            assert '/101/1/view.png' in shelf.viewer_image.props['preload_src']
             cache.clear()
             with pytest.raises(ValueError):
                 svc.images.get_versioned(token, '101', 1, 'view', verified_view=True)
