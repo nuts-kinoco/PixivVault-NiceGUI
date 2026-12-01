@@ -93,6 +93,64 @@ import pytest
 
 
 @pytest.mark.asyncio
+async def test_sqlite_progress_write_does_not_block_the_next_page_and_drains_on_shutdown(tmp_path):
+    import asyncio
+    from threading import Event, get_ident
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    prefs = svc.preferences
+    entered, release = Event(), Event()
+    ui_thread = get_ident()
+
+    class WriteProbe:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def execute(self, sql, *args):
+            if sql.startswith(('BEGIN IMMEDIATE', 'INSERT INTO author_reading_positions')):
+                assert get_ident() != ui_thread
+                entered.set()
+                assert release.wait(5)
+            return self.connection.execute(sql, *args)
+
+    prefs._conn = WriteProbe(prefs._conn)
+    client = Client(ui.page('/_author_shelf_async_position'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            shelf.open('101', 0)
+            assert catalog.get('101', 0).data
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            assert await asyncio.to_thread(entered.wait, 5)
+            shelf.move_page(1)
+            assert catalog.get('101', 1).data
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            assert shelf.positions['101'].source_page == 1
+            hub.close()
+        release.set()
+        await asyncio.to_thread(prefs.close)
+        restored = PreferencesStore(prefs.path)
+        try:
+            assert restored.author_reading_position('92', '101').source_page == 1
+        finally:
+            restored.close()
+    finally:
+        release.set()
+        client.delete()
+        svc.images.close()
+        await asyncio.to_thread(prefs.close)
+        cache.close()
+
+
+@pytest.mark.asyncio
 async def test_confirmed_zip_page_is_saved_when_the_shelf_closes_immediately(tmp_path):
     from types import SimpleNamespace
     from nicegui import Client, ui

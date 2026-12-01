@@ -216,7 +216,7 @@ class SavedAuthorGallery(GalleryView):
                 position = ShelfReadingPosition(*descriptor)
                 if self.positions.get(wid) != position:
                     prefs = getattr(self.source, 'preferences', None)
-                    write = getattr(prefs, 'save_author_reading_position', None)
+                    write = getattr(prefs, 'queue_author_reading_position', None)
                     if callable(write):
                         write(self.author_id, wid, position)
                     self._resume_markers_dirty |= wid not in self.positions
