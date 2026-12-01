@@ -139,18 +139,24 @@ class AccountFollowup:
                 if (sync or reader_ready) and old == account:
                     await self._signal_following_ready(account, store)
                 return
-            snapshot = await asyncio.to_thread(store.snapshot, account)
         except Exception:
             return
-        # Inline: the startup check task (which the first ranking fetch waits
-        # for) finishes after this, so the two requests are not contending.
+        # Reserve before reading the timestamp. A late snapshot must not
+        # start a second sync after a newer snapshot has already committed.
         if self._running:
             return
-        if sync_is_due(snapshot.last_synced_at):
-            self._running = True
-            from .shared_events import emit_shared
-            emit_shared(getattr(self, '_shared_event_services', None), '起動時フォローリスト自動同期を開始します...', level='info')
-            await self._sync(account, store)
+        self._running = True
+        try:
+            try:
+                snapshot = await asyncio.to_thread(store.snapshot, account)
+            except Exception:
+                return
+            if not self.binding._closed and self.auto_sync_enabled() and sync_is_due(snapshot.last_synced_at):
+                from .shared_events import emit_shared
+                emit_shared(getattr(self, '_shared_event_services', None), '起動時フォローリスト自動同期を開始します...', level='info')
+                await self._sync(account, store, automatic=True)
+        finally:
+            self._running = False
         await self._signal_following_ready(account, store)
 
     async def _signal_following_ready(self, account, store):
@@ -225,14 +231,16 @@ class AccountFollowup:
         except Exception:
             pass
 
-    async def _sync(self, account, store, failed_notice=NOTICE_SYNC_FAILED, first_reader=None):
+    async def _sync(self, account, store, failed_notice=NOTICE_SYNC_FAILED, first_reader=None, *, automatic=False):
         """``_running`` is already set by the caller; always cleared here."""
         from .managed_network_stop_gate import ManagedNetworkGateBusy
         try:
             for attempt in range(self.busy_retries + 1):
+                if automatic and not self.auto_sync_enabled():
+                    return
                 try:
                     reader, first_reader = first_reader, None
-                    count = await self._attempt(account, store, reader)
+                    count = await self._attempt(account, store, reader, automatic=automatic)
                 except (ManagedNetworkGateBusy, FollowingSyncError) as error:
                     transient = (isinstance(error, ManagedNetworkGateBusy)
                                  or type(error) is FollowingSyncError)
@@ -251,7 +259,7 @@ class AccountFollowup:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if not self.binding._closed:
+            if not self.binding._closed and (not automatic or self.auto_sync_enabled()):
                 from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
                 from .shared_events import emit_shared
                 if isinstance(error, (ManagedNetworkStopped, ManagedNetworkGateStorageError, FollowingSyncCancelled)):
@@ -262,7 +270,7 @@ class AccountFollowup:
         finally:
             self._running = False
 
-    async def _attempt(self, account, store, reader=None):
+    async def _attempt(self, account, store, reader=None, *, automatic=False):
         """One gated run; the saved list changes only when the whole fetch succeeded."""
         cookie = self.binding._configured_cookie()
         if cookie is None or self.binding._closed:
@@ -279,7 +287,8 @@ class AccountFollowup:
                 self.binding._requests[key] = reader
             result = await asyncio.to_thread(
                 store.sync, _PinnedReader(reader, account),
-                cancelled=lambda: self.binding._closed, timeout=120)
+                cancelled=lambda: self.binding._closed or (automatic and not self.auto_sync_enabled()),
+                timeout=120)
             return len(result.following)
         finally:
             with self.binding._reader_lock:
