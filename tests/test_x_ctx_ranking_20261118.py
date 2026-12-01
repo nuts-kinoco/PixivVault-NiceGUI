@@ -3,6 +3,7 @@
 実 NiceGUI の部品・偽の Pixiv 書き込み/保存キュー・隔離した専用設定のみ。通信なし。
 """
 import asyncio
+from contextlib import closing
 from inspect import isawaitable
 from types import SimpleNamespace as NS
 
@@ -330,6 +331,50 @@ async def test_queue_item_uses_existing_explicit_save_with_stable_operation(tmp_
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_ranking_queue_accepts_new_save_after_previous_job_fails(tmp_path, monkeypatch):
+    from test_f37_library_bulk_download import DetailSource
+    from test_managed_download_services import terminal
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    source = DetailSource()
+    source.fail_images = True
+    managed_root = tmp_path / 'managed'
+    services = ApplicationServices(live_client=source, pixiv_download_root=managed_root)
+    reader = Reader()
+    reader.rows = [row(202)]
+    services.ranking_source = RankingSource(reader)
+    services.acquire_ranking_images = lambda records: Pin(records)
+    client = Client(ui.page('/_x_ctx_rank_retry'))
+    try:
+        await services.refresh_bookmark_cache()
+        source.detail = services.download_candidates()[0]
+        with client, closing(RankingView(services)) as view:
+            view.set_active(True)
+            await view.load()
+            await card_click(view, '202', 'queue')
+            failed, = services.static_jobs.snapshot()
+            await asyncio.to_thread(terminal, services.static_jobs, failed.job_id, 'error')
+            assert not services.managed_downloads.saved_receipts()
+
+            source.fail_images = False
+            await card_click(view, '202', 'queue')
+            retried, previous = services.static_jobs.snapshot()
+            assert previous.job_id == failed.job_id and previous.state == 'error'
+            result = await asyncio.to_thread(terminal, services.static_jobs, retried.job_id)
+            assert result.done == result.total == 2
+            assert view.action_status.text == 'ダウンロードキューへ積みました。'
+            saved, = services.managed_downloads.saved_receipts()
+            assert saved[0] == result.result
+    finally:
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+    with closing(ApplicationServices(live_client=DetailSource(), pixiv_download_root=managed_root)) as reopened:
+        receipt, = reopened.managed_downloads.saved_receipts()
+        assert receipt == saved
 
 
 @pytest.mark.asyncio
