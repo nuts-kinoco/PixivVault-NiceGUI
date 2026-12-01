@@ -57,6 +57,7 @@ async def test_personal_actual_controls_append_filter_and_persistence(tmp_path,m
             view.add_tag('tag');await view.load();first=view.gallery.cards['123'];assert view.page.offset==1
             transport.response={'illusts':[raw(124)],'next_url':'next'};await view.load(append=True)
             assert view.gallery.cards['123'] is first and len(view.gallery.cards)==2 and pins[0].closed
+            view._toggle_filters()
             view.exclude.set_value('tag');view.local_changed();assert view.gallery.state.total_count==0
             assert view.page.offset==2 and view.gallery.more_cell.visible
             view.save();assert vault.ranking_preferences()['filters']['tags_exclude']==['tag']

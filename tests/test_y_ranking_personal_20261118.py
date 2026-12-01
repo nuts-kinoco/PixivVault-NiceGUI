@@ -121,6 +121,7 @@ async def test_active_chips_row_shows_current_conditions_and_hides_when_empty(mo
             view = await open_view(services, vault)
             assert chips(view) == [('exclude_hidden_works', '出さない作品を除外')]
             assert view.chips_row.visible
+            view._toggle_filters()
             view.author_max.set_value(2)
             view.date.set_value('1week')
             view.include.set_value('x\ny')
@@ -149,6 +150,7 @@ async def test_clicking_a_chip_removes_that_one_condition_only(monkeypatch):
     try:
         with client:
             view = await open_view(services, vault)
+            view._toggle_filters()
             view.author_max.set_value(3)
             view.date.set_value('1year')
             view.include.set_value('x\ny')
@@ -179,6 +181,7 @@ async def test_clear_all_chip_returns_every_condition_to_its_default(monkeypatch
     try:
         with client:
             view = await open_view(services, vault)
+            view._toggle_filters()
             view.author_max.set_value(3)
             view.exclusions['exclude_hidden_works'].set_value(False)
             view.exclusions['exclude_downloaded'].set_value(True)
@@ -220,16 +223,15 @@ async def test_server_side_conditions_search_again_by_themselves(monkeypatch):
     try:
         with client:
             view = await open_view(services, vault)
-            assert not view.gallery._viewer_slot.props.get('active')
-            assert not view.gallery._viewer_slot.default_slot.children
+            assert view.gallery.viewer is None
             view.set_active(False)
             view.set_active(True)
-            assert not view.gallery._viewer_slot.default_slot.children
+            assert view.gallery.viewer is None
             view.add_tag('tag')
             await settle(view)
             assert [c['bookmark_min'] for c in vault.calls] == [0]
-            assert view.gallery._viewer_slot.props['active']
             assert view.gallery.viewer is not None
+            view._toggle_filters()
             view.bookmarks.set_value(1000)
             await settle(view)
             assert [c['bookmark_min'] for c in vault.calls] == [0, 1000]
@@ -263,6 +265,7 @@ async def test_clear_conditions_and_bookmark_chip_search_again(monkeypatch):
         with client:
             view = await open_view(services, vault)
             view.add_tag('tag')
+            view._toggle_filters()
             view.bookmarks.set_value(5000)
             await settle(view)
             assert vault.calls[-1]['bookmark_min'] == 5000
@@ -289,6 +292,7 @@ async def test_no_automatic_search_without_tags_or_when_search_is_unavailable(mo
     try:
         with client:
             view = await open_view(services, vault)
+            view._toggle_filters()
             view.bookmarks.set_value(1000)
             await settle(view)
             assert vault.calls == []  # タグ無し

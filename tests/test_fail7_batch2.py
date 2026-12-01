@@ -154,6 +154,7 @@ async def test_z04_network_retains_results_and_local_library_continues(tmp_path,
             assert 'transport-failed' in caplog.text and 'private-error-must-not-log' not in caplog.text
             assert not library.load_error and library.search_input.enabled
             assert view.fetch_button.enabled
+            view._toggle_filters()
             view.include.set_value('local')
             assert view.page is previous and not view.gallery.cards
     finally:

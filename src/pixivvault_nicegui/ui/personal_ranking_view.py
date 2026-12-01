@@ -10,7 +10,6 @@ from ..personal_ranking import (PersonalRankingSource,normalize_personal_filters
 from ..external_vault import RANKING_CANDIDATES_OPEN_KEY
 from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready
 from .action_controls import refresh_button
-from .deferred_slot import DeferredSlot
 from .library_filter_panel import LibraryFilterPanel
 from .ranking_view import RankingView,_ViewServices,_RankingGallery
 
@@ -96,6 +95,7 @@ class PersonalRankingView(RankingView):
             else:
                 ui.add_head_html(f'<script>{_CANDIDATE_TAGS}</script>')
 
+        self.exclusions = {}
         self._context_snapshot = {}
         self._context_base = {}
         self._context_revision = None
@@ -161,26 +161,6 @@ class PersonalRankingView(RankingView):
             with ui.row().classes('pv-library-body pv-personal-body w-full no-wrap'):
                 self.filter_panel = LibraryFilterPanel.container(
                     testid='personal-filter-panel', label=f'{PERSONAL_RANKING_LABEL}の絞り込み')
-                with self.filter_panel:
-                    self.filter_controls = DeferredSlot()
-                with self.filter_controls:
-                    ui.label('絞り込み').classes('pv-library-heading pv-serif-heading')
-                    self.bookmarks=ui.select(dict(_BOOKMARK_PRESETS),value=self.filters['bookmark_min'],label='ブクマ数下限').props('outlined dense data-testid=personal-bookmarks')
-                    self.sort=ui.select(dict(_SORT_PRESETS),value=self.filters['sort'],label='並び順').props('outlined dense data-testid=personal-sort')
-                    self.start_date=ui.input('検索開始日 YYYY-MM-DD').props('outlined dense data-testid=personal-start-date')
-                    self.end_date=ui.input('検索終了日 YYYY-MM-DD').props('outlined dense data-testid=personal-end-date')
-                    self.date=ui.select({k:label for k,label,_ in _DATE_PRESETS},value=self.filters['date_preset'],label='投稿日').props('outlined dense data-testid=personal-date-preset')
-                    self.include=ui.textarea('含むタグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_include'])).props('outlined dense data-testid=personal-tags-include')
-                    self.exclude=ui.textarea('除外タグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_exclude'])).props('outlined dense data-testid=personal-tags-exclude')
-                    self.author_max=ui.number('1 作者の上限（0 は無制限）',value=self.filters['per_author_max'],min=0,precision=0).props('outlined dense data-testid=personal-author-max')
-                    ui.label('タグ・投稿日・作者上限は取得済み結果に反映します。ブクマ数と並び順を変えると再検索します。').classes('pv-subtitle')
-                    self.exclusions={}
-                    for key,label in (('exclude_downloaded','保存済みを除外'),('exclude_hidden_authors','非表示作者を除外'),('exclude_hidden_works','非表示作品を除外'),('exclude_hated','嫌いな作品を除外')):
-                        testid = 'personal-' + key.replace('_', '-')
-                        self.exclusions[key]=ui.checkbox(label,value=self.filters[key]).props(f'dense data-testid={testid}')
-                    with ui.row().classes('gap-1'):
-                        ui.button('この条件を保存',on_click=self.save).props('outline dense no-caps data-testid=personal-save-filters')
-                        ui.button('条件をクリア',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-clear-filters')
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
@@ -192,19 +172,43 @@ class PersonalRankingView(RankingView):
                 self.gallery.empty.set_text('検索結果はまだありません。')
                 self.gallery.empty.set_visibility(True)
                 self.gallery.counter.set_text('未取得')
-        for control in (self.start_date,self.end_date):control.on_value_change(lambda _:self.changed())
-        # 元 ranking_tab.py:1935-1947, 2012-2022, 2036-2038: サーバー側条件（ブクマ数下限・並び順・R-18）と条件クリアは再検索する。
-        for control in (self.bookmarks,self.sort,self.r18,self.ai):control.on_value_change(lambda _:self.server_changed())
-        for control in (self.date,self.include,self.exclude,self.author_max,*self.exclusions.values()):control.on_value_change(lambda _:self.local_changed())
+        for control in (self.r18, self.ai):
+            control.on_value_change(lambda _: self.server_changed())
         self._local_revision_timer=ui.timer(1.0, self._sync_local_context) if getattr(services, 'local_tag_view', None) is not None else None
         self.client.on_delete(self.close);self.availability();self._refresh_chips()
+
+    def _build_filter_controls(self):
+        if self.filter_panel.default_slot.children:
+            return
+        with self.filter_panel:
+            ui.label('絞り込み').classes('pv-library-heading pv-serif-heading')
+            self.bookmarks=ui.select(dict(_BOOKMARK_PRESETS),value=self.filters['bookmark_min'],label='ブクマ数下限').props('outlined dense data-testid=personal-bookmarks')
+            self.sort=ui.select(dict(_SORT_PRESETS),value=self.filters['sort'],label='並び順').props('outlined dense data-testid=personal-sort')
+            self.start_date=ui.input('検索開始日 YYYY-MM-DD').props('outlined dense data-testid=personal-start-date')
+            self.end_date=ui.input('検索終了日 YYYY-MM-DD').props('outlined dense data-testid=personal-end-date')
+            self.date=ui.select({k:label for k,label,_ in _DATE_PRESETS},value=self.filters['date_preset'],label='投稿日').props('outlined dense data-testid=personal-date-preset')
+            self.include=ui.textarea('含むタグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_include'])).props('outlined dense data-testid=personal-tags-include')
+            self.exclude=ui.textarea('除外タグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_exclude'])).props('outlined dense data-testid=personal-tags-exclude')
+            self.author_max=ui.number('1 作者の上限（0 は無制限）',value=self.filters['per_author_max'],min=0,precision=0).props('outlined dense data-testid=personal-author-max')
+            ui.label('タグ・投稿日・作者上限は取得済み結果に反映します。ブクマ数と並び順を変えると再検索します。').classes('pv-subtitle')
+            for key,label in (('exclude_downloaded','保存済みを除外'),('exclude_hidden_authors','非表示作者を除外'),('exclude_hidden_works','非表示作品を除外'),('exclude_hated','嫌いな作品を除外')):
+                testid = 'personal-' + key.replace('_', '-')
+                self.exclusions[key]=ui.checkbox(label,value=self.filters[key]).props(f'dense data-testid={testid}')
+            with ui.row().classes('gap-1'):
+                ui.button('この条件を保存',on_click=self.save).props('outline dense no-caps data-testid=personal-save-filters')
+                ui.button('条件をクリア',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-clear-filters')
+        for control in (self.start_date,self.end_date):control.on_value_change(lambda _:self.changed())
+        # 元 ranking_tab.py:1935-1947, 2012-2022, 2036-2038: サーバー側条件（ブクマ数下限・並び順・R-18）と条件クリアは再検索する。
+        for control in (self.bookmarks,self.sort):control.on_value_change(lambda _:self.server_changed())
+        for control in (self.date,self.include,self.exclude,self.author_max,*self.exclusions.values()):control.on_value_change(lambda _:self.local_changed())
+        self._update_exclusion_controls()
 
     def _toggle_filters(self):
         if self.closed or not self.active:
             return
         opened = not self.filter_panel.visible
         if opened:
-            self.filter_controls.mount()
+            self._build_filter_controls()
         self.filter_panel.set_visibility(opened)
         self.filter_toggle.props['aria-expanded'] = str(opened).lower()
 
@@ -336,6 +340,8 @@ class PersonalRankingView(RankingView):
         self.gallery.more_cell.set_visibility(False)
         self.gallery.counter.set_text('未取得')
     def current_filters(self):
+        if not self.filter_panel.default_slot.children:
+            return normalize_personal_filters(self.filters)
         return normalize_personal_filters(dict(bookmark_min=self.bookmarks.value,sort=self.sort.value,date_preset=self.date.value,
             tags_include=str(self.include.value or '').splitlines(),tags_exclude=str(self.exclude.value or '').splitlines(),per_author_max=self.author_max.value,
             **{k:bool(v.value) for k,v in self.exclusions.items()}))
@@ -443,9 +449,14 @@ class PersonalRankingView(RankingView):
                 self.notice.set_text('取得で検索します。まだ結果はありません。')
         self.notice.props.set_bool('data-error', self._search_failure_notice is not None or (
             self.page is not None and bool(self.page.remote_error) and self._current_page()))
-        context=self.context()
-        for key,context_key in EXCLUSION_CONTEXT:
-            self.exclusions[key].set_enabled(context_key in context)
+        self._update_exclusion_controls()
+
+    def _update_exclusion_controls(self):
+        if self.exclusions:
+            context = self.context()
+            for key, context_key in EXCLUSION_CONTEXT:
+                self.exclusions[key].set_enabled(context_key in context)
+
     def changed(self):
         self.epoch+=1;self._refresh_chips()
         self._clear_borrow_choice()
@@ -486,6 +497,7 @@ class PersonalRankingView(RankingView):
     def remove_condition(self,key):
         """チップ 1 つぶんの条件だけを既定へ戻す（元 ranking_tab.py:2323-2354）。"""
         if self.closed:return
+        self._build_filter_controls()
         if key=='bookmark_min':self.bookmarks.set_value(0)
         elif key=='date_preset':self.date.set_value('all')
         elif key=='per_author_max':self.author_max.set_value(0)
@@ -498,6 +510,9 @@ class PersonalRankingView(RankingView):
         if self.page is not None:self.render()
         elif not self.closed:self.notice.set_text('取得済み結果がありません。タグを選んで取得してください。')
     def clear_filters(self):
+        if self.closed:
+            return
+        self._build_filter_controls()
         defaults=normalize_personal_filters({})
         self.bookmarks.set_value(defaults['bookmark_min']);self.sort.set_value(defaults['sort'])
         self.date.set_value(defaults['date_preset']);self.include.set_value('');self.exclude.set_value('');self.author_max.set_value(0)

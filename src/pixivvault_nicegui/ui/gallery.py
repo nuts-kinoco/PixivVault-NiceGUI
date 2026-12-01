@@ -16,7 +16,6 @@ from .grid_layout import MAX_COLUMNS
 from .card_context_menu import MenuEntry
 from .card_grid import CardGrid, MoreCell
 from .card_size_control import size_buttons, update_size_buttons
-from .deferred_slot import DeferredSlot
 from .viewer_controller import ViewerController
 
 
@@ -68,7 +67,7 @@ class GalleryView(ViewerController):
         self.viewer = None
         self._viewer_state = self.state
         self._viewer_active = True
-        self._viewer_slot = DeferredSlot() if defer_empty_viewer else None
+        self._viewer_slot = self.root.parent_slot if defer_empty_viewer else None
         if self._viewer_slot is None:
             self._build_viewer()
         else:
@@ -203,7 +202,6 @@ class GalleryView(ViewerController):
             with self._viewer_slot:
                 self._build_viewer()
             self._viewer_active = active
-            self._viewer_slot.mount()
         artworks = {art.work_id: art for art in self.state.visible_items}
         prepared = [(work_id, self._card_data(art, rank))
                     for rank, (work_id, art) in enumerate(artworks.items(), start=1)]

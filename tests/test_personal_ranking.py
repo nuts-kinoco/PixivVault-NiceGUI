@@ -46,11 +46,16 @@ def test_premium_does_not_require_main_cookie_or_silent_fallback():
 
 
 def test_personal_filter_drawer_preserves_search_controls():
+    from types import SimpleNamespace
+
     from nicegui import Client, ui
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
 
     services = ApplicationServices(1)
+    services.external_vault = SimpleNamespace(
+        ranking_preferences=lambda: {'filters': {'tags_include': ['fixture']}},
+        status=lambda: {}, close=lambda: None)
     client = Client(ui.page('/_personal_filter_drawer'))
     try:
         with client:
@@ -59,16 +64,19 @@ def test_personal_filter_drawer_preserves_search_controls():
             assert view.filter_toggle.props['aria-expanded'] == 'false'
             assert view.filter_toggle.props['aria-controls'] == view.filter_panel.html_id
             assert view.filter_panel.parent_slot.parent is view.gallery.root.parent_slot.parent
-            controls = [view.bookmarks, view.sort, view.start_date, view.end_date,
-                        view.date, view.include, view.exclude, view.author_max, *view.exclusions.values()]
-            assert view.filter_controls.parent_slot.parent is view.filter_panel
-            assert all(control.parent_slot.parent is view.filter_controls for control in controls)
+            assert not view.filter_panel.default_slot.children
             previous = view.current_filters(), view._server_key()
+            assert previous[0]['tags_include'] == ['fixture']
             view._toggle_filters()
             assert not view.filter_panel.visible and view.filter_toggle.props['aria-expanded'] == 'false'
+            assert not view.filter_panel.default_slot.children
             view.active = True
             view._toggle_filters()
             assert view.filter_panel.visible and view.filter_toggle.props['aria-expanded'] == 'true'
+            controls = [view.bookmarks, view.sort, view.start_date, view.end_date,
+                        view.date, view.include, view.exclude, view.author_max, *view.exclusions.values()]
+            assert all(control.parent_slot.parent is view.filter_panel for control in controls)
+            assert view.include.value == 'fixture'
             view._toggle_filters()
             assert not view.filter_panel.visible and view.filter_toggle.props['aria-expanded'] == 'false'
             assert (view.current_filters(), view._server_key()) == previous

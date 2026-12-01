@@ -31,7 +31,7 @@ def make_media_library(services):
 
 def make_personal_ranking(services):
     view = PersonalRankingView(services)
-    assert not view.gallery._viewer_slot.default_slot.children
+    assert view.gallery.viewer is None
     view.gallery.replace_artworks(services.artworks)
     return view
 
