@@ -1,4 +1,7 @@
 ﻿import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -72,3 +75,38 @@ def test_mark_ahead_of_rolled_back_head_is_rejected(tmp_path, reader_mode):
     head.write_bytes(old_head)
     with pytest.raises(ManagedDownloadError, match='index rejected'):
         (observer if reader_mode == 'warm' else mg.ManagedGenerations(root)).entries()
+
+
+def test_committed_append_survives_a_concurrent_job_database_write(tmp_path, monkeypatch):
+    root = make_root(tmp_path)
+    writer = mg.ManagedGenerations(root)
+    writer.prepare_for_publication()
+    previous = publish(writer, root, '1000')
+    journal_id = journal_of(root).stem.removeprefix('active-generations-')
+    prepared = writer.stage_dir / f'append-{journal_id}.prepared'
+    original_glob = Path.glob
+    injected = False
+
+    with closing(sqlite3.connect(root / 'jobs.sqlite3')) as queue:
+        queue.execute('PRAGMA journal_mode=DELETE')
+        queue.execute('CREATE TABLE queue_probe(value INTEGER)')
+        queue.commit()
+
+        def glob(path, pattern, *args, **kwargs):
+            nonlocal injected
+            if (path == root and pattern == 'active-generations-*.*' and not injected
+                    and prepared.is_file() and json.loads(prepared.read_bytes())['phase'] == 'committed'):
+                # A queue checkpoint can create a rollback journal in the
+                # same root while the generation witnesses are being read.
+                queue.execute('INSERT INTO queue_probe VALUES (1)')
+                assert (root / 'jobs.sqlite3-journal').is_file()
+                injected = True
+            return original_glob(path, pattern, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, 'glob', glob)
+            current = publish(writer, root, '1001')
+        assert injected
+        queue.commit()
+
+    assert mg.ManagedGenerations(root).entries() == {'1000': previous, '1001': current}
