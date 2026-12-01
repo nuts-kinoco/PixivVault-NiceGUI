@@ -800,8 +800,12 @@ def mechanics(audits, theme, key):
             if audit["background_pixel"] != shell_measure.ORIG["bg"][theme]:
                 flags.append(f"page pixel {kind}")
     selected_bg = shell_measure.ORIG["selected_tab_bg"][theme]
-    if any(shell_measure.hexcolor(tab["bg"]) != selected_bg for tab in port["shell"]["tabs"] if tab["active"]):
+    selected_text = shell_measure.ORIG["selected_tab_text"][theme]
+    active = [tab for tab in port["shell"]["tabs"] if tab["active"]]
+    if any(shell_measure.hexcolor(tab["bg"]) != selected_bg for tab in active):
         flags.append("selected tab background")
+    if any(shell_measure.hexcolor(tab["color"]) != selected_text for tab in active):
+        flags.append("selected tab text")
     if port.get("active_tab_pixel") not in {None, selected_bg}:
         flags.append("selected tab pixel")
     return sorted(set(flags))

@@ -62,7 +62,7 @@ def test_nav_sample_uses_the_fill_and_skips_an_obscured_tab(design_page, tmp_pat
     monkeypatch.setattr(design, 'navigate_port', lambda *_args, **_kwargs: None)
     path = tmp_path / 'port.png'
     visible = design.capture_view(design_page, 'queue', 'port', path, {}, 'normal')
-    assert visible['active_tab_pixel'] == '#2d3844'
+    assert visible['active_tab_pixel'] == '#232b34'
     design_page.evaluate("""() => document.body.insertAdjacentHTML('beforeend',
         '<div style="position:fixed;inset:0;background:#0008;z-index:100"></div>')""")
     obscured = design.capture_view(design_page, 'metadata', 'port', path, {}, 'normal')
@@ -70,6 +70,22 @@ def test_nav_sample_uses_the_fill_and_skips_an_obscured_tab(design_page, tmp_pat
     assert not any('selected tab' in flag for flag in design.mechanics({'port': obscured}, 'dark', 'metadata'))
     obscured['shell']['tabs'][0]['bg'] = 'rgb(255, 0, 0)'
     assert 'selected tab background' in design.mechanics({'port': obscured}, 'dark', 'metadata')
+
+
+@pytest.mark.parametrize(('theme', 'ground', 'foreground'), [
+    ('dark', '#232b34', '#a1cafd'),
+    ('light', '#e1e7f1', '#36618e'),
+])
+def test_selected_nav_colors_match_original_capture(design_page, theme, ground, foreground):
+    from tools.shell_measure import hexcolor
+
+    colors = design_page.evaluate("""theme => {
+      document.body.className = 'body--' + theme;
+      document.body.innerHTML = '<nav class="pv-nav"><button class="q-btn pv-tab pv-tab-active">キュー</button></nav>';
+      const style = getComputedStyle(document.querySelector('.pv-tab-active'));
+      return [style.backgroundColor, style.color];
+    }""", theme)
+    assert [hexcolor(c) for c in colors] == [ground, foreground]
 
 
 def test_recommendation_card_rows_exclude_the_shelf_heading(design_page):

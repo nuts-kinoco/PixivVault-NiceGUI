@@ -40,8 +40,9 @@ ORIG = {
     # 元の画像（1280x800 ダーク/ライト共通の位置）で、アイコン等の「描画の外接矩形」を測る範囲 (x0, y0, x1, y1)。
     "ink_boxes": {"tab_icon": (18, 272, 46, 298), "banner_icon": (18, 200, 50, 250), "switch": (325, 126, 382, 164)},
     "bg": {"dark": "#111418", "light": "#f8f9ff"},
-    "selected_tab_bg": {"dark": "#2d3844", "light": "#d3dde9"},
-    "selected_tab_text": {"dark": "#9ec7f9", "light": "#3d6692"},
+    # P5 2026-12-01: cursor outside the button, both sizes and both themes.
+    "selected_tab_bg": {"dark": "#232b34", "light": "#e1e7f1"},
+    "selected_tab_text": {"dark": "#a1cafd", "light": "#36618e"},
     "tab_text": {"dark": "#e1e2e8", "light": "#191c20"},
     "icon": {"dark": "#c3c6cf", "light": "#43474e"},
     "banner_bg": {"dark": "#32353a", "light": "#e1e2e8"},
@@ -284,7 +285,7 @@ def compare(results, out: Path):
             ("ページ背景(計算値)", ORIG["bg"][theme], hexcolor(d["page"]["bg"])),
             ("ページ背景(画素)", ORIG["bg"][theme], d["pixels"]["bg"]),
             ("選択タブ 文字", ORIG["selected_tab_text"][theme], hexcolor(sel["color"])),
-            ("選択タブ 地(計算値)", ORIG["selected_tab_bg"][theme] + "（元は約 19% 相当）", hexcolor(sel["bg"])),
+            ("選択タブ 地(計算値)", ORIG["selected_tab_bg"][theme], hexcolor(sel["bg"])),
             ("選択タブ 地(画素)", ORIG["selected_tab_bg"][theme], d["pixels"]["selected_tab_bg"]),
             ("非選択タブ 文字", ORIG["tab_text"][theme], hexcolor(unsel["color"])),
             ("ヘッダーアイコン 色", ORIG["icon"][theme], hexcolor(d["icons"][0]["color"])),

@@ -24,6 +24,7 @@ CSS = """
   --pv-download-accent-text:#0096FA; --pv-download-danger-text:#f16c6c;
   --pv-auth-red:#ef5350; --pv-auth-green:#66bb6a; --pv-auth-yellow:#ffee58; --pv-auth-blue:#42a5f5; --pv-auth-primary:#0096FA;
   --pv-tab-selected:#2d3844; --pv-fill:#0096FA; --pv-on-fill:#ffffff; --pv-on-fill-lib:#e8e8ef;
+  --pv-nav-selected-bg:#232b34; --pv-nav-selected-text:#a1cafd;
   --pv-bg:var(--pv-bg-vault); --pv-surface:var(--pv-bg-surface); --pv-raised:var(--pv-bg-card); --pv-border:var(--pv-border-vault); --pv-text:var(--pv-text-main); --pv-muted:var(--pv-text-muted); --pv-overlay:var(--pv-glass-bg); }
 /* ライトは元(暗色カードが残る)と違い、本人の裁定で明るいカードにする。 */
 body.body--light { --pv-page:#f8f9ff; --pv-bg-vault:#f3f5fb; --pv-bg-surface:#ffffff; --pv-bg-card:#eef1f8; --pv-border-vault:#c7cdd7; --pv-glass-bg:rgba(255,255,255,.96); --pv-text-main:#191c20; --pv-text-muted:#4b5058; --pv-text-elsewhere:#3a3f47;
@@ -32,6 +33,7 @@ body.body--light { --pv-page:#f8f9ff; --pv-bg-vault:#f3f5fb; --pv-bg-surface:#ff
   --pv-auth-red:#c62828; --pv-auth-green:#2e7d32; --pv-auth-yellow:#7a5c00; --pv-auth-blue:#1565c0; --pv-auth-primary:#00639b;
   /* ライトは主色の塗り・文字を 4.5:1 以上にする。Quasar の主色（ui.colors が body に直接置く）も !important で差し替える。 */
   --pv-tab-selected:#d3dde9; --pv-fill:#00639b; --pv-on-fill:#ffffff; --pv-on-fill-lib:#ffffff; --q-primary:var(--pv-fill) !important;
+  --pv-nav-selected-bg:#e1e7f1; --pv-nav-selected-text:#36618e;
   /* var() は宣言した要素で解決されるので、別名は光側でも宣言し直す（:root の別名は暗色のまま残る）。 */
   --pv-bg:var(--pv-bg-vault); --pv-surface:var(--pv-bg-surface); --pv-raised:var(--pv-bg-card); --pv-border:var(--pv-border-vault); --pv-text:var(--pv-text-main); --pv-muted:var(--pv-text-muted); --pv-overlay:var(--pv-glass-bg); }
 
@@ -122,7 +124,7 @@ body {
   transform:translate(-50%, -50%);
 }
 .pv-nav .q-btn.pv-tab { background:transparent !important; border:0 !important; color:var(--pv-on-surface) !important; }
-.pv-nav .q-btn.pv-tab.pv-tab-active { background:var(--pv-tab-selected) !important; color:var(--pv-primary) !important; }
+.pv-nav .q-btn.pv-tab.pv-tab-active { background:var(--pv-nav-selected-bg) !important; color:var(--pv-nav-selected-text) !important; }
 .pv-tab-disabled { opacity:.48; cursor:not-allowed; }
 .pv-toolbar { background:var(--pv-surface); padding:16px; border-radius:12px; width:100%; display:flex; flex-wrap:wrap; align-items:center; gap:12px; flex-shrink:0; }
 .pv-search { flex:1 1 240px; min-width:160px; }
