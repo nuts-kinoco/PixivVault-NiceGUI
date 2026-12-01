@@ -75,6 +75,9 @@ class RankingCardMenus:
             self.undo_button = ui.button('元に戻す', on_click=self.undo_last_hide).props(
                 'flat dense no-caps data-testid=ranking-hide-undo')
             self.undo_button.set_visibility(False)
+        self._hidden_dialog_parent = ui.context.slot.parent
+
+    def _build_hidden_overlay(self) -> None:
         with managed_dialog(return_focus=self.manage_button).props('data-testid=ranking-hidden-dialog') as self.hidden_dialog:
             with ui.card().classes('pv-hidden-card').style('min-width:min(520px,90vw)'):
                 with ui.row().classes('items-center w-full'):
@@ -244,8 +247,12 @@ class RankingCardMenus:
         return await self.undo_hide(work_id) if work_id else False
 
     def open_hidden_overlay(self) -> None:
-        if not self._usable() or self.__dict__.get('hidden_dialog') is None:
+        parent = self.__dict__.get('_hidden_dialog_parent')
+        if not self._usable() or parent is None:
             return
+        if self.__dict__.get('hidden_dialog') is None:
+            with parent:
+                self._build_hidden_overlay()
         self._load_hidden_now()
         self._refresh_hide_ui()
         self.hidden_dialog.open()
