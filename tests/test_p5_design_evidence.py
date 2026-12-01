@@ -4,6 +4,47 @@ import pytest
 from tools.p5_design_evidence import PROFILES, SCREENS, compose, selected_screens
 
 
+@pytest.fixture(scope='module')
+def design_browser():
+    playwright = pytest.importorskip('playwright.sync_api')
+    with playwright.sync_playwright() as runner, runner.chromium.launch(
+        channel='msedge', headless=True,
+        args=['--disable-background-networking', '--disable-component-update',
+              '--proxy-server=http://127.0.0.1:1', '--host-resolver-rules=MAP * ~NOTFOUND'],
+    ) as browser:
+        yield browser
+
+
+@pytest.fixture
+def design_page(design_browser):
+    from pixivvault_nicegui.ui.theme import CSS
+
+    page = design_browser.new_page(viewport={'width': 1280, 'height': 800})
+    page.route('**/*', lambda route: route.abort())
+    page.add_style_tag(content=CSS)
+    try:
+        yield page
+    finally:
+        page.close()
+
+
+def test_settings_expansion_uses_original_serif_heading(design_page):
+    from tools.p5_design_evidence import audit_port
+
+    design_page.evaluate("""() => document.body.innerHTML = `
+        <div class="pv-settings-expansion">
+          <div class="q-expansion-item__container">
+            <div class="q-item"><div class="q-item__label">画像解析・GPU</div></div>
+            <div class="q-expansion-item__content"><div class="q-item__label">本文</div></div>
+          </div>
+        </div>`""")
+    audit = audit_port(design_page)
+    headings = {item['text']: item for item in audit['text']}
+    assert 'Yu Mincho' in headings['画像解析・GPU']['font']
+    assert headings['画像解析・GPU']['serif']
+    assert not headings['本文']['serif']
+
+
 def test_default_tour_excludes_download_and_keeps_explicit_replay():
     assert 'download' not in selected_screens(None, include_download=False)
     assert set(selected_screens(None, include_download=True)) == set(SCREENS)
