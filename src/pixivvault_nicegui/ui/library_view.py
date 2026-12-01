@@ -1052,7 +1052,6 @@ class LibraryView(ViewerController):
             self.close_viewer(restore_focus=False, apply_deferred=False)
         self.state.close()
         self._viewer_state.close()
-        self._clear_pages()
         self._bookmark_open_epoch += 1
         self._resolved_bookmark_artwork.clear()
         self.state = LibraryState(LibrarySnapshot(()))
@@ -1082,6 +1081,7 @@ class LibraryView(ViewerController):
                             else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
+            self._clear_pages()
             if self.author_grid.publish([]):
                 self._author_session = object()
             self.author_cards.clear()
@@ -1107,6 +1107,11 @@ class LibraryView(ViewerController):
         else:
             self._image_provider = local
         self._rendered_source = self._reload_source(base_snapshot, local.token)
+        # A history refresh can update counts while leaving every page action
+        # unchanged. Let CardGrid compare the new cards before retiring clicks.
+        if (not preserve or saved_author is None or state.selected_author_id != saved_author
+                or previous.token != local.token):
+            self._clear_pages()
         previous.close()
         if self.bookmarks is not None and refresh_bookmark_view:
             self.bookmarks.refresh(reset_controls=not after_viewer)

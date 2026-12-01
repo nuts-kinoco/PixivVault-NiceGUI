@@ -330,6 +330,28 @@ async def test_page_callback_keeps_append_valid_but_cannot_cross_reload(library)
 
 
 @pytest.mark.asyncio
+async def test_viewer_reopens_from_unchanged_card_after_view_history_refresh(library):
+    from dataclasses import replace
+
+    view, services, _ = library
+    view.open_author('demo-author-01')
+    card = view.page_cards['demo-0060', 2]
+    packet = dict(work_id=card['work_id'], action='open', epoch=view.page_grid.render_epoch)
+    await view._page_grid_event(packet)
+    view._image_loaded(event_for(view))
+    services.library = replace(services.library, works=tuple(
+        replace(work, view_count=work.view_count + 1) if work.work_id == 'demo-0060' else work
+        for work in services.library.works))
+    view.refresh_view_history()
+    view.close_viewer()
+    assert view.state.selected_author.view_count == sum(work.view_count for work in services.library.works
+                                                        if work.author_id == 'demo-author-01')
+    await view._page_grid_event(packet)
+    assert view._viewer_state.viewer_open
+    assert view._viewer_state.selected_page == 2
+
+
+@pytest.mark.asyncio
 async def test_old_more_button_cannot_expand_another_detail(library):
     view, _, _ = library
     view.open_author("demo-author-01")
