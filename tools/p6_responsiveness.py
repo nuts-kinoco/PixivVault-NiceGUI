@@ -600,7 +600,7 @@ def measure(page, base, name, repetitions, cases, offline=False):
             from tools.d6_primary import measure_viewer_burst
             try:
                 measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed,
-                                     card.click, ready_first)
+                                     ready_first)
             except Exception as exc:
                 failures['viewer_burst'] = f'{type(exc).__name__}: {exc}'
 
