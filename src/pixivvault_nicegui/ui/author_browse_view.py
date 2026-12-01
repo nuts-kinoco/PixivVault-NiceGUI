@@ -201,14 +201,17 @@ class AuthorBrowseView:
             return
         await self.show(self.author_id, self.author_name)
 
+    def _retire_public_reads(self):
+        self._public_read_generation += 1
+        self.pending.clear()
+
     def show_saved(self, author_id, name):
         if self.closed or getattr(self.services, 'closing', False):
             return
         # Changing tabs invalidates pending remote events before any local UI
         # is displayed. Saved entry never binds networking or download actions.
         self.epoch += 1
-        self._public_read_generation += 1
-        self.pending.clear()
+        self._retire_public_reads()
         self.author_id, self.author_name = author_id, name
         self.root.props['data-epoch'] = str(self.epoch)
         self.root.props['data-author-epoch'] = str(self.epoch)
@@ -263,14 +266,20 @@ class AuthorBrowseView:
             options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
 
         def check():
-            if (generation != self._public_read_generation
+            if (generation != self._public_read_generation or getattr(self.services, 'closing', False)
+                    or getattr(self.services, 'live_client', None) is not self._bound_live_reader
                     or getattr(self.services, 'external_vault', None) is not vault
                     or not own_once and borrow_enabled(vault)):
                 raise VaultError('stale-page')
 
-        def load():
+        def before_send():
             check()
-            with own_read_scope(vault, explicit=own_once), request_scope(before_send=check):
+            if not self.visible:
+                raise VaultError('stale-page')
+
+        def load():
+            before_send()
+            with own_read_scope(vault, explicit=own_once), request_scope(before_send=before_send):
                 records = read_author(self.reader, author_id, **options)
             check()
             return records
@@ -330,6 +339,10 @@ class AuthorBrowseView:
         retain = reusable and borrowed and refresh
         if not reuse or not self.visible:
             self.epoch += 1
+            joining_read = (self.visible and not refresh and not borrowed and not own_once
+                            and author_id == self.author_id and author_id in self.pending)
+            if not joining_read:
+                self._retire_public_reads()
         epoch = self.epoch
         self.author_id, self.author_name, self.visible = author_id, name, True
         self.follow_actions.bind(None, author_id, author_name=name,
@@ -535,7 +548,6 @@ class AuthorBrowseView:
             # An explicit retry requests fresh metadata. A detached older read
             # may finish, but _records will not let it replace the new cache.
             self.cache.pop(self.author_id, None)
-            self.pending.pop(self.author_id, None)
             await self.show(self.author_id, self.author_name, borrow_only=self._retry_borrowed, refresh=True)
 
     async def open_unknown(self, work_id, provider, epoch, request):
@@ -727,6 +739,7 @@ class AuthorBrowseView:
             return
         self.hide()
         self.closed = True
+        self._retire_public_reads()
         self.follow_actions.close()
         if self.author_download is not None:self.author_download.close()
         self.gallery.close()

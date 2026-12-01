@@ -481,7 +481,8 @@ async def test_closing_viewer_rejects_inflight_warm_cache_write(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
+@pytest.mark.parametrize('leave', ['saved', 'hide', 'close', 'other-author', 'retry'])
+async def test_retiring_public_read_stops_its_next_batch(tmp_path, leave):
     import asyncio
     from threading import Event
     from nicegui import Client, ui
@@ -495,12 +496,12 @@ async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
     class BatchReader(Reader):
         def get_user_work_batches(self, author_id, on_batch, *, lane):
             request_send_checkpoint()
-            calls.append('first')
+            calls.append((author_id, 'first'))
             if not entered.is_set():
                 entered.set()
                 assert release.wait(5)
             request_send_checkpoint()
-            calls.append('next')
+            calls.append((author_id, 'next'))
             return self.get_user_works(author_id, lane=lane)
 
     svc, _, cache = _fixture_shelf(tmp_path)
@@ -514,16 +515,33 @@ async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
             loading = asyncio.create_task(hub._show_public_tab())
             try:
                 assert await asyncio.to_thread(entered.wait, 5)
-                hub._show_saved_tab()
+                if leave == 'saved':
+                    hub._show_saved_tab()
+                elif leave == 'hide':
+                    hub.hide()
+                elif leave == 'close':
+                    hub.close()
+                elif leave == 'other-author':
+                    await hub.show('91', 'Other')
+                else:
+                    await hub.retry_load()
             finally:
                 release.set()
                 await loading
-            assert calls == ['first']
-            assert hub.saved_gallery._viewer_active and not hub.gallery._viewer_active
-            assert not hub.cache
-            await hub._show_public_tab()
-            assert calls == ['first', 'first', 'next']
-            assert hub.gallery._viewer_active
+            expected = [('92', 'first')]
+            if leave in ('other-author', 'retry'):
+                current = '91' if leave == 'other-author' else '92'
+                expected += [(current, 'first'), (current, 'next')]
+                assert hub.gallery._viewer_active
+                assert set(hub.cache) == {current}
+            else:
+                assert not hub.cache and not hub.gallery._viewer_active
+            assert calls == expected
+            if leave == 'saved':
+                assert hub.saved_gallery._viewer_active
+                await hub._show_public_tab()
+                assert calls == expected + [('92', 'first'), ('92', 'next')]
+                assert hub.gallery._viewer_active
             hub.close()
     finally:
         client.delete()

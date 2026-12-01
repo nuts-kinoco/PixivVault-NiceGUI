@@ -155,8 +155,7 @@ class CardActions:
                     return True
                 notify('作品を保存しています…')
                 saved = await self.services.wait_for_explicit_save(job)
-                if self._current():
-                    self._say('作品を保存しました。' if saved else '作品を保存できませんでした。')
+                notify('作品を保存しました。' if saved else '作品を保存できませんでした。')
                 if saved:
                     self._save_operations.pop(work_id, None)
                 return saved

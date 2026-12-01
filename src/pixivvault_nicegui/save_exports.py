@@ -589,32 +589,33 @@ class SaveExports:
                 if row['work_id'] not in done:continue
                 matching=[(job,record) for job,record in completed[row['work_id']] if not hasattr(job,'result') or job.result==rel]
                 if not matching:continue
-                setting=self.s.author_media.author_zip_setting(row['author_id'])
-                if setting is None and getattr(self.s, 'library_repository', None) is not None:
-                    # Validate one complete read batch, not the entire DB twice
-                    # per receipt. Never reuse these values in the next scan.
-                    if inherited_flags is None and inherited_error is None:
-                        try:
-                            self.s._assert_legacy_library_source()
-                            flags = self.s.library_repository.author_zip_flags(
-                                {r['author_id'] for _,r,_ in receipts}, **zip_options)
-                            self.s._assert_legacy_library_source()
-                            inherited_flags = flags
-                        except Exception as error:
-                            inherited_error = error
-                    if inherited_error is not None:
-                        raise inherited_error
-                    setting=inherited_flags[row['author_id']]
-                if setting is None:
-                    setting = archive_new
-                # Original core.py combines global ZIP with the author's flag;
-                # an explicit author OFF does not disable global ZIP.
-                enabled=(self.s.preferences.get_setting('zip_all_after_download','0')=='1' or setting is True)
-                if enabled and zip_ready and row['author_id'] not in zipped_authors:
+                if zip_ready and row['author_id'] not in zipped_authors:
                     zipped_authors.add(row['author_id'])
                     with self._item('zip:'+row['author_id']):
-                        proofs=[(r[1]['work_id'],r[2]) for r in self.author_snapshot(row['author_id'])]
-                        if proofs:self.enqueue('auto-zip',dict(author_id=row['author_id'],proofs=proofs))
+                        setting=self.s.author_media.author_zip_setting(row['author_id'])
+                        if setting is None and getattr(self.s, 'library_repository', None) is not None:
+                            # Validate one complete read batch, not the entire DB twice
+                            # per receipt. Never reuse these values in the next scan.
+                            if inherited_flags is None and inherited_error is None:
+                                try:
+                                    self.s._assert_legacy_library_source()
+                                    flags = self.s.library_repository.author_zip_flags(
+                                        {r['author_id'] for _,r,_ in receipts}, **zip_options)
+                                    self.s._assert_legacy_library_source()
+                                    inherited_flags = flags
+                                except Exception as error:
+                                    inherited_error = error
+                            if inherited_error is not None:
+                                raise inherited_error
+                            setting=inherited_flags[row['author_id']]
+                        if setting is None:
+                            setting = archive_new
+                        # Original core.py combines global ZIP with the author's flag;
+                        # an explicit author OFF does not disable global ZIP.
+                        enabled=(self.s.preferences.get_setting('zip_all_after_download','0')=='1' or setting is True)
+                        if enabled:
+                            proofs=[(r[1]['work_id'],r[2]) for r in self.author_snapshot(row['author_id'])]
+                            if proofs:self.enqueue('auto-zip',dict(author_id=row['author_id'],proofs=proofs))
                 if not source_snapshot.source_pages[row['work_id']]:continue
                 accepted=[record for job,record in matching]
                 from .bookmark_remote_adapter import RemoteBookmark
@@ -717,16 +718,18 @@ class SaveExports:
 
     def remember_bookmark(self,kind,wid,aid):
         import re
-        account=self.account
-        if account is None:return
-        if kind not in ('novel','ugoira') or any(re.fullmatch(r'[1-9][0-9]{0,19}',value) is None for value in (wid,aid)):
-            raise ValueError('invalid bookmark source')
-        identity=dict(media=kind,work_id=wid,author_id=aid,account=account)
-        path=self.root/(digest(identity)+'.bookmark.json')
         from .bookmark_projection import publish_bytes
-        def verify(node):
-            if _read_bounded(node,4096)!=packet(identity):raise ValueError('bookmark source changed')
-        with self.lock:publish_bytes(path,packet(identity),verify)
+        # An admitted marker finishes before close can retire this owner.
+        with self._account_lock, self.lock:
+            account=self.account
+            if account is None or self.stop.is_set() or getattr(self.s,'closing',False):return
+            if kind not in ('novel','ugoira') or any(re.fullmatch(r'[1-9][0-9]{0,19}',value) is None for value in (wid,aid)):
+                raise ValueError('invalid bookmark source')
+            identity=dict(media=kind,work_id=wid,author_id=aid,account=account)
+            path=self.root/(digest(identity)+'.bookmark.json')
+            def verify(node):
+                if _read_bounded(node,4096)!=packet(identity):raise ValueError('bookmark source changed')
+            publish_bytes(path,packet(identity),verify)
 
     def enqueue_media(self,kind,wid,fmt,expected_author_id=None,*,dependencies=...):
         from .bookmark_projection import snapshot

@@ -183,9 +183,11 @@ async def test_preferred_save_waits_for_durable_completion_even_after_navigation
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('saved', [False, True])
-async def test_author_card_save_reports_result_after_acceptance(saved):
+@pytest.mark.parametrize('origin_changed', [False, True])
+async def test_author_card_save_reports_result_after_acceptance(saved, origin_changed):
     accepted = object()
     messages = []
+    current = True
 
     async def enqueue(work_id, operation, *, is_current):
         assert work_id == WORK and operation and is_current()
@@ -193,13 +195,18 @@ async def test_author_card_save_reports_result_after_acceptance(saved):
 
     async def wait(job):
         assert job is accepted and messages == ['作品を保存しています…']
+        nonlocal current
+        current = not origin_changed
         return saved
 
     services = SimpleNamespace(managed_downloads=object(), save_explicit_work=enqueue,
                                wait_for_explicit_save=wait)
     actions = CardActions(services, messages.append, lambda: True)
-    assert await actions.enqueue(WORK, wait_for_save=True) is saved
-    assert messages[-1] == ('作品を保存しました。' if saved else '作品を保存できませんでした。')
+    assert await actions.enqueue(WORK, is_current=lambda: current, wait_for_save=True) is saved
+    expected = ['作品を保存しています…']
+    if not origin_changed:
+        expected.append('作品を保存しました。' if saved else '作品を保存できませんでした。')
+    assert messages == expected
 
 
 @pytest.mark.asyncio
