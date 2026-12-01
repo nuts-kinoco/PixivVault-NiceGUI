@@ -28,7 +28,7 @@ WORKS, AUTHORS, LEARNING, EXTRA_PAGES = 2000, 200, 60, 24
 CASES = ('learning', 'library_display', 'library_scroll', 'library_search', 'viewer_next')
 OFFLINE_CASES = ('learning', 'library_search', 'viewer_next', 'recommend', 'bookmarks')
 PRIMARY_CASES = ('startup', 'tab_download', 'tab_queue', 'tab_failed', 'tab_dedup',
-                 'tab_learning', 'tab_library', 'ranking', 'backup_history', 'view_history',
+                 'tab_learning', 'tab_library', 'ranking', 'tab_personal', 'backup_history', 'view_history',
                  'settings', 'viewer_open', 'viewer_burst')
 
 
@@ -132,7 +132,7 @@ def seed(base, offline=False):
     return db_path
 
 
-def serve_nice(base, offline=False, managed_fixture=False):
+def serve_nice(base, offline=False, managed_fixture=False, personal_fixture=False):
     from tools.check_library_calendar_slider_owned import deny_external_connections
     network = deny_external_connections()
     from nicegui import app, ui
@@ -202,6 +202,8 @@ def serve_nice(base, offline=False, managed_fixture=False):
 
         paths.pop('learning_sandbox')
         paths.update(pixiv_download_root=base / 'managed', live_client=FakeClient())
+    if personal_fixture:
+        paths['external_vault_root'] = base / 'vault'
     (base / 'legacy-snapshots').mkdir()
     (base / 'preferences').mkdir()
     prefs = PreferencesStore(base / 'preferences/preferences.sqlite3')
@@ -539,18 +541,24 @@ def measure(page, base, name, repetitions, cases, offline=False):
         else:
             wanted.click()
             card = page.locator('[data-work-id="100000"][data-page-no="0"]').first
+
+        first_counter = page.get_by_text(f'1 / {EXTRA_PAGES + 1}' if original else
+                                         f'1/{EXTRA_PAGES + 1}', exact=True).filter(visible=True).first
+
+        def ready_first():
+            first_counter.wait_for()
+            image_ready(100000)
+
         if 'viewer_open' in cases:
             for _ in range(repetitions):
-                elapsed('viewer_open', lambda: click(card), lambda: image_ready(100000))
+                elapsed('viewer_open', lambda: click(card), ready_first)
                 page.keyboard.press('Escape')
                 card.wait_for(state='visible')
-                counter = page.get_by_text(f'1 / {EXTRA_PAGES + 1}' if original else
-                                           f'1/{EXTRA_PAGES + 1}', exact=True).first
-                counter.wait_for(state='hidden')
+                first_counter.wait_for(state='hidden')
         if not {'viewer_next', 'viewer_burst'}.intersection(cases):
             return
         click(card)
-        image_ready(100000)
+        ready_first()
         def armed():
             if not original:
                 # Pixel paint precedes the verified-image load event's return
@@ -572,7 +580,11 @@ def measure(page, base, name, repetitions, cases, offline=False):
             elapsed('viewer_next', lambda: page.keyboard.press('ArrowRight'), next_page)
         if 'viewer_burst' in cases:
             from tools.d6_primary import measure_viewer_burst
-            measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, lambda: click(card))
+            try:
+                measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed,
+                                     lambda: click(card), ready_first)
+            except Exception as exc:
+                failures['viewer_burst'] = f'{type(exc).__name__}: {exc}'
 
     failures = {}
     if offline:
@@ -618,6 +630,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--serve-nice', action='store_true')
     parser.add_argument('--managed-fixture', action='store_true')
+    parser.add_argument('--personal-fixture', action='store_true')
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--only', choices=('original', 'nice'))
     parser.add_argument('--repetitions', type=int, default=20)
@@ -632,7 +645,7 @@ def main():
     if not minimum <= args.repetitions <= EXTRA_PAGES:
         parser.error(f'repetitions must be {minimum}–{EXTRA_PAGES}')
     if args.serve_nice:
-        serve_nice(base, args.offline_cache, args.managed_fixture)
+        serve_nice(base, args.offline_cache, args.managed_fixture, args.personal_fixture)
         return
     if args.offline_cache and Path('S:/Work/_tmp/PV/sup/D6_QUIET.flag').exists():
         parser.error('shared quiet flag is active')
@@ -681,6 +694,8 @@ def main():
             command.append('--offline-cache')
         if args.managed_fixture:
             command.append('--managed-fixture')
+        if 'tab_personal' in cases:
+            command.append('--personal-fixture')
         with server(base, 'nice', command,
                     ROOT, env, NICE_PORT) as url:
             failures['nice'] = browser_run(base, url, 'nice', env, args.probe, args.repetitions, cases,

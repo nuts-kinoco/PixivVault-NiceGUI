@@ -11,6 +11,8 @@ from tools.d6_offline import thumbnail
 
 HISTORY_IDS = tuple(str(number) for number in range(100000, 100020))
 SCREENS = {
+    'settings': ('settings', 'フォロー中リストの同期', 'preference-download_interval'),
+    'view_history': ('view-history', '閲覧履歴 20件（学習タブ）', 'view-history-status'),
     'tab_download': ('download', 'フォロー中の作者', 'unified-mode-followed'),
     'tab_queue': ('queue', '現在のジョブ', 'queue-list'),
     'tab_failed': ('failed', 'ダウンロード失敗キュー・保存品質異常リスト', 'failed-count'),
@@ -18,9 +20,8 @@ SCREENS = {
     'tab_learning': ('learning', 'Bench Learn 800000', None),
     'tab_library': ('library', 'Bench Author 000', 'library-author-open'),
     'ranking': ('ranking', 'Bench Work 100000', None),
+    'tab_personal': ('personal', '自分のランキング', 'personal-ranking-view'),
     'backup_history': ('history', 'Bench Author 199', None),
-    'settings': ('settings', 'フォロー中リストの同期', 'preference-download_interval'),
-    'view_history': ('view-history', '閲覧履歴 20件（学習タブ）', 'view-history-status'),
 }
 
 
@@ -65,7 +66,12 @@ def install_bookmark_fixture(base, fake):
                                    str(row['user_id']), row['user_name'], ('bench',), row['url'],
                                    '2026-10-22', row['illust_page_count'], 0, 0) for row in fixture.rows)
     fake._verified_identity = fixture.require_identity()
-    fake.get_image_bytes = fixture.get_image_bytes
+    learning_images = {thumbnail(path.name): path for path in (base / 'learning').glob('*.png')}
+    def read_image(url):
+        if url in learning_images:
+            return learning_images[url].read_bytes()
+        return fixture.get_image_bytes(url)
+    fake.get_image_bytes = read_image
     store = BookmarkCacheStore(base / 'preferences')
     try:
         store.write(fake._verified_identity, datetime.now().isoformat(), records,
@@ -124,6 +130,8 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                 rows = trial.evaluate(flet.OUTLINE_JS)
                 label = next(row['text'] for row in rows if row['text'].startswith('閲覧履歴（学習タブ'))
                 flet.click_header(trial, label)
+            elif screen == 'personal':
+                flet.click_label(trial, '自分')
             else:
                 flet.open_screen(trial, screen)
         else:
@@ -175,7 +183,11 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                 screen = SCREENS[operation][0]
                 try:
                     if operation in {'tab_download', 'tab_queue'}:
-                        go(trial, 'queue' if operation == 'tab_download' else 'download')
+                        previous = 'tab_queue' if operation == 'tab_download' else 'tab_download'
+                        go(trial, SCREENS[previous][0])
+                        ready(trial, previous)
+                    if original and operation == 'tab_personal' and 'ranking' not in selected:
+                        go(trial, 'ranking')
                     elapsed(operation, lambda: go(trial, screen), lambda: ready(trial, operation), active_page=trial)
                     if operation in {'view_history', 'settings'}:
                         if original:
@@ -193,32 +205,34 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
     return failures
 
 
-def measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, reopen):
+def measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, reopen, ready_first):
     """Count how many of three rapid physical arrow presses reach the screen."""
     name = 'original' if original else 'nice'
     counter = page.get_by_text(re.compile(r'^\d+\s*/\s*25$')).filter(visible=True).first
     results = []
-    for _ in range(repetitions):
-        page.keyboard.press('Escape')
-        counter.wait_for(state='hidden')
-        reopen()
-        image_ready(100000)
-        armed()
+    try:
+        for _ in range(repetitions):
+            page.keyboard.press('Escape')
+            counter.wait_for(state='hidden')
+            reopen()
+            ready_first()
+            armed()
 
-        def send_keys():
-            start = time.monotonic()
-            for index in range(3):
-                remaining = start + index * .12 - time.monotonic()
-                if remaining > 0:
-                    time.sleep(remaining)
-                page.keyboard.press('ArrowRight')
+            def send_keys():
+                start = time.monotonic()
+                for index in range(3):
+                    remaining = start + index * .12 - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    page.keyboard.press('ArrowRight')
 
-        def rendered():
-            page.wait_for_timeout(300)
-            number = int(counter.inner_text().split('/')[0])
-            image_ready(100000, number - 1)
-            results.append(number)
+            def rendered():
+                page.wait_for_timeout(300)
+                number = int(counter.inner_text().split('/')[0])
+                image_ready(100000, number - 1)
+                results.append(number)
 
-        elapsed('viewer_burst', send_keys, rendered)
-    (base / f'{name}-viewer-burst.json').write_text(json.dumps({'target_page': 4, 'actual_pages': results}),
-                                                  encoding='utf-8')
+            elapsed('viewer_burst', send_keys, rendered)
+    finally:
+        (base / f'{name}-viewer-burst.json').write_text(json.dumps({'target_page': 4, 'actual_pages': results}),
+                                                      encoding='utf-8')
