@@ -15,7 +15,8 @@ from .global_shortcuts import install_global_shortcuts
 
 class ViewerController:
     def _init_viewer(self, services: ApplicationServices, state: GalleryState, host,
-                     *, test_id: str = 'gallery-viewer', image_test_id: str = 'viewer-image') -> None:
+                     *, test_id: str = 'gallery-viewer', image_test_id: str = 'viewer-image',
+                     bind_host_escape: bool = True) -> None:
         self.services = services
         self._viewer_state = state
         self._viewer_active = True
@@ -100,11 +101,15 @@ class ViewerController:
             if (!['arrowleft','arrowright','pageup','pagedown','i','tab','escape'].includes(key)) return;
             event.preventDefault(); event.stopPropagation(); emit(key);
         }""")
-        host.on("keydown.escape", lambda _: self.close_viewer()
-                if self._viewer_state.viewer_open and not self.viewer.is_open else None)
+        if bind_host_escape:
+            self._bind_viewer_escape(host)
         self.viewer_image.on("load", self._image_loaded)
         self.viewer_image.on("error", self._image_failed)
         self.viewer.bind_transport()
+
+    def _bind_viewer_escape(self, host):
+        host.on("keydown.escape", lambda _: self.close_viewer()
+                if self._viewer_state.viewer_open and not self.viewer.is_open else None)
 
     def set_viewer_active(self, active: bool) -> None:
         self._viewer_active = bool(active)

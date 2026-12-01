@@ -73,6 +73,47 @@ def test_heart_visible_rows_and_invalid_source(page):
     expect(page.locator('[data-work-id="0"] [data-testid=thumbnail-unavailable]')).to_be_visible()
 
 
+def test_backup_tiles_keep_hover_caption_keyboard_actions_and_image_feedback(page):
+    from playwright.sync_api import expect
+
+    from pixivvault_nicegui.ui.theme import CSS
+
+    page.route(ORIGIN + '/media/backup-valid', lambda route: route.fulfill(
+        body='<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>', content_type='image/svg+xml'))
+    page.add_style_tag(content=CSS)
+    page.add_script_tag(content=GRID.with_name('viewer_backup_grid.js').read_text(encoding='utf-8').replace(
+        'export default {', 'window.BackupGrid = {', 1))
+    page.evaluate('''() => {
+        const target = document.createElement('div');
+        document.body.prepend(target);
+        window.backupPackets = [];
+        window.backupProps = Vue.reactive({revision: 8, can_open: true, tiles: [
+            {author_id: '42', author_name: '<b>Author</b>', label: 'Open Author', title: 'Author (42)',
+             thumbnail: '/media/backup-valid'},
+            {author_id: '43', author_name: 'Other', label: 'Open Other', title: 'Other (43)',
+             thumbnail: '/media/backup-failure'},
+        ]});
+        Vue.createApp({render: () => Vue.h(BackupGrid, {...backupProps, class: 'pv-grid',
+                       onOpenTile: item => backupPackets.push(item)})}).mount(target);
+    }''')
+    card = page.get_by_test_id('backup-author-42')
+    tile = card.get_by_role('button', name='Open Author')
+    caption = tile.locator('.pv-backup-name')
+    expect(tile.locator('img.pv-native-thumb-loaded')).to_have_attribute('loading', 'lazy')
+    expect(page.get_by_test_id('backup-author-43').locator('img.pv-native-thumb-failed')).to_be_hidden()
+    expect(caption).to_have_text('<b>Author</b>')
+    expect(caption).to_have_css('opacity', '0')
+    tile.hover()
+    expect(caption).to_have_css('opacity', '1')
+    tile.click()
+    tile.press('Enter')
+    tile.press('Space')
+    assert page.evaluate('backupPackets') == [{'author_id': '42', 'revision': 8}] * 3
+    page.evaluate('backupProps.can_open = false')
+    expect(tile).to_have_attribute('tabindex', '-1')
+    expect(tile).to_have_attribute('aria-disabled', 'true')
+
+
 def test_shared_menu_survives_delayed_previous_hide_and_keeps_focus(page):
     from playwright.sync_api import expect
 

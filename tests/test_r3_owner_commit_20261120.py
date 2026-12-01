@@ -146,6 +146,7 @@ async def test_personal_typing_tags_never_changes_the_active_query(monkeypatch):
             await settle(view)
             assert [call['word'] for call in vault.calls] == ['cat']
             view.tags.set_value('caterpillar')
+            view._toggle_filters()
             view.bookmarks.set_value(1000)
             await settle(view)
             assert [(call['word'], call['bookmark_min']) for call in vault.calls] == [('cat', 0), ('cat', 1000)]

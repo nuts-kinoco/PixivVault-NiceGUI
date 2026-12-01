@@ -83,6 +83,7 @@ async def test_personal_last_tag_alone_reschedules_inflight_search(monkeypatch):
             await view._context_task
             view.add_tag('old')
             await view.load()
+            view._toggle_filters()
             view.bookmarks.set_value(1000)
             await until(entered.is_set)
             view.remove_tag('old'); view.add_tag('new')

@@ -262,6 +262,7 @@ async def test_personal_search_discards_old_response_before_latest_conditions(mo
             first = asyncio.create_task(view.load())
             await until(entered.is_set)
             view.remove_tag('old'); view.add_tag('new')
+            view._toggle_filters()
             view.start_date.set_value('2026-01-01')
             view.bookmarks.set_value(1000)
             view.bookmarks.set_value(5000)
@@ -310,6 +311,7 @@ async def test_real_personal_source_failure_keeps_last_cards(monkeypatch, code, 
                 view.add_tag('new')
                 await view.load()
             else:
+                view._toggle_filters()
                 view.bookmarks.set_value(1000)
                 await settle(view)
             assert view.page is previous and view.pin is pin

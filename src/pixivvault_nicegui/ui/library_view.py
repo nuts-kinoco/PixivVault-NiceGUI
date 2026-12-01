@@ -587,6 +587,10 @@ class LibraryView(ViewerController):
     async def _measure_unmeasured_capacity(self,service,state,generation,epoch,targets,attempted):
         from ..legacy_capacity import MeasurementLease
         completed=0;failed=0
+        pending = {}
+        publish = None
+        loop = asyncio.get_running_loop()
+
         def current():
             return (self._legacy_current(state,generation,epoch) and not self.load_error
                     and getattr(self.services,'legacy_capacity',None) is service)
@@ -595,7 +599,18 @@ class LibraryView(ViewerController):
             if current():
                 self.legacy_auto_capacity_status.set_text('未計測の作者保存先容量を確認しています…')
 
-        progress = asyncio.get_running_loop().call_later(0.09, show_progress)
+        def publish_cards():
+            nonlocal publish, generation
+            if publish is not None:
+                publish.cancel()
+                publish = None
+            if pending and current():
+                self._apply_legacy_capacities(state, pending)
+                generation = state.generation
+                self._legacy_cached_ids.update(pending)
+                pending.clear()
+
+        progress = loop.call_later(0.09, show_progress)
         try:
             for aid in targets:
                 if not current():return
@@ -621,11 +636,11 @@ class LibraryView(ViewerController):
                         committed={aid:cached}
                     attempted.add(aid)
                     if committed:
-                        self._apply_legacy_capacities(state,committed)
-                        # Our own redraw advances state generation; user actions still
-                        # invalidate epoch/state and cannot publish late results.
-                        generation=state.generation
-                        self._legacy_cached_ids.update(committed)
+                        # Keep cache commits per author and coalesce full grid
+                        # updates so wheel input can run between publications.
+                        pending.update(committed)
+                        if publish is None:
+                            publish = loop.call_later(0.12, publish_cards)
                         completed+=1
                     else:failed+=1
                 except Exception:
@@ -634,11 +649,14 @@ class LibraryView(ViewerController):
                 finally:
                     if self._legacy_lease is lease:self._legacy_lease=None
             if current():
+                publish_cards()
                 self.legacy_auto_capacity_status.set_text(
                     f'作者保存先 {completed}作者の容量を確認。未計測 {failed}作者。次回表示時に再試行します。'
                     if failed else '')
         finally:
             progress.cancel()
+            if publish is not None:
+                publish.cancel()
             self._legacy_auto_task=None
             self._legacy_capacity_busy=False
             if not self.closed:

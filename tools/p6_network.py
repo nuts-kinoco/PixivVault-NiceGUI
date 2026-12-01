@@ -43,7 +43,6 @@ BROWSER_DELEGATORS = {'image', 'link', 'set_source', 'set_preload_source', 'to',
 IMAGE_LOADING_WRAPPER = 'image_failure.loading_image'
 IMAGE_LOADING_WRAPPERS = {
     IMAGE_LOADING_WRAPPER, f'pixivvault_nicegui.ui.{IMAGE_LOADING_WRAPPER}',
-    'image_failure.native_loading_image', 'pixivvault_nicegui.ui.image_failure.native_loading_image',
 }
 IMAGE_FACTORIES = IMAGE_LOADING_WRAPPERS | {'nicegui.ui.image'}
 

@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from nicegui import background_tasks
@@ -10,6 +11,32 @@ from pixivvault_nicegui.capacity_cache import CapacityCache
 from pixivvault_nicegui.legacy_capacity import LegacyCapacityReader, LegacyCapacityService, MeasurementLease
 from pixivvault_nicegui.library_models import LibrarySnapshot
 from pixivvault_nicegui.library_state import LibraryState
+
+
+@pytest.mark.asyncio
+async def test_automatic_capacities_share_one_author_grid_publication(library, monkeypatch):
+    view, services, _ = library
+    expected = {author.author_id: 1024 for author in view.state.visible_authors}
+    monkeypatch.setattr(services, 'legacy_capacity', SimpleNamespace(cached=lambda aid: (1, expected[aid])))
+    monkeypatch.setattr(background_tasks, 'create', asyncio.create_task)
+    view._legacy_restore_needed = False
+    published = []
+    publish = view.author_grid.publish
+
+    def observe(cards, **kwargs):
+        published.append({card['work_id']: card['capacity'] for card in cards})
+        return publish(cards, **kwargs)
+
+    async def without_thread(call, *args):
+        return call(*args)
+
+    monkeypatch.setattr(view.author_grid, 'publish', observe)
+    monkeypatch.setattr(asyncio, 'to_thread', without_thread)
+    view._schedule_unmeasured_capacity()
+    await view._legacy_auto_task
+
+    assert published == [{aid: '1.0 KiB' for aid in expected}]
+    assert view.state.snapshot.author_capacities == expected
 
 
 @pytest.mark.asyncio

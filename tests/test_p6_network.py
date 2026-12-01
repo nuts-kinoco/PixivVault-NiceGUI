@@ -53,15 +53,13 @@ def show(url):
     assert len(p6_network.check(sites, {})) == 3
 
 
-def test_network_inventory_finds_native_thumbnail_source_and_caller(tmp_path):
-    (tmp_path / 'sample.py').write_text('''from pixivvault_nicegui.ui.image_failure import native_loading_image as thumbnail
-def screen(url):
-    thumbnail(url)
-def source(image, url):
+def test_network_inventory_finds_native_thumbnail_source(tmp_path):
+    (tmp_path / 'sample.py').write_text('''def source(image, url):
     image.props['src'] = url
 ''')
+    (tmp_path / 'grid.js').write_text('export default {template: `<img :src="tile.thumbnail" />`};')
     assert [site.target for site in p6_network.inventory(tmp_path)] == [
-        'browser.native_loading_image.source', 'browser.image.src']
+        'browser.image.src', 'browser.asset.bound-source']
 
 
 def test_network_inventory_finds_deferred_urlopen(tmp_path):

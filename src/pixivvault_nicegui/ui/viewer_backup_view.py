@@ -1,19 +1,23 @@
 """Original author backup history or recent managed individual exports."""
-import asyncio
 from nicegui import ui, background_tasks
-from .image_failure import native_loading_image
 from .action_controls import refresh_button
 from .card_size_control import size_buttons,update_size_buttons
 from .grid_layout import MAX_COLUMNS
+
+
+class BackupGrid(ui.element, component='viewer_backup_grid.js'):
+    pass
 
 
 class ViewerBackupView:
     def __init__(self,services,*,card_size='large',on_size_change=None):
         self.services=services;self.client=ui.context.client
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
-        self.card_size=card_size;self.on_size_change=on_size_change;self.rows=();self.openers={}
+        self.card_size=card_size;self.on_size_change=on_size_change;self.rows=()
         self.legacy_mode=bool(getattr(services,'legacy_backup_history_available',False))
         self._images=None
+        self._tiles_revision = 0
+        self._rows_by_author = {}
         with ui.column().classes('pv-gallery w-full').props('data-testid=backup-history') as self.root:
             with ui.row().classes('pv-toolbar'):
                 ui.label('直近のバックアップ').classes('pv-library-heading pv-serif-heading')
@@ -26,7 +30,8 @@ class ViewerBackupView:
                      '個別DLで保存した作品の履歴です。作者ごとに直近の保存を表示します。').classes('pv-subtitle')
             self.status=ui.label('').classes('pv-empty pv-backup-status').props('role=status data-testid=backup-status')
             with ui.element('div').classes('pv-gallery-scroll'):
-                self.grid=ui.element('div').classes('pv-grid').props('data-testid=backup-grid')
+                self.grid = BackupGrid().classes('pv-grid').props('data-testid=backup-grid')
+                self.grid.on('open-tile', self._open_tile)
         self.apply_card_size(card_size)
 
     def change_size(self,size):
@@ -50,35 +55,7 @@ class ViewerBackupView:
             else:
                 rows,errors=await self.services.recent_viewer_backups()
             if self.closed or not self.active or epoch!=self.epoch:return
-            self.rows=rows;self.grid.clear();self.openers={}
-            with self.grid:
-                for row in rows:
-                    author_id = row.author_id if self.legacy_mode else row['author_id']
-                    author_name = (row.author_name if self.legacy_mode else row['author_name']) or author_id
-                    thumbnail = row.thumbnail if self.legacy_mode else row['thumbnail']
-                    with ui.element('div').classes('pv-card pv-backup-card').props(
-                            'data-testid=backup-author-'+author_id):
-                        opener=ui.element('div').classes('pv-backup-tile pv-focus-ring').props(
-                            'role=button data-testid=backup-open-'+author_id)
-                        opener.props['title']=f'{author_name} ({author_id})\nクリックして開く'
-                        opener.props['aria-label'] = f'保存先を開く：{author_name} ({author_id})…'
-                        if getattr(self.services,'desktop',None) is None:
-                            opener.props('aria-disabled=true tabindex=-1')
-                        else:
-                            opener.props('tabindex=0')
-                            if self.legacy_mode:
-                                async def open_event(_,selected=row,captured=epoch):
-                                    await self.open_legacy(selected,captured)
-                            else:
-                                async def open_event(_,manifest=row['manifest'],captured=epoch):
-                                    await self.open_saved(manifest,captured)
-                            opener.on('click',open_event)
-                            opener.on('keydown.enter',open_event)
-                            opener.on('keydown.space',open_event)
-                        with opener:
-                            native_loading_image(thumbnail)
-                            ui.label(author_name).classes('pv-backup-name')
-                        self.openers[author_id]=opener
+            self._publish_tiles(rows)
             if self.legacy_mode:
                 previous=self._images;self._images=incoming_images;incoming_images=None
                 if previous is not None:previous.close()
@@ -103,6 +80,36 @@ class ViewerBackupView:
                 self.refresh_button.enable()
                 if self.active and epoch!=self.epoch:background_tasks.create(self.refresh())
 
+    def _publish_tiles(self, rows):
+        tiles, by_author = [], {}
+        for row in rows:
+            author_id = row.author_id if self.legacy_mode else row['author_id']
+            author_name = (row.author_name if self.legacy_mode else row['author_name']) or author_id
+            thumbnail = row.thumbnail if self.legacy_mode else row['thumbnail']
+            by_author[author_id] = row
+            tiles.append(dict(author_id=author_id, author_name=author_name, thumbnail=thumbnail,
+                              title=f'{author_name} ({author_id})\nクリックして開く',
+                              label=f'保存先を開く：{author_name} ({author_id})…'))
+        self.rows = rows
+        self._rows_by_author = by_author
+        self._tiles_revision += 1
+        self.grid.props.update(tiles=tiles, revision=self._tiles_revision,
+                               can_open=getattr(self.services, 'desktop', None) is not None)
+
+    async def _open_tile(self, event):
+        args = event.args
+        if (self.closed or not self.active or getattr(self.services, 'desktop', None) is None
+                or type(args) is not dict or type(args.get('revision')) is not int
+                or args['revision'] != self._tiles_revision or type(args.get('author_id')) is not str):
+            return
+        row = self._rows_by_author.get(args['author_id'])
+        if row is None:
+            return
+        if self.legacy_mode:
+            await self.open_legacy(row, self.epoch)
+        else:
+            await self.open_saved(row['manifest'], self.epoch)
+
     async def open_saved(self,manifest,epoch):
         if self.closed or not self.active or epoch!=self.epoch or not any(r['manifest']==manifest for r in self.rows):return
         try:await self.services.open_viewer_backup(manifest)
@@ -120,7 +127,9 @@ class ViewerBackupView:
     def set_active(self,active):
         if self.closed:return
         changed=self.active!=bool(active);self.active=bool(active)
-        if changed:self.epoch+=1
+        if changed:
+            self.epoch += 1
+            self._tiles_revision += 1
         if not self.active and self._images is not None:
             self._images.close();self._images=None
         if self.active and changed:background_tasks.create(self.refresh())

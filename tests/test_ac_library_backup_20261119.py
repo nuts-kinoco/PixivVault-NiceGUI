@@ -9,37 +9,59 @@ from pixivvault_nicegui.ui.theme import CSS
 from pixivvault_nicegui.ui.viewer_backup_view import ViewerBackupView
 
 
-def walk(node):
-    yield node
-    for child in node.default_slot.children:
-        yield from walk(child)
+@pytest.mark.asyncio
+async def test_backup_history_publishes_tiles_as_one_grid_update():
+    async def rows():
+        return tuple(dict(author_id=str(index), author_name=f'Author {index}',
+                          thumbnail='data:image/png;base64,AA==', manifest=f'fixture-{index}')
+                     for index in range(60)), ()
+
+    services = SimpleNamespace(recent_viewer_backups=rows)
+    client = Client(ui.page('/_ac_backup_bulk'))
+    try:
+        with client:
+            view = ViewerBackupView(services)
+            view.active = True
+            await view.refresh()
+        assert len(view.rows) == 60
+        assert not view.grid.default_slot.children
+        assert len(view.grid.props['tiles']) == 60
+        assert all('manifest' not in tile for tile in view.grid.props['tiles'])
+    finally:
+        client.delete()
 
 
 @pytest.mark.asyncio
-async def test_legacy_tile_is_square_hover_and_keyboard_accessible():
+async def test_legacy_tile_keeps_author_caption_and_opens_current_backup():
     row = SimpleNamespace(author_id='42', author_name='作者', thumbnail='/image', title='題', last_backup='2026')
     pin = SimpleNamespace(close=lambda: None)
+    opened = []
+
     async def rows():
         return (row,), 0, pin
-    services = SimpleNamespace(legacy_backup_history_available=True, desktop=object(), recent_legacy_backup_authors=rows)
+
+    async def open_legacy(selected, images):
+        opened.append((selected, images))
+
+    services = SimpleNamespace(legacy_backup_history_available=True, desktop=object(),
+                               recent_legacy_backup_authors=rows, open_legacy_backup_author=open_legacy)
     client = Client(ui.page('/_ac_backup'))
     try:
         with client:
             view = ViewerBackupView(services)
             view.active = True
             await view.refresh()
-        opener = view.openers['42']
-        assert opener.props['title'] == '作者 (42)\nクリックして開く'
-        assert opener.props['tabindex'] == '0'
-        assert {'click', 'keydown.enter', 'keydown.space'} <= {e.type for e in opener._event_listeners.values()}
-        images = [element for element in walk(opener) if element.tag == 'img']
-        assert len(images) == 1
-        assert images[0].props['src'] == '/image' and images[0].props['loading'] == 'lazy'
-        image_events = images[0]._event_listeners.values()
-        assert {event.type for event in image_events} == {'load', 'error'}
-        assert all(event.handler is None and event.js_handler for event in image_events)
-        assert any('pv-backup-name' in e.classes and e.text == '作者' for e in walk(opener))
-        assert not any(getattr(e, 'text', '') in ('題', '2026') for e in walk(opener))
+        [tile] = view.grid.props['tiles']
+        assert tile == {'author_id': '42', 'author_name': '作者', 'thumbnail': '/image',
+                        'title': '作者 (42)\nクリックして開く', 'label': '保存先を開く：作者 (42)…'}
+        assert view.grid.props['can_open']
+        handler = next(e.handler for e in view.grid._event_listeners.values() if e.type == 'openTile')
+        revision = view.grid.props['revision']
+        await handler(SimpleNamespace(args={'author_id': '42', 'revision': revision}))
+        await view.refresh()
+        await handler(SimpleNamespace(args={'author_id': '42', 'revision': revision}))
+        await handler(SimpleNamespace(args={'author_id': 'unknown', 'revision': view.grid.props['revision']}))
+        assert opened == [(row, pin)]
         assert '.pv-backup-tile:hover .pv-backup-name' in CSS
         assert '.pv-backup-tile:focus-visible .pv-backup-name' in CSS
         assert 'aspect-ratio:1 / 1' in CSS
@@ -90,12 +112,14 @@ async def test_managed_backup_uses_author_tile_and_opens_manifest():
             view = ViewerBackupView(services)
             view.active = True
             await view.refresh()
-            opener = view.openers['42']
-            assert 'pv-backup-tile' in opener.classes
-            assert opener.props['title'] == 'Author (42)\n\u30af\u30ea\u30c3\u30af\u3057\u3066\u958b\u304f'
-            assert any('pv-backup-name' in e.classes and e.text == 'Author' for e in walk(opener))
-            handler = next(e.handler for e in opener._event_listeners.values() if e.type == 'click')
-            await handler(None)
+            [tile] = view.grid.props['tiles']
+            assert tile['title'] == 'Author (42)\nクリックして開く'
+            assert tile['author_name'] == 'Author'
+            handler = next(e.handler for e in view.grid._event_listeners.values() if e.type == 'openTile')
+            packet = SimpleNamespace(args={'author_id': '42', 'revision': view.grid.props['revision']})
+            await handler(packet)
+            view.set_active(False)
+            await handler(packet)
             assert opened == ['manifest']
             view.close()
     finally:

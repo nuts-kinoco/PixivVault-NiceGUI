@@ -611,17 +611,19 @@ class DemoShell:
         if tab in PROCESSES:
             self.automation.open(tab)
             return
+        previous = self.active_tab
         if self.view_history is not None:
             self.view_history.viewer.close_viewer(restore_focus=False)  # 履歴から開いた作品は別タブへ持ち越さない
-        self.gallery.set_viewer_active(False)
-        if self.library is not None:
+        if previous == 'ranking':
+            self.gallery.set_viewer_active(False)
+        if previous == 'library' and self.library is not None:
             self.library.set_active(False)
-        if self.bookmarks_host is not None:
+        if previous == 'bookmarks' and self.bookmarks_host is not None:
             self.bookmarks_host.set_active(False)
-        if self.failed_records is not None:
+        if previous == 'failed' and self.failed_records is not None:
             self.failed_records.set_active(False)
-        for view in self.job_views.values():
-            view.set_active(False)
+        if previous in self.job_views:
+            self.job_views[previous].set_active(False)
         if tab == 'history' and self.backup_view is None:
             from .viewer_backup_view import ViewerBackupView
             with self.content:
@@ -711,19 +713,23 @@ class DemoShell:
             self.backup_view.set_active(tab=='history')
         self.active_tab = tab
         self.gallery.root.set_visibility(tab == "ranking")
-        self.gallery.set_viewer_active(tab == "ranking")
+        if tab == "ranking":
+            self.gallery.set_viewer_active(True)
         if self.library is not None:
             self.library.root.set_visibility(tab == "library")
-            self.library.set_active(tab == "library")
+            if tab == "library":
+                self.library.set_active(True)
         if self.bookmarks_host is not None:
             self.bookmarks_host.root.set_visibility(tab == "bookmarks")
-            self.bookmarks_host.set_active(tab == "bookmarks")
+            if tab == "bookmarks":
+                self.bookmarks_host.set_active(True)
         if self.learning is not None:
             self.learning.root.set_visibility(tab == "learning")
             self.learning.set_active(tab == "learning")
         if self.failed_records is not None:
             self.failed_records.root.set_visibility(tab == "failed")
-            self.failed_records.set_active(tab == "failed")
+            if tab == "failed":
+                self.failed_records.set_active(True)
         if self.duplicate_view is not None:
             self.duplicate_view.root.set_visibility(tab == 'dedup')
             self.duplicate_view.set_active(tab == 'dedup')
@@ -732,7 +738,8 @@ class DemoShell:
             self.recommend_view.set_active(tab == 'recommend')
         for key, view in self.job_views.items():
             view.root.set_visibility(tab == key)
-            view.set_active(tab == key)
+            if tab == key:
+                view.set_active(True)
         self._update_tabs()
         if tab == "ranking" and self.client.has_socket_connection:
             self.client.run_javascript(f"""requestAnimationFrame(() => {{

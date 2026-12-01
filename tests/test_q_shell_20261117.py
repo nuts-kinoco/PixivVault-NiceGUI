@@ -81,6 +81,32 @@ def test_backup_is_a_header_icon_button_and_still_opens_the_backup_screen(shell_
     assert 'history' in shell_module.AVAILABLE_TABS
 
 
+def test_switch_does_not_reactivate_or_redraw_hidden_job_and_library_views(shell_and_client, monkeypatch):
+    shell = shell_and_client
+    with shell.client:
+        shell.show('queue')
+        shell.show('library')
+        shell.show('ranking')
+
+    calls = []
+    for key, view in (*shell.job_views.items(), ('library', shell.library)):
+        assert not view.active
+        original = view.set_active
+
+        def observe(active, *, key=key, setter=original):
+            calls.append((key, active))
+            setter(active)
+
+        monkeypatch.setattr(view, 'set_active', observe)
+
+    with shell.client:
+        shell.show('queue')
+        shell.show('library')
+        shell.show('ranking')
+
+    assert calls == [('queue', True), ('queue', False), ('library', True), ('library', False)]
+
+
 def test_header_right_column_has_seven_icon_buttons_in_order(shell_and_client):
     shell = shell_and_client
     right = next(e for e in walk(shell.root) if 'pv-header-actions' in e.classes)

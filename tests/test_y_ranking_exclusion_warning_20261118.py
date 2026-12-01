@@ -26,6 +26,7 @@ async def test_warning_when_an_enabled_exclusion_set_could_not_be_read_and_the_r
     try:
         with client:
             view = await open_view(services, vault)
+            view._toggle_filters()
             view.exclusions['exclude_downloaded'].set_value(True)
             await search(view)
             assert WARNING in view.notice.text
@@ -62,6 +63,7 @@ async def test_no_warning_for_missing_sets_of_exclusions_that_are_off_or_when_al
             view = await open_view(services, vault)
             await search(view)
             assert WARNING not in view.notice.text  # 他の除外は OFF（元は ON の項目だけ DB を引く）
+            view._toggle_filters()
             for key in ('exclude_downloaded', 'exclude_hidden_authors', 'exclude_hated'):
                 view.exclusions[key].set_value(True)
             assert WARNING in view.notice.text  # render() が走る手元条件の変更で出る
@@ -74,6 +76,7 @@ async def test_no_warning_for_missing_sets_of_exclusions_that_are_off_or_when_al
     try:
         with client:
             view = await open_view(services, vault)
+            view._toggle_filters()
             for key in ('exclude_downloaded', 'exclude_hidden_authors', 'exclude_hated'):
                 view.exclusions[key].set_value(True)
             await search(view)
