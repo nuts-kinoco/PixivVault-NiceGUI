@@ -204,6 +204,11 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                         ready(trial, previous)
                     if original and operation == 'tab_personal' and 'ranking' not in selected:
                         go(trial, 'ranking')
+                    if original and operation == 'view_history':
+                        # The settings dialog may disappear a frame before the
+                        # header's accessibility nodes are restored by Flutter.
+                        trial.wait_for_function(f"""() => ({flet.OUTLINE_JS})().some(row =>
+                            row.text.startsWith('閲覧履歴（学習タブ') && row.rect[2] > 0 && row.rect[2] <= 48)""")
                     elapsed(operation, lambda: go(trial, screen), lambda: ready(trial, operation), active_page=trial)
                     if operation in {'view_history', 'settings'}:
                         if original:
