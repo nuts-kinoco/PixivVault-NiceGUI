@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import inspect
+from functools import cached_property
 from uuid import uuid4
 from .image_failure import loading_image
 from .manual_toolbar import manual_toolbar
@@ -99,23 +100,6 @@ class DuplicateView:
                     ui.space()
                     self.plan_button=ui.button('隔離計画を確認',on_click=self.plan).props('outline dense no-caps data-testid=duplicate-plan')
                     self.move_button=primary_button('選んだものをごみ箱へ移す…',on_click=lambda _:self.confirm(),testid='duplicate-move')
-        with managed_dialog(focus_after_update=True, cancel=self.cancel_confirmation).props('persistent transition-duration=150 data-testid=duplicate-confirm-dialog') as self.confirm_dialog:
-            with ui.card().classes('w-full').style('max-width:640px') as confirm_card:
-                self.confirm_title=ui.label().classes('text-lg').props('data-testid=duplicate-confirm-title')
-                self.confirm_dialog.props['aria-labelledby']=f'c{self.confirm_title.id}'
-                self.confirm_impact=ui.label().props('data-testid=duplicate-confirm-impact')
-                self.confirm_method=ui.label().classes('pv-subtitle')
-                self.relocation_choice=ui.checkbox(
-                    'この管理領域の元ページを隔離先へ物理移動する（元保存場所から除き、二重保存を避ける）',
-                    value=False).props('data-testid=duplicate-physical-move')
-                ui.label('物理移動後も隔離先と退避先にデータを保持します。ドライブ全体の空き容量が増えるとは限りません。').classes('pv-subtitle')
-                self.confirm_rows=ui.column().classes('w-full').style('max-height:320px;overflow:auto')
-                with ui.row().classes('w-full justify-end'):
-                    ui.button('キャンセル',on_click=self.cancel_confirmation).classes('pv-focus-ring').props('flat autofocus data-testid=duplicate-confirm-cancel')
-                    self.confirm_button=danger_button('ごみ箱へ隔離する',self.execute_confirmation,testid='duplicate-confirm-execute')
-                self.relocation_choice.on_value_change(lambda _:self._sync_relocation_choice())
-
-        self.confirm_dialog.on('hide',self._focus_after_quarantine)
         with managed_dialog(return_focus=self.trash_button).props('transition-duration=150 data-testid=duplicate-trash-dialog') as self.trash_dialog:
             with ui.card().classes('w-full').style('max-width:640px') as trash_card:
                 self.trash_title=ui.label('ごみ箱').classes('text-lg').props('data-testid=duplicate-trash-title')
@@ -156,23 +140,52 @@ class DuplicateView:
                         'flat autofocus data-testid=duplicate-trash-close')
                     self.trash_empty_button=danger_button('空にする',self.empty_trash,testid='duplicate-trash-empty')
 
-        with managed_dialog(focus_after_update=True, cancel=self.cancel_restore).props('persistent transition-duration=150 data-testid=duplicate-restore-dialog') as self.restore_dialog:
-            with ui.card().classes('w-full').style('max-width:560px') as restore_card:
-                self.restore_title=ui.label().props('data-testid=duplicate-restore-title')
-                self.restore_dialog.props['aria-labelledby']=f'c{self.restore_title.id}'
-                ui.label('管理領域の検証済み隔離データから元ページを復元し、通常一覧の除外を解除します。'
-                         '復元先が変更されている場合は上書きせず停止します。').classes('pv-subtitle')
-                with ui.row().classes('w-full justify-end'):
-                    ui.button('キャンセル',on_click=self.cancel_restore).classes('pv-focus-ring').props(
-                        'flat autofocus data-testid=duplicate-restore-cancel')
-                    self.restore_button=ui.button('復元を確認して実行',on_click=self.execute_restore).classes('pv-focus-ring').props(
-                        'data-testid=duplicate-restore-execute')
-
-        self.restore_dialog.on('hide',self._focus_after_restore)
         self.client.on_delete(self.close)
         self._progress_timer=ui.timer(.2,self.refresh_scan_progress)
         self.render_undecidable()
         self.sync()
+    @cached_property
+    def confirm_dialog(self):
+        with self.root:
+            with managed_dialog(focus_after_update=True, cancel=self.cancel_confirmation).props('persistent transition-duration=150 data-testid=duplicate-confirm-dialog') as dialog:
+                with ui.card().classes('w-full').style('max-width:640px') as confirm_card:
+                    self.confirm_title=ui.label().classes('text-lg').props('data-testid=duplicate-confirm-title')
+                    dialog.props['aria-labelledby']=f'c{self.confirm_title.id}'
+                    self.confirm_impact=ui.label().props('data-testid=duplicate-confirm-impact')
+                    self.confirm_method=ui.label().classes('pv-subtitle')
+                    self.relocation_choice=ui.checkbox(
+                        'この管理領域の元ページを隔離先へ物理移動する（元保存場所から除き、二重保存を避ける）',
+                        value=False).props('data-testid=duplicate-physical-move')
+                    ui.label('物理移動後も隔離先と退避先にデータを保持します。ドライブ全体の空き容量が増えるとは限りません。').classes('pv-subtitle')
+                    self.confirm_rows=ui.column().classes('w-full').style('max-height:320px;overflow:auto')
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('キャンセル',on_click=self.cancel_confirmation).classes('pv-focus-ring').props('flat autofocus data-testid=duplicate-confirm-cancel')
+                        self.confirm_button=danger_button('ごみ箱へ隔離する',self.execute_confirmation,testid='duplicate-confirm-execute')
+                    self.relocation_choice.on_value_change(lambda _:self._sync_relocation_choice())
+
+            dialog.on('hide',self._focus_after_quarantine)
+        self.confirm_button.disable()
+        return dialog
+
+    @cached_property
+    def restore_dialog(self):
+        with self.root:
+            with managed_dialog(focus_after_update=True, cancel=self.cancel_restore).props('persistent transition-duration=150 data-testid=duplicate-restore-dialog') as dialog:
+                with ui.card().classes('w-full').style('max-width:560px') as restore_card:
+                    self.restore_title=ui.label().props('data-testid=duplicate-restore-title')
+                    dialog.props['aria-labelledby']=f'c{self.restore_title.id}'
+                    ui.label('管理領域の検証済み隔離データから元ページを復元し、通常一覧の除外を解除します。'
+                             '復元先が変更されている場合は上書きせず停止します。').classes('pv-subtitle')
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('キャンセル',on_click=self.cancel_restore).classes('pv-focus-ring').props(
+                            'flat autofocus data-testid=duplicate-restore-cancel')
+                        self.restore_button=ui.button('復元を確認して実行',on_click=self.execute_restore).classes('pv-focus-ring').props(
+                            'data-testid=duplicate-restore-execute')
+
+            dialog.on('hide',self._focus_after_restore)
+        self.restore_button.disable()
+        return dialog
+
     def refresh_scan_progress(self):
         if self.closed:return
         self.scan_progress.set_visibility(self.busy);self.scan_bar.set_visibility(self.busy)
@@ -213,8 +226,10 @@ class DuplicateView:
         for gid,button in self.group_move_buttons.items():
             button.set_enabled(enabled and self.mode=='near' and bool(self.selections.get(gid)))
         for button in self.group_low_buttons.values():button.set_enabled(enabled and self.mode=='near')
-        self.confirm_button.set_enabled(enabled and self._confirmation is not None)
-        self.restore_button.set_enabled(enabled and self._restore_candidate is not None)
+        if 'confirm_dialog' in self.__dict__:
+            self.confirm_button.set_enabled(enabled and self._confirmation is not None)
+        if 'restore_dialog' in self.__dict__:
+            self.restore_button.set_enabled(enabled and self._restore_candidate is not None)
         can_empty=(enabled and self.trash_dialog.value and not self._trash_reading
             and not self._trash_opening and self._trash_state=='ready'
             and callable(getattr(self.source,'empty_trash',None))
@@ -424,16 +439,18 @@ class DuplicateView:
     def confirm_restore(self,record,opener=None):
         if (self.closed or not self.active or self.busy or not self.trash_dialog.value
                 or self._trash_reading or record not in self._trash_moves):return
+        dialog = self.restore_dialog
         self._restore_candidate=record
         self._restore_opener=opener
         label = '旧ライブラリ' if record[0].startswith(LEGACY_RESTORE_PREFIX) else '管理領域'
         self.restore_title.set_text(f'{record[2]}ページを{label}のごみ箱から復元しますか？')
-        self.restore_dialog.open()
+        dialog.open()
         self.sync()
 
     def cancel_restore(self):
         self._restore_candidate=None
-        self.restore_dialog.close()
+        if 'restore_dialog' in self.__dict__:
+            self.restore_dialog.close()
         if not self.closed:self.sync()
 
     def _focus_after_restore(self):
@@ -770,8 +787,9 @@ class DuplicateView:
 
     def cancel_confirmation(self):
         self._confirmation=None
-        self.confirm_dialog.close()
-        self.relocation_choice.set_value(False)
+        if 'confirm_dialog' in self.__dict__:
+            self.confirm_dialog.close()
+            self.relocation_choice.set_value(False)
         if not self.closed:self.sync()
 
     def _focus_after_quarantine(self):
@@ -799,6 +817,7 @@ class DuplicateView:
             if not plan.mutation_allowed:
                 self.notice.set_text(plan.blocked_reason)
                 return
+            dialog = self.confirm_dialog
             self._confirmation=(plan,generation,revision,uuid4().hex,group_id,selected)
             legacy=all(item.source=='legacy' for item in plan.items)
             self.confirm_method.set_text(
@@ -826,7 +845,7 @@ class DuplicateView:
                                 ui.label(f'{item.filename or item.work_id} · 元の{item.page}ページ · {item.file_size} bytes')
                                 if item.store_name:ui.label(f'対象の保存ファイル: {item.store_name}')
             self._confirm_opener=self.move_button if group_id is None else self.group_move_buttons.get(group_id)
-            self.confirm_dialog.open()
+            dialog.open()
         except Exception:
             if not self.closed and self.active and generation==self.generation:
                 self.notice.set_text('選択や保存世代が変わりました。再スキャンして確認してください。')
@@ -961,4 +980,4 @@ class DuplicateView:
         self.closed=True;self.active=False;self.generation+=1;self.undecidable_epoch+=1
         # Accepted tasks retain their own source/result and remain tracked until
         # copying and refresh finish. Deleting the client must not cancel them.
-        self._confirmation=None;self.confirm_dialog.close();self.close_trash();self.sync()
+        self.cancel_confirmation();self.close_trash();self.sync()
