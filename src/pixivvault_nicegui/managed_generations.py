@@ -974,7 +974,8 @@ class ManagedGenerations:
         later same-generation records, is rejected. Prepared pairs are ignored.
         Restoring the whole root together cannot be detected by this scheme.
         """
-        legacy_signature = (_identity(self.root), _identity(self.root / _V5_COMMITTED))
+        legacy_marker = self.root / _V5_COMMITTED
+        legacy_signature = (_identity(self.root), _identity(legacy_marker))
         if legacy_signature != loaded.legacy_signature:
             _reject_legacy_files(self.root)
             loaded.legacy_signature = legacy_signature
@@ -993,7 +994,7 @@ class ManagedGenerations:
                 (floor['generation'] == loaded.generation and
                  (floor['id'] != loaded.jid or floor['digest'] != loaded.base_digest))):
             raise ValueError()
-        directory = _identity(self.root)
+        directory = legacy_signature[0]
         cached = (loaded.witness_directory == directory and
                   all(_identity(path) == signature for path, signature, _ in loaded.witness_entries))
         if not cached:
@@ -1029,11 +1030,14 @@ class ManagedGenerations:
                     if type(generation) is not int or generation < 1 or _identity(path) != signature:
                         raise ValueError()
                     found.append((path, signature, generation))
-                observed_directory = _identity(self.root)
-                if observed_directory == directory:
+                observed_signature = (_identity(self.root), _identity(legacy_marker))
+                if observed_signature == legacy_signature:
+                    loaded.legacy_signature = legacy_signature
                     loaded.witness_directory, loaded.witness_entries = directory, tuple(found)
                     break
-                directory = observed_directory
+                _reject_legacy_files(self.root)
+                legacy_signature = observed_signature
+                directory = legacy_signature[0]
             else:
                 raise ValueError()
         if any(generation > loaded.generation and not

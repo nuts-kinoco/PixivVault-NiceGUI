@@ -110,3 +110,31 @@ def test_committed_append_survives_a_concurrent_job_database_write(tmp_path, mon
         queue.commit()
 
     assert mg.ManagedGenerations(root).entries() == {'1000': previous, '1001': current}
+
+
+@pytest.mark.parametrize('filename', ['active-generations.journal', mg._V5_COMMITTED])
+def test_witness_retry_rejects_legacy_files_created_during_listing(tmp_path, monkeypatch, filename):
+    root = make_root(tmp_path)
+    writer = mg.ManagedGenerations(root)
+    writer.prepare_for_publication()
+    publish(writer, root, '1000')
+    loaded = writer._refresh()
+    (root / 'jobs.sqlite3').touch()
+    journal = journal_of(root)
+    before = journal.read_bytes()
+    original_glob = Path.glob
+    evidence = root / filename
+    injected = False
+
+    def glob(path, pattern, *args, **kwargs):
+        nonlocal injected
+        if path == root and pattern == 'active-generations-*.*' and not injected:
+            evidence.write_bytes(b'incomplete legacy upgrade')
+            (root / 'jobs.sqlite3-journal').touch()
+            injected = True
+        return original_glob(path, pattern, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'glob', glob)
+    with pytest.raises(mg.LegacyV5Uncertain):
+        writer.assert_consistent(loaded)
+    assert injected and journal.read_bytes() == before
