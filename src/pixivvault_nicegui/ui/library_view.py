@@ -1779,7 +1779,8 @@ class LibraryView(ViewerController):
             self.reload(preserve=True, after_viewer=True)
 
     def set_active(self, active: bool) -> None:
-        if self.active != bool(active):
+        changed = self.active != bool(active)
+        if changed:
             self._pixiv_epoch += 1
             self._invalidate_capacity()
             self.filter_panel.invalidate()
@@ -1813,7 +1814,7 @@ class LibraryView(ViewerController):
                 self._bookmark_projection_pending = False
                 self._refresh_bookmark_projection()
             if self.subview == 'bookmarks':
-                if self.navigation_view == 'bookmarks':
+                if self.navigation_view == 'bookmarks' and changed:
                     self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
                     self._refresh_bookmark_projection()
                 self._maybe_auto_refresh_bookmarks()

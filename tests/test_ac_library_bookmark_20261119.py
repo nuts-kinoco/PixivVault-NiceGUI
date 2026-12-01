@@ -82,6 +82,31 @@ async def test_standalone_bookmarks_build_viewer_state_only_when_opened(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_standalone_bookmarks_publish_card_once_on_first_activation(monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = ApplicationServices(live_client=FakeSource())
+    client = Client(ui.page('/_standalone_bookmark_initial'))
+    built = []
+    make_card = BookmarkView._make_card
+
+    def record_card(view, item):
+        built.append(item.work_id)
+        return make_card(view, item)
+
+    monkeypatch.setattr(BookmarkView, '_make_card', record_card)
+    try:
+        await services.refresh_bookmark_cache()
+        with client:
+            view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
+            view.set_active(True)
+            assert '202' in view.bookmarks.cards
+            assert built == list(view.bookmarks.cards)
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_revisit_refresh_respects_setting():
     services = ApplicationServices()
     client = Client(ui.page('/_ac_bookmark_revisit'))
