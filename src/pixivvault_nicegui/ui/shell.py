@@ -676,7 +676,7 @@ class DemoShell:
             with self.content:
                 self.failed_records = FailedRecordsView(self.services)
         if (tab in {"download", "queue"} or
-                (tab == "failed" and not use_legacy_failed)) and tab not in self.job_views:
+                (tab == "failed" and self.services.jobs is not None)) and tab not in self.job_views:
             from .job_views import DownloadView, QueueView
             with self.content:
                 if tab == "download" and self.services.managed_downloads is not None:
@@ -700,7 +700,8 @@ class DemoShell:
                     self.job_views[tab] = NovelDownloadView(self.services, navigate=self.show)
                 else:
                     self.job_views[tab] = (DownloadView(self.services) if tab == "download" else
-                                          QueueView(self.services, failed_only=tab == "failed"))
+                                          QueueView(self.services, failed_only=tab == "failed",
+                                                    alongside_legacy=tab == "failed" and use_legacy_failed))
         for key, view in (('personal', self.personal_view),):
             if view is not None:
                 view.root.set_visibility(tab == key)

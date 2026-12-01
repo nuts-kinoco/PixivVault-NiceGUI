@@ -1007,7 +1007,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
     slot = slot or _timestamp(now)
     if ledger is not None:
         with _dispatch_admission(ledger, displayed_owner):
-            ledger.begin_dispatch(slot, now, len(verified_authors), account_id=bound)
+            ledger.begin_dispatch(slot, now, len(verified_authors), account_id=bound, batch=True)
     from .job_service import UNFINISHED
     try:
         saved = {receipt['work_id']: (digest, date, relative)
@@ -1245,7 +1245,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
     bound = _dispatch_account(ledger)
     if ledger is not None:
         with _dispatch_admission(ledger, displayed_owner):
-            ledger.begin_dispatch(slot, datetime.now(timezone.utc), len(authors), account_id=bound)
+            ledger.begin_dispatch(slot, datetime.now(timezone.utc), len(authors), account_id=bound, batch=True)
     try:
         for aid in authors:
             if cancellation.is_set() or services.closing: break

@@ -235,3 +235,58 @@ async def test_new_preflight_steps_do_not_automatically_resend(tmp_path, kind, p
         assert wire.calls.count(path) == 1 and service.jobs.snapshot() == ()
     finally:
         await asyncio.to_thread(service.close)
+
+@pytest.mark.asyncio
+async def test_failed_tab_keeps_managed_retry_with_legacy_failures(tmp_path, monkeypatch):
+    from nicegui import core
+    from pixivvault_nicegui.ui.shell import DemoShell
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+
+    service, wire, db, _ = isolated_service(tmp_path, [
+        ('203', '91', 'illust', 'archived failure'),
+    ])
+    original = db.read_bytes()
+    client = Client(ui.page('/legacy-and-managed-failed'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(service)
+            shell.show('failed')
+            legacy = shell.failed_records
+            async with asyncio.timeout(10):
+                while legacy.state.loading:
+                    await asyncio.sleep(0.01)
+            assert legacy.state.records[0].work_id == '203'
+            assert legacy.root.visible
+            assert 'failed' not in shell.job_views or not shell.job_views['failed'].root.visible
+
+            wire.images = b'invalid generated image'
+            job = await service.save_explicit_work('202')
+            failed = await terminal(service, job.job_id)
+            assert failed.state == 'error'
+            assert failed.error_code == 'image_format_invalid'
+
+            shell.show('queue')
+            shell.show('failed')
+            managed = shell.job_views['failed']
+            assert managed.root.visible and legacy.root.visible
+            row = managed.rows[job.job_id]
+            assert row['result'].visible and '画像形式' in row['result'].text
+            assert row['buttons']['retry'].enabled
+
+            wire.images = png('purple')
+            assert await managed.command(job.job_id, 'retry', control_revision=failed.control_revision)
+            recovered = await terminal(service, job.job_id)
+            assert recovered.attempt == failed.attempt + 1
+            assert service.managed_downloads.verified_saved_receipt('202') is not None
+            managed.refresh()
+            assert not managed.root.visible
+            assert legacy.root.visible and legacy.state.records[0].work_id == '203'
+            assert db.read_bytes() == original
+    finally:
+        if shell is not None:
+            with client:
+                shell.close()
+        client.delete()
+        await asyncio.to_thread(service.close)

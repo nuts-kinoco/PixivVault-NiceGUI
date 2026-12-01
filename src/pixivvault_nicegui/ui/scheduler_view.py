@@ -244,14 +244,18 @@ class SchedulerView:
         if guarded and not self._show_editor(editor):
             return
         owns_history = editor is None or editor.owns_history
-        self._show_acknowledgement(owns_history and state.last_status == 'interrupted')
-        self._show_retry(state.last_status)
+        status = state.last_status
+        runner = getattr(self.services, 'managed_schedule_runner', None)
+        if status == 'interrupted' and runner is not None and not runner.can_acknowledge():
+            status = 'running'
+        self._show_acknowledgement(owns_history and status == 'interrupted')
+        self._show_retry(status)
         if not owns_history and (not editor.unbound or state.last_status != 'never'):
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
-        status_label = STATUS_LABELS.get(state.last_status, '状態不明')
+        status_label = STATUS_LABELS.get(status, '状態不明')
         self._show_status(f'定期状態: {status_label} / 次回UTC: {state.next_due_utc or "未設定"}',
-                          error=state.last_status in FAILED_STATUSES)
+                          error=status in FAILED_STATUSES)
 
     def _show_acknowledgement(self, visible):
         self.ack_button.set_visibility(visible)

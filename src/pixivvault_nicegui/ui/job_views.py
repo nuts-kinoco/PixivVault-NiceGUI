@@ -285,11 +285,15 @@ class QueueView:
     PAGE_SIZE = 8
     REFRESH_INTERVAL_SECONDS = 2.0
 
-    def __init__(self, services, *, failed_only=False):
+    def __init__(self, services, *, failed_only=False, alongside_legacy=False):
         self.services = services
         self.client = ui.context.client
         self.failed_only = failed_only
+        self.alongside_legacy = alongside_legacy
+        self._has_failed_content = False
         self.prefix = "failed" if failed_only else "queue"
+        if alongside_legacy:
+            self.prefix = "managed-failed"
         self.active, self.closed = True, False
         self.epoch = 0
         self.query = ""
@@ -752,6 +756,9 @@ class QueueView:
                         button.on('click',lambda event,jid=entry.job_id:self._retained_event(event,jid),
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
         self.retained_list.set_visibility(bool(offers))
+        if self.alongside_legacy:
+            self._has_failed_content = bool(offers or messages or any(job.state == "error" for job in jobs))
+            self.root.set_visibility(self._has_failed_content)
         before = len(self.selected)
         self.selected.intersection_update(job.job_id for job in jobs)
         if len(self.selected) != before:
@@ -956,6 +963,8 @@ class QueueView:
         self.root.props["data-epoch"] = str(self.epoch)
         self.root.update()
         self.timer.active = self.active
+        if self.alongside_legacy:
+            self.root.set_visibility(self.active and self._has_failed_content)
         # Initial construction already took its single immediate snapshot.
         # Only a real inactive-to-active tab return needs another one.
         if self.active and not was_active:
