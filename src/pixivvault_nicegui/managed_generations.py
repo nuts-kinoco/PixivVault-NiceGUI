@@ -1241,7 +1241,10 @@ class ManagedGenerations:
                 # Keep a cached reader's journal witness until its index moves.
                 if deadline is None:
                     deadline = time.monotonic() + 2.0
-                self._recover_if_pending(recover=recover)
+                if recover:
+                    self._recover_if_pending()
+                else:
+                    self._recover_if_pending(recover=False)
                 time.sleep(0.01 * (attempt + 1))
             raise ManagedDownloadError('active generation index rejected')
 
