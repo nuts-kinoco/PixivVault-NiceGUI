@@ -48,6 +48,7 @@ class RankingItem:
     rating_count: int|None=None
     view_count: int|None=None
     ai_type: int|None=None
+    unavailable: bool=False
 
 @dataclass(frozen=True)
 class RankingPage:
@@ -258,6 +259,8 @@ class RankingSource:
                         if read_checkpoint is not None:
                             read_checkpoint()
                         result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
+                        if read_checkpoint is not None:
+                            read_checkpoint()
                     self.require_current(result)
                     return result
                 except VaultError as error:
@@ -376,10 +379,15 @@ class RankingSource:
         packet = self.vault.ranking(mode=mode,date=query.date,offset=offset,**paging)
         params = ranking_params(mode=mode,date=query.date)
         next_offset = app_next_offset(packet.get('next_url'), RANKING, params, after=offset)
+        session = packet.get('_borrow_session')
+        if (paging.get('with_page_session') and next_offset is not None and session is None
+                or paging.get('page_session') is not None and session is not paging['page_session']):
+            raise VaultError('paging-account-unavailable')
         rows = []
         for rank, raw in enumerate(packet['illusts'], offset+1):
             item = borrowed_illustration(raw)
-            if item is None or item.record.illustration_type != 0:
+            if (item is None or item.record.illustration_type != 0
+                    and not (item.unavailable and item.record.illustration_type is None)):
                 continue
             restriction = item.record.x_restrict
             if restriction is not None and bool(restriction) != query.r18:
@@ -389,18 +397,28 @@ class RankingSource:
             rows.append(replace(item, rank=rank))
         label = 'ランキング（借用プレミアム）'
         return RankingPage(query,page,tuple(rows),next_offset is None,label,
-                           packet.get('_borrow_session'),'borrowed',next_offset)
+                           session,'borrowed',next_offset)
 
 
-def borrowed_illustration(raw, *, record_type=RemoteBookmark):
+def borrowed_work_unavailable(raw):
+    return (raw.get('is_masked') is True or raw.get('is_deleted') is True
+            or raw.get('visible') is False)
+
+
+def borrowed_illustration(raw, *, scoped_author=None, record_type=RemoteBookmark):
     """Normalize the optional parts of an App API illustration without inventing counts."""
     if type(raw) is not dict:
         return None
-    user = raw.get('user')
-    if type(user) is not dict:
+    wid = positive_id(raw.get('id'))
+    if wid is None:
         return None
-    wid, aid = positive_id(raw.get('id')), positive_id(user.get('id'))
-    if wid is None or aid is None:
+    user = raw.get('user')
+    user = user if type(user) is dict else {}
+    unavailable = borrowed_work_unavailable(raw)
+    aid = positive_id(user.get('id'))
+    if scoped_author is not None and aid is not None and aid != scoped_author:
+        raise VaultError('invalid-response')
+    if aid is None and not unavailable:
         return None
 
     def text(value):
@@ -430,6 +448,13 @@ def borrowed_illustration(raw, *, record_type=RemoteBookmark):
     kind = {'illust':0,'manga':1,'ugoira':2}.get(kind) if type(kind) is str else None
     restriction = number(raw.get('x_restrict'))
     ai = number(raw.get('illust_ai_type'))
+    if unavailable:
+        title = ('非公開または削除済みの作品' if raw.get('is_masked') is True
+                 or raw.get('is_deleted') is True else '表示できない作品')
+        record = record_type(wid, 'illustration', 'show', title, scoped_author or '',
+            '', (), '', '', 1, kind, restriction if restriction in (0, 1, 2) else None,
+            page_count_known=False)
+        return RankingItem(record, ai_type=ai, unavailable=True)
     record = record_type(wid, 'illustration', 'show', text(raw.get('title')), aid,
         text(user.get('name')), tags, thumb, text(raw.get('create_date')),
         count if count_known else 1, kind, restriction if restriction in (0, 1, 2) else None,

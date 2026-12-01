@@ -204,7 +204,7 @@ class ViewerController:
             and not getattr(self.services, 'closing', False)
             and self._viewer_state is state and not state.closed and state.selected_id == work_id
             and self._open_serial == serial and getattr(self.services, 'external_vault', None) is vault
-            and self._viewer_reader() is reader and viewer_borrow_enabled(self.services, work_id))
+            and self._viewer_reader() is reader and self._uses_stage2(work_id))
 
     def _start_stage2(self, *, details_only=False):
         from ..premium_read import VaultError

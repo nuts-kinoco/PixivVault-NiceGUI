@@ -175,18 +175,10 @@ class BorrowedAuthorRead:
                 raise VaultError('paging-account-unavailable')
             records = {}
             for raw in packet['illusts']:
-                item = borrowed_illustration(raw, record_type=AuthorWork)
+                item = borrowed_illustration(raw, scoped_author=self.author_id, record_type=AuthorWork)
                 if item is None:
                     continue
-                record = item.record
-                if record.author_id != self.author_id:
-                    raise VaultError('invalid-response')
-                if raw.get('is_masked') is True or raw.get('is_deleted') is True:
-                    record = replace(record, title='非公開または削除済みの作品', tags=(), thumbnail='',
-                                     page_count_known=False, unavailable=True)
-                elif raw.get('visible') is False:
-                    record = replace(record, title='表示できない作品', tags=(), thumbnail='',
-                                     page_count_known=False, unavailable=True)
+                record = replace(item.record, unavailable=True) if item.unavailable else item.record
                 records.setdefault(record.work_id, record)
             return BorrowedAuthorPage(tuple(records.values()), next_offset, next_session)
         except VaultError as error:

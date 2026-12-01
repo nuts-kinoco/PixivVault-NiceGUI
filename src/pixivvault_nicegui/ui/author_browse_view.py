@@ -44,12 +44,21 @@ class _Services:
 
 class _Gallery(GalleryView):
     def _card_menu(self, art):
+        if art.work_id in self.owner.unavailable_works:
+            return f'author-browse-ctx-{art.work_id}', ()
         if self.owner.build_card_menu is not None:
             return self.owner.build_card_menu(art, self.owner)
         return self.owner._default_card_menu(art)
 
     def _card_quick_actions(self, art):
-        return self.owner._quick_card_actions(art)
+        return () if art.work_id in self.owner.unavailable_works else self.owner._quick_card_actions(art)
+
+    def _uses_stage2(self, work_id):
+        return self.owner._borrowed_read is not None or super()._uses_stage2(work_id)
+
+    def _viewer_source_check(self, work_id):
+        if self.owner._borrowed_read is not None:
+            self.owner._borrowed_read.require_current()
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)
