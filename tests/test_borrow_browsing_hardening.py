@@ -149,6 +149,20 @@ def test_ranking_continuation_masks_previously_visible_work_with_ai_filter():
     assert len(vault.calls) == 2 and not own.calls
 
 
+@pytest.mark.parametrize("masked_first", [False, True])
+def test_ranking_packet_mask_wins_over_duplicate_visible_row_with_ai_filter(masked_first):
+    class Premium(ConfiguredPremium):
+        def ranking(self, **kwargs):
+            masked = {"id": 12, "is_masked": True}
+            values = [masked, row()] if masked_first else [row(), masked]
+            return {"illusts": values}
+
+    page = RankingSource(OwnReader(), Premium()).fetch(RankingQuery(exclude_ai=True))
+    item, = page.items
+    assert item.record.work_id == "12" and item.unavailable and not item.record.thumbnail
+    assert item.rank == (2 if masked_first else 1)
+
+
 @pytest.mark.asyncio
 async def test_later_author_mask_replaces_already_visible_card_and_closes_old_pin():
     class Premium(AuthorPremium):

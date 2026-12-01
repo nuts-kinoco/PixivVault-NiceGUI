@@ -390,16 +390,15 @@ class RankingSource:
                 or paging.get('page_session') is not None and session is not paging['page_session']):
             raise VaultError('paging-account-unavailable')
         listed = {item.record.work_id for item in previous.items} if previous is not None else set()
-        rows = []
+        rows, redactions = {}, {}
         for rank, raw in enumerate(packet['illusts'], offset+1):
             item = borrowed_illustration(raw)
             if item is None:
                 continue
-            # Revocation of an already displayed record still applies when
-            # the redacted row omits fields required by the current filter.
-            if item.unavailable and item.record.work_id in listed:
-                rows.append(replace(item, rank=rank))
-                continue
+            wid = item.record.work_id
+            item = replace(item, rank=rank)
+            if item.unavailable:
+                redactions.setdefault(wid, item)
             if item.record.illustration_type != 0 and not (
                     item.unavailable and item.record.illustration_type is None):
                 continue
@@ -408,9 +407,16 @@ class RankingSource:
                 continue
             if query.exclude_ai and item.ai_type != 1:
                 continue
-            rows.append(replace(item, rank=rank))
+            rows.setdefault(wid, item)
+        # A restriction update takes precedence over a visible duplicate,
+        # including when its row omits fields required by the query filters.
+        for wid, redacted in redactions.items():
+            if wid in rows:
+                rows[wid] = replace(redacted, rank=rows[wid].rank)
+            elif wid in listed:
+                rows[wid] = redacted
         label = 'ランキング（借用プレミアム）'
-        return RankingPage(query,page,tuple(rows),next_offset is None,label,
+        return RankingPage(query,page,tuple(rows.values()),next_offset is None,label,
                            session,'borrowed',next_offset)
 
 
