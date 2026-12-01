@@ -508,3 +508,158 @@ def test_unknown_image_source_does_not_use_the_own_viewer_path():
     )
     ViewerController.request_image(viewer)
     assert starts == [WORK]
+
+
+def test_partial_borrowed_details_keep_valid_tags_and_valid_page_variants():
+    class Premium(FakeVault):
+        def illust_detail(self, work):
+            self.calls.append(("app", work))
+            return {
+                "id": WORK, "user": {"id": AUTHOR}, "type": "manga",
+                "tags": [{"name": "known"}, {}, 9, {"name": "also known"}],
+                "caption": "<p>kept</p>", "width": True, "height": 640,
+                "total_bookmarks": 0, "total_view": "wrong",
+                "meta_pages": [
+                    {"image_urls": {"large": [], "original": CDN + "p0.jpg"}},
+                    {"image_urls": {"large": CDN + "p1.jpg", "original": {}}},
+                ],
+            }
+
+    vault = Premium()
+    session = ViewerRead(vault, object(), WORK, AUTHOR, restriction=1)
+    assert session.get_artwork_pages(WORK) == (CDN + "p0.jpg", CDN + "p1.jpg")
+    assert session.details() == {
+        "description": "kept", "tags": ("known", "also known"), "create_date": None,
+        "bookmarkCount": 0, "viewCount": None, "width": None, "height": 640,
+    }
+    assert not session.supports_original
+    assert vault.calls == [("app", WORK)]
+
+
+@pytest.mark.parametrize("fields", [{"visible": False}, {"is_deleted": True}, {"is_masked": True}])
+def test_detail_never_exposes_unavailable_app_work(fields):
+    class Premium(FakeVault):
+        def illust_detail(self, work):
+            return dict(super().illust_detail(work), **fields)
+
+    vault = Premium()
+    with pytest.raises(VaultError, match="borrow-unsupported"):
+        ViewerRead(vault, object(), WORK, AUTHOR, restriction=1).details()
+    assert vault.calls == [("app", WORK)]
+
+
+@pytest.mark.asyncio
+async def test_author_card_keeps_animation_when_detail_type_is_missing():
+    from fastapi import FastAPI, Request
+    from httpx import ASGITransport, AsyncClient
+    from nicegui import Client, ui
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.pixiv_read_client import PublicImageReadClient
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ugoira_fixtures import FixtureUgoiraReader
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+
+    fixture = FixtureUgoiraReader()
+    manifest = fixture.get_ugoira_manifest(WORK)
+    archive = fixture.get_ugoira_archive(manifest)
+    high_quality = manifest.archive_url.replace('_ugoira.zip', '_ugoira1920x1080.zip')
+
+    class Premium(FakeVault):
+        def __init__(self):
+            FakeVault.__init__(self)
+            self.session = object()
+
+        def viewer_read_epoch(self):
+            return 1
+
+        def user_illusts(self, author, **kwargs):
+            self.calls.append(("author", author))
+            return {"illusts": [{"id": WORK, "user": {"id": AUTHOR},
+                                 "type": "ugoira", "x_restrict": 1}],
+                    "_borrow_session": self.session}
+
+        def illust_detail(self, work):
+            self.calls.append(("app", work))
+            return {"id": work, "user": {"id": AUTHOR}, "caption": "animation description"}
+
+        def ugoira_metadata(self, work):
+            self.calls.append(("animation", work))
+            return {"zip_urls": {"medium": [], "original": high_quality},
+                    "frames": [{"file": frame.filename, "delay": frame.delay_ms}
+                               for frame in manifest.frames]}
+
+    def own_get(*args, **kwargs):
+        pytest.fail("Borrowed author/viewer attempted an own-account read")
+
+    sent = []
+
+    def cdn(request, _timeout, limit, _deadline):
+        assert not request.has_header("Cookie") and not request.has_header("Authorization")
+        assert limit >= len(archive)
+        sent.append(request.full_url)
+        return archive
+
+    services = ApplicationServices(1)
+    own = SimpleNamespace(get_ugoira_manifest=own_get, get_ugoira_archive=own_get,
+                          get_user_works=own_get, get_artwork_pages=own_get)
+    services.live_client = own
+    services._public_images = PublicImageReadClient(transport=cdn)
+    vault = services.external_vault = Premium()
+    app = FastAPI()
+    register_media_routes(app, services.images)
+    request = Request({"type": "http", "path": "/", "headers": [], "app": app})
+    client = Client(ui.page("/_borrow_author_animation"), request=request)
+    try:
+        with client:
+            overlay = AuthorBrowseView(services, own)
+            try:
+                await overlay.show(AUTHOR, "Author")
+                overlay.gallery.open(WORK)
+                gallery = overlay.gallery
+                await gallery._stage2_task
+                await gallery._animation_task
+                gallery.toggle_details()
+                await gallery._stage2_detail_task
+                assert vault.calls == [("author", AUTHOR), ("app", WORK), ("animation", WORK)]
+                assert sent == [high_quality]
+                async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as http:
+                    response = await http.get(gallery.viewer_image.props["src"])
+                assert response.status_code == 200 and response.headers["content-type"] == "image/gif"
+                assert response.content == gallery._displayed_gif.data
+                assert gallery._stage2_read.details()["description"] == "animation description"
+            finally:
+                overlay.close()
+    finally:
+        client.delete()
+        services.external_vault = None
+        services.live_client = None
+        services.close()
+
+
+def test_partial_public_first_image_does_not_reject_later_regular_variant():
+    class Premium(FakeVault):
+        def public_illust(self, work, *, pages=False):
+            result = super().public_illust(work, pages=pages)
+            if not pages:
+                result["urls"] = {"original": CDN + "first-original.jpg"}
+            else:
+                result[0]["urls"]["original"] = CDN + "first-original.jpg"
+            return result
+
+    vault = Premium()
+    read = ViewerRead(vault, object(), WORK, AUTHOR)
+    expected = (CDN + "p0.jpg", CDN + "p1.jpg")
+    read.prepare_pages(0)
+    assert read.get_artwork_pages(WORK) == expected
+    assert vault.calls == [("public", WORK, False), ("public", WORK, True)]
+
+
+def test_unusable_optional_animation_original_does_not_hide_valid_archive():
+    class Premium(FakeVault):
+        def ugoira_metadata(self, work):
+            return {"zip_urls": {"original": CDN + "not-archive.jpg",
+                                 "medium": f"https://i.pximg.net/img-zip-ugoira/{WORK}_ugoira600x600.zip"},
+                    "frames": [{"file": "000001.jpg", "delay": 100}]}
+
+    session = ViewerRead(Premium(), object(), WORK, AUTHOR, restriction=1)
+    assert session.get_ugoira_manifest(WORK).archive_url.endswith(f"/{WORK}_ugoira1920x1080.zip")

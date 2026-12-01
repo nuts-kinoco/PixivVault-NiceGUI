@@ -9,7 +9,7 @@ from .manual_toolbar import manual_toolbar
 from nicegui import ui
 
 from .management_dialog import focus_after_dialog, managed_dialog
-from ..ranking_source import (RankingQuery, RankingUnavailable,
+from ..ranking_source import (RankingPage, RankingQuery, RankingUnavailable,
                               MODES, CONTENTS, SORTS, merge_pages, sorted_items)
 from ..premium_read import BorrowedReadUnavailable, VaultError
 from .artwork_page import PageLabel
@@ -26,6 +26,7 @@ class _ViewServices:
 
 class _RankingGallery(GalleryView):
     def __init__(self, services, *, card_size='large', on_size_change=None):
+        self._unavailable_works = set()
         super().__init__(services, card_size=card_size, on_size_change=on_size_change)
         with self.viewer.details_panel:
             title = PageLabel().classes('pv-ranking-detail-title pv-focus-ring').props(
@@ -35,11 +36,36 @@ class _RankingGallery(GalleryView):
 
     def _card_data(self, art, rank):
         rank = getattr(self.owner, '_borrowed_ranks', {}).get(art.work_id, rank)
-        return super()._card_data(art, rank)
+        data = super()._card_data(art, rank)
+        if art.work_id in self._unavailable_works:
+            data['open_without_image'] = False
+        return data
+
+    def _card_source(self, art):
+        if art.work_id in self._unavailable_works:
+            return None
+        return super()._card_source(art)
+
+    def _viewer_work_ids(self):
+        return tuple(wid for wid in super()._viewer_work_ids() if wid not in self._unavailable_works)
+
+    def _borrowed_page(self):
+        page = self.owner.page
+        return page if isinstance(page, RankingPage) and page.route == 'borrowed' else None
+
+    def _uses_stage2(self, work_id):
+        return self._borrowed_page() is not None or super()._uses_stage2(work_id)
+
+    def _viewer_source_check(self, work_id):
+        page = self._borrowed_page()
+        if page is not None:
+            self.owner.services.ranking_source.require_current(page)
 
     def _card_heart(self, art):
         return self.owner.preferred_tags_in(art.tags)
     def _card_menu(self, art):
+        if art.work_id in self._unavailable_works:
+            return f'ranking-ctx-{art.work_id}', ()
         return self.owner.ranking_card_menu(art)
     def _after_viewer_hide(self,art,hidden):
         owner=getattr(self,'owner',None)
@@ -68,6 +94,15 @@ class _RankingGallery(GalleryView):
             self._viewer_state.close()
             self._viewer_state = self.state
     def open(self,work_id,page_no=0):
+        if work_id in self._unavailable_works:
+            return
+        try:
+            self._viewer_source_check(work_id)
+        except VaultError as error:
+            from ..premium_read import unavailable_message
+            self.owner.notice.set_text(self.owner._retained_notice(
+                unavailable_message(error.code) or '取得・更新してから開いてください。'))
+            return
         if self._viewer_state is not self.state:self.close_viewer(restore_focus=False)
         self.owner._open_generation+=1
         request=self.owner._open_generation
@@ -469,6 +504,7 @@ class RankingView(RankingCardMenus):
         if hidden:items=tuple(i for i in items if i.record.work_id not in hidden)
         self._borrowed_ranks = ({item.record.work_id: item.rank for item in items}
                                 if self.page.route=='borrowed' and not self.page.query.tag else {})
+        self.gallery._unavailable_works = {item.record.work_id for item in items if item.unavailable}
         self.gallery.empty.set_text('取得した条件に該当する作品がありません。')
         # The hidden work leaves the ranking while its open viewer retains the selection.
         self.gallery.replace_artworks(tuple(i.record.as_artwork() for i in items), keep_viewer=keep_viewer)
