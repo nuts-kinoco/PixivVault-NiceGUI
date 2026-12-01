@@ -221,10 +221,15 @@ async def test_server_side_conditions_search_again_by_themselves(monkeypatch):
         with client:
             view = await open_view(services, vault)
             assert not view.gallery._viewer_slot.props.get('active')
+            assert not view.gallery._viewer_slot.default_slot.children
+            view.set_active(False)
+            view.set_active(True)
+            assert not view.gallery._viewer_slot.default_slot.children
             view.add_tag('tag')
             await settle(view)
             assert [c['bookmark_min'] for c in vault.calls] == [0]
             assert view.gallery._viewer_slot.props['active']
+            assert view.gallery.viewer is not None
             view.bookmarks.set_value(1000)
             await settle(view)
             assert [c['bookmark_min'] for c in vault.calls] == [0, 1000]

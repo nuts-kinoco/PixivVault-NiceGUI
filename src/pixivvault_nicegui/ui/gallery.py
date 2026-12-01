@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from inspect import isawaitable
 
@@ -66,10 +65,18 @@ class GalleryView(ViewerController):
                 self.more_cell = self.more_button = MoreCell(self.grid)
             self.empty = ui.label("該当する作品がありません").classes("pv-empty")
 
+        self.viewer = None
+        self._viewer_state = self.state
+        self._viewer_active = True
         self._viewer_slot = DeferredSlot() if defer_empty_viewer else None
-        with self._viewer_slot if self._viewer_slot is not None else nullcontext():
-            self._init_viewer(services, self.state, self.root)
+        if self._viewer_slot is None:
+            self._build_viewer()
+        else:
+            self._bind_viewer_escape(self.root)
         self.render_gallery()
+
+    def _build_viewer(self):
+        self._init_viewer(self.services, self.state, self.root, bind_host_escape=self._viewer_slot is None)
 
     def _card_source(self, art: Artwork):
         return self.services.images.url(art.work_id, 0, 'thumb')
@@ -191,7 +198,11 @@ class GalleryView(ViewerController):
     def render_gallery(self) -> None:
         if self.state.closed:
             return
-        if self._viewer_slot is not None and self.state.artworks:
+        if self.viewer is None and self.state.artworks:
+            active = self._viewer_active
+            with self._viewer_slot:
+                self._build_viewer()
+            self._viewer_active = active
             self._viewer_slot.mount()
         artworks = {art.work_id: art for art in self.state.visible_items}
         prepared = [(work_id, self._card_data(art, rank))
@@ -233,7 +244,10 @@ class GalleryView(ViewerController):
         if self.grid.set_active(active):
             if active and self.cards:
                 self.grid.retry_failed_images()
-            super().set_viewer_active(active)
+            if self.viewer is None:
+                self._viewer_active = bool(active)
+            else:
+                super().set_viewer_active(active)
             if active:
                 self.prefetch_thumbnails(self.services.images, (wid for wid, card in self.cards.items() if card.data['src']))
 
@@ -269,6 +283,14 @@ class GalleryView(ViewerController):
     def _update_size_buttons(self) -> None:
         update_size_buttons(self.size_buttons, self.state.card_size)
 
+    def close_viewer(self, *, restore_focus: bool = True) -> None:
+        if self.viewer is not None:
+            super().close_viewer(restore_focus=restore_focus)
+
     def close(self) -> None:
         self._stop_thumbnail_prefetch()
-        self._close_viewer_controller()
+        if self.viewer is None:
+            self._viewer_state.close()
+            self._viewer_active = False
+        else:
+            self._close_viewer_controller()

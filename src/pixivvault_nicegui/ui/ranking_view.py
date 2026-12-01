@@ -24,9 +24,8 @@ class _ViewServices:
     def __getattr__(self,name):return getattr(self.parent,name)
 
 class _RankingGallery(GalleryView):
-    def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False):
-        super().__init__(services, card_size=card_size, on_size_change=on_size_change,
-                         defer_empty_viewer=defer_empty_viewer)
+    def _build_viewer(self):
+        super()._build_viewer()
         with self.viewer.details_panel:
             title = PageLabel().classes('pv-ranking-detail-title pv-focus-ring').props(
                 'tabindex=0 data-testid=ranking-viewer-full-title')

@@ -29,6 +29,13 @@ def make_media_library(services):
     return MediaLibraryView(services)
 
 
+def make_personal_ranking(services):
+    view = PersonalRankingView(services)
+    assert not view.gallery._viewer_slot.default_slot.children
+    view.gallery.replace_artworks(services.artworks)
+    return view
+
+
 CASES = {
     'gallery': GalleryView,
     'ranking': RankingView,
@@ -37,7 +44,7 @@ CASES = {
     'library-bookmarks': lambda services: LibraryView(services, navigation_view='bookmarks'),
     'media-library': make_media_library,
     'recommend': RecommendView,
-    'personal': PersonalRankingView,
+    'personal': make_personal_ranking,
     'author': lambda services: AuthorBrowseView(services, Reader()),
     'header-history': lambda services: ViewHistoryView(
         HeaderHistoryHost(SimpleNamespace(services=services, content=ui.column()), None), None),
