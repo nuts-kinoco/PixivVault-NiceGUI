@@ -31,7 +31,7 @@ from tools import shell_measure, ui_smoke_browser as smoke, ui_smoke_helpers as 
 from tools.original_run import capture_original as original
 
 ORIGINAL_REPO = Path("S:/Projects/PixivVault")
-ORIGINAL_PYTHON = Path("C:/Users/nat/miniconda3/envs/stenv/python.exe")
+ORIGINAL_PYTHON = Path.home() / "miniconda3/envs/stenv/python.exe"
 ORIGINAL_JAPANESE_FONT = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/NotoSansJP-VF.ttf"
 PROFILES = ("normal", "empty", "long")
 SCREENS = {
@@ -511,7 +511,13 @@ def navigate_port(page, key, specs, *, tone_mode=False, show_tools=True):
         page.get_by_test_id(specs[key]["testids"][0]).first.wait_for(state="visible", timeout=5000)
 
 
-DOM_AUDIT = r"""() => {
+SETTINGS_EXPANSION_HEADING = ".pv-settings-expansion > .q-expansion-item__container > .q-item .q-item__label"
+SERIF_SELECTORS = (
+    ".pv-dialog-title", ".pv-serif-heading", ".pv-failure-heading",
+    "[data-testid=queue-log-heading] .pv-library-heading", SETTINGS_EXPANSION_HEADING,
+)
+
+DOM_AUDIT = r"""serifSelectors => {
   const visible = e => e.checkVisibility({visibilityProperty:true, opacityProperty:true});
   const rect = r => [r.x,r.y,r.width,r.height].map(n => +n.toFixed(2));
   const text = [], clipped = [], ellipses = [], scroll = [], icons = [], styles = [];
@@ -529,7 +535,15 @@ DOM_AUDIT = r"""() => {
       if (beyondY && /auto|scroll/.test(y) && p.scrollHeight > p.clientHeight+1) return 'scroll';
       if (beyondX && /auto|scroll/.test(x) && p.scrollWidth > p.clientWidth+1) return 'scroll';
       if (beyondX && /hidden|clip/.test(x)) return s.textOverflow === 'ellipsis' ? 'ellipsis' : name(p);
-      if (beyondY && /hidden|clip/.test(y)) return name(p);
+      if (beyondY && /hidden|clip/.test(y)) {
+        // Chromium reports the legacy clamped box as flow-root.
+        const rankingTitleEllipsis = p.matches('.pv-ranking-view .pv-grid .pv-card-title')
+          && ['-webkit-box', 'flow-root'].includes(s.display)
+          && p.clientHeight >= Math.floor(2 * parseFloat(s.lineHeight));
+        if (rankingTitleEllipsis && s.webkitBoxOrient === 'vertical' && s.webkitLineClamp === '2'
+            && p.title && p.title === p.textContent.trim() && box.top >= r.top - 2) return 'ellipsis';
+        return name(p);
+      }
     }
     if (box.right > innerWidth+2 || box.left < -2 || box.bottom > innerHeight+2 || box.top < -2) {
       return 'viewport';
@@ -554,7 +568,7 @@ DOM_AUDIT = r"""() => {
         if (!r.width || !r.height) continue;
         const problem = boundary(e, r);
         const item = {id:name(e), text:n.textContent.trim().slice(0,160), rect:rect(r), font:s.fontFamily,
-                      serif:!!e.closest('.pv-serif-heading, .pv-dialog-title, .pv-failure-heading, [data-testid=queue-log-heading] .pv-library-heading')};
+                      serif:!!e.closest(serifSelectors)};
         if (problem === 'scroll') scroll.push(item);
         else if (problem === 'ellipsis') ellipses.push(item);
         else if (problem) clipped.push({...item, by:problem});
@@ -571,7 +585,7 @@ DOM_AUDIT = r"""() => {
 
 
 def audit_port(page):
-    data = page.evaluate(DOM_AUDIT)
+    data = page.evaluate(DOM_AUDIT, ", ".join(SERIF_SELECTORS))
     data["shell"] = (page.evaluate(shell_measure.MEASURE_JS) if page.locator('.pv-shell').count()
                      else {'tabs': []})
     data["display_contract"] = page.evaluate("""() => {
@@ -584,7 +598,7 @@ def audit_port(page):
       const band = rect('[data-testid=unified-band]');
       const jobList = rect('[data-testid=queue-list]');
       const cards = [...document.querySelectorAll(
-        '.pv-bookmarks .pv-card-title, [data-testid=recommend-view] .pv-card-title'
+        '.pv-bookmarks .pv-grid .pv-card-title, [data-testid=recommend-view] .pv-card-meta > .pv-card-title'
       )].filter(el => el.getClientRects().length);
       return {
         failure_categories_below_search: search?.height && category?.height ? search.bottom <= category.top : null,
@@ -607,8 +621,7 @@ def audit_port(page):
         doc = cdp.send("DOM.getDocument")["root"]["nodeId"]
         data["rendered_fonts"] = {}
         for selector in (".pv-title", ".pv-tab .q-icon", ".pv-tab .q-btn__content span.block",
-                         ".pv-dialog-title", ".pv-serif-heading", ".pv-failure-heading", "[data-testid=failed-reason]",
-                         "[data-testid=queue-log-heading] .pv-library-heading"):
+                         "[data-testid=failed-reason]", *SERIF_SELECTORS):
             nodes = cdp.send("DOM.querySelectorAll", {"nodeId": doc, "selector": selector})["nodeIds"]
             if nodes:
                 data["rendered_fonts"][selector] = cdp.send("CSS.getPlatformFontsForNode", {"nodeId": nodes[0]})["fonts"]
@@ -665,6 +678,23 @@ def new_page(browser, url, size, theme, foreign, japanese_font):
         raise
 
 
+def selected_tab_pixel(page, path, tab):
+    exposed = page.get_by_test_id(f"tab-{tab['key']}").evaluate("""el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }""")
+    if not exposed:
+        return None
+    # Keep clear of the rounded ends and sample the whole interior, including
+    # enough background to distinguish it from an icon, glyph, or focus ring.
+    x, y, width, height = (tab[k] for k in ("x", "y", "w", "h"))
+    box = tuple(map(round, (x + width / 8, y + 2, x + 7 * width / 8, y + height - 2)))
+    with Image.open(path) as screenshot:
+        interior = screenshot.crop(box).convert("RGB")
+        _, color = max(interior.getcolors(interior.width * interior.height))
+    return "#%02x%02x%02x" % color
+
+
 def capture_view(page, target, kind, path, specs, profile, tone_key=None, original_dir=None):
     from tools import ui_tone_evidence as tone
 
@@ -716,8 +746,8 @@ def capture_view(page, target, kind, path, specs, profile, tone_key=None, origin
     audit["background_pixel"] = shell_measure.pixel(path, 4, 4)
     if kind == "port":
         for tab in audit["shell"]["tabs"]:
-            if tab["active"] and target != "settings":
-                audit["active_tab_pixel"] = shell_measure.pixel(path, int(tab["x"]+tab["w"]/2), int(tab["y"]+2))
+            if tab["active"]:
+                audit["active_tab_pixel"] = selected_tab_pixel(page, path, tab)
                 break
     write_json(path.with_suffix(".json"), audit)
     return audit
@@ -761,8 +791,7 @@ def mechanics(audits, theme, key):
     for selector, fonts in port["rendered_fonts"].items():
         if not fonts or selector == ".pv-tab .q-icon":
             continue
-        serif_expected = selector in {".pv-dialog-title", ".pv-serif-heading", ".pv-failure-heading",
-                                      "[data-testid=queue-log-heading] .pv-library-heading"}
+        serif_expected = selector in SERIF_SELECTORS
         has_serif = any("Mincho" in font["familyName"] for font in fonts)
         if has_serif != serif_expected:
             flags.append(f"rendered font mismatch {selector}")
@@ -770,8 +799,15 @@ def mechanics(audits, theme, key):
         for kind, audit in audits.items():
             if audit["background_pixel"] != shell_measure.ORIG["bg"][theme]:
                 flags.append(f"page pixel {kind}")
-        if port.get("active_tab_pixel") not in {None, shell_measure.ORIG["selected_tab_bg"][theme]}:
-            flags.append("selected tab pixel")
+    selected_bg = shell_measure.ORIG["selected_tab_bg"][theme]
+    selected_text = shell_measure.ORIG["selected_tab_text"][theme]
+    active = [tab for tab in port["shell"]["tabs"] if tab["active"]]
+    if any(shell_measure.hexcolor(tab["bg"]) != selected_bg for tab in active):
+        flags.append("selected tab background")
+    if any(shell_measure.hexcolor(tab["color"]) != selected_text for tab in active):
+        flags.append("selected tab text")
+    if port.get("active_tab_pixel") not in {None, selected_bg}:
+        flags.append("selected tab pixel")
     return sorted(set(flags))
 
 

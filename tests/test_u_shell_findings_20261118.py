@@ -104,11 +104,11 @@ def rule(selector):
 
 
 def test_selected_tab_ground_is_the_measured_original_color():
-    assert DARK['--pv-tab-selected'].lower() == '#2d3844'
-    assert LIGHT['--pv-tab-selected'].lower() == '#d3dde9'
-    assert 'background:var(--pv-tab-selected)' in rule('.pv-nav .q-btn.pv-tab.pv-tab-active')
+    assert DARK['--pv-nav-selected-bg'].lower() == '#232b34'
+    assert LIGHT['--pv-nav-selected-bg'].lower() == '#e1e7f1'
+    assert 'background:var(--pv-nav-selected-bg)' in rule('.pv-nav .q-btn.pv-tab.pv-tab-active')
     for tokens in (DARK, {**DARK, **LIGHT}):
-        assert contrast(tokens['--pv-primary'], tokens['--pv-tab-selected']) >= 4.5
+        assert contrast(tokens['--pv-nav-selected-text'], tokens['--pv-nav-selected-bg']) >= 4.5
 
 
 def test_tab_icon_is_drawn_small_like_the_original():
