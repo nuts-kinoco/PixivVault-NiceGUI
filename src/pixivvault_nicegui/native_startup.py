@@ -38,6 +38,28 @@ def _application_folder():
     return Path(__file__).resolve().parents[2]
 
 
+def prepare_uri_runtime(profile_root):
+    """Restore the S: write boundary before a browser-launched process loads UI code."""
+    import tempfile
+
+    from .managed_network_stop_shared_scope import open_existing_windows_user_stop, shared_owner_root
+    from .native_profile import PROFILE_IDENTITY, PROFILE_MARKER, _assert_chain, _owned_marker
+
+    _owned_marker(profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
+    if shared_owner_root().drive.upper() != 'S:':
+        open_existing_windows_user_stop()
+    runtime = profile_root / 'runtime'
+    nicegui = runtime / 'nicegui'
+    webview = runtime / 'webview2'
+    for path in (runtime, nicegui, webview):
+        _assert_chain(path)
+    runtime.mkdir(exist_ok=True)
+    _assert_chain(runtime)
+    os.environ.update(TEMP=str(runtime), TMP=str(runtime), TMPDIR=str(runtime),
+                      NICEGUI_STORAGE_PATH=str(nicegui), WEBVIEW2_USER_DATA_FOLDER=str(webview))
+    tempfile.tempdir = str(runtime)
+
+
 def _probe_default_parent(path):
     from .native_profile import _assert_chain
     from .test_owner_runtime import require_inside
