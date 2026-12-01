@@ -90,11 +90,10 @@ class SavedAuthorGallery(GalleryView):
         state, pin = self.state, self.local_pin
         art = state.selected_artwork
         receipt = None
-        parked = self._parked_media_receipt
         bound = self._bound(state, pin)
-        if (parked is not None and bound and art is not None and state.selected_page == 0
-                and parked[0] is state and parked[1] is pin and parked[2] == art.work_id
-                and self._quality == 'view'):
+        if bound and art is not None and state.selected_page == 0 and self._quality == 'view':
+            # Park only against the source that backed this display request.
+            # The ZIP may have changed by the time the browser confirms decode.
             page_identity = getattr(pin, 'shelf_source_page', None)
             try:
                 descriptor = page_identity(art.work_id, 0) if callable(page_identity) else None
@@ -102,9 +101,12 @@ class SavedAuthorGallery(GalleryView):
                     receipt = (state, pin, art.work_id, descriptor)
             except (OSError, RuntimeError, ValueError):
                 pass  # Normal media display remains the fallback.
+        parked = self._parked_media_receipt
+        use_parked = (receipt is not None and parked is not None
+                      and receipt[0] is parked[0] and receipt[1] is parked[1]
+                      and receipt[2:] == parked[2:])
         self._parked_media_receipt = None
         self._request_media_receipt = receipt
-        use_parked = receipt is not None and receipt[3] == parked[3]
         super().request_image(use_preload=bound and (use_preload or use_parked or
                                                      (parked is None and self._page_step < 0)))
 
@@ -252,8 +254,6 @@ class SavedAuthorGallery(GalleryView):
             receipt = self._request_media_receipt
             descriptor = receipt[3] if receipt is not None else pin.shelf_source_page(wid, page)
             if descriptor is not None:
-                if page == 0 and self._quality == 'view' and receipt is None:
-                    self._request_media_receipt = (state, pin, wid, descriptor)
                 position = ShelfReadingPosition(*descriptor)
                 if self.positions.get(wid) != position:
                     prefs = getattr(self.source, 'preferences', None)

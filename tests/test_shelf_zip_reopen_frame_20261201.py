@@ -182,6 +182,42 @@ def test_shelf_reopen_checks_pin_and_frozen_local_page_identity(monkeypatch, cas
 
 
 @pytest.mark.asyncio
+async def test_shelf_cannot_reopen_an_old_frame_using_a_later_zip_identity(tmp_path):
+    from types import SimpleNamespace
+    from zipfile import ZipFile
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+    from test_author_shelf_rollout_20261201 import _fixture_shelf
+    from test_local_media_adapter import png
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    client = Client(ui.page('/_author_shelf_later_zip_identity'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            shelf.open('101', 0)
+            assert catalog.get('101', 0).data  # The original frame was served.
+            with ZipFile(tmp_path / 'Archive(92).zip', 'w') as archive:
+                archive.writestr('Art(101)/101_p0.png', png('white'))
+                archive.writestr('Art(101)/101_p1.png', png('black'))
+                archive.comment = b'replaced after the original frame was served'
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            shelf.close_viewer()
+            shelf.open('101', 0)
+            assert shelf.viewer_image.props['use_preload'] is False
+            hub.close()
+            if shelf._lookahead is not None:
+                await shelf._lookahead
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
 async def test_shelf_closing_already_marked_work_does_not_rebuild_cards(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from nicegui import Client, ui
