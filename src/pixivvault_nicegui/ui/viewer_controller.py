@@ -858,7 +858,7 @@ class ViewerController:
             else:
                 self.close_viewer()
 
-    def close_viewer(self, *, restore_focus: bool = True) -> None:
+    def close_viewer(self, *, restore_focus: bool = True, park_decoded: bool = False) -> None:
         self._clear_stage2()
         if self._image_token is None and not self._viewer_state.viewer_open and not self.viewer.has_opened:
             return
@@ -878,7 +878,7 @@ class ViewerController:
         self.viewer.root.props["data-viewer-pending"] = "false"
         self._image_token = None
         self._image_url = ""
-        self.viewer_image.set_source("")
+        self.viewer_image.set_source("", **({"park_decoded": True} if park_decoded else {}))
 
     def _close_viewer_controller(self) -> None:
         self._clear_stage2()

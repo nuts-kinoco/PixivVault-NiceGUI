@@ -19,6 +19,8 @@ class SavedAuthorGallery(GalleryView):
         self._resume_epoch = 0
         self._lookahead = None
         self._lookahead_pending = None
+        self._request_media_receipt = None
+        self._parked_media_receipt = None
         super().__init__(services, card_size=card_size)
         self.root.props('data-testid=author-saved-works')
         self.set_viewer_active(False)
@@ -58,9 +60,47 @@ class SavedAuthorGallery(GalleryView):
 
     def close_viewer(self, *, restore_focus=True):
         self._resume_epoch += 1
-        super().close_viewer(restore_focus=restore_focus)
+        previous = self._parked_media_receipt
+        self._parked_media_receipt = None
+        receipt = self._request_media_receipt
+        self._request_media_receipt = None
+        can_park = (restore_focus and receipt is not None
+                    and self._decoded_generation == self._request_serial
+                    and self._decoded_identity == (receipt[2], 0)
+                    and self._decoded_quality == 'view'
+                    and self._bound(receipt[0], receipt[1]))
+        if can_park:
+            self._parked_media_receipt = receipt
+            super().close_viewer(restore_focus=restore_focus, park_decoded=True)
+        else:
+            # A shelf/context close can come after the viewer was already
+            # closed. Explicitly release its remaining hidden frame.
+            super().close_viewer(restore_focus=restore_focus)
+            if previous is not None:
+                self.viewer_image.set_source('')
         if self.local_pin is not None and self._viewer_active:
             self.render_gallery()
+
+    def request_image(self, *, use_preload=False):
+        state, pin = self.state, self.local_pin
+        art = state.selected_artwork
+        receipt = None
+        if (self._bound(state, pin) and art is not None and state.selected_page == 0
+                and self._quality == 'view'):
+            page_identity = getattr(pin, 'shelf_source_page', None)
+            try:
+                descriptor = page_identity(art.work_id, 0) if callable(page_identity) else None
+                if descriptor is not None:
+                    receipt = (state, pin, art.work_id, descriptor)
+            except (OSError, RuntimeError, ValueError):
+                pass  # Normal media display remains the fallback.
+        parked = self._parked_media_receipt
+        use_parked = (receipt is not None and parked is not None
+                      and receipt[0] is parked[0] and receipt[1] is parked[1]
+                      and receipt[2:] == parked[2:])
+        self._parked_media_receipt = None
+        self._request_media_receipt = receipt
+        super().request_image(use_preload=use_preload or use_parked)
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)

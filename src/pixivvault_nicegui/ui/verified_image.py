@@ -18,7 +18,7 @@ class VerifiedImage(ui.element, component='verified_image.js'):
 
     def set_source(self, source: str, *, event_source: str | None = None,
                    retain_previous: bool | None = None, use_preload: bool = False,
-                   awaiting_source: bool = False) -> 'VerifiedImage':
+                   awaiting_source: bool = False, park_decoded: bool = False) -> 'VerifiedImage':
         if not isinstance(source, str):
             raise TypeError('source must be a string')
         self._request_id += 1
@@ -30,6 +30,7 @@ class VerifiedImage(ui.element, component='verified_image.js'):
         self._props['request_id'] = self._request_id
         self._props['preload_src'] = ''
         self._props['use_preload'] = use_preload
+        self._props['park_decoded'] = bool(park_decoded) and not source and not awaiting_source
         self.update()
         return self
 
