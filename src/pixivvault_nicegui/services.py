@@ -1980,7 +1980,12 @@ class ApplicationServices:
         from .legacy_backup_history import backup_history_snapshot, legacy_backup_authors
 
         def read_history_snapshot():
-            return backup_history_snapshot(self._read_legacy_source('library_snapshot'))
+            if self._legacy_initial_stat is None:
+                return backup_history_snapshot(self._read_legacy_source('library_snapshot'))
+            self._assert_legacy_library_source()
+            snapshot = backup_history_snapshot(self._legacy_library_snapshot)
+            self._assert_legacy_library_source()
+            return snapshot
 
         async with self._library_refresh_lock:
             if not self.legacy_backup_history_available:

@@ -13,7 +13,7 @@ import re
 from zipfile import BadZipFile, ZipFile
 
 from .library_models import LibrarySnapshot
-from .local_media_adapter import ReadonlyLocalMediaCatalog, _safe_file
+from .local_media_adapter import ReadonlyLocalMediaCatalog, _safe_path_stat
 
 
 _AUTHOR_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -124,9 +124,10 @@ def legacy_backup_authors(snapshot: LibrarySnapshot, images, image_root: Path,
         for path, member in sources:
             try:
                 if member is None:
-                    if not _safe_file(path, catalog.root):
+                    info = _safe_path_stat(path, catalog.root)
+                    if info is None:
                         continue
-                    score = (1, path.stat().st_mtime_ns)
+                    score = (1, info.st_mtime_ns)
                 else:
                     if path not in zip_dates:
                         with catalog._checked_open(path) as file, ZipFile(file) as archive:

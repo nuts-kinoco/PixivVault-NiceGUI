@@ -144,7 +144,9 @@ async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_p
     copies = tmp_path / 'legacy-snapshots'
     copies.mkdir()
     services = ApplicationServices(0, library_readonly_db=db_path,
-                                   library_image_root=image_root, legacy_copy_root=copies)
+                                   library_image_root=image_root, legacy_copy_root=copies,
+                                   pixiv_download_root=tmp_path / 'managed',
+                                   live_client=SimpleNamespace(close=lambda: None))
     scandir = os.scandir
     scanned = []
 
@@ -162,5 +164,21 @@ async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_p
             assert image_root / 'Author(100)' not in scanned
         finally:
             images.close()
+
+        def reread(*_args, **_kwargs):
+            pytest.fail('the unchanged frozen source already has a validated library snapshot')
+
+        monkeypatch.setattr(services.library_repository, 'library_snapshot', reread)
+        cached_rows, cached_missing, cached_pin = await services.recent_legacy_backup_authors()
+        try:
+            assert [row.target for row in cached_rows] == [row.target for row in rows]
+            assert cached_missing == missing
+        finally:
+            cached_pin.close()
+        frozen = services.library_readonly_db
+        with frozen.open('ab') as changed:
+            changed.write(b'\0')
+        with pytest.raises(ValueError, match='frozen legacy source changed'):
+            await services.recent_legacy_backup_authors()
     finally:
         services.close()

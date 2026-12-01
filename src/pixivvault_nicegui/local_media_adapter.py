@@ -56,19 +56,26 @@ class MediaUnavailable(RuntimeError):
     pass
 
 
-def _safe_file(path: Path, root: Path) -> bool:
+def _safe_path_stat(path: Path, root: Path) -> os.stat_result | None:
     if not path.is_relative_to(root):
-        return False
+        return None
+    entry = None
     for node in (path, *path.parents):
         if node == root.parent:
             break
         try:
             info = node.lstat()
         except OSError:
-            return False
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            return False
-    return True
+            return None
+        if not _safe_stat(info):
+            return None
+        if entry is None:
+            entry = info
+    return entry
+
+
+def _safe_file(path: Path, root: Path) -> bool:
+    return _safe_path_stat(path, root) is not None
 
 
 def _safe_entry(name: str) -> bool:
