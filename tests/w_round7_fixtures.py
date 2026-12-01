@@ -162,6 +162,13 @@ def test_separate_reader_during_committed_fold_with_windows_sharing_delay(tmp_pa
     before = state(writer)
     floor_path = root / 'active-generations.floor'
     old_floor = floor_path.read_bytes()
+
+    def floor_changed():
+        # The rename briefly holds DELETE access on the newly named floor.
+        # This observer must share that access while the writer is active.
+        with mg._open_shared(floor_path) as floor:
+            return floor.read() != old_floor
+
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     create = kernel.CreateFileW
     create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
@@ -173,7 +180,7 @@ def test_separate_reader_during_committed_fold_with_windows_sharing_delay(tmp_pa
     assert handle not in (None,wintypes.HANDLE(-1).value)
     with run_child('fold',root,'none',tmp_path) as child:
         try:
-            wait_for(lambda: floor_path.read_bytes() != old_floor)
+            wait_for(floor_changed)
             assert child.poll() is None
             cold = read_in_child(root)
             try:
