@@ -1333,11 +1333,14 @@ class ExternalVaultService:
             from .pixiv_read_client import _READ_DEADLINE
             from .request_policy import request_checkpoint
             read_deadline=_READ_DEADLINE.get()
-        while True:
+        def check_browsing():
             if bounded_read:
                 request_checkpoint()
                 if read_deadline is not None and time.monotonic()>=read_deadline:
                     raise VaultError('read-deadline')
+
+        while True:
+            check_browsing()
             with self._mutex:
                 self._require_transport_healthy()
                 if self._closed or self._data is None:raise VaultError('locked')
@@ -1352,6 +1355,7 @@ class ExternalVaultService:
             self._require_premium()
             with self._mutex:
                 if self._epoch!=wait_epoch:raise VaultError('stale-session')
+            check_browsing()
             self._prepare_borrow(busy_held=True)
             epoch,data=self._snapshot()
             if any(slot.get('oauth_send_pending') for slot in data['slots'].values()):
@@ -1382,6 +1386,7 @@ class ExternalVaultService:
                     last_error=None
                     for candidate in candidates:
                         if data['slots'][str(candidate)].get('backoff_until',0)>self.clock():continue
+                        check_browsing()
                         try:self._refresh(epoch,data,candidate)
                         except VaultError as error:
                             if error.code not in ('rate-limited','payout-limit','backoff','expired-payout','not-premium'):raise
@@ -1402,6 +1407,7 @@ class ExternalVaultService:
                 for attempt in range(attempts):
                     slot=data['slots'][str(uid)]
                     try:
+                        check_browsing()
                         guard=getattr(self.transport,'session_guard',None)
                         if not callable(guard) or not callable(getattr(self.transport,'clear_pending',None)):
                             raise VaultError('transport-fence-unavailable')
@@ -1420,6 +1426,7 @@ class ExternalVaultService:
                                 result=self.transport.user_illusts(slot['access_token'],**params)
                             else:
                                 result=self.transport.ranking(slot['access_token'],**params)
+                        check_browsing()
                         if viewer_read:
                             key='illust' if operation=='detail' else 'ugoira_metadata'
                             if type(result) is not dict or type(result.get(key)) is not dict:
@@ -1452,6 +1459,8 @@ class ExternalVaultService:
                                 paging_error=VaultError('paging-account-unavailable')
                                 paging_error.retry_at=error.retry_at
                                 raise paging_error from None
+                            if bounded_read:
+                                raise
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
@@ -1464,14 +1473,17 @@ class ExternalVaultService:
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
                         if isinstance(error,VaultError) and error.code in (
-                                'read-deadline','vault-closing','stale-page','premium-disabled'):
+                                'read-deadline','vault-closing','stale-page','stale-session','premium-disabled'):
+                            raise
+                        if bounded_read and isinstance(error, VaultError) and error.code in (
+                                'pixiv-network-stopped','pixiv-network-busy'):
                             raise
                         slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
                         invalid=isinstance(error,VaultError) and error.code=='invalid-grant'
                         if invalid:slot['token_expires_at_ms']=self.clock()*1000
                         self._publish(epoch,data)
                         if pinned and invalid:raise VaultError('paging-account-unavailable') from None
-                        if not invalid or attempt>=attempts-1:
+                        if bounded_read or not invalid or attempt>=attempts-1:
                             code=(error.code if isinstance(error,VaultError) else
                                   'transport-failed' if isinstance(error,(TimeoutError,ConnectionError)) else 'search-failed')
                             raise VaultError(code) from None

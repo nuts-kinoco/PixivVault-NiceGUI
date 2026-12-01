@@ -1,0 +1,111 @@
+import pytest
+
+from pixivvault_nicegui.external_vault import VaultError
+from pixivvault_nicegui.external_vault_transport import ACCOUNT, VaultResponse
+from pixivvault_nicegui.request_policy import request_scope
+from test_borrow_viewer_stage2 import ACCESS, AUTHOR, WORK
+from test_oauth_send_boundary import make_vault
+
+
+@pytest.mark.parametrize("route", ["ranking", "author", "detail", "animation"])
+@pytest.mark.parametrize("stop", [401, 429])
+def test_browsing_stop_sends_once_and_blocks_all_routes(tmp_path, route, stop):
+    vault, wire, scope = make_vault(tmp_path, [
+        VaultResponse(200, {"account": {"access_token": ACCESS}, "expiresAt": 9000000}),
+        VaultResponse(stop, {}),
+    ])
+    reads = {
+        "ranking": vault.ranking,
+        "author": lambda: vault.user_illusts(AUTHOR),
+        "detail": lambda: vault.illust_detail(WORK),
+        "animation": lambda: vault.ugoira_metadata(WORK),
+    }
+    try:
+        vault.refresh(1)
+        with pytest.raises(VaultError, match="pixiv-network-stopped"):
+            reads[route]()
+        assert scope.gate.snapshot().status_code == stop
+        for read in reads.values():
+            with pytest.raises(VaultError, match="pixiv-network-stopped"):
+                read()
+        assert wire.calls[0] == ACCOUNT and len(wire.calls) == 2
+        assert vault._snapshot()[1]["slots"]["1"]["consecutive_failures"] == 0
+    finally:
+        vault.close()
+
+
+def test_cancelled_detail_does_not_publish_borrowed_account_failure(tmp_path):
+    vault, wire, _ = make_vault(tmp_path, [
+        VaultResponse(200, {"account": {"access_token": ACCESS}, "expiresAt": 9000000}),
+        VaultResponse(200, {"illust": {"id": WORK}}),
+    ])
+
+    def cancel():
+        raise VaultError("stale-session")
+
+    try:
+        vault.refresh(1)
+        with request_scope(before_send=cancel, allow_retry=False):
+            with pytest.raises(VaultError, match="stale-session"):
+                vault.illust_detail(WORK)
+        assert wire.calls == [ACCOUNT]
+        assert vault._snapshot()[1]["slots"]["1"]["consecutive_failures"] == 0
+    finally:
+        vault.close()
+
+
+@pytest.mark.parametrize("route", ["ranking", "author", "detail", "animation"])
+@pytest.mark.parametrize("status, code", [(400, "invalid-grant"), (429, "borrowed-rate-limited")])
+def test_browsing_does_not_replay_a_rejected_get_with_a_second_account(tmp_path, route, status, code):
+    alternate = ACCESS + "-alternate"
+    body = {"error": "invalid_grant"} if status == 400 else {}
+    vault, wire, scope = make_vault(tmp_path, [
+        VaultResponse(200, {"account": {"access_token": ACCESS, "user": {"id": 71}}, "expiresAt": 9000000}),
+        VaultResponse(200, {"account": {"access_token": alternate, "user": {"id": 72}}, "expiresAt": 9000000}),
+        VaultResponse(status, body),
+        VaultResponse(200, {"illusts": [], "illust": {}, "ugoira_metadata": {}}),
+    ])
+    reads = {
+        "ranking": vault.ranking,
+        "author": lambda: vault.user_illusts(AUTHOR),
+        "detail": lambda: vault.illust_detail(WORK),
+        "animation": lambda: vault.ugoira_metadata(WORK),
+    }
+    try:
+        vault.enable_request_budget(min_interval=0)
+        if status == 429:
+            vault.transport.set_borrowed_429_scope("account")
+        vault.refresh(1)
+        vault.refresh(2)
+        with pytest.raises(VaultError, match=code):
+            reads[route]()
+        assert not scope.gate.snapshot().blocked
+        assert len(wire.calls) == 3
+    finally:
+        vault.close()
+
+
+@pytest.mark.parametrize("route", ["ranking", "author", "detail", "animation"])
+def test_expired_browsing_deadline_does_not_start_another_request(tmp_path, route, monkeypatch):
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from pixivvault_nicegui import external_vault
+    from pixivvault_nicegui.pixiv_read_client import read_deadline_scope
+
+    vault, wire, _ = make_vault(tmp_path, [])
+    reads = {
+        "ranking": vault.ranking,
+        "author": lambda: vault.user_illusts(AUTHOR),
+        "detail": lambda: vault.illust_detail(WORK),
+        "animation": lambda: vault.ugoira_metadata(WORK),
+    }
+    try:
+        deadline = monotonic() + 2
+        with read_deadline_scope(deadline):
+            monkeypatch.setattr(external_vault, "time", SimpleNamespace(monotonic=lambda: deadline + 1))
+            with pytest.raises(VaultError, match="read-deadline"):
+                reads[route]()
+        assert not wire.calls
+    finally:
+        vault.close()
