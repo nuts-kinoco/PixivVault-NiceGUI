@@ -700,16 +700,22 @@ def main():
                     ROOT, env, NICE_PORT) as url:
             failures['nice'] = browser_run(base, url, 'nice', env, args.probe, args.repetitions, cases,
                                            args.offline_cache, owned)
-    if args.only != 'original' and args.nice_first:
-        run_nice()
-    if args.only != 'nice':
-        run_original()
-    if args.only != 'original' and not args.nice_first:
-        run_nice()
-    if owned is not None:
-        result = owned.result(base, [ORIGINAL_PORT, ORIGINAL_PORT + 1, ORIGINAL_PORT + 2, NICE_PORT])
-        (base / 'cleanup-processes.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-    (base / 'browser-result.json').write_text(json.dumps(failures, indent=2), encoding='utf-8')
+    order = [('original', run_original), ('nice', run_nice)]
+    if args.nice_first:
+        order.reverse()
+    try:
+        for name, run in order:
+            if args.only is not None and args.only != name:
+                continue
+            try:
+                run()
+            except Exception as exc:
+                failures[name] = {'runner': f'{type(exc).__name__}: {exc}'}
+    finally:
+        if owned is not None:
+            result = owned.result(base, [ORIGINAL_PORT, ORIGINAL_PORT + 1, ORIGINAL_PORT + 2, NICE_PORT])
+            (base / 'cleanup-processes.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        (base / 'browser-result.json').write_text(json.dumps(failures, indent=2), encoding='utf-8')
     return any(failures.values())
 
 

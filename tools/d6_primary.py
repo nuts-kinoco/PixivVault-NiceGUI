@@ -119,7 +119,8 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
     name = 'original' if original else 'nice'
 
     def record_failure(operation, trial, exc):
-        failures[operation] = f'{type(exc).__name__}: {str(exc).splitlines()[0]}'
+        message, _, _ = str(exc).partition('\n')
+        failures[operation] = f'{type(exc).__name__}: {message}'
         dump = trial.evaluate(flet.OUTLINE_JS) if original else trial.locator('body').inner_text()
         (base / f'{name}-{operation}-failed.json').write_text(
             json.dumps({'error': str(exc), 'screen': dump}, ensure_ascii=False), encoding='utf-8')
@@ -128,7 +129,9 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
         if original:
             if screen == 'view-history':
                 rows = trial.evaluate(flet.OUTLINE_JS)
-                label = next(row['text'] for row in rows if row['text'].startswith('閲覧履歴（学習タブ'))
+                label = next((row['text'] for row in rows if row['text'].startswith('閲覧履歴（学習タブ')), None)
+                if label is None:
+                    raise RuntimeError('Flet view history opener is not visible')
                 flet.click_header(trial, label)
             elif screen == 'personal':
                 flet.click_label(trial, '自分')
