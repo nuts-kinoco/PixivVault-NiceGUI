@@ -102,9 +102,13 @@ class SavedAuthorGallery(GalleryView):
         self.close_viewer()
 
     def _prefetch_next_view_page(self, *, before_decode=False):
-        # This shelf warms only via the pinned local catalog below. The normal
-        # viewer keeps its own browser-assisted next-page behaviour elsewhere.
-        pass
+        # Reuse the existing bounded renderer slot only after a real local
+        # decode. The pinned still-image source is never a remote fallback.
+        pin, state = self.local_pin, self.state
+        art = state.selected_artwork
+        if (not before_decode and art is not None and self._bound(state, pin)
+                and pin.shelf_can_open(art.work_id)):
+            super()._prefetch_next_view_page()
 
     def _bound(self, state, pin):
         return (self._viewer_active and self.state is state and self.local_pin is pin

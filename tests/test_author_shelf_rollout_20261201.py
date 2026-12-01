@@ -223,3 +223,24 @@ def test_shelf_probe_does_not_promote_speculation_above_displayed_page(tmp_path)
         svc.images.close()
         svc.preferences.close()
         cache.close()
+
+
+def test_saved_shelf_reuses_one_renderer_preload_only_after_local_decode(monkeypatch):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.ui.author_saved_gallery import SavedAuthorGallery
+    from pixivvault_nicegui.ui.viewer_controller import ViewerController
+
+    shelf = object.__new__(SavedAuthorGallery)
+    shelf.state = SimpleNamespace(selected_artwork=SimpleNamespace(work_id='101'))
+    shelf.local_pin = SimpleNamespace(shelf_can_open=lambda work_id: work_id == '101')
+    shelf._bound = lambda state, pin: pin is shelf.local_pin and state is shelf.state
+    called = []
+    monkeypatch.setattr(ViewerController, '_prefetch_next_view_page',
+                        lambda self: called.append(self))
+    shelf._prefetch_next_view_page(before_decode=True)
+    assert called == []
+    shelf._prefetch_next_view_page()
+    assert called == [shelf]
+    shelf.state.selected_artwork.work_id = '202'
+    shelf._prefetch_next_view_page()
+    assert called == [shelf]
