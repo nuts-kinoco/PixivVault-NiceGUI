@@ -397,6 +397,8 @@ def check_download_details(page):
 
 
 def check_settings_save(page):
+    import re
+
     from playwright.sync_api import expect
 
     dialog = page.get_by_test_id('preferences-dialog')
@@ -414,8 +416,14 @@ def check_settings_save(page):
     page.get_by_role('option', name='0.6', exact=True).click()
     expect(interval).to_have_attribute('data-value', '0.6')
     clear = dialog.get_by_test_id('preferences-clear-cache')
+    status = dialog.get_by_test_id('preferences-status')
+    empty = 'キャッシュはありませんでした。'
     clear.click()
-    expect(dialog.get_by_test_id('preferences-status')).to_have_text('キャッシュはありませんでした。')
+    expect(status).to_have_text(re.compile(r'^キャッシュ(?:を削除しました \([1-9]\d*件\)|はありませんでした。)$'))
+    # An earlier screen may have rendered cached thumbnails in the full tour.
+    if status.inner_text() != empty:
+        clear.click()
+        expect(status).to_have_text(empty)
     return {'saved_on_close_and_reopened': True, 'cache_empty_result': True}
 
 

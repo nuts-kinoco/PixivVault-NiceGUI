@@ -12,10 +12,11 @@ async def test_owned_cache_clear_reports_disk_count_empty_and_regeneration(tmp_p
     from io import BytesIO
 
     from PIL import Image
-    from pixivvault_nicegui.media import ImageBlob
     from pixivvault_nicegui.preferences import PreferencesStore
+    from pixivvault_nicegui.remote_media import RemoteBookmarkImages
     from pixivvault_nicegui.shared_image_cache import DiskThumbnailCache, SharedImageCache
     from pixivvault_nicegui.ui.preferences_view import PreferencesView
+    from test_viewer_review_20261129 import CountingClient, _record
 
     image = BytesIO()
     Image.new('RGB', (2, 2)).save(image, format='PNG')
@@ -27,25 +28,34 @@ async def test_owned_cache_clear_reports_disk_count_empty_and_regeneration(tmp_p
     owner = NS(shared_image_cache=cache, shared_log=QueueLog())
     store = PreferencesStore(tmp_path / 'preferences.sqlite3')
     client = Client(ui.page('/_s20_cache_count'))
+    reader = CountingClient(data)
+    first_pin = RemoteBookmarkImages(reader, (_record(),))
+    next_pin = RemoteBookmarkImages(reader, (_record(),))
     try:
+        first_pin.configure_cache(cache)
+        next_pin.configure_cache(cache)
+        first_thumbnail = first_pin.get('800001', 0, 'thumb')
+        first_pin.close()
+        assert len(tuple(disk.root.glob('*.cache'))) == 1
         with client:
             clear = lambda: ApplicationServices.clear_shared_image_cache(owner)
             view = PreferencesView(store, clear_cache=clear)
             view.open()
-            thumbnail = ImageBlob(data, 'image/png', 'thumbnail')
-            disk.put('synthetic-thumb', thumbnail)
             view._clear_cache(view._epoch)
             assert view.status.text == 'キャッシュを削除しました (1件)'
-            assert disk.get('synthetic-thumb') is None
+            assert not tuple(disk.root.glob('*.cache'))
             assert saved.read_bytes() == data
 
             view._clear_cache(view._epoch)
             assert view.status.text == 'キャッシュはありませんでした。'
-            disk.put('synthetic-thumb', thumbnail)
-            assert disk.get('synthetic-thumb').data == data
+            assert next_pin.get('800001', 0, 'thumb').data == first_thumbnail.data
+            assert reader.image_calls == 2
+            assert len(tuple(disk.root.glob('*.cache'))) == 1
             view.close()
     finally:
         client.delete()
+        first_pin.close()
+        next_pin.close()
         cache.close()
         store.close()
 
