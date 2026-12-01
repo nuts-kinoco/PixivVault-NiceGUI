@@ -3,7 +3,7 @@ import asyncio
 from nicegui import ui
 
 from .management_dialog import dismiss_focus_js, remember_focus
-from ..viewer_metadata import BorrowedAuthorRead, pixiv_url, read_author
+from ..viewer_metadata import BorrowedAuthorRead, author_browse_available, pixiv_url, read_author
 from ..premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled,
                             own_read_scope, unavailable_message)
 from ..request_policy import request_scope
@@ -125,6 +125,9 @@ class AuthorBrowseView:
         self.missing_previews = set()
         self.unavailable_works = set()
         self.author_download = None
+        self.saved_gallery = None
+        self._shelf_mode = 'public'
+        self._public_read_generation = 0
         self._card_actions = CardActions(services, self._say_action, lambda: self.visible and not self.closed)
         with ui.column().classes('pv-viewer pv-viewer-overlay hidden').props(
                 'data-testid=author-browse-overlay') as self.root:
@@ -135,7 +138,14 @@ class AuthorBrowseView:
                 self.follow_actions.bookmark.set_visibility(False)
                 close = ui.button('閉じる').props('flat data-testid=author-browse-close')
                 close.on('click', self.hide, js_handler=dismiss_focus_js(self.root))
+            with ui.row().classes('items-center gap-2 w-full'):
+                self.saved_tab = ui.button('保存済み', on_click=self._show_saved_tab).props(
+                    'flat no-caps data-testid=author-tab-saved aria-pressed=false')
+                self.public_tab = ui.button('公開作品', on_click=self._show_public_tab).props(
+                    'flat no-caps data-testid=author-tab-public aria-pressed=true')
             self.status = ui.label().props('role=status data-testid=author-browse-status')
+            self.saved_host = ui.column().classes('w-full flex-1 min-h-0 overflow-hidden').props('data-testid=author-saved-host')
+            self.saved_host.set_visibility(False)
             self.retry = ui.button('再取得').props('flat data-testid=author-browse-retry')
             choice_event = f"""() => {{
                 const root = document.getElementById('{self.root.html_id}');
@@ -159,14 +169,93 @@ class AuthorBrowseView:
             self.gallery.owner = self
         self.retry.set_visibility(False)
 
+    def _tabs(self, mode):
+        self._shelf_mode = mode
+        for key, button in (('saved', self.saved_tab), ('public', self.public_tab)):
+            selected = key == mode
+            button.props['aria-pressed'] = 'true' if selected else 'false'
+            button.classes(add='pv-library-subview-selected' if selected else '',
+                           remove='' if selected else 'pv-library-subview-selected')
+
+    def _show_saved_tab(self):
+        if self.visible and not self.closed and self.author_id is not None:
+            self.show_saved(self.author_id, self.author_name)
+
+    async def _show_public_tab(self):
+        if not self.visible or self.closed or self.author_id is None:
+            return
+        if getattr(self.services, 'live_client', None) is not self._bound_live_reader:
+            self.status.set_text('接続先が変わりました。作者ページを開き直してください。')
+            return
+        if not author_browse_available(self.services, self.reader, self.author_id):
+            self.status.set_text('公開作品の取得にはアカウントの接続が必要です。保存済みはオフラインで読めます。')
+            return
+        await self.show(self.author_id, self.author_name)
+
+    def show_saved(self, author_id, name):
+        if self.closed or getattr(self.services, 'closing', False):
+            return
+        # Changing tabs invalidates pending remote events before any local UI
+        # is displayed. Saved entry never binds networking or download actions.
+        self.epoch += 1
+        self._public_read_generation += 1
+        self.pending.clear()
+        self.author_id, self.author_name = author_id, name
+        self.root.props['data-epoch'] = str(self.epoch)
+        self.root.props['data-author-epoch'] = str(self.epoch)
+        self.root.props['data-author-id'] = author_id
+        if not self.visible:
+            remember_focus(self.root)
+        self.visible = True
+        self.root.classes(remove='hidden')
+        self.title.set_text(f'{name} ({author_id})')
+        self._tabs('saved')
+        self.follow_actions.clear()
+        if self.author_download is not None:
+            self.author_download.set_active(False)
+        self.retry.set_visibility(False)
+        self.own_choice.set_visibility(False)
+        self.gallery.set_viewer_active(False)
+        self.gallery.root.set_visibility(False)
+        self.saved_host.set_visibility(True)
+        self.status.set_text('画像作品の保存分。小説とうごイラは従来のライブラリから開けます。')
+        acquire = getattr(self.services.images, 'acquire', None)
+        snapshot = getattr(self.services, 'library_snapshot', None)
+        if not callable(acquire) or not callable(snapshot):
+            self.status.set_text('保存済み作品のライブラリが接続されていません。')
+            return
+        pin = None
+        try:
+            pin = acquire()
+            works = tuple(work for work in snapshot().works if work.author_id == author_id
+                          and work.work_type not in {'ugoira', 'novel'}
+                          and not getattr(work.artwork, 'work_type', None) in {'ugoira', 'novel'}
+                          and pin.shelf_can_open(work.work_id))
+            if self.saved_gallery is None:
+                from .author_saved_gallery import SavedAuthorGallery
+                with self.saved_host:
+                    self.saved_gallery = SavedAuthorGallery(_Services(self.services),
+                        card_size=self.gallery.state.card_size, status=self.status.set_text)
+            self.saved_gallery.show_author(author_id, pin, works)
+            pin = None
+        except (RuntimeError, ValueError, OSError):
+            if self.saved_gallery is not None:
+                self.saved_gallery.clear()
+            self.status.set_text('保存済み作品を読み込めませんでした。')
+        finally:
+            if pin is not None:
+                pin.close()
+
     async def _records(self, author_id, on_batch, *, vault, own_once):
         loop = asyncio.get_running_loop()
+        generation = self._public_read_generation
         options = {}
         if callable(getattr(self.reader, 'get_user_work_batches', None)):
             options['on_batch'] = lambda batch: loop.call_soon_threadsafe(on_batch, batch)
 
         def check():
-            if (getattr(self.services, 'external_vault', None) is not vault
+            if (generation != self._public_read_generation
+                    or getattr(self.services, 'external_vault', None) is not vault
                     or not own_once and borrow_enabled(vault)):
                 raise VaultError('stale-page')
 
@@ -199,6 +288,10 @@ class AuthorBrowseView:
         if (self.closed or getattr(self.services, 'closing', False)
                 or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
             return
+        self._tabs('public')
+        self.saved_host.set_visibility(False)
+        if self.saved_gallery is not None:
+            self.saved_gallery.clear()
         vault = getattr(self.services, 'external_vault', None)
         routing_error = None
         try:
@@ -603,6 +696,8 @@ class AuthorBrowseView:
         self.follow_actions.clear()
         if self.author_download is not None:self.author_download.set_active(False)
         self.gallery.set_viewer_active(False)
+        if self.saved_gallery is not None:
+            self.saved_gallery.clear()
         self.root.classes(add='hidden')
 
     def close(self):
@@ -613,6 +708,8 @@ class AuthorBrowseView:
         self.follow_actions.close()
         if self.author_download is not None:self.author_download.close()
         self.gallery.close()
+        if self.saved_gallery is not None:
+            self.saved_gallery.close()
         if self.pin is not None:
             self.pin.close()
             self.pin = None

@@ -321,10 +321,11 @@ class CompositeLocalCatalog:
         self._still_open()
         return token
 
-    def peek(self, work_id, page_no=0, variant="view"):
+    def peek(self, work_id, page_no=0, variant="view", *, promote=True):
         provider = self._select(work_id, page_no, variant)
         method = getattr(provider, "peek", None)
-        value = method(work_id, page_no, variant) if callable(method) else None
+        options = {} if promote else {"promote": False}
+        value = method(work_id, page_no, variant, **options) if callable(method) else None
         self._still_open()
         return value
 

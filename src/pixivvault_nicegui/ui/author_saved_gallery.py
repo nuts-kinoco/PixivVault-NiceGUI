@@ -1,0 +1,273 @@
+"""Offline author work shelf sharing the existing gallery, reader and cache."""
+import asyncio
+import sqlite3
+
+from ..author_shelf import ShelfReadingPosition, shelf_neighbors
+from ..preferences import PreferencesError
+from ..state import GalleryState
+from .card_context_menu import MenuEntry
+from .gallery import GalleryView
+
+
+class SavedAuthorGallery(GalleryView):
+    def __init__(self, services, *, card_size, status):
+        self.source = services
+        self.author_id = None
+        self.local_pin = None
+        self.status = status
+        self.positions = {}
+        self._resume_markers_dirty = False
+        self._resume_epoch = 0
+        self._page_step = 1
+        self._lookahead = None
+        self._lookahead_pending = None
+        self._request_media_receipt = None
+        self._parked_media_receipt = None
+        super().__init__(services, card_size=card_size)
+        self.root.props('data-testid=author-saved-works')
+        self.set_viewer_active(False)
+
+    def show_author(self, author_id, pin, works):
+        self.clear()
+        self.author_id = author_id
+        self.local_pin = self.services.images = pin
+        preferences = getattr(self.source, 'preferences', None)
+        read = getattr(preferences, 'author_reading_positions', None)
+        if callable(read):
+            try:
+                self.positions = read(author_id)
+            except (OSError, ValueError, sqlite3.Error, PreferencesError):
+                self.status('読書位置を読み込めませんでした。作品は最初から開けます。')
+        old = self.state
+        state = GalleryState(tuple(work.artwork for work in works), page_size=old.page_size)
+        state.set_card_size(old.card_size)
+        state.generation = old.generation + 1
+        old.close()
+        self.state = self._viewer_state = state
+        self.search_input.set_value('')
+        self.render_gallery()
+        self.set_viewer_active(True)
+        self.root.set_visibility(True)
+
+    def clear(self):
+        self._resume_epoch += 1
+        self._lookahead_pending = None
+        self.set_viewer_active(False)
+        self.root.set_visibility(False)
+        self.author_id = None
+        self.positions = {}
+        self._resume_markers_dirty = False
+        if self.local_pin is not None:
+            pin, self.local_pin = self.local_pin, None
+            pin.close()
+
+    def close_viewer(self, *, restore_focus=True):
+        self._resume_epoch += 1
+        self._lookahead_pending = None
+        previous = self._parked_media_receipt
+        self._parked_media_receipt = None
+        receipt = self._request_media_receipt
+        self._request_media_receipt = None
+        can_park = (restore_focus and receipt is not None
+                    and self._decoded_generation == self._request_serial
+                    and self._decoded_identity == (receipt[2], 0)
+                    and self._decoded_quality == 'view'
+                    and self._bound(receipt[0], receipt[1]))
+        if can_park:
+            self._parked_media_receipt = receipt
+            super().close_viewer(restore_focus=restore_focus, park_decoded=True)
+        else:
+            # A shelf/context close can come after the viewer was already
+            # closed. Explicitly release its remaining hidden frame.
+            super().close_viewer(restore_focus=restore_focus)
+            if previous is not None:
+                self.viewer_image.set_source('')
+        if self._resume_markers_dirty and self.local_pin is not None and self._viewer_active:
+            self._resume_markers_dirty = False
+            self.render_gallery()
+
+    def request_image(self, *, use_preload=False):
+        state, pin = self.state, self.local_pin
+        art = state.selected_artwork
+        receipt = None
+        if (self._bound(state, pin) and art is not None and state.selected_page == 0
+                and self._quality == 'view'):
+            page_identity = getattr(pin, 'shelf_source_page', None)
+            try:
+                descriptor = page_identity(art.work_id, 0) if callable(page_identity) else None
+                if descriptor is not None:
+                    receipt = (state, pin, art.work_id, descriptor)
+            except (OSError, RuntimeError, ValueError):
+                pass  # Normal media display remains the fallback.
+        parked = self._parked_media_receipt
+        use_parked = (receipt is not None and parked is not None
+                      and receipt[0] is parked[0] and receipt[1] is parked[1]
+                      and receipt[2:] == parked[2:])
+        self._parked_media_receipt = None
+        self._request_media_receipt = receipt
+        use_previous = parked is None and self._page_step < 0
+        super().request_image(use_preload=use_preload or use_parked or use_previous)
+
+    def _card_data(self, art, rank):
+        data = super()._card_data(art, rank)
+        data['rank'] = f'{art.page_count}ページ'
+        if art.work_id in self.positions:
+            data['rank'] += ' · 続きあり'
+        return data
+
+    def _card_menu(self, art):
+        key = art.work_id
+        state, pin = self.state, self.local_pin
+        entries = (
+            MenuEntry('shelf-resume', '続きから読む', on_click=lambda: self.resume(key, state, pin),
+                      enabled=key in self.positions),
+            MenuEntry('shelf-first', '最初から読む', on_click=lambda: self.open_bound(key, state, pin)),
+        )
+        return f'author-saved-{key}', entries
+
+    def _card_quick_actions(self, art):
+        if art.work_id not in self.positions:
+            return ()
+        return (self._card_menu(art)[1][0],)
+
+    def _card_source(self, art):
+        # The shelf is restricted to locally readable still images. No remote
+        # thumbnail queue is registered, including for mixed online listings.
+        return self.local_pin.url(art.work_id, 0, 'thumb') if self.local_pin else None
+
+    def prefetch_thumbnails(self, pin, work_ids):
+        pass
+
+    def _viewer_reader(self):
+        return None
+
+    def _uses_stage2(self, work_id):
+        return False
+
+    async def _open_author(self, event=None):
+        self.close_viewer()
+
+    def _prefetch_next_view_page(self, *, before_decode=False):
+        # The shelf primes the shared cache in _service_confirmed_pages before
+        # assigning the existing renderer slot.
+        pass
+
+    def _bound(self, state, pin):
+        return (self._viewer_active and self.state is state and self.local_pin is pin
+                and pin is not None and pin.shelf_is_current())
+
+    def open_bound(self, work_id, state, pin):
+        if self._bound(state, pin):
+            self.open(work_id, 0)
+
+    def open(self, work_id, page_no=0):
+        self._resume_epoch += 1
+        self._page_step = 1
+        if not self._bound(self.state, self.local_pin):
+            self.status('保存先が更新されました。「保存済み」を開き直してください。')
+            return
+        super().open(work_id, page_no)
+
+    def move_page(self, delta):
+        if delta:
+            self._page_step = -1 if delta < 0 else 1
+        super().move_page(delta)
+
+    async def resume(self, work_id, state, pin):
+        if not self._bound(state, pin):
+            return
+        position = self.positions.get(work_id)
+        if position is None:
+            self.open(work_id, 0)
+            return
+        self._resume_epoch += 1
+        stamp = self._resume_epoch
+
+        def find():
+            page = pin.shelf_visible_page(work_id, position.source_page)
+            if page is None:
+                return None
+            descriptor = pin.shelf_source_page(work_id, page)
+            return page if descriptor == (position.source_page, position.identity) else None
+
+        try:
+            page = await asyncio.to_thread(find)
+        except (OSError, ValueError, RuntimeError):
+            page = None
+        if not self._bound(state, pin) or stamp != self._resume_epoch:
+            return
+        if page is None:
+            self.status('保存物が変わったため、最初のページを表示します。')
+        self.open(work_id, page if page is not None else 0)
+
+    def _image_loaded(self, event):
+        if self.local_pin is not None and not self.local_pin.shelf_is_current():
+            self.close_viewer()
+            self.status('保存先が更新されました。「保存済み」を開き直してください。')
+            return
+        previous = self._decoded_generation
+        super()._image_loaded(event)
+        pin, state = self.local_pin, self.state
+        if not self._bound(state, pin) or previous == self._decoded_generation:
+            return
+        serial = self._decoded_generation
+        identity = self._decoded_identity
+        if identity is None:
+            return
+        wid, page = identity
+        # A confirmed reading position belongs to the displayed page, even
+        # if the viewer closes before the speculative worker gets to run.
+        try:
+            receipt = self._request_media_receipt
+            descriptor = receipt[3] if receipt is not None else pin.shelf_source_page(wid, page)
+            if descriptor is not None:
+                position = ShelfReadingPosition(*descriptor)
+                if self.positions.get(wid) != position:
+                    prefs = getattr(self.source, 'preferences', None)
+                    write = getattr(prefs, 'queue_author_reading_position', None)
+                    if callable(write):
+                        write(self.author_id, wid, position)
+                    self._resume_markers_dirty |= wid not in self.positions
+                    self.positions[wid] = position
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
+            self.status('このページの読書位置を保存できませんでした。')
+        page_counts = {a.work_id: a.page_count for a in state.visible_items}
+        candidates = shelf_neighbors(wid, page, page_counts,
+                                     self._viewer_work_ids())
+        adjacent = page + self._page_step
+        if adjacent not in range(page_counts[wid]):
+            adjacent = page - self._page_step
+        renderer_page = (wid, adjacent)
+        if renderer_page in candidates:
+            candidates = (renderer_page, *(item for item in candidates if item != renderer_page))
+        self._lookahead_pending = (state, pin, serial, renderer_page, candidates)
+        if self._lookahead is None:
+            self._lookahead = asyncio.create_task(self._service_confirmed_pages())
+
+    async def _service_confirmed_pages(self):
+        try:
+            while self._lookahead_pending is not None:
+                job, self._lookahead_pending = self._lookahead_pending, None
+                state, pin, serial, renderer_page, candidates = job
+
+                def current():
+                    return (self._bound(state, pin) and state.viewer_open
+                            and serial == self._request_serial)
+
+                for target, index in candidates:
+                    if not current():
+                        break
+                    try:
+                        warmed = await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
+                        if (warmed and current() and (target, index) == renderer_page
+                                and self._quality == 'view' and self.viewer.client.has_socket_connection):
+                            self.viewer_image.set_preload_source(
+                                pin.url(target, index, 'view') + '&verified_view=1')
+                    except (OSError, ValueError, RuntimeError):
+                        continue  # Speculative failure never interrupts the foreground.
+        finally:
+            self._lookahead = None
+
+    def close(self):
+        self.clear()
+        super().close()

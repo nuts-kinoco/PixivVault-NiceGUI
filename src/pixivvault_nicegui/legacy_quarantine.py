@@ -544,12 +544,12 @@ class LegacyQuarantineCatalog:
     def __init__(self,store,original,visible,mapping,state):
         self.store=store;self.leaf=ReadonlyLocalMediaCatalog(store.catalog.root,original)
         self.works={w.work_id:w for w in visible.works};self.source_pages=mapping;self.state=state
-    def _page(self,wid,page):
+    def _page(self,wid,page,*,recover=True):
         if wid not in self.works or type(page) is not int or not 0<=page<len(self.source_pages[wid]):
             raise MediaMissing('legacy page excluded')
         original=self.source_pages[wid][page]
         # Old viewer pins may retain the old visible map after publication.
-        if f'{wid}:{original+1}' in self.store.state(verify_outputs=False)['exclusions']:
+        if f'{wid}:{original+1}' in self.store.state(verify_outputs=False, recover=recover)['exclusions']:
             raise MediaMissing('legacy page excluded')
         self.store.require_available(wid,original)
         return original
@@ -619,5 +619,15 @@ class LegacyQuarantineCatalog:
         page=self._page(wid,page_no);path=self.leaf.external_target(wid,page)
         return self.store.active_archive(path,self.state) if path.suffix.lower()=='.zip' else path
     def configure_cache(self,cache):self.leaf.configure_cache(cache)
-    def peek(self,*args):return None
+    def peek(self, wid, page_no, variant, *, promote=True):
+        if promote:
+            return None
+        page = self._page(wid, page_no, recover=False)
+        self.leaf._ensure_index(self.works[wid].author_id)
+        with self.leaf._lock:
+            path, member = self.leaf._source(wid, page, variant)
+        relative = path.relative_to(self.leaf.root).as_posix()
+        if member is not None and relative in self.state['archives']:
+            return None
+        return self.leaf.peek(wid, page, variant, promote=False)
     def close(self):self.leaf.close()

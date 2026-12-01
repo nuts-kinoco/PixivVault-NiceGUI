@@ -50,6 +50,7 @@ export default {
     retain_previous: { type: Boolean, default: false },
     preload_src: { type: String, default: '' },
     use_preload: { type: Boolean, default: false },
+    park_decoded: { type: Boolean, default: false },
     auto_reveal: { type: Boolean, default: false },
     awaiting_source: { type: Boolean, default: false },
   },
@@ -111,6 +112,10 @@ export default {
       return actualResource.href === expectedResource.href;
     },
     async preload() {
+      // While the shelf viewer is closed this same slot can hold its last
+      // verified first page; it is not a second prefetch allocation.
+      if (!this.preload_src && this.park_decoded && this.preloadFrame?.parked &&
+          this.preloadFrame.owner === this.request_id) return;
       this.preloadFrame = null;
       const source = this.preload_src;
       if (!source.startsWith('/media/')) return;
@@ -139,7 +144,20 @@ export default {
       this.preparingSource = this.awaiting_source ? reportedSource : null;
       if (!continuing) clearTimeout(this.elapsedTimer);
       const preloaded = this.preloadFrame;
-      this.preloadFrame = null;
+      const parkedFrame = !source && this.park_decoded
+        ? this.frames.find(frame => frame.id === this.displayVersion) : null;
+      const parkedImage = parkedFrame && this.imageNodes.get(parkedFrame.id);
+      // Bound the parked RGBA surface to 16 MiB without changing the server
+      // budget or the number of active/next visual frames.
+      const parkedUrl = parkedFrame && new URL(parkedFrame.url, document.baseURI);
+      const canPark = parkedImage && parkedImage.complete &&
+        parkedImage.naturalWidth && parkedImage.naturalHeight &&
+        parkedImage.naturalWidth * parkedImage.naturalHeight * 4 <= 16 * 1024 * 1024 &&
+        parkedUrl.origin === new URL(document.baseURI).origin && parkedUrl.pathname.includes('/media/') &&
+        this.resourceMatches(parkedImage, parkedFrame.url);
+      this.preloadFrame = canPark
+        ? {...parkedFrame, owner: this.request_id, ready: true, parked: true}
+        : null;
       // Only the accepted front image is retained. A superseded pending request
       // must never become the next request's rollback image.
       const front = this.retain_previous
@@ -170,7 +188,7 @@ export default {
       // metadata. It does not change the requested catalog, page or bytes.
       const warmed = this.use_preload && preloaded?.ready &&
         preloaded.owner + 1 === this.request_id &&
-        preloaded.url.replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
+        preloaded.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
       const candidate = warmed ? preloaded : {id: version, url};
       this.frames = [...this.frames, candidate];
       try {

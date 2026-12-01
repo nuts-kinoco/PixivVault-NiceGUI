@@ -7,9 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import MappingProxyType
-from threading import RLock
+from threading import Lock, RLock
 import logging
 import math
 import sqlite3
@@ -145,6 +146,11 @@ class PreferencesStore:
         existed = self.path.exists()
         self._lock = RLock()
         self._closed = False
+        self._reading_position_lock = Lock()
+        self._reading_position_updates = {}
+        self._reading_position_executor = None
+        self._reading_position_job = None
+        self._reading_position_closing = False
         self._local_tagger_listeners = set()
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False, isolation_level=None)
         try:
@@ -329,11 +335,104 @@ class PreferencesStore:
             expected_revision = self.snapshot().revision
         return self.update({key:value},expected_revision=expected_revision)
 
+    def author_reading_position(self, author_id, work_id):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        key = shelf_position_key(author_id, work_id)
+        with self._reading_position_lock:
+            pending = self._reading_position_updates.get(key)
+            if pending is not None:
+                return pending
+        with self._lock:
+            if self._closed:
+                return None
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                      "AND name='author_reading_positions'").fetchone():
+                return None
+            row = self._conn.execute('SELECT source_page, identity FROM author_reading_positions '
+                                     'WHERE work_key=?', (key,)).fetchone()
+        return None if row is None else ShelfReadingPosition(*row)
+
+    def author_reading_positions(self, author_id):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        prefix = shelf_position_key(author_id, '0').split('/')[0] + '/'
+        with self._lock:
+            if self._closed:
+                return {}
+            rows = ()
+            if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                  "AND name='author_reading_positions'").fetchone():
+                rows = self._conn.execute('SELECT work_key, source_page, identity FROM author_reading_positions '
+                                          'WHERE work_key >= ? AND work_key < ?', (prefix, prefix[:-1] + '0')).fetchall()
+            positions = {key[len(prefix):]: ShelfReadingPosition(page, token) for key, page, token in rows}
+            with self._reading_position_lock:
+                positions.update((key[len(prefix):], value)
+                                 for key, value in self._reading_position_updates.items() if key.startswith(prefix))
+        return positions
+
+    def save_author_reading_position(self, author_id, work_id, position):
+        job = self.queue_author_reading_position(author_id, work_id, position)
+        if job is not None:
+            job.result()
+
+    def queue_author_reading_position(self, author_id, work_id, position):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        if not isinstance(position, ShelfReadingPosition):
+            raise ValueError('invalid shelf position')
+        key = shelf_position_key(author_id, work_id)
+        with self._reading_position_lock:
+            if self._reading_position_closing:
+                return None
+            self._reading_position_updates[key] = position
+            if self._reading_position_job is None or self._reading_position_job.done():
+                if self._reading_position_executor is None:
+                    self._reading_position_executor = ThreadPoolExecutor(max_workers=1)
+                self._reading_position_job = self._reading_position_executor.submit(
+                    self._persist_author_reading_positions)
+            return self._reading_position_job
+
+    def _persist_author_reading_positions(self):
+        while True:
+            with self._reading_position_lock:
+                updates = self._reading_position_updates.copy()
+                if not updates:
+                    self._reading_position_job = None
+                    return
+            with self._lock:
+                self._write_author_reading_positions(updates)
+            with self._reading_position_lock:
+                for key, position in updates.items():
+                    if self._reading_position_updates.get(key) == position:
+                        del self._reading_position_updates[key]
+
+    def _write_author_reading_positions(self, updates):
+        self._conn.execute('BEGIN IMMEDIATE')
+        try:
+            self._conn.execute('CREATE TABLE IF NOT EXISTS author_reading_positions '
+                               '(work_key TEXT PRIMARY KEY, source_page INTEGER NOT NULL, identity TEXT NOT NULL)')
+            self._conn.executemany('INSERT INTO author_reading_positions VALUES (?,?,?) ON CONFLICT(work_key) '
+                                   'DO UPDATE SET source_page=excluded.source_page, identity=excluded.identity',
+                                   ((key, position.source_page, position.identity) for key, position in updates.items()))
+            self._conn.execute('COMMIT')
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def close(self):
+        with self._reading_position_lock:
+            self._reading_position_closing = True
+            executor = self._reading_position_executor
+        if executor is not None:
+            executor.shutdown()
         with self._lock:
             if not self._closed:
-                self._closed=True
-                self._conn.close()
+                try:
+                    if self._reading_position_updates:
+                        self._write_author_reading_positions(self._reading_position_updates)
+                finally:
+                    with self._reading_position_lock:
+                        self._reading_position_updates.clear()
+                    self._closed = True
+                    self._conn.close()
 
 
 @dataclass(frozen=True)

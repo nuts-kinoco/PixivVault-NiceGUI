@@ -831,10 +831,11 @@ class ViewerController:
         art=self._viewer_state.selected_artwork
         await self._open_author_art(art)
 
-    async def _open_author_art(self,art):
+    async def _open_author_art(self,art, *, saved_first=False):
         reader=self._viewer_reader()
         if (art is None or not self._viewer_active or self._viewer_state.closed
-                or not author_browse_available(self.services, reader, art.author_id)):
+                or not art.author_id
+                or (not saved_first and not author_browse_available(self.services, reader, art.author_id))):
             return
         if self._author_browser is not None and self._author_browser.reader is not reader:
             self._author_browser.close();self._author_browser=None
@@ -843,7 +844,10 @@ class ViewerController:
             with self._viewer_host:
                 self._author_browser=AuthorBrowseView(self.services,reader,card_size=self._viewer_state.card_size)
         self.close_viewer(restore_focus=False)
-        await self._author_browser.show(art.author_id,art.author)
+        if saved_first:
+            self._author_browser.show_saved(art.author_id, art.author)
+        else:
+            await self._author_browser.show(art.author_id,art.author)
 
     def _on_key(self, event) -> None:
         if (not self._viewer_active or not self._viewer_state.viewer_open
@@ -865,7 +869,7 @@ class ViewerController:
             else:
                 self.close_viewer()
 
-    def close_viewer(self, *, restore_focus: bool = True) -> None:
+    def close_viewer(self, *, restore_focus: bool = True, park_decoded: bool = False) -> None:
         self._clear_stage2()
         if self._image_token is None and not self._viewer_state.viewer_open and not self.viewer.has_opened:
             return
@@ -885,7 +889,7 @@ class ViewerController:
         self.viewer.root.props["data-viewer-pending"] = "false"
         self._image_token = None
         self._image_url = ""
-        self.viewer_image.set_source("")
+        self.viewer_image.set_source("", **({"park_decoded": True} if park_decoded else {}))
 
     def _close_viewer_controller(self) -> None:
         self._clear_stage2()
