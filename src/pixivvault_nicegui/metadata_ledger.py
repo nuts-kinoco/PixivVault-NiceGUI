@@ -555,19 +555,28 @@ class ManagedMetadataLedger:
     def discard_stale_result(self, work_id: str, base_receipt_sha256: str,
                              lease_id: str) -> None:
         """Retire a current lease after the active generation changes mid-fetch."""
+        self._settle_unpublished(work_id, base_receipt_sha256, lease_id, stale=True)
+
+    def release_unpublished(self, work_id: str, base_receipt_sha256: str,
+                            lease_id: str) -> None:
+        """Return a cancelled GET lease to pending without consuming an attempt."""
+        self._settle_unpublished(work_id, base_receipt_sha256, lease_id, stale=False)
+
+    def _settle_unpublished(self, work_id, base_receipt_sha256, lease_id, *, stale):
         wid, base = _work_id(work_id), _fingerprint(base_receipt_sha256)
         if type(lease_id) is not str or not re.fullmatch(r'[a-f0-9]{32}\Z', lease_id):
             raise MetadataLedgerError('invalid metadata operation lease')
         with self._lock:
             self._ensure_open()
             cursor = self._db.execute(
-                "UPDATE metadata SET state='unknown',lease_id=NULL,lease_epoch=NULL "
+                "UPDATE metadata SET state=?,lease_id=NULL,lease_epoch=NULL "
                 "WHERE work_id=? AND base_sha=? AND state='in_flight' "
                 "AND lease_id=? AND lease_epoch=?",
-                (wid, base, lease_id, self._epoch))
+                ('unknown' if stale else 'pending', wid, base, lease_id, self._epoch))
             if cursor.rowcount != 1:
                 raise MetadataLedgerError('metadata operation no longer current')
-            self._same_epoch_unknown.add((wid, base))
+            if stale:
+                self._same_epoch_unknown.add((wid, base))
 
     def reset_gave_up(self) -> int:
         """「取れなかったものをもう一度」: 諦めた作品を待機へ戻す。通信はしない。

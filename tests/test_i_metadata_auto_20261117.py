@@ -322,3 +322,99 @@ async def test_services_auto_thread_fills_when_on_and_not_when_off(tmp_path):
         started = time.monotonic()
         await asyncio.to_thread(services.close)
         assert time.monotonic() - started < 20
+
+
+@pytest.mark.asyncio
+async def test_stop_between_bulk_admission_and_scan_is_not_erased(tmp_path, monkeypatch):
+    services = await make_services(tmp_path)
+    transport = Transport()
+    lock = services._metadata_run_lock
+
+    class StopOnAdmission:
+        def acquire(self, *, blocking):
+            acquired = lock.acquire(blocking=blocking)
+            if acquired:
+                assert services.stop_managed_metadata()
+            return acquired
+
+        locked = lock.locked
+        release = lock.release
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(services, '_metadata_run_lock', StopOnAdmission())
+            summary = await asyncio.to_thread(services.run_managed_metadata_all, transport=transport)
+        assert summary.stopped == 'cancelled'
+        assert transport.calls == []
+        manual = await asyncio.to_thread(services.run_managed_metadata_all, transport=transport)
+        assert manual.filled == len(WORKS)
+    finally:
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
+async def test_auto_rechecks_off_after_timer_admission(tmp_path):
+    services = await make_services(tmp_path)
+    transport = Transport()
+    try:
+        assert services.metadata_auto_enabled()
+        services.preferences.set_setting('meta_backfill_enabled', '0')
+        summary = await asyncio.to_thread(services._run_metadata_auto_logged, transport=transport)
+        assert summary.stopped == 'disabled'
+        assert transport.calls == []
+        manual = await asyncio.to_thread(services.run_managed_metadata_all, transport=transport)
+        assert manual.filled == len(WORKS)
+    finally:
+        await asyncio.to_thread(services.close)
+
+
+def test_metadata_backoff_checks_wall_deadline_after_resume(monkeypatch):
+    from pixivvault_nicegui import metadata_auto
+
+    now = 0.0
+
+    class Wait:
+        def __init__(self):
+            self.delays = []
+
+        def wait(self, seconds):
+            nonlocal now
+            self.delays.append(seconds)
+            now += 7200
+            return False
+
+        def clear(self):
+            pass
+
+    monkeypatch.setattr(metadata_auto, 'wall_time', lambda: now, raising=False)
+    runner = metadata_auto.MetadataAutoRunner(lambda: None, lambda: True)
+    timer = Wait()
+    runner._wake = timer
+    runner._sleep(1800)
+    assert timer.delays == [60]
+    assert runner.next_run_display is None
+
+
+@pytest.mark.asyncio
+async def test_metadata_stop_while_waiting_to_send_releases_work_without_attempt(tmp_path):
+    from pixivvault_nicegui.request_policy import request_checkpoint
+
+    services = await make_services(tmp_path)
+
+    class PendingSend(Transport):
+        def fetch_detail(self, work_id, author_id):
+            assert services.stop_managed_metadata()
+            request_checkpoint()
+            return super().fetch_detail(work_id, author_id)
+
+    try:
+        transport = PendingSend()
+        summary = await asyncio.to_thread(services.run_managed_metadata_all, transport=transport)
+        assert summary.stopped == 'cancelled'
+        assert transport.calls == ['identity']
+        claimed = next(row for wid in WORKS if (row := services.managed_metadata.entry(wid)) is not None)
+        assert claimed.state == 'pending' and claimed.attempts == 0
+        resumed = await asyncio.to_thread(services.run_managed_metadata_all, transport=Transport())
+        assert resumed.filled == len(WORKS)
+    finally:
+        await asyncio.to_thread(services.close)
