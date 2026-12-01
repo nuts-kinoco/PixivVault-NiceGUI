@@ -1,7 +1,7 @@
 """Explicit viewer reads via the existing identity-bound GET client."""
 from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
-from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
+from .bookmark_remote_adapter import RemoteBookmark, borrowed_work_unavailable, positive_id, thumbnail_url
 
 
 class _PlainText(HTMLParser):
@@ -178,8 +178,11 @@ class BorrowedAuthorRead:
                 item = borrowed_illustration(raw, scoped_author=self.author_id, record_type=AuthorWork)
                 if item is None:
                     continue
-                record = replace(item.record, unavailable=True) if item.unavailable else item.record
-                records.setdefault(record.work_id, record)
+                record = item.record
+                if item.unavailable:
+                    records[record.work_id] = replace(record, unavailable=True)
+                else:
+                    records.setdefault(record.work_id, record)
             return BorrowedAuthorPage(tuple(records.values()), next_offset, next_session)
         except VaultError as error:
             raise borrow_failure(self.vault, error, self.own_reader,
@@ -314,7 +317,6 @@ class ViewerRead:
 
     def _load_detail(self):
         from .premium_read import VaultError
-        from .ranking_source import borrowed_work_unavailable
         if self._raw is not None:
             return
         app = self.restriction in (1, 2)
@@ -442,7 +444,7 @@ class ViewerRead:
                 urls = self._raw.get('urls')
                 if (not self._app and self.kind != 2 and count is not None
                         and 1 < count <= MAX_ARTWORK_PAGES and type(urls) is dict):
-                    self.first_page = _first_valid_image(urls, 'regular', 'original')
+                    self.first_page = _first_valid_image(urls, 'regular')
                     if self.first_page is not None:
                         self.page_count = count
                         return (self.first_page,)
@@ -483,19 +485,20 @@ class ViewerRead:
                 return self.own_reader.get_ugoira_manifest(work_id)
             raw = self.vault.ugoira_metadata(work_id)
             urls = raw.get('zip_urls') if type(raw) is dict else None
-            original = _first_valid_image(urls, 'original')
-            url = original or _first_valid_image(urls, 'medium')
-            if url is None:
-                raise VaultError('invalid-response')
-            path, separator, query = url.partition('?')
-            suffix = '_ugoira600x600.zip'
-            if original is None and path.endswith(suffix):
-                url = path[:-len(suffix)] + '_ugoira1920x1080.zip' + separator + query
-            try:
-                return parse_ugoira_manifest(
-                    {'originalSrc': url, 'frames': raw.get('frames')}, work_id=work_id)
-            except MediaPayloadRejected:
-                raise VaultError('invalid-response') from None
+            for variant in ('original', 'medium'):
+                url = _first_valid_image(urls, variant)
+                if url is None:
+                    continue
+                path, separator, query = url.partition('?')
+                suffix = '_ugoira600x600.zip'
+                if variant == 'medium' and path.endswith(suffix):
+                    url = path[:-len(suffix)] + '_ugoira1920x1080.zip' + separator + query
+                try:
+                    return parse_ugoira_manifest(
+                        {'originalSrc': url, 'frames': raw.get('frames')}, work_id=work_id)
+                except MediaPayloadRejected:
+                    continue
+            raise VaultError('invalid-response')
         return self._run(read)
 
     def get_ugoira_archive(self, manifest):

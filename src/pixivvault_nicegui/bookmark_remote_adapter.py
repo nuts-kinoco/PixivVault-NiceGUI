@@ -35,6 +35,11 @@ def positive_id(value: object) -> str | None:
     return result if _POSITIVE_ID.fullmatch(result) and int(result) > 0 else None
 
 
+def borrowed_work_unavailable(raw):
+    return (raw.get('is_masked') is True or raw.get('is_deleted') is True
+            or raw.get('visible') is False)
+
+
 def thumbnail_url(value: object) -> str:
     return _pximg_url(value, ("i.pximg.net",))
 

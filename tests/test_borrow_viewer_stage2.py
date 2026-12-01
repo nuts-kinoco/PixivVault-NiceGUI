@@ -634,3 +634,32 @@ async def test_author_card_keeps_animation_when_detail_type_is_missing():
         services.external_vault = None
         services.live_client = None
         services.close()
+
+
+def test_partial_public_first_image_does_not_reject_later_regular_variant():
+    class Premium(FakeVault):
+        def public_illust(self, work, *, pages=False):
+            result = super().public_illust(work, pages=pages)
+            if not pages:
+                result["urls"] = {"original": CDN + "first-original.jpg"}
+            else:
+                result[0]["urls"]["original"] = CDN + "first-original.jpg"
+            return result
+
+    vault = Premium()
+    read = ViewerRead(vault, object(), WORK, AUTHOR)
+    expected = (CDN + "p0.jpg", CDN + "p1.jpg")
+    read.prepare_pages(0)
+    assert read.get_artwork_pages(WORK) == expected
+    assert vault.calls == [("public", WORK, False), ("public", WORK, True)]
+
+
+def test_unusable_optional_animation_original_does_not_hide_valid_archive():
+    class Premium(FakeVault):
+        def ugoira_metadata(self, work):
+            return {"zip_urls": {"original": CDN + "not-archive.jpg",
+                                 "medium": f"https://i.pximg.net/img-zip-ugoira/{WORK}_ugoira600x600.zip"},
+                    "frames": [{"file": "000001.jpg", "delay": 100}]}
+
+    session = ViewerRead(Premium(), object(), WORK, AUTHOR, restriction=1)
+    assert session.get_ugoira_manifest(WORK).archive_url.endswith(f"/{WORK}_ugoira1920x1080.zip")

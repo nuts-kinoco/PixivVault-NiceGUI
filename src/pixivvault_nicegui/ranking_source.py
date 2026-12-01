@@ -8,7 +8,7 @@ from datetime import datetime
 import time
 from .pixiv_read_client import HTTPStatusRejected, MAX_OPERATION_SECONDS, read_deadline_scope
 from .request_policy import request_scope
-from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
+from .bookmark_remote_adapter import RemoteBookmark, borrowed_work_unavailable, positive_id, thumbnail_url
 from .premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled, borrowed_search_order_label,
     borrow_failure, own_read_scope, own_search_note, require_borrow_ready)
 
@@ -198,7 +198,13 @@ def merge_pages(previous,page):
             or previous.route!=page.route):raise ValueError('stale ranking page')
     if previous is None and page.page!=1:raise ValueError('missing ranking first page')
     rows={i.record.work_id:i for i in (() if previous is None else previous.items)}
-    for item in page.items:rows.setdefault(item.record.work_id,item)
+    for item in page.items:
+        wid = item.record.work_id
+        existing = rows.get(wid)
+        if existing is None:
+            rows[wid] = item
+        elif item.unavailable and not existing.unavailable:
+            rows[wid] = replace(item, rank=existing.rank)
     return replace(page,items=tuple(rows.values()))
 
 class RankingSource:
@@ -398,11 +404,6 @@ class RankingSource:
         label = 'ランキング（借用プレミアム）'
         return RankingPage(query,page,tuple(rows),next_offset is None,label,
                            session,'borrowed',next_offset)
-
-
-def borrowed_work_unavailable(raw):
-    return (raw.get('is_masked') is True or raw.get('is_deleted') is True
-            or raw.get('visible') is False)
 
 
 def borrowed_illustration(raw, *, scoped_author=None, record_type=RemoteBookmark):

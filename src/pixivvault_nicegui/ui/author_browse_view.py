@@ -368,8 +368,20 @@ class AuthorBrowseView:
             page = await self._fetch_borrowed(self._borrowed_read, epoch, self._borrowed_page)
             existing = {record.work_id for record in self._rendered_records}
             records = tuple(record for record in page.records if record.work_id not in existing)
-            combined = self._rendered_records + records
-            if records:
+            redactions = {record.work_id: record for record in page.records
+                          if record.unavailable and record.work_id in existing
+                          and record.work_id not in self.unavailable_works}
+            combined = tuple(redactions.get(record.work_id, record)
+                             for record in self._rendered_records) + records
+            if redactions:
+                replacement = self.services.acquire_ranking_images(combined)
+                self.proxy.images = replacement
+                self.missing_previews = {record.work_id for record in combined if not record.thumbnail}
+                self.unavailable_works.update(redactions)
+                self.unavailable_works.update(record.work_id for record in records if record.unavailable)
+                self._borrowed_page = page
+                self.gallery.replace_artworks(tuple(record.as_artwork() for record in combined))
+            elif records:
                 append = getattr(self.pin, 'append_author_records', None)
                 if append is not None and self._rendered_records:
                     append(records)
@@ -381,7 +393,8 @@ class AuthorBrowseView:
                 self.gallery.state.append_artworks(tuple(r.as_artwork() for r in records))
                 self.gallery.state.load_more()
             self._rendered_records, self._borrowed_page = combined, page
-            self.gallery.render_gallery()
+            if not redactions:
+                self.gallery.render_gallery()
             if replacement is not None:
                 old, self.pin, replacement = self.pin, replacement, None
                 old.close()

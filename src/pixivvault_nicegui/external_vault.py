@@ -1501,11 +1501,14 @@ class ExternalVaultService:
         finally:self._busy.release()
     def _cache_pages(self,epoch,rows):
         from .pixiv_read_client import _validate_destination,MAX_ARTWORK_PAGES
-        from .bookmark_remote_adapter import positive_id
-        ready={}
+        from .bookmark_remote_adapter import borrowed_work_unavailable, positive_id
+        ready, unavailable = {}, set()
         for raw in rows:
             if type(raw) is not dict:continue
             wid=positive_id(raw.get('id'));count=raw.get('page_count')
+            if wid is not None and borrowed_work_unavailable(raw):
+                unavailable.add(wid)
+                continue
             if wid is None or type(count) is not int or not 1<=count<=MAX_ARTWORK_PAGES or raw.get('type')=='ugoira':continue
             pages=raw.get('meta_pages')
             if type(pages) is list and len(pages)==count:
@@ -1523,6 +1526,9 @@ class ExternalVaultService:
         with self._mutex:
             self._require_transport_healthy()
             if epoch!=self._epoch or self._closed or self._data is None:raise VaultError('stale-session')
+            for wid in unavailable:
+                self._pages.pop(wid, None)
+                ready.pop(wid, None)
             self._pages.update(ready)
     def get_artwork_pages(self,work_id):
         with self._mutex:

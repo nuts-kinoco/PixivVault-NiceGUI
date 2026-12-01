@@ -20,7 +20,7 @@ from .external_vault import (VaultError, _FirstPayoutGateBusy, _SharedGateBusy, 
     VAULT_HTTP_TIMEOUT, remaining, normalize_data)
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
 from .request_policy import (
-    _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
+    _SerialGetNotSent, request_checkpoint, request_send_checkpoint, serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -375,12 +375,21 @@ class ShaftTransport:
             raise VaultError('session-required')
         scope=self._pixiv_shared_stop
         owned_wire=isinstance(self.request,UrlopenVaultRequest)
+        scoped_deadline=_READ_DEADLINE.get()
         deadline=None
         if paced_get:
             deadline=monotonic()+VAULT_HTTP_TIMEOUT
-            scoped_deadline=_READ_DEADLINE.get()
             if scoped_deadline is not None:
                 deadline=min(deadline,scoped_deadline)
+
+        def check_scoped_refresh():
+            if not paced_get and scoped_deadline is not None:
+                request_checkpoint()
+                request_send_checkpoint()
+                if monotonic() >= scoped_deadline:
+                    raise VaultError('read-deadline')
+
+        check_scoped_refresh()
         status_seen=None
         status_complete=False
         send_attempted=False
@@ -404,6 +413,7 @@ class ShaftTransport:
                 _BORROWED_GET_ADMISSION.sent()
             else:
                 self._check_send_admission()
+                check_scoped_refresh()
             if route==OAUTH:self._before_oauth_send(oauth_digest)
             send_attempted=True
 
@@ -549,7 +559,9 @@ class ShaftTransport:
                 # A shared STOP/storage fault after send can surface only
                 # while releasing the gate. Do not send the same OAuth
                 # refresh through a second profile after that outcome.
-                if error.code in ('vault-closing','stale-session','pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed','oauth-result-fence-failed'):raise
+                if error.code in ('vault-closing','stale-session','stale-page','read-deadline',
+                                  'pixiv-outcome-uncertain','pixiv-network-stopped',
+                                  'oauth-send-fence-failed','oauth-result-fence-failed'):raise
                 continue
             error=response.body.get('error');errors=response.body.get('errors')
             system=errors.get('system') if isinstance(errors,dict) else None
@@ -613,7 +625,9 @@ class ShaftTransport:
                     raise VaultError('expired-payout')
                 try:token,online=self._refresh_oauth(refresh,slot)
                 except VaultError as error:
-                    if error.code in ('vault-closing','stale-session','pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed','oauth-result-fence-failed','rejected-history-unavailable'):raise
+                    if error.code in ('vault-closing','stale-session','stale-page','read-deadline',
+                                      'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
+                                      'oauth-result-fence-failed','rejected-history-unavailable'):raise
                     if error.code=='invalid-grant':self._report_invalid(secret,borrowed_uid,refresh,slot,now)
                     if not attempt:continue
                     raise VaultError('expired-payout') from None
@@ -834,8 +848,8 @@ class UrlopenVaultRequest:
             raise VaultError('pixiv-method-rejected')
         if public_get and any(k.lower()=='authorization' for k in headers):
             raise VaultError('authorization-rejected')
-        viewer_get=public_get or route in _VIEWER_APP_ROUTES
-        deadline=_READ_DEADLINE.get() if viewer_get else None
+        deadline=_READ_DEADLINE.get()
+        limit_socket_timeout=public_get or route in _VIEWER_APP_ROUTES or deadline is not None
 
         def remaining():
             if deadline is None:
@@ -915,11 +929,11 @@ class UrlopenVaultRequest:
             connection = ObservedHTTPSConnection(
                 host, 443, timeout=remaining(), context=tls, owner=owner,
                 pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
-            if viewer_get:
+            if limit_socket_timeout:
                 raw.settimeout(remaining())
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
             raw=None  # SSLSocket owns the original handle; the fence owns its duplicate.
-            if viewer_get:
+            if limit_socket_timeout:
                 connection.sock.settimeout(remaining())
             connection.auto_open=0  # no reconnect or unregistered second socket
             path=parsed.path or '/'

@@ -90,3 +90,51 @@ def test_ranking_does_not_publish_or_use_a_changed_paging_account():
     with pytest.raises(VaultError, match="paging-account-unavailable"):
         RankingSource(own, vault).fetch(RankingQuery())
     assert len(vault.calls) == 1 and not own.calls
+
+
+def test_later_ranking_mask_replaces_visible_card_in_its_original_position():
+    from dataclasses import replace
+
+    from pixivvault_nicegui.ranking_source import RankingPage, borrowed_illustration, merge_pages
+
+    query = RankingQuery()
+    visible = replace(borrowed_illustration(row()), rank=1)
+    other = replace(borrowed_illustration(row(13)), rank=2)
+    redacted = replace(borrowed_illustration(dict(row(), visible=False)), rank=3)
+    first = RankingPage(query, 1, (visible, other), False, "borrowed", route="borrowed")
+    second = RankingPage(query, 2, (redacted,), True, "borrowed", route="borrowed")
+    merged = merge_pages(first, second)
+    assert [item.record.work_id for item in merged.items] == [visible.record.work_id, other.record.work_id]
+    assert merged.items[0].unavailable and not merged.items[0].record.thumbnail
+    assert [item.rank for item in merged.items] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_later_author_mask_replaces_already_visible_card_and_closes_old_pin():
+    class Premium(AuthorPremium):
+        def user_illusts(self, *args, **kwargs):
+            payload = super().user_illusts(*args, **kwargs)
+            if kwargs["offset"]:
+                return dict(payload, illusts=[{"id": "101", "visible": False},
+                                              {"id": "102", "user": {"id": "91"}}])
+            return payload
+
+    reader = Reader()
+    svc = services(reader)
+    svc.external_vault = Premium()
+    client = Client(ui.page("/_borrow_later_mask"))
+    try:
+        with client:
+            overlay = AuthorBrowseView(svc, reader)
+            try:
+                await overlay.show("91", "Author")
+                old = overlay.pin
+                await overlay.load_more()
+                assert tuple(overlay.gallery.cards) == ("101", "102")
+                card = overlay.gallery.cards["101"].data
+                assert not card["open_without_image"] and not card["src"] and not card["menu"]
+                assert old.closed and not reader.authors
+            finally:
+                overlay.close()
+    finally:
+        client.delete()

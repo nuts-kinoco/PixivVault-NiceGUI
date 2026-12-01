@@ -109,3 +109,65 @@ def test_expired_browsing_deadline_does_not_start_another_request(tmp_path, rout
         assert not wire.calls
     finally:
         vault.close()
+
+
+@pytest.mark.parametrize("reason", ["stale-session", "read-deadline"])
+def test_cancelled_borrowed_payout_cannot_start_oauth(tmp_path, reason):
+    from time import monotonic
+
+    from pixivvault_nicegui.pixiv_read_client import _READ_DEADLINE, read_deadline_scope
+    from test_oauth_send_boundary import payout
+
+    vault, wire, _ = make_vault(tmp_path, [
+        payout(),
+        VaultResponse(200, {"access_token": ACCESS, "expires_in": 3600}),
+    ])
+    cancelled = False
+    deadline_token = None
+
+    def after_payout_send(url):
+        nonlocal cancelled, deadline_token
+        if url == ACCOUNT:
+            if reason == "stale-session":
+                cancelled = True
+            else:
+                deadline_token = _READ_DEADLINE.set(monotonic() - 1)
+
+    def checkpoint():
+        if cancelled:
+            raise VaultError("stale-session")
+
+    wire.before_send = after_payout_send
+    try:
+        with read_deadline_scope(monotonic() + 30), request_scope(checkpoint=checkpoint, allow_retry=False):
+            try:
+                with pytest.raises(VaultError, match=reason):
+                    vault.illust_detail(WORK)
+                assert wire.calls == [ACCOUNT]
+                assert not vault._snapshot()[1]["slots"]["1"].get("oauth_send_pending")
+            finally:
+                if deadline_token is not None:
+                    _READ_DEADLINE.reset(deadline_token)
+    finally:
+        vault.close()
+
+
+def test_redacted_app_rows_revoke_the_cached_image_urls(tmp_path):
+    from test_premium_borrow_routes import row
+
+    listing = dict(row(int(WORK)), page_count=1, image_urls={"large": "https://i.pximg.net/page.jpg"})
+    vault, wire, _ = make_vault(tmp_path, [
+        VaultResponse(200, {"account": {"access_token": ACCESS}, "expiresAt": 9000000}),
+        VaultResponse(200, {"illusts": [listing]}),
+        VaultResponse(200, {"illusts": [dict(listing, visible=False)]}),
+    ])
+    try:
+        vault.refresh(1)
+        vault.ranking()
+        assert vault.get_artwork_pages(WORK) == ("https://i.pximg.net/page.jpg",)
+        vault.ranking()
+        with pytest.raises(VaultError, match="search-page-metadata-unavailable"):
+            vault.get_artwork_pages(WORK)
+        assert len(wire.calls) == 3
+    finally:
+        vault.close()
