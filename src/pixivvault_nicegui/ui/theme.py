@@ -143,6 +143,10 @@ body {
 .pv-backup-tile { position:relative; width:100%; height:100%; cursor:pointer; overflow:hidden; }
 .pv-grid .pv-backup-tile .pv-thumb { position:absolute; inset:0; height:100%; border-radius:0; }
 .pv-backup-tile .pv-thumb img { object-fit:cover !important; }
+.pv-native-thumb img:not(.pv-native-thumb-loaded) { visibility:hidden; }
+.pv-native-thumb-loading { visibility:hidden; animation:pv-native-thumb-wait 0s 150ms forwards; }
+.pv-native-thumb img:is(.pv-native-thumb-loaded,.pv-native-thumb-failed) + .pv-native-thumb-loading { display:none; }
+@keyframes pv-native-thumb-wait { to { visibility:visible; } }
 .pv-backup-name { position:absolute; bottom:0; left:0; right:0; height:34px; padding:5px; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; background:rgba(0,0,0,.6); color:white; font-size:11px; font-weight:bold; text-align:center; line-height:12px; overflow:hidden; opacity:0; transition:opacity 200ms; }
 .pv-backup-tile:hover .pv-backup-name, .pv-backup-tile:focus-visible .pv-backup-name { opacity:1; }
 .pv-grid .pv-card-rank { flex:0 0 auto; font-size:11px; font-weight:700; line-height:1.2; color:var(--pv-text); }

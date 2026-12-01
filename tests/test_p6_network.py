@@ -53,6 +53,17 @@ def show(url):
     assert len(p6_network.check(sites, {})) == 3
 
 
+def test_network_inventory_finds_native_thumbnail_source_and_caller(tmp_path):
+    (tmp_path / 'sample.py').write_text('''from pixivvault_nicegui.ui.image_failure import native_loading_image as thumbnail
+def screen(url):
+    thumbnail(url)
+def source(image, url):
+    image.props['src'] = url
+''')
+    assert [site.target for site in p6_network.inventory(tmp_path)] == [
+        'browser.native_loading_image.source', 'browser.image.src']
+
+
 def test_network_inventory_finds_deferred_urlopen(tmp_path):
     (tmp_path / 'deferred.py').write_text('''from urllib.request import urlopen
 import asyncio

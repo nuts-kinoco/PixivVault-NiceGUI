@@ -32,6 +32,12 @@ async def test_legacy_tile_is_square_hover_and_keyboard_accessible():
         assert opener.props['title'] == '作者 (42)\nクリックして開く'
         assert opener.props['tabindex'] == '0'
         assert {'click', 'keydown.enter', 'keydown.space'} <= {e.type for e in opener._event_listeners.values()}
+        images = [element for element in walk(opener) if element.tag == 'img']
+        assert len(images) == 1
+        assert images[0].props['src'] == '/image' and images[0].props['loading'] == 'lazy'
+        image_events = images[0]._event_listeners.values()
+        assert {event.type for event in image_events} == {'load', 'error'}
+        assert all(event.handler is None and event.js_handler for event in image_events)
         assert any('pv-backup-name' in e.classes and e.text == '作者' for e in walk(opener))
         assert not any(getattr(e, 'text', '') in ('題', '2026') for e in walk(opener))
         assert '.pv-backup-tile:hover .pv-backup-name' in CSS
