@@ -11,6 +11,7 @@ from .legacy_zip_export import (LegacyZipExporter,author_zip_candidates,largest_
                                legacy_filename,_INVALID_FILENAME)
 from .managed_downloads import _safe_path,_write as _raw_write,_read_bounded as _raw_read,_json_unique,_fsync_dir
 from .job_service import JobService,UNFINISHED
+from .job_failure import job_failure_code, job_failure_text
 
 
 def _write(path,data):return _raw_write(native_io_path(path),data)
@@ -218,14 +219,23 @@ class SaveExports:
                'FileNotFoundError':'必要な保存証跡が見つかりません',
                'JSONDecodeError':'既存受付またはmanifestを解釈できません',
                'ValueError':'保存・出力の整合性を確認できません'}
-        reason=reasons.get(str(error),typed.get(type(error).__name__,'処理を確認できません（'+type(error).__name__+'）'))
+        condition = reasons.get(str(error))
+        error_type = type(error).__name__
+        if condition is not None:
+            reason, code = condition, 'known-condition'
+        elif error_type in typed:
+            reason, code = typed[error_type], error_type
+        elif job_failure_code(error) == 'disk_full':
+            code = 'disk_full'
+            reason = job_failure_text(code)
+        else:
+            reason, code = '処理を確認できません（'+error_type+'）', 'other-error'
         self.scan_errors[key]=reason
         if hasattr(self,'_cycle_errors'):self._cycle_errors[key]=reason
         self.last_error='post_save_item_failed'
         if self._reported_errors.get(key)!=reason:
             logging.getLogger(__name__).warning('保存後処理を保留 export item %s: %s',
-                sha256(self._log_salt+str(key).encode('utf-8')).hexdigest()[:12],
-                'known-condition' if str(error) in reasons else type(error).__name__ if type(error).__name__ in typed else 'other-error')
+                sha256(self._log_salt+str(key).encode('utf-8')).hexdigest()[:12], code)
             self._reported_errors[key]=reason
 
     def _storage_warning(self,aid,message):
@@ -598,8 +608,9 @@ class SaveExports:
                 enabled=(self.s.preferences.get_setting('zip_all_after_download','0')=='1' or setting is True)
                 if enabled and zip_ready and row['author_id'] not in zipped_authors:
                     zipped_authors.add(row['author_id'])
-                    proofs=[(r[1]['work_id'],r[2]) for r in self.author_snapshot(row['author_id'])]
-                    if proofs:self.enqueue('auto-zip',dict(author_id=row['author_id'],proofs=proofs))
+                    with self._item('zip:'+row['author_id']):
+                        proofs=[(r[1]['work_id'],r[2]) for r in self.author_snapshot(row['author_id'])]
+                        if proofs:self.enqueue('auto-zip',dict(author_id=row['author_id'],proofs=proofs))
                 if not source_snapshot.source_pages[row['work_id']]:continue
                 accepted=[record for job,record in matching]
                 from .bookmark_remote_adapter import RemoteBookmark
