@@ -381,6 +381,12 @@ async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_a
             token = shelf.local_pin.token
             warmed = catalog.peek('101', 1, 'view', promote=False)
             assert svc.images.get_versioned(token, '101', 1, 'view', verified_view=True) is warmed
+            shelf.move_page(1)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            assert '/101/0/view.png' in shelf.viewer_image.props['preload_src']
+            shelf.move_page(-1)
+            assert shelf.viewer_image.props['use_preload'] is True
             cache.clear()
             with pytest.raises(ValueError):
                 svc.images.get_versioned(token, '101', 1, 'view', verified_view=True)

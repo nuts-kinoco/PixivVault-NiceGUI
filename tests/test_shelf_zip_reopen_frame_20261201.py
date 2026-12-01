@@ -101,6 +101,7 @@ def test_shelf_reopen_checks_pin_and_frozen_local_page_identity(monkeypatch, cas
     gallery.state = state
     gallery.local_pin = pin
     gallery._viewer_active = True
+    gallery._page_step = 1
     gallery._quality = 'original' if case == 'original' else 'view'
     gallery._parked_media_receipt = (state, pin, '101', (0, 'old-local-identity'))
     calls = []

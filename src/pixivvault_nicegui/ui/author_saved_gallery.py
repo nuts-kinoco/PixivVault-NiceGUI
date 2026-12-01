@@ -18,6 +18,7 @@ class SavedAuthorGallery(GalleryView):
         self.positions = {}
         self._resume_markers_dirty = False
         self._resume_epoch = 0
+        self._page_step = 1
         self._lookahead = None
         self._lookahead_pending = None
         self._request_media_receipt = None
@@ -104,7 +105,8 @@ class SavedAuthorGallery(GalleryView):
                       and receipt[2:] == parked[2:])
         self._parked_media_receipt = None
         self._request_media_receipt = receipt
-        super().request_image(use_preload=use_preload or use_parked)
+        use_previous = parked is None and self._page_step < 0
+        super().request_image(use_preload=use_preload or use_parked or use_previous)
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)
@@ -160,10 +162,16 @@ class SavedAuthorGallery(GalleryView):
 
     def open(self, work_id, page_no=0):
         self._resume_epoch += 1
+        self._page_step = 1
         if not self._bound(self.state, self.local_pin):
             self.status('保存先が更新されました。「保存済み」を開き直してください。')
             return
         super().open(work_id, page_no)
+
+    def move_page(self, delta):
+        if delta:
+            self._page_step = -1 if delta < 0 else 1
+        super().move_page(delta)
 
     async def resume(self, work_id, state, pin):
         if not self._bound(state, pin):
@@ -223,9 +231,16 @@ class SavedAuthorGallery(GalleryView):
                     self.positions[wid] = position
         except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
             self.status('このページの読書位置を保存できませんでした。')
-        candidates = shelf_neighbors(wid, page, {a.work_id: a.page_count for a in state.visible_items},
+        page_counts = {a.work_id: a.page_count for a in state.visible_items}
+        candidates = shelf_neighbors(wid, page, page_counts,
                                      self._viewer_work_ids())
-        self._lookahead_pending = (state, pin, serial, wid, page, candidates)
+        adjacent = page + self._page_step
+        if adjacent not in range(page_counts[wid]):
+            adjacent = page - self._page_step
+        renderer_page = (wid, adjacent)
+        if renderer_page in candidates:
+            candidates = (renderer_page, *(item for item in candidates if item != renderer_page))
+        self._lookahead_pending = (state, pin, serial, renderer_page, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
 
@@ -233,7 +248,7 @@ class SavedAuthorGallery(GalleryView):
         try:
             while self._lookahead_pending is not None:
                 job, self._lookahead_pending = self._lookahead_pending, None
-                state, pin, serial, wid, page, candidates = job
+                state, pin, serial, renderer_page, candidates = job
 
                 def current():
                     return (self._bound(state, pin) and state.viewer_open
@@ -244,7 +259,7 @@ class SavedAuthorGallery(GalleryView):
                         break
                     try:
                         warmed = await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
-                        if (warmed and current() and (target, index) == (wid, page + 1)
+                        if (warmed and current() and (target, index) == renderer_page
                                 and self._quality == 'view' and self.viewer.client.has_socket_connection):
                             self.viewer_image.set_preload_source(
                                 pin.url(target, index, 'view') + '&verified_view=1')
