@@ -1387,6 +1387,7 @@ def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
     page.get_by_test_id('tab-personal').click()
     root = page.get_by_test_id('personal-ranking-view')
     expect(root).to_be_visible()
+    expect(root.get_by_test_id('gallery-viewer')).to_have_count(0)
     field = root.get_by_role('textbox', name='含むタグ（1 件ずつ改行）', exact=True)
     expect(root.get_by_test_id('personal-tags-include')).to_have_count(0)
     toggle = root.get_by_test_id('personal-filter-toggle')

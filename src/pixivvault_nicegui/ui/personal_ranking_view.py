@@ -183,7 +183,9 @@ class PersonalRankingView(RankingView):
                         ui.button('条件をクリア',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-clear-filters')
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
-                self.gallery=_RankingGallery(self.proxy,card_size=card_size,on_size_change=on_size_change);self.gallery.owner=self
+                self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
+                                               defer_empty_viewer=True)
+                self.gallery.owner = self
                 for control in tuple(self.gallery.toolbar.default_slot.children):
                     control.move(panel)
                 self.gallery.toolbar.delete()
