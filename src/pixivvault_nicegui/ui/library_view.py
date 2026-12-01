@@ -807,14 +807,15 @@ class LibraryView(ViewerController):
             self._bookmark_snapshot_token = snapshot_token
             self.bookmark_state.adopt_cache(remote, self.services.bookmark_local_snapshot(), fetched_at)
             self._refresh_bookmark_projection()
-            if self.bookmarks is not None:
+            if self._viewer_state.viewer_open and self.bookmarks is not None:
                 self.bookmarks.refresh()
 
     def _refresh_bookmark_projection(self):
         if self._viewer_state.viewer_open:
             self._bookmark_projection_pending = True
             return
-        self.reload(preserve=True, after_viewer=True)
+        # An unchanged library can skip the reload. Publish the bookmark list once either way.
+        self.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
         if self.bookmarks is not None:
             self.bookmarks.refresh()
 
@@ -1011,7 +1012,8 @@ class LibraryView(ViewerController):
         return (snapshot, local_token, self.search_scope, self._pixiv_records, self._excluded_search_ids()
                 if self.search_scope == 'pixiv' else ())
 
-    def reload(self, *, preserve: bool = False, after_viewer: bool = False) -> None:
+    def reload(self, *, preserve: bool = False, after_viewer: bool = False,
+               refresh_bookmark_view: bool = True) -> None:
         if self.closed or not self.active:
             return
         if after_viewer and self._viewer_state.viewer_open:
@@ -1104,7 +1106,7 @@ class LibraryView(ViewerController):
             self._image_provider = local
         self._rendered_source = self._reload_source(base_snapshot, local.token)
         previous.close()
-        if self.bookmarks is not None:
+        if self.bookmarks is not None and refresh_bookmark_view:
             self.bookmarks.refresh(reset_controls=not after_viewer)
         # The dedicated bookmark tab constructs its viewer state on open.
         if self.navigation_view != 'bookmarks':

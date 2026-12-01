@@ -57,6 +57,18 @@ async def test_standalone_bookmarks_build_viewer_state_only_when_opened(monkeypa
         with client:
             view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
             view.set_active(True)
+            refresh = view.bookmarks.refresh
+            redraws = []
+
+            def record_redraw(**kwargs):
+                redraws.append(kwargs.get('reset_controls', False))
+                refresh(**kwargs)
+
+            monkeypatch.setattr(view.bookmarks, 'refresh', record_redraw)
+            newly_saved = Artwork('303', 'another saved work', 'saved author')
+            services.library = LibrarySnapshot((*services.library.works, LibraryWork(newly_saved, '17')))
+            view._refresh_bookmark_projection()
+            assert redraws == [False]
             assert '202' in view.bookmarks.cards
             assert not view.author_cards
             assert not view._viewer_state.artworks
