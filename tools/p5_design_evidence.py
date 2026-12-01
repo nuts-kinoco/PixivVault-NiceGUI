@@ -670,6 +670,23 @@ def new_page(browser, url, size, theme, foreign, japanese_font):
         raise
 
 
+def selected_tab_pixel(page, path, tab):
+    exposed = page.get_by_test_id(f"tab-{tab['key']}").evaluate("""el => {
+      const r = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+    }""")
+    if not exposed:
+        return None
+    # Keep clear of the rounded ends and sample the whole interior, including
+    # enough background to distinguish it from an icon, glyph, or focus ring.
+    x, y, width, height = (tab[k] for k in ("x", "y", "w", "h"))
+    box = tuple(map(round, (x + width / 8, y + 2, x + 7 * width / 8, y + height - 2)))
+    with Image.open(path) as screenshot:
+        interior = screenshot.crop(box).convert("RGB")
+        _, color = max(interior.getcolors(interior.width * interior.height))
+    return "#%02x%02x%02x" % color
+
+
 def capture_view(page, target, kind, path, specs, profile, tone_key=None, original_dir=None):
     from tools import ui_tone_evidence as tone
 
@@ -721,8 +738,8 @@ def capture_view(page, target, kind, path, specs, profile, tone_key=None, origin
     audit["background_pixel"] = shell_measure.pixel(path, 4, 4)
     if kind == "port":
         for tab in audit["shell"]["tabs"]:
-            if tab["active"] and target != "settings":
-                audit["active_tab_pixel"] = shell_measure.pixel(path, int(tab["x"]+tab["w"]/2), int(tab["y"]+2))
+            if tab["active"]:
+                audit["active_tab_pixel"] = selected_tab_pixel(page, path, tab)
                 break
     write_json(path.with_suffix(".json"), audit)
     return audit
@@ -774,8 +791,11 @@ def mechanics(audits, theme, key):
         for kind, audit in audits.items():
             if audit["background_pixel"] != shell_measure.ORIG["bg"][theme]:
                 flags.append(f"page pixel {kind}")
-        if port.get("active_tab_pixel") not in {None, shell_measure.ORIG["selected_tab_bg"][theme]}:
-            flags.append("selected tab pixel")
+    selected_bg = shell_measure.ORIG["selected_tab_bg"][theme]
+    if any(shell_measure.hexcolor(tab["bg"]) != selected_bg for tab in port["shell"]["tabs"] if tab["active"]):
+        flags.append("selected tab background")
+    if port.get("active_tab_pixel") not in {None, selected_bg}:
+        flags.append("selected tab pixel")
     return sorted(set(flags))
 
 

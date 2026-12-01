@@ -45,6 +45,33 @@ def test_settings_expansion_uses_original_serif_heading(design_page):
     assert not headings['本文']['serif']
 
 
+def test_nav_sample_uses_the_fill_and_skips_an_obscured_tab(design_page, tmp_path, monkeypatch):
+    from tools import p5_design_evidence as design
+
+    design_page.evaluate("""() => document.body.innerHTML = `
+        <div class="pv-shell">
+          <div class="pv-title">PixivVault</div>
+          <div class="pv-conn-row"></div>
+          <nav class="pv-nav">
+            <button class="q-btn pv-tab pv-tab-active" data-testid="tab-queue" style="position:relative">
+              <span style="position:absolute;top:2px;left:45%;width:10%;height:6px;background:red"></span>
+            </button>
+          </nav>
+          <main class="pv-content"></main>
+        </div>`""")
+    monkeypatch.setattr(design, 'navigate_port', lambda *_args, **_kwargs: None)
+    path = tmp_path / 'port.png'
+    visible = design.capture_view(design_page, 'queue', 'port', path, {}, 'normal')
+    assert visible['active_tab_pixel'] == '#2d3844'
+    design_page.evaluate("""() => document.body.insertAdjacentHTML('beforeend',
+        '<div style="position:fixed;inset:0;background:#0008;z-index:100"></div>')""")
+    obscured = design.capture_view(design_page, 'metadata', 'port', path, {}, 'normal')
+    assert obscured.get('active_tab_pixel') is None
+    assert not any('selected tab' in flag for flag in design.mechanics({'port': obscured}, 'dark', 'metadata'))
+    obscured['shell']['tabs'][0]['bg'] = 'rgb(255, 0, 0)'
+    assert 'selected tab background' in design.mechanics({'port': obscured}, 'dark', 'metadata')
+
+
 def test_default_tour_excludes_download_and_keeps_explicit_replay():
     assert 'download' not in selected_screens(None, include_download=False)
     assert set(selected_screens(None, include_download=True)) == set(SCREENS)
