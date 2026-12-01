@@ -192,7 +192,8 @@ class RecommendView:
             if self.active and self.epoch==epoch:self.notice.set_text('保存済み結果を確認できません。前の一覧を保持しました。')
         finally:
             self._finish_operation()
-    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None, reveal=None):
+    async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None, reveal=None,
+                      undo_predecessor=None):
         if not self.active or self.busy or self.controller is None:return
         epoch=self.epoch
 
@@ -214,7 +215,8 @@ class RecommendView:
                     key, count = reveal
                     self.visible[key] = count
                     shelves = (key[0],)
-                if not self._publish(data,epoch,preparation,shelves=shelves):return False
+                if not self._publish(data,epoch,preparation,shelves=shelves,
+                                     undo_predecessor=undo_predecessor):return False
                 message = '一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。' if data.get('errors') else '専用設定に保存しました。'
                 if show_count:
                     groups = [group for rows in data['sections'].values() for group in rows]
@@ -302,37 +304,73 @@ class RecommendView:
         if self.data is None:return
         revision=self.data['revision']
         accepted = await self._change(lambda:self.controller.hide(kind,target,hidden,revision,reason=reason),
-                                      is_current=is_current)
-        if accepted and self.data is not None and self.data['revision']!=revision and hidden:
-            self.undo=(kind,target,self.data['revision'])
+                                      is_current=is_current, undo_predecessor=None if hidden else revision)
+        if not accepted or self.data is None or self.data['revision'] == revision:
+            return
+        new_revision = self.data['revision']
+        if hidden:
+            self.undo=(kind,target,new_revision)
             self.undo_button.set_text('出さないを取り消す')
             self.undo_button.set_visibility(True)
             self.undo_button.set_enabled(True)
+        else:
+            self.notice.set_text('出さないを取り消しました。')
+
+    async def _restore_hidden_row(self, kind, target, revision):
+        def current():
+            return self.data is not None and self.data['revision'] == revision
+
+        if current():
+            await self.hide(kind, target, False, is_current=current)
+
+    def _clear_undo(self):
+        self.undo = None
+        self.undo_button.set_visibility(False)
+
+    def _sync_undo(self, data, predecessor):
+        if self.undo is None:
+            return
+        kind, target, revision = self.undo
+        new_revision = data['revision']
+        if new_revision <= revision:
+            return
+        # Advance only across the exact revision produced by our own edit.
+        # A refresh can observe an intervening edit to the same target.
+        still_hidden = (kind == 'superlike'
+                        or target in data['hidden_works' if kind == 'work' else 'hidden_authors'])
+        if revision == predecessor and new_revision == revision + 1 and still_hidden:
+            self.undo = kind, target, new_revision
+        else:
+            self._clear_undo()
+
     async def undo_hide(self):
         if self.undo is None or self.busy or self.closed or not self.active:return
         kind,target,revision=self.undo
         accepted=await self._change(lambda:self.controller.hide(kind,target,False,revision))
-        if accepted and self.data is not None and self.data["revision"]!=revision:
-            self.undo=None;self.undo_button.set_visibility(False);self.undo_button.set_text('出さないを取り消す')
+        if accepted and kind != 'superlike' and self.data is not None and self.data['revision'] != revision:
+            self.notice.set_text('元に戻しました。')
     async def collapse(self,kind):
         if self.data is None:return
         values=set(self.data['collapsed'])
         values.remove(kind) if kind in values else values.add(kind)
         revision=self.data['revision']
-        await self._change(lambda:self.controller.configure('recommend_section_collapsed',sorted(values),revision))
+        await self._change(lambda:self.controller.configure('recommend_section_collapsed',sorted(values),revision),
+                           undo_predecessor=revision)
     async def move(self,kind,delta):
         if self.data is None:return
         order=list(self.data['order']);index=order.index(kind);target=index+delta
         if not 0<=target<len(order):return
         order[index],order[target]=order[target],order[index]
         revision=self.data['revision']
-        await self._change(lambda:self.controller.configure('recommend_section_order',order,revision))
+        await self._change(lambda:self.controller.configure('recommend_section_order',order,revision),
+                           undo_predecessor=revision)
     async def collapse_certain_group(self,tag):
         if self.data is None:return
         values=set(self.data['certain_group_collapsed'])
         values.remove(tag) if tag in values else values.add(tag)
         revision=self.data['revision']
-        if await self._change(lambda:self.controller.configure('recommend_certain_group_collapsed',sorted(values),revision)):
+        if await self._change(lambda:self.controller.configure('recommend_certain_group_collapsed',sorted(values),revision),
+                              undo_predecessor=revision):
             button=self._certain_buttons.get(tag)
             if button is not None and self.active and not self.closed and self.client.has_socket_connection:
                 self.client.run_javascript(f"""(() => {{
@@ -348,7 +386,8 @@ class RecommendView:
         if (self.data is None or not self.data.get('writable')
                 or tuple(self.data['order'])==ORDER):return
         revision=self.data['revision']
-        await self._change(lambda:self.controller.configure('recommend_section_order',list(ORDER),revision))
+        await self._change(lambda:self.controller.configure('recommend_section_order',list(ORDER),revision),
+                           undo_predecessor=revision)
     @property
     def step(self):
         return MAX_COLUMNS[self.card_size] * 2
@@ -433,7 +472,7 @@ class RecommendView:
 
         return await asyncio.to_thread(read)
 
-    def _publish(self,data,epoch,prepared,*,preserve_viewer=False,shelves=None):
+    def _publish(self,data,epoch,prepared,*,preserve_viewer=False,shelves=None,undo_predecessor=None):
         if self.closed or not self.active or self.epoch != epoch:
             return False
         visual=self._visual_binding()
@@ -446,6 +485,7 @@ class RecommendView:
             return True
         changed = self._changed_shelves(data)
         shelves = tuple(dict.fromkeys((*changed, *(shelves or ())))) if changed is not None else None
+        self._sync_undo(data, undo_predecessor)
         self.data=data
         render_options = {'preserve_viewer': preserve_viewer}
         if shelves:
@@ -876,7 +916,7 @@ class RecommendView:
                         label = data.get('hidden_author_names', {}).get(row) or f'作者 {row}'
                     action = '取り消す'
                     target_kind = 'work' if kind == 'works' else 'author'
-                    callback = lambda _, k=target_kind, t=row: self.hide(k, t, False)
+                    callback = lambda _, k=target_kind, t=row, r=data['revision']: self._restore_hidden_row(k, t, r)
                 with ui.row().classes('items-center'):
                     ui.label(label)
                     ui.button(action, on_click=callback).props(
