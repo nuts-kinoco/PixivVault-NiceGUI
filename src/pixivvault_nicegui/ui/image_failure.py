@@ -20,18 +20,6 @@ def loading_image(source='', *, awaiting_source=False):
     return image
 
 
-def native_loading_image(source):
-    """A lazy thumbnail with the same delayed indicator and browser-local events."""
-    with ui.element('div').classes('pv-thumb pv-native-thumb') as frame:
-        image = ui.element('img').props('loading=lazy')
-        image.props['src'] = source
-        image.props['alt'] = ''
-        image.on('load', js_handler="event => event.currentTarget.classList.add('pv-native-thumb-loaded')")
-        image.on('error', js_handler="event => event.currentTarget.classList.add('pv-native-thumb-failed')")
-        ui.html(_LOADING_SKELETON.format(extra='')).classes('pv-native-thumb-loading')
-    return frame
-
-
 def image_failure_slot(image):
     with image.add_slot('error'):
         with ui.column().classes('absolute-full flex-center q-pa-sm').props(
