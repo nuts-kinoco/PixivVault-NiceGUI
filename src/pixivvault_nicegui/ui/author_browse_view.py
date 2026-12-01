@@ -143,7 +143,7 @@ class AuthorBrowseView:
                 self.public_tab = ui.button('公開作品', on_click=self._show_public_tab).props(
                     'flat no-caps data-testid=author-tab-public aria-pressed=true')
             self.status = ui.label().props('role=status data-testid=author-browse-status')
-            self.saved_host = ui.column().classes('w-full min-h-0 overflow-auto')
+            self.saved_host = ui.column().classes('w-full flex-1 min-h-0 overflow-hidden').props('data-testid=author-saved-host')
             self.saved_host.set_visibility(False)
             self.retry = ui.button('再取得').props('flat data-testid=author-browse-retry')
             choice_event = f"""() => {{
