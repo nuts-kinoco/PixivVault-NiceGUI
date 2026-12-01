@@ -24,6 +24,7 @@ def main():
     import flet
     import webbrowser
     import discovery_engine
+    import server
     from pixiv_client import PixivClient
 
     # The checked-in original_run patch selects WEB_BROWSER. Suppress the
@@ -31,6 +32,7 @@ def main():
     original_run = flet.run
     flet.run = lambda *args, **kwargs: original_run(*args, **kwargs, no_cdn=True, host='127.0.0.1')
     webbrowser.open = lambda *_args, **_kwargs: False
+    server.start_server = lambda *_args, **_kwargs: None  # The comparison excludes iOS and extension pairing.
 
     records = json.loads((base / 'learning.json').read_text(encoding='utf-8'))
     with sqlite3.connect(os.environ['PIXIVVAULT_DB_PATH']) as db:
