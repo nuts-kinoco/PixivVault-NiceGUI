@@ -1399,6 +1399,22 @@ def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
     expect(field).to_have_value('synthetic tag')
 
 
+def test_settings_mounts_collapsed_export_controls_on_demand(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('preferences-open').click()
+    dialog = page.get_by_test_id('preferences-dialog')
+    expect(dialog.get_by_test_id('preference-download_interval')).to_be_visible()
+    export = dialog.get_by_test_id('preferences-export-db')
+    expect(export).to_have_count(0)
+    expansion = dialog.get_by_test_id('preferences-export-images')
+    expansion.get_by_text('画像付きエクスポート', exact=True).click()
+    expect(export).to_be_visible()
+    expect(dialog.get_by_text('作品メタデータを含むZIPを保存します（画像なし）。')).to_be_visible()
+
+
 @pytest.mark.parametrize('theme', ['light', 'dark'])
 def test_neon_library_and_card_selection_styles(zoom_page, theme):
     from playwright.sync_api import expect
