@@ -4,10 +4,12 @@ from types import SimpleNamespace
 
 import json
 import pytest
+import sqlite3
 
 from pixivvault_nicegui.legacy.database import Database
 from pixivvault_nicegui.managed_downloads import ManagedPixivDownloads
 from pixivvault_nicegui.managed_scheduler import ManagedScheduler
+from pixivvault_nicegui.preferences import PreferencesStore
 from pixivvault_nicegui.services import ApplicationServices
 
 
@@ -24,6 +26,8 @@ def legacy(tmp_path):
         for key, value in {
             'auto_check_interval_hours': '48',
             'check_on_startup': '1',
+            'api_retry_count': '05',
+            'api_retry_wait': '30',
             'ranking_personal_tags': json.dumps([' cloud ', None, 'cloud', 'sea']),
             'ranking_personal_filters': json.dumps({
                 'bookmark_min': 1000, 'date_preset': [], 'sort': 'date_desc',
@@ -34,6 +38,27 @@ def legacy(tmp_path):
             db.set_setting(key, value)
         db.conn.execute('PRAGMA journal_mode=DELETE')
     return path, images, copies
+
+
+@pytest.mark.parametrize('previous_version', [None, 3])
+def test_startup_keeps_legacy_retry_values_with_different_numeric_spelling(
+    legacy, tmp_path, previous_version,
+):
+    path, images, copies = legacy
+    before = path.read_bytes()
+    prefs_root = tmp_path / 'preferences'
+    prefs_file = prefs_root / 'preferences.sqlite3'
+    if previous_version is not None:
+        with closing(PreferencesStore(prefs_file)):
+            pass
+        with closing(sqlite3.connect(prefs_file)) as conn:
+            conn.execute(f'PRAGMA user_version={previous_version}')
+    with closing(ApplicationServices(
+        0, library_readonly_db=path, library_image_root=images, legacy_copy_root=copies,
+        preferences_root=prefs_root,
+    )) as services:
+        assert services._request_retry._settings() == (5, 30.0)
+    assert path.read_bytes() == before
 
 
 def test_normal_services_adopt_personal_ranking_settings(legacy, tmp_path):

@@ -200,23 +200,23 @@ class ReadonlyLibraryRepository:
         """Original following_users flag; explicit author overrides live elsewhere."""
         return self.author_zip_flags((author_id,))[author_id]
 
-    def author_zip_flags(self, author_ids) -> dict[str, bool]:
-        """One read batch, bounded SQL parameters; no cache across scans."""
+    def author_zip_flags(self, author_ids, *, new_author_default=False) -> dict[str, bool]:
+        """Read old flags in batches; apply the new-author default only to absent authors."""
         author_ids = tuple(set(author_ids))
         if any(type(aid) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', aid) is None
                for aid in author_ids):
             raise ValueError('invalid author ID')
         with self._lock:
             self._ensure_open()
-            result = dict.fromkeys(author_ids, False)
+            result = dict.fromkeys(author_ids, new_author_default)
             if not author_ids:
                 return result
             columns = {row[1] for row in self._conn.execute('PRAGMA table_info(following_users)')}
-            if 'is_zipped' not in columns:
-                return result
+            flag = 'is_zipped' if 'is_zipped' in columns else '0 AS is_zipped'
             for offset in range(0, len(author_ids), 900):
                 batch = author_ids[offset:offset + 900]
-                query = 'SELECT user_id,is_zipped FROM following_users WHERE user_id IN (' + ','.join('?' for _ in batch) + ')'
+                slots = ','.join('?' for _ in batch)
+                query = f'SELECT user_id,{flag} FROM following_users WHERE user_id IN ({slots})'
                 for row in self._conn.execute(query, batch):
                     result[str(row['user_id'])] = bool(row['is_zipped'])
             return result

@@ -572,6 +572,8 @@ class SaveExports:
         zipped_authors = set()
         inherited_flags = None
         inherited_error = None
+        archive_new = self.s.preferences.get_setting('auto_archive_new_users', '0') == '1'
+        zip_options = {'new_author_default': True} if archive_new else {}
         for rel,row,sha in receipts:
             with self._item('static:'+row['work_id']):
                 if row['work_id'] not in done:continue
@@ -585,7 +587,7 @@ class SaveExports:
                         try:
                             self.s._assert_legacy_library_source()
                             flags = self.s.library_repository.author_zip_flags(
-                                {r['author_id'] for _,r,_ in receipts})
+                                {r['author_id'] for _,r,_ in receipts}, **zip_options)
                             self.s._assert_legacy_library_source()
                             inherited_flags = flags
                         except Exception as error:
@@ -593,6 +595,8 @@ class SaveExports:
                     if inherited_error is not None:
                         raise inherited_error
                     setting=inherited_flags[row['author_id']]
+                if setting is None:
+                    setting = archive_new
                 # Original core.py combines global ZIP with the author's flag;
                 # an explicit author OFF does not disable global ZIP.
                 enabled=(self.s.preferences.get_setting('zip_all_after_download','0')=='1' or setting is True)
