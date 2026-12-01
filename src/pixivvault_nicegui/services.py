@@ -849,17 +849,7 @@ class ApplicationServices:
                 self.following_sync = FollowingSyncStore(following_sync_root)
             if preferences_root is not None:
                 from .preferences import LEGACY_GENERAL_PREFERENCE_KEYS, PreferencesStore
-                legacy_settings = None
-                if self.library_repository is not None:
-                    try:
-                        legacy_settings = self._read_legacy_source(
-                            'settings_values', LEGACY_GENERAL_PREFERENCE_KEYS)
-                    except sqlite3.Error:
-                        # Optional settings are retried on next launch. A bad
-                        # read must not overwrite settings or seal migration.
-                        # Source integrity/ownership errors still fail closed.
-                        self._assert_legacy_library_source()
-                        _LOG.warning('legacy_general_preferences_read_deferred')
+                legacy_settings = self._legacy_preference_values(LEGACY_GENERAL_PREFERENCE_KEYS)
                 self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3',
                                                     legacy_settings=legacy_settings)
                 self._apply_display_image_concurrency(self.preferences.snapshot())
@@ -930,9 +920,12 @@ class ApplicationServices:
             if external_vault_root is not None:
                 from .external_vault import ExternalVaultService
                 from .external_vault_transport import default_transport
+                from .personal_ranking import LEGACY_RANKING_KEYS, legacy_ranking_preferences
+                ranking_settings = self._legacy_preference_values(LEGACY_RANKING_KEYS)
                 self.external_vault = ExternalVaultService(external_vault_root,
                     transport=external_vault_transport if external_vault_transport is not None else default_transport(),
-                    crypto=external_vault_crypto)
+                    crypto=external_vault_crypto,
+                    ranking_defaults=legacy_ranking_preferences(ranking_settings))
                 bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
                 if callable(bind_stop):bind_stop(shared_network_stop_scope)
                 from .premium_gate import PremiumAuthorization
@@ -2946,6 +2939,16 @@ class ApplicationServices:
             if immutable_copy_signature(self.library_readonly_db) != self._legacy_copy_signature:
                 raise ValueError('frozen legacy source changed; select a new snapshot')
 
+    def _legacy_preference_values(self, keys):
+        if getattr(self, 'library_repository', None) is None:
+            return {}
+        try:
+            return self._read_legacy_source('settings_values', keys)
+        except sqlite3.Error:
+            self._assert_legacy_library_source()
+            _LOG.warning('legacy_preferences_read_deferred')
+            return {}
+
     def _read_legacy_source(self, method, *args):
         if self.library_repository is None:
             raise RuntimeError('legacy library unavailable')
@@ -3995,9 +3998,13 @@ class ApplicationServices:
             if self.managed_scheduler is None:
                 from .managed_scheduler import (
                     ManagedScheduler, ManagedScheduleRunner, ScheduleAccountError, ScheduleRestartRequired,
-                    submit_author_batch)
+                    legacy_schedule_preferences, submit_author_batch)
                 from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkStopped
-                ledger = ManagedScheduler(self.managed_downloads.root)
+                settings = ApplicationServices._legacy_preference_values(
+                    self, ('auto_check_interval_hours', 'check_on_startup'))
+                defaults = legacy_schedule_preferences(settings)
+                options = {'legacy_defaults': defaults} if defaults is not None else {}
+                ledger = ManagedScheduler(self.managed_downloads.root, **options)
                 attach = getattr(ledger, 'attach_favourites', None)
                 book_factory = getattr(self, 'favourite_book', None)
                 if attach is not None and book_factory is not None:

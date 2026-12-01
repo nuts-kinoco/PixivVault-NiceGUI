@@ -222,8 +222,10 @@ class ExternalVaultService:
     """
     supports_page_sessions=True
 
-    def __init__(self,root,*,transport=None,crypto=None,clock=time.time,maintenance=None,read_busy_timeout=20):
+    def __init__(self,root,*,transport=None,crypto=None,clock=time.time,maintenance=None,read_busy_timeout=20,
+                 ranking_defaults=None):
         self.root=Path(root).absolute();self.transport=transport;self.crypto=crypto or LegacyVaultCrypto();self.clock=clock
+        self._ranking_defaults=ranking_defaults or {}
         self._rejections=RejectedRefreshArchive(self.root)
         self._known_result_retention=KnownResultRetention(self.root)
         self._known_result_retention_state='unexamined'
@@ -1522,7 +1524,9 @@ class ExternalVaultService:
     def ranking_preferences(self):
         with self._mutex:
             path=self.root/'ranking-preferences.json'
-            if not path.exists():return {}
+            if not path.exists():
+                from copy import deepcopy
+                return deepcopy(self._ranking_defaults)
             try:
                 value=json.loads(_read_bounded(path,65536))
                 return value if type(value) is dict else {}
