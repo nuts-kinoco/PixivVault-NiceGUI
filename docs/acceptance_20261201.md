@@ -202,3 +202,20 @@ N01 の通常起動窓、クラッシュ記録の保存先、R16 の公開範囲
 証拠の起点は `S:/Work/_tmp/PV/sup/quota1201/`。枝別の原証拠は `sweep/RESULT.md`、`speed/RESULT.md`、`speed2/RESULT.md`。統合の原証拠は `merge4/RESULT.md`、`merge4/full-19989c65/suite.json` と各分割の `pytest.log`、`merge4/network-final.json`、`merge4/network-sweep-reconciliation.json`、`merge4/network-speed2-reconciliation.json`、`merge4/secrets-diff.json`。
 
 保存・認証・取得停止・並行処理は Sol の通常検証対象。第4段の実機、別系統による独立判定、製品受入、フェーズ出口は未判定。今夜の全差分を [レビュー範囲](REVIEW_SCOPE.md) から確認する。
+
+## 夜間統合第5段
+
+`night2-merge5-20261201` の基点 `8307bb0b` に、`night2-zipback-20261201` の `81e0afc1`（統合 `9d8261a9`）、`night2-auto-20261201` の `a6252cfc`（統合 `775831c9`）を順に取り込んだ。試験コード候補は `69b413451dd10de5fd56a95d5b2fa8fdcfa0a266`。元 Flet は `3ac3aa0d47a64785251593bcb09bb2d5f6df374b`。
+
+| 項目 | 第5段の確認と残り |
+|---|---|
+| 作者棚・一括ダウンロード | キャッシュ済みの隣接ページを進行方向に応じて既存の描画1枠で先読みする。読書位置と再オープンを表示要求時のZIPに結び付ける。一括選択の描画と作者の実行登録を軽くし、表示情報、既存操作、登録順を保つ。 |
+| D6 応答性 | zipback 枝では同一24ページZIPで、対照 `a93cd2fa` から単発戻りの中央値が20.1→11.5 ms、連続戻りの最大が78.5→14.7 ms。単発の次ページの最大は25.9→27.3 ms。第5段では一括選択・実行の既存閾値とZIP閲覧の機能回帰を検証した。枝の時間計測は枝に対応し、D6全体は未達。 |
+| D1 自動処理 | FL-O01の期限、スリープ相当の復帰と未開始枠、FL-A10のフォロー同期の重複と設定OFF、FL-E/Fの再開後の停止理由、FL-C20/O05の補完停止と取消時のリース、FL-I14/I19の有効な画面への引継ぎを偽通信・偽時計で検証した。補完の既定は本人裁定のON。学習補充の専用設定は今回の範囲外。 |
+| D4 200%ズーム | ダイアログ表示中に Enter を押したままにすると、遅れて設定される初期フォーカスが入力を中断し、メタデータ補完タブが選択されなかった。初期フォーカスをダイアログ自身に任せ、タブ選択、操作ボタンの到達、Escapeによる終了とフォーカス復帰をヘッドレスで確認した。 |
+| D4 全体試験 | 552ファイルを重複のない3分割で実行。収集6,550件、6,544合格、失敗0、エラー0、Windowsのシンボリックリンク作成条件で3スキップ、DPAPI 3選択外。開始・終了の試験コードは一致。PythonのC:書込み監査の拒否0、所有起動プロセス残存0。 |
+| D7 通信・秘密検査 | 統合後の現物から371箇所を列挙し、指摘0。保存済みZIPの投機的な媒体取得は同一オリジンの検証済みキャッシュ。フォロー、候補取得、補完は既存の認証済みWeb取得と取得停止を経由する。基点差分の機密パターン指摘0。C:全域の未帰属差分と共有Git履歴の判定は既存の未達。 |
+
+証拠の起点は `S:/Work/_tmp/PV/sup/quota1201/`。枝の原証拠は `zipback/RESULT.md` と `auto/RESULT.md`。第5段の原証拠は `merge5/RESULT.md`、`merge5/full-69b41345/suite.json`、`merge5/ui-red/target/pytest.log`、`merge5/ui-green/target/pytest.log`、`merge5/network-final.json`、`merge5/network-{zipback,auto}-reconciliation.json`、`merge5/secrets-diff.json`。
+
+保存・認証・取得停止・並行処理は Sol の通常検証対象。実機、異系統の独立判定、製品受入と各フェーズの出口は未判定。公式45件の分母と判定は引き継ぐ。監督は [レビュー範囲](REVIEW_SCOPE.md) から今回の対象箇所を確認する。
