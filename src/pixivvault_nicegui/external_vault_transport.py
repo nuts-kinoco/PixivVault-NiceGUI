@@ -17,10 +17,10 @@ import threading
 from time import monotonic, sleep
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSent, _SharedGateBusy, TOKEN_FIELDS,
-    VAULT_HTTP_TIMEOUT, remaining, normalize_data)
+    VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, normalize_data)
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
 from .request_policy import (
-    _SerialGetNotSent, request_checkpoint, request_send_checkpoint, serial_get_checkpoint, serial_get_wait,
+    _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -382,19 +382,8 @@ class ShaftTransport:
             if scoped_deadline is not None:
                 deadline=min(deadline,scoped_deadline)
 
-        def check_scoped_refresh():
-            if not paced_get and scoped_deadline is not None:
-                try:
-                    request_checkpoint()
-                    request_send_checkpoint()
-                except VaultError as error:
-                    if error.code in ('stale-page', 'stale-session', 'read-deadline', 'premium-disabled'):
-                        raise _ScopedReadNotSent(error.code) from None
-                    raise
-                if monotonic() >= scoped_deadline:
-                    raise _ScopedReadNotSent('read-deadline')
-
-        check_scoped_refresh()
+        else:
+            _check_scoped_read_before_send(scoped_deadline)
         status_seen=None
         status_complete=False
         send_attempted=False
@@ -418,7 +407,7 @@ class ShaftTransport:
                 _BORROWED_GET_ADMISSION.sent()
             else:
                 self._check_send_admission()
-                check_scoped_refresh()
+                _check_scoped_read_before_send(scoped_deadline)
             if route==OAUTH:self._before_oauth_send(oauth_digest)
             send_attempted=True
 
@@ -764,11 +753,12 @@ class ShaftTransport:
                 else:retry=status in (408,425) or status>=500
             except VaultError as error:
                 if error.code=='vault-closing':return 900
-                if error.code in ('pixiv-network-busy','pixiv-network-stopped','shared-stop-migration-required'):
+                cancelled = isinstance(error, _ScopedReadNotSent)
+                if cancelled or error.code in ('pixiv-network-busy','pixiv-network-stopped','shared-stop-migration-required'):
                     # No HTTP attempt took place. Keep the pending report and
                     # the original retry budget for a later admitted send.
                     task['attempt']-=1
-                    task['due']=now+(30 if error.code=='pixiv-network-busy' else 900)
+                    task['due']=now+(30 if cancelled or error.code=='pixiv-network-busy' else 900)
                     with self._online_lock:
                         if task['generation']==self._online_generation and not self.revocation_unverified:
                             self._online.append(task)

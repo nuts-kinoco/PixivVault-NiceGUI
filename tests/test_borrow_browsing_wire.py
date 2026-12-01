@@ -1,7 +1,7 @@
 import pytest
 
 from pixivvault_nicegui.external_vault import VaultError
-from pixivvault_nicegui.external_vault_transport import ACCOUNT, INVALID, OAUTH, VaultResponse
+from pixivvault_nicegui.external_vault_transport import ACCOUNT, INVALID, OAUTH, ONLINE, VaultResponse
 from pixivvault_nicegui.request_policy import request_scope
 from test_borrow_viewer_stage2 import ACCESS, AUTHOR, WORK
 from test_oauth_send_boundary import make_vault
@@ -192,6 +192,67 @@ def test_cancelled_browsing_keeps_unsent_invalid_report_for_keeper(tmp_path):
         for _ in range(2):
             vault.transport.online_tick(1000)
         assert wire.calls == [ACCOUNT, OAUTH, INVALID]
+    finally:
+        vault.close()
+
+
+def test_cancellation_during_oauth_marker_save_prevents_oauth_send(tmp_path, monkeypatch):
+    from time import monotonic
+
+    from pixivvault_nicegui.pixiv_read_client import read_deadline_scope
+    from test_oauth_send_boundary import payout
+
+    vault, wire, scope = make_vault(tmp_path, [
+        payout(), VaultResponse(200, {"access_token": ACCESS, "expires_in": 3600}),
+    ])
+    cancelled = False
+    publish = vault._publish
+
+    def save_marker(epoch, data):
+        nonlocal cancelled
+        publish(epoch, data)
+        if data["slots"]["1"].get("oauth_send_pending"):
+            cancelled = True
+
+    def checkpoint():
+        if cancelled:
+            raise VaultError("stale-page")
+
+    monkeypatch.setattr(vault, "_publish", save_marker)
+    try:
+        with read_deadline_scope(monotonic() + 30), request_scope(checkpoint=checkpoint, allow_retry=False):
+            with pytest.raises(VaultError, match="stale-page"):
+                vault.illust_detail(WORK)
+        assert cancelled and wire.calls == [ACCOUNT]
+        assert not scope.gate.snapshot().blocked
+        assert not vault.status()["oauth_review_required"]
+        assert vault._snapshot()[1]["slots"]["1"]["consecutive_failures"] == 0
+    finally:
+        vault.close()
+
+
+def test_cancelled_browsing_keeps_online_report_retry_budget(tmp_path):
+    from time import monotonic
+
+    from pixivvault_nicegui.pixiv_read_client import read_deadline_scope
+
+    vault, wire, _ = make_vault(tmp_path, [VaultResponse(503, {})] * 4 + [VaultResponse(200, {})])
+    transport = vault.transport
+
+    def cancel():
+        raise VaultError("stale-page")
+
+    try:
+        transport.queue_online("fixture-signing-input", 42, {
+            "access_token": ACCESS, "refresh_token": ACCESS + "-refresh",
+        }, 1000)
+        for now in (1000, 1030, 1090, 1210):
+            transport.online_tick(now)
+        with read_deadline_scope(monotonic() + 30), request_scope(checkpoint=cancel, allow_retry=False):
+            transport.online_tick(1450)
+        assert wire.calls == [ONLINE] * 4
+        transport.online_tick(1480)
+        assert wire.calls == [ONLINE] * 5 and not transport._online
     finally:
         vault.close()
 

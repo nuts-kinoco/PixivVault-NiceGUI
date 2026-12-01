@@ -56,6 +56,22 @@ class _ScopedReadNotSent(VaultError):
     """A bounded browsing request stopped before sending this transport call."""
 
 
+def _check_scoped_read_before_send(deadline):
+    if deadline is None:
+        return
+    from .request_policy import request_checkpoint, request_send_checkpoint
+
+    try:
+        request_checkpoint()
+        request_send_checkpoint()
+    except VaultError as error:
+        if error.code in ('stale-page', 'stale-session', 'read-deadline', 'premium-disabled'):
+            raise _ScopedReadNotSent(error.code) from None
+        raise
+    if time.monotonic() >= deadline:
+        raise _ScopedReadNotSent('read-deadline')
+
+
 VAULT_INTEGRITY_ERRORS = frozenset(('invalid-ciphertext', 'invalid-generation', 'invalid-vault'))
 
 class CryptoUnavailable(VaultError):
@@ -1034,19 +1050,24 @@ class ExternalVaultService:
                 except Exception as error:
                     marker_error=error
                     raise VaultError('oauth-send-fence-failed') from None
-                with self._shutdown_condition:
-                    if self._shutdown_deadline is None:
-                        self._oauth_inflight=True
-                        return
-                # Shutdown began during the write-ahead save. No bytes have
-                # been admitted, so undo the marker before releasing the vault.
-                slot['oauth_send_pending']=False
-                slot.pop('oauth_send_digest',None)
-                try:self._publish(epoch,copy.deepcopy(data))
-                except Exception as error:
-                    marker_error=error
-                    raise VaultError('oauth-send-fence-failed') from None
-                raise VaultError('vault-closing')
+                try:
+                    from .pixiv_read_client import _READ_DEADLINE
+
+                    _check_scoped_read_before_send(_READ_DEADLINE.get())
+                    with self._shutdown_condition:
+                        if self._shutdown_deadline is None:
+                            self._oauth_inflight=True
+                            return
+                    raise VaultError('vault-closing')
+                except Exception:
+                    # A cancellation during the save is still before dispatch.
+                    slot['oauth_send_pending']=False
+                    slot.pop('oauth_send_digest',None)
+                    try:self._publish(epoch,copy.deepcopy(data))
+                    except Exception as error:
+                        marker_error=error
+                        raise VaultError('oauth-send-fence-failed') from None
+                    raise
         def oauth_result_known(token=None):
             nonlocal marker_error,known_record,record_deferred,record_reserved,record_written,normal_result
             if not slot.get('oauth_send_pending',False):return
