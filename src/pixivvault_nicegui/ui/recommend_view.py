@@ -1204,6 +1204,8 @@ class RecommendView:
         try:
             job=await self.on_enqueue(work_id,operation,is_current=current)
             if job is None:
+                if current():
+                    self.notice.set_text('キューへ積めませんでした。')
                 return False
             if not wait_for_save:
                 if current():

@@ -356,6 +356,35 @@ async def test_boost_tag_search_queue_and_prefer(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_recommend_queue_reports_a_definite_refusal_after_success(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = make(tmp_path)
+    accepted = []
+
+    async def enqueue(work_id, operation, *, is_current):
+        assert is_current()
+        if work_id == '12':
+            return None
+        accepted.append(work_id)
+        return NS(work_id=work_id, operation=operation)
+
+    client = Client(ui.page('/_x_ctx_rec_queue_result'))
+    try:
+        with client:
+            view = await open_view(services, on_enqueue=enqueue)
+            label = 'ダウンロードキューへ積む'
+            await click(item(view, 'superlike', '11', label))
+            assert view.notice.text == 'ダウンロードキューへ積みました。'
+            await click(item(view, 'certain', '12', label))
+            assert view.notice.text == 'キューへ積めませんでした。'
+            assert accepted == ['11']
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 async def test_bookmark_and_follow_items_send_add_only_intents(tmp_path, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     # 偽の書き込み調停役にはクライアント共有の定期更新が要らない（ここはメニューの結線だけを見る）。

@@ -241,6 +241,7 @@
 | FL-L08 | SuperLike の取り下げと取消 | recommend_tab.py:1093-1130, 1230 | recommend_view.py:150-160, 428 | 有 | R01a/R07 |
 | FL-L09 | 空状態「おすすめの材料がまだありません→学習タブへ」ボタン | recommend_tab.py:2895-2905 | 無（recommend_view.py:373-376 は文言のみ。遷移ボタン無し） | 有 | 小 **2026-11-18 再ステータス（work dbece97 で確認）**: 閉じた。ui/recommend_view.py:358「学習タブへ」ボタン（遷移先が無い起動では出さない）。試験 test_h05_small_parity_20261117.py の test_recommend_empty_state_offers_jump_to_learning_tab・test_recommend_empty_state_has_no_button_without_a_destination |
 | FL-L10 | 作者の作品一覧オーバーレイ（ブックマーク・DL・差分DL・pixivでフォロー） | recommend_tab.py:3591-3736 | recommend_view.py:265-290 `open_author_page`、ui/author_browse_view.py:89-104 | 条件付きで有 | 読取接続の設定が必要（recommend_view.py:272）。「差分DL」は作者ブラウザの展開（author_browse_view.py:99）。旧 R08/R10/R16/R17 は部分確認 |
+| FL-L11 | おすすめの「ダウンロードキューへ積む」で受付結果を表示 | recommend_tab.py:646-656 | `ui/recommend_view.py` の `save_work` | 有 | R17。受付できなかった操作が、直前の受付成功を表示したままになる差を修正。現行カードで受付なしを確認できたときに案内し、結果が不明な例外には既存の再確認案内を使う。合成受付境界を使った実カードメニュー試験で確認。 |
 
 ## M. 画集ビューア（artbook_viewer.py 1494 行）
 
