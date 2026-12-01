@@ -124,7 +124,9 @@ async def test_explicit_signing_key_without_file_keeps_saved_uids(tmp_path, monk
 def test_default_uid_path_is_one_overridable_constant():
     import inspect
     from pixivvault_nicegui.ui import shell
-    assert DEFAULT_UID_PATH == r'S:\Projects\PixivVault\nana7mi_uids.txt'
+    from pathlib import Path
+    expected = Path(shell.__file__).resolve().parents[3] / 'nana7mi_uids.txt'
+    assert Path(DEFAULT_UID_PATH) == expected
     assert DEFAULT_UID_PATH not in inspect.getsource(shell)
     assert inspect.signature(PremiumGateDialog).parameters['default_uid_path'].default == DEFAULT_UID_PATH
 

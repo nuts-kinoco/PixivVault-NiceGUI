@@ -7,8 +7,10 @@ A missing, unreadable or invalid file never changes the saved UIDs.
 """
 from pathlib import Path
 
+from .native_startup import _application_folder
+
 # Overridable via ApplicationServices.default_uid_path / PremiumGateDialog(default_uid_path=...).
-DEFAULT_UID_PATH=r"S:\Projects\PixivVault\nana7mi_uids.txt"
+DEFAULT_UID_PATH = str(_application_folder() / 'nana7mi_uids.txt')
 MAX_UIDS=10
 FILE_LIMIT=65536
 
