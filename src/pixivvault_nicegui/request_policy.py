@@ -21,6 +21,7 @@ from .gate_refusal_state import (
     gate_file as _gate_file, gate_observation, gate_refusal_route,
     gate_request_route, record_gate_refusal, refusal_changed, refusal_snapshot,
 )
+from .preferences import valid_download_interval_seconds
 from .request_notice_gates import GateNoticeState, GateObservationSnapshot, check_request_notice_gates
 
 
@@ -365,7 +366,7 @@ class RequestAdmission:
 
     def _interval_seconds(self):
         seconds = float(self.interval())
-        if seconds not in (0.3, 0.4, 0.5, 0.6, 1.0, 1.5):
+        if not valid_download_interval_seconds(seconds):
             raise ValueError('invalid request interval')
         return seconds
 

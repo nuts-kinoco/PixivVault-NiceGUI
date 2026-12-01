@@ -7,7 +7,7 @@ from .action_controls import (
     danger_button, dialog_actions, dialog_card, notify_action, outlined_input, outlined_select, primary_button, secondary_button,
 )
 from .. import __version__
-from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError
+from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError, download_interval_choices
 from ..legacy_metadata_export import LegacyMetadataExportError
 
 
@@ -381,7 +381,8 @@ class PreferencesView:
                                 'dense true-value=1 false-value=0')
                         else:
                             labels = KEY_CHOICE_LABELS.get(spec.key, {})
-                            options = {v: labels.get(v, CHOICE_LABELS.get(v, v)) for v in spec.choices}
+                            choices = download_interval_choices(value) if spec.key == 'download_interval' else spec.choices
+                            options = {v: labels.get(v, CHOICE_LABELS.get(v, v)) for v in choices}
                             control = outlined_select(options, label=spec.label, value=value).classes('w-full')
                         control.props['data-testid'] = f'preference-{spec.key}'
                         control.props['data-value']=str(control.value)

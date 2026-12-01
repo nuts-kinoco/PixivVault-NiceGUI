@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from threading import RLock
 import logging
+import math
 import sqlite3
 import json
 
@@ -24,6 +25,25 @@ class PreferenceSpec:
     default: str
     choices: tuple[str, ...]
     group: str
+
+
+DOWNLOAD_INTERVAL_MINIMUM = 0.3
+
+
+def valid_download_interval_seconds(seconds: float) -> bool:
+    return seconds >= DOWNLOAD_INTERVAL_MINIMUM and math.isfinite(seconds * 1.2)
+
+
+def _legacy_download_interval(value):
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    # Keep legacy pacing, but never re-enable the retired 0.1s preset.
+    seconds = max(DOWNLOAD_INTERVAL_MINIMUM, seconds)
+    return str(seconds) if valid_download_interval_seconds(seconds) else None
 
 
 SPECS = (
@@ -44,7 +64,7 @@ SPECS = (
     PreferenceSpec('legacy_novel_thumbnail_auto', '旧ライブラリの小説サムネイルを自動取得', '1', ('0','1'), '通信'),
     PreferenceSpec('pixiv_actions_enabled', 'Pixiv操作（ブクマ・フォロー）', '1', ('0','1'), '通信'),
     PreferenceSpec('extension_bridge_enabled', 'ブラウザ拡張機能の受信（Pixivページからの保存指示・Cookie同期）', '1', ('0','1'), '通信'),
-    PreferenceSpec('download_interval', 'ダウンロード待機時間（秒）', '0.6', ('0.3','0.4','0.5','0.6','1.0','1.5'), '通信'),
+    PreferenceSpec('download_interval', 'ダウンロード待機時間（秒）', '0.6', ('0.3','0.4','0.5','0.6','1.0','1.5','3.0','5.0'), '通信'),
     PreferenceSpec('api_retry_count', '通信エラー時リトライ上限回数', '3', ('1','3','5','10'), '通信'),
     PreferenceSpec('api_retry_wait', '429レート制限時待機時間（秒）', '5.0', ('3.0','5.0','10.0','30.0'), '通信'),
     PreferenceSpec('display_image_concurrency', '画像の同時取得数', str(DEFAULT_DISPLAY_IMAGE_CONCURRENCY),
@@ -74,6 +94,13 @@ LEGACY_GENERAL_PREFERENCE_KEYS = (
     'pixiv_shared_image_cache_size_mb', 'pixiv_disk_thumbnail_cache_size_gb',
     'minimize_to_tray', 'enable_notifications',
 )
+
+
+def download_interval_choices(saved_value: str) -> tuple[str, ...]:
+    choices = SPEC_BY_KEY['download_interval'].choices
+    if saved_value in choices or _legacy_download_interval(saved_value) != saved_value:
+        return choices
+    return tuple(sorted((*choices, saved_value), key=float))
 
 
 class PreferencesError(RuntimeError):
@@ -158,15 +185,29 @@ class PreferencesStore:
         """Fill unset preferences once, in the same transaction as the migration version."""
         self._conn.execute('BEGIN IMMEDIATE')
         try:
-            if self._conn.execute('PRAGMA user_version').fetchone()[0] == 1:
+            version = self._conn.execute('PRAGMA user_version').fetchone()[0]
+            if version in (1, 2):
                 before = self._conn.total_changes
-                self._conn.executemany(
-                    'INSERT OR IGNORE INTO preferences_values VALUES (?,?)',
-                    ((key, settings[key]) for key in LEGACY_GENERAL_PREFERENCE_KEYS
-                     if settings.get(key) in SPEC_BY_KEY[key].choices))
+                historical = _legacy_download_interval(settings.get('download_interval'))
+                if version == 1:
+                    values = dict(settings)
+                    if historical is not None:
+                        values['download_interval'] = historical
+                    self._conn.executemany(
+                        'INSERT OR IGNORE INTO preferences_values VALUES (?,?)',
+                        ((key, values[key]) for key in LEGACY_GENERAL_PREFERENCE_KEYS
+                         if values.get(key) in SPEC_BY_KEY[key].choices
+                         or (key == 'download_interval' and historical is not None)))
+                elif historical is not None and settings.get('download_interval') not in (
+                        '0.3', '0.4', '0.5', '0.6', '1.0', '1.5'):
+                    # Repair only values that the previous version would have
+                    # dropped. Do not overwrite a newer explicit choice.
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO preferences_values VALUES ('download_interval', ?)",
+                        (historical,))
                 if self._conn.total_changes != before:
                     self._conn.execute('UPDATE preferences_revision SET value=value+1')
-                self._conn.execute('PRAGMA user_version=2')
+                self._conn.execute('PRAGMA user_version=3')
             self._conn.execute('COMMIT')
         except BaseException:
             if self._conn.in_transaction:
@@ -198,6 +239,8 @@ class PreferencesStore:
     @staticmethod
     def _validate(key,value):
         if key in ('local_tagger_path', 'local_tagger_receipt') and type(value) is str and len(value) <= 32767 and '\x00' not in value:
+            return
+        if key == 'download_interval' and type(value) is str and _legacy_download_interval(value) == value:
             return
         if key not in SPEC_BY_KEY or type(value) is not str or value not in SPEC_BY_KEY[key].choices:
             raise PreferencesError('設定値が選択肢と一致しません。')

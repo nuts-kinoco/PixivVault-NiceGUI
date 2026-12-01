@@ -100,3 +100,70 @@ async def test_discovery_reopens_with_new_owned_copy_of_same_legacy_db(tmp_path)
     assert original.read_bytes() == baseline
     with closing(sqlite3.connect(tmp_path / 'discovery' / 'learning.sqlite3')) as learned:
         assert learned.execute('SELECT count(*) FROM discovery_swipe_history').fetchone() == (1,)
+
+
+@pytest.mark.parametrize('legacy_value,canonical', [
+    ('3.0', '3.0'), ('5.0', '5.0'), ('3', '3.0'), ('5', '5.0'),
+    ('0.1', '0.3'), ('2.25', '2.25'), ('6.0', '6.0'),
+    ('invalid', '0.6'), ('nan', '0.6'), ('0.4', '0.4'),
+])
+@pytest.mark.parametrize('already_migrated', [False, True])
+def test_download_interval_survives_migration_and_reaches_request_pacing(
+    tmp_path, legacy_value, canonical, already_migrated,
+):
+    source = tmp_path / 'original'
+    source.mkdir()
+    original = source / 'legacy.sqlite3'
+    with closing(Database(original, sandbox_root=source)) as legacy:
+        legacy.set_setting('download_interval', legacy_value)
+        legacy.conn.execute('PRAGMA journal_mode=DELETE')
+    baseline = original.read_bytes()
+    prefs_root, copies, images = (
+        tmp_path / 'preferences', tmp_path / 'copies', tmp_path / 'images'
+    )
+    copies.mkdir()
+    images.mkdir()
+    prefs_file = prefs_root / 'preferences.sqlite3'
+    if already_migrated:
+        with closing(PreferencesStore(prefs_file)) as prefs:
+            prefs.set_setting('novel_save_format', 'txt')
+            if legacy_value == '0.4':
+                # This supported value was already imported under version 2.
+                prefs.set_setting('download_interval', legacy_value)
+        with closing(sqlite3.connect(prefs_file)) as conn:
+            conn.execute('PRAGMA user_version=2')
+    for _ in range(2):
+        with closing(ApplicationServices(
+            0, library_readonly_db=original, library_image_root=images,
+            preferences_root=prefs_root, legacy_copy_root=copies,
+        )) as services:
+            from pixivvault_nicegui.preferences import RequestPreferences, download_interval_choices
+            prefs = services.preferences
+            assert prefs.get_setting('download_interval') == canonical
+            assert canonical in download_interval_choices(canonical)
+            gate = services._request_admission
+            now = [10.0]
+            gate.clock = lambda: now[0]
+            gate.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+            gate.jitter = lambda low, high: (low + high) / 2
+            gate(40.0)
+            gate(40.0)
+            assert now[0] == pytest.approx(10.0 + float(canonical))
+            gate.wait_for_saved_image(40.0)
+            assert now[0] == pytest.approx(10.0 + 2 * float(canonical))
+            assert RequestPreferences.from_store(prefs).interval_seconds == float(canonical)
+            if already_migrated:
+                assert prefs.get_setting('novel_save_format') == 'txt'
+    assert original.read_bytes() == baseline
+
+
+def test_v2_download_interval_backfill_never_overwrites_explicit_value(tmp_path):
+    path = tmp_path / 'preferences.sqlite3'
+    with closing(PreferencesStore(path)) as prefs:
+        prefs.set_setting('download_interval', '0.6')
+        revision = prefs.snapshot().revision
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute('PRAGMA user_version=2')
+    with closing(PreferencesStore(path, legacy_settings={'download_interval': '5.0'})) as prefs:
+        assert prefs.get_setting('download_interval') == '0.6'
+        assert prefs.snapshot().revision == revision
