@@ -96,8 +96,8 @@
         if (event.target instanceof Element &&
             event.target.closest('[role=dialog], [data-testid=discovery-settings-panel]')) return;
 
-        if (event.altKey || event.metaKey) return;
-        if (event.ctrlKey) {
+        if (event.altKey) return;
+        if (event.ctrlKey || event.metaKey) {
             if (key === 'z' && !event.shiftKey) forward(learning, event);
             return;
         }

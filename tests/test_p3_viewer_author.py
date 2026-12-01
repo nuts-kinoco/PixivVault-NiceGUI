@@ -319,6 +319,31 @@ async def test_details_failure_is_not_cached_and_explicit_reopen_retries():
 
 
 @pytest.mark.asyncio
+async def test_viewer_explains_a_confirmed_empty_description():
+    reader = Reader()
+    reader.get_artwork_metadata_raw = lambda wid, aid: dict(
+        id=wid, userId=aid, description='', tags=['blue'], bookmarkCount=0)
+    client = Client(ui.page('/_pv_b_empty_description'))
+    try:
+        with client:
+            view = GalleryView(services(reader))
+            view.open('101')
+            view.toggle_details()
+            assert view.viewer.description_skeleton.visible
+            assert not view.description.visible
+            await asyncio.gather(*view._detail_cache.values())
+
+            assert view.description.visible
+            assert view.description.text == '説明文はありません。'
+            assert view.viewer.detail_status.text == ''
+            assert view.viewer.tags.props['tags'] == ['blue']
+            assert 'ブクマ 0' in view.viewer.numbers.text
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
 async def test_real_author_handler_and_late_response_cannot_reopen_departed_view():
     reader = Reader()
     entered, release = Event(), Event()

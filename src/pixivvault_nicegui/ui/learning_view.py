@@ -460,7 +460,7 @@ class LearningView:
         return """(event) => {
             const tag = event.target?.tagName?.toLowerCase();
             if (event.repeat || event.isComposing || event.keyCode === 229 ||
-                event.altKey || event.metaKey ||
+                event.altKey ||
                 event.currentTarget.getAttribute('data-review-open') === 'true' ||
                 ['input', 'textarea', 'select'].includes(tag) ||
                 event.target?.isContentEditable ||
@@ -478,7 +478,7 @@ class LearningView:
                 root.__pvPendingLearningAction = payload;
                 emit(payload);
             };
-            if (event.ctrlKey) {
+            if (event.ctrlKey || event.metaKey) {
                 if (key !== 'z' || event.shiftKey) return;
                 event.preventDefault();
                 event.stopPropagation();

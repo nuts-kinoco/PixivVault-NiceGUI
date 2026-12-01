@@ -111,6 +111,9 @@ def test_global_shortcuts_browser_when_focus_is_outside_viewer_and_learning(tmp_
                 press(headerBtn, 'w');
                 press(headerBtn, '1');
                 press(document.body, 'z', {ctrlKey: true});
+                press(headerBtn, 'z', {metaKey: true});
+                press(headerBtn, 'z', {metaKey: true, shiftKey: true});
+                press(headerBtn, 'w', {metaKey: true});
                 learningRoot.setAttribute('data-summary-open', 'true');
                 press(headerBtn, 'Escape');
                 learningRoot.setAttribute('data-summary-open', 'false');
@@ -120,13 +123,16 @@ def test_global_shortcuts_browser_when_focus_is_outside_viewer_and_learning(tmp_
                 learningEvents.length = 0;
                 learningBtn.focus();
                 press(learningBtn, 'ArrowLeft');
-                const learningInsideCount = learningEvents.length;
+                press(learningBtn, 'z', {metaKey: true});
+                press(learningBtn, 'z', {metaKey: true, altKey: true});
+                const learningInside = learningEvents.map(e => e.choice || e.action);
 
                 // 3) 入力欄フォーカス時 -> 学習タブへ飛ばない
                 learningEvents.length = 0;
                 searchInput.focus();
                 press(searchInput, 'a');
                 press(searchInput, 'ArrowRight');
+                press(searchInput, 'z', {metaKey: true});
                 const learningOnInputCount = learningEvents.length;
 
                 // 4) モーダルダイアログ表示中 -> 学習タブへ飛ばない
@@ -194,7 +200,7 @@ def test_global_shortcuts_browser_when_focus_is_outside_viewer_and_learning(tmp_
 
                 return {
                     afterLearningOutside,
-                    learningInsideCount,
+                    learningInside,
                     learningOnInputCount,
                     learningDuringModalCount,
                     learningDuringAuthorCount,
@@ -210,8 +216,8 @@ def test_global_shortcuts_browser_when_focus_is_outside_viewer_and_learning(tmp_
             browser.close()
 
     assert result == {
-        'afterLearningOutside': ['like', 'superLike', 'skip', 'undo', 'summary-close'],
-        'learningInsideCount': 1,
+        'afterLearningOutside': ['like', 'superLike', 'skip', 'undo', 'undo', 'summary-close'],
+        'learningInside': ['skip', 'undo'],
         'learningOnInputCount': 0,
         'learningDuringModalCount': 0,
         'learningDuringAuthorCount': 0,
