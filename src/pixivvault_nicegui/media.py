@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import math
 import re
@@ -23,6 +23,7 @@ class ImageBlob:
     data: bytes
     media_type: str
     etag: str
+    source_token: tuple | None = field(default=None, compare=False, repr=False)
 
 
 def _chunk(name: bytes, payload: bytes) -> bytes:

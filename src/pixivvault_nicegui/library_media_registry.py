@@ -6,6 +6,7 @@ from threading import RLock
 from uuid import uuid4
 import re
 
+from .author_shelf import shelf_identity
 from .media import ImageBlob
 from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
@@ -477,7 +478,6 @@ class LibraryImageRegistry:
 
     def shelf_saved_image(self, token, work_id, page_no, *, warm=None, cached_only=False):
         """Use only this pin's local catalog; speculative reads cannot go online."""
-        from .author_shelf import shelf_identity
         from .shared_image_cache import shelf_cache_warm
         with self._lock:
             if not self.shelf_is_current(token):
@@ -505,6 +505,41 @@ class LibraryImageRegistry:
             identity = shelf_identity(
                 type(source).__name__, source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
+        finally:
+            self.release(token)
+
+    def get_shelf_versioned(self, token, work_id, page_no, variant, identity, *, cached_only=False):
+        if (not re.fullmatch(r'[a-f0-9]{64}', identity) or variant not in ('view', 'original')):
+            raise ValueError('invalid saved media request')
+        with self._lock:
+            if not self.shelf_is_current(token):
+                raise ValueError('saved media snapshot changed')
+            version = self._version(token)
+            source, pages = self._shelf_catalog(version, work_id)
+            if not 0 <= page_no < len(pages):
+                raise ValueError('no saved page')
+            version.refs += 1
+        try:
+            def checked_token():
+                raw = source.image_token(work_id, page_no, variant)
+                if (shelf_identity(type(source).__name__, raw) != identity
+                        or not self.shelf_is_current(token)):
+                    raise ValueError('saved media source changed')
+                return raw
+
+            raw = checked_token()
+            if cached_only:
+                blob = source.peek(work_id, page_no, variant, promote=False)
+                if blob is None or blob.source_token not in (None, raw):
+                    raise ValueError('no matching prefetched saved page')
+            else:
+                blob = source.get(work_id, page_no, variant)
+                if blob.source_token not in (None, raw):
+                    blob = source.get_fresh(work_id, page_no, variant)
+                    if blob.source_token != raw:
+                        raise ValueError('saved media source changed')
+            checked_token()
+            return blob
         finally:
             self.release(token)
 

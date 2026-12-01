@@ -314,6 +314,9 @@ class ViewerController:
             if self._stage2_selection is selection:
                 self._stage2_detail_task = None
 
+    def _viewer_image_url(self, provider, work_id, page_no):
+        return provider.url(work_id, page_no, self._quality)
+
     def request_image(self, *, use_preload: bool = False) -> None:
         state = self._viewer_state
         art = state.selected_artwork
@@ -363,7 +366,7 @@ class ViewerController:
         self.viewer.set_quality_mode(self._quality, supported=self._quality_available, ready=False)
         try:
             animation = getattr(provider,'is_animation',lambda wid:False)(art.work_id)
-            url = None if animation else provider.url(art.work_id, state.selected_page, self._quality)
+            url = None if animation else self._viewer_image_url(provider, art.work_id, state.selected_page)
         except Exception:
             # A closed/missing provider can fail before a new source is set.
             # Fail this request and discard the previous work's visible frame.

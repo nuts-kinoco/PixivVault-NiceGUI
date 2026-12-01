@@ -70,7 +70,7 @@ class SavedAuthorGallery(GalleryView):
         self._request_media_receipt = None
         can_park = (restore_focus and receipt is not None
                     and self._decoded_generation == self._request_serial
-                    and self._decoded_identity == (receipt[2], 0)
+                    and receipt[2][1] == 0 and self._decoded_identity == receipt[2]
                     and self._decoded_quality == 'view'
                     and self._bound(receipt[0], receipt[1]))
         if can_park:
@@ -91,24 +91,31 @@ class SavedAuthorGallery(GalleryView):
         art = state.selected_artwork
         receipt = None
         bound = self._bound(state, pin)
-        if bound and art is not None and state.selected_page == 0 and self._quality == 'view':
-            # Park only against the source that backed this display request.
-            # The ZIP may have changed by the time the browser confirms decode.
-            page_identity = getattr(pin, 'shelf_source_page', None)
+        if bound and art is not None:
+            selection = art.work_id, state.selected_page
             try:
-                descriptor = page_identity(art.work_id, 0) if callable(page_identity) else None
+                descriptor = pin.shelf_source_page(*selection)
                 if descriptor is not None:
-                    receipt = (state, pin, art.work_id, descriptor)
+                    receipt = (state, pin, selection, descriptor)
             except (OSError, RuntimeError, ValueError):
                 pass  # Normal media display remains the fallback.
         parked = self._parked_media_receipt
-        use_parked = (receipt is not None and parked is not None
+        use_parked = (self._quality == 'view' and receipt is not None and parked is not None
                       and receipt[0] is parked[0] and receipt[1] is parked[1]
                       and receipt[2:] == parked[2:])
         self._parked_media_receipt = None
         self._request_media_receipt = receipt
         super().request_image(use_preload=bound and (use_preload or use_parked or
                                                      (parked is None and self._page_step < 0)))
+
+    def _viewer_image_url(self, provider, work_id, page_no):
+        url = super()._viewer_image_url(provider, work_id, page_no)
+        receipt = self._request_media_receipt
+        return self._shelf_media_url(url, receipt[3]) if receipt is not None else url
+
+    @staticmethod
+    def _shelf_media_url(url, descriptor):
+        return f'{url}&shelf_media={descriptor[1]}'
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)
@@ -181,9 +188,11 @@ class SavedAuthorGallery(GalleryView):
         previous = (work, behind) if 0 <= behind < count else None
         return ((work, ahead), previous) if 0 <= ahead < count else (previous, None)
 
-    @staticmethod
-    def _shelf_preload_url(pin, work, page):
-        return pin.url(work, page, 'view') + '&verified_view=1'
+    def _shelf_preload_url(self, pin, work, page):
+        descriptor = pin.shelf_source_page(work, page)
+        if descriptor is None:
+            return ''
+        return self._shelf_media_url(pin.url(work, page, 'view'), descriptor) + '&verified_view=1'
 
     def _bound(self, state, pin):
         return (self._viewer_active and self.state is state and self.local_pin is pin
@@ -252,9 +261,8 @@ class SavedAuthorGallery(GalleryView):
         # if the viewer closes before the speculative worker gets to run.
         try:
             receipt = self._request_media_receipt
-            descriptor = receipt[3] if receipt is not None else pin.shelf_source_page(wid, page)
-            if descriptor is not None:
-                position = ShelfReadingPosition(*descriptor)
+            if receipt is not None and receipt[0] is state and receipt[1] is pin and receipt[2] == identity:
+                position = ShelfReadingPosition(*receipt[3])
                 if self.positions.get(wid) != position:
                     prefs = getattr(self.source, 'preferences', None)
                     write = getattr(prefs, 'queue_author_reading_position', None)

@@ -65,7 +65,14 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             raise HTTPException(status_code=404)
         try:
             version = request.query_params.get("catalog")
-            if request.method == "HEAD" and hasattr(catalog, "metadata_versioned"):
+            shelf_media = request.query_params.get('shelf_media')
+            if shelf_media is not None:
+                read = getattr(catalog, 'get_shelf_versioned', None)
+                if read is None:
+                    raise ValueError('saved media snapshot required')
+                blob = read(version, work_id, int(page_no), variant, shelf_media,
+                            cached_only=request.method == 'HEAD' or request.query_params.get('verified_view') == '1')
+            elif request.method == "HEAD" and hasattr(catalog, "metadata_versioned"):
                 blob = catalog.metadata_versioned(version, work_id, int(page_no), variant)
             elif request.query_params.get('verified_view') == '1':
                 if not hasattr(catalog, 'get_versioned'):

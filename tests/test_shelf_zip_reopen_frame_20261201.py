@@ -173,7 +173,7 @@ def test_shelf_reopen_checks_pin_and_frozen_local_page_identity(monkeypatch, cas
     gallery._viewer_active = True
     gallery._page_step = 1
     gallery._quality = 'original' if case == 'original' else 'view'
-    gallery._parked_media_receipt = (state, pin, '101', (0, 'old-local-identity'))
+    gallery._parked_media_receipt = (state, pin, ('101', 0), (0, 'old-local-identity'))
     calls = []
     monkeypatch.setattr(GalleryView, 'request_image', lambda self, *, use_preload: calls.append(use_preload))
     gallery.request_image(use_preload=case == 'next_existing')

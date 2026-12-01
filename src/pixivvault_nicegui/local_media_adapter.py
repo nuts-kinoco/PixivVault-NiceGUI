@@ -773,6 +773,8 @@ class ReadonlyLocalMediaCatalog:
                 if self._closed or generation != self._generation:
                     raise MediaUnavailable("obsolete image request")
             with self._checked_open(path) as source:
+                source_token = (self._open_image_token(source, path, member)
+                                if variant in ('view', 'original') else None)
                 if member is None:
                     if source.seek(0, 2) > _MAX_FILE:
                         raise MediaUnavailable("image exceeds limits")
@@ -818,6 +820,7 @@ class ReadonlyLocalMediaCatalog:
                     if "dimension" in str(exc):
                         raise MediaUnavailable("image dimension limit") from exc
                     raise
+                blob = ImageBlob(blob.data, blob.media_type, blob.etag, source_token)
                 png = blob.data
             else:
                 # Bound concurrent full-pixel thumbnail decoders across clients.
@@ -877,10 +880,14 @@ class ReadonlyLocalMediaCatalog:
     def _image_path_token(self, path, member):
         # Check readability and identity without reading image or ZIP data.
         with self._checked_open(path) as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or not info.st_size:
-                raise MediaUnavailable("media source unavailable")
-            return (str(path), member, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            return self._open_image_token(source, path, member)
+
+    @staticmethod
+    def _open_image_token(source, path, member):
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise MediaUnavailable("media source unavailable")
+        return (str(path), member, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
 
     def get_fresh(self, work_id, page_no=0, variant='view'):
         return self.get(work_id, page_no, variant, _fresh=True)
