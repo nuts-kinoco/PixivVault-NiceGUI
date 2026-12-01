@@ -100,50 +100,54 @@ class DuplicateView:
                     ui.space()
                     self.plan_button=ui.button('隔離計画を確認',on_click=self.plan).props('outline dense no-caps data-testid=duplicate-plan')
                     self.move_button=primary_button('選んだものをごみ箱へ移す…',on_click=lambda _:self.confirm(),testid='duplicate-move')
-        with managed_dialog(return_focus=self.trash_button).props('transition-duration=150 data-testid=duplicate-trash-dialog') as self.trash_dialog:
-            with ui.card().classes('w-full').style('max-width:640px') as trash_card:
-                self.trash_title=ui.label('ごみ箱').classes('text-lg').props('data-testid=duplicate-trash-title')
-                self.trash_dialog.props['aria-labelledby']=f'c{self.trash_title.id}'
-                # Original gui.py:5604-5702: title, one warning line, the typed count, 閉じる / 空にする.
-                ui.label('空にすると元に戻せません。件数を入力すると「空にする」が押せます。').classes('pv-subtitle')
-                self.trash_confirm_count=ui.input(label='件数を入力',on_change=lambda _:self.sync()).classes('pv-trash-count-input').props(
-                    'outlined dense inputmode=numeric data-testid=duplicate-trash-confirm-count').style('width:140px')
-                # Only shown while loading, on errors or when something needs attention.
-                self.trash_status=ui.label('ごみ箱の内容は未確認です。').props(
-                    'role=status data-testid=duplicate-trash-status')
-                # Not in the original: kept (earlier requirements) but folded away by default.
-                with ui.expansion('詳細・復元').props('dense data-testid=duplicate-trash-details') as self.trash_details:
-                    self.trash_copy_count=ui.label('公開済みの隔離コピー: 未確認').props(
-                        'data-testid=duplicate-trash-copy-count')
-                    self.trash_copy_bytes=ui.label('隔離コピーの容量: 未確認').props(
-                        'data-testid=duplicate-trash-copy-bytes')
-                    self.trash_excluded=ui.label('通常の一覧から除外中: 未確認').props(
-                        'data-testid=duplicate-trash-excluded')
-                    ui.label('件数と容量は公開済みの隔離コピーです。未完了の作業用コピーは含みません。'
-                             '元の保存証拠と一覧の除外記録は保持されます。').classes('pv-subtitle')
-                    self.trash_restore_rows=ui.column().classes('w-full').props(
-                        'data-testid=duplicate-trash-move-recovery')
-                    with ui.row().classes('w-full justify-end'):
-                        self.trash_refresh_button=ui.button('再読込',on_click=self.refresh_trash).props(
-                            'flat data-testid=duplicate-trash-refresh')
-                        self.trash_open_button=ui.button('保存先を開く',on_click=self.open_trash_location).props(
-                            'flat data-testid=duplicate-trash-open')
-                        self.trash_original_open_button=ui.button('旧ごみ箱を開く',
-                            on_click=self.open_original_trash_location).props('flat data-testid=duplicate-trash-open-original')
-                        self.trash_original_open_button.set_visibility(
-                            self._open_trash_callback is not None and getattr(self.source, 'legacy', None) is not None)
-                        self.trash_open_button.tooltip('このアプリ専用のごみ箱フォルダをOSで開きます。'
-                            if self._open_trash_callback is not None else
-                            'この起動ではOSで開く操作を利用できません。')
-                with ui.row().classes('w-full justify-end'):
-                    ui.button('閉じる',on_click=self.close_trash).classes('pv-focus-ring').props(
-                        'flat autofocus data-testid=duplicate-trash-close')
-                    self.trash_empty_button=danger_button('空にする',self.empty_trash,testid='duplicate-trash-empty')
-
         self.client.on_delete(self.close)
         self._progress_timer=ui.timer(.2,self.refresh_scan_progress)
         self.render_undecidable()
         self.sync()
+    @cached_property
+    def trash_dialog(self):
+        with self.root:
+            with managed_dialog(return_focus=self.trash_button).props('transition-duration=150 data-testid=duplicate-trash-dialog') as dialog:
+                with ui.card().classes('w-full').style('max-width:640px') as trash_card:
+                    self.trash_title=ui.label('ごみ箱').classes('text-lg').props('data-testid=duplicate-trash-title')
+                    dialog.props['aria-labelledby']=f'c{self.trash_title.id}'
+                    # Original gui.py:5604-5702: title, one warning line, the typed count, 閉じる / 空にする.
+                    ui.label('空にすると元に戻せません。件数を入力すると「空にする」が押せます。').classes('pv-subtitle')
+                    self.trash_confirm_count=ui.input(label='件数を入力',on_change=lambda _:self.sync()).classes('pv-trash-count-input').props(
+                        'outlined dense inputmode=numeric data-testid=duplicate-trash-confirm-count').style('width:140px')
+                    # Only shown while loading, on errors or when something needs attention.
+                    self.trash_status=ui.label('ごみ箱の内容は未確認です。').props(
+                        'role=status data-testid=duplicate-trash-status')
+                    # Not in the original: kept (earlier requirements) but folded away by default.
+                    with ui.expansion('詳細・復元').props('dense data-testid=duplicate-trash-details') as self.trash_details:
+                        self.trash_copy_count=ui.label('公開済みの隔離コピー: 未確認').props(
+                            'data-testid=duplicate-trash-copy-count')
+                        self.trash_copy_bytes=ui.label('隔離コピーの容量: 未確認').props(
+                            'data-testid=duplicate-trash-copy-bytes')
+                        self.trash_excluded=ui.label('通常の一覧から除外中: 未確認').props(
+                            'data-testid=duplicate-trash-excluded')
+                        ui.label('件数と容量は公開済みの隔離コピーです。未完了の作業用コピーは含みません。'
+                                 '元の保存証拠と一覧の除外記録は保持されます。').classes('pv-subtitle')
+                        self.trash_restore_rows=ui.column().classes('w-full').props(
+                            'data-testid=duplicate-trash-move-recovery')
+                        with ui.row().classes('w-full justify-end'):
+                            self.trash_refresh_button=ui.button('再読込',on_click=self.refresh_trash).props(
+                                'flat data-testid=duplicate-trash-refresh')
+                            self.trash_open_button=ui.button('保存先を開く',on_click=self.open_trash_location).props(
+                                'flat data-testid=duplicate-trash-open')
+                            self.trash_original_open_button=ui.button('旧ごみ箱を開く',
+                                on_click=self.open_original_trash_location).props('flat data-testid=duplicate-trash-open-original')
+                            self.trash_original_open_button.set_visibility(
+                                self._open_trash_callback is not None and getattr(self.source, 'legacy', None) is not None)
+                            self.trash_open_button.tooltip('このアプリ専用のごみ箱フォルダをOSで開きます。'
+                                if self._open_trash_callback is not None else
+                                'この起動ではOSで開く操作を利用できません。')
+                    with ui.row().classes('w-full justify-end'):
+                        ui.button('閉じる',on_click=self.close_trash).classes('pv-focus-ring').props(
+                            'flat autofocus data-testid=duplicate-trash-close')
+                        self.trash_empty_button=danger_button('空にする',self.empty_trash,testid='duplicate-trash-empty')
+        return dialog
+
     @cached_property
     def confirm_dialog(self):
         with self.root:
@@ -209,16 +213,17 @@ class DuplicateView:
         self.scan_button.set_enabled(enabled)
         self.trash_button.set_enabled(enabled and not self._trash_reading
             and callable(getattr(self.source,'quarantine_snapshot',None)))
-        self.trash_refresh_button.set_enabled(enabled and self.trash_dialog.value
-            and not self._trash_reading and not self._trash_opening)
-        self.trash_open_button.set_enabled(enabled and self.trash_dialog.value
-            and not self._trash_reading and not self._trash_opening
-            and self._trash_state in ('ready','uncreated') and self._trash_snapshot is not None
-            and (self._trash_state=='uncreated' or self._trash_snapshot.location is not None)
-            and self._open_trash_callback is not None)
-        self.trash_original_open_button.set_enabled(enabled and self.trash_dialog.value
-            and not self._trash_reading and not self._trash_opening
-            and self._open_trash_callback is not None and legacy is not None)
+        if 'trash_dialog' in self.__dict__:
+            self.trash_refresh_button.set_enabled(enabled and self.trash_dialog.value
+                and not self._trash_reading and not self._trash_opening)
+            self.trash_open_button.set_enabled(enabled and self.trash_dialog.value
+                and not self._trash_reading and not self._trash_opening
+                and self._trash_state in ('ready','uncreated') and self._trash_snapshot is not None
+                and (self._trash_state=='uncreated' or self._trash_snapshot.location is not None)
+                and self._open_trash_callback is not None)
+            self.trash_original_open_button.set_enabled(enabled and self.trash_dialog.value
+                and not self._trash_reading and not self._trash_opening
+                and self._open_trash_callback is not None and legacy is not None)
         self.low_button.set_enabled(enabled and self.mode=='near' and self.scan_result is not None)
         for button in self.size_buttons.values():button.set_enabled(enabled)
         self.plan_button.set_enabled(enabled and self.mode=='near' and any(self.selections.values()))
@@ -230,14 +235,15 @@ class DuplicateView:
             self.confirm_button.set_enabled(enabled and self._confirmation is not None)
         if 'restore_dialog' in self.__dict__:
             self.restore_button.set_enabled(enabled and self._restore_candidate is not None)
-        can_empty=(enabled and self.trash_dialog.value and not self._trash_reading
-            and not self._trash_opening and self._trash_state=='ready'
-            and callable(getattr(self.source,'empty_trash',None))
-            and getattr(self._trash_snapshot,'purgeable_count',0)>0)
-        self.trash_confirm_count.set_enabled(bool(can_empty))
-        self.trash_empty_button.set_enabled(bool(can_empty and self._trash_count_confirmed()))
-        for button in self._trash_restore_buttons:
-            button.set_enabled(enabled and self.trash_dialog.value and not self._trash_reading)
+        if 'trash_dialog' in self.__dict__:
+            can_empty=(enabled and self.trash_dialog.value and not self._trash_reading
+                and not self._trash_opening and self._trash_state=='ready'
+                and callable(getattr(self.source,'empty_trash',None))
+                and getattr(self._trash_snapshot,'purgeable_count',0)>0)
+            self.trash_confirm_count.set_enabled(bool(can_empty))
+            self.trash_empty_button.set_enabled(bool(can_empty and self._trash_count_confirmed()))
+            for button in self._trash_restore_buttons:
+                button.set_enabled(enabled and self.trash_dialog.value and not self._trash_reading)
         self.undecidable_refresh.set_enabled(enabled and self._has_undecidable_source()
             and self.undecidable_state!='loading')
         for name,button in self.mode_buttons.items():
@@ -356,8 +362,9 @@ class DuplicateView:
 
     def close_trash(self):
         self._trash_epoch+=1
-        if not self.closed:self.trash_confirm_count.set_value('')
-        self.trash_dialog.close()
+        if 'trash_dialog' in self.__dict__:
+            if not self.closed:self.trash_confirm_count.set_value('')
+            self.trash_dialog.close()
         self.cancel_restore()
         self._trash_snapshot=None
         self._trash_moves=()
@@ -366,7 +373,7 @@ class DuplicateView:
 
     async def refresh_trash(self):
         if (self.closed or not self.active or self.busy or self._trash_reading
-                or not self.trash_dialog.value):return
+                or 'trash_dialog' not in self.__dict__ or not self.trash_dialog.value):return
         self._trash_epoch+=1
         epoch,generation=self._trash_epoch,self.generation
         self._trash_reading=True
@@ -399,7 +406,8 @@ class DuplicateView:
     async def empty_trash(self):
         """Original gui.py:5640-5669: permanent deletion after the typed count matched."""
         emptier=getattr(self.source,'empty_trash',None)
-        if (self.closed or not self.active or self.busy or self._trash_reading or not self.trash_dialog.value
+        if (self.closed or not self.active or self.busy or self._trash_reading
+                or 'trash_dialog' not in self.__dict__ or not self.trash_dialog.value
                 or self._trash_state!='ready' or not callable(emptier)
                 or not self._trash_count_confirmed()):return
         count=self._trash_snapshot.purgeable_count
@@ -437,7 +445,8 @@ class DuplicateView:
         self.sync()
 
     def confirm_restore(self,record,opener=None):
-        if (self.closed or not self.active or self.busy or not self.trash_dialog.value
+        if (self.closed or not self.active or self.busy
+                or 'trash_dialog' not in self.__dict__ or not self.trash_dialog.value
                 or self._trash_reading or record not in self._trash_moves):return
         dialog = self.restore_dialog
         self._restore_candidate=record
@@ -504,6 +513,8 @@ class DuplicateView:
         await self.open_trash_location(original=True)
 
     async def open_trash_location(self, *, original=False):
+        if 'trash_dialog' not in self.__dict__:
+            return
         button = self.trash_original_open_button if original else self.trash_open_button
         if not button.enabled:
             return

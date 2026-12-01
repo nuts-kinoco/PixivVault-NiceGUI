@@ -38,6 +38,11 @@ async def test_duplicate_tab_creates_confirmation_on_demand(owned):
             test_ids = {element.props.get('data-testid') for element in client.elements.values()}
             assert 'duplicate-confirm-dialog' not in test_ids
             assert 'duplicate-restore-dialog' not in test_ids
+            assert 'duplicate-trash-dialog' not in test_ids
+
+            await view.open_trash()
+            assert view.trash_dialog.value
+            view.close_trash()
             choose(view, '123:2')
             await view.confirm()
             assert view.confirm_dialog.value
