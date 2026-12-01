@@ -152,6 +152,18 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
         try:
             with client:
                 if case == 'folder-first':
+                    from pixivvault_nicegui.ui.gallery import GalleryView
+                    from pixivvault_nicegui.ui.ranking_view import RankingView
+
+                    close_calls = []
+                    gallery_type = RankingView if initial.ranking_source is not None else GalleryView
+                    close_gallery = gallery_type.close
+
+                    def record_close(gallery):
+                        close_calls.append(gallery)
+                        return close_gallery(gallery)
+
+                    monkeypatch.setattr(gallery_type, 'close', record_close)
                     await activation.build_page()
                     initial_shell = client.pixivvault_shell
                 else:
@@ -278,6 +290,8 @@ def test_pick_cookie_from_a_newly_opened_profile(tmp_path, monkeypatch, case):
                     if shell is not None and not shell.closed:
                         shell.close()
                 client.delete()
+                if case == 'folder-first':
+                    assert close_calls.count(initial_shell.gallery) == 1
             finally:
                 await activation.shutdown()
 

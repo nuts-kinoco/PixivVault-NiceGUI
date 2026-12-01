@@ -97,8 +97,11 @@ class DemoShell:
         self._ugoira_timer = ui.timer(2, self._notify_ugoira_fallback) if owner is not None else None
         self.view_history_button = None
         self.view_history = None
+        self._view_delete_start = None
         if track_client:
             self.client.on_delete(self.close)
+        else:
+            self._view_delete_start = len(self.client.delete_handlers)
         ui.add_css(CSS)
         ui.colors(primary=TOKENS["accent"])
         self.dark_mode = ui.dark_mode(True)
@@ -842,6 +845,11 @@ class DemoShell:
                 view.close()
         for view in self.job_views.values():
             view.close()
+        # A native client can host multiple shells. Its persistent page hook
+        # closes the current shell, and the shell closes its own views above.
+        # Drop their standalone client hooks before rebuilding or disconnecting.
+        if self._view_delete_start is not None:
+            del self.client.delete_handlers[self._view_delete_start:]
         # サービスはアプリが所有する。画面が閉じても共有キャッシュを終了しない。
 
 
