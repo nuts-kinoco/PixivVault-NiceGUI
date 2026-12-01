@@ -146,13 +146,9 @@ class SavedAuthorGallery(GalleryView):
         self.close_viewer()
 
     def _prefetch_next_view_page(self, *, before_decode=False):
-        # Reuse the existing bounded renderer slot only after a real local
-        # decode. The pinned still-image source is never a remote fallback.
-        pin, state = self.local_pin, self.state
-        art = state.selected_artwork
-        if (not before_decode and art is not None and self._bound(state, pin)
-                and pin.shelf_can_open(art.work_id)):
-            super()._prefetch_next_view_page()
+        # The shelf primes the shared cache in _service_confirmed_pages before
+        # assigning the existing renderer slot.
+        pass
 
     def _bound(self, state, pin):
         return (self._viewer_active and self.state is state and self.local_pin is pin
@@ -229,7 +225,7 @@ class SavedAuthorGallery(GalleryView):
             self.status('このページの読書位置を保存できませんでした。')
         candidates = shelf_neighbors(wid, page, {a.work_id: a.page_count for a in state.visible_items},
                                      self._viewer_work_ids())
-        self._lookahead_pending = (state, pin, serial, candidates)
+        self._lookahead_pending = (state, pin, serial, wid, page, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
 
@@ -237,16 +233,21 @@ class SavedAuthorGallery(GalleryView):
         try:
             while self._lookahead_pending is not None:
                 job, self._lookahead_pending = self._lookahead_pending, None
-                state, pin, serial, candidates = job
+                state, pin, serial, wid, page, candidates = job
 
                 def current():
-                    return self._bound(state, pin) and serial == self._request_serial
+                    return (self._bound(state, pin) and state.viewer_open
+                            and serial == self._request_serial)
 
                 for target, index in candidates:
                     if not current():
                         break
                     try:
-                        await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
+                        warmed = await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
+                        if (warmed and current() and (target, index) == (wid, page + 1)
+                                and self._quality == 'view' and self.viewer.client.has_socket_connection):
+                            self.viewer_image.set_preload_source(
+                                pin.url(target, index, 'view') + '&verified_view=1')
                     except (OSError, ValueError, RuntimeError):
                         continue  # Speculative failure never interrupts the foreground.
         finally:

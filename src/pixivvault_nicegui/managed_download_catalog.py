@@ -214,10 +214,13 @@ class ManagedDownloadCatalog:
         with self._lock:
             return self.works[work_id].artwork if work_id in self.works and not self._closed else None
 
-    def peek(self, work_id: str, page_no: int, variant: str):
+    def peek(self, work_id: str, page_no: int, variant: str, *, promote=True):
         with self._lock:
             self._check(work_id, page_no, variant)
-            return self._shared_cache.get((work_id,page_no,variant)) if self._shared_cache is not None else self._cache.get((work_id, page_no, variant))
+            key = (work_id, page_no, variant)
+            if self._shared_cache is None:
+                return self._cache.get(key)
+            return self._shared_cache.get(key) if promote else self._shared_cache.peek_memory(key)
 
     def _decode(self, relative, receipt, digest, page_no, variant, cache, generation):
         source_page = self.source_pages[receipt['work_id']][page_no]

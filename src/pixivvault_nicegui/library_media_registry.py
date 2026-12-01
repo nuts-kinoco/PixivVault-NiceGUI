@@ -678,6 +678,12 @@ class LibraryImageRegistry:
             version.refs += 1  # Own the resource while a response is decoded.
         try:
             if verified_view:
+                if provider is version.local:
+                    if self.shelf_is_current(key):
+                        blob = provider.peek(work_id, page_no, 'view', promote=False)
+                        if blob is not None and self.shelf_is_current(key):
+                            return blob
+                    raise ValueError('no prefetched saved page')
                 read = getattr(provider, 'get_verified_view_page', None)
                 if read is None:
                     raise ValueError('verified viewer pages unavailable')

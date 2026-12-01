@@ -292,6 +292,131 @@ def test_shelf_probe_does_not_promote_speculation_above_displayed_page(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_admission(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    client = Client(ui.page('/_author_shelf_cache_only'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            first = catalog.get('101', 0, 'view')
+            cache.configure(len(first.data))
+            monkeypatch.setattr(type(shelf.viewer.client), 'has_socket_connection', property(lambda _: True))
+            shelf.open('101', 0)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            assert shelf.viewer_image.props['preload_src'] == ''
+            assert catalog.peek('101', 0, 'view', promote=False) is first
+            assert catalog.peek('101', 1, 'view', promote=False) is None
+
+            cache.configure(4096)
+            shelf.close_viewer()
+            shelf.open('101', 0)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            assert shelf.viewer_image.props['preload_src'].endswith('&verified_view=1')
+            token = shelf.local_pin.token
+            warmed = catalog.peek('101', 1, 'view', promote=False)
+            assert svc.images.get_versioned(token, '101', 1, 'view', verified_view=True) is warmed
+            cache.clear()
+            with pytest.raises(ValueError):
+                svc.images.get_versioned(token, '101', 1, 'view', verified_view=True)
+            assert cache.stats()['entries'] == 0
+            hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()
+
+
+@pytest.mark.parametrize('composite', [False, True])
+def test_shelf_prefetch_uses_managed_cache_through_the_published_catalog(composite):
+    from pixivvault_nicegui.composite_library import CompositeLocalCatalog, compose_library
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.library_models import LibrarySnapshot
+    from pixivvault_nicegui.managed_download_catalog import build_managed_library
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+    from test_managed_download_catalog import FakeWriter
+
+    snapshot, catalog, _ = build_managed_library(FakeWriter())
+    source = catalog
+    if composite:
+        composition = compose_library(LibrarySnapshot(()), snapshot, (), (),
+            managed_source_pages=catalog.source_pages,
+            managed_original_page_counts={work.work_id: work.page_count for work in snapshot.works})
+        source = CompositeLocalCatalog(composition, managed_catalog=catalog)
+    cache = SharedImageCache(max_bytes=4096)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    registry.publish(source, None)
+    pin = registry.acquire()
+    try:
+        assert pin.warm_shelf_page('1', 0, lambda: True)
+        warmed = catalog.peek('1', 0, 'view', promote=False)
+        assert warmed is not None
+        assert registry.get_versioned(pin.token, '1', 0, 'view', verified_view=True) is warmed
+        with pytest.raises(ValueError):
+            registry.get_versioned(pin.token, '2', 0, 'view', verified_view=True)
+        assert cache.stats()['entries'] == 1
+    finally:
+        pin.close()
+        registry.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_viewer_rejects_inflight_warm_cache_write(tmp_path, monkeypatch):
+    import asyncio
+    from threading import Event
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    entered, release = Event(), Event()
+    get = catalog.get
+
+    def pause_next(work_id, page, variant):
+        if (work_id, page, variant) == ('101', 1, 'view'):
+            entered.set()
+            assert release.wait(5)
+        return get(work_id, page, variant)
+
+    monkeypatch.setattr(catalog, 'get', pause_next)
+    client = Client(ui.page('/_author_shelf_cancel_inflight'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            shelf.open('101', 0)
+            get('101', 0, 'view')
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            warm = shelf._lookahead
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                shelf.close_viewer()
+            finally:
+                release.set()
+                await warm
+            assert shelf._viewer_active and not shelf.state.viewer_open
+            assert catalog.peek('101', 1, 'view', promote=False) is None
+            assert shelf.viewer_image.props['preload_src'] == ''
+            hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
 async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
     import asyncio
     from threading import Event
@@ -341,24 +466,3 @@ async def test_switching_to_saved_stops_the_next_public_batch(tmp_path):
         svc.images.close()
         svc.preferences.close()
         cache.close()
-
-
-def test_saved_shelf_reuses_one_renderer_preload_only_after_local_decode(monkeypatch):
-    from types import SimpleNamespace
-    from pixivvault_nicegui.ui.author_saved_gallery import SavedAuthorGallery
-    from pixivvault_nicegui.ui.viewer_controller import ViewerController
-
-    shelf = object.__new__(SavedAuthorGallery)
-    shelf.state = SimpleNamespace(selected_artwork=SimpleNamespace(work_id='101'))
-    shelf.local_pin = SimpleNamespace(shelf_can_open=lambda work_id: work_id == '101')
-    shelf._bound = lambda state, pin: pin is shelf.local_pin and state is shelf.state
-    called = []
-    monkeypatch.setattr(ViewerController, '_prefetch_next_view_page',
-                        lambda self: called.append(self))
-    shelf._prefetch_next_view_page(before_decode=True)
-    assert called == []
-    shelf._prefetch_next_view_page()
-    assert called == [shelf]
-    shelf.state.selected_artwork.work_id = '202'
-    shelf._prefetch_next_view_page()
-    assert called == [shelf]

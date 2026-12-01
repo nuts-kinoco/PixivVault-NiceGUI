@@ -21,9 +21,10 @@ def test_verified_frame_uses_existing_hidden_slot_when_shelf_closes(tmp_path):
                 route.abort()
                 return
             requested.append(route.request.url)
+            size = 2049 if '/oversize/' in route.request.url else 2
             route.fulfill(content_type='image/svg+xml',
                           headers={'Cache-Control': 'no-store'},
-                          body='<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>')
+                          body=f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}"/>')
         context.route('**/*', media)
         try:
             page = context.pages[0]
@@ -64,6 +65,17 @@ def test_verified_frame_uses_existing_hidden_slot_when_shelf_closes(tmp_path):
             page.wait_for_function('events.length === 3')
             assert page.evaluate('originalNode !== document.querySelector("img[data-pv-displayed=true]")')
             assert requested[-1].endswith('catalog=replaced')
+
+            page.evaluate("""() => Object.assign(args,{src:'',request_id:6,park_decoded:true})""")
+            page.wait_for_function('document.querySelector("img[data-pv-displayed=false]")')
+            page.evaluate("""() => Object.assign(args,{src:'',request_id:7,park_decoded:false})""")
+            page.wait_for_function('!document.querySelector("img")')
+
+            page.evaluate("""() => Object.assign(args,{src:'/media/oversize/0/view.png?catalog=local',
+                request_id:8,use_preload:false})""")
+            page.wait_for_function('events.length === 4')
+            page.evaluate("""() => Object.assign(args,{src:'',request_id:9,park_decoded:true})""")
+            page.wait_for_function('!document.querySelector("img")')
         finally:
             context.close()
 
