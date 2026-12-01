@@ -114,3 +114,53 @@ def test_reparse_adjacent_folder_does_not_hide_zip(tmp_path, monkeypatch):
         return stat
     monkeypatch.setattr(Path, 'lstat', lstat)
     assert author_storage_target(tmp_path, '42', archive) == archive
+
+
+@pytest.mark.asyncio
+async def test_backup_history_does_not_scan_media_outside_the_latest_sixty(tmp_path, monkeypatch):
+    import os
+    from PIL import Image
+    from pixivvault_nicegui.legacy.database import Database
+    from pixivvault_nicegui.services import ApplicationServices
+
+    legacy = tmp_path / 'legacy'
+    legacy.mkdir()
+    db_path = legacy / 'fixture.sqlite'
+    database = Database(db_path, sandbox_root=legacy)
+    image_root = legacy / 'images'
+    image_root.mkdir()
+    with database.conn as db:
+        db.executemany('INSERT INTO works(work_id, title, user_id, page_count, content_type, last_backup) '
+                       'VALUES (?, ?, ?, 1, ?, ?)', [
+                           (str(10000 + index), 'Fixture', str(index), 'illust', '2026-11-20')
+                           for index in range(100, 161)])
+    database.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    database.conn.execute('PRAGMA journal_mode=DELETE')
+    database.conn.close()
+    for author_id in (100, 160):
+        folder = image_root / f'Author({author_id})'
+        folder.mkdir()
+        Image.new('RGB', (4, 4)).save(folder / f'Fixture({10000 + author_id}).png')
+    copies = tmp_path / 'legacy-snapshots'
+    copies.mkdir()
+    services = ApplicationServices(0, library_readonly_db=db_path,
+                                   library_image_root=image_root, legacy_copy_root=copies)
+    scandir = os.scandir
+    scanned = []
+
+    def record(path):
+        scanned.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, 'scandir', record)
+    try:
+        rows, missing, images = await services.recent_legacy_backup_authors()
+        try:
+            assert [(row.author_id, row.work_id) for row in rows] == [('160', '10160')]
+            assert missing == 59
+            assert image_root / 'Author(160)' in scanned
+            assert image_root / 'Author(100)' not in scanned
+        finally:
+            images.close()
+    finally:
+        services.close()

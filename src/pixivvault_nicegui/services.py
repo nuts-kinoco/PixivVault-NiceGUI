@@ -1977,10 +1977,15 @@ class ApplicationServices:
         """
         if not self.legacy_backup_history_available:
             raise RuntimeError('legacy backup history unavailable')
+        from .legacy_backup_history import backup_history_snapshot, legacy_backup_authors
+
+        def read_history_snapshot():
+            return backup_history_snapshot(self._read_legacy_source('library_snapshot'))
+
         async with self._library_refresh_lock:
             if not self.legacy_backup_history_available:
                 raise RuntimeError('legacy backup history unavailable')
-            snapshot = await asyncio.to_thread(self._read_legacy_source, 'library_snapshot')
+            snapshot = await asyncio.to_thread(read_history_snapshot)
             from .local_media_adapter import ReadonlyLocalMediaCatalog
             catalog = ReadonlyLocalMediaCatalog(self.library_image_root, snapshot)
             try:
@@ -1990,7 +1995,6 @@ class ApplicationServices:
             except BaseException:
                 catalog.close()
                 raise
-        from .legacy_backup_history import legacy_backup_authors
         try:
             rows, missing = await asyncio.to_thread(
                 legacy_backup_authors, snapshot, images, self.library_image_root, catalog)

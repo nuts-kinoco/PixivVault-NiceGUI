@@ -75,6 +75,25 @@ def _display_name(snapshot: LibrarySnapshot, author_id: str, source: Path,
     return match.group(1) if match and match.group(1) else f"ユーザー({author_id})"
 
 
+def _recent_authors(snapshot: LibrarySnapshot):
+    return sorted(
+        (author for author in snapshot.authors if author.last_backup is not None),
+        key=lambda author: (author.last_backup or "", author.author_id),
+        reverse=True,
+    )[:60]
+
+
+def backup_history_snapshot(snapshot: LibrarySnapshot) -> LibrarySnapshot:
+    """Keep every work of each candidate author for exact media attribution."""
+    authors = _recent_authors(snapshot)
+    names = snapshot.author_names
+    return LibrarySnapshot(
+        tuple(work for author in authors for work in author.works),
+        author_names={author.author_id: names[author.author_id] for author in authors
+                      if author.author_id in names},
+    )
+
+
 def legacy_backup_authors(snapshot: LibrarySnapshot, images, image_root: Path,
                           catalog: ReadonlyLocalMediaCatalog):
     """Original H01: latest non-null backup per author, first 60 candidates.
@@ -87,11 +106,7 @@ def legacy_backup_authors(snapshot: LibrarySnapshot, images, image_root: Path,
         raise TypeError("expected library snapshot")
     if not isinstance(catalog, ReadonlyLocalMediaCatalog):
         raise TypeError("expected read-only local media catalog")
-    authors = sorted(
-        (author for author in snapshot.authors if author.last_backup is not None),
-        key=lambda author: (author.last_backup or "", author.author_id),
-        reverse=True,
-    )[:60]
+    authors = _recent_authors(snapshot)
     # The media catalog has already attributed each filename/ZIP member to an
     # exact work and page (or rejected it as ambiguous). Reuse that single
     # bounded read-only index instead of crawling all author directories twice.
