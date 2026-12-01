@@ -151,3 +151,21 @@
 証拠起点は `S:/Work/_tmp/PV/sup/quota1201/`。統合は `merge/RESULT.md`、`merge/full-verified-e5326e1a/{pytest.log,run.json,python-write-audit.json}`、`merge/smoke-e5326e1a/summary.json`、`merge/network-merged.json`、`merge/network-reconciliation.json`、`merge/diff-secrets-final.json`。枝別の並置と故障注入は同起点の `design/RESULT.md`、`safety/RESULT.md`、`parity/RESULT.md`。
 
 実機、独立レビュー、製品受入とフェーズ出口は未判定。公式45件の分母と上の候補別判定を維持する。監督が別系統で確認する変更は [レビュー範囲](REVIEW_SCOPE.md)。
+
+## 夜間統合第2段
+
+`night2-merge2-20261201` の基点 `8e0bffb3` に旧データ互換 `f8b96a0a`（統合 `5a99af43`）、作者ページ・保存済み閲覧 `9e58485c`（統合 `dc2784c0`）を順に取り込んだ。Git の競合は0件。製品・試験コード候補は `dc2784c0424ddcd7ebebcbc9fcce4def6c9f73a8`。参照した元 Flet は `3ac3aa0d47a64785251593bcb09bb2d5f6df374b`。
+
+| 項目 | 統合内容と証拠 |
+| --- | --- |
+| D9-DB / D9-SAVED | 選択した凍結DBから旧保存先を読み、明示指定を優先する。旧階層、大文字ZIP、一意に帰属できる切詰めタイトルを既存の読取経路で扱う。合成条件で読取り、再起動、旧DBと旧媒体の保持を確認。本人データの承認済み複製での照合が残る。 |
+| D9-SETTINGS / D9-COOKIES | 元の52設定キーの適用先と扱いは互換枝の証拠。旧ランキング・定期チェック、再試行値、作者ZIP既定を既存設定の優先とともに取り込んだ。Cookie は合成ファイルの読込みと既存の認証・アカウント分離・停止の回帰が根拠。実プロファイルでの照合は未判定。 |
+| D10 | 隔離のURI起動準備、拡張受信OFF、メモリ内登録・解除・復元、UID一覧の探索を確認。実 Windows 登録、ブラウザーからの起動と通常終了、配布先の設定判断が残る。 |
+| 作者ページと保存済み閲覧 | 既存の作者カードのメニューから保存棚へ到達。合成の保存済みZIPと読書位置、終了後の再開、上限内の先読み、保存済みへの切替後に公開取得の後続送信を止める境界を確認。公開側は偽クライアントを使用。 |
+| D6 戻りの速度 | 作者ページ枝と対照 `a93cd2fa` の同一媒体比較で単発の中央値は候補23.4 ms、対照19.2 ms（各13回）。連続戻りの最大は候補77.5 ms、対照72.2 ms（各8回）。単発は双方とも13/13回でクリック後にデコード。統合コードの同一合成ZIPを使った画面なしの80回測定では、候補のページ0同一性確認の中央値1.348 ms、キャッシュ済み配信経路は0.021 ms。表示の差を生んだ原因の特定には至らず、速度は未達。 |
+| D4 全体試験 | 548ファイルを重複のない3分割で実行。全体収集6,458件との照合で6,452合格、0失敗、0エラー、3スキップ、3選択外、警告15。選択外はDPAPI、スキップはWindowsのシンボリックリンク条件。3分割とも終了0、全体の経過1,614.65秒。 |
+| D7 通信・機密・プロセス | 現物の通信目録367箇所、指摘0。基点から差し替わった9箇所と追加2箇所の通信先・認証・停止を照合し、参照行3箇所を訂正。試験コード候補の基点差分とコミット本文の秘密検査は検出0。PythonのC:書込み監査拒否0、所有プロセス残存0。 |
+
+証拠起点は `S:/Work/_tmp/PV/sup/quota1201/`。枝別の条件・実測は `compat/RESULT.md` と `ios/RESULT.md`。第2段の証拠は `merge2/RESULT.md`、`merge2/verification.json`、`merge2/shards-run.json` と各分割の `pytest.log`、`merge2/network.json`、`merge2/network-reconciliation.json`、`merge2/secrets-diff.json`、`merge2/owned-processes.json`、`merge2/return-diagnostic.json`。
+
+独立レビュー、実機、製品受入、フェーズ出口は未判定。公式45件の分母と先行候補の証拠範囲を引き継ぐ。監督への引き継ぎは [レビュー範囲](REVIEW_SCOPE.md#第2段)。
