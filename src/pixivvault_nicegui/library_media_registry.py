@@ -106,10 +106,11 @@ class PinnedLibraryImages:
     def shelf_is_current(self):
         return not self.closed and self.registry.shelf_is_current(self.token)
 
-    def warm_shelf_page(self, work_id, page_no, current):
+    def warm_shelf_page(self, work_id, page_no, current, *, cached_only=False):
         if self.closed:
             return False
-        return bool(self.registry.shelf_saved_image(self.token, work_id, page_no, warm=current))
+        return bool(self.registry.shelf_saved_image(self.token, work_id, page_no, warm=current,
+                                                    cached_only=cached_only))
 
     def source_page_identity(self, work_id, page_no=0):
         if self.closed:
@@ -474,7 +475,7 @@ class LibraryImageRegistry:
         # snapshot. This path also runs while the image cache owns its lock.
         return not self._closed and token == self._current
 
-    def shelf_saved_image(self, token, work_id, page_no, *, warm=None):
+    def shelf_saved_image(self, token, work_id, page_no, *, warm=None, cached_only=False):
         """Use only this pin's local catalog; speculative reads cannot go online."""
         from .author_shelf import shelf_identity
         from .shared_image_cache import shelf_cache_warm
@@ -493,6 +494,8 @@ class LibraryImageRegistry:
                     return False
                 if source.peek(work_id, page_no, 'view', promote=False) is not None:
                     return warm()
+                if cached_only:
+                    return False
                 stats = cache.stats()
                 if stats['bytes'] >= stats['limit']:
                     return False

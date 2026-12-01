@@ -5,6 +5,76 @@ import pytest
 from pixivvault_nicegui.ui import verified_image
 
 
+@pytest.mark.parametrize('speculation_succeeds', [True, False])
+def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, speculation_succeeds):
+    sync = pytest.importorskip('playwright.sync_api').sync_playwright
+    vue = Path(nicegui.__file__).with_name('static') / 'vue.esm-browser.prod.js'
+    component = Path(verified_image.__file__).with_suffix('.js')
+    with sync() as runner:
+        if not Path(runner.chromium.executable_path).is_file():
+            pytest.skip('Local test Chromium missing')
+        browser = runner.chromium.launch(
+            headless=True, args=['--proxy-server=http://127.0.0.1:1', '--disable-background-networking'])
+        page = browser.new_page()
+        requests = []
+
+        def media(route):
+            url = route.request.url
+            if not url.startswith('http://127.0.0.1/media/'):
+                route.abort()
+                return
+            requests.append(url.removeprefix('http://127.0.0.1'))
+            route.fulfill(content_type='image/svg+xml', headers={'Cache-Control': 'no-store'},
+                          body='<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>')
+
+        page.route('**/*', media)
+        try:
+            page.set_content('<base href="http://127.0.0.1/"><div class="pv-viewer-overlay">'
+                             '<button class="pv-viewer-page-prev">Previous</button>'
+                             '<button class="pv-viewer-page-next">Next</button><div id="mount"></div></div>')
+            page.evaluate("""async source => {
+              const obj = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+              try { window.Vue = await import(obj); } finally { URL.revokeObjectURL(obj); }
+            }""", vue.read_text(encoding='utf8'))
+            page.add_script_tag(content=component.read_text(encoding='utf8').replace(
+                'export default {', 'window.PvImage = {', 1))
+            page.evaluate("""() => {
+              window.events = [];
+              window.args = Vue.reactive({src:'/media/101/1/view.png?catalog=local#request-1', request_id:1,
+                  preload_src:'/media/101/2/view.png?catalog=local&verified_view=1',
+                  alternate_preload_src:'/media/101/0/view.png?catalog=local&verified_view=1',
+                  alternate_preload_step:-1});
+              const decode = HTMLImageElement.prototype.decode;
+              HTMLImageElement.prototype.decode = function () {
+                const result = decode.call(this);
+                if (!this.src.includes('/0/view.png?catalog=local&verified_view=1')) return result;
+                window.speculativeNode = this;
+                return result.then(() => new Promise((resolve, reject) => {
+                  window.finishDecode = success => success ? resolve() : reject(new Error('retired'));
+                }));
+              };
+              Vue.createApp({render:() => Vue.h(window.PvImage, {...args,
+                  onLoad: e => events.push(e), onError: () => events.push('ERROR')})}).mount('#mount');
+            }""")
+            page.wait_for_function('events.length === 1')
+            page.get_by_role('button', name='Previous').hover()
+            page.wait_for_function('typeof finishDecode === "function"', timeout=2000)
+            assert page.locator('img').count() == 2
+            page.evaluate("""() => Object.assign(args,{src:'/media/101/0/view.png?catalog=local#request-2',
+                request_id:2,use_preload:true,preload_src:'',alternate_preload_src:''})""")
+            page.wait_for_function('document.querySelector("img[src*=verified_view]") === speculativeNode')
+            page.evaluate('success => finishDecode(success)', speculation_succeeds)
+            page.wait_for_function('events.length === 2')
+            assert page.evaluate('events[1]') == '/media/101/0/view.png?catalog=local#request-2'
+            assert page.evaluate('(speculativeNode === document.querySelector("img[data-pv-displayed=true]"))'
+                                 ) is speculation_succeeds
+            assert page.locator('img').count() == 1
+            assert requests.count('/media/101/0/view.png?catalog=local&verified_view=1') == 1
+            assert requests.count('/media/101/0/view.png?catalog=local') == int(not speculation_succeeds)
+        finally:
+            browser.close()
+
+
 def test_verified_frame_uses_existing_hidden_slot_when_shelf_closes(tmp_path):
     sync = pytest.importorskip('playwright.sync_api').sync_playwright
     vue = Path(nicegui.__file__).with_name('static') / 'vue.esm-browser.prod.js'

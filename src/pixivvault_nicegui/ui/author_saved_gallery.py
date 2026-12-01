@@ -90,7 +90,10 @@ class SavedAuthorGallery(GalleryView):
         state, pin = self.state, self.local_pin
         art = state.selected_artwork
         receipt = None
-        if (self._bound(state, pin) and art is not None and state.selected_page == 0
+        parked = self._parked_media_receipt
+        bound = self._bound(state, pin)
+        if (parked is not None and bound and art is not None and state.selected_page == 0
+                and parked[0] is state and parked[1] is pin and parked[2] == art.work_id
                 and self._quality == 'view'):
             page_identity = getattr(pin, 'shelf_source_page', None)
             try:
@@ -99,14 +102,11 @@ class SavedAuthorGallery(GalleryView):
                     receipt = (state, pin, art.work_id, descriptor)
             except (OSError, RuntimeError, ValueError):
                 pass  # Normal media display remains the fallback.
-        parked = self._parked_media_receipt
-        use_parked = (receipt is not None and parked is not None
-                      and receipt[0] is parked[0] and receipt[1] is parked[1]
-                      and receipt[2:] == parked[2:])
         self._parked_media_receipt = None
         self._request_media_receipt = receipt
-        use_previous = parked is None and self._page_step < 0
-        super().request_image(use_preload=use_preload or use_parked or use_previous)
+        use_parked = receipt is not None and receipt[3] == parked[3]
+        super().request_image(use_preload=bound and (use_preload or use_parked or
+                                                     (parked is None and self._page_step < 0)))
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)
@@ -148,9 +148,40 @@ class SavedAuthorGallery(GalleryView):
         self.close_viewer()
 
     def _prefetch_next_view_page(self, *, before_decode=False):
-        # The shelf primes the shared cache in _service_confirmed_pages before
-        # assigning the existing renderer slot.
-        pass
+        if not before_decode or self._quality != 'view' or not self.viewer.client.has_socket_connection:
+            return
+        state, pin = self.state, self.local_pin
+        if not self._bound(state, pin):
+            return
+        art = state.selected_artwork
+        work, page = art.work_id, state.selected_page
+        if self._decoded_identity == (work, page):
+            return  # The same-page quality transition already uses both visual frames.
+        preferred, alternate = self._renderer_neighbors(work, page, art.page_count)
+
+        def cached_source(target):
+            if target is None:
+                return ''
+            try:
+                if pin.warm_shelf_page(*target, lambda: self._bound(state, pin), cached_only=True):
+                    return self._shelf_preload_url(pin, *target)
+            except (OSError, ValueError, RuntimeError):
+                pass
+            return ''
+
+        source, alternate_source = cached_source(preferred), cached_source(alternate)
+        if source or alternate_source:
+            self.viewer_image.set_preload_source(source, alternate_source=alternate_source,
+                                                 alternate_step=-self._page_step if alternate else self._page_step)
+
+    def _renderer_neighbors(self, work, page, count):
+        ahead, behind = page + self._page_step, page - self._page_step
+        previous = (work, behind) if 0 <= behind < count else None
+        return ((work, ahead), previous) if 0 <= ahead < count else (previous, None)
+
+    @staticmethod
+    def _shelf_preload_url(pin, work, page):
+        return pin.url(work, page, 'view') + '&verified_view=1'
 
     def _bound(self, state, pin):
         return (self._viewer_active and self.state is state and self.local_pin is pin
@@ -221,6 +252,8 @@ class SavedAuthorGallery(GalleryView):
             receipt = self._request_media_receipt
             descriptor = receipt[3] if receipt is not None else pin.shelf_source_page(wid, page)
             if descriptor is not None:
+                if page == 0 and self._quality == 'view' and receipt is None:
+                    self._request_media_receipt = (state, pin, wid, descriptor)
                 position = ShelfReadingPosition(*descriptor)
                 if self.positions.get(wid) != position:
                     prefs = getattr(self.source, 'preferences', None)
@@ -234,13 +267,11 @@ class SavedAuthorGallery(GalleryView):
         page_counts = {a.work_id: a.page_count for a in state.visible_items}
         candidates = shelf_neighbors(wid, page, page_counts,
                                      self._viewer_work_ids())
-        adjacent = page + self._page_step
-        if adjacent not in range(page_counts[wid]):
-            adjacent = page - self._page_step
-        renderer_page = (wid, adjacent)
+        renderer_page, alternate_page = self._renderer_neighbors(wid, page, page_counts[wid])
+        alternate_step = -self._page_step if alternate_page else self._page_step
         if renderer_page in candidates:
             candidates = (renderer_page, *(item for item in candidates if item != renderer_page))
-        self._lookahead_pending = (state, pin, serial, renderer_page, candidates)
+        self._lookahead_pending = (state, pin, serial, renderer_page, alternate_page, alternate_step, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
 
@@ -248,7 +279,9 @@ class SavedAuthorGallery(GalleryView):
         try:
             while self._lookahead_pending is not None:
                 job, self._lookahead_pending = self._lookahead_pending, None
-                state, pin, serial, renderer_page, candidates = job
+                state, pin, serial, renderer_page, alternate_page, alternate_step, candidates = job
+                preload_source = self.viewer_image.props['preload_src']
+                alternate_source = self.viewer_image.props['alternate_preload_src']
 
                 def current():
                     return (self._bound(state, pin) and state.viewer_open
@@ -259,10 +292,15 @@ class SavedAuthorGallery(GalleryView):
                         break
                     try:
                         warmed = await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
-                        if (warmed and current() and (target, index) == renderer_page
+                        if (warmed and current() and (target, index) in (renderer_page, alternate_page)
                                 and self._quality == 'view' and self.viewer.client.has_socket_connection):
-                            self.viewer_image.set_preload_source(
-                                pin.url(target, index, 'view') + '&verified_view=1')
+                            source = self._shelf_preload_url(pin, target, index)
+                            if (target, index) == renderer_page:
+                                preload_source = source
+                            else:
+                                alternate_source = source
+                            self.viewer_image.set_preload_source(preload_source, alternate_source=alternate_source,
+                                                                 alternate_step=alternate_step)
                     except (OSError, ValueError, RuntimeError):
                         continue  # Speculative failure never interrupts the foreground.
         finally:
