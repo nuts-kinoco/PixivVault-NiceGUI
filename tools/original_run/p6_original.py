@@ -66,6 +66,11 @@ def main():
     PixivClient.download_thumbnail_to_memory = image_bytes
     PixivClient.download_thumbnail_as_data_uri = image_uri
     PixivClient.get_image_urls = lambda _self, wid, **_kwargs: pages.get(str(wid), [])
+    if os.environ.get('PV_P6_OFFLINE') == '1':
+        from tools.d6_primary import RankingFixture
+
+        ranking = RankingFixture(base.parent / 'library')
+        PixivClient.get_ranking = lambda _self, *args, **kwargs: ranking.get_ranking(*args, **kwargs)
     def report_denials():
         (base / 'network-count.json').write_text(json.dumps(network), encoding='utf-8')
 

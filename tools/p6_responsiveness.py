@@ -22,11 +22,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 ORIGINAL = Path('S:/Projects/PixivVault')
-ORIGINAL_PYTHON = Path('C:/Users/nat/miniconda3/envs/stenv/python.exe')
+ORIGINAL_PYTHON = Path.home() / 'miniconda3/envs/stenv/python.exe'
 ORIGINAL_PORT, NICE_PORT = 22630, 22640
 WORKS, AUTHORS, LEARNING, EXTRA_PAGES = 2000, 200, 60, 24
 CASES = ('learning', 'library_display', 'library_scroll', 'library_search', 'viewer_next')
 OFFLINE_CASES = ('learning', 'library_search', 'viewer_next', 'recommend', 'bookmarks')
+PRIMARY_CASES = ('startup', 'tab_download', 'tab_queue', 'tab_failed', 'tab_dedup',
+                 'tab_learning', 'tab_library', 'ranking', 'backup_history', 'view_history',
+                 'settings', 'viewer_open', 'viewer_burst')
 
 
 def color(number, page=0):
@@ -65,7 +68,8 @@ def isolated_environment(base):
     env = dict(os.environ, PYTHONUTF8='1', PYTHONDONTWRITEBYTECODE='1',
                PYTHONPATH=os.pathsep.join([str(ROOT), str(ROOT / 'src')]))
     for name, folder in {'TEMP': 'temp', 'TMP': 'temp', 'TMPDIR': 'temp', 'USERPROFILE': 'home',
-                         'HOME': 'home', 'APPDATA': 'roaming', 'LOCALAPPDATA': 'local'}.items():
+                         'HOME': 'home', 'APPDATA': 'roaming', 'LOCALAPPDATA': 'local',
+                         'NICEGUI_STORAGE_PATH': 'nicegui-storage'}.items():
         target = base / folder
         target.mkdir(exist_ok=True)
         env[name] = str(target)
@@ -119,14 +123,16 @@ def seed(base, offline=False):
     (base / 'learning.json').write_text(json.dumps(learning), encoding='utf-8')
     if offline:
         from tools.d6_offline import seed_caches
+        from tools.d6_primary import seed_history
         seed_caches(database, rows, authors, learning)
+        seed_history(database)
     database.conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     database.conn.execute('PRAGMA journal_mode=DELETE')
     database.conn.close()
     return db_path
 
 
-def serve_nice(base, offline=False):
+def serve_nice(base, offline=False, managed_fixture=False):
     from tools.check_library_calendar_slider_owned import deny_external_connections
     network = deny_external_connections()
     from nicegui import app, ui
@@ -138,6 +144,8 @@ def serve_nice(base, offline=False):
     if offline:
         from tools.d6_offline import install_recommendation_reader
         reader = install_recommendation_reader(base)
+        from tools.d6_primary import install_nice_fixture
+        install_nice_fixture(base, managed=managed_fixture)
 
     segments = {}
     if os.environ.get('PV_P6_SEGMENTS') == '1':
@@ -161,7 +169,8 @@ def serve_nice(base, offline=False):
             setattr(owner, name, timed)
         for owner, methods in ((LearningView, ('judge', '_start_save', 'refresh', 'request_image')),
                                (learning_service.LearningService, ('_record',)),
-                               (LibraryView, ('search', 'render_authors', '_make_author_card')),
+                               (LibraryView, ('reload', 'search', 'render_authors', '_make_author_card',
+                                              '_build_viewer_state')),
                                (LibraryState, ('set_query',)),
                                (ViewerController, ('_on_key', 'move_page', 'update_viewer', 'request_image', '_image_loaded')),
                                (ArtworkViewer, ('set_metadata',))):
@@ -188,6 +197,11 @@ def serve_nice(base, offline=False):
                  library_readonly_db=base / 'library' / 'fixture.sqlite',
                  library_image_root=base / 'library' / 'Images', preferences_root=base / 'preferences',
                  legacy_copy_root=base / 'legacy-snapshots')
+    if managed_fixture:
+        from tools.ui_smoke_browser import FakeClient
+
+        paths.pop('learning_sandbox')
+        paths.update(pixiv_download_root=base / 'managed', live_client=FakeClient())
     (base / 'legacy-snapshots').mkdir()
     (base / 'preferences').mkdir()
     prefs = PreferencesStore(base / 'preferences/preferences.sqlite3')
@@ -195,6 +209,10 @@ def serve_nice(base, offline=False):
         prefs.set_setting('local_tagger_path', str(base / 'no-model'))
     finally:
         prefs.close()
+    if managed_fixture:
+        from tools.d6_primary import install_bookmark_fixture
+
+        install_bookmark_fixture(base, paths['live_client'])
     register_pages(**paths)
 
     @app.get('/__p6_network')
@@ -215,6 +233,7 @@ def server(base, name, command, cwd, env, port):
     url = f'http://127.0.0.1:{port}/'
     with (base / f'{name}.log').open('wb') as log, socket.socket() as probe:
         probe.bind(('127.0.0.1', port))
+    started = time.perf_counter_ns()
     with (base / f'{name}.log').open('ab') as log, subprocess.Popen(
         command, cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT,
         creationflags=subprocess.CREATE_NO_WINDOW
@@ -228,6 +247,9 @@ def server(base, name, command, cwd, env, port):
                 try:
                     with urllib.request.urlopen(url, timeout=2) as response:
                         if response.status == 200:
+                            (base / f'{name}-server-startup.json').write_text(
+                                json.dumps({'process_to_http_ms': (time.perf_counter_ns() - started) / 1_000_000}),
+                                encoding='utf-8')
                             break
                 except OSError:
                     time.sleep(0.15)
@@ -488,6 +510,8 @@ def measure(page, base, name, repetitions, cases, offline=False):
     def library_search():
         tab('library').click()
         ready_library()
+        if not original and not field().is_visible():
+            page.get_by_test_id('toolbar-toggle-library').click()
         for index in range(repetitions):
             number = 150 + index
             label = f'Bench Author {number:03d}'
@@ -495,7 +519,7 @@ def measure(page, base, name, repetitions, cases, offline=False):
             search.wait_for()
             elapsed('library_search', lambda: search.fill(label), lambda: author(number).first.wait_for())
 
-    def viewer_next():
+    def viewer():
         # Start from the unfiltered author grid even after the search samples.
         page.reload(wait_until='load')
         if original:
@@ -515,15 +539,27 @@ def measure(page, base, name, repetitions, cases, offline=False):
         else:
             wanted.click()
             card = page.locator('[data-work-id="100000"][data-page-no="0"]').first
-        card.click()
+        if 'viewer_open' in cases:
+            for _ in range(repetitions):
+                elapsed('viewer_open', lambda: click(card), lambda: image_ready(100000))
+                page.keyboard.press('Escape')
+                card.wait_for(state='visible')
+                counter = page.get_by_text(f'1 / {EXTRA_PAGES + 1}' if original else
+                                           f'1/{EXTRA_PAGES + 1}', exact=True).first
+                counter.wait_for(state='hidden')
+        if not {'viewer_next', 'viewer_burst'}.intersection(cases):
+            return
+        click(card)
         image_ready(100000)
-        for index in range(1, repetitions + 1):
+        def armed():
             if not original:
                 # Pixel paint precedes the verified-image load event's return
                 # to the server; the viewer deliberately rejects keys until it
                 # has acknowledged that event. Wait outside the sample.
                 page.wait_for_function('''() => document.querySelector(
                     '[data-testid="library-viewer-image"]')?.getAttribute('aria-busy') === 'false' ''')
+        for index in range(1, repetitions + 1 if 'viewer_next' in cases else 1):
+            armed()
             expected = f'{index + 1} / {EXTRA_PAGES + 1}' if original else f'{index + 1}/{EXTRA_PAGES + 1}'
             def next_page():
                 start = time.perf_counter_ns()
@@ -534,13 +570,19 @@ def measure(page, base, name, repetitions, cases, offline=False):
                 milestones.setdefault('viewer_next', []).append({'page_label_ms': (title_time-start)/1_000_000,
                     'image_check_ms': (image_time-title_time)/1_000_000})
             elapsed('viewer_next', lambda: page.keyboard.press('ArrowRight'), next_page)
+        if 'viewer_burst' in cases:
+            from tools.d6_primary import measure_viewer_burst
+            measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, lambda: click(card))
 
     failures = {}
     if offline:
         from tools.d6_offline import measure_first_open
+        from tools.d6_primary import measure_primary
+        failures.update(measure_primary(page, base, original, repetitions, cases, elapsed))
         failures.update(measure_first_open(page, base, original, repetitions, cases, elapsed, color) or {})
-    for case, run in zip(CASES, (learning, library_display, library_scroll, library_search, viewer_next)):
-        if case in cases:
+    runs = list(zip(CASES, (learning, library_display, library_scroll, library_search, viewer)))
+    for case, run in runs:
+        if case in cases or (case == 'viewer_next' and {'viewer_open', 'viewer_burst'}.intersection(cases)):
             try:
                 run()
             except Exception as exc:
@@ -575,11 +617,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--serve-nice', action='store_true')
+    parser.add_argument('--managed-fixture', action='store_true')
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--only', choices=('original', 'nice'))
     parser.add_argument('--repetitions', type=int, default=20)
     parser.add_argument('--offline-cache', action='store_true')
-    parser.add_argument('--case', choices=tuple(dict.fromkeys(CASES + OFFLINE_CASES)), action='append')
+    parser.add_argument('--nice-first', action='store_true')
+    parser.add_argument('--case', choices=tuple(dict.fromkeys(CASES + OFFLINE_CASES + PRIMARY_CASES)), action='append')
     args = parser.parse_args()
     base = args.out.resolve()
     if base.drive.upper() != 'S:':
@@ -588,12 +632,12 @@ def main():
     if not minimum <= args.repetitions <= EXTRA_PAGES:
         parser.error(f'repetitions must be {minimum}–{EXTRA_PAGES}')
     if args.serve_nice:
-        serve_nice(base, args.offline_cache)
+        serve_nice(base, args.offline_cache, args.managed_fixture)
         return
     if args.offline_cache and Path('S:/Work/_tmp/PV/sup/D6_QUIET.flag').exists():
         parser.error('shared quiet flag is active')
     if not args.offline_cache and set(args.case or ()).difference(CASES):
-        parser.error('recommend and bookmarks require --offline-cache')
+        parser.error('the selected case requires --offline-cache')
     base.mkdir(parents=True)
     cases, failures = args.case or (OFFLINE_CASES if args.offline_cache else CASES), {}
     env = isolated_environment(base)
@@ -611,6 +655,7 @@ def main():
                  for table in ('works', 'following_users', 'discovery_swipe_history')}
     (base / 'fixture.json').write_text(json.dumps({'original_revision': revision,
         'nice_revision': git(ROOT, 'rev-parse', 'HEAD').decode().strip(), 'db_rows_initial': sizes,
+        'order': ['nice', 'original'] if args.nice_first else ['original', 'nice'],
         'library_images': WORKS + EXTRA_PAGES, 'learning_candidates': LEARNING, 'learning_images': LEARNING},
         indent=2), encoding='utf-8')
     if args.only != 'nice':
@@ -621,22 +666,31 @@ def main():
         copies = [db_path] if args.only == 'nice' else [db_path, original / 'fixture.sqlite']
         fixture = verify_copies(base, copies, [base / 'library' / 'Images'])
         (base / 'offline-fixture.json').write_text(json.dumps(fixture, indent=2), encoding='utf-8')
-    if args.only != 'nice':
+    def run_original():
         flet_env = dict(env, PIXIVVAULT_DB_PATH=str(original / 'fixture.sqlite'), PV_WEB_PORT=str(ORIGINAL_PORT),
                         PV_LOCK_PORT=str(ORIGINAL_PORT + 1), PV_SERVER_PORT=str(ORIGINAL_PORT + 2),
-                        PV_NO_BROWSER_COOKIES='1', PV_NO_TRAY='1', FLET_SERVER_IP='127.0.0.1')
+                        PV_NO_BROWSER_COOKIES='1', PV_NO_TRAY='1', FLET_SERVER_IP='127.0.0.1',
+                        PV_P6_OFFLINE='1' if args.offline_cache else '0')
         with server(base, 'original', [str(ORIGINAL_PYTHON), '-B', str(ROOT / 'tools/original_run/p6_original.py')],
                     original, flet_env, ORIGINAL_PORT) as url:
             failures['original'] = browser_run(base, url, 'original', env, args.probe, args.repetitions, cases,
                                                args.offline_cache, owned)
-    if args.only != 'original':
+    def run_nice():
         command = [sys.executable, '-B', __file__, '--out', str(base), '--serve-nice']
         if args.offline_cache:
             command.append('--offline-cache')
+        if args.managed_fixture:
+            command.append('--managed-fixture')
         with server(base, 'nice', command,
                     ROOT, env, NICE_PORT) as url:
             failures['nice'] = browser_run(base, url, 'nice', env, args.probe, args.repetitions, cases,
                                            args.offline_cache, owned)
+    if args.only != 'original' and args.nice_first:
+        run_nice()
+    if args.only != 'nice':
+        run_original()
+    if args.only != 'original' and not args.nice_first:
+        run_nice()
     if owned is not None:
         result = owned.result(base, [ORIGINAL_PORT, ORIGINAL_PORT + 1, ORIGINAL_PORT + 2, NICE_PORT])
         (base / 'cleanup-processes.json').write_text(json.dumps(result, indent=2), encoding='utf-8')

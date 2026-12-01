@@ -112,12 +112,11 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
     failures = {}
     targets = {
         'recommend': ('Bench Learn 800059', color(800059), 'おすすめ', 'tab-recommend'),
-        'bookmarks': ('Bench Work 100000', color(100000), 'マイブックマーク',
-                      'library-subview-bookmarks'),
+        'bookmarks': ('Bench Work 100000', color(100000), 'マイブックマーク', 'tab-bookmarks'),
     }
     for _ in range(repetitions):
         trial = context.new_page()
-        trial.set_default_timeout(6000)
+        trial.set_default_timeout(9000)
         try:
             trial.goto(url, timeout=12000)
             if original:
@@ -128,10 +127,9 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                 if operation not in cases or operation in failures:
                     continue
                 try:
-                    if operation == 'bookmarks':
-                        tab = (trial.get_by_role('button', name='ライブラリ', exact=True).first
-                               if original else trial.get_by_test_id('tab-library'))
-                        tab.click()
+                    if original and operation == 'bookmarks':
+                        trial.get_by_role('button', name='ライブラリ', exact=True).first.click()
+                        trial.locator('flt-semantics[aria-label^="Bench Author 000"]').first.wait_for()
                     button = (trial.get_by_role('button', name=label, exact=True).first
                               if original else trial.get_by_test_id(testid))
                     button.wait_for()
@@ -156,7 +154,7 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
 
                     elapsed(operation, button.click, ready, active_page=trial)
                 except Exception as exc:
-                    failures[operation] = f'{type(exc).__name__}: {str(exc).splitlines()[0]}'
+                    failures[operation] = f'{type(exc).__name__}: {exc}'
                     trial.screenshot(path=base /
                                      f'{"original" if original else "nice"}-{operation}-failed.png')
                     dump = trial.evaluate("""() => [...document.querySelectorAll('flt-semantics')]
