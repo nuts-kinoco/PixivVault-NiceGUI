@@ -96,3 +96,39 @@ def test_shelf_reopen_checks_pin_and_frozen_local_page_identity(monkeypatch, cas
     gallery.request_image(use_preload=case == 'next_existing')
     assert calls == [expected]
     assert gallery._parked_media_receipt is None
+
+
+@pytest.mark.asyncio
+async def test_shelf_closing_already_marked_work_does_not_rebuild_cards(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+    from test_author_shelf_rollout_20261201 import _fixture_shelf
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    client = Client(ui.page('/_author_shelf_close_existing'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            shelf.open('101', 0)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            if shelf._lookahead is not None:
+                await shelf._lookahead
+            shelf.close_viewer()
+            assert shelf.cards['101'].data['actions'][0]['key'] == 'shelf-resume'
+            shelf.open('101', 1)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            if shelf._lookahead is not None:
+                await shelf._lookahead
+            rebuilds = []
+            monkeypatch.setattr(shelf, 'render_gallery', lambda: rebuilds.append(True))
+            shelf.close_viewer()
+            assert rebuilds == []
+            hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()

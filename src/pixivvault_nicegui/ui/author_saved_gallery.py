@@ -16,6 +16,7 @@ class SavedAuthorGallery(GalleryView):
         self.local_pin = None
         self.status = status
         self.positions = {}
+        self._resume_markers_dirty = False
         self._resume_epoch = 0
         self._lookahead = None
         self._lookahead_pending = None
@@ -54,12 +55,14 @@ class SavedAuthorGallery(GalleryView):
         self.root.set_visibility(False)
         self.author_id = None
         self.positions = {}
+        self._resume_markers_dirty = False
         if self.local_pin is not None:
             pin, self.local_pin = self.local_pin, None
             pin.close()
 
     def close_viewer(self, *, restore_focus=True):
         self._resume_epoch += 1
+        self._lookahead_pending = None
         previous = self._parked_media_receipt
         self._parked_media_receipt = None
         receipt = self._request_media_receipt
@@ -78,7 +81,8 @@ class SavedAuthorGallery(GalleryView):
             super().close_viewer(restore_focus=restore_focus)
             if previous is not None:
                 self.viewer_image.set_source('')
-        if self.local_pin is not None and self._viewer_active:
+        if self._resume_markers_dirty and self.local_pin is not None and self._viewer_active:
+            self._resume_markers_dirty = False
             self.render_gallery()
 
     def request_image(self, *, use_preload=False):
@@ -207,10 +211,25 @@ class SavedAuthorGallery(GalleryView):
         if identity is None:
             return
         wid, page = identity
-        author_id = self.author_id
+        # A confirmed reading position belongs to the displayed page, even
+        # if the viewer closes before the speculative worker gets to run.
+        try:
+            receipt = self._request_media_receipt
+            descriptor = receipt[3] if receipt is not None else pin.shelf_source_page(wid, page)
+            if descriptor is not None:
+                position = ShelfReadingPosition(*descriptor)
+                if self.positions.get(wid) != position:
+                    prefs = getattr(self.source, 'preferences', None)
+                    write = getattr(prefs, 'save_author_reading_position', None)
+                    if callable(write):
+                        write(self.author_id, wid, position)
+                    self._resume_markers_dirty |= wid not in self.positions
+                    self.positions[wid] = position
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
+            self.status('このページの読書位置を保存できませんでした。')
         candidates = shelf_neighbors(wid, page, {a.work_id: a.page_count for a in state.visible_items},
                                      self._viewer_work_ids())
-        self._lookahead_pending = (state, pin, serial, author_id, wid, page, candidates)
+        self._lookahead_pending = (state, pin, serial, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
 
@@ -218,30 +237,11 @@ class SavedAuthorGallery(GalleryView):
         try:
             while self._lookahead_pending is not None:
                 job, self._lookahead_pending = self._lookahead_pending, None
-                state, pin, serial, author_id, wid, page, candidates = job
+                state, pin, serial, candidates = job
 
                 def current():
                     return self._bound(state, pin) and serial == self._request_serial
 
-                def record():
-                    if not current():
-                        return None
-                    descriptor = pin.shelf_source_page(wid, page)
-                    if descriptor is None or not current():
-                        return None
-                    position = ShelfReadingPosition(*descriptor)
-                    prefs = getattr(self.source, 'preferences', None)
-                    write = getattr(prefs, 'save_author_reading_position', None)
-                    if callable(write):
-                        write(author_id, wid, position)
-                    return position
-
-                try:
-                    position = await asyncio.to_thread(record)
-                except (OSError, ValueError, RuntimeError, sqlite3.Error):
-                    position = None
-                if position is not None and self._bound(state, pin):
-                    self.positions[wid] = position
                 for target, index in candidates:
                     if not current():
                         break

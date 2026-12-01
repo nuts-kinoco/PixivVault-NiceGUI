@@ -93,6 +93,41 @@ import pytest
 
 
 @pytest.mark.asyncio
+async def test_confirmed_zip_page_is_saved_when_the_shelf_closes_immediately(tmp_path):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    client = Client(ui.page('/_author_shelf_immediate_close'))
+    try:
+        with client:
+            hub = AuthorBrowseView(svc, None)
+            hub.show_saved('92', 'Archive')
+            shelf = hub.saved_gallery
+            shelf.open('101', 1)
+            assert catalog.get('101', 1).data
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            hub.hide()
+            if shelf._lookahead is not None:
+                await shelf._lookahead
+            assert shelf.local_pin is None
+            assert catalog.peek('101', 0, 'view') is None
+            pref_path = svc.preferences.path
+            svc.preferences.close()
+            svc.preferences = PreferencesStore(pref_path)
+            hub.show_saved('92', 'Archive')
+            await shelf.resume('101', shelf.state, shelf.local_pin)
+            assert shelf.state.selected_page == 1
+            hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()
+
+
+@pytest.mark.asyncio
 async def test_author_overlay_reopens_offline_zip_at_recorded_page(tmp_path):
     from types import SimpleNamespace
     from nicegui import Client, ui
