@@ -61,6 +61,45 @@ def test_zip_and_work_folder_page_zero_mapping(tmp_path):
     catalog.close()
 
 
+@pytest.mark.parametrize('kind', ['nested-folders', 'uppercase-zip'])
+def test_finds_legacy_author_stores_under_archive_containers(tmp_path, kind):
+    root = tmp_path / 'Year 2025' / 'Archive'
+    if kind == 'nested-folders':
+        work = root / 'Author(12)' / 'Work(101)'
+        work.mkdir(parents=True)
+        (work / '101_p0.png').write_bytes(png('red'))
+    else:
+        root.mkdir(parents=True)
+        with ZipFile(root / 'Author(12).ZIP', 'w') as archive:
+            archive.writestr('Work(101)/101_p0.png', png('red'))
+    catalog = ReadonlyLocalMediaCatalog(tmp_path, snapshot(pages=1))
+    try:
+        with Image.open(BytesIO(catalog.get('101', 0).data)) as decoded:
+            assert decoded.getpixel((0, 0)) == (255, 0, 0)
+    finally:
+        catalog.close()
+
+
+@pytest.mark.parametrize('shared_prefix', [False, True])
+def test_legacy_truncated_filename_requires_unique_title(tmp_path, shared_prefix):
+    author = tmp_path / 'Author(12)'
+    author.mkdir()
+    prefix = 'A long shared prefix'
+    (author / (prefix + '.png')).write_bytes(png('red'))
+    works = list(snapshot(pages=1, title=prefix + ' followed by text').works)
+    if shared_prefix:
+        works.append(LibraryWork(Artwork('102', prefix + ' and another text', 'Author'), '12'))
+    catalog = ReadonlyLocalMediaCatalog(tmp_path, LibrarySnapshot(tuple(works)))
+    try:
+        if shared_prefix:
+            with pytest.raises(MediaMissing):
+                catalog.get('101', 0)
+        else:
+            assert catalog.get('101', 0).data
+    finally:
+        catalog.close()
+
+
 def test_duplicate_stores_do_not_silently_select_one(tmp_path):
     (tmp_path / "作家(12)").mkdir()
     (tmp_path / "作家(12)" / "絵(101)_1.png").write_bytes(png("red"))
