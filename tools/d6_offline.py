@@ -148,6 +148,20 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                     if card.is_visible():
                         raise RuntimeError('candidate card already visible before click')
 
+                    if operation == 'bookmarks':
+                        # Flutter's accessibility overlay can receive a browser
+                        # automation click while its canvas is in the background.
+                        # Both versions receive the pointer at the verified center.
+                        trial.bring_to_front()
+                        bounds = button.bounding_box()
+                        if bounds is None:
+                            raise RuntimeError('bookmark opener has no pointer target')
+                        center = (bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
+                        def click_opener():
+                            trial.mouse.click(*center)
+                    else:
+                        click_opener = button.click
+
                     def ready():
                         card.wait_for()
                         for _ in range(35):
@@ -158,7 +172,7 @@ def measure_first_open(page, base, original, repetitions, cases, elapsed, color)
                                     return
                         raise RuntimeError('expected cache thumbnail did not paint')
 
-                    elapsed(operation, button.click, ready, active_page=trial)
+                    elapsed(operation, click_opener, ready, active_page=trial)
                 except Exception as exc:
                     failures[operation] = f'{type(exc).__name__}: {exc}'
                     trial.screenshot(path=base /

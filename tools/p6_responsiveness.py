@@ -602,9 +602,18 @@ def measure(page, base, name, repetitions, cases, offline=False):
             elapsed('viewer_next', lambda: page.keyboard.press('ArrowRight'), next_page)
         if 'viewer_burst' in cases:
             from tools.d6_primary import measure_viewer_burst
+
+            def reopen_first():
+                # Start every burst from a verified first page. A missed key
+                # in the previous sample must not prevent the next setup.
+                page.keyboard.press('Escape')
+                page.get_by_text(re.compile(r'^\d+\s*/\s*25$')).filter(visible=True).first.wait_for(state='hidden')
+                card.click()
+                ready_first()
+
             try:
                 measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed,
-                                     ready_first)
+                                     reopen_first)
             except Exception as exc:
                 failures['viewer_burst'] = f'{type(exc).__name__}: {exc}'
 

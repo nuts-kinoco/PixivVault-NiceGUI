@@ -145,13 +145,25 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
 
     def ready(trial, operation):
         _, caption, port_id = SCREENS[operation]
+        if operation in {'tab_dedup', 'tab_personal', 'settings'}:
+            # Observe the next actual visible frame on both applications. Long
+            # locator polling backoffs can dominate these short screen switches.
+            if operation == 'tab_dedup':
+                caption = 'スキャンして更新'
+            selector = 'flt-semantics' if original else f'[data-testid="{port_id}"]'
+            trial.wait_for_function('''([selector, caption]) => {
+                const matches = node => node.textContent.trim() === caption ||
+                    node.getAttribute('aria-label') === caption;
+                return [...document.querySelectorAll(selector)].some(node =>
+                    (!caption || matches(node)) && node.getBoundingClientRect().height > 0 &&
+                    node.checkVisibility({visibilityProperty: true}));
+            }''', arg=[selector, caption if original else None], timeout=6000)
+            return
         if original:
             if operation in {'tab_library', 'backup_history', 'ranking'}:
                 locator = trial.locator(f'flt-semantics[aria-label*="{caption}"]')
                 locator = locator.or_(trial.locator('flt-semantics').get_by_text(caption, exact=False).last)
             else:
-                if operation == 'tab_dedup':
-                    caption = 'スキャンして更新'
                 locator = trial.get_by_text(caption, exact=False)
         elif port_id:
             locator = trial.get_by_test_id(port_id)
@@ -201,6 +213,8 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                         else:
                             trial.get_by_test_id('view-history-close' if operation == 'view_history'
                                                  else 'preferences-close-top').click()
+                            dialog_id = 'view-history-dialog' if operation == 'view_history' else 'preferences-dialog'
+                            trial.get_by_test_id(dialog_id).wait_for(state='hidden')
                 except Exception as exc:
                     record_failure(operation, trial, exc)
         finally:
@@ -209,7 +223,7 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
     return failures
 
 
-def measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, ready_first):
+def measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready, armed, reopen_first):
     """Count how many of three rapid physical arrow presses reach the screen."""
     name = 'original' if original else 'nice'
     counter = page.get_by_text(re.compile(r'^\d+\s*/\s*25$')).filter(visible=True).first
@@ -217,13 +231,7 @@ def measure_viewer_burst(page, base, original, repetitions, elapsed, image_ready
     key_times = []
     try:
         for _ in range(repetitions):
-            current = int(counter.inner_text().split('/')[0])
-            for previous in range(current - 1, 0, -1):
-                armed()
-                page.keyboard.press('ArrowLeft')
-                page.get_by_text(re.compile(rf'^{previous}\s*/\s*25$')).filter(visible=True).first.wait_for()
-                image_ready(100000, previous - 1)
-            ready_first()
+            reopen_first()
             armed()
 
             def send_keys():
