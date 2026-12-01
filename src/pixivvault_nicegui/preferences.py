@@ -245,6 +245,46 @@ class PreferencesStore:
             expected_revision = self.snapshot().revision
         return self.update({key:value},expected_revision=expected_revision)
 
+    def author_reading_position(self, author_id, work_id):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        key = shelf_position_key(author_id, work_id)
+        with self._lock:
+            if self._closed:
+                return None
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                      "AND name='author_reading_positions'").fetchone():
+                return None
+            row = self._conn.execute('SELECT source_page, identity FROM author_reading_positions '
+                                     'WHERE work_key=?', (key,)).fetchone()
+        return None if row is None else ShelfReadingPosition(*row)
+
+    def author_reading_positions(self, author_id):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        prefix = shelf_position_key(author_id, '0').split('/')[0] + '/'
+        with self._lock:
+            if self._closed:
+                return {}
+            if not self._conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                      "AND name='author_reading_positions'").fetchone():
+                return {}
+            rows = self._conn.execute('SELECT work_key, source_page, identity FROM author_reading_positions '
+                                      'WHERE work_key >= ? AND work_key < ?', (prefix, prefix[:-1] + '0')).fetchall()
+        return {key[len(prefix):]: ShelfReadingPosition(page, token) for key, page, token in rows}
+
+    def save_author_reading_position(self, author_id, work_id, position):
+        from .author_shelf import ShelfReadingPosition, shelf_position_key
+        if not isinstance(position, ShelfReadingPosition):
+            raise ValueError('invalid shelf position')
+        key = shelf_position_key(author_id, work_id)
+        with self._lock:
+            if self._closed:
+                return
+            self._conn.execute('CREATE TABLE IF NOT EXISTS author_reading_positions '
+                               '(work_key TEXT PRIMARY KEY, source_page INTEGER NOT NULL, identity TEXT NOT NULL)')
+            self._conn.execute('INSERT INTO author_reading_positions VALUES (?,?,?) ON CONFLICT(work_key) '
+                               'DO UPDATE SET source_page=excluded.source_page, identity=excluded.identity',
+                               (key, position.source_page, position.identity))
+
     def close(self):
         with self._lock:
             if not self._closed:

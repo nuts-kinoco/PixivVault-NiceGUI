@@ -236,6 +236,8 @@ class LibraryView(ViewerController):
                         "flat dense no-caps data-testid=library-back")
                     self.detail_title = ui.label().classes("pv-library-detail-title").props(
                         'role=heading aria-level=3 tabindex=-1 data-pv-focus-heading data-testid=library-detail-heading')
+                    ui.button('作者ページ（保存済み／公開作品）', on_click=self.open_author_hub).classes(
+                        'pv-hit28').props('flat dense no-caps data-testid=library-author-hub')
                     self.zip_export_button = ui.button('旧形式ZIPを書き出す', color=None).classes('pv-hit28').props(
                         'flat dense no-caps data-testid=library-legacy-zip-export')
                     self.zip_export_button.on('click', self._zip_export_event,
@@ -1713,6 +1715,8 @@ class LibraryView(ViewerController):
         author_id = self.state.selected_author_id
         if not self.state.close_author():
             return
+        if self._author_browser is not None:
+            self._author_browser.hide()
         self.close_viewer(restore_focus=False)
         self._clear_pages()
         self._sync_panels()
@@ -1730,6 +1734,17 @@ class LibraryView(ViewerController):
                             excluded: document.getElementById('{self.pages_panel.html_id}')}});
                 }});
             }})()""")
+
+    async def open_author_hub(self):
+        from dataclasses import replace
+        if (not self.active or self.closed or self.subview != 'downloaded'
+                or self.state.selected_author_id is None):
+            return
+        author = next((item for item in self.state.visible_authors
+                       if item.author_id == self.state.selected_author_id), None)
+        if author is not None:
+            art = replace(author.representative.artwork, author_id=author.author_id)
+            await self._open_author_art(art, saved_first=True)
 
     def open_page(self, work_id: str, page_no: int, generation: int | None = None,
                   session: object | None = None) -> None:

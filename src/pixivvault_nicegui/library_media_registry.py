@@ -90,6 +90,27 @@ class PinnedLibraryImages:
             raise RuntimeError('image snapshot closed')
         return self.registry.visible_saved_page(self.token, work_id, source_page)
 
+    def shelf_source_page(self, work_id, page_no):
+        if self.closed:
+            return None
+        return self.registry.shelf_saved_image(self.token, work_id, page_no)
+
+    def shelf_visible_page(self, work_id, source_page):
+        if self.closed:
+            return None
+        return self.registry.shelf_visible_page(self.token, work_id, source_page)
+
+    def shelf_can_open(self, work_id):
+        return not self.closed and self.registry.shelf_can_open(self.token, work_id)
+
+    def shelf_is_current(self):
+        return not self.closed and self.registry.shelf_is_current(self.token)
+
+    def warm_shelf_page(self, work_id, page_no, current):
+        if self.closed:
+            return False
+        return bool(self.registry.shelf_saved_image(self.token, work_id, page_no, warm=current))
+
     def source_page_identity(self, work_id, page_no=0):
         if self.closed:
             raise RuntimeError('image snapshot closed')
@@ -422,6 +443,65 @@ class LibraryImageRegistry:
             if pages is None:
                 return source_page
             return pages.index(source_page) if source_page in pages else None
+
+    def _shelf_catalog(self, version, work_id):
+        source = version.local
+        work = getattr(source, 'works', {}).get(work_id)
+        if (work is None or getattr(work, 'work_type', None) in {'ugoira', 'novel'}
+                or self._provider(version, work_id, 'view') is not source):
+            raise ValueError('no saved still-image work')
+        pages = getattr(source, 'source_pages', {}).get(work_id, range(work.page_count))
+        return source, pages
+
+    def shelf_visible_page(self, token, work_id, source_page):
+        with self._lock:
+            try:
+                _, pages = self._shelf_catalog(self._version(token), work_id)
+                return pages.index(source_page)
+            except (ValueError, RuntimeError):
+                return None
+
+    def shelf_can_open(self, token, work_id):
+        with self._lock:
+            try:
+                _, pages = self._shelf_catalog(self._version(token), work_id)
+                return bool(pages)
+            except (ValueError, RuntimeError):
+                return False
+
+    def shelf_is_current(self, token):
+        # Identity is atomically replaced when the local registry publishes a
+        # snapshot. This path also runs while the image cache owns its lock.
+        return not self._closed and token == self._current
+
+    def shelf_saved_image(self, token, work_id, page_no, *, warm=None):
+        """Use only this pin's local catalog; speculative reads cannot go online."""
+        from .author_shelf import shelf_identity
+        from .shared_image_cache import shelf_cache_warm
+        with self._lock:
+            if not self.shelf_is_current(token):
+                return None
+            version = self._version(token)
+            source, pages = self._shelf_catalog(version, work_id)
+            if type(page_no) is not int or not 0 <= page_no < len(pages):
+                raise ValueError('no saved page')
+            version.refs += 1
+        try:
+            if warm is not None:
+                cache = self.shared_cache
+                if cache is None or not warm():
+                    return False
+                stats = cache.stats()
+                if stats['bytes'] >= stats['limit']:
+                    return False
+                with shelf_cache_warm(warm):
+                    source.get(work_id, page_no, 'view')
+                return warm() and source.peek(work_id, page_no, 'view') is not None
+            identity = shelf_identity(
+                type(source).__name__, source.image_token(work_id, page_no, 'view'))
+            return (pages[page_no], identity) if identity is not None else None
+        finally:
+            self.release(token)
 
     def source_page_identity_versioned(self, token, work_id, page_no=0):
         with self._lock:

@@ -1,5 +1,21 @@
 """Aggregate LRU for all media snapshots and opt-in owned thumbnail disk storage."""
 from __future__ import annotations
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_shelf_warm_guard = ContextVar('shelf_warm_guard', default=None)
+
+
+@contextmanager
+def shelf_cache_warm(current):
+    """Background shelf reads may use spare memory, never evict a viewed image."""
+    token = _shelf_warm_guard.set(current)
+    try:
+        yield
+    finally:
+        _shelf_warm_guard.reset(token)
 from collections import OrderedDict
 from pathlib import Path
 from threading import RLock
@@ -364,6 +380,20 @@ class ImageCacheNamespace:
             if self.closed or self.owner._closed or (generation is not None and generation is not self.owner._generation):
                 return
             full=(self.identity,key)
+            warm = _shelf_warm_guard.get()
+            if warm is not None:
+                if (not warm() or full in self.owner._entries
+                        or self.owner._bytes + len(blob.data) > self.owner.max_bytes):
+                    return
+                # Foreground uses normal LRU policy. This speculative entry is
+                # the first eviction candidate and never writes to disk.
+                self.owner._entries[full] = blob
+                self.owner._entries.move_to_end(full, last=False)
+                self.owner._bytes += len(blob.data)
+                if shared_key is not None and shared_key not in self.owner._shared_index:
+                    self.owner._shared_index[shared_key] = full
+                    self.owner._key_shared[full] = shared_key
+                return
             self._aliases.pop(key, None)
             self.owner._drop_entry(full)
             if shared_key is not None:
