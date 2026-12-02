@@ -1426,6 +1426,10 @@ def test_local_library_search_responds_after_typing(zoom_page):
     field.fill('no synthetic author matches this')
     page.wait_for_function('Number.isFinite(window.localSearchElapsed)')
     assert page.evaluate('window.localSearchElapsed') < 190
+    field.fill('synthetic author')
+    page.wait_for_function("!document.querySelector('[data-testid=library-author-count]').textContent.trim().startsWith('0 /')")
+    field.press_sequentially(' impossible', delay=80)
+    page.wait_for_function("document.querySelector('[data-testid=library-author-count]').textContent.trim().startsWith('0 /')")
 
 
 def test_settings_mounts_collapsed_export_controls_on_demand(zoom_page):
