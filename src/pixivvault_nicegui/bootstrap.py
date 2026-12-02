@@ -846,6 +846,8 @@ def register_pages(learning_sandbox: Path | None = None,
         add_startup(services.start_discovery_initial_load)
         app.on_shutdown(close_services)
         from .ui.tailwind_candidates import register_tailwind_asset
+        from .ui.element_update_handlers import reuse_update_signatures
+        reuse_update_signatures()
         register_tailwind_asset(app)
         ui.page("/")(activation.build_page if activation is not None else build_demo_page)
 
