@@ -102,6 +102,7 @@ class LearningService:
         self._close_future: Future | None = None
         self._db: Database | None = None
         self._sessions: dict[str, _Session] = {}
+        self.reset_revision = 0
 
     def _submit(self, function, *args) -> Future:
         with self._lifecycle_lock:
@@ -449,6 +450,7 @@ class LearningService:
 
     def _reset(self, *, expected_count=None):
         result = self._database().reset_discovery_learning(keep_seed=True, expected_count=expected_count)
+        self.reset_revision += 1
         self._shadow_judgment('reset')
         # 判定行が消えたあとも残る取り消し状態（Undoスタック・振り返りの取消済み台帳）は
         # 消えた履歴を指すので、全セッション分を破棄する。

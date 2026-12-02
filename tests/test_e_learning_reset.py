@@ -1,6 +1,7 @@
 """E-A: 元(Flet版 gui.py:2183,2264-2297)の「学習状況のリセット」の復元。"""
 import asyncio
 import sqlite3
+from types import SimpleNamespace
 import pytest
 from pixivvault_nicegui.fixtures import generate_demo_artworks
 from pixivvault_nicegui.learning import Judgment
@@ -243,6 +244,73 @@ async def test_reset_conflict_reloads_learning_after_another_reset(tmp_path, mon
             assert reset.judged == 0
             assert '変更' in reset.notice.text
             assert 'demo-0001' in {item.work_id for item in view.state.artworks}
+            reset.close()
+            view.close()
+    finally:
+        services.close()
+        client.delete()
+
+
+async def test_reset_conflict_clears_superlike_count_when_history_is_empty(tmp_path, monkeypatch):
+    services, client, LearningView = await _view(tmp_path, monkeypatch, 'reset-superlike-conflict', prefs=tmp_path / 'prefs')
+    try:
+        with client:
+            view = LearningView(services)
+            view.set_active(True)
+            async with asyncio.timeout(5):
+                while view._storage_busy or not view._storage_ready:
+                    await asyncio.sleep(.01)
+            view._on_loaded(SimpleNamespace(args=view._image_url))
+            item = view.state.current_artwork
+            assert view.judge('superLike', {'work_id': item.work_id, 'generation': view.state.generation,
+                                            'operation_id': 'one'})
+            async with asyncio.timeout(5):
+                while view.state.saving or view._storage_busy:
+                    await asyncio.sleep(.01)
+            assert view._superlike_used == 1
+            from pixivvault_nicegui.ui.learning_reset import LearningResetView
+            reset = LearningResetView(view, view.storage, is_open=lambda: True)
+            await reset.open()
+            reset.confirm.set_value('1')
+            await services.learning.reset_learning()
+            await reset.execute()
+            assert reset.judged == 0
+            assert view._superlike_used == 0
+            assert not view.superlike_used_label.visible
+            reset.close()
+            view.close()
+    finally:
+        services.close()
+        client.delete()
+
+
+async def test_reset_conflict_after_other_undo_keeps_session_superlike_count(tmp_path, monkeypatch):
+    services, client, LearningView = await _view(tmp_path, monkeypatch, 'reset-superlike-undo', prefs=tmp_path / 'prefs')
+    try:
+        with client:
+            view = LearningView(services)
+            view.set_active(True)
+            async with asyncio.timeout(5):
+                while view._storage_busy or not view._storage_ready:
+                    await asyncio.sleep(.01)
+            view._on_loaded(SimpleNamespace(args=view._image_url))
+            item = view.state.current_artwork
+            assert view.judge('superLike', {'work_id': item.work_id, 'generation': view.state.generation,
+                                            'operation_id': 'one'})
+            async with asyncio.timeout(5):
+                while view.state.saving or view._storage_busy:
+                    await asyncio.sleep(.01)
+            from pixivvault_nicegui.ui.learning_reset import LearningResetView
+            reset = LearningResetView(view, view.storage, is_open=lambda: True)
+            await reset.open()
+            reset.confirm.set_value('1')
+            other = await services.learning.open_session()
+            row = (await services.learning.review_snapshot(other.session_id))['rows'][0]
+            await services.learning._wait(services.learning.submit_review_undo(
+                other.session_id, row['work_id'], row['revision'], 'undo'))
+            await reset.execute()
+            assert reset.judged == 0
+            assert view._superlike_used == 1
             reset.close()
             view.close()
     finally:

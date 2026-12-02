@@ -32,6 +32,7 @@ class LearningResetView:
         self.is_open = is_open if is_open is not None else lambda: parent.active
         self.closed = self.busy = False
         self.judged = 0
+        self._open_reset_revision = None
         self.generation = 0
         with ui.column().classes('w-full gap-1').props('data-testid=learning-reset'):
             self.item_label = ui.label('学習状況のリセット').classes('pv-card-title')
@@ -125,6 +126,7 @@ class LearningResetView:
         # Mount the shared Learning state only for the explicit reset flow.
         if self.parent is None:
             self.parent = self._ensure_parent()
+        self._open_reset_revision = getattr(self.storage, 'reset_revision', None)
         judged = await self.refresh()
         if judged <= 0 or not self._can_open():
             return
@@ -179,6 +181,9 @@ class LearningResetView:
         if self.closed or parent.state.closed:
             return
         if changed:
+            if (self._open_reset_revision is not None
+                    and self.storage.reset_revision != self._open_reset_revision):
+                parent.reset_superlike_count()
             self.notice.set_text('判定件数が変更されました。件数を確認して、もう一度お試しください。')
             parent.reload_storage()
             parent._update_buttons()
