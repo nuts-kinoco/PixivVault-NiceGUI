@@ -1,4 +1,4 @@
-"""Legacy database logic, imported unchanged except the sandbox constructor.
+"""Legacy database logic, with sandbox construction and guarded learning reset.
 Source SHA256: 4c54e34ef2cf9a082ccd6a1579d676cbdc4a767f1a9558f51abf7cce399ec7e7
 Source: PixivVault/database.py. Preserve original SQL and learning algorithms.
 """
@@ -12,6 +12,10 @@ import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 logger = logging.getLogger(__name__)
+
+
+class DiscoveryResetConflict(ValueError):
+    """The confirmed judgment count no longer matches the stored data."""
 
 # --- 発掘（学習タブ）の判定ルーティング ---------------------------------------
 # 合意書 DISCOVERY_LEARNING_LOGIC_AGREEMENT_2026-08-06.md §2-2 の表をそのままコードにしたもの。
@@ -2253,7 +2257,7 @@ class Database:
             conn.execute("DELETE FROM discovery_preference")
             conn.execute("DELETE FROM discovery_author_preference")
 
-    def reset_discovery_learning(self, keep_seed=True):
+    def reset_discovery_learning(self, keep_seed=True, *, expected_count=None):
         """学習状況をリセットします（判定履歴の全削除＋判定由来カウントの初期化）。
 
         範囲は docs/design/DISCOVERY_RESET_SPEC_2026-09-03.md §2 の案B——
@@ -2271,7 +2275,13 @@ class Database:
         二重に取ろうとしてデッドロックする（例外も出ず「重い」としか見えない）。
         """
         judgment_cols = [c for c in self._PREF_COUNT_COLUMNS if not c.startswith("seed_")]
+        if expected_count is not None and (type(expected_count) is not int or expected_count < 0):
+            raise ValueError("invalid expected judgment count")
         with self._transaction() as conn:
+            if expected_count is not None:
+                actual = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT work_id FROM discovery_swipe_history)").fetchone()[0]
+                if actual != expected_count:
+                    raise DiscoveryResetConflict("judgment count changed")
             cursor = conn.execute("DELETE FROM discovery_swipe_history")
             history_count = cursor.rowcount
 

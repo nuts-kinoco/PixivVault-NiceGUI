@@ -430,13 +430,13 @@ class LearningService:
     async def judgment_export_rows(self):
         return await self._wait(self._submit(lambda: self._database().get_discovery_swipe_history_for_review()))
 
-    def submit_reset(self) -> Future:
+    def submit_reset(self, *, expected_count=None) -> Future:
         """Accepted on the worker before awaiting, like review undo."""
         def reset_with_log():
             from .shared_events import emit_shared
             owner = getattr(self, '_event_services', None)
             try:
-                result = self._reset()
+                result = self._reset() if expected_count is None else self._reset(expected_count=expected_count)
             except Exception:
                 emit_shared(owner, '学習状況: リセットに失敗しました。', level='error')
                 raise
@@ -447,8 +447,8 @@ class LearningService:
     async def reset_learning(self):
         return await self._wait(self.submit_reset())
 
-    def _reset(self):
-        result = self._database().reset_discovery_learning(keep_seed=True)
+    def _reset(self, *, expected_count=None):
+        result = self._database().reset_discovery_learning(keep_seed=True, expected_count=expected_count)
         self._shadow_judgment('reset')
         # 判定行が消えたあとも残る取り消し状態（Undoスタック・振り返りの取消済み台帳）は
         # 消えた履歴を指すので、全セッション分を破棄する。

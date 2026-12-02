@@ -165,6 +165,38 @@ async def test_reset_failure_keeps_data_and_shows_no_raw_error(tmp_path, monkeyp
         s.close()
         client.delete()
 
+
+async def test_reset_rejects_count_changed_after_confirmation_opened(tmp_path, monkeypatch):
+    services, client, LearningView = await _view(tmp_path, monkeypatch, 'reset-concurrent', prefs=tmp_path / 'prefs')
+    try:
+        session = await services.learning.open_session()
+        await services.learning.record(session.session_id, Judgment('demo-0001', 'like', 'one'))
+        with client:
+            view = LearningView(services)
+            async with asyncio.timeout(5):
+                while view._storage_busy:
+                    await asyncio.sleep(.01)
+            from pixivvault_nicegui.ui.learning_reset import LearningResetView
+            reset = LearningResetView(view, view.storage, is_open=lambda: True)
+            await reset.open()
+            assert reset.judged == 1
+            reset.confirm.set_value('1')
+            assert reset.execute_button.enabled
+            await services.learning.record(session.session_id, Judgment('demo-0002', 'hate', 'two'))
+            await reset.execute()
+            assert await services.learning.judged_count() == 2
+            assert {row['work_id'] for row in await services.learning.judgment_export_rows()} == {
+                'demo-0001', 'demo-0002'
+            }
+            assert '変更' in reset.notice.text
+            assert reset.judged == 2
+            reset.close()
+            view.close()
+    finally:
+        services.close()
+        client.delete()
+
+
 async def test_settings_learning_count_does_not_mount_learning_tab(tmp_path, monkeypatch):
     services, client, _ = await _view(tmp_path, monkeypatch, 'reset-lazy-settings', prefs=tmp_path / 'prefs')
     from pixivvault_nicegui.ui.shell import DemoShell

@@ -7,6 +7,7 @@ from io import StringIO
 from nicegui import ui
 
 from .management_dialog import managed_dialog
+from ..legacy.database import DiscoveryResetConflict
 
 DESCRIPTION_EMPTY = 'まだ判定がありません。'
 EXPORT_FIELDS = ('work_id', 'title', 'verdict', 'reason', 'tags', 'author_id', 'source',
@@ -165,14 +166,22 @@ class LearningResetView:
         parent._update_buttons()
         self.sync()
         failed = False
+        changed = False
         try:
-            await self.storage._wait(self.storage.submit_reset())
+            await self.storage._wait(self.storage.submit_reset(expected_count=self.judged))
+        except DiscoveryResetConflict:
+            changed = True
         except Exception:
             failed = True
         finally:
             self.busy = False
             parent._storage_busy = False
         if self.closed or parent.state.closed:
+            return
+        if changed:
+            self.notice.set_text('判定件数が変更されました。件数を確認して、もう一度お試しください。')
+            parent._update_buttons()
+            await self.refresh()
             return
         if failed:
             self.notice.set_text('学習状況: リセットに失敗しました。保存先を確認して、もう一度お試しください。')
