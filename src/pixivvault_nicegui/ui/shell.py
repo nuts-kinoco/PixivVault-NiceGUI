@@ -770,7 +770,8 @@ class DemoShell:
             from .learning_view import LearningView
 
             with self.content:
-                self.learning = LearningView(self.services, on_open_preferences=self.open_preferences)
+                self.learning = LearningView(self.services, on_open_preferences=self.open_preferences,
+                                             on_history_count=self.set_view_history_count)
         return self.learning
 
     def change_card_size(self, size: str) -> None:

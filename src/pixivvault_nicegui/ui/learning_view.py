@@ -60,8 +60,9 @@ class LearningView:
         ("SuperLike", "superLike", "arrowup", "w", "4"),
     )
 
-    def __init__(self, services: ApplicationServices, *, on_open_preferences=None) -> None:
+    def __init__(self, services: ApplicationServices, *, on_open_preferences=None, on_history_count=None) -> None:
         self.services = services
+        self._on_history_count = on_history_count
         self.ledger = MemoryJudgmentLedger()
         self.discovery = getattr(services, "discovery", None)
         self.storage = self.discovery or services.learning
@@ -417,6 +418,7 @@ class LearningView:
             from .view_history_view import ViewHistoryView
             with self.swipe_area:
                 self._view_history = ViewHistoryView(self, self.storage)
+            self._view_history.on_count = self._on_history_count
         return self._view_history
 
     @staticmethod

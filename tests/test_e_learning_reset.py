@@ -236,3 +236,21 @@ async def test_learning_open_does_not_create_a_second_history_dialog(tmp_path, m
     finally:
         services.close()
         client.delete()
+
+
+async def test_learning_history_updates_header_count_without_polling(tmp_path, monkeypatch):
+    services, client, _ = await _view(tmp_path, monkeypatch, 'learning-history-count', prefs=tmp_path / 'prefs')
+    from pixivvault_nicegui.ui.shell import DemoShell
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('learning')
+            await shell.view_history.refresh()
+            assert shell.view_history_badge.text == '0'
+            await services.learning.record_view('demo-0001')
+            await shell.learning.view_history.refresh()
+            assert shell.view_history_badge.text == '1'
+            shell.close()
+    finally:
+        services.close()
+        client.delete()
