@@ -161,7 +161,7 @@ class PersonalRankingView(RankingView):
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
-                                               defer_empty_viewer=True, defer_empty_grid=True)
+                                               defer_empty_viewer=True)
                 self.gallery.owner = self
                 for control in tuple(self.gallery.toolbar.default_slot.children):
                     control.move(panel)
@@ -649,8 +649,6 @@ class PersonalRankingView(RankingView):
         context=self.context();filters=self.current_filters()
         rows,dropped=apply_personal_filters(self.page.rows,filters,**{k:context.get(k) for k in ('hidden_work_ids','hidden_author_ids','downloaded_ids','hated_ids')})
         self.gallery.replace_artworks(tuple(r['item'].record.as_artwork() for r in rows))
-        if current and not self.page.exhausted:
-            self.gallery.mount_grid()
         self.gallery.more_cell.set_visibility(current and not self.page.exhausted)
         self.gallery.empty.set_text('条件に一致する作品は0件です。条件を変更してください。')
         self.notice.set_text(f'{self.page.order_label or "借用アカウント"}・{len(rows)}件表示 / {dropped}件を条件で除外'+('・これで全部' if self.page.exhausted else ''))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from inspect import isawaitable
 
@@ -33,7 +32,7 @@ class GalleryView(ViewerController):
     SIZE_COLS = MAX_COLUMNS
 
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
-                 on_size_change=None, defer_empty_viewer=False, defer_empty_grid=False) -> None:
+                 on_size_change=None, defer_empty_viewer=False) -> None:
         self.services = services
         self.state = GalleryState(services.artworks)
         self.state.set_card_size(card_size)
@@ -61,16 +60,9 @@ class GalleryView(ViewerController):
                 self._update_size_buttons()
             self.counter = ui.label().classes("pv-counter")
             with ui.element("div").classes("pv-gallery-scroll").props("data-testid=gallery-scroll"):
-                if defer_empty_grid:
-                    from .deferred_slot import DeferredSlot
-                    grid_slot = DeferredSlot()
-                else:
-                    grid_slot = None
-                self._grid_slot = grid_slot
-                with grid_slot if grid_slot is not None else nullcontext():
-                    self.grid = CardGrid(self._grid_event).classes("pv-grid").style(
-                        f"--pv-max-cols:{self.SIZE_COLS[card_size]}")
-                    self.more_cell = self.more_button = MoreCell(self.grid)
+                self.grid = CardGrid(self._grid_event).classes("pv-grid").style(
+                    f"--pv-max-cols:{self.SIZE_COLS[card_size]}")
+                self.more_cell = self.more_button = MoreCell(self.grid)
             self.empty = ui.label("該当する作品がありません").classes("pv-empty")
 
         self.viewer = None
@@ -203,10 +195,6 @@ class GalleryView(ViewerController):
                 self._viewer_state = state
         self.render_gallery()
 
-    def mount_grid(self) -> None:
-        if self._grid_slot is not None and not self._grid_slot.props.get('active'):
-            self._grid_slot.mount()
-
     def render_gallery(self) -> None:
         if self.state.closed:
             return
@@ -216,8 +204,6 @@ class GalleryView(ViewerController):
                 self._build_viewer()
             self._viewer_active = active
         artworks = {art.work_id: art for art in self.state.visible_items}
-        if artworks or self.state.has_more:
-            self.mount_grid()
         prepared = [(work_id, self._card_data(art, rank))
                     for rank, (work_id, art) in enumerate(artworks.items(), start=1)]
         cards = {}

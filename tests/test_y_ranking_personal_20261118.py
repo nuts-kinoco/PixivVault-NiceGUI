@@ -78,27 +78,6 @@ async def settle(view):
         await task
 
 
-@pytest.mark.asyncio
-async def test_filtered_empty_page_with_more_still_mounts_more_control(monkeypatch):
-    services, vault, client = await build(monkeypatch, 'empty_page_with_more')
-    try:
-        with client:
-            view = await open_view(services, vault)
-            view._selected_tags = ('tag',)
-            vault.search = lambda *args, **kwargs: {
-                'illusts': [raw(123, 10)], 'next_url': 'next'}
-            view.page = view.source.fetch(view.selected_tags(), view.filters, r18=True)
-            view.filters['tags_include'] = ['not-in-the-result']
-            assert not view.gallery._grid_slot.props.get('active')
-            view.render()
-            assert view.gallery.cards == {}
-            assert view.gallery.more_cell.visible
-            assert view.gallery._grid_slot.props.get('active') is True
-    finally:
-        client.delete()
-        services.close()
-
-
 def chips(view):
     return [(c.props['data-chip-key'], next(n.text for n in c.descendants() if isinstance(n, ui.label)))
             for c in view.chips_row.default_slot.children if 'data-chip-key' in c.props]
