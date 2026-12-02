@@ -19,6 +19,7 @@ class SavedAuthorGallery(GalleryView):
         self._resume_markers_dirty = False
         self._resume_epoch = 0
         self._page_step = 1
+        self._last_turn = None
         self._lookahead = None
         self._lookahead_pending = None
         self._request_media_receipt = None
@@ -50,6 +51,7 @@ class SavedAuthorGallery(GalleryView):
         self.root.set_visibility(True)
 
     def clear(self):
+        self._last_turn = None
         self._resume_epoch += 1
         self._lookahead_pending = None
         self.set_viewer_active(False)
@@ -166,7 +168,7 @@ class SavedAuthorGallery(GalleryView):
         work, page = art.work_id, state.selected_page
         if self._decoded_identity == (work, page):
             return  # The same-page quality transition already uses both visual frames.
-        preferred, alternate = self._renderer_neighbors(work, page, art.page_count)
+        preferred, alternate, alternate_step = self._renderer_neighbors(work, page, art.page_count)
 
         def cached_source(target):
             if target is None:
@@ -181,12 +183,17 @@ class SavedAuthorGallery(GalleryView):
         source, alternate_source = cached_source(preferred), cached_source(alternate)
         if source or alternate_source:
             self.viewer_image.set_preload_source(source, alternate_source=alternate_source,
-                                                 alternate_step=-self._page_step if alternate else self._page_step)
+                                                 alternate_step=alternate_step)
 
     def _renderer_neighbors(self, work, page, count):
-        ahead, behind = page + self._page_step, page - self._page_step
+        direction = self._page_step
+        if self._last_turn is not None and self._last_turn[:2] == (work, page):
+            direction = self._last_turn[2]
+        ahead, behind = page + direction, page - direction
         previous = (work, behind) if 0 <= behind < count else None
-        return ((work, ahead), previous) if 0 <= ahead < count else (previous, None)
+        if 0 <= ahead < count:
+            return (work, ahead), previous, -direction if previous else direction
+        return previous, None, direction
 
     def _shelf_preload_url(self, pin, work, page):
         descriptor = pin.shelf_source_page(work, page)
@@ -211,9 +218,25 @@ class SavedAuthorGallery(GalleryView):
         super().open(work_id, page_no)
 
     def move_page(self, delta):
+        state = self.state
+        page, work = state.selected_page, state.selected_artwork
+        previous_step = self._page_step
+        identity = (work.work_id, page) if work is not None else None
+        confirmed = (identity is not None and self._decoded_identity == identity
+                     and self._decoded_generation == self._request_serial)
         if delta:
             self._page_step = -1 if delta < 0 else 1
         super().move_page(delta)
+        if state.selected_page == page:
+            self._page_step = previous_step
+        if not confirmed or abs(state.selected_page - page) != 1:
+            return
+        # Only an interior turn needs a choice between two cached neighbors.
+        # Remember the last such choice within this shelf, without retaining media.
+        if 0 < page < work.page_count - 1 and previous_step != self._page_step:
+            self._last_turn = (work.work_id, page, self._page_step)
+        elif self._last_turn == (work.work_id, page, -self._page_step):
+            self._last_turn = None
 
     async def resume(self, work_id, state, pin):
         if not self._bound(state, pin):
@@ -275,8 +298,7 @@ class SavedAuthorGallery(GalleryView):
         page_counts = {a.work_id: a.page_count for a in state.visible_items}
         candidates = shelf_neighbors(wid, page, page_counts,
                                      self._viewer_work_ids())
-        renderer_page, alternate_page = self._renderer_neighbors(wid, page, page_counts[wid])
-        alternate_step = -self._page_step if alternate_page else self._page_step
+        renderer_page, alternate_page, alternate_step = self._renderer_neighbors(wid, page, page_counts[wid])
         if renderer_page in candidates:
             candidates = (renderer_page, *(item for item in candidates if item != renderer_page))
         self._lookahead_pending = (state, pin, serial, renderer_page, alternate_page, alternate_step, candidates)
