@@ -1,5 +1,19 @@
 (() => {
     if (window.pvNavigation) return;
+    // NiceGUI 3.18 replaces each element descriptor as a unit on update.
+    // Props also support in-place edits (e.g. input loopback); keep those deep.
+    function installSnapshotHandling() {
+        if (!window.socket || !window.Vue) return;
+        window.socket.prependAny((kind, message) => {
+            if (kind !== 'update') return;
+            for (const [id, element] of Object.entries(message)) {
+                if (id === '_id' || !element) continue;
+                element.props = Vue.reactive(element.props ?? {});
+                message[id] = Vue.shallowReactive(element);
+            }
+        });
+    }
+    window.addEventListener('load', installSnapshotHandling, {once: true});
     const narrow = matchMedia('(max-width: 640px)');
     const root = node => node?.closest?.('[data-pv-navigation]');
     const toggle = region => region?.querySelector('[data-testid=nav-toggle]');
