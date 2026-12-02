@@ -1402,6 +1402,32 @@ def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
     expect(field).to_have_value('synthetic tag')
 
 
+def test_local_library_search_responds_after_typing(zoom_page):
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-library').click()
+    counter = page.get_by_test_id('library-author-count')
+    counter.wait_for(state='visible')
+    if not page.get_by_test_id('library-search').is_visible():
+        page.get_by_test_id('toolbar-toggle-library').click()
+    field = page.locator('input[data-testid=library-search], [data-testid=library-search] input').first
+    field.wait_for(state='visible')
+    page.evaluate('''() => {
+      const field = document.querySelector('input[data-testid=library-search], [data-testid=library-search] input');
+      const count = document.querySelector('[data-testid=library-author-count]');
+      let start = null;
+      field.addEventListener('input', () => { start = performance.now(); });
+      new MutationObserver(() => {
+        if (start !== null && count.textContent.trim().startsWith('0 /')) {
+          window.localSearchElapsed = performance.now() - start;
+        }
+      }).observe(count, {subtree: true, childList: true, characterData: true});
+    }''')
+    field.fill('no synthetic author matches this')
+    page.wait_for_function('Number.isFinite(window.localSearchElapsed)')
+    assert page.evaluate('window.localSearchElapsed') < 190
+
+
 def test_settings_mounts_collapsed_export_controls_on_demand(zoom_page):
     from playwright.sync_api import expect
 

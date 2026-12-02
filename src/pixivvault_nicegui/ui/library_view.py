@@ -162,7 +162,7 @@ class LibraryView(ViewerController):
                 self.search_input = ui.input(
                     placeholder="タイトル・作者・タグを検索",
                     on_change=lambda event: self.search(event.value),
-                ).props("outlined dense clearable debounce=200 data-testid=library-search").classes(
+                ).props("outlined dense clearable debounce=50 data-testid=library-search").classes(
                     "pv-library-search")
                 self.search_input.props['aria-label'] = 'タイトル・作者・タグを検索'
                 self.search_input.on("keydown.enter", self._submit_search)
@@ -1586,6 +1586,7 @@ class LibraryView(ViewerController):
         if self.state.selected_author_id is not None:
             self.state.close_author()
         self.search_scope = scope
+        self.search_input.props('debounce=200' if scope == 'pixiv' else 'debounce=50')
         self._remote_retired = False
         self._pixiv_epoch += 1
         self._pixiv_works = ()
