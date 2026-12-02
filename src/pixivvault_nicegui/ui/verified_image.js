@@ -154,7 +154,9 @@ export default {
       return actualResource.href === expectedResource.href;
     },
     preloadForNavigation(event) {
-      if (!this.alternate_preload_step || this.state !== 'ready') return;
+      // Input can precede the server's neighbor URLs or the current frame's decode.
+      // Keep intent on this request so late cache admission selects the right neighbor.
+      if (!this.src || this.state === 'failed') return;
       let step;
       if (event.type === 'keydown') {
         if (event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing ||
@@ -167,7 +169,7 @@ export default {
       }
       if (!step) return;
       this.navigationHint = {owner: this.request_id, step};
-      this.preload();
+      if (this.alternate_preload_step) this.preload();
     },
     async decodeFrame(frame) {
       await this.$nextTick();

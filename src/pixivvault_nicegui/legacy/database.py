@@ -2482,7 +2482,7 @@ class Database:
     # --- 閲覧履歴（11-A・第一弾。docs/design/DISCOVERY_VIEW_HISTORY_SPEC_2026-08-15.md） ---
 
     def record_discovery_open(self, work_id, thumbnail_url=None, *, title=None,
-                              author_name=None, author_id=None):
+                              author_name=None, author_id=None, on_commit=None):
         """Count one displayed work and retain the last known listing metadata."""
         now = datetime.now().isoformat()
         with self.lock, self.conn:
@@ -2499,6 +2499,8 @@ class Database:
                     author_name = COALESCE(excluded.author_name, discovery_view_history.author_name),
                     author_id = COALESCE(excluded.author_id, discovery_view_history.author_id)
             """, (work_id, now, now, thumbnail_url, title, author_name, author_id))
+        if on_commit is not None:
+            on_commit()
 
     def get_discovery_view_history(self):
         """閲覧履歴を最終閲覧が新しい順に取得します。works.title・学習の判定verdictを
@@ -2544,10 +2546,12 @@ class Database:
             """)
             return [dict(row) for row in cursor.fetchall()]
 
-    def clear_discovery_view_history(self):
+    def clear_discovery_view_history(self, *, on_commit=None):
         """閲覧履歴を全件削除します（DangerZone確定後にのみ呼ばれる想定）。"""
         with self.lock, self.conn:
             self.conn.execute("DELETE FROM discovery_view_history")
+        if on_commit is not None:
+            on_commit()
 
     # --- 一般母集団（世間との比較）: おすすめタブ合意書 §9-2-1・§9-2-2 ---
 

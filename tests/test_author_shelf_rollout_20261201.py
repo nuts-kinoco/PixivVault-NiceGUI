@@ -395,6 +395,34 @@ async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_a
             # Page one is already cached. Offer it with the foreground request
             # instead of waiting for a browser paint and a second socket update.
             assert '/101/1/view.png' in shelf.viewer_image.props['preload_src']
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            shelf.close_viewer()
+            shelf.open('101', 0)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            shelf.move_page(1)
+            # On revisiting the point where the reader turned back, use the same
+            # slot for that page. The forward control can still choose page two.
+            assert '/101/0/view.png' in shelf.viewer_image.props['preload_src']
+            assert '/101/2/view.png' in shelf.viewer_image.props['alternate_preload_src']
+            assert shelf.viewer_image.props['alternate_preload_step'] == 1
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            assert '/101/0/view.png' in shelf.viewer_image.props['preload_src']
+            shelf.move_page(-1)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            shelf.move_page(1)
+            # From here the reader has continued navigating without reopening.
+            assert '/101/2/view.png' in shelf.viewer_image.props['preload_src']
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            shelf.move_page(1)
+            shelf.close_viewer()
+            shelf.open('101', 0)
+            shelf.move_page(1)
+            assert '/101/2/view.png' in shelf.viewer_image.props['preload_src']
             cache.clear()
             with pytest.raises(ValueError):
                 svc.images.get_versioned(token, '101', 1, 'view', verified_view=True)

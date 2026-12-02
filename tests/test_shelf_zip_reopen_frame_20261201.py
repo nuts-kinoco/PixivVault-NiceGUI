@@ -5,8 +5,11 @@ import pytest
 from pixivvault_nicegui.ui import verified_image
 
 
-@pytest.mark.parametrize('speculation_succeeds', [True, False])
-def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, speculation_succeeds):
+@pytest.mark.parametrize('timing, speculation_succeeds', [
+    ('ready', True), ('ready', False), ('before_urls', True), ('while_loading', True),
+    ('switch_author', True),
+])
+def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, timing, speculation_succeeds):
     sync = pytest.importorskip('playwright.sync_api').sync_playwright
     vue = Path(nicegui.__file__).with_name('static') / 'vue.esm-browser.prod.js'
     component = Path(verified_image.__file__).with_suffix('.js')
@@ -14,7 +17,8 @@ def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, speculation_suc
         if not Path(runner.chromium.executable_path).is_file():
             pytest.skip('Local test Chromium missing')
         browser = runner.chromium.launch(
-            headless=True, args=['--proxy-server=http://127.0.0.1:1', '--disable-background-networking'])
+            headless=True, args=['--disable-gpu', '--disable-webgl', '--disable-software-rasterizer',
+                                 '--proxy-server=http://127.0.0.1:1', '--disable-background-networking'])
         page = browser.new_page()
         requests = []
 
@@ -38,15 +42,21 @@ def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, speculation_suc
             }""", vue.read_text(encoding='utf8'))
             page.add_script_tag(content=component.read_text(encoding='utf8').replace(
                 'export default {', 'window.PvImage = {', 1))
-            page.evaluate("""() => {
+            page.evaluate("""timing => {
               window.events = [];
               window.args = Vue.reactive({src:'/media/101/1/view.png?catalog=local#request-1', request_id:1,
                   preload_src:'/media/101/2/view.png?catalog=local&verified_view=1',
                   alternate_preload_src:'/media/101/0/view.png?catalog=local&verified_view=1',
                   alternate_preload_step:-1});
+              const neighbors = {...args};
+              if (timing === 'before_urls') Object.assign(args,{preload_src:'',alternate_preload_src:'',alternate_preload_step:0});
+              window.publishNeighbor = () => Object.assign(args, neighbors);
               const decode = HTMLImageElement.prototype.decode;
               HTMLImageElement.prototype.decode = function () {
                 const result = decode.call(this);
+                if (timing === 'while_loading' && this.src.includes('#request-1')) {
+                  return result.then(() => new Promise(resolve => { window.finishFront = resolve; }));
+                }
                 if (!this.src.includes('/0/view.png?catalog=local&verified_view=1')) return result;
                 window.speculativeNode = this;
                 return result.then(() => new Promise((resolve, reject) => {
@@ -55,14 +65,32 @@ def test_shelf_direction_change_uses_one_inflight_slot(tmp_path, speculation_suc
               };
               Vue.createApp({render:() => Vue.h(window.PvImage, {...args,
                   onLoad: e => events.push(e), onError: () => events.push('ERROR')})}).mount('#mount');
-            }""")
-            page.wait_for_function('events.length === 1')
+            }""", timing)
+            if timing == 'while_loading':
+                page.wait_for_function('typeof finishFront === "function"')
+            else:
+                page.wait_for_function('events.length === 1')
             page.get_by_role('button', name='Previous').hover()
+            if timing == 'before_urls':
+                page.evaluate('publishNeighbor()')
+            if timing == 'while_loading':
+                page.evaluate('finishFront()')
+                page.wait_for_function('events.length === 1')
             page.wait_for_function('typeof finishDecode === "function"', timeout=2000)
             assert page.locator('img').count() == 2
             page.evaluate("""() => Object.assign(args,{src:'/media/101/0/view.png?catalog=local#request-2',
                 request_id:2,use_preload:true,preload_src:'',alternate_preload_src:''})""")
             page.wait_for_function('document.querySelector("img[src*=verified_view]") === speculativeNode')
+            if timing == 'switch_author':
+                peer = '/media/202/0/view.png?catalog=peer#request-3'
+                page.evaluate("""src => Object.assign(args,{src,request_id:3,use_preload:false})""", peer)
+                page.wait_for_function('events.length === 2')
+                page.evaluate('finishDecode(true)')
+                page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+                assert page.evaluate('events') == ['/media/101/1/view.png?catalog=local#request-1', peer]
+                assert page.locator('img[data-pv-displayed=true]').get_attribute('src') == peer
+                assert page.locator('img').count() == 1
+                return
             page.evaluate('success => finishDecode(success)', speculation_succeeds)
             page.wait_for_function('events.length === 2')
             assert page.evaluate('events[1]') == '/media/101/0/view.png?catalog=local#request-2'
