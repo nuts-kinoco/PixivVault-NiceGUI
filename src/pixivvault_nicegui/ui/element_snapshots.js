@@ -5,9 +5,8 @@
 const parse = window.parseElements;
 const normalize = window.replaceUndefinedAttributes;
 const render = window.renderRecursively;
-if (typeof parse === 'function' && typeof normalize === 'function' && typeof render === 'function' && window.Vue) {
-    const native = new WeakMap();
-    const buttons = new WeakMap();
+if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue) {
+    const leaves = new WeakMap();
     window.parseElements = raw => Vue.shallowReactive(parse(raw));
     window.replaceUndefinedAttributes = element => {
         normalize(element);
@@ -23,49 +22,22 @@ if (typeof parse === 'function' && typeof normalize === 'function' && typeof ren
                     props[key] = Vue.reactive(value);
                 }
             }
-            // A plain native text/layout element has no component slots or
-            // event closures to compile. Its children are still rendered live.
-            const literal = Object.entries(props).every(([name, value]) => !name.startsWith(':') &&
-                (value === null || typeof value !== 'object'));
-            if (literal && Object.keys(element.slots).length === 1 && !element.slots.default.template) {
-                if ((element.tag === 'div' || element.tag === 'span') && !element.events.length) {
-                    native.set(element, {attrs: null});
-                } else if (element.tag === 'q-btn') {
-                    buttons.set(element, {});
-                }
+            if (!element.update_method && Object.keys(element.slots).length === 1 &&
+                !element.slots.default.template && !element.slots.default.ids.length &&
+                Object.entries(props).every(([key, value]) => !key.startsWith(':') &&
+                    (value === null || typeof value !== 'object'))) {
+                leaves.set(element, []);
             }
         }
     };
-    window.renderRecursively = function renderElement(elements, id, context) {
-        const element = elements[id];
-        const layout = native.get(element);
-        if (!layout) {
-            const button = buttons.get(element);
-            if (!button || context != null) return render(elements, id, context);
-            // Reusing the server listener functions avoids updating an
-            // unchanged button just because its parent was rendered. Slots
-            // still resolve child IDs live. Never mount the prototype VNode.
-            const owner = Vue.getCurrentInstance();
-            if (!button.node || button.owner !== owner) {
-                button.node = render(elements, id, context);
-                button.owner = owner;
-                button.slots = {...button.node.children, $stable: true};
-                return Vue.cloneVNode(button.node);
-            }
-            // Only a second render of this exact snapshot can reuse its
-            // slot definitions. Slot bodies themselves still read live IDs.
-            const vnode = Vue.cloneVNode(button.node);
-            vnode.children = button.slots;
-            return vnode;
-        }
-        layout.attrs ??= {
-            id: 'c' + id, ref: 'r' + id, key: id,
-            class: element.class.join(' ') || undefined,
-            style: Object.entries(element.style).map(([p, v]) => p + ':' + v + ';').join('') || undefined,
-            ...element.props,
-        };
-        const children = element.slots.default.ids.map(child => renderElement(elements, child, context));
-        if (element.text !== null) children.unshift(element.text);
-        return Vue.h(element.tag, layout.attrs, children);
+    window.renderRecursively = (elements, id, context) => {
+        const leaf = leaves.get(elements[id]);
+        if (!leaf || context != null) return render(elements, id, context);
+        // The ID map invalidates this cache when the snapshot changes. A leaf
+        // has no child IDs for its parent to track. Vue keeps the component's
+        // own reactive state and effects running normally under v-memo.
+        const owner = Vue.getCurrentInstance();
+        if (leaf[0] && (leaf[0].ctx !== owner || !leaf[0].el?.isConnected)) leaf.length = 0;
+        return Vue.withMemo([], () => render(elements, id, context), leaf, 0);
     };
 }
