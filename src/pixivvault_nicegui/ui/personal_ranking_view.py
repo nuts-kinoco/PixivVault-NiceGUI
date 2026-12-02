@@ -133,6 +133,7 @@ class PersonalRankingView(RankingView):
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
                 self._build_hide_manager()
                 self._candidate_count = 0
+                self._candidate_tags = ()
                 with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row') as candidates:
                     self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
                     with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
@@ -224,8 +225,11 @@ class PersonalRankingView(RankingView):
         self.candidates_label.set_visibility(opened);self.candidates_box.set_visibility(opened)
         count = self._candidate_count
         self.candidates_closed_label.set_text(f'よく効くタグ（{count}件）' if count else '絞り込みを開く')
-        self.candidates_toolbar.props['open'] = opened
-        self.candidates_toggle.props['aria-expanded'] = str(opened).lower()
+        if self.candidates_toolbar.props.get('open') != opened:
+            self.candidates_toolbar.props['open'] = opened
+        expanded = str(opened).lower()
+        if self.candidates_toggle.props.get('aria-expanded') != expanded:
+            self.candidates_toggle.props['aria-expanded'] = expanded
 
     def _candidate_toolbar_changed(self, event):
         if isinstance(event.args, bool) and event.args != self._candidates_open:
@@ -244,14 +248,18 @@ class PersonalRankingView(RankingView):
                 logging.getLogger(__name__).warning('よく効くタグの開閉を保存できませんでした。',exc_info=True)
         self._apply_candidates_open()
     def _render_candidate_tags(self, context):
-        self.trend_row.clear()
-        self.candidates_menu.clear()
         tags = []
         for candidate in context.get('trend_rows', ())[:24]:
             if isinstance(candidate, dict):
                 tag = candidate.get('tag')
                 if isinstance(tag, str) and tag.strip():
-                    tags.append((tag, candidate.get('display') or candidate.get('name') or tag))
+                    tags.append((tag, str(candidate.get('display') or candidate.get('name') or tag)))
+        projection = tuple(tags)
+        if projection == self._candidate_tags:
+            return
+        self.trend_row.clear()
+        self.candidates_menu.clear()
+        self._candidate_tags = projection
         self._candidate_count = len(tags)
         for host in (self.trend_row, self.candidates_menu):
             with host:

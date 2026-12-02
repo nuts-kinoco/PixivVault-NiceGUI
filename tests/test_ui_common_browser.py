@@ -1402,6 +1402,66 @@ def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
     expect(field).to_have_value('synthetic tag')
 
 
+def test_candidate_layout_ignores_unrelated_dom_changes(zoom_page):
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-personal').click()
+    box = page.get_by_test_id('personal-candidates-box')
+    box.wait_for(state='visible')
+    page.wait_for_timeout(250)
+    box.evaluate('''node => {
+      const original = node.getClientRects.bind(node);
+      window.candidateReads = 0;
+      node.getClientRects = () => { window.candidateReads++; return original(); };
+      document.body.append(document.createElement('span'));
+    }''')
+    page.wait_for_timeout(100)
+    assert page.evaluate('window.candidateReads') == 0
+    box.evaluate('''node => {
+      const candidate = document.createElement('button');
+      candidate.dataset.candidateIndex = '0'; candidate.textContent = 'synthetic';
+      node.querySelector('.pv-candidate-row').append(candidate);
+    }''')
+    page.wait_for_function('window.candidateReads > 0')
+
+
+def test_candidate_overflow_layout_settles_and_opens_menu(zoom_page):
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-personal').click()
+    box = page.get_by_test_id('personal-candidates-box')
+    box.wait_for(state='visible')
+    box.evaluate('''node => {
+      node.style.minWidth = node.style.maxWidth = node.style.width = '100px';
+      const original = node.getClientRects.bind(node);
+      window.candidateReads = 0;
+      node.getClientRects = () => { window.candidateReads++; return original(); };
+      window.candidateMutations = [];
+      new MutationObserver(records => window.candidateMutations.push(...records.map(record => ({
+        target: record.target.className, added: record.addedNodes.length, removed: record.removedNodes.length
+      })))).observe(node, {subtree:true, childList:true});
+      for (const target of [node.querySelector('.pv-candidate-row'), node.querySelector('.pv-candidate-menu')]) {
+        for (let index = 0; index < 8; index++) {
+          const button = document.createElement('button');
+          button.dataset.candidateIndex = String(index);
+          button.style.width = '80px'; button.textContent = 'synthetic-' + index;
+          target.append(button);
+        }
+      }
+    }''')
+    more = page.get_by_test_id('personal-candidates-more')
+    more.wait_for(state='visible')
+    page.evaluate('document.fonts.ready')
+    page.wait_for_timeout(200)
+    reads = page.evaluate('window.candidateReads')
+    mutations = page.evaluate('window.candidateMutations.length')
+    page.wait_for_timeout(200)
+    assert page.evaluate('window.candidateReads') == reads, page.evaluate(
+        'start => window.candidateMutations.slice(start)', mutations)
+    more.click()
+    assert page.get_by_test_id('personal-candidates-menu').is_visible()
+
+
 def test_local_library_search_responds_after_typing(zoom_page):
     page, origin, _ = zoom_page
     load(page, origin, '/')
@@ -1430,6 +1490,79 @@ def test_local_library_search_responds_after_typing(zoom_page):
     page.wait_for_function("!document.querySelector('[data-testid=library-author-count]').textContent.trim().startsWith('0 /')")
     field.press_sequentially(' impossible', delay=80)
     page.wait_for_function("document.querySelector('[data-testid=library-author-count]').textContent.trim().startsWith('0 /')")
+
+
+def test_settings_keeps_learning_dom_unmounted_until_tab_open(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('preferences-open').click()
+    dialog = page.get_by_test_id('preferences-dialog')
+    expect(dialog.get_by_test_id('learning-reset-desc')).to_be_visible()
+    expect(page.locator('.pv-learning')).to_have_count(0)
+    page.get_by_test_id('preferences-close-top').click()
+    expect(dialog).to_be_hidden()
+    page.get_by_test_id('tab-learning').click()
+    learning = page.locator('.pv-learning')
+    expect(learning).to_be_visible()
+    learning.evaluate('node => window.initialLearningNode = node')
+    page.get_by_test_id('tab-download').click()
+    expect(learning).to_be_hidden()
+    page.get_by_test_id('tab-learning').click()
+    expect(learning).to_be_visible()
+    assert learning.evaluate('node => node === initialLearningNode')
+
+
+def test_library_wheel_moves_during_the_input_event(zoom_page):
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-library').click()
+    scroll = page.get_by_test_id('library-authors-scroll')
+    scroll.wait_for(state='visible')
+    scroll.evaluate('''node => {
+      node.style.flex = 'none'; node.style.height = '48px';
+      node.scrollTop = 0;
+      node.addEventListener('wheel', event => {
+        window.libraryWheelResult = {top: node.scrollTop, prevented: event.defaultPrevented};
+      });
+    }''')
+    assert scroll.evaluate('node => node.scrollHeight - node.clientHeight') >= 50
+    box = scroll.bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.wheel(0, 50)
+    page.wait_for_function('window.libraryWheelResult !== undefined')
+    assert page.evaluate('window.libraryWheelResult') == {'top': 50, 'prevented': True}
+    scroll.evaluate('''node => {
+      node.dispatchEvent(new WheelEvent('wheel', {deltaY: 50, ctrlKey: true, cancelable: true}));
+    }''')
+    assert not page.evaluate('window.libraryWheelResult.prevented')
+    scroll.evaluate('''node => {
+      node.scrollTop = node.scrollHeight;
+      node.dispatchEvent(new WheelEvent('wheel', {deltaY: 50, cancelable: true}));
+    }''')
+    assert not page.evaluate('window.libraryWheelResult.prevented')
+    result = scroll.evaluate('''node => {
+      node.scrollTop = 50;
+      const line = new WheelEvent('wheel', {deltaY: 2, deltaMode: 1, cancelable: true});
+      node.dispatchEvent(line);
+      const lineHeight = parseFloat(getComputedStyle(node).lineHeight) || 16;
+      const afterLine = node.scrollTop;
+      const page = new WheelEvent('wheel', {deltaY: -1, deltaMode: 2, cancelable: true});
+      node.dispatchEvent(page);
+      const afterPage = node.scrollTop;
+      const shift = new WheelEvent('wheel', {deltaY: 20, shiftKey: true, cancelable: true});
+      node.dispatchEvent(shift);
+      const horizontal = new WheelEvent('wheel', {deltaX: 1, deltaY: 20, cancelable: true});
+      node.dispatchEvent(horizontal);
+      return {lineHeight, afterLine, afterPage, height:node.clientHeight,
+              linePrevented:line.defaultPrevented, pagePrevented:page.defaultPrevented,
+              shiftPrevented:shift.defaultPrevented, horizontalPrevented:horizontal.defaultPrevented};
+    }''')
+    assert result['linePrevented'] and result['pagePrevented']
+    assert result['afterLine'] == pytest.approx(50 + 2 * result['lineHeight'], abs=1)
+    assert result['afterPage'] == pytest.approx(result['afterLine'] - result['height'], abs=1)
+    assert not result['shiftPrevented'] and not result['horizontalPrevented']
 
 
 def test_settings_mounts_collapsed_export_controls_on_demand(zoom_page):

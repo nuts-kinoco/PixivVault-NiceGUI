@@ -88,8 +88,20 @@
     }
     function start() {
         new MutationObserver(mutations => {
-            if (mutations.some(({addedNodes, removedNodes}) => [...addedNodes, ...removedNodes]
-                .some(node => node.nodeType === Node.ELEMENT_NODE))) discover();
+            const changed = new Set();
+            let discoverBoxes = false;
+            for (const {target, addedNodes, removedNodes} of mutations) {
+                if (target.closest?.('.pv-candidate-count')) continue;
+                const box = target.closest?.('.pv-candidates-box');
+                if (box) changed.add(box);
+                if ([...addedNodes, ...removedNodes].some(node =>
+                    node.nodeType === Node.ELEMENT_NODE &&
+                    (node.matches('.pv-candidates-box') || node.querySelector('.pv-candidates-box')))) {
+                    discoverBoxes = true;
+                }
+            }
+            if (discoverBoxes) discover();
+            else for (const box of changed) layout(box);
         }).observe(document.body, {subtree: true, childList: true});
         document.fonts.ready.then(discover);
         document.fonts.addEventListener('loadingdone', discover);

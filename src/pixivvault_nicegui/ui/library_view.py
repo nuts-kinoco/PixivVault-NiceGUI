@@ -349,6 +349,20 @@ class LibraryView(ViewerController):
             const node = event.target;
             if (node.getClientRects().length) node.__pvLibraryScroll = node.scrollTop;
         }""")
+        if element.props.get('data-testid') == 'library-authors-scroll':
+            element.on('wheel', js_handler="""event => {
+                if (!event.cancelable || event.ctrlKey || event.metaKey || event.shiftKey ||
+                    event.altKey || event.deltaX || !event.deltaY) return;
+                const node = event.currentTarget;
+                if (node.closest('.pv-library')?.dataset.active !== 'true') return;
+                const unit = event.deltaMode === 1 ? parseFloat(getComputedStyle(node).lineHeight) || 16 :
+                             event.deltaMode === 2 ? node.clientHeight : 1;
+                const next = Math.max(0, Math.min(node.scrollHeight - node.clientHeight,
+                                                node.scrollTop + event.deltaY * unit));
+                if (next === node.scrollTop) return;
+                event.preventDefault();
+                node.scrollTop = next;
+            }""")
 
     def _restore_scroll(self, element, *, reset: bool = False) -> None:
         if not self.client.has_socket_connection:

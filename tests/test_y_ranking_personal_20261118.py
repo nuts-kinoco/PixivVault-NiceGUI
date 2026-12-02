@@ -308,3 +308,30 @@ async def test_no_automatic_search_without_tags_or_when_search_is_unavailable(mo
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.parametrize('rows', [[], [{'tag': 'sample', 'display': 'complete candidate'}]])
+async def test_unchanged_candidate_projection_keeps_controls_and_sends_no_update(monkeypatch, rows):
+    services, vault, client = await build(monkeypatch, 'candidate_projection')
+    try:
+        with client:
+            view = PersonalRankingView(services)
+            view._render_candidate_tags({'trend_rows': rows})
+            previous = tuple(view.trend_row.default_slot.children)
+            client.outbox.updates.clear()
+            view._render_candidate_tags({'trend_rows': [dict(row) for row in rows]})
+            assert tuple(view.trend_row.default_slot.children) == previous
+            assert not client.outbox.updates
+            view._render_candidate_tags({'trend_rows': [{'tag': 'changed', 'display': 'new full title'}]})
+            [button] = view.trend_row.default_slot.children
+            assert button.text == 'new full title'
+            await press(button)
+            assert view.selected_tags() == ('changed',)
+            assert vault.calls == []
+            view._render_candidate_tags({'trend_rows': []})
+            assert view.trend_row.default_slot.children == []
+            assert view.candidates_menu.default_slot.children == []
+            assert view.candidates_closed_label.text == '絞り込みを開く'
+    finally:
+        client.delete()
+        services.close()

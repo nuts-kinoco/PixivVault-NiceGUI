@@ -1,5 +1,6 @@
 """E-A: 元(Flet版 gui.py:2183,2264-2297)の「学習状況のリセット」の復元。"""
 import asyncio
+import sqlite3
 import pytest
 from pixivvault_nicegui.fixtures import generate_demo_artworks
 from pixivvault_nicegui.learning import Judgment
@@ -43,6 +44,28 @@ async def test_reset_discards_review_undo_tombstones_and_undo_stack(service):
     with pytest.raises((LearningConflict, ValueError)):
         await service.revert(main.session_id, Judgment('demo-0002', 'like', 'b'), 'old-undo')
     assert await service.judged_count() == 0
+
+
+async def test_reset_count_check_serializes_with_another_sqlite_writer(service):
+    from pixivvault_nicegui.legacy.database import DiscoveryResetConflict
+
+    session = await service.open_session()
+    await service.record(session.session_id, Judgment('demo-0001', 'like', 'first'))
+    writer = sqlite3.connect(service.sandbox_root / 'learning.sqlite3', isolation_level=None, timeout=5)
+    try:
+        writer.execute('BEGIN IMMEDIATE')
+        writer.execute("INSERT INTO discovery_swipe_history(work_id, verdict) VALUES ('demo-0002', 'hate')")
+        pending = service.submit_reset(expected_count=1)
+        await asyncio.sleep(.1)
+        assert not pending.done()
+        writer.execute('COMMIT')
+        with pytest.raises(DiscoveryResetConflict):
+            await service._wait(pending)
+        assert await service.judged_count() == 2
+    finally:
+        if writer.in_transaction:
+            writer.execute('ROLLBACK')
+        writer.close()
 
 
 async def test_reset_is_durable_across_reopen(tmp_path):
@@ -197,7 +220,37 @@ async def test_reset_rejects_count_changed_after_confirmation_opened(tmp_path, m
         client.delete()
 
 
-async def test_settings_learning_count_does_not_mount_learning_tab(tmp_path, monkeypatch):
+async def test_reset_conflict_reloads_learning_after_another_reset(tmp_path, monkeypatch):
+    services, client, LearningView = await _view(tmp_path, monkeypatch, 'reset-concurrent-clear', prefs=tmp_path / 'prefs')
+    try:
+        session = await services.learning.open_session()
+        await services.learning.record(session.session_id, Judgment('demo-0001', 'like', 'one'))
+        with client:
+            view = LearningView(services)
+            async with asyncio.timeout(5):
+                while view._storage_busy:
+                    await asyncio.sleep(.01)
+            assert 'demo-0001' not in {item.work_id for item in view.state.artworks}
+            from pixivvault_nicegui.ui.learning_reset import LearningResetView
+            reset = LearningResetView(view, view.storage, is_open=lambda: True)
+            await reset.open()
+            reset.confirm.set_value('1')
+            await services.learning.reset_learning()
+            await reset.execute()
+            async with asyncio.timeout(5):
+                while view._storage_busy:
+                    await asyncio.sleep(.01)
+            assert reset.judged == 0
+            assert '変更' in reset.notice.text
+            assert 'demo-0001' in {item.work_id for item in view.state.artworks}
+            reset.close()
+            view.close()
+    finally:
+        services.close()
+        client.delete()
+
+
+async def test_settings_learning_count_keeps_learning_dom_unmounted(tmp_path, monkeypatch):
     services, client, _ = await _view(tmp_path, monkeypatch, 'reset-lazy-settings', prefs=tmp_path / 'prefs')
     from pixivvault_nicegui.ui.shell import DemoShell
     try:
@@ -207,13 +260,18 @@ async def test_settings_learning_count_does_not_mount_learning_tab(tmp_path, mon
             shell = DemoShell(services)
             shell.open_preferences()
             reset = shell.preferences_view.learning_reset
-            assert shell.learning is None
+            assert shell.learning is not None
+            assert not shell._learning_slot.props.get('active', False)
             assert await reset.refresh() == 1
-            assert reset.button.enabled and shell.learning is None
+            assert reset.button.enabled
+            assert not shell._learning_slot.props.get('active', False)
             await reset.open()
             assert reset.parent is shell.learning and reset.dialog.value
             assert reset.parent.storage is reset.storage
             assert not reset.execute_button.enabled
+            assert not shell._learning_slot.props.get('active', False)
+            shell.show('learning')
+            assert shell._learning_slot.props.get('active') is True
             shell.close()
     finally:
         services.close()

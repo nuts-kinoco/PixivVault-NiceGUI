@@ -180,6 +180,7 @@ class LearningResetView:
             return
         if changed:
             self.notice.set_text('判定件数が変更されました。件数を確認して、もう一度お試しください。')
+            parent.reload_storage()
             parent._update_buttons()
             await self.refresh()
             return

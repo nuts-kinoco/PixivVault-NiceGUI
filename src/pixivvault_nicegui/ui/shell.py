@@ -454,9 +454,8 @@ class DemoShell:
     def _build_learning_reset(self, is_open):
         from .learning_reset import LearningResetView
 
-        storage = getattr(self.services, 'discovery', None) or self.services.learning
-        return LearningResetView(self.learning, storage, is_open=is_open,
-                                 ensure_parent=self._ensure_learning_view)
+        learning = self._ensure_learning_view(mount=False)
+        return LearningResetView(learning, learning.storage, is_open=is_open)
 
     def _build_automation_settings(self):
         self.automation.refresh_summary()
@@ -765,13 +764,16 @@ class DemoShell:
         self.theme_button.props(f'aria-label={label}')
         self.theme_tooltip.set_text(label)
 
-    def _ensure_learning_view(self):
+    def _ensure_learning_view(self, *, mount=True):
         if self.learning is None:
             from .learning_view import LearningView
+            from .deferred_slot import DeferredSlot
 
-            with self.content:
+            with self.content, DeferredSlot() as self._learning_slot:
                 self.learning = LearningView(self.services, on_open_preferences=self.open_preferences,
                                              on_history_count=self.set_view_history_count)
+        if mount:
+            self._learning_slot.mount()
         return self.learning
 
     def change_card_size(self, size: str) -> None:
