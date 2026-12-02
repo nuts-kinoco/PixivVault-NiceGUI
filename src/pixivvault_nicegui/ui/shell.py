@@ -68,6 +68,7 @@ class DemoShell:
         self.duplicate_view = None
         self.recommend_view = None
         self.personal_view = None
+        self._personal_inputs = None
         self.preferences_view = None
         self.profile_view = None
         self.get_recovery_view = None
@@ -216,6 +217,9 @@ class DemoShell:
                                                on_click=lambda _, tab=key: self._select_navigation(tab))
                             button.classes("pv-tab pv-hit28").props(f"flat no-caps data-testid=tab-{key}")
                             button.set_enabled(available)
+                            if available and key == 'personal':
+                                for event in ('pointerenter.once', 'focusin.once'):
+                                    button.on(event, self._prepare_personal_inputs, [])
                             if not available:
                                 button.tooltip("この起動設定では利用できません")
                             elif key in NAVIGATION_DESCRIPTIONS:
@@ -274,6 +278,13 @@ class DemoShell:
                     ui.button('閉じる', on_click=dialog.close).classes('pv-hit28').props(
                         'flat data-testid=db-warning-close')
                 entry.on_click(dialog.open)
+
+    def _prepare_personal_inputs(self):
+        if self.closed or self.personal_view is not None or self._personal_inputs is not None:
+            return
+        from .personal_ranking_view import PersonalRankingInputs
+        with self.content:
+            self._personal_inputs = PersonalRankingInputs()
 
     def _select_navigation(self, tab):
         self.show(tab)
@@ -663,7 +674,9 @@ class DemoShell:
             from .personal_ranking_view import PersonalRankingView
             with self.content:
                 self.personal_view = PersonalRankingView(self.services, card_size=self.card_size,
-                                                        on_size_change=self.change_card_size)
+                                                         on_size_change=self.change_card_size,
+                                                         inputs=self._personal_inputs)
+                self._personal_inputs = None
         if tab == 'dedup' and self.duplicate_view is None:
             from .duplicate_view import DuplicateView
             with self.content:

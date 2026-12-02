@@ -45,6 +45,35 @@ def test_premium_does_not_require_main_cookie_or_silent_fallback():
     with pytest.raises(RankingReadFailed):source.fetch(RankingQuery(tag='tag'))
 
 
+def test_personal_navigation_prepares_only_hidden_inputs_and_reuses_them():
+    from types import SimpleNamespace
+
+    from nicegui import Client, ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingInputs, PersonalRankingView
+
+    services = ApplicationServices(1)
+    reads = []
+    services.external_vault = SimpleNamespace(
+        ranking_preferences=lambda: reads.append('read') or {'tags': ['fixture']},
+        status=lambda: {}, close=lambda: None)
+    client = Client(ui.page('/_personal_navigation_inputs'))
+    try:
+        with client:
+            inputs = PersonalRankingInputs()
+            assert not inputs.root.visible
+            assert not reads
+            assert not any(e.props.get('data-testid') == 'gallery-scroll' for e in client.elements.values())
+            view = PersonalRankingView(services, inputs=inputs)
+            assert view.root.visible and view.tags is inputs.tags
+            assert view.selected_tags() == ('fixture',) and reads == ['read']
+            assert view.gallery.root.parent_slot.parent is view.filter_panel.parent_slot.parent
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
 def test_personal_filter_drawer_preserves_search_controls():
     from types import SimpleNamespace
 
