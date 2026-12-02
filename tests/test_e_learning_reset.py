@@ -410,6 +410,40 @@ async def test_lazy_reset_shows_restore_state_and_gates_execution(tmp_path, monk
         client.delete()
 
 
+async def test_reset_before_first_learning_tab_mount_updates_learning_state(tmp_path, monkeypatch):
+    services, client, _ = await _view(tmp_path, monkeypatch, 'reset-before-learning-mount', prefs=tmp_path / 'prefs')
+    from pixivvault_nicegui.ui.shell import DemoShell
+    try:
+        session = await services.learning.open_session()
+        await services.learning.record(session.session_id, Judgment('demo-0001', 'like', 'one'))
+        with client:
+            shell = DemoShell(services)
+            shell.open_preferences()
+            view = shell.learning
+            reset = shell.preferences_view.learning_reset
+            async with asyncio.timeout(5):
+                while view._storage_busy or not view._storage_ready:
+                    await asyncio.sleep(.01)
+            assert not shell._learning_slot.props.get('active', False)
+            await reset.open()
+            reset.confirm.set_value('1')
+            await reset.execute()
+            async with asyncio.timeout(5):
+                while view._storage_busy:
+                    await asyncio.sleep(.01)
+            assert await services.learning.judged_count() == 0
+            assert 'demo-0001' in {item.work_id for item in view.state.artworks}
+            assert not shell._learning_slot.props.get('active', False)
+            await shell.preferences_view.finish_editing()
+            shell.show('learning')
+            assert shell._learning_slot.props.get('active') is True
+            assert view.active
+            shell.close()
+    finally:
+        services.close()
+        client.delete()
+
+
 async def test_learning_open_does_not_create_a_second_history_dialog(tmp_path, monkeypatch):
     services, client, _ = await _view(tmp_path, monkeypatch, 'learning-history-lazy', prefs=tmp_path / 'prefs')
     from pixivvault_nicegui.ui.shell import DemoShell
