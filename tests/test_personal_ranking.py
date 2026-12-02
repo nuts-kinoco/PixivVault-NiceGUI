@@ -64,8 +64,12 @@ def test_personal_navigation_prepares_only_hidden_inputs_and_reuses_them():
             assert not inputs.root.visible
             assert not reads
             assert not any(e.props.get('data-testid') == 'gallery-scroll' for e in client.elements.values())
+            controls = (inputs.tags, inputs.filter_toggle, inputs.fetch_button, inputs.toolbar)
+            listeners = [tuple(control._event_listeners) for control in controls]
             view = PersonalRankingView(services, inputs=inputs)
             assert view.root.visible and view.tags is inputs.tags
+            assert all(listeners)
+            assert [tuple(control._event_listeners) for control in controls] == listeners
             assert view.selected_tags() == ('fixture',) and reads == ['read']
             assert view.gallery.root.parent_slot.parent is view.filter_panel.parent_slot.parent
             view.close()

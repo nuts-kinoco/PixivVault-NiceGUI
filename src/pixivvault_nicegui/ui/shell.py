@@ -217,9 +217,6 @@ class DemoShell:
                                                on_click=lambda _, tab=key: self._select_navigation(tab))
                             button.classes("pv-tab pv-hit28").props(f"flat no-caps data-testid=tab-{key}")
                             button.set_enabled(available)
-                            if available and key == 'personal':
-                                for event in ('pointerenter.once', 'focusin.once'):
-                                    button.on(event, self._prepare_personal_inputs, [])
                             if not available:
                                 button.tooltip("この起動設定では利用できません")
                             elif key in NAVIGATION_DESCRIPTIONS:
@@ -728,6 +725,8 @@ class DemoShell:
         self.gallery.root.set_visibility(tab == "ranking")
         if tab == "ranking":
             self.gallery.set_viewer_active(True)
+            if self._tab_available('personal'):
+                self._prepare_personal_inputs()
         if self.library is not None:
             self.library.root.set_visibility(tab == "library")
             if tab == "library":

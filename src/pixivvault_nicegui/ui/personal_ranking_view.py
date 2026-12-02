@@ -23,27 +23,34 @@ class PersonalRankingInputs:
     """Inactive navigation controls, independent of preferences, readers and result state."""
 
     def __init__(self):
+        self.view = None
         with ui.column().classes('pv-gallery pv-ranking-view pv-personal-ranking w-full').props(
                 'data-testid=personal-ranking-view') as self.root:
             self.root.set_visibility(False)
             with ui.row().classes('pv-nav-fixed-tools w-full'):
                 ui.label(PERSONAL_RANKING_LABEL).classes('pv-library-heading pv-serif-heading')
-                self.fetch_button = refresh_button(None, label='取得・更新', testid='personal-fetch')
+                self.fetch_button = refresh_button(lambda: self.view and self.view.refresh(),
+                                                  label='取得・更新', testid='personal-fetch')
                 self.fetch_button.set_text('取得・更新').props('no-caps')
                 self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
             self.toolbar, self.toggle, self.panel = manual_toolbar(
                 self.root, 'personal', (), index=1, title='絞り込み')
+            self.toolbar.on('toggle', lambda e: self.view and self.view._candidate_toolbar_changed(e),
+                            js_handler='event => emit(event.target.open)')
             self.panel.style('box-sizing:border-box')
             with self.panel:
                 with ui.row().classes('pv-personal-tag-entry items-center no-wrap gap-1'):
                     self.tags = ui.input('選択タグ', placeholder='タグを追加してEnter（AND 検索）').classes(
                         'pv-personal-tag-input').props('outlined dense data-testid=personal-tags aria-label="追加するタグ"')
+                    self.tags.on('keydown.enter', lambda e: self.view and self.view._submit_tag(e), js_handler=(
+                        '(event) => { if (!event.isComposing && event.keyCode !== 229) emit(event.target.value); }'))
                 self.r18 = ui.switch('R-18', value=True).classes('pv-filter-switch pv-focus-ring').props(
                     'data-testid=personal-r18')
                 self.r18.tooltip('R-18を含める')
                 self.ai = ui.switch('AI を除外', value=False).classes('pv-filter-switch pv-focus-ring').props(
                     'data-testid=personal-ai')
-                self.filter_toggle = ui.button('絞り込み', icon='filter_list').props(
+                self.filter_toggle = ui.button('絞り込み', icon='filter_list',
+                                               on_click=lambda: self.view and self.view._toggle_filters()).props(
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
 
 
@@ -139,10 +146,6 @@ class PersonalRankingView(RankingView):
         self.tags, self.r18, self.ai = inputs.tags, inputs.r18, inputs.ai
         self.filter_toggle = inputs.filter_toggle
         self.candidates_toolbar, self.candidates_toggle, panel = inputs.toolbar, inputs.toggle, inputs.panel
-        self.fetch_button.on_click(self.refresh)
-        self.filter_toggle.on_click(self._toggle_filters)
-        self.tags.on('keydown.enter', self._submit_tag, js_handler=(
-            '(event) => { if (!event.isComposing && event.keyCode !== 229) emit(event.target.value); }'))
         with self.root:
             self._candidates_open=saved.get(RANKING_CANDIDATES_OPEN_KEY,True) is not False
             self._render_selected_tags()
@@ -162,8 +165,6 @@ class PersonalRankingView(RankingView):
                         self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
             self.candidates_toggle.props['data-testid'] = 'personal-candidates-toggle'
             self.candidates_closed_label, self.candidates_open_label = self.candidates_toggle.default_slot.children
-            self.candidates_toolbar.on('toggle', self._candidate_toolbar_changed,
-                                       js_handler='event => emit(event.target.open)')
             self._apply_candidates_open()
             # 有効条件(NOW)チップ行（元 ranking_tab.py:2315-2356・filter_panel.py:350-379）。
             self.chips_row=ui.row().classes('items-center gap-2 w-full').props('data-testid=personal-chips')
@@ -189,6 +190,7 @@ class PersonalRankingView(RankingView):
             control.on_value_change(lambda _: self.server_changed())
         self._local_revision_timer=ui.timer(1.0, self._sync_local_context) if getattr(services, 'local_tag_view', None) is not None else None
         register_view_cleanup(self.client, self.close);self.availability();self._refresh_chips()
+        inputs.view = self
         self.root.set_visibility(True)
 
     def _build_filter_controls(self):
