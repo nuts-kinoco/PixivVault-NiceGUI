@@ -845,6 +845,8 @@ def register_pages(learning_sandbox: Path | None = None,
 
         add_startup(services.start_discovery_initial_load)
         app.on_shutdown(close_services)
+        from .ui.tailwind_candidates import register_tailwind_asset
+        register_tailwind_asset(app)
         ui.page("/")(activation.build_page if activation is not None else build_demo_page)
 
         @app.get("/healthz", include_in_schema=False)
