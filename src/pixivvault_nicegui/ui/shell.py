@@ -21,6 +21,7 @@ from .automation_dialog import AutomationDialog, PROCESSES
 from .navigation_labels import PERSONAL_RANKING_LABEL
 
 _NAV_SCRIPT = Path(__file__).with_name('navigation.js').read_text(encoding='utf-8')
+_SNAPSHOT_SCRIPT = Path(__file__).with_name('element_snapshots.js').read_text(encoding='utf-8')
 
 NAVIGATION = (
     ("download", "ダウンロード"), ("queue", "キュー"), ("failed", "失敗リスト"),
@@ -108,6 +109,7 @@ class DemoShell:
         self.dark_mode = ui.dark_mode(True)
         install_focus_recovery(self.client)
         ui.add_head_html(f"<script>{_NAV_SCRIPT}</script>")
+        ui.add_body_html(f'<script type="module">{_SNAPSHOT_SCRIPT}</script>')
         with ui.column().classes("pv-shell") as self.root:
             # 元 gui.py:6126 db_status_banner: ヘッダーより上、最上段に常時表示。
             self._build_db_banner()
