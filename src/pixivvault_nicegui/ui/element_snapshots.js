@@ -17,7 +17,11 @@ if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue
             // read of their containing descriptor's static attributes.
             for (const [key, value] of Object.entries(props)) {
                 if (value !== null && typeof value === 'object') {
-                    props[key] = Vue.reactive(value);
+                    // CardGrid publishes a complete replacement list on every
+                    // change. Its component reads card records but never edits
+                    // them; the new array still triggers the cards watcher.
+                    props[key] = element.tag === 'nicegui-card_grid' && key === 'cards'
+                        ? Vue.markRaw(value) : Vue.reactive(value);
                 }
             }
         }
