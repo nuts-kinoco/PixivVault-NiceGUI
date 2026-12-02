@@ -76,7 +76,7 @@ class PersonalRankingView(RankingView):
 
     def preferred_tags_in(self,tags):return False  # 青ハート印は世間ランキングだけ（元 ranking_tab.py:822）
     def _schedule_first_load(self):pass  # original auto-fetch is only the public ranking tab
-    def __init__(self,services,*,card_size='large',on_size_change=None):
+    def __init__(self,services,*,card_size='large',on_size_change=None, initially_active=False):
         self.services=services;self.proxy=_ViewServices(services);self.vault=getattr(services,'external_vault',None)
         reader=getattr(services,'live_client',None)
         self.source=PersonalRankingSource(PremiumSearch(self.vault,reader,preserve_expiry=True)) if self.vault or reader else None
@@ -161,18 +161,20 @@ class PersonalRankingView(RankingView):
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
-                                               defer_empty_viewer=True)
+                                               defer_empty_viewer=True, toolbar_host=panel)
                 self.gallery.owner = self
-                for control in tuple(self.gallery.toolbar.default_slot.children):
-                    control.move(panel)
-                self.gallery.toolbar.delete()
                 self.gallery.empty.set_text('検索結果はまだありません。')
                 self.gallery.empty.set_visibility(True)
                 self.gallery.counter.set_text('未取得')
         for control in (self.r18, self.ai):
             control.on_value_change(lambda _: self.server_changed())
         self._local_revision_timer=ui.timer(1.0, self._sync_local_context) if getattr(services, 'local_tag_view', None) is not None else None
-        register_view_cleanup(self.client, self.close);self.availability();self._refresh_chips()
+        register_view_cleanup(self.client, self.close)
+        self._refresh_chips()
+        if initially_active:
+            self.set_active(True)
+        else:
+            self.availability()
 
     def _build_filter_controls(self):
         if self.filter_panel.default_slot.children:

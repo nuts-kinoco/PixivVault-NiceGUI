@@ -25,10 +25,11 @@ class _ViewServices:
     def __getattr__(self,name):return getattr(self.parent,name)
 
 class _RankingGallery(GalleryView):
-    def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False):
+    def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False,
+                 toolbar_host=None):
         self._unavailable_works = set()
         super().__init__(services, card_size=card_size, on_size_change=on_size_change,
-                         defer_empty_viewer=defer_empty_viewer)
+                         defer_empty_viewer=defer_empty_viewer, toolbar_host=toolbar_host)
 
     def _build_viewer(self):
         super()._build_viewer()
@@ -159,11 +160,9 @@ class RankingView(RankingCardMenus):
             conditions.delete()
             self.notice=ui.label('条件を選び、取得してください。').props('role=status data-testid=ranking-notice')
             self._build_hide_status()
-            self.gallery=_RankingGallery(self.proxy,card_size=card_size,on_size_change=on_size_change)
+            self.gallery=_RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
+                                        toolbar_host=filter_controls)
             self.gallery.owner=self
-            for control in tuple(self.gallery.toolbar.default_slot.children):
-                control.move(filter_controls)
-            self.gallery.toolbar.delete()
             # Initial no-request state is not a successful empty response.
             self.gallery.empty.set_text('ランキングは未取得です。条件を選び「取得・更新」を押してください。')
         for control in (self.mode,self.content,self.r18,self.ai):

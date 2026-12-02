@@ -32,7 +32,7 @@ class GalleryView(ViewerController):
     SIZE_COLS = MAX_COLUMNS
 
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
-                 on_size_change=None, defer_empty_viewer=False) -> None:
+                 on_size_change=None, defer_empty_viewer=False, toolbar_host=None) -> None:
         self.services = services
         self.state = GalleryState(services.artworks)
         self.state.set_card_size(card_size)
@@ -46,7 +46,8 @@ class GalleryView(ViewerController):
         register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-gallery w-full gap-3") as self.root:
-            with ui.element("div").classes("pv-toolbar") as self.toolbar:
+            self.toolbar = toolbar_host if toolbar_host is not None else ui.element("div").classes("pv-toolbar")
+            with self.toolbar:
                 self.search_input = ui.input(
                     placeholder="作品名・作者・タグで検索",
                     on_change=lambda event: self.search(event.value),

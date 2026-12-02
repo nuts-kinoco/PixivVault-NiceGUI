@@ -665,7 +665,10 @@ class DemoShell:
             from .personal_ranking_view import PersonalRankingView
             with self.content:
                 self.personal_view = PersonalRankingView(self.services, card_size=self.card_size,
-                                                        on_size_change=self.change_card_size)
+                                                        on_size_change=self.change_card_size, initially_active=True)
+        elif self.personal_view is not None:
+            self.personal_view.root.set_visibility(tab == 'personal')
+            self.personal_view.set_active(tab == 'personal')
         if tab == 'dedup' and self.duplicate_view is None:
             from .duplicate_view import DuplicateView
             with self.content:
@@ -706,10 +709,6 @@ class DemoShell:
                     self.job_views[tab] = (DownloadView(self.services) if tab == "download" else
                                           QueueView(self.services, failed_only=tab == "failed",
                                                     alongside_legacy=tab == "failed" and use_legacy_failed))
-        for key, view in (('personal', self.personal_view),):
-            if view is not None:
-                view.root.set_visibility(tab == key)
-                view.set_active(tab == key)
         if self.backup_view is not None:
             self.backup_view.root.set_visibility(tab=='history')
             self.backup_view.set_active(tab=='history')

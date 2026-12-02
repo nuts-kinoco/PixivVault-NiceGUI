@@ -4,9 +4,7 @@
 // model bindings may also update props in place.
 const parse = window.parseElements;
 const normalize = window.replaceUndefinedAttributes;
-const render = window.renderRecursively;
 if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue) {
-    const leaves = new WeakMap();
     window.parseElements = raw => Vue.shallowReactive(parse(raw));
     window.replaceUndefinedAttributes = element => {
         normalize(element);
@@ -22,22 +20,6 @@ if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue
                     props[key] = Vue.reactive(value);
                 }
             }
-            if (!element.update_method && Object.keys(element.slots).length === 1 &&
-                !element.slots.default.template && !element.slots.default.ids.length &&
-                Object.entries(props).every(([key, value]) => !key.startsWith(':') &&
-                    (value === null || typeof value !== 'object'))) {
-                leaves.set(element, []);
-            }
         }
-    };
-    window.renderRecursively = (elements, id, context) => {
-        const leaf = leaves.get(elements[id]);
-        if (!leaf || context != null) return render(elements, id, context);
-        // The ID map invalidates this cache when the snapshot changes. A leaf
-        // has no child IDs for its parent to track. Vue keeps the component's
-        // own reactive state and effects running normally under v-memo.
-        const owner = Vue.getCurrentInstance();
-        if (leaf[0] && (leaf[0].ctx !== owner || !leaf[0].el?.isConnected)) leaf.length = 0;
-        return Vue.withMemo([], () => render(elements, id, context), leaf, 0);
     };
 }
