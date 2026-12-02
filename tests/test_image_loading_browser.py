@@ -171,6 +171,35 @@ def test_loading_animation_tracks_visibility_and_motion_preferences(image_page):
     page.wait_for_function("thirdRing.playState === 'finished'")
 
 
+def test_finishing_one_image_keeps_another_loading_ring_running(image_page):
+    page, pending, expect = image_page
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        Vue.createApp({render:() => Vue.h('div', [
+            Vue.h(VerifiedImage, {src:'/media/first', request_id:1, 'data-testid':'first-image'}),
+            Vue.h(VerifiedImage, {src:'/media/second', request_id:1, 'data-testid':'second-image'})
+        ])}).mount('#app');
+    }""")
+    first = page.get_by_test_id('first-image')
+    second = page.get_by_test_id('second-image')
+    expect(first.locator('.pv-image-ring')).to_be_visible()
+    expect(second.locator('.pv-image-ring')).to_be_visible()
+    page.wait_for_function("""() => {
+        const rings = [...document.querySelectorAll('.pv-image-ring')];
+        [window.firstRing, window.secondRing] = rings.map(ring => ring.getAnimations()[0]);
+        return firstRing?.playState === 'running' && secondRing?.playState === 'running';
+    }""")
+    page.evaluate('firstRing.cancel()')
+    resolve(page, pending, 'first')
+    expect(first.locator('[data-pv-displayed=true]')).to_be_visible()
+    page.evaluate('firstRing.play()')
+    page.wait_for_function("firstRing.playState === 'finished'")
+    assert page.evaluate("secondRing.playState === 'running'")
+    expect(second.locator('.pv-image-ring')).to_be_visible()
+    resolve(page, pending, 'second')
+    expect(second.locator('[data-pv-displayed=true]')).to_be_visible()
+
+
 def test_card_loading_delay_success_failure_and_missing(image_page):
     page, pending, expect = image_page
     # Satisfy this request immediately, inside the browser route handler.
