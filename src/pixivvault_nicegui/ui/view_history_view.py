@@ -367,7 +367,8 @@ class ViewHistoryView:
             library = getattr(services, 'library_snapshot', None)
             local_artwork = None
             if local_url is not None and local_url(wid, variant='view') and library is not None:
-                local_artwork = next((work.artwork for work in library().works if work.work_id == wid), None)
+                work = library().work_for_id(wid)
+                local_artwork = work.artwork if work is not None else None
             if local_artwork is not None:
                 selected_record = local_artwork
                 pin = services.acquire_library_images()

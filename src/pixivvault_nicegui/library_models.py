@@ -116,12 +116,16 @@ class LibrarySnapshot:
     author_capacities: Mapping[str, int | None] = field(default_factory=dict)
     author_names: Mapping[str, str] = field(default_factory=dict)
 
+    _positions: Mapping[str, int] = field(init=False, repr=False, compare=False)
+
     def __post_init__(self) -> None:
         items = tuple(self.works)
         if any(not isinstance(item, LibraryWork) for item in items):
             raise TypeError("snapshot works must be LibraryWork instances")
-        if len({item.work_id for item in items}) != len(items):
+        positions = {item.work_id: index for index, item in enumerate(items)}
+        if len(positions) != len(items):
             raise ValueError("duplicate work_id")
+        object.__setattr__(self, "_positions", MappingProxyType(positions))
         object.__setattr__(self, "works", items)
         capacities = dict(self.author_capacities)
         if any(not isinstance(key, str) or (value is not None and
@@ -132,6 +136,27 @@ class LibrarySnapshot:
         if any(type(key) is not str or type(value) is not str for key,value in names.items()):
             raise ValueError("invalid author directory")
         object.__setattr__(self,"author_names",MappingProxyType(names))
+
+    def work_for_id(self, work_id: str) -> LibraryWork | None:
+        index = self._positions.get(work_id)
+        return self.works[index] if index is not None else None
+
+    def with_history_updates(self, updates: dict[str, LibraryWork]) -> LibrarySnapshot:
+        if not updates:
+            return self
+        works = list(self.works)
+        for work_id, work in updates.items():
+            if not isinstance(work, LibraryWork) or work.work_id != work_id:
+                raise ValueError("history update changed work identity")
+            works[self._positions[work_id]] = work
+        # Replacements keep the original order and IDs. Reuse the verified index
+        # and immutable directories; only the tuple of references is new.
+        snapshot = object.__new__(LibrarySnapshot)
+        object.__setattr__(snapshot, "works", tuple(works))
+        object.__setattr__(snapshot, "_positions", self._positions)
+        object.__setattr__(snapshot, "author_capacities", self.author_capacities)
+        object.__setattr__(snapshot, "author_names", self.author_names)
+        return snapshot
 
     @property
     def authors(self) -> tuple[AuthorSummary, ...]:

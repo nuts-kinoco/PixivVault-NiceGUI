@@ -605,6 +605,7 @@ class ApplicationServices:
             try:
                 self.learning = LearningService(learning_sandbox, self.artworks)
                 self.learning._event_services = self
+                self.learning.prepare_library_history = self._project_library_history
             except Exception:
                 self.images.close()
                 if self.library_repository is not None:
@@ -890,6 +891,7 @@ class ApplicationServices:
                     saved_works=lambda: self.library.works, image_token=self.images.local_image_token,
                     local_saved_ids=lambda: (work.work_id for work in self.library.works))
                 self.discovery._event_services = self
+                self.discovery.prepare_library_history = self._project_library_history
                 self.local_tag_view = self.discovery.local_tag_view
             if self.discovery is not None and recommendation_preferences_root is not None:
                 from .recommendation_state import (DiscoveryRecommendationSource, CombinedRecommendationSource,
@@ -2889,56 +2891,59 @@ class ApplicationServices:
         if self.closing:
             raise RuntimeError("application services are closed")
         history = getattr(self, 'discovery', None) or getattr(self, 'learning', None)
-        counts = getattr(history, 'view_history_counts', None)
+        state = getattr(history, 'library_history_state', None)
+        if state is None:
+            counts, prepared = getattr(history, 'view_history_counts', None), None
+        else:
+            counts, prepared = state
         if counts is None:
             return self.library
-        base = self.library
-        includes_legacy = history.view_history_includes_legacy
-        cached = getattr(self, '_library_with_history', None)
-        same_base = cached is not None and cached[0] is base
-        if not same_base:
-            positions = {work.work_id: index for index, work in enumerate(base.works)}
-            legacy_ids = {work.work_id for work in base.works
-                          if work.view_count or work.artwork.viewed}
-            projected = base
-            changed_ids = counts.keys() | legacy_ids if includes_legacy else counts.keys()
-        else:
-            _, positions, legacy_ids, old_counts, old_includes_legacy, projected = cached
-            if old_counts is counts and old_includes_legacy == includes_legacy:
-                return projected
-            changed_ids = counts.keys() | old_counts.keys()
-            if old_includes_legacy != includes_legacy:
-                changed_ids |= legacy_ids
+        mode = history.view_history_includes_legacy
+        for cached in (prepared, getattr(self, '_library_with_history', None)):
+            if (cached is not None and cached[0] is self.library and cached[1] is counts
+                    and cached[2] == mode):
+                return cached[3]
+        projection = self._project_library_history(history, counts)
+        self._library_with_history = projection
+        return projection[3]
 
+    def _project_library_history(self, history, counts, changed_work=None):
         from dataclasses import replace
 
-        works = None
+        base = self.library
+        mode = history.view_history_includes_legacy
+        previous, cached = getattr(history, 'library_history_state', (None, None))
+        if cached is None or cached[0] is not base:
+            cached = getattr(self, '_library_with_history', None)
+        if cached is None or cached[0] is not base or cached[2] != mode:
+            projected = base
+            changed_ids = counts.keys()
+            if mode:
+                changed_ids = changed_ids | {work.work_id for work in base.works
+                                             if work.view_count or work.artwork.viewed}
+        else:
+            _, old_counts, _, projected = cached
+            if changed_work is not None and old_counts is previous:
+                changed_ids = (changed_work,)
+            else:
+                changed_ids = old_counts.keys() | counts.keys()
+
+        updates = {}
         for work_id in changed_ids:
+            source = base.work_for_id(work_id)
+            if source is None:
+                continue
             count = counts.get(work_id, 0)
-            if (same_base and old_includes_legacy == includes_legacy
-                    and old_counts.get(work_id, 0) == count):
-                continue
-            index = positions.get(work_id)
-            if index is None:
-                continue
-            source = base.works[index]
-            if includes_legacy or count:
-                count += 0 if includes_legacy else source.view_count
+            if mode or count:
+                count += 0 if mode else source.view_count
                 viewed = bool(count)
             else:
                 count, viewed = source.view_count, source.artwork.viewed
-            work = projected.works[index]
-            if work.view_count == count and work.artwork.viewed == viewed:
-                continue
-            if works is None:
-                works = list(projected.works)
-            works[index] = replace(source, view_count=count,
-                                   artwork=replace(source.artwork, viewed=viewed))
-        if works is not None:
-            projected = LibrarySnapshot(tuple(works), base.author_capacities, base.author_names)
-        # Keep the index and projection paired when another caller changes the base.
-        self._library_with_history = (base, positions, legacy_ids, counts, includes_legacy, projected)
-        return projected
+            work = projected.work_for_id(work_id)
+            if work.view_count != count or work.artwork.viewed != viewed:
+                updates[work_id] = replace(source, view_count=count,
+                                           artwork=replace(source.artwork, viewed=viewed))
+        return base, counts, mode, projected.with_history_updates(updates)
 
     def _validate_library_ids(self, snapshot):
         demo_ids = {art.work_id for art in self.artworks}

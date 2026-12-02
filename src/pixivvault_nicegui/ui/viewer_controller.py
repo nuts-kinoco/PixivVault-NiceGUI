@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from logging import getLogger
 
 from ..image_events import source_matches
@@ -33,7 +34,9 @@ class ViewerController:
         # A state generation alone can be reused and accept a stale browser load event.
         self._request_serial = 0
         self._open_serial = 0
-        self._history_attempted_serial = None
+        self._history_write = None
+        self._history_recorded_serial = None
+        self._history_pending_serial = None
         self.detail_open = False
         self._viewer_host = host
         self._folder_request = self._folder_target = None
@@ -120,6 +123,7 @@ class ViewerController:
     def open(self, work_id: str, page_no: int = 0) -> None:
         if self._viewer_active and self._viewer_state.open_artwork(work_id, page_no):
             self._open_serial += 1
+            self._history_write = self._history_writer_for_open()
             self._clear_stage2()
             self._quality = 'view'
             self.detail_open = False
@@ -441,39 +445,73 @@ class ViewerController:
                 self.viewer.download_button.disable()
                 self.dialog.open()
 
-    def _record_displayed_work(self):
-        serial = self._open_serial
-        if self._history_attempted_serial == serial:
-            return
-        art = self._viewer_state.selected_artwork
+    def _history_writer_for_open(self):
         storage = (getattr(self, '_history_storage', None)
                    or getattr(self.services, 'discovery', None)
                    or getattr(self.services, 'learning', None))
+        factory = getattr(storage, 'displayed_view_writer', None)
+        if factory is not None:
+            return factory()
         write = getattr(storage, 'record_view', None)
-        if write is None or getattr(self.services, 'closing', False):
+        if write is None:
+            return None
+
+        async def record(artwork, is_current):
+            if is_current():
+                await write(artwork.work_id, artwork=artwork)
+
+        return record
+
+    def _record_displayed_work(self):
+        serial = self._open_serial
+        if serial in (self._history_recorded_serial, self._history_pending_serial):
             return
+        art = self._viewer_state.selected_artwork
+        write = self._history_write
+        if write is None:
+            return
+
+        def running():
+            return not getattr(self.services, 'closing', False)
 
         def still_displayed():
             return (serial == self._open_serial and self._viewer_active
-                    and self._viewer_state.viewer_open
-                    and not getattr(self.services, 'closing', False))
+                    and self._viewer_state.viewer_open and self._viewer_state.selected_id == art.work_id
+                    and running())
 
         async def record():
-            for attempt in range(2):
-                if attempt and not still_displayed():
-                    return
-                try:
-                    await write(art.work_id, artwork=art)
-                except Exception as error:
-                    getLogger(__name__).warning('Viewing history write failed (%s)', type(error).__name__)
-                else:
-                    return
+            retry = False
+            delay = 0.1
+            try:
+                while not retry or still_displayed():
+                    if not running():
+                        return
+                    try:
+                        await write(art, still_displayed if retry else running)
+                    except Exception as error:
+                        if not retry:
+                            getLogger(__name__).warning('Viewing history write failed (%s)', type(error).__name__)
+                            retry = True
+                            continue
+                        # An outstanding SQLite lock can outlive the immediate retry.
+                        code = getattr(error, 'sqlite_errorcode', 0) or 0
+                        if (code & 0xff) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                            return
+                        await asyncio.sleep(delay)
+                        delay = min(2.0, delay * 2)
+                    else:
+                        if serial == self._open_serial:
+                            self._history_recorded_serial = serial
+                        return
+            finally:
+                if self._history_pending_serial == serial:
+                    self._history_pending_serial = None
 
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._history_attempted_serial = serial
+        self._history_pending_serial = serial
         loop.create_task(record())
 
     def _image_loaded(self, event) -> None:
@@ -892,6 +930,7 @@ class ViewerController:
                 self.close_viewer()
 
     def close_viewer(self, *, restore_focus: bool = True, park_decoded: bool = False) -> None:
+        self._history_write = None
         self._clear_stage2()
         if self._image_token is None and not self._viewer_state.viewer_open and not self.viewer.has_opened:
             return
@@ -914,6 +953,7 @@ class ViewerController:
         self.viewer_image.set_source("", **({"park_decoded": True} if park_decoded else {}))
 
     def _close_viewer_controller(self) -> None:
+        self._history_write = None
         self._clear_stage2()
         self._pixiv_actions.close()
         self._displayed_gif = None

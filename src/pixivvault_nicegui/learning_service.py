@@ -15,7 +15,7 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
-from threading import Lock
+from threading import Event, Lock
 from uuid import uuid4
 
 from .fixtures import generate_demo_artworks
@@ -366,20 +366,62 @@ class LearningService:
             self._executor.shutdown(wait=True, cancel_futures=False)
 
     view_history_revision = 0
-    view_history_counts = None
+    _history_clear_generation = 0
+    library_history_state = (None, None)  # published (counts, prepared library projection)
     view_history_includes_legacy = False
+
+    prepare_library_history = None
+
+    @property
+    def view_history_counts(self):
+        return self.library_history_state[0]
+
+    def _publish_view_history_counts(self, counts, changed_work=None):
+        # Build the display projection on the serial DB worker before exposing
+        # the new counts. A display-cache failure must never replay a committed open.
+        prepared = None
+        if self.prepare_library_history is not None:
+            try:
+                prepared = self.prepare_library_history(self, counts, changed_work)
+            except Exception:
+                _LOG.exception('Unable to prepare library history projection')
+        self.library_history_state = counts, prepared
+        self.view_history_revision += 1
 
     def _load_view_history_counts(self, db):
         if self.view_history_counts is None:
-            self.view_history_counts = dict(db.conn.execute(
-                'SELECT work_id, open_count FROM discovery_view_history'))
-            self.view_history_revision += 1
+            self._publish_view_history_counts(dict(db.conn.execute(
+                'SELECT work_id, open_count FROM discovery_view_history')))
 
-    async def record_view(self, work_id, *, artwork=None, is_current=None):
+    def displayed_view_writer(self):
+        """One confirmed open may commit once, and only on its side of a clear."""
+        generation = self._history_clear_generation
+        committed = Event()
+
+        async def record(artwork, is_current):
+            def pending():
+                return (generation == self._history_clear_generation
+                        and not committed.is_set() and is_current())
+
+            if pending():
+                await self.record_view(artwork.work_id, artwork=artwork,
+                                       is_current=pending, _committed=committed)
+
+        return record
+
+    async def record_view(self, work_id, *, artwork=None, is_current=None, _committed=None):
         from .bookmark_remote_adapter import thumbnail_url
 
+        committed = _committed if _committed is not None else Event()
+        generation = self._history_clear_generation
+        owner = getattr(self, '_event_services', None)
+
+        def current():
+            return (generation == self._history_clear_generation and not getattr(owner, 'closing', False)
+                    and (is_current is None or is_current()))
+
         def write():
-            if is_current is not None and not is_current():
+            if not current():
                 return
             candidate = self._metadata.get(work_id, {})
             if (artwork is None and work_id not in self._metadata or work_id.startswith('mock-')
@@ -392,15 +434,25 @@ class LearningService:
                 url = None
             db = self._database()
             self._load_view_history_counts(db)
-            if is_current is None or is_current():
+            counts = self.view_history_counts
+            updated = {**counts, work_id: counts.get(work_id, 0) + 1}
+
+            def publish():
+                committed.set()
+                self._publish_view_history_counts(updated, work_id)
+
+            if current():
                 db.record_discovery_open(work_id, url,
                     title=getattr(artwork, 'title', '') or candidate.get('title') or None,
                     author_name=getattr(artwork, 'author', '') or candidate.get('author_name') or None,
-                    author_id=getattr(artwork, 'author_id', None) or candidate.get('author_id'))
-                counts = self.view_history_counts
-                self.view_history_counts = {**counts, work_id: counts.get(work_id, 0) + 1}
-                self.view_history_revision += 1
-        return await self._wait(self._submit(write))
+                    author_id=getattr(artwork, 'author_id', None) or candidate.get('author_id'),
+                    on_commit=publish)
+
+        try:
+            return await self._wait(self._submit(write))
+        except Exception:
+            if not committed.is_set():
+                raise
 
     def _view_rows(self):
         db = self._database()
@@ -458,17 +510,27 @@ class LearningService:
         return result
 
     async def clear_view_history(self, expected):
+        cleared = Event()
+
+        def publish():
+            self._history_clear_generation += 1
+            cleared.set()
+            self._publish_view_history_counts({})
+
         def clear():
             from .shared_events import emit_shared
             owner = getattr(self, '_event_services', None)
             try:
                 if self._view_rows() != expected:
                     raise ValueError('history changed; refresh before clearing')
-                self._database().clear_discovery_view_history()
-                self.view_history_counts = {}
-                self.view_history_revision += 1
+                self._database().clear_discovery_view_history(on_commit=publish)
             except Exception:
-                emit_shared(owner, '閲覧履歴: 全件削除に失敗しました。', level='error')
-                raise
+                if not cleared.is_set():
+                    emit_shared(owner, '閲覧履歴: 全件削除に失敗しました。', level='error')
+                    raise
             emit_shared(owner, '閲覧履歴: 全件削除しました', level='success')
-        return await self._wait(self._submit(clear))
+        try:
+            return await self._wait(self._submit(clear))
+        except Exception:
+            if not cleared.is_set():
+                raise
