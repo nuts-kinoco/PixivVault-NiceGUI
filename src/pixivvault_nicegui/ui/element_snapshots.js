@@ -49,8 +49,14 @@ if (typeof parse === 'function' && typeof normalize === 'function' && typeof ren
             if (!button.node || button.owner !== owner) {
                 button.node = render(elements, id, context);
                 button.owner = owner;
+                button.slots = {...button.node.children, $stable: true};
+                return Vue.cloneVNode(button.node);
             }
-            return Vue.cloneVNode(button.node);
+            // Only a second render of this exact snapshot can reuse its
+            // slot definitions. Slot bodies themselves still read live IDs.
+            const vnode = Vue.cloneVNode(button.node);
+            vnode.children = button.slots;
+            return vnode;
         }
         layout.attrs ??= {
             id: 'c' + id, ref: 'r' + id, key: id,
