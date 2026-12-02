@@ -68,12 +68,12 @@ async def test_history_export_rows_match_original_columns(service):
     assert [r['work_id'] for r in rows] == ['demo-0001'] and rows[0]['verdict'] == 'superLike'
 
 
-async def _view(tmp_path, monkeypatch, name):
+async def _view(tmp_path, monkeypatch, name, *, prefs=None):
     from nicegui import Client, ui, core
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.ui.learning_view import LearningView
-    s = ApplicationServices(3, learning_sandbox=tmp_path / 'learning')
+    s = ApplicationServices(3, learning_sandbox=tmp_path / 'learning', preferences_root=prefs)
     client = Client(ui.page('/' + name))
     return s, client, LearningView
 
@@ -163,4 +163,26 @@ async def test_reset_failure_keeps_data_and_shows_no_raw_error(tmp_path, monkeyp
             v.close()
     finally:
         s.close()
+        client.delete()
+
+async def test_settings_learning_count_does_not_mount_learning_tab(tmp_path, monkeypatch):
+    services, client, _ = await _view(tmp_path, monkeypatch, 'reset-lazy-settings', prefs=tmp_path / 'prefs')
+    from pixivvault_nicegui.ui.shell import DemoShell
+    try:
+        session = await services.learning.open_session()
+        await services.learning.record(session.session_id, Judgment('demo-0001', 'like', 'a'))
+        with client:
+            shell = DemoShell(services)
+            shell.open_preferences()
+            reset = shell.preferences_view.learning_reset
+            assert shell.learning is None
+            assert await reset.refresh() == 1
+            assert reset.button.enabled and shell.learning is None
+            await reset.open()
+            assert reset.parent is shell.learning and reset.dialog.value
+            assert reset.parent.storage is reset.storage
+            assert not reset.execute_button.enabled
+            shell.close()
+    finally:
+        services.close()
         client.delete()

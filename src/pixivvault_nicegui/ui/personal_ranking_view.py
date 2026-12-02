@@ -109,9 +109,17 @@ class PersonalRankingView(RankingView):
         with ui.column().classes('pv-gallery pv-ranking-view pv-personal-ranking w-full').props('data-testid=personal-ranking-view') as self.root:
             with ui.row().classes('pv-nav-fixed-tools w-full') as fixed:
                 ui.label(PERSONAL_RANKING_LABEL).classes('pv-library-heading pv-serif-heading')
-            with ui.row().classes('pv-toolbar pv-tone-toolbar') as tools:
+                self.fetch_button=refresh_button(self.refresh,label='取得・更新',testid='personal-fetch')
+                self.fetch_button.set_text('取得・更新').props('no-caps')
+                self.fetch_button.props['aria-label'] = '取得・更新'
+                self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
+            self._candidates_open=saved.get(RANKING_CANDIDATES_OPEN_KEY,True) is not False
+            self.candidates_toolbar, self.candidates_toggle, panel = manual_toolbar(
+                self.root, 'personal', (), opened=self._candidates_open,
+                index=1, title='絞り込み')
+            panel.style('box-sizing:border-box')
+            with panel:
                 with ui.row().classes('pv-personal-tag-entry items-center no-wrap gap-1') as tag_entry:
-                    self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
                     self.tags = ui.input('選択タグ', placeholder='タグを追加してEnter（AND 検索）').classes('pv-personal-tag-input').props(
                         'outlined dense data-testid=personal-tags aria-label="追加するタグ"')
                     self.tags.on('keydown.enter', self._submit_tag, js_handler=(
@@ -121,33 +129,20 @@ class PersonalRankingView(RankingView):
                 # 元の借用検索は R-18 を API にも結果の絞り込みにも使わないので、切替で結果は変わらない。
                 self.r18=ui.switch('R-18',value=True).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-r18');self.r18.tooltip('R-18を含める')
                 self.ai=ui.switch('AI を除外',value=False).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-ai')
-                self.fetch_button=refresh_button(self.refresh,label='取得・更新',testid='personal-fetch')
-                self.fetch_button.set_text('取得・更新').props('no-caps')
-                self.fetch_button.props['aria-label'] = '取得・更新'
                 self.filter_toggle=ui.button('絞り込み',icon='filter_list',on_click=self._toggle_filters).props(
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
                 self._build_hide_manager()
-            # 副行（元 ranking_tab.py:2142-2166）。隠すのはラベルとチップだけで、トグルは常に出す（戻す導線を残す）。
-            # 開閉は設定 ranking_personal_candidates_open へ保存する。既定は開き。
-            self._candidates_open=saved.get(RANKING_CANDIDATES_OPEN_KEY,True) is not False
-            self.fetch_button.move(fixed)
-            self.tag_chips.move(fixed)
-            self._candidate_count = 0
-            with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row') as candidates:
-                self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
-                with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
-                    self.trend_row = ui.row().classes('pv-candidate-row no-wrap items-center gap-1')
-                    with ui.element('button').classes('pv-candidate-more pv-hit28 pv-focus-ring').props(
-                            'type=button hidden aria-expanded=false data-testid=personal-candidates-more') as self.candidates_more:
-                        ui.label('').classes('pv-candidate-count')
-                    self.candidates_menu = ui.column().classes('pv-candidate-menu').props(
-                        'hidden popover=manual role=group aria-label=ほかのよく効くタグ data-testid=personal-candidates-menu')
-                    self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
-            self.candidates_toolbar, self.candidates_toggle, panel = manual_toolbar(
-                self.root, 'personal', (*tools.default_slot.children, candidates), opened=self._candidates_open,
-                index=1, title='絞り込み')
-            panel.style('box-sizing:border-box')
-            tools.delete()
+                self._candidate_count = 0
+                with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row') as candidates:
+                    self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
+                    with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
+                        self.trend_row = ui.row().classes('pv-candidate-row no-wrap items-center gap-1')
+                        with ui.element('button').classes('pv-candidate-more pv-hit28 pv-focus-ring').props(
+                                'type=button hidden aria-expanded=false data-testid=personal-candidates-more') as self.candidates_more:
+                            ui.label('').classes('pv-candidate-count')
+                        self.candidates_menu = ui.column().classes('pv-candidate-menu').props(
+                            'hidden popover=manual role=group aria-label=ほかのよく効くタグ data-testid=personal-candidates-menu')
+                        self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
             self.candidates_toggle.props['data-testid'] = 'personal-candidates-toggle'
             self.candidates_closed_label, self.candidates_open_label = self.candidates_toggle.default_slot.children
             self.candidates_toolbar.on('toggle', self._candidate_toolbar_changed,

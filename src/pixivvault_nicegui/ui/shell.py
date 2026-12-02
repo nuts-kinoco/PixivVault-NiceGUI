@@ -454,8 +454,9 @@ class DemoShell:
     def _build_learning_reset(self, is_open):
         from .learning_reset import LearningResetView
 
-        learning = self._ensure_learning_view()
-        return LearningResetView(learning, learning.storage, is_open=is_open)
+        storage = getattr(self.services, 'discovery', None) or self.services.learning
+        return LearningResetView(self.learning, storage, is_open=is_open,
+                                 ensure_parent=self._ensure_learning_view)
 
     def _build_automation_settings(self):
         self.automation.refresh_summary()

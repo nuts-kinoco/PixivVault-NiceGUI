@@ -23,8 +23,11 @@ def description(judged):
 
 
 class LearningResetView:
-    def __init__(self, parent, storage, *, is_open=None):
+    def __init__(self, parent, storage, *, is_open=None, ensure_parent=None):
+        if parent is None and (is_open is None or ensure_parent is None):
+            raise ValueError('a lazy reset needs a dialog guard and a learning view factory')
         self.parent, self.storage = parent, storage
+        self._ensure_parent = ensure_parent
         self.is_open = is_open if is_open is not None else lambda: parent.active
         self.closed = self.busy = False
         self.judged = 0
@@ -73,11 +76,11 @@ class LearningResetView:
     def _can_open(self):
         p = self.parent
         return (not self.closed and not self.busy and self.is_open()
-                and not p.state.closed and not p.services.closing)
+                and (p is None or (not p.state.closed and not p.services.closing)))
 
     def _available(self):
         p = self.parent
-        return (self._can_open() and p._storage_ready and not p._storage_busy
+        return (p is not None and self._can_open() and p._storage_ready and not p._storage_busy
                 and not p.state.saving and not p._review_busy and not getattr(p, '_review_mutating', False))
 
     async def refresh(self):
@@ -101,6 +104,10 @@ class LearningResetView:
         # is still restoring its session. Execution still requires that session.
         if not self._can_open():
             return
+        # Settings can show the count without constructing an unrelated tab.
+        # Mount the shared Learning state only for the explicit reset flow.
+        if self.parent is None:
+            self.parent = self._ensure_parent()
         judged = await self.refresh()
         if judged <= 0 or not self._can_open():
             return
