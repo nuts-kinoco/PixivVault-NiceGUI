@@ -137,6 +137,40 @@ def test_retired_loading_animation_stays_stopped_after_screenshot_cleanup(image_
     expect(page.locator('[data-pv-displayed=true]')).to_have_attribute('src', '/media/next')
 
 
+def test_loading_animation_tracks_visibility_and_motion_preferences(image_page):
+    page, pending, expect = image_page
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        window.props = Vue.reactive({src:'/media/slow', request_id:1});
+        window.loadingApp = Vue.createApp({render:() => Vue.h(VerifiedImage, props)});
+        loadingApp.mount('#app');
+    }""")
+    expect(page.locator('.pv-image-ring')).to_be_visible()
+    page.wait_for_function("""() => {
+        window.firstRing = document.querySelector('.pv-image-ring').getAnimations()[0];
+        return firstRing?.playState === 'running';
+    }""")
+    page.evaluate("document.querySelector('#app').style.display='none'")
+    page.wait_for_function("firstRing.playState === 'idle'")
+    page.evaluate('firstRing.play()')
+    page.wait_for_function("firstRing.playState === 'finished'")
+    page.evaluate("document.querySelector('#app').style.display=''")
+    page.wait_for_function("""() => {
+        window.secondRing = document.querySelector('.pv-image-ring').getAnimations()[0];
+        return secondRing && secondRing !== firstRing && secondRing.playState === 'running';
+    }""")
+    page.emulate_media(reduced_motion='reduce')
+    page.wait_for_function("secondRing.playState === 'idle'")
+    assert page.locator('.pv-image-ring').evaluate('node => node.getAnimations().length') == 0
+    page.emulate_media(reduced_motion='no-preference')
+    page.wait_for_function("""() => {
+        window.thirdRing = document.querySelector('.pv-image-ring').getAnimations()[0];
+        return thirdRing && thirdRing !== secondRing && thirdRing.playState === 'running';
+    }""")
+    page.evaluate('thirdRing.cancel(); loadingApp.unmount(); thirdRing.play()')
+    page.wait_for_function("thirdRing.playState === 'finished'")
+
+
 def test_card_loading_delay_success_failure_and_missing(image_page):
     page, pending, expect = image_page
     # Satisfy this request immediately, inside the browser route handler.

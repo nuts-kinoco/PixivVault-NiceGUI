@@ -3,7 +3,7 @@ const LoadingStatus = {
   template: `
     <div class="pv-image-loading-status">
       <div role="status">
-        <span ref="ring" class="pv-image-ring" aria-hidden="true"></span>
+        <span ref="ring" class="pv-image-ring" style="animation:none" aria-hidden="true"></span>
         <span>画像を読み込んでいます</span>
       </div>
       <span v-if="elapsed" class="pv-image-loading-elapsed" aria-live="off">
@@ -13,21 +13,38 @@ const LoadingStatus = {
   `,
   mounted() {
     const ring = this.$refs.ring;
-    this.ringAnimations = new Set();
-    this.rememberRingAnimations = () => {
-      for (const animation of ring.getAnimations()) {
-        if (animation.animationName === 'pv-image-turn') this.ringAnimations.add(animation);
+    this.ringAlive = true;
+    this.ringAnimation = null;
+    this.ringMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.retireRingAnimation = () => {
+      if (!this.ringAnimation) return;
+      this.ringAnimation.effect?.updateTiming({iterations: 0});
+      this.ringAnimation.cancel();
+      this.ringAnimation = null;
+    };
+    this.syncRingAnimation = () => {
+      if (!this.ringAlive) return;
+      if (this.ringMotion.matches || document.hidden || !ring.isConnected || !ring.checkVisibility()) {
+        this.retireRingAnimation();
+      } else if (!this.ringAnimation) {
+        this.ringAnimation = ring.animate(
+          [{transform: 'rotate(0turn)'}, {transform: 'rotate(1turn)'}],
+          {duration: 1200, iterations: Infinity, easing: 'linear'},
+        );
       }
     };
-    ring.addEventListener('animationstart', this.rememberRingAnimations);
-    this.rememberRingAnimations();
+    this.ringObserver = new ResizeObserver(this.syncRingAnimation);
+    this.ringObserver.observe(ring);
+    this.ringMotion.addEventListener('change', this.syncRingAnimation);
+    document.addEventListener('visibilitychange', this.syncRingAnimation);
+    this.syncRingAnimation();
   },
   beforeUnmount() {
-    this.$refs.ring.removeEventListener('animationstart', this.rememberRingAnimations);
-    for (const animation of this.ringAnimations) {
-      animation.effect?.updateTiming({iterations: 0});
-      animation.cancel();
-    }
+    this.ringAlive = false;
+    this.ringObserver.disconnect();
+    this.ringMotion.removeEventListener('change', this.syncRingAnimation);
+    document.removeEventListener('visibilitychange', this.syncRingAnimation);
+    this.retireRingAnimation();
   },
 };
 

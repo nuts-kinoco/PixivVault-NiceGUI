@@ -42,6 +42,13 @@ def make_personal_ranking(services):
     return view
 
 
+def make_learning_history(services):
+    view = LearningView(services)
+    assert view._view_history is None
+    assert view.view_history is view._view_history
+    return view
+
+
 CASES = {
     'gallery': GalleryView,
     'ranking': RankingView,
@@ -54,7 +61,7 @@ CASES = {
     'author': lambda services: AuthorBrowseView(services, Reader()),
     'header-history': lambda services: ViewHistoryView(
         HeaderHistoryHost(SimpleNamespace(services=services, content=ui.column()), None), None),
-    'learning-history': LearningView,
+    'learning-history': make_learning_history,
 }
 
 
