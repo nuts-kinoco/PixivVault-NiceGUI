@@ -410,6 +410,14 @@ async def test_shelf_next_page_only_reaches_existing_renderer_slot_after_cache_a
             shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
             await shelf._lookahead
             assert '/101/0/view.png' in shelf.viewer_image.props['preload_src']
+            shelf.move_page(-1)
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
+            shelf.move_page(1)
+            # From here the reader has continued navigating without reopening.
+            assert '/101/2/view.png' in shelf.viewer_image.props['preload_src']
+            shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+            await shelf._lookahead
             shelf.move_page(1)
             shelf.close_viewer()
             shelf.open('101', 0)

@@ -20,6 +20,7 @@ class SavedAuthorGallery(GalleryView):
         self._resume_epoch = 0
         self._page_step = 1
         self._last_turn = None
+        self._reopen_turn = None
         self._lookahead = None
         self._lookahead_pending = None
         self._request_media_receipt = None
@@ -52,6 +53,7 @@ class SavedAuthorGallery(GalleryView):
 
     def clear(self):
         self._last_turn = None
+        self._reopen_turn = None
         self._resume_epoch += 1
         self._lookahead_pending = None
         self.set_viewer_active(False)
@@ -187,8 +189,8 @@ class SavedAuthorGallery(GalleryView):
 
     def _renderer_neighbors(self, work, page, count):
         direction = self._page_step
-        if self._last_turn is not None and self._last_turn[:2] == (work, page):
-            direction = self._last_turn[2]
+        if self._reopen_turn is not None and self._reopen_turn[:2] == (work, page):
+            direction = self._reopen_turn[2]
         ahead, behind = page + direction, page - direction
         previous = (work, behind) if 0 <= behind < count else None
         if 0 <= ahead < count:
@@ -215,6 +217,7 @@ class SavedAuthorGallery(GalleryView):
         if not self._bound(self.state, self.local_pin):
             self.status('保存先が更新されました。「保存済み」を開き直してください。')
             return
+        self._reopen_turn = self._last_turn
         super().open(work_id, page_no)
 
     def move_page(self, delta):
@@ -229,6 +232,9 @@ class SavedAuthorGallery(GalleryView):
         super().move_page(delta)
         if state.selected_page == page:
             self._page_step = previous_step
+            return
+        if self._reopen_turn is not None and self._reopen_turn[:2] == identity:
+            self._reopen_turn = None
         if not confirmed or abs(state.selected_page - page) != 1:
             return
         # Only an interior turn needs a choice between two cached neighbors.
