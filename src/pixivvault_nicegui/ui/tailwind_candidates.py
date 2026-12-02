@@ -21,7 +21,7 @@ def register_tailwind_asset(app):
     adapter = Path(__file__).with_suffix('.js').read_bytes()
     # Leave Vn (source stylesheet changes), the compiler, and the original
     # serialized build queue intact. Both HTTP and desktop use this asset.
-    source = source.replace(b'function Rn(t)', adapter + b'\nfunction Rn(t)', 1)
+    source = source.replace(b'async function Rn(t)', adapter + b'\nasync function Rn(t)', 1)
     source = source.replace(b'of document.querySelectorAll("[class]")', b'of classElements(t==="full")', 1)
     source = source.replace(b'for(let e of t){for(let i of e.addedNodes)',
                             b'for(let e of t){recordClassChanges(e);for(let i of e.addedNodes)', 1)
