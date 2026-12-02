@@ -7,6 +7,7 @@ const normalize = window.replaceUndefinedAttributes;
 const render = window.renderRecursively;
 if (typeof parse === 'function' && typeof normalize === 'function' && typeof render === 'function' && window.Vue) {
     const native = new WeakMap();
+    const buttons = new WeakMap();
     window.parseElements = raw => Vue.shallowReactive(parse(raw));
     window.replaceUndefinedAttributes = element => {
         normalize(element);
@@ -24,18 +25,33 @@ if (typeof parse === 'function' && typeof normalize === 'function' && typeof ren
             }
             // A plain native text/layout element has no component slots or
             // event closures to compile. Its children are still rendered live.
-            if ((element.tag === 'div' || element.tag === 'span') && !element.events.length &&
-                Object.keys(element.slots).length === 1 && !element.slots.default.template &&
-                Object.entries(props).every(([name, value]) => !name.startsWith(':') &&
-                    (value === null || typeof value !== 'object'))) {
-                native.set(element, {attrs: null});
+            const literal = Object.entries(props).every(([name, value]) => !name.startsWith(':') &&
+                (value === null || typeof value !== 'object'));
+            if (literal && Object.keys(element.slots).length === 1 && !element.slots.default.template) {
+                if ((element.tag === 'div' || element.tag === 'span') && !element.events.length) {
+                    native.set(element, {attrs: null});
+                } else if (element.tag === 'q-btn') {
+                    buttons.set(element, {});
+                }
             }
         }
     };
     window.renderRecursively = function renderElement(elements, id, context) {
         const element = elements[id];
         const layout = native.get(element);
-        if (!layout) return render(elements, id, context);
+        if (!layout) {
+            const button = buttons.get(element);
+            if (!button || context != null) return render(elements, id, context);
+            // Reusing the server listener functions avoids updating an
+            // unchanged button just because its parent was rendered. Slots
+            // still resolve child IDs live. Never mount the prototype VNode.
+            const owner = Vue.getCurrentInstance();
+            if (!button.node || button.owner !== owner) {
+                button.node = render(elements, id, context);
+                button.owner = owner;
+            }
+            return Vue.cloneVNode(button.node);
+        }
         layout.attrs ??= {
             id: 'c' + id, ref: 'r' + id, key: id,
             class: element.class.join(' ') || undefined,
