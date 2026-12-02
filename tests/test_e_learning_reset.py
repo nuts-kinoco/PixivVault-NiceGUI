@@ -69,6 +69,38 @@ async def test_reset_count_check_serializes_with_another_sqlite_writer(service):
         writer.close()
 
 
+async def test_conditional_reset_survives_cancellation_after_acceptance(service):
+    from threading import Event
+
+    session = await service.open_session()
+    await service.record(session.session_id, Judgment('demo-0001', 'like', 'first'))
+    entered, release = Event(), Event()
+    original = service._reset
+
+    def blocked(*, expected_count=None):
+        entered.set()
+        assert release.wait(5)
+        return original(expected_count=expected_count)
+
+    service._reset = blocked
+    pending = service.submit_reset(expected_count=1)
+    waiter = asyncio.create_task(service._wait(pending))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        release.set()
+        async with asyncio.timeout(5):
+            while not pending.done():
+                await asyncio.sleep(.01)
+        assert pending.result()['history'] == 1
+        assert await service.judged_count() == 0
+        assert service.reset_revision == 1
+    finally:
+        release.set()
+
+
 async def test_reset_is_durable_across_reopen(tmp_path):
     s = LearningService(tmp_path / 'learning', generate_demo_artworks(3))
     try:
