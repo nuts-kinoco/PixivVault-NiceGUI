@@ -25,10 +25,11 @@ class _ViewServices:
     def __getattr__(self,name):return getattr(self.parent,name)
 
 class _RankingGallery(GalleryView):
-    def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False):
+    def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False,
+                 defer_empty_grid=False):
         self._unavailable_works = set()
         super().__init__(services, card_size=card_size, on_size_change=on_size_change,
-                         defer_empty_viewer=defer_empty_viewer)
+                         defer_empty_viewer=defer_empty_viewer, defer_empty_grid=defer_empty_grid)
 
     def _build_viewer(self):
         super()._build_viewer()

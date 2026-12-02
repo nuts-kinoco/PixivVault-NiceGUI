@@ -1381,6 +1381,31 @@ def test_neon_scheduler_content_reachable(zoom_page, height):
         assert control.evaluate('''e => { const r=e.getBoundingClientRect(); const d=e.closest('.pv-automation-dialog').getBoundingClientRect(); return r.top >= d.top && r.bottom <= d.bottom; }''')
 
 
+def test_personal_ranking_deferred_grid_keeps_results_and_filters(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-personal').click()
+    root = page.get_by_test_id('personal-ranking-view')
+    expect(root).to_be_visible()
+    expect(root.locator('.pv-grid')).to_have_count(0)
+    expect(root.get_by_test_id('personal-tags')).to_be_visible()
+    root.get_by_test_id('personal-fetch').click()
+    grid = root.locator('.pv-grid')
+    expect(grid.locator('.pv-card').first).to_be_visible()
+    page.evaluate("window.personalGridBefore = document.querySelector('.pv-personal-ranking .pv-grid')")
+    root.get_by_test_id('personal-filter-toggle').click()
+    include = root.get_by_role('textbox', name='含むタグ（1 件ずつ改行）', exact=True)
+    include.fill('synthetic-no-such-tag')
+    include.blur()
+    expect(root.get_by_text('条件に一致する作品は0件です。条件を変更してください。')).to_be_visible()
+    include.fill('')
+    include.blur()
+    expect(grid.locator('.pv-card').first).to_be_visible()
+    assert page.evaluate("document.querySelector('.pv-personal-ranking .pv-grid') === window.personalGridBefore")
+
+
 def test_personal_ranking_mounts_filter_controls_when_first_opened(zoom_page):
     from playwright.sync_api import expect
 
