@@ -106,6 +106,37 @@ def mount_cards(page, paths):
     }""", paths)
 
 
+def test_retired_loading_animation_stays_stopped_after_screenshot_cleanup(image_page):
+    page, pending, expect = image_page
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        window.props = Vue.reactive({src:'/media/slow', request_id:1});
+        Vue.createApp({render:() => Vue.h(VerifiedImage, props)}).mount('#app');
+    }""")
+    ring = page.locator('.pv-image-ring')
+    expect(ring).to_be_visible()
+    page.wait_for_function("""() => {
+        window.retiredRing = document.querySelector('.pv-image-ring')?.getAnimations()[0];
+        return !!window.retiredRing;
+    }""")
+    # Screenshot cleanup may resume the animation after its image completed.
+    page.evaluate('retiredRing.cancel()')
+    resolve(page, pending, 'slow')
+    expect(page.locator('[data-pv-displayed=true]')).to_be_visible()
+    page.evaluate('retiredRing.play()')
+    page.wait_for_timeout(50)
+    assert page.evaluate("""() => retiredRing.playState !== 'running' ||
+        retiredRing.effect.target.checkVisibility()""")
+    page.evaluate("props.src='/media/next'; props.request_id++")
+    expect(page.locator('.pv-image-ring')).to_be_visible()
+    assert page.evaluate("""() => {
+        const current = document.querySelector('.pv-image-ring').getAnimations()[0];
+        return current && current !== retiredRing && current.playState === 'running';
+    }""")
+    resolve(page, pending, 'next')
+    expect(page.locator('[data-pv-displayed=true]')).to_have_attribute('src', '/media/next')
+
+
 def test_card_loading_delay_success_failure_and_missing(image_page):
     page, pending, expect = image_page
     # Satisfy this request immediately, inside the browser route handler.

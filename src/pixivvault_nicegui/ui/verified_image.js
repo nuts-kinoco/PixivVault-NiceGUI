@@ -3,7 +3,7 @@ const LoadingStatus = {
   template: `
     <div class="pv-image-loading-status">
       <div role="status">
-        <span class="pv-image-ring" aria-hidden="true"></span>
+        <span ref="ring" class="pv-image-ring" aria-hidden="true"></span>
         <span>画像を読み込んでいます</span>
       </div>
       <span v-if="elapsed" class="pv-image-loading-elapsed" aria-live="off">
@@ -11,6 +11,24 @@ const LoadingStatus = {
       </span>
     </div>
   `,
+  mounted() {
+    const ring = this.$refs.ring;
+    this.ringAnimations = new Set();
+    this.rememberRingAnimations = () => {
+      for (const animation of ring.getAnimations()) {
+        if (animation.animationName === 'pv-image-turn') this.ringAnimations.add(animation);
+      }
+    };
+    ring.addEventListener('animationstart', this.rememberRingAnimations);
+    this.rememberRingAnimations();
+  },
+  beforeUnmount() {
+    this.$refs.ring.removeEventListener('animationstart', this.rememberRingAnimations);
+    for (const animation of this.ringAnimations) {
+      animation.effect?.updateTiming({iterations: 0});
+      animation.cancel();
+    }
+  },
 };
 
 export default {
