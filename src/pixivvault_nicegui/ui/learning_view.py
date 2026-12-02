@@ -345,8 +345,7 @@ class LearningView:
                         element.move(self.trend_main)
                 self.trend_button.set_visibility(False)
             self.review_button = ui.button('振り返り', on_click=self.open_review).classes('pv-learning-mode').props('flat dense no-caps data-testid=learning-review-open')
-            from .view_history_view import ViewHistoryView
-            self.view_history = ViewHistoryView(self, self.storage)
+            self._view_history = None
 
             self.review_button.set_visibility(self.storage is not None)
             self.swipe_area = ui.column().classes('pv-learning-swipe w-full')
@@ -411,6 +410,14 @@ class LearningView:
         else:
             self.picture.set_visibility(False)
             self.reload_storage()
+
+    @property
+    def view_history(self):
+        if self._view_history is None:
+            from .view_history_view import ViewHistoryView
+            with self.swipe_area:
+                self._view_history = ViewHistoryView(self, self.storage)
+        return self._view_history
 
     @staticmethod
     def _click_js(intent: str = '') -> str:
@@ -1149,7 +1156,8 @@ class LearningView:
                 or (self._review_mutating and review_queue is None)):
             return False
         self._stop_candidate_refill()
-        self.view_history.viewer.close_viewer(restore_focus=False)
+        if self._view_history is not None:
+            self._view_history.viewer.close_viewer(restore_focus=False)
         self._storage_busy = True
         self._render_review()
         self._storage_ready = False
@@ -1243,9 +1251,10 @@ class LearningView:
         self.root.set_visibility(self.active)
         if not self.active:
             self.toast.hide()
-            self.view_history.hide()
-            self.view_history.dialog.close()
-            self.view_history.viewer.close_viewer(restore_focus=False)
+            if self._view_history is not None:
+                self._view_history.hide()
+                self._view_history.dialog.close()
+                self._view_history.viewer.close_viewer(restore_focus=False)
             self.close_summary()
             self._summary_epoch += 1
             self._summary_retrying = False
@@ -2695,7 +2704,8 @@ class LearningView:
         if self._local_revision_task is not None:
             self._local_revision_task.cancel()
         self.toast.close()
-        self.view_history.close()
+        if self._view_history is not None:
+            self._view_history.close()
         self._stop_initial_load()
         self._stop_candidate_refill()
         self._stop_prefetch(close=True)

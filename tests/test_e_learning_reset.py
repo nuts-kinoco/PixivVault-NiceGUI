@@ -186,3 +186,53 @@ async def test_settings_learning_count_does_not_mount_learning_tab(tmp_path, mon
     finally:
         services.close()
         client.delete()
+
+
+async def test_lazy_reset_shows_restore_state_and_gates_execution(tmp_path, monkeypatch):
+    services, client, LearningView = await _view(tmp_path, monkeypatch, 'reset-restore-state', prefs=tmp_path / 'prefs')
+    from pixivvault_nicegui.ui.shell import DemoShell
+    monkeypatch.setattr(LearningView, 'reload_storage', lambda self, **kwargs: False)
+    try:
+        session = await services.learning.open_session()
+        await services.learning.record(session.session_id, Judgment('demo-0001', 'like', 'a'))
+        with client:
+            shell = DemoShell(services)
+            shell.open_preferences()
+            reset = shell.preferences_view.learning_reset
+            await reset.open()
+            parent = reset.parent
+            parent._storage_busy = True
+            parent._storage_ready = False
+            reset.confirm.set_value('1')
+            assert not reset.execute_button.enabled
+            assert '読み込' in reset.readiness.text
+            parent._storage_busy = False
+            reset.sync()
+            assert not reset.execute_button.enabled
+            assert '再読込' in reset.readiness.text
+            parent._storage_ready = True
+            reset.sync()
+            assert reset.execute_button.enabled
+            assert reset.readiness.text == ''
+            shell.close()
+    finally:
+        services.close()
+        client.delete()
+
+
+async def test_learning_open_does_not_create_a_second_history_dialog(tmp_path, monkeypatch):
+    services, client, _ = await _view(tmp_path, monkeypatch, 'learning-history-lazy', prefs=tmp_path / 'prefs')
+    from pixivvault_nicegui.ui.shell import DemoShell
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('learning')
+            history_dialogs = [element for element in client.elements.values()
+                               if element.props.get('data-testid') == 'view-history-dialog']
+            assert history_dialogs == [shell.view_history.dialog]
+            await shell.open_view_history()
+            assert shell.view_history.dialog.value
+            shell.close()
+    finally:
+        services.close()
+        client.delete()

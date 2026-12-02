@@ -46,6 +46,7 @@ class LearningResetView:
             self.title = ui.label().classes('pv-view-title')
             self.warning = ui.label(
                 '削除すると元に戻せません。件数を入力すると「学習状況をリセット」が押せます。').classes('pv-subtitle')
+            self.readiness = ui.label('').props('role=status data-testid=learning-reset-readiness')
             self.confirm = ui.input(label='件数を入力').props('outlined dense autofocus inputmode=numeric data-testid=learning-reset-confirm')
             with ui.row().classes('w-full justify-end'):
                 self.export_button = ui.button('CSV出力', icon='file_download', on_click=self.export).props(
@@ -58,9 +59,13 @@ class LearningResetView:
         self.confirm.on_value_change(lambda _: self.sync())
         self.dialog.on('hide', self.hide)
         self.initial = ui.timer(.1, self.refresh, once=True)
+        self.readiness_timer = None
 
     def hide(self):
         self.generation += 1
+        if self.readiness_timer is not None:
+            self.readiness_timer.cancel()
+            self.readiness_timer = None
 
     def _confirmed(self):
         try:
@@ -69,7 +74,18 @@ class LearningResetView:
             return False
 
     def sync(self):
-        self.execute_button.set_enabled(not self.busy and self._confirmed())
+        available = self._available()
+        self.execute_button.set_enabled(available and self._confirmed())
+        parent = self.parent
+        if parent is None or available:
+            message = ''
+        elif not parent._storage_ready and parent._storage_busy:
+            message = '保存状態を読み込んでいます…'
+        elif not parent._storage_ready:
+            message = '学習タブで「保存状態を再読込」してください。'
+        else:
+            message = '学習処理の完了を待ってください。'
+        self.readiness.set_text(message)
         self.export_button.set_enabled(not self.busy)
         self.close_button.set_enabled(not self.busy)
 
@@ -116,6 +132,10 @@ class LearningResetView:
         self.confirm.set_value('')
         self.sync()
         self.dialog.open()
+        if self.readiness_timer is not None:
+            self.readiness_timer.cancel()
+        with self.dialog:
+            self.readiness_timer = ui.timer(.1, self.sync)
 
     async def export(self):
         try:
@@ -168,4 +188,7 @@ class LearningResetView:
         self.closed = True
         self.generation += 1
         self.initial.cancel()
+        if self.readiness_timer is not None:
+            self.readiness_timer.cancel()
+            self.readiness_timer = None
         self.dialog.close()

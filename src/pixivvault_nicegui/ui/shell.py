@@ -771,9 +771,6 @@ class DemoShell:
 
             with self.content:
                 self.learning = LearningView(self.services, on_open_preferences=self.open_preferences)
-            history_view = getattr(self.learning, 'view_history', None)
-            if history_view is not None:
-                history_view.on_count = self.set_view_history_count
         return self.learning
 
     def change_card_size(self, size: str) -> None:
