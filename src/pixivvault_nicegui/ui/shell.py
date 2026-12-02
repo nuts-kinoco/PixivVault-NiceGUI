@@ -68,7 +68,6 @@ class DemoShell:
         self.duplicate_view = None
         self.recommend_view = None
         self.personal_view = None
-        self._personal_inputs = None
         self.preferences_view = None
         self.profile_view = None
         self.get_recovery_view = None
@@ -275,13 +274,6 @@ class DemoShell:
                     ui.button('閉じる', on_click=dialog.close).classes('pv-hit28').props(
                         'flat data-testid=db-warning-close')
                 entry.on_click(dialog.open)
-
-    def _prepare_personal_inputs(self):
-        if self.closed or self.personal_view is not None or self._personal_inputs is not None:
-            return
-        from .personal_ranking_view import PersonalRankingInputs
-        with self.content:
-            self._personal_inputs = PersonalRankingInputs()
 
     def _select_navigation(self, tab):
         self.show(tab)
@@ -671,9 +663,7 @@ class DemoShell:
             from .personal_ranking_view import PersonalRankingView
             with self.content:
                 self.personal_view = PersonalRankingView(self.services, card_size=self.card_size,
-                                                         on_size_change=self.change_card_size,
-                                                         inputs=self._personal_inputs)
-                self._personal_inputs = None
+                                                        on_size_change=self.change_card_size)
         if tab == 'dedup' and self.duplicate_view is None:
             from .duplicate_view import DuplicateView
             with self.content:
@@ -725,8 +715,6 @@ class DemoShell:
         self.gallery.root.set_visibility(tab == "ranking")
         if tab == "ranking":
             self.gallery.set_viewer_active(True)
-            if self._tab_available('personal'):
-                self._prepare_personal_inputs()
         if self.library is not None:
             self.library.root.set_visibility(tab == "library")
             if tab == "library":
