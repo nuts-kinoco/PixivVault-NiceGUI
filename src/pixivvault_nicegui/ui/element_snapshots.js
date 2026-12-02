@@ -4,7 +4,9 @@
 // model bindings may also update props in place.
 const parse = window.parseElements;
 const normalize = window.replaceUndefinedAttributes;
-if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue) {
+const render = window.renderRecursively;
+if (typeof parse === 'function' && typeof normalize === 'function' && typeof render === 'function' && window.Vue) {
+    const native = new WeakMap();
     window.parseElements = raw => Vue.shallowReactive(parse(raw));
     window.replaceUndefinedAttributes = element => {
         normalize(element);
@@ -17,13 +19,31 @@ if (typeof parse === 'function' && typeof normalize === 'function' && window.Vue
             // read of their containing descriptor's static attributes.
             for (const [key, value] of Object.entries(props)) {
                 if (value !== null && typeof value === 'object') {
-                    // CardGrid publishes a complete replacement list on every
-                    // change. Its component reads card records but never edits
-                    // them; the new array still triggers the cards watcher.
-                    props[key] = element.tag === 'nicegui-card_grid' && key === 'cards'
-                        ? Vue.markRaw(value) : Vue.reactive(value);
+                    props[key] = Vue.reactive(value);
                 }
             }
+            // A plain native text/layout element has no component slots or
+            // event closures to compile. Its children are still rendered live.
+            if ((element.tag === 'div' || element.tag === 'span') && !element.events.length &&
+                Object.keys(element.slots).length === 1 && !element.slots.default.template &&
+                Object.entries(props).every(([name, value]) => !name.startsWith(':') &&
+                    (value === null || typeof value !== 'object'))) {
+                native.set(element, {attrs: null});
+            }
         }
+    };
+    window.renderRecursively = function renderElement(elements, id, context) {
+        const element = elements[id];
+        const layout = native.get(element);
+        if (!layout) return render(elements, id, context);
+        layout.attrs ??= {
+            id: 'c' + id, ref: 'r' + id, key: id,
+            class: element.class.join(' ') || undefined,
+            style: Object.entries(element.style).map(([p, v]) => p + ':' + v + ';').join('') || undefined,
+            ...element.props,
+        };
+        const children = element.slots.default.ids.map(child => renderElement(elements, child, context));
+        if (element.text !== null) children.unshift(element.text);
+        return Vue.h(element.tag, layout.attrs, children);
     };
 }
