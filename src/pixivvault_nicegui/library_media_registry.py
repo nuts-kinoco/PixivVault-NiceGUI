@@ -21,6 +21,7 @@ class _Version:
     preview: object | None = None
     refs: int = 0
     thumbnail_tokens: dict[str, str] = field(default_factory=dict)
+    reading_proof: tuple | None = None
 
     def close(self) -> None:
         if self.local is not None:
@@ -96,11 +97,11 @@ class PinnedLibraryImages:
             return None
         return self.registry.shelf_saved_image(self.token, work_id, page_no)
 
-    def shelf_reading_page(self, work_id, page_no, *, load=False, expected=None):
+    def shelf_reading_page(self, work_id, page_no, *, load=False, expected=None, match_identity=None):
         if self.closed:
             return None
         return self.registry.shelf_reading_page(self.token, work_id, page_no,
-                                                load=load, expected=expected)
+                                                load=load, expected=expected, match_identity=match_identity)
 
     def shelf_visible_page(self, work_id, source_page):
         if self.closed:
@@ -514,7 +515,7 @@ class LibraryImageRegistry:
         finally:
             self.release(token)
 
-    def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None):
+    def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None, match_identity=None):
         """Identify verified page content independently of its storage location."""
         with self._lock:
             if not self.shelf_is_current(token):
@@ -557,7 +558,13 @@ class LibraryImageRegistry:
             # Local verified view blobs carry a SHA-256 ETag of the bytes.
             # Work and original page bind identical pixels to their attribution.
             identity = shelf_identity('saved-view-v1', (work_id, source_page, etag))
-            return source_page, 'content-v1:' + identity
+            portable = 'content-v1:' + identity
+            if load and expected is None and match_identity == portable:
+                with self._lock:
+                    if self.shelf_is_current(token):
+                        # One small receipt per version, never another pixel cache.
+                        version.reading_proof = (work_id, page_no, raw, etag)
+            return source_page, portable
         finally:
             self.release(token)
 
@@ -586,7 +593,13 @@ class LibraryImageRegistry:
                 if blob is None or blob.source_token not in (None, raw):
                     raise ValueError('no matching prefetched saved page')
             else:
-                blob = source.get(work_id, page_no, variant)
+                proof = version.reading_proof
+                verified = getattr(source, 'get_verified_view', None)
+                if (variant == 'view' and proof is not None
+                        and proof[:3] == (work_id, page_no, raw) and verified is not None):
+                    blob = verified(work_id, page_no, proof[3])
+                else:
+                    blob = source.get(work_id, page_no, variant)
                 if blob.source_token not in (None, raw):
                     blob = source.get_fresh(work_id, page_no, variant)
                     if blob.source_token != raw:

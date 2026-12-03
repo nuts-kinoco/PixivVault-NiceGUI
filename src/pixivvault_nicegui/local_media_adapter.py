@@ -772,7 +772,7 @@ class ReadonlyLocalMediaCatalog:
                 return verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS).etag
         return '"' + hashlib.sha256(data).hexdigest() + '"'
 
-    def get(self, work_id: str, page_no: int = 0, variant: str = "view", *, _fresh=False) -> ImageBlob:
+    def get(self, work_id: str, page_no: int = 0, variant: str = "view", *, _fresh=False, _verified_etag=None) -> ImageBlob:
         # Reject invalid requests before any expensive filesystem scan.
         with self._lock:
             if self._closed:
@@ -836,13 +836,21 @@ class ReadonlyLocalMediaCatalog:
                 # losslessly converted to PNG) without destructive downscaling
                 # or expensive PNG re-encoding.
                 from .image_original import verified_original_blob, verified_view_blob
+                verified_digest = None
+                if variant == 'view' and _verified_etag is not None and not data.startswith(b'BM'):
+                    verified_digest = hashlib.sha256(data).hexdigest()
+                    if '"' + verified_digest + '"' != _verified_etag:
+                        raise MediaUnavailable('confirmed reading content changed')
+
                 try:
                     if variant == 'view':
                         with _DECODE_SLOTS:
                             with self._lock:
                                 if self._closed or generation != self._generation:
                                     raise MediaUnavailable("obsolete image request")
-                            blob = verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS)
+                            blob = verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS,
+                                                      known_sha256=verified_digest,
+                                                      already_decoded=verified_digest is not None)
                     else:
                         blob = verified_original_blob(data, max_pixels=_MAX_PIXELS)
                 except ValueError as exc:
@@ -917,6 +925,9 @@ class ReadonlyLocalMediaCatalog:
         if not stat.S_ISREG(info.st_mode) or not info.st_size:
             raise MediaUnavailable("media source unavailable")
         return (str(path), member, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+
+    def get_verified_view(self, work_id, page_no, etag):
+        return self.get(work_id, page_no, 'view', _verified_etag=etag)
 
     def get_fresh(self, work_id, page_no=0, variant='view'):
         return self.get(work_id, page_no, variant, _fresh=True)

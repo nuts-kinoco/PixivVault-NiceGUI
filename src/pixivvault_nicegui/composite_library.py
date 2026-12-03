@@ -315,6 +315,14 @@ class CompositeLocalCatalog:
         self._still_open()
         return value
 
+    def get_verified_view(self, work_id, page_no, etag):
+        provider = self._select(work_id, page_no, 'view')
+        read = getattr(provider, 'get_verified_view', None)
+        value = (read(work_id, page_no, etag) if read is not None
+                 else provider.get(work_id, page_no, 'view'))
+        self._still_open()
+        return value
+
     def reading_content_etag(self, work_id, page_no):
         provider = self._select(work_id, page_no, 'view')
         read = getattr(provider, 'reading_content_etag', None)

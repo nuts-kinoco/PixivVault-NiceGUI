@@ -259,7 +259,8 @@ class SavedAuthorGallery(GalleryView):
             if page is None:
                 return None
             if position.identity.startswith('content-v1:'):
-                descriptor = pin.shelf_reading_page(work_id, page, load=True)
+                descriptor = pin.shelf_reading_page(work_id, page, load=True,
+                                                    match_identity=position.identity)
             else:
                 descriptor = pin.shelf_source_page(work_id, page)
             return page if descriptor == (position.source_page, position.identity) else None
