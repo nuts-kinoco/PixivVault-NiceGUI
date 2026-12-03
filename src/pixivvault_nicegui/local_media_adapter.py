@@ -248,7 +248,9 @@ class ReadonlyLocalMediaCatalog:
                 number = int(match.group(1))
                 return number if number < displayed_pages else None
         # Flat current form: title(work_id)_1.jpg (one-based).
-        match = re.fullmatch(r".+\(" + re.escape(work_id) + r"\)(?:_(\d+))?", path.stem)
+        head, marker, tail = path.stem.rpartition(f"({work_id})")
+        match = (re.fullmatch(r"(?:_(\d+))?", tail)
+                 if marker and re.fullmatch(r".+", head) else None)
         if match:
             if match.group(1) is not None and len(match.group(1)) > 5:
                 return None
