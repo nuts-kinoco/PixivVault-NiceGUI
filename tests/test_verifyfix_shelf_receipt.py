@@ -34,11 +34,15 @@ async def test_shelf_decode_records_the_requested_zip(tmp_path, page, quality):
                     shelf.request_image()
                 original = ShelfReadingPosition(*shelf.local_pin.shelf_source_page('101', page))
                 served = catalog.get('101', page, quality).data
+                portable = shelf.local_pin.shelf_reading_page('101', page,
+                    expected=(original.source_page, original.identity))
+                expected_position = ShelfReadingPosition(*(portable or
+                    (original.source_page, original.identity)))
                 _replace_zip(tmp_path)
                 assert original.identity != shelf.local_pin.shelf_source_page('101', page)[1]
                 assert served != catalog.get_fresh('101', page, quality).data
                 shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
-                assert services.preferences.author_reading_position('92', '101') == original
+                assert services.preferences.author_reading_position('92', '101') == expected_position
                 shelf.close_viewer()
                 await shelf.resume('101', shelf.state, shelf.local_pin)
                 assert shelf.state.selected_page == 0

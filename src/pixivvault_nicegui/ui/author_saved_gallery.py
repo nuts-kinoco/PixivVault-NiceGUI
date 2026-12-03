@@ -258,7 +258,10 @@ class SavedAuthorGallery(GalleryView):
             page = pin.shelf_visible_page(work_id, position.source_page)
             if page is None:
                 return None
-            descriptor = pin.shelf_source_page(work_id, page)
+            if position.identity.startswith('content-v1:'):
+                descriptor = pin.shelf_reading_page(work_id, page, load=True)
+            else:
+                descriptor = pin.shelf_source_page(work_id, page)
             return page if descriptor == (position.source_page, position.identity) else None
 
         try:
@@ -291,7 +294,8 @@ class SavedAuthorGallery(GalleryView):
         try:
             receipt = self._request_media_receipt
             if receipt is not None and receipt[0] is state and receipt[1] is pin and receipt[2] == identity:
-                position = ShelfReadingPosition(*receipt[3])
+                portable = pin.shelf_reading_page(wid, page, expected=receipt[3])
+                position = ShelfReadingPosition(*(portable or receipt[3]))
                 if self.positions.get(wid) != position:
                     prefs = getattr(self.source, 'preferences', None)
                     write = getattr(prefs, 'queue_author_reading_position', None)

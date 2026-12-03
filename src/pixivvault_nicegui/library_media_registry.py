@@ -96,6 +96,12 @@ class PinnedLibraryImages:
             return None
         return self.registry.shelf_saved_image(self.token, work_id, page_no)
 
+    def shelf_reading_page(self, work_id, page_no, *, load=False, expected=None):
+        if self.closed:
+            return None
+        return self.registry.shelf_reading_page(self.token, work_id, page_no,
+                                                load=load, expected=expected)
+
     def shelf_visible_page(self, work_id, source_page):
         if self.closed:
             return None
@@ -505,6 +511,47 @@ class LibraryImageRegistry:
             identity = shelf_identity(
                 type(source).__name__, source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
+        finally:
+            self.release(token)
+
+    def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None):
+        """Identify verified page content independently of its storage location."""
+        with self._lock:
+            if not self.shelf_is_current(token):
+                return None
+            version = self._version(token)
+            source, pages = self._shelf_catalog(version, work_id)
+            if type(page_no) is not int or not 0 <= page_no < len(pages):
+                return None
+            source_page = pages[page_no]
+            version.refs += 1
+        try:
+            blob = source.peek(work_id, page_no, 'view', promote=False)
+            if expected is not None:
+                # The media receipt and cached blob describe the bytes actually
+                # displayed. Recording them requires no new filesystem access.
+                if (blob is None or blob.source_token is None
+                        or expected != (source_page, shelf_identity(type(source).__name__,
+                                                                    blob.source_token))):
+                    return None
+            elif load:
+                raw = source.image_token(work_id, page_no, 'view')
+                if raw is None:
+                    return None
+                if blob is None or blob.source_token not in (None, raw):
+                    blob = source.get_fresh(work_id, page_no, 'view')
+                if (blob.source_token not in (None, raw)
+                        or source.image_token(work_id, page_no, 'view') != raw):
+                    return None
+            else:
+                return None
+            if (not self.shelf_is_current(token)
+                    or not re.fullmatch(r'"[a-f0-9]{64}"', blob.etag)):
+                return None
+            # Local verified view blobs carry a SHA-256 ETag of the bytes.
+            # Work and original page bind identical pixels to their attribution.
+            identity = shelf_identity('saved-view-v1', (work_id, source_page, blob.etag))
+            return source_page, 'content-v1:' + identity
         finally:
             self.release(token)
 
