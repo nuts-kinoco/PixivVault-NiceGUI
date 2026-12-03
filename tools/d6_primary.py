@@ -228,14 +228,17 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                         expected = 'preferences-open' if operation == 'settings' else 'view-history-open'
                         trial.evaluate("""expected => {
                             window.__p6HeaderTarget = null;
-                            document.addEventListener('pointerdown', event => {
+                            document.addEventListener('click', event => {
                                 window.__p6HeaderTarget = event.target.closest('[data-testid]')?.dataset.testid || '';
                             }, {capture:true, once:true});
                         }""", expected)
-                    elapsed(operation, lambda: go(trial, screen), lambda: ready(trial, operation), active_page=trial)
-                    if not original and operation in {'settings', 'view_history'}:
-                        if trial.evaluate('window.__p6HeaderTarget') != expected:
-                            raise RuntimeError(f'header click reached {trial.evaluate("window.__p6HeaderTarget")}, expected {expected}')
+                    def action():
+                        go(trial, screen)
+                        if not original and operation in {'settings', 'view_history'}:
+                            actual = trial.evaluate('window.__p6HeaderTarget')
+                            if actual != expected:
+                                raise RuntimeError(f'header click reached {actual}, expected {expected}')
+                    elapsed(operation, action, lambda: ready(trial, operation), active_page=trial)
                     if operation in {'view_history', 'settings'}:
                         if original:
                             dialog = trial.locator('flt-semantics[role=alertdialog]').filter(visible=True).first
@@ -248,6 +251,8 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                             trial.get_by_test_id(dialog_id).wait_for(state='hidden')
                 except Exception as exc:
                     record_failure(operation, trial, exc)
+                    if not original and operation in {'settings', 'view_history'}:
+                        break
         finally:
             trial.close()
     page.bring_to_front()
