@@ -159,8 +159,15 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                     node.checkVisibility({visibilityProperty: true}));
             }''', arg=[selector, caption if original else None], timeout=6000)
             return
+        if original and operation == 'tab_library':
+            # The same author name also appears on the preceding download tab.
+            # Require the actual library card's action, not a matching label.
+            trial.locator('flt-semantics[aria-label^="Bench Author 000"] '
+                          'flt-semantics[role=button]').filter(
+                              has_text='この作者の作品一覧を開きます').first.wait_for(state='visible')
+            return
         if original:
-            if operation in {'tab_library', 'backup_history', 'ranking'}:
+            if operation in {'backup_history', 'ranking'}:
                 locator = trial.locator(f'flt-semantics[aria-label*="{caption}"]')
                 locator = locator.or_(trial.locator('flt-semantics').get_by_text(caption, exact=False).last)
             else:
@@ -209,7 +216,26 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                         # header's accessibility nodes are restored by Flutter.
                         trial.wait_for_function(f"""() => ({flet.OUTLINE_JS})().some(row =>
                             row.text.startsWith('閲覧履歴（学習タブ') && row.rect[2] > 0 && row.rect[2] <= 48)""")
+                    if not original and operation in {'settings', 'view_history'}:
+                        # The asynchronously loaded history count changes the
+                        # header geometry. Settle the fixture before timing a
+                        # physical click and verify which button received it.
+                        trial.wait_for_function("""() => {
+                            const badge = document.querySelector('[data-testid=view-history-open] .q-badge');
+                            return badge && badge.textContent.trim() === '20' &&
+                                badge.checkVisibility({visibilityProperty:true});
+                        }""")
+                        expected = 'preferences-open' if operation == 'settings' else 'view-history-open'
+                        trial.evaluate("""expected => {
+                            window.__p6HeaderTarget = null;
+                            document.addEventListener('pointerdown', event => {
+                                window.__p6HeaderTarget = event.target.closest('[data-testid]')?.dataset.testid || '';
+                            }, {capture:true, once:true});
+                        }""", expected)
                     elapsed(operation, lambda: go(trial, screen), lambda: ready(trial, operation), active_page=trial)
+                    if not original and operation in {'settings', 'view_history'}:
+                        if trial.evaluate('window.__p6HeaderTarget') != expected:
+                            raise RuntimeError(f'header click reached {trial.evaluate("window.__p6HeaderTarget")}, expected {expected}')
                     if operation in {'view_history', 'settings'}:
                         if original:
                             dialog = trial.locator('flt-semantics[role=alertdialog]').filter(visible=True).first
