@@ -1874,7 +1874,7 @@ class LibraryView(ViewerController):
         try:
             while not self.closed and self.active and self.subview == 'downloaded':
                 if self._viewer_state.viewer_open:
-                    self._reload_after_viewer = self._history_only_after_viewer = True
+                    self.reload(preserve=True, after_viewer=True, history_only=True)
                     return
                 previous = self.state
                 controls = self._history_controls()
@@ -1915,7 +1915,7 @@ class LibraryView(ViewerController):
                 if self.search_scope != 'library' or self._image_provider.token != token:
                     return
                 if self._viewer_state.viewer_open:
-                    self._reload_after_viewer = self._history_only_after_viewer = True
+                    self.reload(preserve=True, after_viewer=True, history_only=True)
                     return
                 if (self.state is not previous or self._history_controls() != controls
                         or self.services.library_snapshot() is not snapshot):
