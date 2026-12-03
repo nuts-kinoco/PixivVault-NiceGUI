@@ -11,6 +11,7 @@ from ..services import ApplicationServices, get_services
 from .action_controls import notify_action
 from .gallery import GalleryView
 from .grid_layout import MAX_COLUMNS
+from .view_host import ViewHost
 from ..auth_status import (BLUE as AUTH_BLUE, CHECKING_TEXT as AUTH_CHECKING_TEXT, GREEN as AUTH_GREEN,
                            RED as AUTH_RED, YELLOW as AUTH_YELLOW)
 from .theme import CSS, TOKENS
@@ -225,7 +226,7 @@ class DemoShell:
                                 button.props['aria-description'] = description
                                 button.tooltip(description)
                             self.buttons[key] = button
-            with ui.column().classes("pv-content w-full") as self.content:
+            with ViewHost().classes("pv-content w-full") as self.content:
                 if services.ranking_source is not None:
                     from .ranking_view import RankingView
                     self.gallery = RankingView(services, card_size=self.card_size, on_size_change=self.change_card_size)
