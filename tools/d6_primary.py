@@ -169,7 +169,7 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
             # Require the actual library card's action, not a matching label.
             trial.locator('flt-semantics[aria-label^="Bench Author 000"] '
                           'flt-semantics[role=button]').filter(
-                              has_text='この作者の作品一覧を開きます').first.wait_for(state='visible')
+                              has_text='この作者の作品一覧を開きます').first.click(trial=True)
             return
         if original:
             if operation in {'backup_history', 'ranking'}:
