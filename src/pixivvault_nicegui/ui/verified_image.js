@@ -59,7 +59,7 @@ export default {
            style="fill:currentColor;opacity:.55;flex-shrink:0;transform:translateY(-56px)" focusable="false">
         <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM5 5h14v14H5V5zm8.5 6.5-3 3.51-2-2.5L6 17h12l-4.5-5.5z" />
       </svg>
-      <img fetchpriority="high" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
+      <img :fetchpriority="auto_reveal && frame.id !== preloadFrame?.id ? 'high' : 'auto'" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
            :src="frame.url" :alt="frame.id === displayVersion ? (alt || '') : ''"
            :aria-hidden="frame.id !== displayVersion"
            :data-pv-displayed="frame.id === displayVersion ? 'true' : 'false'"
