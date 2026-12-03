@@ -15,6 +15,7 @@ from pixivvault_nicegui.library_models import LibrarySnapshot, LibraryWork
 from pixivvault_nicegui.models import Artwork
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.library_view import LibraryView
+from test_history_visible_return import settled
 
 
 def test_history_snapshot_reuses_immutable_author_aggregation():
@@ -59,6 +60,8 @@ async def test_large_library_open_return_reopen_and_clear(tmp_path):
                 view.refresh_view_history()
                 assert view._reload_after_viewer
                 view.close_viewer()
+            await settled(view)
+            with client:
                 assert not view._viewer_state.viewer_open
                 assert view.state.selected_author_id == 'saved-author'
                 assert view.state.selected_author.view_count == expected
@@ -66,6 +69,8 @@ async def test_large_library_open_return_reopen_and_clear(tmp_path):
         await services.learning.clear_view_history(await services.learning.view_history())
         with client:
             view.refresh_view_history()
+        await settled(view)
+        with client:
             assert view.state.selected_author.view_count == 0
             assert view.state.selected_author_id == 'saved-author'
     finally:
@@ -98,6 +103,7 @@ async def test_large_history_return(tmp_path):
                 view.refresh_view_history()
                 profile.disable()
             end = time.perf_counter()
+            await settled(view)
             samples.append({'record_ms': (recorded-start)*1000, 'return_ms': (end-recorded)*1000})
             assert view.state.selected_author_id == '900000'
             assert view.state.selected_author.view_count == len(samples)

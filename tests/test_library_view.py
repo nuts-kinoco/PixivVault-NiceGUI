@@ -344,6 +344,8 @@ async def test_viewer_reopens_from_unchanged_card_after_view_history_refresh(lib
         for work in services.library.works))
     view.refresh_view_history()
     view.close_viewer()
+    from test_history_visible_return import settled
+    await settled(view)
     assert view.state.selected_author.view_count == sum(work.view_count for work in services.library.works
                                                         if work.author_id == 'demo-author-01')
     await view._page_grid_event(packet)

@@ -82,6 +82,7 @@ class LibraryView(ViewerController):
         self.pixiv_loading = False
         self._pixiv_epoch = 0
         self._reload_after_viewer = False
+        self._history_refresh_task = None
         self._history_only_after_viewer = False
         self._viewer_focus_page = None
         self._remote_retired = False
@@ -1059,6 +1060,10 @@ class LibraryView(ViewerController):
                 not self._reload_after_viewer or self._history_only_after_viewer)
             self._reload_after_viewer = True
             return
+        if history_only and preserve and self.search_scope == 'library' and not self.load_error:
+            self._reload_after_viewer = self._history_only_after_viewer = False
+            self._queue_history_refresh()
+            return
         if preserve and self._rendered_source is not None and not self.load_error:
             try:
                 current = self.services.acquire_library_images()
@@ -1851,6 +1856,84 @@ class LibraryView(ViewerController):
         if self.bookmarks is not None:
             self.bookmarks.apply_card_size(size)
         update_size_buttons(self.size_buttons, size)
+
+    def _history_controls(self):
+        state = self.state
+        return (state.generation, state.query, state.filters, state.sort_key,
+                tuple(state.sort_directions.items()), state.selected_author_id,
+                state.shown_author_count, state.shown_page_count)
+
+    def _queue_history_refresh(self):
+        if self._history_refresh_task is None:
+            self._history_refresh_task = asyncio.create_task(self._refresh_history_projection())
+
+    async def _refresh_history_projection(self):
+        from copy import copy
+        from ..library_models import PageRef
+
+        try:
+            while not self.closed and self.active and self.subview == 'downloaded':
+                if self._viewer_state.viewer_open:
+                    self._reload_after_viewer = self._history_only_after_viewer = True
+                    return
+                previous = self.state
+                controls = self._history_controls()
+                snapshot = self.services.library_snapshot()
+                if snapshot is previous.snapshot:
+                    return
+                captured = copy(previous)
+                captured.sort_directions = dict(previous.sort_directions)
+                token = self._image_provider.token
+
+                def project():
+                    captured.snapshot = snapshot
+                    captured._all_authors = snapshot.authors
+                    captured._by_author = {a.author_id: a for a in captured._all_authors}
+                    captured._refresh_matches()
+                    selected = captured.selected_author_id
+                    if selected is not None:
+                        if not any(a.author_id == selected for a in captured.visible_authors):
+                            captured._leave_detail()
+                        else:
+                            author = captured.selected_author
+                            works = sorted(author.works, key=lambda w: w.last_backup or '', reverse=True)
+                            captured._pages = tuple(PageRef(w, page) for w in works
+                                                    for page in range(w.page_count))
+                    changed = {a.author_id for a in captured.visible_authors
+                               if previous._by_author.get(a.author_id) != a}
+                    return captured, changed
+
+                try:
+                    updated, changed = await asyncio.to_thread(project)
+                except Exception:
+                    if not self.closed:
+                        self.refresh_error = True
+                        self.error_row.set_visibility(True)
+                    return
+                if self.closed or not self.active or self.subview != 'downloaded':
+                    return
+                if self.search_scope != 'library' or self._image_provider.token != token:
+                    return
+                if self._viewer_state.viewer_open:
+                    self._reload_after_viewer = self._history_only_after_viewer = True
+                    return
+                if (self.state is not previous or self._history_controls() != controls
+                        or self.services.library_snapshot() is not snapshot):
+                    continue
+                with self.client:
+                    self.state = updated
+                    self._rendered_source = self._reload_source(snapshot, token)
+                    if previous.selected_author_id != updated.selected_author_id:
+                        self._clear_pages()
+                    self.render_authors(changed_author_ids=changed)
+                    if updated.selected_author is not None:
+                        self.render_pages()
+                    self._sync_panels()
+                    self.refresh_error = False
+                    self.error_row.set_visibility(False)
+                return
+        finally:
+            self._history_refresh_task = None
 
     def refresh_view_history(self):
         if self.active and not self.closed and self.subview == 'downloaded':
