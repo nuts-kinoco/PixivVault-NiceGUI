@@ -7,4 +7,5 @@ class ViewHost(ui.element, component='view_host.js', default_classes='nicegui-co
         data = super()._to_dict()
         children = data.pop('children', ())
         data['slots'] = {f'view-{child}': {'ids': [child]} for child in children}
+        data['props'] = dict(data.get('props', {}), view_order=children)
         return data
