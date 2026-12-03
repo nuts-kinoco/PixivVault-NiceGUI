@@ -724,6 +724,54 @@ class ReadonlyLocalMediaCatalog:
             return (not self._closed and work is not None and
                     work.work_type not in {'novel','ugoira'})
 
+    def _read_source_bytes(self, path, member, *, with_token=True):
+        with self._checked_open(path) as source:
+            source_token = (self._open_image_token(source, path, member)
+                            if with_token else None)
+            if member is None:
+                if source.seek(0, 2) > _MAX_FILE:
+                    raise MediaUnavailable("image exceeds limits")
+                source.seek(0)
+                data = source.read(_MAX_FILE + 1)
+            else:
+                with ZipFile(source) as archive:
+                    info = archive.getinfo(member)
+                    if (not _safe_entry(info.filename) or info.is_dir() or
+                            info.file_size > _MAX_FILE or
+                            (info.file_size and info.compress_size == 0) or
+                            (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
+                            stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
+                        raise MediaUnavailable("unsafe archive member")
+                    with archive.open(info) as stream:
+                        data = stream.read(_MAX_FILE + 1)
+        if len(data) > _MAX_FILE:
+            raise MediaUnavailable("image exceeds limits")
+        return data, source_token
+
+    def reading_content_etag(self, work_id, page_no):
+        """Hash one attributed page without delaying its request for a decode."""
+        self.url(work_id, page_no, 'view')
+        with self._lock:
+            work = self.works[work_id]
+        self._ensure_index(work.author_id)
+        with self._lock:
+            try:
+                path, member = self._source(work_id, page_no, 'view')
+            except MediaAmbiguous:
+                return None  # The normal reader also compares duplicate files.
+            generation = self._generation
+        data, _ = self._read_source_bytes(path, member)
+        with self._lock:
+            if self._closed or generation != self._generation:
+                raise MediaUnavailable('obsolete reading identity')
+        if data.startswith(b'BM'):
+            # BMP progress refers to the lossless PNG served by the viewer.
+            # Reuse the bytes just read, keeping its conversion requirement.
+            from .image_original import verified_view_blob
+            with _DECODE_SLOTS:
+                return verified_view_blob(data, allow_bmp=True, max_pixels=_MAX_PIXELS).etag
+        return '"' + hashlib.sha256(data).hexdigest() + '"'
+
     def get(self, work_id: str, page_no: int = 0, variant: str = "view", *, _fresh=False) -> ImageBlob:
         # Reject invalid requests before any expensive filesystem scan.
         with self._lock:
@@ -772,27 +820,8 @@ class ReadonlyLocalMediaCatalog:
             with self._lock:
                 if self._closed or generation != self._generation:
                     raise MediaUnavailable("obsolete image request")
-            with self._checked_open(path) as source:
-                source_token = (self._open_image_token(source, path, member)
-                                if variant in ('view', 'original') else None)
-                if member is None:
-                    if source.seek(0, 2) > _MAX_FILE:
-                        raise MediaUnavailable("image exceeds limits")
-                    source.seek(0)
-                    data = source.read(_MAX_FILE + 1)
-                else:
-                    with ZipFile(source) as archive:
-                        info = archive.getinfo(member)
-                        if (not _safe_entry(info.filename) or info.is_dir() or
-                                info.file_size > _MAX_FILE or
-                                (info.file_size and info.compress_size == 0) or
-                                (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
-                                stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
-                            raise MediaUnavailable("unsafe archive member")
-                        with archive.open(info) as stream:
-                            data = stream.read(_MAX_FILE + 1)
-            if len(data) > _MAX_FILE:
-                raise MediaUnavailable("image exceeds limits")
+            data, source_token = self._read_source_bytes(
+                path, member, with_token=variant in ('view', 'original'))
             if copy_path is not None:
                 with self._checked_open(copy_path) as copy:
                     if copy.read(len(data) + 1) != data:

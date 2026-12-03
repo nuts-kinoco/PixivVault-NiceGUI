@@ -315,6 +315,13 @@ class CompositeLocalCatalog:
         self._still_open()
         return value
 
+    def reading_content_etag(self, work_id, page_no):
+        provider = self._select(work_id, page_no, 'view')
+        read = getattr(provider, 'reading_content_etag', None)
+        value = read(work_id, page_no) if read is not None else None
+        self._still_open()
+        return value
+
     def image_token(self, work_id, page_no=0, variant="view"):
         provider = self._select(work_id, page_no, variant)
         token = provider.image_token(work_id, page_no, variant)

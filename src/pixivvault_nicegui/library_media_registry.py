@@ -527,6 +527,7 @@ class LibraryImageRegistry:
             version.refs += 1
         try:
             blob = source.peek(work_id, page_no, 'view', promote=False)
+            etag = blob.etag if blob is not None else None
             if expected is not None:
                 # The media receipt and cached blob describe the bytes actually
                 # displayed. Recording them requires no new filesystem access.
@@ -539,18 +540,23 @@ class LibraryImageRegistry:
                 if raw is None:
                     return None
                 if blob is None or blob.source_token not in (None, raw):
-                    blob = source.get_fresh(work_id, page_no, 'view')
-                if (blob.source_token not in (None, raw)
+                    read_digest = getattr(source, 'reading_content_etag', None)
+                    etag = read_digest(work_id, page_no) if read_digest is not None else None
+                    blob = None
+                    if etag is None:
+                        blob = source.get_fresh(work_id, page_no, 'view')
+                        etag = blob.etag
+                if ((blob is not None and blob.source_token not in (None, raw))
                         or source.image_token(work_id, page_no, 'view') != raw):
                     return None
             else:
                 return None
             if (not self.shelf_is_current(token)
-                    or not re.fullmatch(r'"[a-f0-9]{64}"', blob.etag)):
+                    or not re.fullmatch(r'"[a-f0-9]{64}"', etag)):
                 return None
             # Local verified view blobs carry a SHA-256 ETag of the bytes.
             # Work and original page bind identical pixels to their attribution.
-            identity = shelf_identity('saved-view-v1', (work_id, source_page, blob.etag))
+            identity = shelf_identity('saved-view-v1', (work_id, source_page, etag))
             return source_page, 'content-v1:' + identity
         finally:
             self.release(token)
