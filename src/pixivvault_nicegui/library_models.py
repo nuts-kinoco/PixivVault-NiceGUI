@@ -117,6 +117,8 @@ class LibrarySnapshot:
     author_names: Mapping[str, str] = field(default_factory=dict)
 
     _positions: Mapping[str, int] = field(init=False, repr=False, compare=False)
+    _authors_cache: tuple[AuthorSummary, ...] | None = field(
+        default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         items = tuple(self.works)
@@ -156,10 +158,13 @@ class LibrarySnapshot:
         object.__setattr__(snapshot, "_positions", self._positions)
         object.__setattr__(snapshot, "author_capacities", self.author_capacities)
         object.__setattr__(snapshot, "author_names", self.author_names)
+        object.__setattr__(snapshot, "_authors_cache", None)
         return snapshot
 
     @property
     def authors(self) -> tuple[AuthorSummary, ...]:
+        if self._authors_cache is not None:
+            return self._authors_cache
         by_author: dict[str, list[LibraryWork]] = {}
         for work in self.works:
             by_author.setdefault(work.author_id, []).append(work)
@@ -180,4 +185,6 @@ class LibrarySnapshot:
                                 if author_id in self.author_capacities else
                                 (sum(sizes) if all(size is not None for size in sizes) else None)),
             ))
-        return tuple(result)
+        authors = tuple(result)
+        object.__setattr__(self, "_authors_cache", authors)
+        return authors
