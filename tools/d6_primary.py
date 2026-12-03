@@ -159,6 +159,11 @@ def measure_primary(page, base, original, repetitions, cases, elapsed):
                     node.checkVisibility({visibilityProperty: true}));
             }''', arg=[selector, caption if original else None], timeout=6000)
             return
+        if not original and operation == 'tab_library':
+            trial.get_by_test_id('library-author-open').and_(
+                trial.get_by_role('button', name='Bench Author 000', exact=True)
+            ).first.click(trial=True)
+            return
         if original and operation == 'tab_library':
             # The same author name also appears on the preceding download tab.
             # Require the actual library card's action, not a matching label.
