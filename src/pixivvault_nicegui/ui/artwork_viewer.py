@@ -74,7 +74,8 @@ class ArtworkViewer:
                     self.close_button = ui.button(
                         icon="close", color=None
                     ).classes("pv-hit28").props("flat round aria-label=閉じる data-testid=viewer-close")
-                    self.close_button.on("click", on_close, js_handler=dismiss_focus_js(self.root))
+                    self.close_button.on("click", on_close,
+                                         js_handler=dismiss_focus_js(self.root, hide_immediately=True))
                 with ui.element("div").classes("pv-viewer-stage") as self.stage:
                     self._build_context_menu(context_hide)
                     self.previous_page = PageButton(

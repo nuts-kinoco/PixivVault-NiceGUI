@@ -582,6 +582,33 @@ def test_product_menu_keyboard_return(zoom_page, screen, opener_id, menu_id):
 
 
 
+
+def test_viewer_close_click_hides_overlay_before_server_update(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    audit.load_page(page, origin, audit.Cell('viewer', 'normal', 'dark', 1280, 800, 100, None))
+    specs = p5.helpers.load_expectations()['screens']
+    p5.navigate_port(page, 'ranking', specs, tone_mode=True)
+    image = page.locator('[data-testid=ranking-view] .pv-card img').filter(visible=True).first
+    image.click()
+    viewer = page.locator('.pv-viewer-overlay').filter(visible=True)
+    close = viewer.get_by_test_id('viewer-close')
+    expect(close).to_be_focused()
+    transition = close.evaluate("""button => {
+        const overlay = button.closest('.pv-viewer-overlay');
+        button.click();
+        return {visible: overlay.getClientRects().length > 0,
+                acknowledged: overlay.getAttribute('aria-hidden') === 'true'};
+    }""")
+    assert transition == {'visible': False, 'acknowledged': False}
+    page.wait_for_function("""() => [...document.querySelectorAll('.pv-viewer-overlay')]
+        .every(node => node.getAttribute('aria-hidden') === 'true')""")
+    assert page.evaluate("document.activeElement !== document.body")
+    image.click()
+    expect(viewer.get_by_test_id('viewer-close')).to_be_focused()
+
+
 @pytest.mark.parametrize('keyboard_context', [False, True], ids=['external-link', 'context-menu'])
 def test_viewer_popup_and_close_return_focus(zoom_page, keyboard_context):
     from playwright.sync_api import expect
