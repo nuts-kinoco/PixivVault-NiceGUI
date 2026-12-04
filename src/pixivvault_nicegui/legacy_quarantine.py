@@ -20,7 +20,9 @@ from uuid import uuid4
 from zipfile import ZipFile
 from PIL import Image
 from .fs_paths import native_io_path
-from .local_media_adapter import ReadonlyLocalMediaCatalog, MediaUnavailable, MediaMissing, _safe_entry
+from .local_media_adapter import (
+    LegacyRecoveryRequired, MediaMissing, MediaUnavailable, ReadonlyLocalMediaCatalog, _safe_entry,
+)
 from .managed_downloads import (ManagedDownloadError, _safe_path, _write, _read_bounded,
                                 _json_unique, _fsync_dir, MARKER, IDENTITY)
 from .managed_quarantine import (QuarantineResult, QuarantineSnapshot, TrashEmptyResult,
@@ -376,7 +378,7 @@ class LegacyQuarantine:
                     resolved=False
                     continue
                 if relative in blocked:
-                    raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(relative).name)
+                    raise LegacyRecoveryRequired('legacy source recovery required: '+PurePosixPath(relative).name)
             if resolved:return
         # A prior recovery pass may know about blocked sources in addition to
         # the unsettled move and restore journals visible to this reader.
@@ -394,7 +396,7 @@ class LegacyQuarantine:
                 raise MediaUnavailable('legacy recovery binding unavailable: '+PurePosixPath(intent['source']).name) from None
             if (f'{work_id}:{page+1}' in pages if page is not None
                     else any(key.rsplit(':',1)[0]==work_id for key in pages)):
-                raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(intent['source']).name)
+                raise LegacyRecoveryRequired('legacy source recovery required: '+PurePosixPath(intent['source']).name)
 
     def excluded_pages(self,work_id,*,recover=True):
         with self._lock if recover else self._media_read():
@@ -515,7 +517,7 @@ class LegacyQuarantine:
         state=self.state() if state is None else state
         relative=Path(path).relative_to(self.catalog.root).as_posix()
         if self._physical is not None and relative in self._physical.blocked_sources:
-            raise MediaUnavailable('復旧が必要: '+PurePosixPath(relative).name)
+            raise LegacyRecoveryRequired('復旧が必要: '+PurePosixPath(relative).name)
         entry=state['archives'].get(relative)
         if entry is None:return Path(path)
         with self.catalog._checked_open(Path(path)):
@@ -679,7 +681,7 @@ class LegacyQuarantineCatalog:
         relative=path.relative_to(self.leaf.root).as_posix()
         physical=self.store._physical
         if physical is not None and relative in physical.blocked_sources:
-            raise MediaUnavailable('legacy source recovery required')
+            raise LegacyRecoveryRequired('legacy source recovery required')
         source=self.leaf._image_path_token(path,member)
         if member is None:
             return source

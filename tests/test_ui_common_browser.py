@@ -609,7 +609,7 @@ def test_viewer_close_click_hides_overlay_before_server_update(zoom_page):
     expect(viewer.get_by_test_id('viewer-close')).to_be_focused()
 
 
-def test_viewer_escape_hides_before_server_update_but_closes_details_first(zoom_page):
+def test_viewer_keeps_details_and_visibility_in_order_when_keys_arrive_together(zoom_page):
     from playwright.sync_api import expect
 
     page, origin, _ = zoom_page
@@ -620,23 +620,36 @@ def test_viewer_escape_hides_before_server_update_but_closes_details_first(zoom_
     viewer = page.locator('.pv-viewer-overlay').filter(visible=True)
     close = viewer.get_by_test_id('viewer-close')
     expect(close).to_be_focused()
-    page.keyboard.press('i')
-    panel = viewer.get_by_test_id('viewer-detail-panel')
-    expect(panel).to_be_visible()
-    page.keyboard.press('Escape')
-    expect(panel).to_be_hidden()
-    expect(viewer).to_be_visible()
-    transition = close.evaluate("""button => {
-        const overlay = button.closest('.pv-viewer-overlay');
-        button.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
-        return {visible: overlay.getClientRects().length > 0,
-                acknowledged: overlay.getAttribute('aria-hidden') === 'true'};
+    lifecycle = close.evaluate("""button => {
+        const viewer = button.closest('.pv-viewer-overlay');
+        const details = viewer.querySelector('[aria-keyshortcuts="Tab I"]');
+        const done = new Promise((resolve, reject) => {
+            let sawOpen = false;
+            const watch = new MutationObserver(records => {
+                sawOpen ||= records.some(r => r.oldValue === 'true') ||
+                            details.getAttribute('aria-expanded') === 'true';
+                if (!sawOpen || details.getAttribute('aria-expanded') !== 'false') return;
+                watch.disconnect();
+                resolve({visible: !!viewer.getClientRects().length,
+                         open: viewer.getAttribute('aria-hidden') === 'false'});
+            });
+            watch.observe(details, {attributes: true, attributeOldValue: true,
+                                    attributeFilter: ['aria-expanded']});
+            setTimeout(() => {watch.disconnect(); reject(new Error('detail updates missing'));}, 5000);
+        });
+        for (const key of ['i', 'Escape'])
+            button.dispatchEvent(new KeyboardEvent('keydown', {key, bubbles:true, cancelable:true}));
+        return done;
     }""")
-    assert transition == {'visible': False, 'acknowledged': False}
+    assert lifecycle == {'visible': True, 'open': True}
+    expect(viewer.get_by_test_id('viewer-detail-panel')).to_be_hidden()
+    page.keyboard.press('Escape')
     expect(viewer).to_be_hidden()
     assert page.evaluate("document.activeElement !== document.body")
     tile.click()
     expect(viewer.get_by_test_id('viewer-close')).to_be_focused()
+    page.keyboard.press('Escape')
+    expect(viewer).to_be_hidden()
 
 
 @pytest.mark.parametrize('keyboard_context', [False, True], ids=['external-link', 'context-menu'])

@@ -1387,9 +1387,10 @@ class LibraryView(ViewerController):
                    and cover(work.work_id) else 'thumb')
         saved = work.last_backup[:10] if work.last_backup else '保存日 不明'
         count = work.artwork.bookmark_count
-        can_external = (getattr(self.services, 'desktop', None) is not None
+        source = self._image_provider.url(work.work_id, page.page_no, variant)
+        can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
                         and self._image_provider.can_open_external(work.work_id))
-        can_similar = self.similarity is not None
+        can_similar = bool(source) and self.similarity is not None
         from ..viewer_metadata import pixiv_url
         url = pixiv_url(work.work_id)
         menu_id = f'library-page-ctx-{work.work_id}-{page.page_no}'
@@ -1403,8 +1404,8 @@ class LibraryView(ViewerController):
         ]
         return dict(work_id=f'{work.work_id}/{page.page_no}', artwork_id=work.work_id,
                     page_no=page.page_no, title=work.artwork.title,
-                    src=self._image_provider.url(work.work_id, page.page_no, variant),
-                    disabled=not self._image_provider.can_open(work.work_id),
+                    src=source,
+                    disabled=not source or not self._image_provider.can_open(work.work_id),
                     info=f'p.{page.page_no + 1} ／ {saved}',
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
                     count=f'★ {count:,}' if count is not None else None,
@@ -1839,7 +1840,8 @@ class LibraryView(ViewerController):
                 (session is not None and session is not self._page_session) or
                 (generation is not None and generation != self.state.generation)):
             return
-        if (work_id, page_no) not in self.page_cards:
+        card = self.page_cards.get((work_id, page_no))
+        if card is None or card.get('disabled'):
             return
         if not self._image_provider.can_open(work_id):
             return

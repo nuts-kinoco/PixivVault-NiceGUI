@@ -7,6 +7,7 @@ from uuid import uuid4
 import re
 
 from .author_shelf import shelf_identity
+from .local_media_adapter import LegacyRecoveryRequired
 from .media import ImageBlob
 from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
@@ -644,7 +645,12 @@ class LibraryImageRegistry:
                     # never an exception during construction of the entire grid.
                     return f"/media/{work_id}/{page_no}/{variant}.png?catalog={token}"
             url_token = version.thumbnail_tokens.get(work_id, token) if variant == 'thumb' and page_no == 0 else token
-            return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
+            try:
+                return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
+            except LegacyRecoveryRequired:
+                if variant in {'thumb', 'cover'}:
+                    return ''  # Keep the card in the grid with its existing placeholder.
+                raise
 
     def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
         with self._lock:

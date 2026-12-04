@@ -385,3 +385,36 @@ def test_failed_position_write_keeps_last_commit_and_accepts_later_position(tmp_
     finally:
         release.set()
         store.close()
+
+
+def test_pending_legacy_archive_has_no_thumbnail_but_folder_remains_readable(tmp_path, monkeypatch):
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from test_required_legacy_duplicates import setup
+
+    source, store, owner, snapshot, _, archive = setup(tmp_path)
+    _, catalog = store.project(snapshot)
+    registry = LibraryImageRegistry(DemoImageCatalog(()))
+    registry.publish(catalog, None)
+    try:
+        _, interrupted = _interrupt_move(source, store, archive, monkeypatch)
+        pin = registry.acquire()
+        try:
+            assert pin.url('3', 0, 'thumb') == ''
+            assert pin.bookmark_url('3') == ''
+            with pytest.raises(MediaUnavailable):
+                pin.url('3', 0, 'view')
+            with pytest.raises(MediaUnavailable):
+                pin.get('3')
+            with pytest.raises(MediaUnavailable):
+                pin.external_target('3')
+            assert pin.url('4', 0, 'thumb')
+            assert pin.get('4').data
+        finally:
+            pin.close()
+        assert archive.read_bytes() == interrupted
+    finally:
+        registry.close()
+        source.close()
+        owner.close()

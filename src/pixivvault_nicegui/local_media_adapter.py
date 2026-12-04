@@ -57,6 +57,10 @@ class MediaUnavailable(RuntimeError):
     pass
 
 
+class LegacyRecoveryRequired(MediaUnavailable):
+    """A legacy source has an unresolved physical operation."""
+
+
 def _safe_path_stat(path: Path, root: Path) -> os.stat_result | None:
     if not path.is_relative_to(root):
         return None
