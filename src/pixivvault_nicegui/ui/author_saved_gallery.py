@@ -31,6 +31,11 @@ class SavedAuthorGallery(GalleryView):
         self.root.props('data-testid=author-saved-works')
         self.set_viewer_active(False)
 
+    def _build_viewer(self):
+        super()._build_viewer()
+        self.viewer.root.on('pv-list-painted', lambda event: self._refresh_resume_markers(event.args),
+                            js_handler='event => emit(event.detail)')
+
     def show_author(self, author_id, pin, works):
         self.clear()
         self.author_id = author_id
@@ -88,7 +93,24 @@ class SavedAuthorGallery(GalleryView):
             super().close_viewer(restore_focus=restore_focus)
             if previous is not None:
                 self.viewer_image.set_source('')
-        if self._resume_markers_dirty and self.local_pin is not None and self._viewer_active:
+        self._refresh_resume_markers_after_paint()
+
+    def _refresh_resume_markers_after_paint(self):
+        if not self._resume_markers_dirty or self.state.viewer_open or not self._viewer_active:
+            return
+        epoch = self._resume_epoch
+        if not self.client._response_built:
+            self._refresh_resume_markers(epoch)
+            return
+        self.viewer.page.after_state(f"""requestAnimationFrame(() => requestAnimationFrame(() => {{
+            const viewer = document.getElementById('{self.viewer.root.html_id}');
+            if (viewer?.getAttribute('aria-hidden') === 'true')
+                viewer.dispatchEvent(new CustomEvent('pv-list-painted', {{detail: {epoch}}}));
+        }}))""")
+
+    def _refresh_resume_markers(self, epoch):
+        if (epoch == self._resume_epoch and self._resume_markers_dirty and self.local_pin is not None
+                and self._viewer_active and not self.state.viewer_open):
             self._resume_markers_dirty = False
             self.render_gallery()
 
@@ -304,9 +326,11 @@ class SavedAuthorGallery(GalleryView):
                     write = getattr(prefs, 'queue_author_reading_position', None)
                     if callable(write):
                         job = write(self.author_id, wid, position)
-                        if job is not None and job is not self._position_save_job:
+                        if job is None:
+                            raise PreferencesError('reading position store closing')
+                        if job is not self._position_save_job:
                             self._position_save_job = job
-                            asyncio.create_task(self._notice_position_save_failure(job, state, pin))
+                            asyncio.create_task(self._notice_position_save_failure(job, prefs))
                     self._resume_markers_dirty |= wid not in self.positions
                     self.positions[wid] = position
         except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
@@ -321,13 +345,29 @@ class SavedAuthorGallery(GalleryView):
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
 
-    async def _notice_position_save_failure(self, job, state, pin):
+    async def _notice_position_save_failure(self, job, prefs):
         try:
             await asyncio.shield(asyncio.wrap_future(job))
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
             getLogger(__name__).warning('Reading position write failed (%s)', type(error).__name__)
+            state, pin = self.state, self.local_pin
             if self._bound(state, pin) and not self.client.is_deleted:
-                self.status('このページの読書位置を保存できませんでした。')
+                optimistic = self.positions.copy()
+                try:
+                    saved = await asyncio.to_thread(prefs.author_reading_positions, self.author_id)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    saved = {}
+                if self._bound(state, pin) and not self.client.is_deleted:
+                    for work, position in optimistic.items():
+                        if self.positions.get(work) is not position:
+                            continue  # A more recent page owns this entry.
+                        if work in saved:
+                            self.positions[work] = saved[work]
+                        else:
+                            del self.positions[work]
+                            self._resume_markers_dirty = True
+                    self._refresh_resume_markers_after_paint()
+                    self.status('このページの読書位置を保存できませんでした。')
         finally:
             if self._position_save_job is job:
                 self._position_save_job = None

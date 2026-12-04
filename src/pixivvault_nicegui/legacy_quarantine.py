@@ -183,11 +183,12 @@ class LegacyQuarantine:
         if getattr(self._card_batch, 'snapshot', None) is not None:
             yield
             return
-        self._card_batch.snapshot = {}
-        try:
-            yield
-        finally:
-            del self._card_batch.snapshot
+        with self._media_read():
+            self._card_batch.snapshot = {}
+            try:
+                yield
+            finally:
+                del self._card_batch.snapshot
 
     def _url_state(self):
         batch = getattr(self._card_batch, 'snapshot', None)
@@ -339,7 +340,7 @@ class LegacyQuarantine:
             elif state['operations'].get(intent['unit']) != [intent['key']]:
                 # CURRENT has already committed a known unit even when scratch
                 # cleanup prevented recording its separate settlement marker.
-                pending[intent['source']] = intent
+                pending[intent['unit']] = intent
         for path in journals.glob('*/restore.json'):
             record, digest = physical.restores._read(path)
             marker = path.parent / 'restored.json'
@@ -353,13 +354,14 @@ class LegacyQuarantine:
                 if (intent['source'] != record['source'] or intent['key'] != record['key']
                         or move_digest != record['move_sha256']):
                     raise MediaUnavailable('legacy restore intent rejected')
-                pending[record['source']] = intent
+                pending[intent['unit']] = intent
         return pending
 
     def require_available(self,work_id,page=None,*,read_state=None):
         if self._physical is None:return
         pending = self._pending_read_intents(read_state) if read_state is not None else {}
-        blocked = self._physical.blocked_sources | pending.keys()
+        recovered_blocked = self._physical.blocked_sources
+        blocked = recovered_blocked | {intent['source'] for intent in pending.values()}
         if not blocked:return
         requested=self.catalog.works.get(work_id)
         if requested is not None:
@@ -376,12 +378,15 @@ class LegacyQuarantine:
                 if relative in blocked:
                     raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(relative).name)
             if resolved:return
-        for journal in native_io_path(self._physical.journals).glob('*/intent.json'):
-            intent,_=self._physical._read_intent(journal,verify_before=False)
-            if intent['source'] not in blocked:continue
-            if intent['source'] in pending and pending[intent['source']] != intent:continue
+        # A prior recovery pass may know about blocked sources in addition to
+        # the unsettled move and restore journals visible to this reader.
+        if recovered_blocked:
+            for journal in native_io_path(self._physical.journals).glob('*/intent.json'):
+                intent,_=self._physical._read_intent(journal,verify_before=False)
+                if intent['source'] in recovered_blocked:
+                    pending.setdefault(intent['unit'], intent)
+        for intent in pending.values():
             selected=self.catalog.works.get(intent['key'].rsplit(':',1)[0])
-            requested=self.catalog.works.get(work_id)
             if selected is not None and requested is not None and selected.author_id!=requested.author_id:
                 continue
             try:pages=self._recovery_pages(intent)

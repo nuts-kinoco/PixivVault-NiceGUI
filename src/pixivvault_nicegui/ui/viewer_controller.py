@@ -102,7 +102,17 @@ class ViewerController:
                 ['input','textarea','select'].includes(tag) || event.target?.isContentEditable) return;
             const key = event.key.toLowerCase();
             if (!['arrowleft','arrowright','pageup','pagedown','i','tab','escape'].includes(key)) return;
-            event.preventDefault(); event.stopPropagation(); emit(key);
+            event.preventDefault(); event.stopPropagation();
+            const surface = event.currentTarget;
+            if (key === 'escape' && surface.getAttribute('aria-hidden') === 'false' &&
+                surface.querySelector('[aria-keyshortcuts="Tab I"][aria-expanded="false"]') &&
+                window.did_handshake && window.socket?.connected) {
+                const near = surface.parentElement?.closest('.q-dialog__inner,.pv-content,.pv-header,.pv-shell');
+                surface.classList.add('hidden');
+                window.pvFocus.restore({origin: window.pvFocus.originOf(surface), excluded: surface, near,
+                                        retiring: true, fallbackFor: surface});
+            }
+            emit(key);
         }""")
         if bind_host_escape:
             self._bind_viewer_escape(host)

@@ -93,9 +93,12 @@ async def test_background_position_failure_reaches_the_saved_shelf(tmp_path, mon
                     future = services.preferences._reading_position_job
                     with pytest.raises(sqlite3.OperationalError):
                         await asyncio.wrap_future(future)
-                    for _ in range(4):
-                        await asyncio.sleep(0)
-                    assert '保存できません' in hub.status.text
+                    async def wait_for_notice():
+                        while '保存できません' not in hub.status.text:
+                            await asyncio.sleep(.01)
+                    await asyncio.wait_for(wait_for_notice(), timeout=2)
+                    assert '101' not in shelf.positions
+                    assert not services.preferences.author_reading_positions('92')
             finally:
                 hub.close()
     finally:
@@ -276,3 +279,109 @@ def test_completed_oauth_payout_survives_report_admission_refusal(monkeypatch):
     recovered = transport.fetch_account('1', 'generated', {}, 1000)
     assert recovered['access_token'] == token['access_token']
     assert len(transport._online) == 1
+
+
+def test_read_blocks_both_pending_before_generations_for_the_same_zip(tmp_path):
+    import json
+    from hashlib import sha256
+    from uuid import uuid4
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from test_required_legacy_duplicates import png, setup
+    source, store, owner, snapshot, _, archive = setup(tmp_path)
+    _, catalog = store.project(snapshot)
+    try:
+        physical = store._physical
+        physical._ensure()
+        for key, member in [('2:1', 'Zip(2).png'), ('3:1', 'Pages(3)_1.png')]:
+            unit = uuid4().hex
+            backup = physical._unit(unit)
+            backup.mkdir()
+            before = backup / 'before'
+            with ZipFile(before, 'w') as file:
+                file.writestr(member, png())
+            journal = physical.journals / unit
+            journal.mkdir()
+            (journal / 'intent.json').write_text(json.dumps(dict(
+                identity=physical.identity, unit=unit, kind='zip', source=archive.name,
+                key=key, before_sha256=sha256(before.read_bytes()).hexdigest())))
+        archive.rename(archive.with_suffix('.interrupted'))
+        blocked = []
+        for work in ('2', '3'):
+            try:
+                catalog.url(work, 0)
+            except MediaUnavailable:
+                blocked.append(work)
+        assert blocked == ['2', '3']
+        assert catalog.get('4', 0).data
+    finally:
+        catalog.close()
+        source.close()
+        owner.close()
+
+
+def test_card_batch_holds_os_fence_for_the_cached_exclusions(tmp_path):
+    from pixivvault_nicegui.managed_downloads import ManagedDownloadError
+    from pixivvault_nicegui.managed_root_writer import writer_fence
+    from test_required_legacy_duplicates import setup
+    source, store, owner, snapshot, _, _ = setup(tmp_path)
+    _, catalog = store.project(snapshot)
+
+    def writer_admitted():
+        try:
+            with writer_fence(store.catalog.root, blocking=False):
+                return True
+        except ManagedDownloadError:
+            return False
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with store.card_urls():
+                assert catalog.url('2', 0)
+                with store.card_urls():
+                    assert not executor.submit(writer_admitted).result(timeout=5)
+                assert catalog.url('3', 0)
+            assert executor.submit(writer_admitted).result(timeout=5)
+    finally:
+        catalog.close()
+        source.close()
+        owner.close()
+
+
+def test_failed_position_write_keeps_last_commit_and_accepts_later_position(tmp_path, monkeypatch):
+    from pixivvault_nicegui.author_shelf import ShelfReadingPosition
+    from pixivvault_nicegui.preferences import PreferencesError, PreferencesStore
+    store = PreferencesStore(tmp_path / 'preferences.sqlite3')
+    committed, rejected, latest = [ShelfReadingPosition(i, str(i) * 64) for i in (1, 2, 3)]
+    entered, release = Event(), Event()
+    write = store._write_author_reading_positions
+
+    def reject_one(updates):
+        if rejected in updates.values():
+            entered.set()
+            assert release.wait(5)
+            raise PreferencesError('synthetic failed commit')
+        return write(updates)
+
+    try:
+        store.save_author_reading_position('92', '101', committed)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, '_write_author_reading_positions', reject_one)
+            failed = store.queue_author_reading_position('92', '101', rejected)
+            assert entered.wait(5)
+            later = store.queue_author_reading_position('92', '102', latest)
+            release.set()
+            with pytest.raises(PreferencesError):
+                failed.result(timeout=5)
+            if later is not failed:
+                later.result(timeout=5)
+            assert store.author_reading_positions('92') == {'101': committed, '102': latest}
+            assert store.author_reading_position('92', '101') == committed
+        store.close()
+        reopened = PreferencesStore(store.path)
+        try:
+            assert reopened.author_reading_positions('92') == {'101': committed, '102': latest}
+        finally:
+            reopened.close()
+    finally:
+        release.set()
+        store.close()

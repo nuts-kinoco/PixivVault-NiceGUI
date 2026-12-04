@@ -391,18 +391,27 @@ class PreferencesStore:
             return self._reading_position_job
 
     def _persist_author_reading_positions(self):
+        failure = None
         while True:
             with self._reading_position_lock:
                 updates = self._reading_position_updates.copy()
                 if not updates:
                     self._reading_position_job = None
-                    return
+                    break
             with self._lock:
-                self._write_author_reading_positions(updates)
-            with self._reading_position_lock:
-                for key, position in updates.items():
-                    if self._reading_position_updates.get(key) == position:
-                        del self._reading_position_updates[key]
+                try:
+                    self._write_author_reading_positions(updates)
+                except Exception as error:
+                    failure = error
+                finally:
+                    # Remove only the attempted values. Arrivals during the
+                    # transaction still have to be written, even after failure.
+                    with self._reading_position_lock:
+                        for key, position in updates.items():
+                            if self._reading_position_updates.get(key) is position:
+                                del self._reading_position_updates[key]
+        if failure is not None:
+            raise failure
 
     def _write_author_reading_positions(self, updates):
         self._conn.execute('BEGIN IMMEDIATE')

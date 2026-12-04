@@ -609,6 +609,36 @@ def test_viewer_close_click_hides_overlay_before_server_update(zoom_page):
     expect(viewer.get_by_test_id('viewer-close')).to_be_focused()
 
 
+def test_viewer_escape_hides_before_server_update_but_closes_details_first(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    audit.load_page(page, origin, audit.Cell('viewer', 'normal', 'dark', 1280, 800, 100, None))
+    p5.navigate_port(page, 'ranking', p5.helpers.load_expectations()['screens'], tone_mode=True)
+    tile = page.locator('[data-testid=ranking-view] .pv-card img').filter(visible=True).first
+    tile.click()
+    viewer = page.locator('.pv-viewer-overlay').filter(visible=True)
+    close = viewer.get_by_test_id('viewer-close')
+    expect(close).to_be_focused()
+    page.keyboard.press('i')
+    panel = viewer.get_by_test_id('viewer-detail-panel')
+    expect(panel).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(panel).to_be_hidden()
+    expect(viewer).to_be_visible()
+    transition = close.evaluate("""button => {
+        const overlay = button.closest('.pv-viewer-overlay');
+        button.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true}));
+        return {visible: overlay.getClientRects().length > 0,
+                acknowledged: overlay.getAttribute('aria-hidden') === 'true'};
+    }""")
+    assert transition == {'visible': False, 'acknowledged': False}
+    expect(viewer).to_be_hidden()
+    assert page.evaluate("document.activeElement !== document.body")
+    tile.click()
+    expect(viewer.get_by_test_id('viewer-close')).to_be_focused()
+
+
 @pytest.mark.parametrize('keyboard_context', [False, True], ids=['external-link', 'context-menu'])
 def test_viewer_popup_and_close_return_focus(zoom_page, keyboard_context):
     from playwright.sync_api import expect
