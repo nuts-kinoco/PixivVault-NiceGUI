@@ -697,11 +697,12 @@ class RecommendView:
             if self._opening==opening and request==self._open_generation:self._opening=None
 
     @staticmethod
-    def _all_empty(data):
-        # 元: trend / superlikes / certain / trend_added / 登録中の作者 がすべて空のときだけ。
-        # 取得元が未接続・未更新の節がある間は「材料が無い」とは言えないので出さない。
-        return (not data.get('unavailable') and not data.get('trends') and not data.get('added_tags') and not data.get('boosted')
-                and not any(g.works for groups in data['sections'].values() for g in groups))
+    def _has_material(data):
+        return bool(data.get('trends') or data.get('added_tags') or data.get('boosted')
+                    or any(group.works for groups in data['sections'].values() for group in groups))
+
+    def _all_empty(self, data):
+        return not data.get('unavailable') and not self._has_material(data)
 
     def _card_generation_current(self, generation):
         if isinstance(generation, tuple):
@@ -827,15 +828,16 @@ class RecommendView:
         with self.body:
             if not data['writable']:ui.label('おすすめの登録設定は閲覧のみです。専用設定の保存先が未指定です。').classes('pv-subtitle')
             elif not data.get('can_acquire'):ui.label('取得元が未接続です。保存済み結果と登録設定を操作できます。').classes('pv-subtitle')
-            if self._all_empty(data):  # render() は読み込み完了後だけ呼ばれる（元の「読込中は出さない」と同じ）
-                # 元 recommend_tab.py:2894-2900 empty_all_panel（節は出さずこの案内だけ）。
+            if not self._has_material(data):
+                # Keep unavailable shelves visible while offering the original learning entry.
                 with ui.column().classes('pv-empty items-center gap-2').props('data-testid=recommend-empty-all'):
-                    ui.label('おすすめの材料がまだありません').classes('pv-library-heading pv-serif-heading')
+                    heading = 'おすすめを始める' if data.get('unavailable') else 'おすすめの材料がまだありません'
+                    ui.label(heading).classes('pv-library-heading pv-serif-heading')
                     ui.label('学習タブで好み・嫌いを判定すると、ここにおすすめが表示されます。').classes('pv-subtitle')
                     if self._on_navigate_to_learning is not None:
                         ui.button('学習タブへ',on_click=lambda e=None:self._on_navigate_to_learning()).props(
                             'outline data-testid=recommend-go-learning')
-            else:
+            if not self._all_empty(data):
                 any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
                 for kind in data['order']:
                     populated = self._shelf_populated(data, kind)

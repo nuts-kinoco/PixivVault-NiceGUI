@@ -494,3 +494,38 @@ async def test_author_overlay_menu_has_eleven_items_and_uses_the_overlay_card(tm
     finally:
         client.delete()
         services.close()
+
+@pytest.mark.asyncio
+async def test_learning_guidance_is_available_when_empty_shelves_are_unconnected(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = ApplicationServices(1)
+    source = NS(load=lambda: RecommendationSnapshot(unavailable=('trend', 'certain', 'boosted')))
+    services.recommendations = RecommendationController(source, RecommendationPreferences(tmp_path / 'prefs'))
+    destinations = []
+    client = Client(ui.page('/_recommend_empty_learning'))
+    try:
+        with client:
+            view = await open_view(services, on_navigate_to_learning=lambda: destinations.append('learning'))
+            assert '確認できない' in view.notice.text
+            assert any(getattr(element, 'text', '') ==
+                       '学習タブで好み・嫌いを判定すると、ここにおすすめが表示されます。'
+                       for element in view.body.descendants())
+            button = next(element for element in view.body.descendants()
+                          if element.props.get('data-testid') == 'recommend-go-learning')
+            await click(button)
+            assert destinations == ['learning']
+            assert not view.update_button.enabled
+
+            services.recommendations.source = make_source_with_saved_card()
+            await view.refresh()
+            assert not any(element.props.get('data-testid') == 'recommend-go-learning'
+                           for element in view.body.descendants())
+    finally:
+        client.delete()
+        services.close()
+
+
+def make_source_with_saved_card():
+    work = RecommendationWork('11', '合成作品', '91', '作者')
+    group = RecommendationGroup('g', 'SuperLike', (work,))
+    return NS(load=lambda: RecommendationSnapshot(sections=(('superlike', (group,)),), unavailable=('trend',)))
