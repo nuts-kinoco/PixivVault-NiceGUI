@@ -91,7 +91,9 @@ async def test_native_dispatch_waits_for_auth_and_committed_following(tmp_path, 
     monkeypatch.setattr(ApplicationServices, 'dispatch_author_check', dispatch)
     monkeypatch.setattr(binding, '_verify_auth_result', verify_auth)
     binding.followup.reader_factory = lambda _file: FollowReader(A)
-    app = SimpleNamespace(state=SimpleNamespace(), on_startup=lambda _: None, on_shutdown=lambda _: None,
+    routes = []
+    app = SimpleNamespace(state=SimpleNamespace(), routes=routes, router=SimpleNamespace(routes=routes),
+                          on_startup=lambda _: None, on_shutdown=lambda _: None,
                           get=lambda *_, **__: lambda func: func)
     monkeypatch.setattr('nicegui.app', app)
     monkeypatch.setattr(ui, 'page', lambda _: lambda func: func)

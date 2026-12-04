@@ -158,7 +158,9 @@ async def test_close_stops_download_owner_before_waiting_on_confirmation(tmp_pat
 @pytest.mark.asyncio
 async def test_asgi_handler_closes_profile_after_confirmation_timeout_with_coordinator_busy(tmp_path, monkeypatch):
     hooks = []
-    app = SimpleNamespace(state=SimpleNamespace(), on_startup=lambda _: None, on_shutdown=hooks.append,
+    routes = []
+    app = SimpleNamespace(state=SimpleNamespace(), routes=routes, router=SimpleNamespace(routes=routes),
+                          on_startup=lambda _: None, on_shutdown=hooks.append,
                           get=lambda *_, **__: lambda func: func)
     monkeypatch.setattr('nicegui.app', app)
     monkeypatch.setattr(ui, 'page', lambda _: lambda func: func)
