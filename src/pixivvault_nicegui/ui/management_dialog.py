@@ -73,31 +73,16 @@ def managed_dialog(*, cancel=None, return_focus=None, focus_after_update=False):
 def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediately=False):
     """Use the same recovery order for explicit closes and DOM updates."""
     focus_region(surface, return_focus)
-    if hide_immediately:
-        surface.props('data-pv-focus-after-update')
+    hide = ("if (window.did_handshake && window.socket?.connected) surface?.classList.add('hidden');"
+            if hide_immediately else "")
     return f'''() => {{
         const surface = document.getElementById({json.dumps(surface.html_id)});
-        const origin = window.pvFocus.originOf(surface);
-        const atViewport = window.pvFocus.viewportVersion();
-        const restore = () => {{
-            const near = surface?.parentElement?.closest('.q-dialog__inner,.pv-content,.pv-header,.pv-shell');
-            const fallback = {json.dumps(fallback)};
-            window.pvFocus.restore({{origin, excluded: surface, near, retiring: true, atViewport,
-                                    alternatives: fallback ? [document.querySelector(fallback)] : [],
-                                    fallbackFor: surface}});
-        }};
-        if ({str(hide_immediately).lower()} && surface && window.did_handshake && window.socket?.connected) {{
-            const generation = surface.__pvFocusGeneration;
-            surface.classList.add('hidden');
-            emit();
-            // Let the list paint. An acknowledged close restores its own focus.
-            requestAnimationFrame(() => requestAnimationFrame(() => {{
-                if (surface.isConnected && surface.__pvFocusGeneration === generation &&
-                        surface.classList.contains('hidden')) restore();
-            }}));
-            return;
-        }}
-        restore();
+        const near = surface?.parentElement?.closest('.q-dialog__inner,.pv-content,.pv-header,.pv-shell');
+        const fallback = {json.dumps(fallback)};
+        window.pvFocus.restore({{origin: window.pvFocus.originOf(surface), excluded: surface, near, retiring: true,
+                                alternatives: fallback ? [document.querySelector(fallback)] : [],
+                                fallbackFor: surface}});
+        {hide}
         emit();
     }}'''
 

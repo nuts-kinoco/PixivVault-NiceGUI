@@ -597,22 +597,11 @@ def test_viewer_close_click_hides_overlay_before_server_update(zoom_page):
     expect(close).to_be_focused()
     transition = close.evaluate("""button => {
         const overlay = button.closest('.pv-viewer-overlay');
-        let synchronousRecovery = false;
-        const restore = window.pvFocus.restore;
-        window.pvFocus.restore = (...args) => {
-            synchronousRecovery = true;
-            return restore(...args);
-        };
-        try {
-            button.click();
-        } finally {
-            window.pvFocus.restore = restore;
-        }
+        button.click();
         return {visible: overlay.getClientRects().length > 0,
-                acknowledged: overlay.getAttribute('aria-hidden') === 'true',
-                synchronousRecovery};
+                acknowledged: overlay.getAttribute('aria-hidden') === 'true'};
     }""")
-    assert transition == {'visible': False, 'acknowledged': False, 'synchronousRecovery': False}
+    assert transition == {'visible': False, 'acknowledged': False}
     page.wait_for_function("""() => [...document.querySelectorAll('.pv-viewer-overlay')]
         .every(node => node.getAttribute('aria-hidden') === 'true')""")
     assert page.evaluate("document.activeElement !== document.body")
