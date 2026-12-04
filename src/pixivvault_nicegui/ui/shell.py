@@ -152,8 +152,7 @@ class DemoShell:
                                 profile = getattr(services, 'native_profile', None)
                                 self.get_recovery_view = SharedGetRecoveryView(
                                     shared, getattr(profile, 'recovered_401', None),
-                                    can_check_auth=profile is not None,
-                                    on_recovered=self._reconcile_shared_get_recovery)
+                                    can_check_auth=profile is not None)
                         policy=getattr(self.services,'_request_retry',None)
                         if policy is not None:
                             self.request_status_view = RequestStatusView(policy, compact=True)
@@ -348,6 +347,8 @@ class DemoShell:
             view.refresh()
 
     def _attach_auth_status(self):
+        if self.get_recovery_view is not None:
+            self.get_recovery_view.on_recovered = self._reconcile_shared_get_recovery
         profile = getattr(self.services, 'native_profile', None)
         if self.auth_label is None or profile is None:
             return

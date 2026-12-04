@@ -26,7 +26,7 @@ def shared_get_scope(services):
 
 
 class SharedGetRecoveryView:
-    def __init__(self, scope, recovered_401=None, *, can_check_auth=False, on_recovered=None):
+    def __init__(self, scope, recovered_401=None, *, can_check_auth=False):
         self.scope = scope
         self.closed = self.busy = False
         self.plan = None
@@ -34,7 +34,7 @@ class SharedGetRecoveryView:
         self.recovered_401 = recovered_401
         self._initial_generation = recovered_401.generation if recovered_401 is not None else None
         self.can_check_auth = can_check_auth
-        self.on_recovered = on_recovered
+        self.on_recovered = None
         self._summary_status = None
         self._summary_generation = None
         self._summary_revision = None
