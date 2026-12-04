@@ -222,3 +222,36 @@ async def test_external_library_open_records_selected_work_only_after_launch(
     if opened:
         expected.append(('record', '101', 'Selected work'))
     assert calls == expected
+
+
+@pytest.mark.asyncio
+async def test_ranking_public_author_switch_uses_the_saved_catalog(tmp_path):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+    from pixivvault_nicegui.ui.ranking_view import _ViewServices
+    from test_author_shelf_rollout_20261201 import _fixture_shelf
+    from test_p3_viewer_author import Images, Reader
+
+    svc, catalog, cache = _fixture_shelf(tmp_path)
+    reader = Reader()
+    svc.acquire_ranking_images = lambda records: Images()
+    ranking_scope = _ViewServices(svc)
+    ranking_scope.images = Images()
+    client = Client(ui.page('/_ranking_public_to_saved_catalog'))
+    try:
+        with client:
+            hub = AuthorBrowseView(ranking_scope, reader)
+            try:
+                await hub.show('92', 'Archive')
+                assert reader.authors == [('92', 'interactive')]
+                hub._show_saved_tab()
+                assert hub.saved_gallery.local_pin.shelf_can_open('101')
+                assert hub.saved_tab.props['aria-pressed'] == 'true'
+                assert reader.authors == [('92', 'interactive')]
+            finally:
+                hub.close()
+    finally:
+        client.delete()
+        svc.images.close()
+        svc.preferences.close()
+        cache.close()

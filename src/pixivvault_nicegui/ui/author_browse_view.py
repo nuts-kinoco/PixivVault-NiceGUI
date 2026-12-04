@@ -13,6 +13,7 @@ from .card_context_menu import MenuEntry
 from .gallery import GalleryView
 from ..author_download import AuthorTarget
 from .pixiv_action_buttons import PixivActionButtons, pixiv_actions_unavailable_reason
+from .pixiv_action_request import pixiv_action_services
 
 
 class _DownloadOwner:
@@ -231,8 +232,10 @@ class AuthorBrowseView:
         self.gallery.root.set_visibility(False)
         self.saved_host.set_visibility(True)
         self.status.set_text('画像作品の保存分。小説とうごイラは従来のライブラリから開けます。')
-        acquire = getattr(self.services.images, 'acquire', None)
-        snapshot = getattr(self.services, 'library_snapshot', None)
+        # A ranked/recommended viewer's image pin only owns its remote catalogue.
+        local_services = pixiv_action_services(self.services)
+        acquire = getattr(local_services.images, 'acquire', None)
+        snapshot = getattr(local_services, 'library_snapshot', None)
         if not callable(acquire) or not callable(snapshot):
             self.status.set_text('保存済み作品のライブラリが接続されていません。')
             return
@@ -246,7 +249,7 @@ class AuthorBrowseView:
             if self.saved_gallery is None:
                 from .author_saved_gallery import SavedAuthorGallery
                 with self.saved_host:
-                    self.saved_gallery = SavedAuthorGallery(_Services(self.services),
+                    self.saved_gallery = SavedAuthorGallery(_Services(local_services),
                         card_size=self.gallery.state.card_size, status=self.status.set_text)
             self.saved_gallery.show_author(author_id, pin, works)
             pin = None
