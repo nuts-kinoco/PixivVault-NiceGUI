@@ -300,3 +300,44 @@ async def test_borrowed_ranking_view_cancels_pre_send_after_conditions_change():
     finally:
         client.delete()
         services.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fail', [False, True])
+async def test_empty_ranking_is_hidden_while_followup_response_is_pending(fail):
+    services, reader, _ = setup()
+    reader.rows = []
+    client = Client(ui.page(f'/_ranking_pending_empty_{fail}'))
+    started = asyncio.Event()
+    release = Event()
+    task = None
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            await view.load()
+            assert view.gallery.empty.visible and '該当' in view.gallery.empty.text
+            previous = reader.get_ranking
+            loop = asyncio.get_running_loop()
+
+            def hold(**kwargs):
+                loop.call_soon_threadsafe(started.set)
+                assert release.wait(5)
+                if fail:
+                    raise RuntimeError('synthetic failure')
+                return previous(**kwargs)
+
+            reader.get_ranking = hold
+            task = asyncio.create_task(view.load())
+            await asyncio.wait_for(started.wait(), 5)
+            assert view.notice.text == '取得中…'
+            assert not view.gallery.empty.visible
+            release.set()
+            await task
+            assert view.gallery.empty.visible
+            assert '前の一覧を保持' in view.notice.text if fail else '0 件' in view.notice.text
+    finally:
+        release.set()
+        if task is not None:
+            await task
+        client.delete()
+        services.close()

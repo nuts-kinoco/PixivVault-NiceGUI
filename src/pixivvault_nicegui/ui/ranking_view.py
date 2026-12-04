@@ -344,6 +344,7 @@ class RankingView(RankingCardMenus):
         matches=not self.closed and not self.busy and self._result_matches_conditions()
         self.gallery.more_button.set_enabled(matches)
         self.sort.set_enabled(matches and not self.page.query.tag)
+        self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
     def _retained_notice(self,text):
         return text+(f' 前の一覧を保持しています。{self.page.order_label}' if self.page is not None else '')
 
@@ -385,7 +386,9 @@ class RankingView(RankingCardMenus):
             self._sync_result_controls();return
         if append and (self.page is None or self.page.query!=query or self.page.exhausted):return
         self._condition_pending=False
-        self.busy=True;self.fetch_button.disable();self.gallery.more_button.disable()
+        self.busy = True
+        self.fetch_button.disable()
+        self._sync_result_controls()
         if append:self.gallery.more_button.set_text('読み込み中…')
         self.notice.set_text('取得中…')
         candidate_provider=None
