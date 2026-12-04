@@ -359,12 +359,13 @@ class LegacyQuarantine:
                 pending[intent['unit']] = intent
         return pending
 
-    def require_available(self,work_id,page=None,*,read_state=None):
+    def require_available(self,work_id,page=None,*,read_state=None,thumbnail=False):
         if self._physical is None:return
         pending = self._pending_read_intents(read_state) if read_state is not None else {}
         recovered_blocked = self._physical.blocked_sources
         blocked = recovered_blocked | {intent['source'] for intent in pending.values()}
         if not blocked:return
+        blocked_error = LegacyRecoveryRequired if thumbnail else MediaUnavailable
         requested=self.catalog.works.get(work_id)
         if requested is not None:
             # A fresh checked handle/member identity can establish that this
@@ -378,7 +379,7 @@ class LegacyQuarantine:
                     resolved=False
                     continue
                 if relative in blocked:
-                    raise LegacyRecoveryRequired('legacy source recovery required: '+PurePosixPath(relative).name)
+                    raise blocked_error('legacy source recovery required: '+PurePosixPath(relative).name)
             if resolved:return
         # A prior recovery pass may know about blocked sources in addition to
         # the unsettled move and restore journals visible to this reader.
@@ -396,7 +397,7 @@ class LegacyQuarantine:
                 raise MediaUnavailable('legacy recovery binding unavailable: '+PurePosixPath(intent['source']).name) from None
             if (f'{work_id}:{page+1}' in pages if page is not None
                     else any(key.rsplit(':',1)[0]==work_id for key in pages)):
-                raise LegacyRecoveryRequired('legacy source recovery required: '+PurePosixPath(intent['source']).name)
+                raise blocked_error('legacy source recovery required: '+PurePosixPath(intent['source']).name)
 
     def excluded_pages(self,work_id,*,recover=True):
         with self._lock if recover else self._media_read():
@@ -517,7 +518,7 @@ class LegacyQuarantine:
         state=self.state() if state is None else state
         relative=Path(path).relative_to(self.catalog.root).as_posix()
         if self._physical is not None and relative in self._physical.blocked_sources:
-            raise LegacyRecoveryRequired('復旧が必要: '+PurePosixPath(relative).name)
+            raise MediaUnavailable('復旧が必要: '+PurePosixPath(relative).name)
         entry=state['archives'].get(relative)
         if entry is None:return Path(path)
         with self.catalog._checked_open(Path(path)):
@@ -629,7 +630,7 @@ class LegacyQuarantineCatalog:
     def __init__(self,store,original,visible,mapping,state):
         self.store=store;self.leaf=ReadonlyLocalMediaCatalog(store.catalog.root,original)
         self.works={w.work_id:w for w in visible.works};self.source_pages=mapping;self.state=state
-    def _page(self,wid,page,*,for_url=False):
+    def _page(self,wid,page,*,for_url=False,thumbnail=False):
         if wid not in self.works or type(page) is not int or not 0<=page<len(self.source_pages[wid]):
             raise MediaMissing('legacy page excluded')
         original=self.source_pages[wid][page]
@@ -637,7 +638,7 @@ class LegacyQuarantineCatalog:
         state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
         if f'{wid}:{original+1}' in state['exclusions']:
             raise MediaMissing('legacy page excluded')
-        self.store.require_available(wid,original,read_state=state)
+        self.store.require_available(wid,original,read_state=state,thumbnail=thumbnail)
         return original
     def supports_novel_cover(self,wid):
         return wid in self.works and self.leaf.supports_novel_cover(wid)
@@ -646,7 +647,7 @@ class LegacyQuarantineCatalog:
         self._page(wid,page_no)
     @_guarded_media_read
     def url(self,wid,page_no=0,variant='view'):
-        self._page(wid,page_no,for_url=True)
+        self._page(wid,page_no,for_url=True,thumbnail=variant in {'thumb', 'cover'})
         if variant not in ('thumb','cover','view','original'):raise MediaMissing('invalid variant')
         return f'/media/{wid}/{page_no}/{variant}.png'
     def supports_original(self,wid):return wid in self.works and self.leaf.supports_original(wid)
@@ -681,7 +682,7 @@ class LegacyQuarantineCatalog:
         relative=path.relative_to(self.leaf.root).as_posix()
         physical=self.store._physical
         if physical is not None and relative in physical.blocked_sources:
-            raise LegacyRecoveryRequired('legacy source recovery required')
+            raise MediaUnavailable('legacy source recovery required')
         source=self.leaf._image_path_token(path,member)
         if member is None:
             return source
