@@ -39,10 +39,12 @@ class AuthHeaderStatus:
     banner: bool = False
     ok: bool = False
     user_id: str | None = None
+    stop_reason: str | None = None
 
 
 CHECKING = AuthHeaderStatus('checking', CHECKING_TEXT, PRIMARY)
 CONFIRMING = AuthHeaderStatus('checking', CONFIRMING_TEXT, BLUE)
+UNCHECKED = AuthHeaderStatus('unchecked', 'ログイン状態は未確認です。', PRIMARY)
 
 
 def cookie_days_left(cookie_file, *, now: float | None = None) -> int:
@@ -104,7 +106,7 @@ def status_from_result(result, user_id=None, days_left=None) -> AuthHeaderStatus
     # made (or its outcome is unknown). Show the bounded reason; never claim the
     # Cookie is invalid. These states have no original equivalent.
     message = result.message if hasattr(result, 'message') else '認証確認の結果を取得できませんでした。'
-    return AuthHeaderStatus('stopped', f'▲ [通信停止中] {message}', YELLOW)
+    return AuthHeaderStatus('stopped', f'▲ [通信停止中] {message}', YELLOW, stop_reason=code)
 
 
 class Recovery401Event:

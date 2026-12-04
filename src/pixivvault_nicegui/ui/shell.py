@@ -152,7 +152,8 @@ class DemoShell:
                                 profile = getattr(services, 'native_profile', None)
                                 self.get_recovery_view = SharedGetRecoveryView(
                                     shared, getattr(profile, 'recovered_401', None),
-                                    can_check_auth=profile is not None)
+                                    can_check_auth=profile is not None,
+                                    on_recovered=self._reconcile_shared_get_recovery)
                         policy=getattr(self.services,'_request_retry',None)
                         if policy is not None:
                             self.request_status_view = RequestStatusView(policy, compact=True)
@@ -334,6 +335,17 @@ class DemoShell:
         if notice:
             with self.client:
                 notify_action(notice, type='positive')
+
+    async def _reconcile_shared_get_recovery(self, scope):
+        if self.closed:
+            return
+        profile = getattr(self.services, 'native_profile', None)
+        if profile is not None:
+            await profile.reconcile_shared_get_recovery(scope)
+        if self.request_status_view is not None and not self.closed:
+            view = self.request_status_view
+            await asyncio.to_thread(view.policy.confirm_gate_notices, recovered_shared_get=scope.gate)
+            view.refresh()
 
     def _attach_auth_status(self):
         profile = getattr(self.services, 'native_profile', None)

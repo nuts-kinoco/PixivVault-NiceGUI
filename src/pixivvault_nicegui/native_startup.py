@@ -458,6 +458,22 @@ class NativeProfileBinding:
             notice = NOTICE_UPDATED
         self.auth_status.publish(status, notice if status.ok else None)
 
+    async def reconcile_shared_get_recovery(self, scope):
+        from .auth_status import UNCHECKED
+
+        async with self._auth_lock:
+            if self._closed or self._applying_profile or scope is not self.shared_network_stop_scope:
+                return
+            status = self.auth_status.status
+            cleared = await asyncio.to_thread(self.auth_retry_policy.confirm_gate_notices,
+                                              recovered_shared_get=scope.gate)
+            if (cleared and status.stop_reason == 'uncertain' and self.auth_status.status is status
+                    and not self._closed and not self._applying_profile
+                    and scope is self.shared_network_stop_scope
+                    and not self.auth_retry_policy.has_gate_notices()):
+                # The gate was checked locally. Authentication needs its own result.
+                self.auth_status.publish(UNCHECKED)
+
     # -- FL-A08: automatic extraction from the browser -------------------------
 
     def _extraction_wanted(self, result, cookie, identity):

@@ -1,5 +1,6 @@
 """401 recovery through the existing Native settings authentication entry."""
 import asyncio
+import json
 import subprocess
 import sys
 from threading import Event
@@ -97,6 +98,78 @@ def test_explicit_check_saves_and_clears_401(recovery, where):
     assert not ManagedProfileNetworkStopScope(local.root).gate.snapshot().blocked
     assert not type(shared)(shared.root).gate.snapshot().blocked
     assert not shared.gate.inflight_path.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('remaining_stop', (None, 401, 403))
+async def test_interrupted_get_recovery_reconciles_shell_notices(recovery, remaining_stop):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ranking_source import RankingSource
+    from pixivvault_nicegui.ui.shell import DemoShell
+    from test_ranking_ui import setup
+    from test_shared_get_recovery import rows
+
+    binding, local, shared, saved, _, sends, _, _ = recovery
+    ranking_sends = []
+
+    def ranking_wire(request, *_):
+        assert '/ranking.php?' in request.full_url
+        ranking_sends.append(1)
+        return json.dumps({'contents': rows()}).encode()
+
+    reader = create_shared_profile_reader(local, saved, shared.gate, transport=ranking_wire,
+                                          shared_owner_check=shared._check_owner)
+    reader._verified_identity = '55'
+    shared.gate.inflight_path.write_bytes(_INFLIGHT_BYTES)
+    client = Client(ui.page('/_interrupted_get_shell'))
+    services, _, _ = setup()
+    services.native_profile = binding
+    services.managed_network_stop = shared
+    services.ranking_source = RankingSource(reader)
+    services._configure_request_preferences(auth_retry_policy=binding.auth_retry_policy)
+    reader.set_retry_policy(services._request_retry)
+    try:
+        with client:
+            shell = DemoShell(services)
+            await binding.startup_auth_task
+            assert '通信停止中' in shell.auth_label.text
+            shell.show('ranking')
+            ranking = shell.gallery
+            await ranking.load()
+            assert ranking_sends == sends == []
+            stop = shell.get_recovery_view
+            await stop.inspect_summary()
+            assert stop.summary_reason.visible
+            if remaining_stop is not None:
+                local.gate.trip(remaining_stop)
+
+            await stop.open()
+            await stop.recover()  # acknowledgement is still unchecked
+            assert shared.gate.inflight_path.exists() and '通信停止中' in shell.auth_label.text
+            stop.acknowledge.set_value(True)
+            await stop.recover()
+            assert not shared.gate.inflight_path.exists()
+            assert ranking_sends == sends == []
+
+            await ranking.load()
+            shell.request_status_view.refresh()
+            if remaining_stop is None:
+                assert ranking.page.items and ranking_sends == [1]
+                assert not stop.summary_reason.visible
+                assert ('通信停止中' in shell.auth_label.text,
+                        shell.request_status_view.root.visible,
+                        binding.auth_retry_policy.has_gate_notices()) == (False, False, False)
+                assert not binding.auth_status.status.ok and sends == []
+            else:
+                assert ranking_sends == sends == []
+                assert local.gate.snapshot().status_code == remaining_stop
+                assert '通信停止中' in shell.auth_label.text
+                assert shell.request_status_view.root.visible
+            shell.close()
+    finally:
+        client.delete()
+        reader.close()
+        services.close()
 
 
 @pytest.mark.parametrize('status', (401, 403, 429, 503))

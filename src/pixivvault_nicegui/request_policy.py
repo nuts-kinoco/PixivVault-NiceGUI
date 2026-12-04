@@ -620,12 +620,17 @@ class RequestRetryPolicy:
         with self._status_lock:
             return any(self._confirmation_plan().values())
 
-    def confirm_gate_notices(self):
-        """Admit without sending, then commit against physical refusal generations."""
+    def confirm_gate_notices(self, *, recovered_shared_get=None):
+        """Confirm notices locally. GET recovery can confirm only the archived intent's gate."""
         from .pixiv_read_client import PixivReadError
 
         with self._status_lock:
             plan = self._confirmation_plan()
+            if recovered_shared_get is not None:
+                shared_file = _gate_file(recovered_shared_get)
+                plan = {key: options for key, options in plan.items()
+                        if shared_file is not None and self._records[key].get('gate_problem') == 'uncertain'
+                        and options and all(route[0][1] == shared_file for route, _ in options)}
             observations = self._observation_denials
             revision = self._route_revision
             checks = dict.fromkeys(check for options in plan.values() for check in options)

@@ -26,7 +26,7 @@ def shared_get_scope(services):
 
 
 class SharedGetRecoveryView:
-    def __init__(self, scope, recovered_401=None, *, can_check_auth=False):
+    def __init__(self, scope, recovered_401=None, *, can_check_auth=False, on_recovered=None):
         self.scope = scope
         self.closed = self.busy = False
         self.plan = None
@@ -34,6 +34,7 @@ class SharedGetRecoveryView:
         self.recovered_401 = recovered_401
         self._initial_generation = recovered_401.generation if recovered_401 is not None else None
         self.can_check_auth = can_check_auth
+        self.on_recovered = on_recovered
         self._summary_status = None
         self._summary_generation = None
         self._summary_revision = None
@@ -194,8 +195,10 @@ class SharedGetRecoveryView:
         plan = self.plan
         self.busy = True
         self.sync()
+        recovered = False
         try:
             await asyncio.to_thread(self.scope.recover_uncertain_get, plan, confirmed=True)
+            recovered = True
             if getattr(plan, 'stop_status', None) == 401:
                 message = '送信中の記録を退避しました。認証エラーによる停止は続いています。'
                 if self._can_check_auth():
@@ -214,6 +217,8 @@ class SharedGetRecoveryView:
             self.notice.set_text(message)
             await self.inspect_summary()
             self.sync()
+        if recovered and self.on_recovered is not None:
+            await self.on_recovered(self.scope)
 
     def cancel(self):
         if self.busy:
