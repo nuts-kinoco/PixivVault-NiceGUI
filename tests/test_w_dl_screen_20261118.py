@@ -709,3 +709,50 @@ async def test_a_multi_media_legacy_view_fits_in_the_details_dialog(tmp_path):
         assert view.legacy.active is False
     finally:
         finish(services, client)
+
+@pytest.mark.asyncio
+async def test_saved_counts_include_readonly_legacy_and_order_rows(tmp_path):
+    import sqlite3
+
+    from pixivvault_nicegui.library_repository import ReadonlyLibraryRepository
+
+    path = tmp_path / 'frozen.sqlite3'
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE works(work_id TEXT PRIMARY KEY,title TEXT,page_count INTEGER,
+                               user_id TEXT,tags TEXT,is_deleted INTEGER,content_type TEXT);
+            CREATE TABLE following_users(user_id TEXT,name TEXT);
+        """)
+        db.executemany("INSERT INTO works VALUES (?, '', 1, ?, '', ?, ?)", [
+            *[(str(2100+i), '101', 0, 'illust') for i in range(16)],
+            ('3100', '102', 0, 'illust'), ('3101', '102', 1, 'illust'),
+            ('3102', None, 0, 'illust'), ('4100', '103', 0, 'novel'),
+        ])
+    db.close()
+    before = path.read_bytes()
+    services, client, view = make(tmp_path, author_rows(4, start=101))
+    repository = ReadonlyLibraryRepository(path, immutable=True)
+    managed = SimpleNamespace(saved_receipts_with_dates=lambda *, verify_pages: (
+        ('p/1', {'work_id': '2100', 'author_id': '101'}, 'proof', None),
+        ('p/2', {'work_id': '4100', 'author_id': '103'}, 'proof', None),
+        ('p/3', {'work_id': '5200', 'author_id': '104'}, 'proof', None),
+    ))
+    source = SimpleNamespace(closing=False, library_repository=repository, managed_downloads=None)
+    services.saved_author_counts = lambda: ApplicationServices.saved_author_counts(source)
+    try:
+        await view.reload(force_counts=True)
+        assert view.work_counts == {'101': 16, '102': 1, '103': 1}
+        source.managed_downloads = managed
+        await view.reload(force_counts=True)
+        assert {uid: row['count'].text for uid, row in view._rows.items()} == {
+            '101': '16', '102': '1', '103': '2', '104': '1',
+        }
+        view.set_sort('work_count')
+        view.set_sort_dir(False)
+        assert list(view._rows) == ['102', '104', '103', '101']
+        view.set_sort_dir(True)
+        assert list(view._rows) == ['101', '103', '102', '104']
+        assert path.read_bytes() == before
+    finally:
+        finish(services, client)
+        repository.close()

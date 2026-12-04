@@ -670,7 +670,7 @@ class UnifiedDownloadView:
     async def reload(self, *, force_counts=False):
         """作者表をフォロー台帳（ローカル）から読み直す。通信はしない。
 
-        保存済み件数（受領記録の集計）は重いので、直近 30 秒以内に読んだ値があれば読み直さない
+        保存済み件数の集計は重いので、直近 30 秒以内に読んだ値があれば読み直さない
         （実行が終わったときだけ force_counts で読み直す）。
         """
         if self.closed:

@@ -4331,15 +4331,16 @@ class ApplicationServices:
                               for row in snapshot.following)
 
     def saved_author_counts(self):
-        """The table's 保存済み column: saved works per author (managed receipts, pages not re-read)."""
+        """Count saved works from the active read-only DB and managed receipts."""
         from .batch_runs import saved_counts_by_author
-        owner = self.managed_downloads
-        if owner is None or self.closing:
+
+        if self.closing:
             return {}
-        with_dates = getattr(owner, 'saved_receipts_with_dates', None)
-        if not callable(with_dates):
-            return {}
-        return saved_counts_by_author(with_dates(verify_pages=False))
+        repository = self.library_repository
+        legacy_works = repository.saved_work_keys() if repository is not None else ()
+        with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
+        receipts = with_dates(verify_pages=False) if callable(with_dates) else ()
+        return saved_counts_by_author(receipts, legacy_works=legacy_works)
 
     async def _confirm_bookmark_run_account(self):
         """Identify a reopened bookmark view when it has a durable resume offer."""

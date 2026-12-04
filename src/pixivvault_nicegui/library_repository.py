@@ -221,6 +221,18 @@ class ReadonlyLibraryRepository:
                     result[str(row['user_id'])] = bool(row['is_zipped'])
             return result
 
+    def saved_work_keys(self) -> tuple[tuple[str, str], ...]:
+        """Read the author and work IDs counted by the original download table."""
+        with self._lock:
+            self._ensure_open()
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(works)")}
+            content_type = "content_type" if "content_type" in columns else "NULL"
+            rows = self._conn.execute(
+                f"SELECT user_id,work_id,{content_type} FROM works "
+                "WHERE is_deleted=0 AND user_id IS NOT NULL"
+            ).fetchall()
+        return tuple((str(author), self._ui_work_id(work, kind)) for author, work, kind in rows)
+
     def count_artworks(self, query: str = "") -> int:
         condition, params = self._query(query)
         with self._lock:
