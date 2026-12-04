@@ -7,6 +7,7 @@ relocation helper, preserving complete before-generations and exclusions.
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import wraps
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -20,7 +21,8 @@ from zipfile import ZipFile
 from PIL import Image
 from .fs_paths import native_io_path
 from .local_media_adapter import ReadonlyLocalMediaCatalog, MediaUnavailable, MediaMissing, _safe_entry
-from .managed_downloads import _safe_path, _write, _read_bounded, _json_unique, _fsync_dir, MARKER, IDENTITY
+from .managed_downloads import (ManagedDownloadError, _safe_path, _write, _read_bounded,
+                                _json_unique, _fsync_dir, MARKER, IDENTITY)
 from .managed_quarantine import (QuarantineResult, QuarantineSnapshot, TrashEmptyResult,
                                  check_trash_confirmation, inspect_quarantine_copy)
 from .library_models import LibrarySnapshot
@@ -99,6 +101,18 @@ class LegacyQuarantine:
             with self._mutex:yield
         else:
             with writer_fence(self.owner.root),writer_fence(self.catalog.root),self._mutex:yield
+
+    @contextmanager
+    def _media_read(self):
+        """Coordinate with physical writers without running recovery."""
+        if self.owner is None:
+            yield
+            return
+        try:
+            with self._lock:
+                yield
+        except ManagedDownloadError as error:
+            raise MediaUnavailable('legacy source writer unavailable') from error
 
     def _check(self):
         if self._closed or self.owner is not None and self.owner.closed:raise ValueError('legacy inspection closed')
@@ -310,9 +324,40 @@ class LegacyQuarantine:
         self._recovery_page_bindings[key]=pages
         return pages
 
-    def require_available(self,work_id,page=None):
+    def _pending_read_intents(self):
+        physical = self._physical
+        journals = native_io_path(physical.journals)
+        _safe_path(journals)
+        pending = {}
+        for path in journals.glob('*/intent.json'):
+            intent, digest = physical._read_intent(path, verify_before=False)
+            marker = path.parent / 'settled.json'
+            if marker.exists():
+                seal = json.loads(_read_bounded(marker, 1024), object_pairs_hook=_json_unique)
+                if seal.get('intent') != digest or seal.get('status') not in ('committed', 'rolled-back'):
+                    raise MediaUnavailable('legacy quarantine settlement rejected')
+            else:
+                pending[intent['source']] = intent
+        for path in journals.glob('*/restore.json'):
+            record, digest = physical.restores._read(path)
+            marker = path.parent / 'restored.json'
+            if marker.exists():
+                seal = json.loads(_read_bounded(marker, 1024), object_pairs_hook=_json_unique)
+                if seal.get('intent') != digest or seal.get('status') not in ('committed', 'cancelled'):
+                    raise MediaUnavailable('legacy restore settlement rejected')
+            else:
+                move = journals / record['move'] / 'intent.json'
+                intent, move_digest = physical._read_intent(move, verify_before=False)
+                if (intent['source'] != record['source'] or intent['key'] != record['key']
+                        or move_digest != record['move_sha256']):
+                    raise MediaUnavailable('legacy restore intent rejected')
+                pending[record['source']] = intent
+        return pending
+
+    def require_available(self,work_id,page=None,*,read_only=False):
         if self._physical is None:return
-        blocked=self._physical.blocked_sources
+        pending = self._pending_read_intents() if read_only else {}
+        blocked = self._physical.blocked_sources | pending.keys()
         if not blocked:return
         requested=self.catalog.works.get(work_id)
         if requested is not None:
@@ -332,6 +377,7 @@ class LegacyQuarantine:
         for journal in native_io_path(self._physical.journals).glob('*/intent.json'):
             intent,_=self._physical._read_intent(journal,verify_before=False)
             if intent['source'] not in blocked:continue
+            if intent['source'] in pending and pending[intent['source']] != intent:continue
             selected=self.catalog.works.get(intent['key'].rsplit(':',1)[0])
             requested=self.catalog.works.get(work_id)
             if selected is not None and requested is not None and selected.author_id!=requested.author_id:
@@ -344,10 +390,11 @@ class LegacyQuarantine:
                 raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(intent['source']).name)
 
     def excluded_pages(self,work_id,*,recover=True):
-        state=self.state(verify_outputs=False,recover=recover)
-        self.require_available(work_id)
-        return frozenset(item['page']-1 for item in state['exclusions'].values()
-                         if item['work_id']==work_id)
+        with self._lock if recover else self._media_read():
+            state=self.state(verify_outputs=False,recover=recover)
+            self.require_available(work_id, read_only=not recover)
+            return frozenset(item['page']-1 for item in state['exclusions'].values()
+                             if item['work_id']==work_id)
 
     def purged_pages(self,work_id):
         state=self.state(verify_outputs=False)
@@ -560,6 +607,14 @@ class LegacyQuarantine:
             self._closed=True;self.catalog.close()
 
 
+def _guarded_media_read(method):
+    @wraps(method)
+    def run(catalog, *args, **kwargs):
+        with catalog.store._media_read():
+            return method(catalog, *args, **kwargs)
+    return run
+
+
 class LegacyQuarantineCatalog:
     """A pinned visible-to-original map; no fallback to a quarantined page."""
     def __init__(self,store,original,visible,mapping,state):
@@ -573,17 +628,20 @@ class LegacyQuarantineCatalog:
         state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
         if f'{wid}:{original+1}' in state['exclusions']:
             raise MediaMissing('legacy page excluded')
-        self.store.require_available(wid,original)
+        self.store.require_available(wid,original,read_only=True)
         return original
     def supports_novel_cover(self,wid):
         return wid in self.works and self.leaf.supports_novel_cover(wid)
+    @_guarded_media_read
     def check_novel_preview(self,wid,page_no):
         self._page(wid,page_no)
+    @_guarded_media_read
     def url(self,wid,page_no=0,variant='view'):
         self._page(wid,page_no,for_url=True)
         if variant not in ('thumb','cover','view','original'):raise MediaMissing('invalid variant')
         return f'/media/{wid}/{page_no}/{variant}.png'
     def supports_original(self,wid):return wid in self.works and self.leaf.supports_original(wid)
+    @_guarded_media_read
     def get(self,wid,page_no=0,variant='view'):
         page=self._page(wid,page_no);self.leaf._ensure_index()
         path,member=self.leaf._source(wid,page,variant)
@@ -605,6 +663,7 @@ class LegacyQuarantineCatalog:
             out=BytesIO();image.convert('RGB').save(out,format='PNG')
         data=out.getvalue()
         return ImageBlob(data,'image/png','"'+sha256(data).hexdigest()+'"')
+    @_guarded_media_read
     def image_token(self,wid,page_no=0,variant='view'):
         page=self._page(wid,page_no)
         self.leaf._ensure_index()
@@ -625,6 +684,7 @@ class LegacyQuarantineCatalog:
             info=os.fstat(stream.fileno())
         return source,str(active),entry['sha256'],info.st_dev,info.st_ino,info.st_mtime_ns,info.st_size
 
+    @_guarded_media_read
     def get_fresh(self,wid,page_no=0,variant='view'):
         page=self._page(wid,page_no);self.leaf._ensure_index()
         path,member=self.leaf._source(wid,page,variant)
@@ -632,10 +692,12 @@ class LegacyQuarantineCatalog:
         if active==path:return self.leaf.get_fresh(wid,page,variant)
         # The redirected archive branch of get always opens and decodes afresh.
         return self.get(wid,page_no,variant)
+    @_guarded_media_read
     def external_target(self,wid,page_no=0):
         page=self._page(wid,page_no);path=self.leaf.external_target(wid,page)
         return self.store.active_archive(path,self.state) if path.suffix.lower()=='.zip' else path
     def configure_cache(self,cache):self.leaf.configure_cache(cache)
+    @_guarded_media_read
     def peek(self, wid, page_no, variant, *, promote=True):
         if promote:
             return None

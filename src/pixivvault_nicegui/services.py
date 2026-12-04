@@ -494,6 +494,7 @@ class ApplicationServices:
         self.managed_metadata = None
         self._managed_metadata_lock = RLock()
         self._metadata_run_lock = Lock()
+        self._metadata_stop_lock = Lock()
         self._metadata_cancel_event = Event()
         # 元 scheduler.py:104-123 相当の自動後埋め。スレッドは start_metadata_auto が
         # 明示的に立てるまで存在しない（Services の生成だけでは通信も起動もしない）。
@@ -4639,10 +4640,18 @@ class ApplicationServices:
 
     def stop_managed_metadata(self) -> bool:
         """Cancel the currently requested run; a bounded in-flight GET drains."""
-        if self.closing or not self._metadata_run_lock.locked():
-            return False
-        self._metadata_cancel_event.set()
-        return True
+        with self._metadata_stop_lock:
+            if self.closing or not self._metadata_run_lock.locked():
+                return False
+            self._metadata_cancel_event.set()
+            return True
+
+    def _release_managed_metadata_run(self):
+        # Stop and the end of its target run share this boundary.
+        with self._metadata_stop_lock:
+            if not self.closing:
+                self._metadata_cancel_event.clear()
+            self._metadata_run_lock.release()
 
     def run_managed_metadata_one(self, work_id: str, *, transport=None,
                                  expected_revision: int | None = None):
@@ -4714,9 +4723,7 @@ class ApplicationServices:
         finally:
             # Never erase a Stop received after run admission but before its
             # first auth GET. Reset only once this particular run has drained.
-            if not self.closing:
-                self._metadata_cancel_event.clear()
-            self._metadata_run_lock.release()
+            self._release_managed_metadata_run()
 
     # --- 作品メタデータの自動後埋め（元 gui.py:1700-1814, scheduler.py:104-123） ---
     METADATA_PASS_LIMIT = 300
@@ -4836,9 +4843,7 @@ class ApplicationServices:
             raise
         finally:
             self._metadata_total_cache = None
-            if not self.closing:
-                self._metadata_cancel_event.clear()
-            self._metadata_run_lock.release()
+            self._release_managed_metadata_run()
 
     def managed_metadata_status(self):
         """局所の台帳と保存済み一覧だけを読む。通信しない。分母は保存済み作品数。"""

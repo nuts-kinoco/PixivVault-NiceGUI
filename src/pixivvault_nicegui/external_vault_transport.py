@@ -717,6 +717,10 @@ class ShaftTransport:
                 return 900
         invalid_wait=900
         try:self._flush_invalid_reports()
+        except _ScopedReadNotSent:
+            # A view retired before send. Keep both queues for a later
+            # tick outside that view's deadline and finish the known payout.
+            return 1
         except _SharedGateBusy:invalid_wait=1
         except _SharedGateStopped:pass
         with self._online_lock:

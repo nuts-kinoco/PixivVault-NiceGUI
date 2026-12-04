@@ -1,0 +1,182 @@
+"""Regression checks for the isolated Native candidate review."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+import sqlite3
+from threading import Event
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import pytest
+
+from test_verifyfix_shelf_readonly import _interrupt_move
+
+
+def test_new_legacy_reader_blocks_disk_intent_without_recovery(tmp_path, monkeypatch):
+    from pixivvault_nicegui.legacy_quarantine import LegacyQuarantine
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from test_required_legacy_duplicates import setup
+    source, writer, owner, snapshot, _, archive = setup(tmp_path)
+    reader = None
+    pinned = None
+    try:
+        _, pinned = writer.project(snapshot)
+        _, interrupted = _interrupt_move(source, writer, archive, monkeypatch)
+        reader = LegacyQuarantine(writer.catalog.root, snapshot, owner=owner)
+        # This retains the same pinned page map, as another open viewer can.
+        pinned.store = reader
+        assert not reader._physical.blocked_sources
+        with pytest.raises(MediaUnavailable):
+            pinned.url('3', 0)
+        assert pinned.get('4', 0).data
+        assert archive.read_bytes() == interrupted
+    finally:
+        if pinned is not None:
+            pinned.close()
+        if reader is not None:
+            reader.close()
+        source.close()
+        owner.close()
+
+
+@pytest.mark.parametrize('method,args', [('state_snapshot', ()), ('relocation_proofs', ()),
+                                         ('assert_page_visible', ('123', 0))])
+def test_fold_precheck_cannot_run_across_locked_validation(tmp_path, monkeypatch, method, args):
+    from test_managed_downloads import Context, Job, create
+    owner, _ = create(tmp_path)
+    try:
+        owner.run(Job(), Context())
+        generations = owner._generations
+        start, precheck = Event(), Event()
+        prior = generations._recover_if_pending
+
+        def watch(**kwargs):
+            precheck.set()
+            return prior(**kwargs)
+
+        def read():
+            start.set()
+            return getattr(generations, method)(*args, recover=False)
+
+        monkeypatch.setattr(generations, '_recover_if_pending', watch)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with generations._lock:
+                job = pool.submit(read)
+                assert start.wait(2)
+                raced = precheck.wait(0.2)
+            job.result(3)
+        assert not raced
+    finally:
+        owner.close()
+
+
+@pytest.mark.asyncio
+async def test_background_position_failure_reaches_the_saved_shelf(tmp_path, monkeypatch):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
+    from test_author_shelf_rollout_20261201 import _fixture_shelf
+    services, catalog, cache = _fixture_shelf(tmp_path)
+    client = Client(ui.page('/_test_native_review_write_failure'))
+    try:
+        with client:
+            hub = AuthorBrowseView(services, None)
+            try:
+                hub.show_saved('92', 'Archive')
+                shelf = hub.saved_gallery
+                shelf.open('101', 1)
+                catalog.get('101', 1)
+                with monkeypatch.context() as patch:
+                    def fail(_):
+                        raise sqlite3.OperationalError('synthetic write failure')
+                    patch.setattr(services.preferences, '_write_author_reading_positions', fail)
+                    shelf._image_loaded(SimpleNamespace(args=shelf._image_url))
+                    future = services.preferences._reading_position_job
+                    with pytest.raises(sqlite3.OperationalError):
+                        await asyncio.wrap_future(future)
+                    for _ in range(4):
+                        await asyncio.sleep(0)
+                    assert '保存できません' in hub.status.text
+            finally:
+                hub.close()
+    finally:
+        client.delete()
+        services.images.close()
+        services.preferences.close()
+        cache.close()
+
+
+def test_configured_root_author_store_wins_over_an_archive_copy(tmp_path):
+    from PIL import Image
+    from pixivvault_nicegui.local_media_adapter import ReadonlyLocalMediaCatalog
+    from test_local_media_adapter import snapshot, png
+    direct = tmp_path / 'Author(12)'
+    direct.mkdir()
+    (direct / 'Work(101)_1.png').write_bytes(png('red'))
+    copy = tmp_path / 'Backup'
+    copy.mkdir()
+    with ZipFile(copy / 'Author(12).zip', 'w') as archive:
+        archive.writestr('Work(101)_1.png', png('blue'))
+    catalog = ReadonlyLocalMediaCatalog(tmp_path, snapshot(pages=2))
+    try:
+        with Image.open(BytesIO(catalog.get('101', 0).data)) as image:
+            assert image.getpixel((0, 0)) == (255, 0, 0)
+    finally:
+        catalog.close()
+
+
+def test_scoped_invalid_report_refusal_keeps_online_queue_for_later(monkeypatch):
+    from pixivvault_nicegui.external_vault import _ScopedReadNotSent
+    from pixivvault_nicegui.external_vault_transport import ShaftTransport, _PendingInvalid
+    from test_external_vault import profile
+    transport = ShaftTransport(lambda *_a, **_kw: pytest.fail('unexpected send'), oauth_profiles=[profile()])
+    pending = _PendingInvalid('synthetic')
+    transport._pending_invalid[('1', 'synthetic-digest')] = pending
+    payload = {'due': 15, 'generation': transport._online_generation}
+    transport._online.append(payload)
+
+    def stop(*_args, **_kwargs):
+        raise _ScopedReadNotSent('stale-page')
+
+    monkeypatch.setattr(transport, '_signed', stop)
+    assert transport.online_tick(15) == 1
+    assert not pending.sending
+    assert transport._online == [payload]
+
+
+@pytest.mark.asyncio
+async def test_stop_during_metadata_release_cannot_cancel_next_run(tmp_path, monkeypatch):
+    from test_i_metadata_auto_20261117 import Transport, WORKS, make_services
+    services = await make_services(tmp_path)
+    cleared, retry = Event(), Event()
+
+    class PauseAfterClear(Event):
+        def clear(self):
+            super().clear()
+            if not cleared.is_set():
+                cleared.set()
+                assert retry.wait(3)
+
+        def set(self):
+            super().set()
+
+        def is_set(self):
+            return super().is_set()
+
+    transport = Transport()
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(services, '_metadata_cancel_event', PauseAfterClear())
+            first = asyncio.create_task(asyncio.to_thread(
+                services.run_managed_metadata_all, transport=transport, limit=1))
+            try:
+                assert await asyncio.to_thread(cleared.wait, 3)
+                stop = asyncio.create_task(asyncio.to_thread(services.stop_managed_metadata))
+                await asyncio.wait({stop}, timeout=.25)
+            finally:
+                retry.set()
+            await first
+            await stop
+            second = await asyncio.to_thread(services.run_managed_metadata_all, transport=transport)
+        assert second.filled == len(WORKS) - 1
+    finally:
+        await asyncio.to_thread(services.close)

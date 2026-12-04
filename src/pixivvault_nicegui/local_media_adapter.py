@@ -230,6 +230,11 @@ class ReadonlyLocalMediaCatalog:
                             continue
 
         scan_parent(self.root, 0)
+        for author, paths in stores.items():
+            depth = min(len(path.relative_to(self.root).parts) for path in paths)
+            # An explicitly selected author store takes priority over a copy
+            # in an archive container. Same-depth conflicts stay ambiguous.
+            stores[author] = [path for path in paths if len(path.relative_to(self.root).parts) == depth]
         return stores, wrappers
 
     @staticmethod

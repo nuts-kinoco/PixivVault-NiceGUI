@@ -1271,21 +1271,21 @@ class ManagedGenerations:
         return {wid: dict(entry) for wid, entry in loaded.indexed.items()}
 
     def entries(self, *, verify_quarantine_payloads=True, tolerate_missing=False) -> dict[str, dict[str, str]]:
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             loaded, _ = self._checked(verify_quarantine_payloads=verify_quarantine_payloads,
                                       tolerate_missing=tolerate_missing)
             return {wid: dict(entry) for wid, entry in loaded.active.items()}
 
     def entry_count(self) -> int:
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             return len(self._checked()[0].active)
 
     def committed_generation(self) -> int:
         """Return the currently validated generation under the writer fence."""
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             generation = self._checked()[0].generation
             if type(generation) is not int or generation < 1:
                 raise ManagedDownloadError('active generation index rejected')
@@ -1293,8 +1293,8 @@ class ManagedGenerations:
 
     def capacity(self) -> dict:
         """What is stored and how much more fits (entry count and index bytes, whichever binds)."""
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             loaded = self._checked()[0]
             used = loaded.base_bytes + loaded.journal_offset
             by_count = max(0, _MAX_ENTRIES - len(loaded.active))
@@ -1313,8 +1313,8 @@ class ManagedGenerations:
     def assert_room(self, work_id: str, *, indexed: bool = True) -> None:
         """Refuse a new work before it is downloaded when the store could not record it afterwards."""
         wid = _id(work_id)
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             loaded = self._checked()[0]
             if wid in loaded.active:
                 return  # an update replaces its entry
@@ -1334,8 +1334,8 @@ class ManagedGenerations:
 
     @fenced_writer
     def _fold_for_room(self) -> None:
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             loaded = self._checked()[0]
             if loaded.version == 5 and loaded.journal_offset >= _MAX_JOURNAL_BYTES - _JOURNAL_SLACK:
                 try:
@@ -1345,8 +1345,8 @@ class ManagedGenerations:
 
     def current(self, work_id: str) -> dict[str, str] | None:
         wid = _id(work_id)
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             entry = self._checked()[0].active.get(wid)
             return dict(entry) if entry is not None else None
 
@@ -1358,8 +1358,8 @@ class ManagedGenerations:
         the rename still leaves this pointer, so missing-index corruption can
         be distinguished from a fresh v1-only managed root on restart.
         """
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             if _identity(self.index_path) is not None:
                 self._checked()  # Never trust a preexisting malformed index.
                 return
@@ -1399,8 +1399,8 @@ class ManagedGenerations:
                 raise ManagedDownloadError('generation compare-and-swap rejected')
         elif expected_previous_relative_receipt is not None:
             raise ManagedDownloadError('generation compare-and-swap rejected')
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             loaded, (exclusions, operations, enabled) = self._checked()
             if loaded.version == 5 and loaded.generation is not None:
                 self._advance_head_sequence(loaded)
@@ -1838,8 +1838,8 @@ class ManagedGenerations:
 
     def state_snapshot(self, *, verify_quarantine_payloads=True, tolerate_missing=False, recover=True):
         """Entries as a read-only view; the revision is an order-free digest kept incrementally."""
-        self._recover_if_pending(recover=recover)
         with self._lock:
+            self._recover_if_pending(recover=recover)
             loaded, (exclusions, operations, enabled) = self._checked(
                 verify_quarantine_payloads=verify_quarantine_payloads, tolerate_missing=tolerate_missing, recover=recover)
             unconfirmed = frozenset(self._unconfirmed_operations)
@@ -1859,8 +1859,8 @@ class ManagedGenerations:
         Never use this to excuse a missing unselected page. Every returned proof
         comes from a validated manifest and immutable original receipt.
         """
-        self._recover_if_pending(recover=recover)
         with self._lock:
+            self._recover_if_pending(recover=recover)
             loaded, _ = self._checked(recover=recover)
             if loaded.qversion != 4:
                 return {}
@@ -2055,8 +2055,8 @@ class ManagedGenerations:
     @fenced_writer
     def prepare_for_quarantine(self) -> None:
         """Install the v3 guard before sealing any quarantine operation."""
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             state = self.state_snapshot()
             if state['quarantine_enabled']:
                 return
@@ -2075,8 +2075,8 @@ class ManagedGenerations:
         _sha(expected_revision)
         _sha(manifest_sha256)
         _sha(selection_sha256)
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             state = self.state_snapshot()
             if (not state['quarantine_enabled'] or state['revision'] != expected_revision
                     or operation_id in state['operations']):
@@ -2118,8 +2118,8 @@ class ManagedGenerations:
     def transition_quarantine(self, operation_id: str, *, expected_revision: str, state: str):
         if type(state) is not str or state not in ('moved', 'restoring'):
             raise ManagedDownloadError('quarantine transition rejected')
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             current = self.state_snapshot()
             operation = current['operations'].get(operation_id)
             if (current['revision'] != expected_revision or operation is None
@@ -2148,8 +2148,8 @@ class ManagedGenerations:
         if type(operation_id) is not str or not _OPERATION_ID.fullmatch(operation_id):
             raise ManagedDownloadError('quarantine operation rejected')
         _sha(expected_revision)
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             state = self.state_snapshot(verify_quarantine_payloads=False)
             operation = state['operations'].get(operation_id)
             moving = operation is not None and operation.get('mode') == 'move'
@@ -2171,8 +2171,8 @@ class ManagedGenerations:
         if type(operation_id) is not str or not _OPERATION_ID.fullmatch(operation_id):
             raise ManagedDownloadError('quarantine operation rejected')
         _sha(expected_revision)
-        self._recover_if_pending()
         with self._lock:
+            self._recover_if_pending()
             state = self.state_snapshot()
             operation = state['operations'].get(operation_id)
             if (state['revision'] != expected_revision or operation is None
@@ -2216,8 +2216,8 @@ class ManagedGenerations:
         wid = _id(work_id)
         if type(page_no) is not int or not 0 <= page_no < MAX_PAGES:
             raise ManagedDownloadError('managed page identity rejected')
-        self._recover_if_pending(recover=recover)
         with self._lock:
+            self._recover_if_pending(recover=recover)
             try:
                 signature = self._visibility_signature(verify_payloads=verify_payloads, recover=recover)
             except FileNotFoundError:

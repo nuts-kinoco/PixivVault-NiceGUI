@@ -1,6 +1,7 @@
 """Offline author work shelf sharing the existing gallery, reader and cache."""
 import asyncio
 import sqlite3
+from logging import getLogger
 
 from ..author_shelf import ShelfReadingPosition, shelf_neighbors
 from ..preferences import PreferencesError
@@ -17,6 +18,7 @@ class SavedAuthorGallery(GalleryView):
         self.status = status
         self.positions = {}
         self._resume_markers_dirty = False
+        self._position_save_job = None
         self._resume_epoch = 0
         self._page_step = 1
         self._last_turn = None
@@ -301,7 +303,10 @@ class SavedAuthorGallery(GalleryView):
                     prefs = getattr(self.source, 'preferences', None)
                     write = getattr(prefs, 'queue_author_reading_position', None)
                     if callable(write):
-                        write(self.author_id, wid, position)
+                        job = write(self.author_id, wid, position)
+                        if job is not None and job is not self._position_save_job:
+                            self._position_save_job = job
+                            asyncio.create_task(self._notice_position_save_failure(job, state, pin))
                     self._resume_markers_dirty |= wid not in self.positions
                     self.positions[wid] = position
         except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
@@ -315,6 +320,17 @@ class SavedAuthorGallery(GalleryView):
         self._lookahead_pending = (state, pin, serial, renderer_page, alternate_page, alternate_step, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
+
+    async def _notice_position_save_failure(self, job, state, pin):
+        try:
+            await asyncio.shield(asyncio.wrap_future(job))
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            getLogger(__name__).warning('Reading position write failed (%s)', type(error).__name__)
+            if self._bound(state, pin) and not self.client.is_deleted:
+                self.status('このページの読書位置を保存できませんでした。')
+        finally:
+            if self._position_save_job is job:
+                self._position_save_job = None
 
     async def _service_confirmed_pages(self):
         try:
