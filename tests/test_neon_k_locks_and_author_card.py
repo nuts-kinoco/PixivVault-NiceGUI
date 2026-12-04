@@ -109,6 +109,43 @@ def test_registry_url_methods_release_lock_before_provider_call(entry):
         registry.close()
 
 
+def test_prefetch_verification_and_url_use_the_same_snapshot():
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.media import DemoImageCatalog
+
+    verifying = Event()
+    allow_verified = Event()
+    closed = Event()
+    registry = LibraryImageRegistry(DemoImageCatalog(()))
+
+    def verify(work_id, page_no):
+        verifying.set()
+        assert allow_verified.wait(timeout=5)
+        return True
+
+    original = SimpleNamespace(
+        works={'101': object()},
+        url=lambda *_: '/media/101/0/view.png',
+        has_verified_view_page=verify,
+        close=closed.set,
+    )
+    original_token = registry.publish(original, None)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(registry.prefetch_view_url_for, None, '101', 0, before_decode=True)
+            try:
+                assert verifying.wait(timeout=5)
+                registry.publish(None, None)
+                assert not closed.is_set()
+            finally:
+                allow_verified.set()
+            assert pending.result(timeout=5) == f'/media/101/0/view.png?catalog={original_token}&verified_view=1'
+        assert closed.is_set()
+        assert original_token not in registry._versions
+    finally:
+        registry.close()
+
+
 @pytest.mark.parametrize('operation', ['url', 'can_open'])
 def test_card_urls_and_concurrent_registry_lookup_do_not_deadlock(tmp_path, monkeypatch, operation):
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
@@ -138,6 +175,9 @@ def test_card_urls_and_concurrent_registry_lookup_do_not_deadlock(tmp_path, monk
                     else (lambda: pin.can_open('3'))
                 )
                 assert entered_provider.wait(timeout=5)
+                # Let the fence unwind before joining the worker if the
+                # inverted lock order is reintroduced.
+                assert _probe_lock_free(registry._lock)
                 assert pin.url('2', 0, 'thumb').startswith('/media/2/0/thumb.png?catalog=')
                 assert pin.can_open('2') is True
             result = worker.result(timeout=5)
@@ -150,6 +190,83 @@ def test_card_urls_and_concurrent_registry_lookup_do_not_deadlock(tmp_path, monk
         registry.close()
         source.close()
         owner.close()
+
+
+@pytest.mark.asyncio
+async def test_open_external_saved_rechecks_a_zip_admitted_before_quarantine(tmp_path, monkeypatch):
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from test_required_legacy_duplicates import setup
+    from test_verifyfix_shelf_readonly import _interrupt_move
+
+    source, legacy, owner, snapshot, root, archive = setup(tmp_path)
+    _, catalog = legacy.project(snapshot)
+    registry = LibraryImageRegistry(DemoImageCatalog(()))
+    registry.publish(catalog, None)
+    pin = registry.acquire()
+    opened = []
+    checked_target = registry.external_target
+    interrupted = None
+
+    def admit_then_interrupt(*args):
+        nonlocal interrupted
+        target = checked_target(*args)
+        assert target == archive
+        _, interrupted = _interrupt_move(source, legacy, archive, monkeypatch)
+        return target
+
+    monkeypatch.setattr(registry, 'external_target', admit_then_interrupt)
+    try:
+        services = _make_library_services(snapshot, registry, legacy, owner, root, opened, [])
+        with pytest.raises(MediaUnavailable, match='legacy source recovery required'):
+            await services.open_external_saved('3', catalog_token=pin.token, author_id='92')
+        assert opened == []
+        assert archive.read_bytes() == interrupted
+    finally:
+        pin.close()
+        registry.close()
+        source.close()
+        owner.close()
+
+
+@pytest.mark.parametrize('readonly', [False, True])
+def test_external_archive_rejects_a_link_before_normalizing_candidate(tmp_path, monkeypatch, readonly):
+    import stat
+
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from test_required_legacy_duplicates import setup
+
+    source, legacy, owner, _, _, archive = setup(tmp_path, readonly=readonly)
+    lstat = type(archive).lstat
+
+    def linked(path):
+        # Emulate Windows reporting a link on the candidate. The default test
+        # account does not need permission to create real Windows symlinks.
+        if path.name == archive.name:
+            return SimpleNamespace(st_mode=stat.S_IFLNK, st_file_attributes=0)
+        return lstat(path)
+
+    monkeypatch.setattr(type(archive), 'lstat', linked)
+    try:
+        with pytest.raises(MediaUnavailable):
+            legacy.external_archive(archive)
+    finally:
+        source.close()
+        if owner is not None:
+            owner.close()
+
+
+def test_readonly_external_archive_accepts_an_existing_hardlink(tmp_path):
+    from test_required_legacy_duplicates import setup
+
+    source, legacy, _, _, root, archive = setup(tmp_path, readonly=True)
+    try:
+        linked = root / 'Backup(92).zip'
+        linked.hardlink_to(archive)
+        assert legacy.external_archive(linked) == linked
+    finally:
+        source.close()
 
 
 @pytest.mark.parametrize('method', ['url', 'get', 'peek', 'external_target', 'source_page_identity'])

@@ -673,9 +673,9 @@ class LibraryImageRegistry:
             version.refs += 1
         try:
             if verified is None:
-                return self.url_for(token, work_id, page_no, 'view')
+                return self.url_for(key, work_id, page_no, 'view')
             if verified(work_id, page_no):
-                return self.url_for(token, work_id, page_no, 'view') + '&verified_view=1'
+                return self.url_for(key, work_id, page_no, 'view') + '&verified_view=1'
             return None
         finally:
             self.release(key)

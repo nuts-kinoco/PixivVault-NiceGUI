@@ -19,9 +19,10 @@ from threading import RLock, local
 from uuid import uuid4
 from zipfile import ZipFile
 from PIL import Image
-from .fs_paths import native_io_path
+from .fs_paths import logical_path, native_io_path
 from .local_media_adapter import (
-    LegacyRecoveryRequired, MediaMissing, MediaUnavailable, ReadonlyLocalMediaCatalog, _safe_entry,
+    LegacyRecoveryRequired, MediaMissing, MediaUnavailable, ReadonlyLocalMediaCatalog,
+    _safe_entry, _safe_path_stat,
 )
 from .managed_downloads import (ManagedDownloadError, _safe_path, _write, _read_bounded,
                                 _json_unique, _fsync_dir, MARKER, IDENTITY)
@@ -527,19 +528,27 @@ class LegacyQuarantine:
         if digest_file(active)!=entry['sha256']:raise MediaUnavailable('legacy active archive changed')
         return active
 
-    def external_archive(self,path):
+    def external_archive(self, path):
         """Resolve an archive for external launch without opening unsettled sources."""
         with self._media_read():
-            state=self.state(verify_outputs=False,recover=False)
-            resolved=Path(path).resolve()
-            try:relative=resolved.relative_to(self.catalog.root).as_posix()
-            except ValueError as error:raise MediaUnavailable('legacy archive outside root') from error
+            archive = logical_path(path)
+            try:
+                relative = archive.relative_to(self.catalog.root).as_posix()
+            except ValueError as error:
+                raise MediaUnavailable('legacy archive outside root') from error
+            if not _safe_entry(relative) or archive.suffix.lower() != '.zip':
+                raise MediaUnavailable('legacy archive path rejected')
+            # Keep the original spelling so desktop admission still checks its links.
+            info = _safe_path_stat(native_io_path(archive), native_io_path(self.catalog.root))
+            if info is None or not stat.S_ISREG(info.st_mode):
+                raise MediaUnavailable('legacy archive path rejected')
+            state = self.state(verify_outputs=False, recover=False)
             if self._physical is not None:
-                pending=self._pending_read_intents(state)
-                blocked=self._physical.blocked_sources|{intent['source'] for intent in pending.values()}
-                if relative in blocked:
-                    raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(relative).name)
-            return self.active_archive(resolved,state)
+                pending = self._pending_read_intents(state)
+                blocked = self._physical.blocked_sources | {intent['source'] for intent in pending.values()}
+                if any(archive == self.catalog.root / source for source in blocked):
+                    raise MediaUnavailable('legacy source recovery required: ' + archive.name)
+            return self.active_archive(archive, state)
 
     def snapshot(self):
         # Summary reads validate the durable index, then inspect each copy.

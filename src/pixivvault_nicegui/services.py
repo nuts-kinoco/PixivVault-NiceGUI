@@ -1840,8 +1840,7 @@ class ApplicationServices:
             legacy_quarantine = getattr(self, 'legacy_quarantine', None)
             external_archive = getattr(legacy_quarantine, 'external_archive', None)
 
-            def checked_legacy_destination(*, archive_only=False):
-                candidate = legacy_author_destination(legacy_root, author_id, archive_only=archive_only)
+            def checked_legacy_archive(candidate):
                 if candidate is None or not callable(external_archive) or candidate.suffix.lower() != '.zip':
                     return candidate
                 return external_archive(candidate)
@@ -1849,17 +1848,20 @@ class ApplicationServices:
             try:
                 target = self.images.external_target(catalog_token, work_id, page-1)
             except (MediaAmbiguous, MediaMissing) as error:
-                target = checked_legacy_destination(archive_only=isinstance(error, MediaAmbiguous))
-                if target is None:
+                candidate = legacy_author_destination(legacy_root, author_id,
+                    archive_only=isinstance(error, MediaAmbiguous))
+                if candidate is None:
                     raise
+                target = checked_legacy_archive(candidate)
             else:
-                if (author_id is not None and legacy_root is not None
-                        and logical_path(target).is_relative_to(logical_path(legacy_root))):
+                if legacy_root is not None and logical_path(target).is_relative_to(logical_path(legacy_root)):
+                    preferred = legacy_author_destination(legacy_root, author_id, archive_only=True)
                     try:
-                        preferred = checked_legacy_destination(archive_only=True)
+                        preferred = checked_legacy_archive(preferred)
                     except MediaUnavailable:
                         preferred = None
-                    target = preferred or target
+                    # An indexed ZIP can also have become unsettled since lookup.
+                    target = preferred or checked_legacy_archive(target)
             if self.closing or self.desktop is not desktop or (is_current is not None and not is_current()):
                 raise RuntimeError('saved selection changed')
             return desktop.open_saved(target)
