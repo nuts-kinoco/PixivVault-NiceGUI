@@ -1,4 +1,38 @@
 {
+  "candidate_20261204": {
+    "reviewed_code_head": "89019a9fd48cecb91b3a784a70f5b3fbb88c1142",
+    "scope": "候補を採用。2026-12-04 本人承認。行14は未達のまま段階統合する。",
+    "independent_review": {
+      "round": 3,
+      "high": 0
+    },
+    "product_acceptance": {
+      "total": 14,
+      "passed": 13,
+      "not_passed": 1,
+      "unverified": 0
+    },
+    "native_acceptance": {
+      "4": "合格",
+      "9": "合格",
+      "14": "一覧復帰の同等以上は未証明。DXGIの両順比較でも同版差と分離できず、従来の不合格を維持。"
+    },
+    "full_test": {
+      "passed": 6660,
+      "failed": 0,
+      "skipped": 3,
+      "deselected": 3
+    },
+    "known_issues": {
+      "K1": "LibraryImageRegistry のロック順序逆転。",
+      "K2": "代表作品が未確定隔離にある混在作者を、作者カードから無言で開けない。"
+    },
+    "evidence": [
+      "受入 out10/RESULT.md",
+      "全体試験 out8/final/full-audit.json",
+      "独立レビュー review3/neon.md"
+    ]
+  },
   "candidate_20261201": {
     "reviewed_code_head": "f691f2d7265a34dbfa36188f729d07fd7447375a",
     "scope": "夜間統合候補。以降の文書のみの変更を含むコミットの親となるコード候補。過去の完了・実機・台帳は各証拠の対象候補に限り、今回の受入を示さない。",
@@ -9,7 +43,7 @@
     "full_test": "f691f2d7: 6364 passed, 0 failed, 3 skipped, 3 deselected; S:/Work/_tmp/PV/sup/night1201/merge/full-f691f2d7/pytest.log",
     "evidence": "S:/Work/_tmp/PV/sup/night1201/merge/RESULT.md; S:/Work/_tmp/PV/sup/night1201/review2/out.md"
   },
-  "updated_note": "このファイルは私（オーケストレーター）が節目ごとに更新する。数値は tools/progress_report.py が台帳・ログ・git から自動集計する。段階は証拠（コミット・ログ・証拠ファイル）がある時だけ進める。",
+  "updated_note": "このファイルは私（オーケストレーター）が節目ごとに更新する。数値は tools/progress_report.py が台帳・ログ・git から自動集計する。段階は証拠（コミット・ログ・証拠ファイル）がある時だけ進める。 2026-12-04 の候補採用と未達は candidate_20261204 を参照。",
   "ladder": [
     "受付",
     "実着手",
