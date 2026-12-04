@@ -1833,21 +1833,33 @@ class ApplicationServices:
 
         def open_target():
             from .fs_paths import logical_path
-            from .local_media_adapter import MediaAmbiguous, MediaMissing
+            from .local_media_adapter import MediaAmbiguous, MediaMissing, MediaUnavailable
             from .saved_folders import legacy_author_destination
 
             legacy_root = self.library_image_root
+            legacy_quarantine = getattr(self, 'legacy_quarantine', None)
+            external_archive = getattr(legacy_quarantine, 'external_archive', None)
+
+            def checked_legacy_destination(*, archive_only=False):
+                candidate = legacy_author_destination(legacy_root, author_id, archive_only=archive_only)
+                if candidate is None or not callable(external_archive) or candidate.suffix.lower() != '.zip':
+                    return candidate
+                return external_archive(candidate)
+
             try:
                 target = self.images.external_target(catalog_token, work_id, page-1)
             except (MediaAmbiguous, MediaMissing) as error:
-                target = legacy_author_destination(legacy_root, author_id,
-                    archive_only=isinstance(error, MediaAmbiguous))
+                target = checked_legacy_destination(archive_only=isinstance(error, MediaAmbiguous))
                 if target is None:
                     raise
             else:
                 if (author_id is not None and legacy_root is not None
                         and logical_path(target).is_relative_to(logical_path(legacy_root))):
-                    target = legacy_author_destination(legacy_root, author_id, archive_only=True) or target
+                    try:
+                        preferred = checked_legacy_destination(archive_only=True)
+                    except MediaUnavailable:
+                        preferred = None
+                    target = preferred or target
             if self.closing or self.desktop is not desktop or (is_current is not None and not is_current()):
                 raise RuntimeError('saved selection changed')
             return desktop.open_saved(target)

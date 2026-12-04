@@ -411,13 +411,17 @@ class LibraryImageRegistry:
 
     def can_open(self, token: str, work_id: str) -> bool:
         with self._lock:
-            version = self._version(token)
+            key = token or self._current
+            version = self._version(key)
             provider = self._provider(version, work_id)
-            try:
-                provider.url(work_id, 0, "view")
-                return True
-            except (ValueError, RuntimeError):
-                return False
+            version.refs += 1
+        try:
+            provider.url(work_id, 0, "view")
+            return True
+        except (ValueError, RuntimeError):
+            return False
+        finally:
+            self.release(key)
 
     def configure_prefetch(self,token,mode,limit):
         with self._lock:
@@ -635,8 +639,13 @@ class LibraryImageRegistry:
                 variant not in {"thumb", "cover", "view", "original"}):
             raise ValueError("invalid image identity")
         with self._lock:
-            version = self._version(token)
+            key = token or self._current
+            version = self._version(key)
             provider = self._provider(version, work_id, variant)
+            url_token = (version.thumbnail_tokens.get(work_id, token)
+                         if variant == 'thumb' and page_no == 0 else token)
+            version.refs += 1
+        try:
             if provider is self.demo:
                 try:
                     return self.demo.url(work_id, page_no, variant)
@@ -644,32 +653,49 @@ class LibraryImageRegistry:
                     # Missing offline media is rendered as an HTTP error/placeholder,
                     # never an exception during construction of the entire grid.
                     return f"/media/{work_id}/{page_no}/{variant}.png?catalog={token}"
-            url_token = version.thumbnail_tokens.get(work_id, token) if variant == 'thumb' and page_no == 0 else token
             try:
                 return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
             except LegacyRecoveryRequired:
                 if variant in {'thumb', 'cover'}:
                     return ''  # Keep the card in the grid with its existing placeholder.
                 raise
+        finally:
+            self.release(key)
 
     def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
         with self._lock:
-            provider = self._provider(self._version(token), work_id, 'view')
+            key = token or self._current
+            version = self._version(key)
+            provider = self._provider(version, work_id, 'view')
             verified = getattr(provider, 'has_verified_view_page', None)
+            if verified is None and before_decode:
+                return None
+            version.refs += 1
+        try:
             if verified is None:
-                return None if before_decode else self.url_for(token, work_id, page_no, 'view')
+                return self.url_for(token, work_id, page_no, 'view')
             if verified(work_id, page_no):
                 return self.url_for(token, work_id, page_no, 'view') + '&verified_view=1'
             return None
+        finally:
+            self.release(key)
 
     def bookmark_url_for(self, token: str, work_id: str) -> str:
+        remote = None
         with self._lock:
-            version = self._version(token)
+            key = token or self._current
+            version = self._version(key)
             covers = getattr(version.local, 'supports_novel_cover', None)
             if (callable(covers) and covers(work_id) and version.remote is not None
                     and work_id in getattr(version.remote, 'works', {})):
-                version.remote.url(work_id, 0, 'thumb')
+                remote = version.remote
+                version.refs += 1
+        if remote is not None:
+            try:
+                remote.url(work_id, 0, 'thumb')
                 return f'/media/{work_id}/0/bookmark_thumb.png?catalog={token}'
+            finally:
+                self.release(key)
         return self.url_for(token, work_id, 0, 'thumb')
 
     def is_remote_view(self, work_id: str, *, token=None) -> bool:
@@ -721,12 +747,15 @@ class LibraryImageRegistry:
             provider = self._provider(version, work_id, variant)
             if provider not in (version.local, self.demo):
                 return None
-            try:
-                if provider is self.demo:
-                    return self.demo.url(work_id, 0, variant)
-                return self.url_for(token, work_id, 0, variant)
-            except (KeyError, ValueError, RuntimeError):
-                return None
+            version.refs += 1
+        try:
+            if provider is self.demo:
+                return self.demo.url(work_id, 0, variant)
+            return self.url_for(token, work_id, 0, variant)
+        except (KeyError, ValueError, RuntimeError):
+            return None
+        finally:
+            self.release(token)
 
     def local_bytes(self, work_id):
         """Read only the current local catalog, never a remote or demo fallback."""

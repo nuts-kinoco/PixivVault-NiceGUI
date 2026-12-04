@@ -163,28 +163,40 @@ class ManagedDownloadCatalog:
     def receipts(self):
         return deepcopy(self._receipts)
 
-    def _check(self, work_id, page_no, variant, *, check_visibility=True):
+    def _entry(self, work_id, page_no, variant):
         if self._closed:
             raise MediaUnavailable("catalog closed")
         work = self.works.get(work_id) if isinstance(work_id, str) else None
         if work is None or type(page_no) is not int or not 0 <= page_no < work.page_count or variant not in ("thumb", "view", "original"):
             raise MediaMissing("image not found")
+        return self._entries[work_id], self.source_pages[work_id][page_no]
+
+    def _check_visibility(self, work_id, source_page):
         guard = getattr(self._writer, 'assert_page_visible', None)
-        if check_visibility and callable(guard):
+        if callable(guard):
             try:
-                guard(work_id, self.source_pages[work_id][page_no])
+                guard(work_id, source_page)
             except (OSError, ValueError) as error:
                 raise MediaUnavailable('saved page access changed') from error
-        return self._entries[work_id]
+
+    def _check(self, work_id, page_no, variant, *, check_visibility=True):
+        entry, source_page = self._entry(work_id, page_no, variant)
+        if check_visibility:
+            self._check_visibility(work_id, source_page)
+        return entry
 
     def source_page_identity(self, work_id, page_no=0):
         from .managed_downloads import ManagedPageIdentity
         with self._lock:
-            relative, receipt, digest = self._check(work_id, page_no, 'view')
+            (relative, receipt, digest), source_page = self._entry(work_id, page_no, 'view')
+        self._check_visibility(work_id, source_page)
+        with self._lock:
+            if self._closed:
+                raise MediaUnavailable("catalog closed")
             if self.snapshot is None:
                 return None
             return ManagedPageIdentity(
-                work_id, self.source_pages[work_id][page_no], receipt['page_count'],
+                work_id, source_page, receipt['page_count'],
                 receipt['author_id'], relative, digest,
                 self.snapshot.work_tokens[work_id])
 
@@ -194,8 +206,8 @@ class ManagedDownloadCatalog:
 
     def external_target(self,work_id,page_no=0):
         with self._lock:
-            relative,receipt,digest=self._check(work_id,page_no,'view')
-            source_page=self.source_pages[work_id][page_no]
+            (relative,receipt,digest),source_page=self._entry(work_id,page_no,'view')
+        self._check_visibility(work_id,source_page)
         raw=self._writer.read_saved_page(relative,source_page,digest)
         entry=receipt['files'][source_page]
         if len(raw)!=entry['bytes'] or hashlib.sha256(raw).hexdigest()!=entry['sha256']:
@@ -207,8 +219,12 @@ class ManagedDownloadCatalog:
 
     def url(self, work_id: str, page_no: int = 0, variant: str = "view") -> str:
         with self._lock:
-            self._check(work_id, page_no, variant)
-            return f"/media/{work_id}/{page_no}/{variant}.png"
+            _, source_page = self._entry(work_id, page_no, variant)
+        self._check_visibility(work_id, source_page)
+        with self._lock:
+            if self._closed:
+                raise MediaUnavailable("catalog closed")
+        return f"/media/{work_id}/{page_no}/{variant}.png"
 
     def artwork_for(self, work_id: str):
         with self._lock:
@@ -216,7 +232,11 @@ class ManagedDownloadCatalog:
 
     def peek(self, work_id: str, page_no: int, variant: str, *, promote=True):
         with self._lock:
-            self._check(work_id, page_no, variant)
+            _, source_page = self._entry(work_id, page_no, variant)
+        self._check_visibility(work_id, source_page)
+        with self._lock:
+            if self._closed:
+                raise MediaUnavailable("catalog closed")
             key = (work_id, page_no, variant)
             if self._shared_cache is None:
                 return self._cache.get(key)
@@ -236,7 +256,11 @@ class ManagedDownloadCatalog:
                 if variant == 'view':
                     with _DECODE:
                         with self._lock:
-                            self._check(receipt['work_id'], page_no, variant)
+                            self._entry(receipt['work_id'], page_no, variant)
+                        self._check_visibility(receipt['work_id'], source_page)
+                        with self._lock:
+                            if self._closed:
+                                raise MediaUnavailable("catalog closed")
                         # The reader has checked these bytes against the exact
                         # receipt, and the catalog verified the page digest above.
                         from .managed_downloads import ManagedPixivDownloads
@@ -256,7 +280,11 @@ class ManagedDownloadCatalog:
                 raise MediaUnavailable('saved original image could not be verified') from None
         with _DECODE:
             with self._lock:
-                self._check(receipt["work_id"], page_no, variant)
+                self._entry(receipt["work_id"], page_no, variant)
+            self._check_visibility(receipt["work_id"], source_page)
+            with self._lock:
+                if self._closed:
+                    raise MediaUnavailable("catalog closed")
             disk_key=("managed-thumbnail-v1:"+receipt["work_id"]+":"+str(source_page)+":"+entry["sha256"]+":"+digest) if variant=="thumb" else None
             key=(receipt["work_id"],page_no,variant)
             if cache is not None and disk_key is not None:
@@ -290,9 +318,10 @@ class ManagedDownloadCatalog:
 
     def get_fresh(self, work_id, page_no=0, variant='view'):
         with self._lock:
-            relative, receipt, digest = self._check(work_id, page_no, variant)
+            (relative, receipt, digest), source_page = self._entry(work_id, page_no, variant)
             cache = self._shared_cache
             generation = cache.generation if cache is not None else None
+        self._check_visibility(work_id, source_page)
         try:
             blob = self._decode(relative, receipt, digest, page_no, variant, cache, generation)
         except (OSError, ValueError, KeyError) as exc:
@@ -304,7 +333,11 @@ class ManagedDownloadCatalog:
 
     def get(self, work_id: str, page_no: int = 0, variant: str = "view") -> ImageBlob:
         with self._lock:
-            relative, receipt, digest = self._check(work_id, page_no, variant)
+            (relative, receipt, digest), source_page = self._entry(work_id, page_no, variant)
+        self._check_visibility(work_id, source_page)
+        with self._lock:
+            if self._closed:
+                raise MediaUnavailable("catalog closed")
             key = (work_id, page_no, variant)
             cache = self._shared_cache
             generation = cache.generation if cache is not None else None

@@ -527,6 +527,20 @@ class LegacyQuarantine:
         if digest_file(active)!=entry['sha256']:raise MediaUnavailable('legacy active archive changed')
         return active
 
+    def external_archive(self,path):
+        """Resolve an archive for external launch without opening unsettled sources."""
+        with self._media_read():
+            state=self.state(verify_outputs=False,recover=False)
+            resolved=Path(path).resolve()
+            try:relative=resolved.relative_to(self.catalog.root).as_posix()
+            except ValueError as error:raise MediaUnavailable('legacy archive outside root') from error
+            if self._physical is not None:
+                pending=self._pending_read_intents(state)
+                blocked=self._physical.blocked_sources|{intent['source'] for intent in pending.values()}
+                if relative in blocked:
+                    raise MediaUnavailable('legacy source recovery required: '+PurePosixPath(relative).name)
+            return self.active_archive(resolved,state)
+
     def snapshot(self):
         # Summary reads validate the durable index, then inspect each copy.
         # Missing payloads do not erase exclusions or hide healthy copies.

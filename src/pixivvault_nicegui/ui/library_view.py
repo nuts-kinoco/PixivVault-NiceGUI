@@ -1213,9 +1213,36 @@ class LibraryView(ViewerController):
         can_open = getattr(pin, 'shelf_can_open', None)
         return bool(callable(can_open) and any(can_open(work.work_id) for work in author.works))
 
+    def _author_card_target(self, author: AuthorSummary) -> tuple[LibraryWork, str]:
+        representative = author.representative
+        source = self._image_provider.url(representative.work_id, 0, 'thumb')
+        if source:
+            return representative, source
+        can_open = getattr(self._image_provider, 'can_open', None)
+        fallback = None
+        for work in sorted(author.works, key=lambda item: item.last_backup or '', reverse=True):
+            if work.work_id == representative.work_id:
+                continue
+            try:
+                candidate = self._image_provider.url(work.work_id, 0, 'thumb')
+            except (ValueError, RuntimeError):
+                continue
+            if not candidate:
+                continue
+            if not callable(can_open) or can_open(work.work_id):
+                return work, candidate
+            if fallback is None:
+                fallback = (work, candidate)
+        return fallback if fallback is not None else (representative, '')
+
+    def _author_card_work(self, author: AuthorSummary) -> LibraryWork:
+        card_rep = self.author_cards.get(author.author_id, {}).get('representative_id')
+        works = getattr(author, 'works', (author.representative,))
+        return next((item for item in works if item.work_id == card_rep), author.representative)
+
     def _make_author_card(self, author: AuthorSummary) -> dict:
         author_id = author.author_id
-        representative = author.representative.work_id
+        target, source = self._author_card_target(author)
         menu = [
             dict(key='author', label='作者ページを開く',
                  enabled=(author_browse_available(self.services, self._viewer_reader(), author_id)
@@ -1228,8 +1255,8 @@ class LibraryView(ViewerController):
         if self.similarity is not None:
             menu.insert(1, dict(key='similar', label='似た絵を探す', enabled=True,
                                 testid='library-author-similar-open'))
-        return dict(work_id=author_id, representative_id=representative, title=author.name,
-                    src=self._image_provider.url(representative, 0, 'thumb'),
+        return dict(work_id=author_id, representative_id=target.work_id, title=author.name,
+                    src=source, open_without_image=True,
                     profile=pixiv_url(author_id, author=True),
                     work_count=author.work_count, view_count=author.view_count,
                     capacity=format_capacity(author.capacity_bytes),
@@ -1310,21 +1337,22 @@ class LibraryView(ViewerController):
 
     async def open_author_saved(self,author,session,menu):
         provider=self._image_provider
+        target = self._author_card_work(author)
         def current():
             return (self.active and not self.closed and self.subview=='downloaded'
                     and self._author_session is session and self._image_provider is provider
                     and self.author_cards.get(author.author_id, {}).get('representative_id')
-                    == author.representative.work_id)
+                    == target.work_id)
         if not current():return
         if menu is not None:menu.close()
         write = self._history_writer_for_open()
         try:
-            await self.services.open_external_saved(author.representative.work_id,
+            await self.services.open_external_saved(target.work_id,
                 catalog_token=provider.token,author_id=author.author_id,is_current=current)
         except Exception:
             if current():notify_action('保存場所を開けませんでした。',type='negative')
         else:
-            await self._record_external_view(write, author.representative.artwork)
+            await self._record_external_view(write, target.artwork)
 
     async def open_remote_author(self,author_id,session,menu=None):
         if not self.active or self.closed or session is not self._author_session:return
@@ -1351,7 +1379,7 @@ class LibraryView(ViewerController):
                 for author in visible
             }
         if self.author_grid.publish(list(self.author_cards.values()),
-                                    action_fields=('representative_id', 'src', 'profile', 'menu'),
+                                    action_fields=('representative_id', 'src', 'profile', 'menu', 'open_without_image'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
             self._author_session = object()
         self.author_counter.set_text(
@@ -1498,7 +1526,7 @@ class LibraryView(ViewerController):
         author=next((item for item in state.visible_authors if item.author_id==author_id),None)
         if author is None:return
         if menu is not None:menu.close()
-        representative=author.representative
+        representative=self._author_card_work(author)
         await self.similarity.show(representative.work_id,representative.artwork.title,1,
             query_candidates=tuple((work.work_id,work.artwork.title) for work in author.works),
             is_current=current)

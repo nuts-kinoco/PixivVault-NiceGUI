@@ -222,13 +222,17 @@ class ManagedQuarantine:
             self._check()
             if self.location() is None or not self._pending_purge_files():
                 return 0
+        # Acquire the writer fence before _lock, matching purge/execute/restore.
+        with writer_fence(self.owner.root), self._lock:
+            self._check()
+            if self.location() is None:
+                return 0
             done = 0
-            with writer_fence(self.owner.root):
-                for path in self._pending_purge_files():
-                    try:
-                        done += bool(self._delete_copy(path))
-                    except (OSError, ManagedDownloadError):
-                        pass  # retried on the next call
+            for path in self._pending_purge_files():
+                try:
+                    done += bool(self._delete_copy(path))
+                except (OSError, ManagedDownloadError):
+                    pass  # retried on the next call
             return done
 
     @fenced_writer
