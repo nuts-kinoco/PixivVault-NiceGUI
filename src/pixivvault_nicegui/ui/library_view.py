@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import nullcontext
 from dataclasses import replace
+from logging import getLogger
 from uuid import uuid4
 from .view_lifetime import register_view_cleanup
 from .manual_toolbar import manual_toolbar
@@ -1316,11 +1317,14 @@ class LibraryView(ViewerController):
                     == author.representative.work_id)
         if not current():return
         if menu is not None:menu.close()
+        write = self._history_writer_for_open()
         try:
             await self.services.open_external_saved(author.representative.work_id,
                 catalog_token=provider.token,author_id=author.author_id,is_current=current)
         except Exception:
             if current():notify_action('保存場所を開けませんでした。',type='negative')
+        else:
+            await self._record_external_view(write, author.representative.artwork)
 
     async def open_remote_author(self,author_id,session,menu=None):
         if not self.active or self.closed or session is not self._author_session:return
@@ -1449,13 +1453,26 @@ class LibraryView(ViewerController):
                 or getattr(self.services,'desktop',None) is None
                 or not self._image_provider.can_open_external(work_id)):return
         token=self._image_provider.token
+        work = self.state.snapshot.work_for_id(work_id)
+        write = self._history_writer_for_open()
         self._external_busy=True
         try:
             await self.services.open_external_saved(work_id,page_no+1,catalog_token=token)
         except Exception:
             if not self.closed and self.active and generation==self.state.generation and session is self._page_session:
                 notify_action('保存場所を外部ビューアで開けませんでした。',type='negative')
+        else:
+            if work is not None:
+                await self._record_external_view(write, work.artwork)
         finally:self._external_busy=False
+
+    async def _record_external_view(self, write, artwork):
+        if write is None:
+            return
+        try:
+            await write(artwork, lambda: not getattr(self.services, 'closing', False))
+        except Exception as error:
+            getLogger(__name__).warning('External viewing history write failed (%s)', type(error).__name__)
 
     def _similar_work(self,work_id,page):
         work=next((w for w in self.state.snapshot.works if w.work_id==work_id),None)

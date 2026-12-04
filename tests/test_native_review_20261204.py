@@ -180,3 +180,45 @@ async def test_stop_during_metadata_release_cannot_cancel_next_run(tmp_path, mon
         assert second.filled == len(WORKS) - 1
     finally:
         await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['author', 'work'])
+@pytest.mark.parametrize('opened', [True, False])
+async def test_external_library_open_records_selected_work_only_after_launch(
+        monkeypatch, action, opened):
+    from pixivvault_nicegui.ui import library_view
+
+    picked = SimpleNamespace(work_id='101', title='Selected work')
+    work = SimpleNamespace(work_id='101', artwork=picked)
+    author = SimpleNamespace(author_id='12', representative=work)
+    calls = []
+
+    async def launch(work_id, page=1, **kwargs):
+        calls.append(('launch', work_id, page))
+        if not opened:
+            raise OSError('fixture launcher refused the file')
+
+    async def record(work_id, *, artwork):
+        calls.append(('record', work_id, artwork.title))
+
+    ui = library_view.LibraryView.__new__(library_view.LibraryView)
+    ui.services = SimpleNamespace(desktop=object(), open_external_saved=launch,
+                                  discovery=None, learning=SimpleNamespace(record_view=record))
+    ui.active, ui.closed, ui.load_error = True, False, False
+    ui.subview = 'downloaded'
+    ui._author_session, ui._page_session = object(), object()
+    ui.state = SimpleNamespace(generation=1, snapshot=SimpleNamespace(work_for_id=lambda _: work))
+    ui.author_cards = {'12': {'representative_id': '101'}}
+    ui.page_cards = {('101', 2): object()}
+    ui._image_provider = SimpleNamespace(token='saved', can_open_external=lambda _: True)
+    monkeypatch.setattr(library_view, 'notify_action', lambda *args, **kwargs: None)
+
+    if action == 'author':
+        await ui.open_author_saved(author, ui._author_session, None)
+    else:
+        await ui.open_external('101', 2, 1, ui._page_session)
+
+    expected = [('launch', '101', 1 if action == 'author' else 3)]
+    if opened:
+        expected.append(('record', '101', 'Selected work'))
+    assert calls == expected
