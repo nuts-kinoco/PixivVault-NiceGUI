@@ -96,7 +96,6 @@ async def test_legacy_thumbnail_setting_off_does_not_block_existing_bookmark_ima
 
 def test_quarantine_blocks_remote_thumbnail_response_after_inflight_exclusion(tmp_path):
     from threading import Event
-    from types import SimpleNamespace
     from pixivvault_nicegui.legacy_quarantine import LegacyQuarantineCatalog
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
     from pixivvault_nicegui.remote_media import LegacyNovelPreviewImages
@@ -104,8 +103,9 @@ def test_quarantine_blocks_remote_thumbnail_response_after_inflight_exclusion(tm
     source(tmp_path)
     snap_url=LibrarySnapshot((replace(snap().works[0],has_thumbnail_url=True),))
     state={'exclusions':{}}
-    store=SimpleNamespace(catalog=SimpleNamespace(root=tmp_path),state=lambda **kw:state,
-                         require_available=lambda *args:None)
+    from pixivvault_nicegui.legacy_quarantine import LegacyQuarantine
+    store=LegacyQuarantine(tmp_path,snap_url)
+    store.state=lambda **kw:state
     leaf=LegacyQuarantineCatalog(store,snap_url,snap_url,{'novel:101':(0,)},state)
     comp=compose_library(snap_url,LibrarySnapshot(()),(),(),managed_source_pages={},
                          managed_original_page_counts={})

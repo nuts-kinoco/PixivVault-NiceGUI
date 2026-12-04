@@ -638,7 +638,12 @@ class ShaftTransport:
                 borrowed_uid=_uid(online.get('user',{}).get('id')) or borrowed_uid
                 if borrowed_uid is not None:
                     self.queue_online(secret,borrowed_uid,online,now)
-                    self.online_tick(now)
+                    try:
+                        self.online_tick(now)
+                    except _ScopedReadNotSent:
+                        # The payout completed. Its optional report can wait
+                        # for the keeper if this view no longer admits a send.
+                        pass
             if not token.get('access_token'):raise VaultError('invalid-payout')
             token.update(token_expires_at_ms=expiry,account_uid=borrowed_uid,payout_not_before=slot['payout_not_before'])
             return token
@@ -717,10 +722,6 @@ class ShaftTransport:
                 return 900
         invalid_wait=900
         try:self._flush_invalid_reports()
-        except _ScopedReadNotSent:
-            # A view retired before send. Keep both queues for a later
-            # tick outside that view's deadline and finish the known payout.
-            return 1
         except _SharedGateBusy:invalid_wait=1
         except _SharedGateStopped:pass
         with self._online_lock:

@@ -1,5 +1,4 @@
 from io import BytesIO
-from types import SimpleNamespace as NS
 from zipfile import ZipFile
 
 import pytest
@@ -103,8 +102,10 @@ def test_rebuilt_legacy_zip_uses_common_view_validation(tmp_path, corrupt):
     def active_archive(source, _state):
         assert source == original
         return active
-    store = NS(catalog=NS(root=root), state=lambda **_: state,
-               require_available=lambda *_: None, active_archive=active_archive)
+    from pixivvault_nicegui.legacy_quarantine import LegacyQuarantine
+    store = LegacyQuarantine(root, snap)
+    store.state = lambda **_: state
+    store.active_archive = active_archive
     catalog = LegacyQuarantineCatalog(store, snap, snap, {'101': (0,)}, state)
     try:
         if corrupt:

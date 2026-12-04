@@ -138,7 +138,8 @@ def test_scoped_invalid_report_refusal_keeps_online_queue_for_later(monkeypatch)
         raise _ScopedReadNotSent('stale-page')
 
     monkeypatch.setattr(transport, '_signed', stop)
-    assert transport.online_tick(15) == 1
+    with pytest.raises(_ScopedReadNotSent, match='stale-page'):
+        transport.online_tick(15)
     assert not pending.sending
     assert transport._online == [payload]
 
@@ -255,3 +256,23 @@ async def test_ranking_public_author_switch_uses_the_saved_catalog(tmp_path):
         svc.images.close()
         svc.preferences.close()
         cache.close()
+
+
+def test_completed_oauth_payout_survives_report_admission_refusal(monkeypatch):
+    from pixivvault_nicegui.external_vault import _ScopedReadNotSent
+    from pixivvault_nicegui.external_vault_transport import ShaftTransport
+    from test_external_vault import profile
+    from test_oauth_send_boundary import payout
+
+    transport = ShaftTransport(lambda *_a, **_kw: pytest.fail('unexpected send'), oauth_profiles=[profile()])
+    token = dict(access_token='generated-access', refresh_token='generated-refresh', expires_in=3600)
+    monkeypatch.setattr(transport, '_signed', lambda *a, **kw: payout())
+    monkeypatch.setattr(transport, '_refresh_oauth', lambda *_: (token, dict(token, user={'id': 42})))
+
+    def refuse_report(_now):
+        raise _ScopedReadNotSent('stale-page')
+
+    monkeypatch.setattr(transport, 'online_tick', refuse_report)
+    recovered = transport.fetch_account('1', 'generated', {}, 1000)
+    assert recovered['access_token'] == token['access_token']
+    assert len(transport._online) == 1

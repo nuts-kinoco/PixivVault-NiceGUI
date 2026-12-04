@@ -46,7 +46,7 @@ def test_same_blocked_zip_download_admission(tmp_path,monkeypatch):
 def test_blocked_source_is_not_temporarily_reenabled_during_recovery(tmp_path,monkeypatch):
     source,legacy,owner,snapshot,*_=setup(tmp_path)
     reader_done=Event();recovery_inside=Event();snapshot_returned=Event()
-    release_reader=Event();release_recovery=Event();threads=[];catalog=None
+    release_reader=Event();release_recovery=Event();writer_waiting=Event();threads=[];catalog=None
     result={}
     try:
         _,catalog=legacy.project(snapshot)
@@ -74,12 +74,25 @@ def test_blocked_source_is_not_temporarily_reenabled_during_recovery(tmp_path,mo
         def recover():
             try:legacy.state()
             except BaseException as error:result['recover_error']=type(error).__name__
+        guard = legacy._guard
+        from contextlib import contextmanager
+
+        @contextmanager
+        def observed_guard():
+            if current_thread().name == 'pv-review-recover':
+                writer_waiting.set()
+            with guard():
+                yield
+        monkeypatch.setattr(legacy, '_guard', observed_guard)
         t=Thread(target=reader,name='pv-review-reader');threads.append(t);t.start()
         assert snapshot_returned.wait(5)
         t=Thread(target=recover,name='pv-review-recover');threads.append(t);t.start()
+        assert writer_waiting.wait(5)
+        assert not recovery_inside.is_set(), 'recovery must wait for the read fence'
+        release_reader.set();assert reader_done.wait(5)
         assert recovery_inside.wait(5)
         result['blocked_during_recovery']=sorted(physical_store.blocked_sources)
-        release_reader.set();assert reader_done.wait(5)
+        assert result['blocked_during_recovery'] == ['Other(92).zip']
         release_recovery.set()
         for t in threads:t.join(5);assert not t.is_alive()
         result['blocked_after_recovery']=sorted(physical_store.blocked_sources)

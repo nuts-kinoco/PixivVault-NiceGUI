@@ -194,9 +194,10 @@ def test_quarantine_catalog_keeps_cover_subject_to_exclusion_checks(tmp_path):
     snapshot = snap()
     state = {'exclusions': {}}
     checks = []
-    store = SimpleNamespace(catalog=SimpleNamespace(root=tmp_path),
-                            state=lambda **kw: state,
-                            require_available=lambda wid, page: checks.append((wid, page)))
+    from pixivvault_nicegui.legacy_quarantine import LegacyQuarantine
+    store = LegacyQuarantine(tmp_path, snapshot)
+    store.state = lambda **kw: state
+    store.require_available = lambda wid, page, **kw: checks.append((wid, page))
     leaf = LegacyQuarantineCatalog(store, snapshot, snapshot, {'novel:101': (0,)}, state)
     composite = CompositeLocalCatalog(compose_library(snapshot, LibrarySnapshot(()), (), (),
         managed_source_pages={}, managed_original_page_counts={}), legacy_catalog=leaf)
@@ -339,8 +340,9 @@ def test_quarantined_preview_rechecks_exclusion_before_remote_get(tmp_path):
     source(tmp_path)
     snapshot = LibrarySnapshot((replace(snap().works[0], has_thumbnail_url=True),))
     state = {'exclusions': {}}
-    store = SimpleNamespace(catalog=SimpleNamespace(root=tmp_path),
-        state=lambda **kw: state, require_available=lambda *_: None)
+    from pixivvault_nicegui.legacy_quarantine import LegacyQuarantine
+    store = LegacyQuarantine(tmp_path, snapshot)
+    store.state = lambda **kw: state
     leaf = LegacyQuarantineCatalog(store, snapshot, snapshot, {'novel:101': (0,)}, state)
     composition = compose_library(snapshot, LibrarySnapshot(()), (), (),
         managed_source_pages={}, managed_original_page_counts={})

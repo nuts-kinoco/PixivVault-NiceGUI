@@ -324,7 +324,7 @@ class LegacyQuarantine:
         self._recovery_page_bindings[key]=pages
         return pages
 
-    def _pending_read_intents(self):
+    def _pending_read_intents(self, state):
         physical = self._physical
         journals = native_io_path(physical.journals)
         _safe_path(journals)
@@ -336,7 +336,9 @@ class LegacyQuarantine:
                 seal = json.loads(_read_bounded(marker, 1024), object_pairs_hook=_json_unique)
                 if seal.get('intent') != digest or seal.get('status') not in ('committed', 'rolled-back'):
                     raise MediaUnavailable('legacy quarantine settlement rejected')
-            else:
+            elif state['operations'].get(intent['unit']) != [intent['key']]:
+                # CURRENT has already committed a known unit even when scratch
+                # cleanup prevented recording its separate settlement marker.
                 pending[intent['source']] = intent
         for path in journals.glob('*/restore.json'):
             record, digest = physical.restores._read(path)
@@ -354,9 +356,9 @@ class LegacyQuarantine:
                 pending[record['source']] = intent
         return pending
 
-    def require_available(self,work_id,page=None,*,read_only=False):
+    def require_available(self,work_id,page=None,*,read_state=None):
         if self._physical is None:return
-        pending = self._pending_read_intents() if read_only else {}
+        pending = self._pending_read_intents(read_state) if read_state is not None else {}
         blocked = self._physical.blocked_sources | pending.keys()
         if not blocked:return
         requested=self.catalog.works.get(work_id)
@@ -392,7 +394,7 @@ class LegacyQuarantine:
     def excluded_pages(self,work_id,*,recover=True):
         with self._lock if recover else self._media_read():
             state=self.state(verify_outputs=False,recover=recover)
-            self.require_available(work_id, read_only=not recover)
+            self.require_available(work_id, read_state=None if recover else state)
             return frozenset(item['page']-1 for item in state['exclusions'].values()
                              if item['work_id']==work_id)
 
@@ -628,7 +630,7 @@ class LegacyQuarantineCatalog:
         state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
         if f'{wid}:{original+1}' in state['exclusions']:
             raise MediaMissing('legacy page excluded')
-        self.store.require_available(wid,original,read_only=True)
+        self.store.require_available(wid,original,read_state=state)
         return original
     def supports_novel_cover(self,wid):
         return wid in self.works and self.leaf.supports_novel_cover(wid)
