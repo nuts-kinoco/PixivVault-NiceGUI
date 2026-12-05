@@ -1,5 +1,6 @@
 import asyncio
 import json
+from threading import RLock
 from http.cookiejar import CookieJar
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -57,6 +58,10 @@ def reader_with_clock(monkeypatch, *, count=2, regular=PAGES[0], cdn_error=None)
 
     reader = LivePixivReadClient.__new__(LivePixivReadClient)
     reader._closed = False
+    reader._identity_lock = RLock()
+    reader._expiry_cancel_lock = RLock()
+    reader._verified_identity = None
+    reader._auth_epoch = 0
     reader._cookies = CookieJar()
     reader._transport = transport
     reader.set_request_admission(RequestAdmission(

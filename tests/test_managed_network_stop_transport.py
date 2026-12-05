@@ -1,6 +1,7 @@
 """Generated-only transport integration checks; no real Pixiv requests."""
 
 from io import BytesIO
+from threading import RLock
 import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -25,6 +26,10 @@ def _client(gate, transport):
     """Exercise production GET validation without loading a Cookie source."""
     client = LivePixivReadClient.__new__(LivePixivReadClient)
     client._closed = False
+    client._identity_lock = RLock()
+    client._expiry_cancel_lock = RLock()
+    client._verified_identity = None
+    client._auth_epoch = 0
     client._owned_transport = None
     client._transport = ManagedNetworkStopTransport(gate, transport)
     return client

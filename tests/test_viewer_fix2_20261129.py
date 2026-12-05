@@ -89,7 +89,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         },
         'reconcile': {
             'author_media.py': 'self self', 'batch_engine.py': 'media',
-            'managed_novel_jobs.py': 'self.store self.store', 'managed_scheduler.py': 'self self self self',
+            'managed_novel_jobs.py': 'self.store self.store self.store', 'managed_scheduler.py': 'self self self self',
             'managed_ugoira.py': 'self.frames', 'services.py': 'self.author_media self.author_media',
             'ui/pixiv_action_request.py': 'self.actions',
         },

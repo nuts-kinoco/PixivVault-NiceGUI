@@ -5,6 +5,7 @@ from http.cookiejar import CookieJar
 import json
 import sqlite3
 from threading import RLock
+from time import monotonic
 from urllib.parse import urlsplit
 
 from nicegui import Client, ui
@@ -101,13 +102,31 @@ def isolated_service(tmp_path, rows):
 
 
 @pytest.mark.asyncio
-async def test_filtered_click_retries_every_page_with_remote_kind_and_author(tmp_path, monkeypatch):
+async def test_filtered_click_retries_every_page_with_remote_kind_and_author(tmp_path, monkeypatch, record_property):
     selected = [('123', '91', 'ugoira'), ('124', '', 'illust'),
                 ('202', None, 'illust'), ('203', '91', 'manga'), ('204', 'Unknown', '0'),
                 ('205', '91', 'ugoira'), ('206', '91', 'illust'), ('207', '91', 'illust'),
                 ('301', '', 'novel'), ('302', '91', 'novel')]
     service, wire, db, _ = isolated_service(tmp_path, [(*row, 'selected') for row in selected]
                                         + [('208', '91', 'illust', 'excluded')])
+    # The parity guarantee is queue coverage and durable results. Preserve the
+    # production admission algorithm and its interval with a virtual sleep.
+    clock_lock = RLock()
+    start = now = monotonic()
+
+    def clock():
+        with clock_lock:
+            return now
+
+    def advance(seconds):
+        nonlocal now
+        with clock_lock:
+            now += seconds
+
+    admission = service._request_admission
+    monkeypatch.setattr(admission, 'clock', clock)
+    monkeypatch.setattr(admission, 'sleep', advance)
+    monkeypatch.setattr(admission, 'jitter', lambda low, high: (low + high) / 2)
     original = db.read_bytes()
     worker_errors = []
     run = service.static_jobs._runner
@@ -166,6 +185,9 @@ async def test_filtered_click_retries_every_page_with_remote_kind_and_author(tmp
                 assert all(service.ugoira.current(wid, 'frames') for wid in ('123', '124'))
                 assert all(service.novel_jobs.current(wid, 'TXT') for wid in ('301', '302'))
                 assert db.read_bytes() == original
+                elapsed = clock() - start
+                assert elapsed >= 0.6 * len(original_downloads)
+                record_property('virtual_pacing_seconds', round(elapsed, 2))
             finally:
                 view.close()
     finally:
