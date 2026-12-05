@@ -5,11 +5,16 @@ from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
 import re
 from threading import local
 from uuid import uuid4
-from .managed_ugoira import ManagedUgoiraJobs, ManagedUgoiraError, _candidate, _gif_completion, _json, MAX_INTENT_BYTES
+from .managed_ugoira import (
+    ManagedUgoiraJobs, ManagedUgoiraError, _candidate, _gif_completion, _json,
+    _mp4_completion, MAX_INTENT_BYTES,
+)
 from .managed_downloads import _read_bounded, _safe_path, _write, _fsync_dir, _json_unique
 from .media_parity_policy import parse_ugoira_manifest
 from .ugoira_archive import inspect_ugoira_archive, MAX_ARCHIVE_BYTES
@@ -227,6 +232,104 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             identity = (key[0], entry.get('gif_receipt', entry['proof']['receipt']))
             distinct.setdefault(identity, (key, entry))
         return tuple(entry for key, entry in sorted(distinct.values(), key=lambda pair: pair[0]))
+    def saved_work_keys(self):
+        """Count verified completion metadata without opening animation payloads."""
+        keys, seen = set(), set()
+        for job in self._completed_jobs():
+            try:
+                spec = self._spec(job.target_id)
+                key = spec['work_id'], spec['output']
+                if key in seen:
+                    continue
+                self._verify_count_receipt(job, spec)
+            except (OSError, ValueError, TypeError):
+                # An unavailable or invalid generation affects only this work.
+                continue
+            seen.add(key)
+            keys.add((spec['author_id'], spec['work_id']))
+        return keys
+
+    def _verify_count_frames(self, path, spec, *, expected=None):
+        match = re.fullmatch(r'frames/([a-f0-9]{32})/receipt[.]json', path or '')
+        if match is None:
+            raise ManagedUgoiraError()
+        folder = self.frames.root / 'frames' / match[1]
+        receipt = _read_bounded(folder / 'receipt.json', storage.MAX_RECEIPT_BYTES)
+        checksum = digest(receipt)
+        if ((expected is not None and checksum != expected)
+                or _read_bounded(folder / storage.COMPLETION, storage.MAX_COMPLETION_BYTES)
+                != storage._completion_bytes(match[1], checksum)):
+            raise ManagedUgoiraError()
+        inspection, metadata = storage._receipt_inspection(receipt)
+        if (inspection.work_id != spec['work_id']
+                or json.loads(metadata)['frames'] != spec['frames']):
+            raise ManagedUgoiraError()
+        expected_sizes = {frame.filename: frame.bytes_count for frame in inspection.frames}
+        # Read the directory once. On Windows DirEntry uses the metadata
+        # already returned by enumeration; no per-frame parent traversal.
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                length = expected_sizes.pop(entry.name, None)
+                if length is None:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode)
+                        or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or info.st_size != length):
+                    raise ManagedUgoiraError()
+        if expected_sizes:
+            raise ManagedUgoiraError()
+
+    def _verify_count_receipt(self, job, spec):
+        output = spec['output']
+        result = job.result or ''
+        if job.kind != 'ugoira-' + output:
+            raise ManagedUgoiraError()
+        if output == 'frames':
+            if not result.startswith('media/'):
+                raise ManagedUgoiraError()
+            self._verify_count_frames(result.removeprefix('media/'), spec)
+            return
+        token = _candidate(job)
+        if output == 'mp4' and result == f'mp4s/{token}/receipt.json':
+            folder, kind, complete = self.root / 'mp4s' / token, 'ugoira-mp4', _mp4_completion
+        elif result == f'gifs/{token}/receipt.json':
+            folder, kind, complete = self.root / 'gifs' / token, 'ugoira-gif', _gif_completion
+        else:
+            raise ManagedUgoiraError()
+        receipt = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES * 2)
+        if _read_bounded(folder / storage.COMPLETION, 1024) != complete(token, receipt):
+            raise ManagedUgoiraError()
+        packet = json.loads(receipt, object_pairs_hook=_json_unique)
+        if type(packet) is not dict or packet.get('request') != job.target_id:
+            raise ManagedUgoiraError()
+        source, checksum = packet.get('source_receipt'), packet.get('source_sha256')
+        if type(checksum) is not str or re.fullmatch(r'[a-f0-9]{64}', checksum) is None:
+            raise ManagedUgoiraError()
+        self._verify_count_frames(source, spec, expected=checksum)
+        if kind == 'ugoira-gif' and packet.get('kind') == 'ugoira-gif-reference':
+            match = re.fullmatch(r'gifs/([a-f0-9]{32})/receipt[.]json', packet.get('gif_receipt') or '')
+            if output != 'mp4' or packet.get('version') != 4 or match is None:
+                raise ManagedUgoiraError()
+            folder = self.root / 'gifs' / match[1]
+            original = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES)
+            if (digest(original) != packet.get('gif_receipt_sha256')
+                    or _read_bounded(folder / storage.COMPLETION, 1024) != _gif_completion(match[1], original)):
+                raise ManagedUgoiraError()
+            prior = json.loads(original, object_pairs_hook=_json_unique)
+            if type(prior) is not dict or any(
+                    prior.get(key) != packet.get(key) for key in ('source_receipt', 'source_sha256', 'gif_sha256')):
+                raise ManagedUgoiraError()
+            packet = prior
+        if packet.get('kind') != kind:
+            raise ManagedUgoiraError()
+        media = folder / ('animation.mp4' if kind == 'ugoira-mp4' else 'animation.gif')
+        _safe_path(media, file=True)
+        if media.stat().st_size != packet.get('bytes'):
+            raise ManagedUgoiraError()
+        if kind == 'ugoira-mp4':
+            _safe_path(folder / 'decoded_frames.zip', file=True)
+
     def playback(self,entry):
         spec=entry['spec']
         if self.current(spec['work_id'],spec['output'])!=entry: raise ManagedUgoiraError()

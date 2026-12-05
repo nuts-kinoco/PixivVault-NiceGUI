@@ -819,13 +819,17 @@ class BatchRunLedger:
                     owner.__exit__(None, None, None)
 
 
-def saved_counts_by_author(receipts, *, legacy_works=()):
+def saved_counts_by_author(receipts, *, legacy_works=(), other_managed_works=()):
     """Count saved works per author across the legacy DB and managed receipts."""
     counts = Counter(author for author, _ in legacy_works)
-    legacy_keys = set(legacy_works)
+    known = set(legacy_works)
     for _, receipt, _, _ in receipts:
-        author = receipt.get('author_id')
-        if (type(author) is str and _ID.fullmatch(author)
-                and (author, receipt.get('work_id')) not in legacy_keys):
+        author, work_id = receipt.get('author_id'), receipt.get('work_id')
+        key = author, work_id
+        if type(author) is str and _ID.fullmatch(author) and key not in known:
             counts[author] += 1
+            if work_id is not None:
+                known.add(key)
+    for author, _ in set(other_managed_works) - known:
+        counts[author] += 1
     return dict(counts)

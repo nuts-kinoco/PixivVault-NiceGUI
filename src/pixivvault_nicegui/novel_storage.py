@@ -57,6 +57,7 @@ class SavedNovel:
     output_format: str
     output_names: tuple[str, ...]
     metadata: dict | None = field(default=None, repr=False)
+    author_id: str = field(repr=False, kw_only=True)
 
 
 class NovelStorageIOError(NovelStorageError):
@@ -97,6 +98,17 @@ def _safe(path: Path, *, file=False):
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise NovelStorageError()
         elif not stat.S_ISDIR(info.st_mode):
+            raise NovelStorageError()
+
+
+def _verify_output(path, row, limit, *, verify_payload):
+    if verify_payload:
+        data = _read_bounded(path, limit)
+        if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+            raise NovelStorageError()
+    else:
+        _safe(path, file=True)
+        if path.stat().st_size != row["bytes"]:
             raise NovelStorageError()
 
 
@@ -352,7 +364,7 @@ class NovelExportStore:
                     before_publish(SavedNovel(
                         f"outputs/{generation}/{_RECEIPT}",
                         hashlib.sha256(receipt).hexdigest(), work_id,
-                        output_format, tuple(sorted(payloads)), metadata))
+                        output_format, tuple(sorted(payloads)), metadata, author_id=author_id))
                 if final.exists():
                     raise NovelStorageError()
                 os.rename(stage, final)
@@ -377,16 +389,16 @@ class NovelExportStore:
                 raise NovelStorageError() from None
         rel = f"outputs/{generation}/{_RECEIPT}"
         return SavedNovel(rel, hashlib.sha256(receipt).hexdigest(), work_id,
-                          output_format, tuple(sorted(payloads)), metadata)
+                          output_format, tuple(sorted(payloads)), metadata, author_id=author_id)
 
     @staticmethod
-    def _verify(folder, generation, receipt, completion):
+    def _verify(folder, generation, receipt, completion, *, verify_payload=True):
         try:
             _safe(folder)
             obj = json.loads(receipt)
             if type(obj) is dict and obj.get("schema") == 2:
                 from .novel_bundle_storage import verify
-                return verify(folder, generation, receipt, completion)
+                return verify(folder, generation, receipt, completion, verify_payload=verify_payload)
             if (type(obj) is not dict
                     or set(obj) != {"schema", "kind", "work_id", "author_id", "format", "outputs"}
                     or type(obj["schema"]) is not int or obj["schema"] != 1
@@ -417,9 +429,7 @@ class NovelExportStore:
             if names != expected | {_RECEIPT, _COMPLETION}:
                 raise NovelStorageError()
             for row in rows:
-                data = _read_bounded(folder / row["name"], _MAX_OUTPUT)
-                if len(data) != row["bytes"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
-                    raise NovelStorageError()
+                _verify_output(folder / row["name"], row, _MAX_OUTPUT, verify_payload=verify_payload)
             if _read_bounded(folder / _RECEIPT, _MAX_RECEIPT) != receipt:
                 raise NovelStorageError()
             if _read_bounded(folder / _COMPLETION, _MAX_COMPLETION) != completion:
@@ -438,7 +448,7 @@ class NovelExportStore:
         except Exception:
             raise NovelStorageIntegrityError() from None
 
-    def reconcile(self, relative_receipt, *, expected_sha256=None):
+    def reconcile(self, relative_receipt, *, expected_sha256=None, verify_payload=True):
         match = _PATH.fullmatch(relative_receipt) if type(relative_receipt) is str else None
         if match is None:
             raise NovelStorageError()
@@ -454,9 +464,10 @@ class NovelExportStore:
                 if expected_sha256 is not None and digest != expected_sha256:
                     raise NovelStorageIntegrityError()
                 completion = _read_bounded(folder / _COMPLETION, _MAX_COMPLETION)
-                obj = self._verify(folder, generation, receipt, completion)
+                obj = self._verify(folder, generation, receipt, completion, verify_payload=verify_payload)
                 saved = SavedNovel(relative_receipt, digest, obj["work_id"],
-                                   obj["format"], tuple(sorted(r["name"] for r in obj["outputs"])), obj.get("metadata"))
+                                   obj["format"], tuple(sorted(r["name"] for r in obj["outputs"])),
+                                   obj.get("metadata"), author_id=obj["author_id"])
                 return ReconciledNovel("complete", saved)
             except NovelStorageIOError:
                 raise

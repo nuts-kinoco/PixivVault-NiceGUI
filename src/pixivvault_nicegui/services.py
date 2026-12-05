@@ -4359,7 +4359,12 @@ class ApplicationServices:
         legacy_works = repository.saved_work_keys() if repository is not None else ()
         with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
         receipts = with_dates(verify_pages=False) if callable(with_dates) else ()
-        return saved_counts_by_author(receipts, legacy_works=legacy_works)
+        other_works = set()
+        if self.novel_jobs is not None:
+            other_works.update(self.novel_jobs.saved_work_keys())
+        if self.ugoira is not None:
+            other_works.update(self.ugoira.saved_work_keys())
+        return saved_counts_by_author(receipts, legacy_works=legacy_works, other_managed_works=other_works)
 
     async def _confirm_bookmark_run_account(self):
         """Identify a reopened bookmark view when it has a durable resume offer."""

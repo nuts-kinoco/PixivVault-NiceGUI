@@ -602,6 +602,28 @@ class ManagedNovelJobs:
         context.progress(1, 1)
         return saved.relative_receipt
 
+    def saved_work_keys(self):
+        """Read active receipt headers for the count; never repair a receipt."""
+        with self._lock:
+            _require(not self._closing and not self._closed and not self._faulted)
+            active = [(target, deepcopy(row)) for target, row in self._journal['active'].items()]
+        keys = set()
+        for target, row in active:
+            proof = row['proof']
+            try:
+                saved = self.store.reconcile(proof['relative_receipt'], expected_sha256=proof['sha256'],
+                                             verify_payload=False).saved
+            except (FileNotFoundError, NovelStorageIOError, NovelStorageIntegrityError):
+                continue
+            if saved is None:
+                continue
+            with self._lock:
+                if self._closing or self._journal['active'].get(target) != row:
+                    continue
+            work_ids = (saved.metadata or {}).get('chapters', (saved.work_id,))
+            keys.update((saved.author_id, f'novel:{wid}') for wid in work_ids)
+        return keys
+
     def saved_entries(self):
         with self._lock:
             _require(not self._closing and not self._closed and not self._faulted)

@@ -737,7 +737,8 @@ async def test_saved_counts_include_readonly_legacy_and_order_rows(tmp_path):
         ('p/2', {'work_id': '4100', 'author_id': '103'}, 'proof', None),
         ('p/3', {'work_id': '5200', 'author_id': '104'}, 'proof', None),
     ))
-    source = SimpleNamespace(closing=False, library_repository=repository, managed_downloads=None)
+    source = SimpleNamespace(closing=False, library_repository=repository, managed_downloads=None,
+                             novel_jobs=None, ugoira=None)
     services.saved_author_counts = lambda: ApplicationServices.saved_author_counts(source)
     try:
         await view.reload(force_counts=True)

@@ -68,7 +68,7 @@ def validate_bundle(payloads, fmt, metadata):
         raise NovelStorageError()
 
 
-def verify(folder, generation, receipt, completion):
+def verify(folder, generation, receipt, completion, *, verify_payload=True):
     obj = json.loads(receipt, object_pairs_hook=_json_unique)
     if (type(obj) is not dict or set(obj) != {'schema','kind','work_id','author_id','format','outputs','metadata'}
             or type(obj['schema']) is not int or obj['schema'] != 2 or obj['kind'] != 'novel-export'
@@ -78,24 +78,29 @@ def verify(folder, generation, receipt, completion):
     rows = obj['outputs']
     if type(rows) is not list or not 1 <= len(rows) <= 103:
         raise NovelStorageError()
-    payloads = {}
+    from .novel_storage import _verify_output
+
+    sizes = {}
     for row in rows:
         if (type(row) is not dict or set(row) != {'name','bytes','sha256'} or not valid_name(row['name'])
-                or row['name'] in payloads or type(row['bytes']) is not int or not 0 < row['bytes'] <= LIMIT
+                or row['name'] in sizes or type(row['bytes']) is not int or not 0 < row['bytes'] <= LIMIT
                 or type(row['sha256']) is not str or not re.fullmatch(r'[a-f0-9]{64}', row['sha256'])):
             raise NovelStorageError()
-        if sum(map(len, payloads.values())) + row['bytes'] > LIMIT:
+        if sum(sizes.values()) + row['bytes'] > LIMIT:
             raise NovelStorageError()
-        data = _read_bounded(folder / row['name'], LIMIT)
-        if len(data) != row['bytes'] or hashlib.sha256(data).hexdigest() != row['sha256']:
-            raise NovelStorageError()
-        payloads[row['name']] = data
-    validate_bundle(payloads, obj['format'], obj['metadata'])
+        _verify_output(folder / row['name'], row, LIMIT, verify_payload=verify_payload)
+        sizes[row['name']] = row['bytes']
+    validate_metadata(obj['metadata'])
+    if obj['format'] not in ('TXT', 'EPUB', 'BOTH'):
+        raise NovelStorageError()
+    extensions = [PurePosixPath(name).suffix for name in sizes if '/' not in name]
+    if sorted(extensions) != {'TXT': ['.txt'], 'EPUB': ['.epub'], 'BOTH': ['.epub', '.txt']}[obj['format']]:
+        raise NovelStorageError()
     if obj['metadata']['chapters'][0] != obj['work_id']:
         raise NovelStorageError()
-    if (folder / 'images').exists() and not any(name.startswith('images/') for name in payloads):
+    if (folder / 'images').exists() and not any(name.startswith('images/') for name in sizes):
         raise NovelStorageError()
-    if set(inventory(folder)) != set(payloads) | {'receipt.json','completion.json'}:
+    if set(inventory(folder)) != set(sizes) | {'receipt.json','completion.json'}:
         raise NovelStorageError()
     if _read_bounded(folder / 'receipt.json', 65536) != receipt or _read_bounded(folder / 'completion.json', 1024) != completion:
         raise NovelStorageError()
