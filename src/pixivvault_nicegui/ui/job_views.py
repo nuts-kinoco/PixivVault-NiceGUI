@@ -285,11 +285,12 @@ class QueueView:
     PAGE_SIZE = 8
     REFRESH_INTERVAL_SECONDS = 2.0
 
-    def __init__(self, services, *, failed_only=False, alongside_legacy=False):
+    def __init__(self, services, *, failed_only=False, alongside_legacy=False, on_failed_count=None):
         self.services = services
         self.client = ui.context.client
         self.failed_only = failed_only
         self.alongside_legacy = alongside_legacy
+        self._on_failed_count = on_failed_count
         self._has_failed_content = False
         self.prefix = "failed" if failed_only else "queue"
         if alongside_legacy:
@@ -757,7 +758,10 @@ class QueueView:
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
         self.retained_list.set_visibility(bool(offers))
         if self.alongside_legacy:
-            self._has_failed_content = bool(offers or messages or any(job.state == "error" for job in jobs))
+            error_count = sum(job.state == "error" for job in jobs)
+            if self._on_failed_count is not None:
+                self._on_failed_count(error_count)
+            self._has_failed_content = bool(offers or messages or error_count)
             self.root.set_visibility(self._has_failed_content)
         before = len(self.selected)
         self.selected.intersection_update(job.job_id for job in jobs)

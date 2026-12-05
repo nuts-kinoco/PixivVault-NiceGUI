@@ -3,6 +3,7 @@ import errno
 
 
 _MESSAGES = {
+    "http_not_found": "作品または画像が見つかりません（HTTP 404）。",
     "zip_member_ambiguous": "ZIP内の名前が複数の作品に一致し、帰属が曖昧なため更新を停止しました。元の ZIP は保持しています。",
     "interrupted": "アプリの終了または異常終了で処理が中断されました。途中の保存は未完了です。再試行してください。",
     "permission_denied": "ファイル操作のアクセス権限がありません。保存先の権限を確認してください。",

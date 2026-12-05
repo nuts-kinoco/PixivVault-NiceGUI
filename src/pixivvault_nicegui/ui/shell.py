@@ -719,10 +719,14 @@ class DemoShell:
                 elif tab == "download" and self.services.novel_jobs is not None:
                     from .novel_save_view import NovelDownloadView
                     self.job_views[tab] = NovelDownloadView(self.services, navigate=self.show)
+                elif tab == "download":
+                    self.job_views[tab] = DownloadView(self.services)
                 else:
-                    self.job_views[tab] = (DownloadView(self.services) if tab == "download" else
-                                          QueueView(self.services, failed_only=tab == "failed",
-                                                    alongside_legacy=tab == "failed" and use_legacy_failed))
+                    alongside_legacy = tab == "failed" and use_legacy_failed
+                    self.job_views[tab] = QueueView(
+                        self.services, failed_only=tab == "failed", alongside_legacy=alongside_legacy,
+                        on_failed_count=self.failed_records.set_managed_failure_count if alongside_legacy else None,
+                    )
         if self.backup_view is not None:
             self.backup_view.root.set_visibility(tab=='history')
             self.backup_view.set_active(tab=='history')

@@ -21,7 +21,7 @@ from uuid import uuid4
 from PIL import Image
 
 from .bookmark_remote_adapter import RemoteBookmark
-from .pixiv_read_client import read_saved_image
+from .pixiv_read_client import HTTPStatusRejected, read_saved_image
 from .fs_paths import logical_path, native_io_path
 from .job_service import JobCancelled
 from .job_failure import JobFailure, job_failure_code
@@ -993,7 +993,8 @@ class ManagedPixivDownloads:
         except JobCancelled:
             raise
         except Exception as error:
-            raise ManagedDownloadError("managed download failed",
-                                       reason_code=job_failure_code(error)) from None
+            code = ("http_not_found" if type(error) is HTTPStatusRejected and error.status_code == 404
+                    else job_failure_code(error))
+            raise ManagedDownloadError("managed download failed", reason_code=code) from None
         finally:
             self._writer.release()

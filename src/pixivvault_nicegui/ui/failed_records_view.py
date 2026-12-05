@@ -70,6 +70,7 @@ class FailedRecordsView:
         self._pending_accepts = set()
         self._retry_owner_released = False
         self._failure_snapshot = None
+        self._managed_failure_count = None
         self._remove_busy = False
         self._remove_token = None
         self._remove_dialog = None
@@ -215,6 +216,11 @@ class FailedRecordsView:
         for element, event, callback, value in pending:
             self._wire(element, event, callback, value=value)
 
+    def set_managed_failure_count(self, count: int) -> None:
+        if self._managed_failure_count != count:
+            self._managed_failure_count = count
+            self.render()
+
     def render(self) -> None:
         if self.closed:
             return
@@ -223,7 +229,10 @@ class FailedRecordsView:
         matched, counts = state.matched_records, state.counts
         pages = max(1, (len(matched) + PAGE_SIZE - 1) // PAGE_SIZE)
         visible = matched[state.page_index * PAGE_SIZE:(state.page_index + 1) * PAGE_SIZE]
-        self.counter.set_text(f"{len(matched)} / {len(state.records)} 件" if self._loaded else "未取得")
+        count_text = f"{len(matched)} / {len(state.records)} 件" if self._loaded else "未取得"
+        if self._managed_failure_count is not None:
+            count_text = f"旧失敗記録 {count_text} · 管理取得の失敗 {self._managed_failure_count} 件"
+        self.counter.set_text(count_text)
         self.page_label.set_text(f"{state.page_index + 1} / {pages}" if self._loaded else "— / —")
         self.previous.set_enabled(self._loaded and state.page_index > 0)
         self.next.set_enabled(self._loaded and state.page_index + 1 < pages)
@@ -275,9 +284,11 @@ class FailedRecordsView:
         elif not self._loaded:
             empty_text = "失敗記録を読み込んでいません"
         elif not state.records:
-            empty_text = "失敗はありません\n失敗した取得は0件です"
+            empty_text = ("旧失敗記録は0件です" if self._managed_failure_count is not None
+                          else "失敗はありません\n失敗した取得は0件です")
         else:
-            empty_text = "一致する失敗はありません"
+            empty_text = ("一致する旧失敗記録はありません" if self._managed_failure_count is not None
+                          else "一致する失敗はありません")
         self.empty.set_text(empty_text)
         self.empty.set_visibility(not visible and not state.loading)
         self.recovery.set_visibility(self._loaded and bool(state.records) and not matched)
