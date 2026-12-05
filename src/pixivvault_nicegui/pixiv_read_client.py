@@ -1758,6 +1758,16 @@ class LivePixivReadClient:
         body=self._json('artwork',f'{API_ORIGIN}/ajax/illust/{wid}',deadline=time.monotonic()+MAX_OPERATION_SECONDS)
         record=_discovery_record(body)
         if record['id']!=wid:raise InvalidPayload()
+        urls = body.get('urls')
+        if (record.get('illust_type') in (0, 1) and 'page_count' in record
+                and body.get('isDeleted', False) is False and type(urls) is dict):
+            regular = urls.get('regular')
+            try:
+                _validate_destination(regular, 'image')
+            except DestinationRejected:
+                pass  # The normal page-list lookup still works without this optional URL.
+            else:
+                record['first_view_url'] = regular
         return record
 
     def get_recommendation_work(self, work_id):

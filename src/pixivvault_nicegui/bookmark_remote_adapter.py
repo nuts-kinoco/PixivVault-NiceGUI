@@ -79,6 +79,7 @@ class RemoteBookmark:
     page_count_known: bool = True
     viewed: bool | None = None
     bookmark_count: int | None = None
+    first_view_url: str | None = None
 
     @property
     def work_id(self) -> str:

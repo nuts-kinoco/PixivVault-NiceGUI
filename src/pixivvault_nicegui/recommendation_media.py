@@ -114,6 +114,11 @@ class RecommendationRemoteImages:
     def prepare_artwork(self, work_id):
         return self._checked(work_id, self._remote.prepare_artwork)
 
+    def prepare_view_pages(self, work_id):
+        from .request_policy import request_scope
+        with request_scope(checkpoint=lambda: self._guard(work_id)):
+            return self._checked(work_id, self._remote.prepare_view_pages)
+
     def artwork_for(self, work_id):
         return self._checked(work_id, self._remote.artwork_for)
 
@@ -136,6 +141,7 @@ class RecommendationSelection:
     images: object
     owns_pin: bool = False
     closed: bool = False
+    deferred_view_pages: bool = False
 
     def close(self):
         if not self.closed:
@@ -429,12 +435,14 @@ class RecommendationMediaSnapshot:
         read = getattr(reader, 'get_discovery_work', None)
         if not callable(read):
             raise RecommendationMediaUnavailable()
-        candidate = RecommendationWork.from_record(read(work_id))
+        raw = read(work_id)
+        candidate = RecommendationWork.from_record(raw)
         if (candidate.work_id != work_id or candidate.illust_type is None
                 or not candidate.author_id
                 or (work.author_id and candidate.author_id != work.author_id)):
             raise RecommendationMediaUnavailable()
-        return candidate
+        return replace(_record(candidate), x_restrict=candidate.x_restrict,
+                       first_view_url=raw.get('first_view_url') if type(raw) is dict else None)
 
     @property
     def borrowed_view_observer(self):
@@ -457,8 +465,8 @@ class RecommendationMediaSnapshot:
             if resolved is not None:
                 raise RecommendationMediaUnavailable()
             return RecommendationSelection(self.saved[work_id].artwork, self.local_pin)
-        chosen = resolved or work
-        if (chosen.work_id != work_id or chosen.illust_type is None
+        chosen = resolved if isinstance(resolved, RemoteBookmark) else _record(resolved or work)
+        if (chosen.work_id != work_id or chosen.illustration_type is None
                 or not chosen.author_id
                 or (work.author_id and chosen.author_id != work.author_id)):
             raise RecommendationMediaUnavailable()
@@ -467,7 +475,7 @@ class RecommendationMediaSnapshot:
             acquire = getattr(self.services, 'acquire_recommendation_images', None)
             if not callable(acquire):
                 raise RecommendationMediaUnavailable()
-            pin = self._acquire_remote(acquire, (_record(chosen),))
+            pin = self._acquire_remote(acquire, (chosen,))
         else:
             pin = self.remote_pin
         try:
@@ -478,8 +486,9 @@ class RecommendationMediaSnapshot:
                 raise RecommendationMediaUnavailable()
             # The transport record uses the existing remote-media convention;
             # the displayed metadata keeps unknown access restriction unknown.
-            art = replace(art, x_restrict=chosen.x_restrict)
-            return RecommendationSelection(art, pin, owns_pin=owned)
+            art = replace(art, x_restrict=(resolved or work).x_restrict)
+            return RecommendationSelection(art, pin, owns_pin=owned,
+                deferred_view_pages=bool(chosen.first_view_url and art.page_count > 1))
         except BaseException:
             if owned:
                 pin.close()

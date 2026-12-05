@@ -658,12 +658,14 @@ class RecommendView:
             if callable(select_borrowed):
                 selection = select_borrowed(work_id)
             if selection is None and media.needs_detail(work_id):
-                resolved=self._resolved_details.get(work_id)
+                cached_reader, resolved = self._resolved_details.get(work_id, (None, None))
+                if cached_reader is not reader:
+                    resolved = None
                 if resolved is None:
                     self.notice.set_text('作品のページ情報を確認しています…')
                     resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
                     if not current():return
-                    self._resolved_details[work_id]=resolved
+                    self._resolved_details[work_id] = (reader, resolved)
             if selection is None:
                 selection=media.select(work_id,resolved)
             if selection.images is not None and selection.images.needs_metadata(work_id):

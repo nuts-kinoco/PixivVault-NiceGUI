@@ -437,8 +437,10 @@ class ViewerRead:
         from .pixiv_read_client import MAX_ARTWORK_PAGES
 
         def read():
+            can_read_pages_first = (self.known_multiple and self.restriction == 0
+                                    and not self.known_animation and self._raw is None)
             if (page_no == 0 and self._pages is None and not self.own_once
-                    and self.restriction is None and not self.known_multiple):
+                    and self.restriction in (None, 0) and not can_read_pages_first):
                 self._load_detail()
                 count = _optional_number(self._raw.get('pageCount'))
                 urls = self._raw.get('urls')

@@ -145,6 +145,11 @@ class PinnedLibraryImages:
             raise RuntimeError("image snapshot closed")
         return self.registry.prepare_artwork(self.token, work_id)
 
+    def prepare_view_pages(self, work_id: str):
+        if self.closed:
+            raise RuntimeError('image snapshot closed')
+        return self.registry.prepare_artwork(self.token, work_id, method='prepare_view_pages')
+
     def artwork_for(self, work_id: str):
         return self.registry.artwork_for(self.token, work_id)
 
@@ -721,11 +726,11 @@ class LibraryImageRegistry:
             retrieve = getattr(provider, 'cached_artwork', None)
             return retrieve(work_id) if retrieve is not None else None
 
-    def prepare_artwork(self, token: str, work_id: str):
+    def prepare_artwork(self, token: str, work_id: str, *, method='prepare_artwork'):
         with self._lock:
             version = self._version(token)
             provider = self._provider(version, work_id)
-            prepare = getattr(provider, "prepare_artwork", None)
+            prepare = getattr(provider, method, None)
             if prepare is None:
                 raise ValueError("metadata provider unavailable")
             version.refs += 1

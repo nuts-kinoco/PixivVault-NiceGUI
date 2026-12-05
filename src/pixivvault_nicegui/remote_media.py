@@ -196,10 +196,56 @@ class RemoteBookmarkImages:
         with self._lock:
             record = self._record(work_id, page_no, 'view')
             generation = self._shared_owner.generation if self._shared_owner is not None else None
-            return self._verified_view_pages(record, generation) is not None
+            return self._verified_view_pages_for(record, page_no, generation) is not None
+
+    def _verified_view_pages_for(self, record, page_no, generation):
+        pages = self._verified_view_pages(record, generation)
+        first_view_url = getattr(record, 'first_view_url', None)
+        if pages is not None and page_no == 0 and first_view_url and pages[0] != first_view_url:
+            # A resident foreground frame can still belong to the detail URL.
+            return None
+        return pages
 
     def get_verified_view_page(self, work_id, page_no):
         return self._get_view_blob(work_id, page_no, 'view', verified_only=True)
+
+    def prepare_view_pages(self, work_id):
+        """Resolve the remaining URLs after a first-page detail URL was displayed."""
+        with self._lock:
+            record = self._record(work_id, 0, 'view')
+            generation = self._shared_owner.generation if self._shared_owner is not None else None
+        return self._load_view_pages(record, generation)
+
+    def _load_view_pages(self, record, generation):
+        work_id = record.work_id
+        key = (work_id, generation)
+        with self._lock:
+            self._record(work_id, 0, 'view')
+            cached = self._verified_view_pages(record, generation)
+            if cached is not None:
+                return cached
+            pending = self._flights.get(key)
+            if pending is None:
+                self._flights[key] = future = Future()
+        if pending is not None:
+            return pending.result()
+        try:
+            pages = tuple(self.client.get_artwork_pages(record.remote_id))
+            if not pages or len(pages) != record.page_count:
+                raise RuntimeError('remote page metadata changed; reload bookmarks')
+            for url in pages:
+                thumbnail_url(url)
+            with self._lock:
+                self._record(work_id, 0, 'view')
+                self._remember_pages(record, pages, generation)
+            future.set_result(pages)
+            return pages
+        except BaseException as error:
+            future.set_exception(error)
+            raise
+        finally:
+            with self._lock:
+                self._flights.pop(key)
 
     def _shared_blob_key(self, remote_id: str, page_no: int, variant: str, url: str):
         scope = self._client_scope()
@@ -280,7 +326,7 @@ class RemoteBookmarkImages:
         with self._lock:
             record = self._record(work_id, page_no, variant)
             generation = self._shared_owner.generation if self._shared_owner is not None else None
-            pages = self._verified_view_pages(record, generation) if verified_only else None
+            pages = self._verified_view_pages_for(record, page_no, generation) if verified_only else None
             if verified_only and pages is None:
                 raise ValueError('verified viewer pages unavailable')
             shared_key = (self._shared_blob_key(record.remote_id, page_no, variant, record.thumbnail)
@@ -352,7 +398,7 @@ class RemoteBookmarkImages:
         return entry
 
     def _get_uncached(self, work_id: str, page_no: int, variant: str, generation,
-                      verified_pages=None) -> RemoteImageWithVariant:
+                      verified_pages=None, *, allow_first_view=True) -> RemoteImageWithVariant:
         key = (work_id, page_no, variant)
         with self._lock:
             record = self._record(work_id, page_no, variant)
@@ -415,6 +461,7 @@ class RemoteBookmarkImages:
                 self._record(work_id,page_no,variant)
                 return self._remember(key, blob, 'ugoira_gif', generation)
         shared_key = None
+        detail_view = False
         try:
             with self._lock:
                 self._record(work_id, page_no, variant)
@@ -431,18 +478,15 @@ class RemoteBookmarkImages:
                     early = self._resolved_pages.get(work_id, ())
                     if page_no < len(early):
                         pages = early
+                if pages is None and page_no == 0 and allow_first_view and record.page_count_known:
+                    first_view_url = getattr(record, 'first_view_url', None)
+                    if first_view_url:
+                        # A detail URL serves only the foreground first page.
+                        # It supplies no page-list or speculative-view proof.
+                        pages = (first_view_url,)
+                        detail_view = True
                 if pages is None:
-                    with self._lock:
-                        self._record(work_id, page_no, variant)
-                    pages = tuple(self.client.get_artwork_pages(record.remote_id))
-                    if not pages or len(pages) != record.page_count:
-                        raise RuntimeError("remote page metadata changed; reload bookmarks")
-                    for candidate in pages:
-                        thumbnail_url(candidate)
-                    with self._lock:
-                        if self._closed:
-                            raise RuntimeError("image catalog closed")
-                        self._remember_pages(record, pages, generation)
+                    pages = self._load_view_pages(record, generation)
                 url = pages[page_no]
                 actual = 'regular_view'
             fetch_slot = self._thumb_fetch_slots if variant == "thumb" else nullcontext()
@@ -489,6 +533,8 @@ class RemoteBookmarkImages:
             raise
         except Exception as error:
             # HTTP exception strings and Pillow messages may contain external data.
+            if detail_view and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+                return self._get_uncached(work_id, page_no, variant, generation, allow_first_view=False)
             if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
                 raise RemoteImageNotFound("remote image unavailable") from None
             raise RuntimeError("remote image unavailable") from None

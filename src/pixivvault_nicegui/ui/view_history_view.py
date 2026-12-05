@@ -374,6 +374,7 @@ class ViewHistoryView:
                 pin = services.acquire_library_images()
                 selection = RecommendationSelection(local_artwork, pin, owns_pin=True)
             elif source is not None:
+                resolved = None
                 cached = getattr(source, '_candidates', {}).get(wid)
                 if cached is not None:
                     candidate = source._record_for(cached)
@@ -381,9 +382,11 @@ class ViewHistoryView:
                     from ..viewer_metadata import viewer_borrow_enabled
                     candidate = None
                     if not viewer_borrow_enabled(services, wid):
-                        await source.resolve_history_candidate(wid, is_current=current)
+                        resolved = await source.resolve_history_candidate(wid, is_current=current)
                         if not current():
                             return
+                        if getattr(source, 'reader', None) is not reader:
+                            resolved = None
                         def resolve():return source._record_for(source._candidates[wid])
                         candidate = await source._wait(source._submit(resolve))
                 if not current():
@@ -397,9 +400,11 @@ class ViewHistoryView:
                                           author_id=row.get('author_id'), thumbnail_url=row.get('thumbnail_url'))
                         selection = RecommendationSelection(artwork, None)
                     else:
-                        artwork = candidate.as_artwork()
-                        pin = self.parent.services.acquire_ranking_images((candidate,))
-                        selection = RecommendationSelection(artwork, pin, owns_pin=True)
+                        display_record = resolved or candidate
+                        artwork = display_record.as_artwork()
+                        pin = self.parent.services.acquire_ranking_images((display_record,))
+                        selection = RecommendationSelection(artwork, pin, owns_pin=True,
+                            deferred_view_pages=bool(resolved and resolved.first_view_url and artwork.page_count > 1))
                         from ..viewer_metadata import viewer_borrow_enabled
                         needs = getattr(pin, 'needs_metadata', None)
                         if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):

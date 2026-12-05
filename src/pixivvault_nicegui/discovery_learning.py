@@ -590,13 +590,18 @@ class DiscoveryLearningService(LearningService):
             # second request from the summary button.
             if raw.get('description') is not None:
                 candidate['description']=self._description_for(raw)
-            self._record_for(candidate)
+            record = self._record_for(candidate)
             with db._transaction() as conn:
                 if not current():
                     return
                 conn.execute('INSERT INTO managed_discovery_candidate VALUES (?,?) ON CONFLICT(work_id) DO NOTHING',
                     (work_id,json.dumps(candidate,ensure_ascii=False,sort_keys=True)))
             self._accept_metadata(candidate)
+            if raw.get('first_view_url'):
+                # This response belongs to the immediate open. Keep the legacy
+                # candidate payload independent of a reader's display URL.
+                return replace(record, page_count=raw['page_count'], page_count_known=True,
+                               illustration_type=raw['illust_type'], first_view_url=raw['first_view_url'])
         return await self._wait(self._submit(resolve))
 
     async def settings_snapshot(self):

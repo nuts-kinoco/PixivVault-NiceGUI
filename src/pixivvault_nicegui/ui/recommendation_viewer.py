@@ -60,6 +60,41 @@ class RecommendationViewer(ViewerController):
         return (not self._stage2_failure and self.selection is not None and not self.selection.closed
                 and self._viewer_state.selected_id == work_id and self._work_ids == work_ids)
 
+    def _prefetch_next_view_page(self, *, before_decode=False):
+        super()._prefetch_next_view_page(before_decode=before_decode)
+        selection = self.selection
+        if (before_decode or selection is None or not selection.deferred_view_pages
+                or self._stage2_pin is not None or not self.viewer.client.has_socket_connection):
+            return
+        selection.deferred_view_pages = False
+        work_id = selection.artwork.work_id
+        pin = selection.images
+
+        def current():
+            return (self.selection is selection and not selection.closed and not pin.closed
+                    and self._viewer_active and self._viewer_state.viewer_open
+                    and not getattr(self.services, 'closing', False))
+
+        def check():
+            if not current():
+                raise RuntimeError('viewer selection changed')
+
+        def prepare():
+            from ..request_policy import request_scope
+            with request_scope(checkpoint=check, allow_retry=False):
+                check()
+                pin.prepare_view_pages(work_id)
+
+        async def warm():
+            try:
+                await asyncio.to_thread(prepare)
+            except Exception:
+                return  # Manual page navigation retains its normal retry path.
+            if current():
+                super(RecommendationViewer, self)._prefetch_next_view_page()
+
+        asyncio.create_task(warm())
+
     def _sync_work_navigation(self) -> None:
         art = self._viewer_state.selected_artwork
         if (self._work_ids and self._on_select_work is not None
