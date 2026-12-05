@@ -93,6 +93,7 @@ class DuplicateView:
                 ui.label('近似重複は作者ごとに比較し、各組に1枚以上残します。移動前に退避対象を確認でき、'
                          '退避と保存証拠を保持するため空き容量は増えません。').classes('pv-subtitle w-full')
             with ui.column().classes('pv-dedup-near w-full gap-1').props('data-testid=duplicate-near-panel') as self.near_panel:
+                self.near_panel.style(f'--pv-dedup-thumbnail-size:{THUMB_SIZES[self.thumb_size]}px')
                 with ui.column().classes('pv-dedup-list w-full gap-1'):
                     self.rows=ui.column().classes('w-full gap-2')
                     self.result_rows=ui.column().classes('w-full gap-1').props('data-testid=duplicate-item-results')
@@ -689,8 +690,11 @@ class DuplicateView:
                         heading_label = ui.label(group_heading).classes('pv-card-title')
                         heading_label.props['title'] = group_heading
                         ui.label('距離 '+ '/'.join(str(d) for _,_,d in group.edges)).classes('pv-subtitle')
-                    with ui.row().classes('pv-dedup-card-thumbnails gap-2'):
-                        for item in group.items[:5]:
+                    visible_items = group.items[:5]
+                    with ui.row().classes('pv-dedup-card-thumbnails gap-2').style(
+                        f'--pv-dedup-visible-tiles:{len(visible_items)}'
+                    ):
+                        for item in visible_items:
                             with ui.column().classes('pv-dedup-tile gap-0'):
                                 with ui.element('div').classes('relative max-w-full'):
                                     if item.thumb_b64:thumb=loading_image('data:image/jpeg;base64,'+item.thumb_b64).props('fit=contain')
@@ -726,6 +730,7 @@ class DuplicateView:
         if self.closed or not self.active or self.busy or size==self.thumb_size:return
         self.thumb_size=size
         pixels=THUMB_SIZES[size]
+        self.near_panel.style(f'--pv-dedup-thumbnail-size:{pixels}px')
         for thumb in self.thumbnails:thumb.style(f'width:{pixels}px;height:{pixels}px')
         update_size_buttons(self.size_buttons,size)
     def update_summary(self):

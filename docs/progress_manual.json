@@ -1,4 +1,31 @@
 {
+  "native_acceptance_f769d70": {
+    "tested_head": "f769d70d8899352f74c3ca0731d70e5adc62d3c0",
+    "scope": "訂正済みout28を起点にout33の原票を照合。新規確定は合格45・不合格6、再確認11、F-LI-01は未確認へ更新。REQUEST37の修正後は実画面未確認。",
+    "feature_acceptance": {
+      "total": 57,
+      "passed": 6,
+      "not_passed": 0,
+      "unverified": 50,
+      "out_of_scope": 1
+    },
+    "screen_acceptance": {
+      "total": 233,
+      "passed": 95,
+      "not_passed": 8,
+      "unverified": 130
+    },
+    "evidence": [
+      "goal-20261205/out33/SUMMARY.md",
+      "goal-20261205/out33/RESULT.md",
+      "goal-20261205/out33/LEDGER_DELTA.md",
+      "goal-20261205/out33/ledger-readback.json",
+      "docs/FEATURE_LEDGER_2026-11-17.md"
+    ],
+    "known_issues": {
+      "R5-01": "製品自身のセッション期限更新中に、正当な更新が整合異常として通知され得る。21点。REQUEST29の候補では未修正。"
+    }
+  },
   "native_acceptance_9d6da5e": {
     "tested_head": "9d6da5e7b823c751816477214b41343833baed1f",
     "scope": "out24とout26の新規確定は0行。out28の追記46行を原票照合し、43行を確定、3行を未確認へ訂正。修正候補の実画面再受入は未実施。",

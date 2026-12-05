@@ -35,7 +35,7 @@ def application(tmp_path_factory, request):
         port = listener.getsockname()[1]
     with p5.running_app('port', sys.executable, profile, port, secrets.token_urlsafe(24),
                         tone_mode=True, personal_fixture=True, server_script=Path(__file__).resolve(),
-                        extra_env={'PV_UIUX_STATE': 'long'}):
+                        extra_env={'PV_UIUX_STATE': 'long', 'PV_LAYOUT_FIXTURE': profile_scope}):
         with playwright.sync_playwright() as runner, runner.chromium.launch(
             headless=True,
             env=os.environ | {'LOCALAPPDATA': str(work / 'local'), 'APPDATA': str(work / 'roaming')},
@@ -271,6 +271,61 @@ def test_failed_selected_chip_contrast_without_body_dark_class(browser_page):
     assert audit.contrast(foreground, background) >= 4.5
 
 
+@pytest.mark.parametrize('application', ['compare-layout'], indirect=True, scope='module')
+@pytest.mark.parametrize('viewport', ((1280, 800), (1920, 1080)))
+def test_near_duplicate_five_medium_images_are_visible_in_one_row(browser_page, viewport):
+    page, expect, _ = browser_page
+    page.set_viewport_size(dict(zip(('width', 'height'), viewport)))
+    page.get_by_test_id('tab-dedup').click()
+    page.get_by_test_id('duplicate-scan').click()
+    expect(page.get_by_test_id('duplicate-status')).to_have_text(re.compile('枚を確認'))
+    page.get_by_test_id('duplicate-mode-near').click()
+    group = page.get_by_test_id('duplicate-near-group').first
+    thumbnails = group.get_by_test_id('duplicate-thumbnail')
+    expect(thumbnails).to_have_count(5)
+    assert '+5枚' in group.inner_text()
+    boxes = [thumb.bounding_box() for thumb in thumbnails.all()]
+    assert all(box and 143 <= box['width'] <= 145 for box in boxes), boxes
+    assert max(box['y'] for box in boxes) - min(box['y'] for box in boxes) <= 1, boxes
+    assert all(left['x'] + left['width'] <= right['x'] + 1
+               for left, right in zip(boxes, boxes[1:])), boxes
+    viewport_box = group.locator('xpath=..').bounding_box()
+    assert all(box['y'] + box['height'] <= min(viewport[1], viewport_box['y'] + viewport_box['height']) + 1
+               and box['x'] + box['width'] <= viewport[0] + 1 for box in boxes), boxes
+
+
+@pytest.mark.parametrize('application', ['compare-layout'], indirect=True, scope='module')
+@pytest.mark.parametrize('viewport', ((1280, 800), (1920, 1080)))
+@pytest.mark.parametrize(('job_id', 'message'), (
+    ('layout-stopped', '停止しました。保存結果を確認してください。'),
+    ('layout-interrupted', '途中データ・保存未完了'),
+    ('layout-export', '保存済み · ライブラリで確認できます'),
+    ('layout-ugoira', '代替形式で保存しました。'),
+    ('layout-error', '処理に失敗しました。状態を確認してから再試行してください。'),
+))
+def test_queue_result_text_fits_in_its_job_row(browser_page, viewport, job_id, message):
+    page, expect, _ = browser_page
+    page.set_viewport_size(dict(zip(('width', 'height'), viewport)))
+    row = page.locator(f'[data-testid=job-row][data-job-id={job_id}]')
+    result = row.get_by_test_id('job-save-result')
+    expect(result).to_be_visible()
+    expect(result).to_contain_text(message)
+    assert result.evaluate("""el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const row = el.closest('[data-testid=job-row]').getBoundingClientRect();
+        const progress = el.parentElement.querySelector('.pv-job-progress').getBoundingClientRect();
+        const lines = [...range.getClientRects()];
+        return lines.length > 0 && lines.every(line =>
+            line.top >= row.top && line.bottom <= row.bottom &&
+            line.left >= row.left && line.right <= row.right && line.bottom <= progress.top + 1
+        );
+    }""")
+    compact = page.locator('[data-testid=job-row][data-job-id=layout-plain]')
+    expect(compact.get_by_test_id('job-save-result')).to_be_hidden()
+    assert compact.bounding_box()['height'] == pytest.approx(36, abs=1)
+
+
 if __name__ == '__main__':
     from pixivvault_nicegui.job_service import JobService
     from pixivvault_nicegui.ui.duplicate_view import DuplicateView
@@ -296,9 +351,57 @@ if __name__ == '__main__':
               patch.object(type(view.source), 'recoverable_moves', return_value=records, create=True)):
             await open_trash(view)
 
+    serve_port = p5.serve_port
+
+    def with_layout_fixtures(port, nonce):
+        from base64 import b64encode
+        from pixivvault_nicegui.duplicate_inspection import DuplicateGroup, DuplicatePage, DuplicateScan
+        from pixivvault_nicegui.job_service import JobSnapshot
+
+        bitmap = BytesIO()
+        Image.new('RGB', (360, 360), '#785ca2').save(bitmap, format='JPEG')
+        b64 = b64encode(bitmap.getvalue()).decode()
+        images = tuple(DuplicatePage(str(20100 + index), 0, '2001', 'Matrix Aster', '', '', '',
+                                     360, 360, 1680, b64, filename=f'Matrix Aster {index:02}({20100 + index}).png')
+                       for index in range(1, 11))
+        # A connected ten-image group can report all 45 pairwise distances.
+        edges = tuple((left, right, (left + right) % 5)
+                      for left in range(10) for right in range(left + 1, 10))
+        group = DuplicateGroup('layout-group', '2001', 'Matrix Aster', images, edges)
+        scan = DuplicateScan('layout-scan', '', (group,), 10, (), ())
+
+        def configure(services):
+            services.duplicate_inspection.scan = lambda: scan
+            snapshots = (
+                JobSnapshot('layout-stopped', 'pixiv-illust', '38011', 'Stopped', state='stopped', total=1),
+                JobSnapshot('layout-interrupted', 'pixiv-illust', '38012', 'Interrupted',
+                            state='stopped', done=1, total=3, error_code='interrupted'),
+                JobSnapshot('layout-export', 'novel-export', '38013', 'Exported', state='done', done=1, total=1),
+                JobSnapshot('layout-ugoira', 'ugoira-save', '38014', 'Fallback', state='done', done=1, total=1),
+                JobSnapshot('layout-error', 'pixiv-illust', '38015', 'Error', state='error', total=1),
+                JobSnapshot('layout-plain', 'pixiv-illust', '38016', 'Ordinary completion', state='done', done=1, total=1),
+            )
+            services.jobs.snapshot = lambda: snapshots
+
+        from types import SimpleNamespace
+        from pixivvault_nicegui.ui.job_views import QueueView
+
+        refresh = QueueView.refresh
+        fallback = SimpleNamespace(
+            fallback_message=lambda job: '代替形式で保存しました。' if job.job_id == 'layout-ugoira' else '',
+        )
+
+        def refresh_with_fallback(view):
+            with patch.object(view.services, 'ugoira', fallback):
+                refresh(view)
+
+        with patch.object(QueueView, 'refresh', refresh_with_fallback):
+            serve_port(port, nonce, configure_services=configure)
+
     assert len(sys.argv) == 4 and sys.argv[1] == '--serve-port'
     assert os.environ.get('PV_UIUX_STATE') == 'long' and Path('fixture.json').is_file()
     with (patch.object(DuplicateView, 'open_trash', with_restore_candidates),
           patch.object(uiux_fixture.AuditFixture, 'queue_rows', queue_rows),
-          patch.object(JobService, 'control', delete_fixture_job)):
+          patch.object(JobService, 'control', delete_fixture_job),
+          patch.object(p5, 'serve_port', with_layout_fixtures if os.environ['PV_LAYOUT_FIXTURE'] == 'compare-layout' else serve_port)):
         uiux_fixture.serve_port(int(sys.argv[2]), sys.argv[3].split('=', 1)[1])
