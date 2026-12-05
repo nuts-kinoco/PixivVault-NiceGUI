@@ -279,12 +279,17 @@ def test_near_duplicate_five_medium_images_are_visible_in_one_row(browser_page, 
     page.get_by_test_id('tab-dedup').click()
     page.get_by_test_id('duplicate-scan').click()
     expect(page.get_by_test_id('duplicate-status')).to_have_text(re.compile('枚を確認'))
-    page.get_by_test_id('duplicate-mode-near').click()
-    group = page.get_by_test_id('duplicate-near-group').first
+    mode = page.get_by_test_id('duplicate-mode-near')
+    mode.click()
+    expect(mode).to_have_attribute('aria-pressed', 'true')
+    panel = page.get_by_test_id('duplicate-near-panel')
+    expect(panel).to_be_visible()
+    group = panel.get_by_test_id('duplicate-near-group').first
     thumbnails = group.get_by_test_id('duplicate-thumbnail')
     expect(thumbnails).to_have_count(5)
     assert '+5枚' in group.inner_text()
-    boxes = [thumb.bounding_box() for thumb in thumbnails.all()]
+    boxes = thumbnails.evaluate_all('nodes => nodes.map(node => node.getBoundingClientRect().toJSON())')
+    assert len(boxes) == 5
     assert all(box and 143 <= box['width'] <= 145 for box in boxes), boxes
     assert max(box['y'] for box in boxes) - min(box['y'] for box in boxes) <= 1, boxes
     assert all(left['x'] + left['width'] <= right['x'] + 1
