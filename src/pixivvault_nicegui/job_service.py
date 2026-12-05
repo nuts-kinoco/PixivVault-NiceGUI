@@ -296,22 +296,30 @@ class JobContext:
             while self._state() == "paused":
                 self._service._condition.wait()
 
+    def cancel_checkpoint(self) -> None:
+        """Reject stop/close at a local storage checkpoint without waiting for resume."""
+        self._state()
+
     def request_wait_checkpoint(self) -> None:
         if self._state() == "paused":
             raise JobRequestPaused()
 
-    def publish(self, callback):
+    def publish(self, callback, *, finish_local=False):
         """Fence an external durable CAS against pause/stop/close/stale attempts.
 
         The callback must be bounded local I/O and must not wait for a worker.
         Snapshot readers remain nonblocking while the control lock is held.
+        A journal callback inside a storage transaction finishes locally on pause;
+        the caller waits outside the storage lock before activating its output.
         """
         if not callable(callback):
             raise ValueError("invalid publication callback")
         with self._service._condition:
-            self.checkpoint()
+            if not finish_local:
+                self.checkpoint()
+            allowed = {"running", "paused"} if finish_local else {"running"}
             job = self._service._jobs.get(self._job_id)
-            if (job is None or job.attempt != self._attempt or job.state != "running"
+            if (job is None or job.attempt != self._attempt or job.state not in allowed
                     or self._service._closing or self._service._fatal):
                 raise JobCancelled("job no longer active")
             return callback()

@@ -148,7 +148,7 @@ async def test_large_run_start_and_active_tick(tmp_path, count):
         await view.reload()
         view.select_all_shown()
         started = time.perf_counter()
-        assert view.run()
+        assert await view.run()
         elapsed = time.perf_counter() - started
         view._events.put({'event': 'author_start', 'author_id': '1001', 'handle': view._displayed_handle})
         view._events.put({'event': 'work_progress', 'author_id': '1001', 'done': 0, 'queued': 2,

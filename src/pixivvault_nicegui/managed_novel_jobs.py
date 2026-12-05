@@ -162,12 +162,15 @@ class PinnedNovelSource:
             _require(type(work_id) is str and _ID.fullmatch(work_id) and
                      type(author_id) is str and _ID.fullmatch(author_id))
             _require(work_id not in self._authors or self._authors[work_id] == author_id)
+        from .job_service import JobCancelled, JobRequestPaused
         try:
             self._reader.require_identity()
             body = self._reader.get_novel_payload(work_id, author_id)
             parse_novel_detail(body, work_id=work_id, expected_author_id=author_id)
             self._reader.require_identity()
             return deepcopy(body)
+        except (JobCancelled, JobRequestPaused):
+            raise
         except Exception:
             raise ManagedNovelError() from None
 
@@ -568,7 +571,7 @@ class ManagedNovelJobs:
                         value = deepcopy(self._journal)
                         value["jobs"][job.job_id]["pending"] = proof
                         self._write(value)
-                context.publish(journal)
+                context.publish(journal, finish_local=True)
 
             options = {}
             if type(self._source) is PinnedNovelSource:

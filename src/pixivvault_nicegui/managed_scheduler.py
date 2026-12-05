@@ -40,6 +40,28 @@ class ScheduleError(RuntimeError):
     pass
 
 
+@contextmanager
+def reserve_scheduler_dispatch(services, *, shutdown=False):
+    """Keep one dispatch owner without holding a mutex over requests."""
+    lock = services._scheduler_dispatch_lock
+    while True:
+        with lock:
+            if not shutdown and services.closing:
+                raise ScheduleError('application closing')
+            active = getattr(services, '_scheduler_dispatch_active', None)
+            if active is None:
+                owner = Event()
+                services._scheduler_dispatch_active = owner
+                break
+        active.wait(timeout=0.10)
+    try:
+        yield
+    finally:
+        with lock:
+            services._scheduler_dispatch_active = None
+            owner.set()
+
+
 class ScheduleRestartRequired(ScheduleError):
     pass
 
@@ -1122,10 +1144,10 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                     if ledger is not None:
                         deferred_writer.defer_work(author_id=author_id, work=work, now=datetime.now(timezone.utc))
                     continue
-                # Serialize the final active-receipt/pending check, the detail
-                # GET and enqueue against both manual acceptance and the worker
-                # publication path. Otherwise a same-ID job can finish during
-                # the detail GET and leave this dispatch bound to a stale CAS.
+                record = reader.get_artwork_download_record(wid)
+                scope.verify_current(services)
+                # Recheck the active pointer and queue immediately before
+                # admission, after the network response has arrived.
                 with getattr(services, "_media_admission_lock", nullcontext()), services.managed_downloads.work_lock(wid):
                     _require_managed_network_allowed(services)
                     if sum(j.state in UNFINISHED for j in services.jobs.snapshot()) >= max_items:
@@ -1162,7 +1184,6 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                             raise ScheduleError('active managed receipt changed during scheduler dispatch')
                     # Reuse the same verified detail/DTO adapter as manual
                     # selection; masked metadata cannot become a job intent.
-                    record = reader.get_artwork_download_record(wid)
                     scope.verify_current(services)
                     if (record.author_id != author_id or record.kind != 'illustration'
                             or record.illustration_type not in (0, 1)
@@ -1278,37 +1299,37 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     if ledger is not None:
                         deferred_writer.defer_work(author_id=aid,work=c.deferred_work(),now=datetime.now(timezone.utc))
                     continue
-                with getattr(services, '_media_admission_lock', nullcontext()):
+                _require_managed_network_allowed(services)
+                if sum(j.state in UNFINISHED for j in services.jobs.snapshot())>=max_items:
+                    deferred+=1
+                    if ledger is not None:
+                        deferred_writer.defer_work(author_id=aid,work=c.deferred_work(),now=datetime.now(timezone.utc))
+                    continue
+                existing=ledger.dispatch_operation(slot,c.key) if ledger else None
+                operation=existing[0] if existing else uuid4().hex
+                if existing and existing[1]:
+                    # Previously accepted in this slot; reconcile will decide
+                    # saved/failed, never an automatic new operation/retry.
+                    deferred+=1
+                    if ledger is not None: deferred_writer.resolve_deferred(aid,c.key)
+                    continue
+                if ledger is not None:
+                    ledger.prepare_dispatch_item(slot=slot,work_id=c.key,author_id=aid,operation_id=operation, account_id=bound)
+                try:
                     _require_managed_network_allowed(services)
-                    if sum(j.state in UNFINISHED for j in services.jobs.snapshot())>=max_items:
-                        deferred+=1
-                        if ledger is not None:
-                            deferred_writer.defer_work(author_id=aid,work=c.deferred_work(),now=datetime.now(timezone.utc))
-                        continue
-                    existing=ledger.dispatch_operation(slot,c.key) if ledger else None
-                    operation=existing[0] if existing else uuid4().hex
-                    if existing and existing[1]:
-                        # Previously accepted in this slot; reconcile will decide
-                        # saved/failed, never an automatic new operation/retry.
-                        deferred+=1
-                        if ledger is not None: deferred_writer.resolve_deferred(aid,c.key)
-                        continue
+                    job, created, fingerprint = services.enqueue_author_media(
+                        c, operation, origin='follow', max_items=max_items)
+                    listing.scope.verify_current(services)
+                except Exception:
                     if ledger is not None:
-                        ledger.prepare_dispatch_item(slot=slot,work_id=c.key,author_id=aid,operation_id=operation, account_id=bound)
-                    try:
-                        _require_managed_network_allowed(services)
-                        job,created,fingerprint=services.enqueue_author_media(c,operation,origin='follow')
-                        listing.scope.verify_current(services)
-                    except Exception:
-                        if ledger is not None:
-                            ledger.fail_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
-                        raise
-                    accepted+=int(created); deferred+=int(not created)
-                    if ledger is not None:
-                        ledger.bind_dispatch_job(slot=slot,work_id=c.key,operation_id=operation,
-                                                 job_id=job.job_id,accepted_fingerprint=fingerprint, account_id=bound)
-                        deferred_writer.resolve_deferred(aid,c.key)
-                        ledger.update_dispatch_progress(slot,accepted=accepted,deferred=deferred, account_id=bound)
+                        ledger.fail_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
+                    raise
+                accepted+=int(created); deferred+=int(not created)
+                if ledger is not None:
+                    ledger.bind_dispatch_job(slot=slot,work_id=c.key,operation_id=operation,
+                                             job_id=job.job_id,accepted_fingerprint=fingerprint, account_id=bound)
+                    deferred_writer.resolve_deferred(aid,c.key)
+                    ledger.update_dispatch_progress(slot,accepted=accepted,deferred=deferred, account_id=bound)
         if ledger is not None:
             ledger.finish_dispatch(slot,status='queued' if accepted or deferred else 'empty',
                                    accepted=accepted,deferred=deferred, account_id=bound)

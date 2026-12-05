@@ -1,4 +1,5 @@
 """Contracts for isolated account-scoped author operations."""
+import asyncio
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from inspect import Parameter, getmembers, isroutine, signature
@@ -224,7 +225,7 @@ def test_unbound_scheduler_and_bookmark_only_exit_cannot_write_author_state(tmp_
 
 
 def author_view(svc, targets):
-    view = NS(mode="authors", targets=targets, services=svc, target_type="both",
+    view = NS(mode="authors", targets=targets, services=svc, target_type="both", closed=False,
               target_ids=lambda: [row["user_id"] for row in targets], _history_account=lambda: None,
               run_block_reason=lambda: "", notices=[], refresh_chip_status=lambda: None,
               render_controls=lambda: None, _render_band=lambda: None)
@@ -242,7 +243,7 @@ def test_manual_start_refuses_stale_follow_target_before_creating_run(tmp_path):
         view = author_view(svc, U.add_targets_bulk([], [row]))
         reader._verified_identity = B
         store.sync(reader)
-        assert UnifiedDownloadView.run(view) is False
+        assert asyncio.run(UnifiedDownloadView.run(view)) is False
         assert started == []
         assert view.notices and "再読込" in view.notices[-1]
 
@@ -316,7 +317,7 @@ def test_cross_path_mismatch_preserves_state(tmp_path, route, observation):
             if route == "manual":
                 rows = ApplicationServices.unified_download_authors(svc)
                 view = author_view(svc, U.add_targets_bulk([], [next(r for r in rows if r["user_id"] == X)]))
-                assert UnifiedDownloadView.run(view)
+                assert asyncio.run(UnifiedDownloadView.run(view))
                 assert engine.join(5)
             else:
                 with pytest.raises(ScheduleAccountError) as error:
@@ -357,7 +358,7 @@ def test_explicit_id_only_run_has_owner_and_no_follow_stamp(tmp_path):
                 svc.start_batch_run((X,), account_id=None)
             targets, _ = U.add_target([], {"user_id": X}, "id")
             view = author_view(svc, targets)
-            assert UnifiedDownloadView.run(view)
+            assert asyncio.run(UnifiedDownloadView.run(view))
             assert engine.join(5)
             run = batch.run(engine.run_id)
             assert run.account_id == A and run.state == "done"

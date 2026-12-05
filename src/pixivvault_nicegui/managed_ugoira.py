@@ -868,14 +868,19 @@ class ManagedUgoiraJobs:
             context.checkpoint()
             context.progress(0, 1)
             operation='verify_saved_ugoira'
-            result = self._verified_result(job, loaded, context.checkpoint)
+            # Frame reconciliation holds the OS owner lock while checking bytes.
+            # Only cancellation is polled there; pause waits at the boundaries.
+            cancel_check = context.cancel_checkpoint
+            result = self._verified_result(job, loaded, cancel_check)
+            context.checkpoint()
             if result is None:
                 raw, manifest, output, inspection = loaded
                 token = _candidate(job)
-                source = self._find_source(job, inspection, context.checkpoint)
+                source = self._find_source(job, inspection, cancel_check)
+                context.checkpoint()
                 if source is None:
                     operation='save_frame_generation'
-                    source = self.frames.save(raw, manifest, generation_token=token, checkpoint=context.checkpoint)
+                    source = self.frames.save(raw, manifest, generation_token=token, checkpoint=cancel_check)
                 context.checkpoint()
                 if output == 'gif':
                     operation='render_ugoira_gif'
@@ -893,11 +898,11 @@ class ManagedUgoiraJobs:
                         operation='render_ugoira_gif'
                         rendered = render_ugoira_gif(raw, manifest, checkpoint=context.checkpoint)
                         operation='save_gif_generation'
-                        reference = self._find_matching_gif(rendered, source, inspection, context.checkpoint)
+                        reference = self._find_matching_gif(rendered, source, inspection, cancel_check)
                         self._save_gif(job, source, rendered, context,
                                        fallback=error.failures or {'opencv': error.failure, 'imageio': 'not_attempted'},
                                        reference=reference)
-                result = self._verified_result(job, loaded, context.checkpoint)
+                result = self._verified_result(job, loaded, cancel_check)
                 if result is None:
                     raise ManagedUgoiraError()
             context.checkpoint()

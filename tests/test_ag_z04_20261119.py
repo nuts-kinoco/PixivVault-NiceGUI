@@ -288,9 +288,9 @@ def test_stop_after_response_before_adoption_blocks_cookie_save(tmp_path, monkey
     client._verified_identity = '777'
     coordinator.register(client)
     observe = coordinator.observe
-    def stop_first(*args):
+    def stop_first(*args, **kwargs):
         shared.gate.trip(429)
-        return observe(*args)
+        return observe(*args, **kwargs)
     monkeypatch.setattr(coordinator, 'observe', stop_first)
     try:
         with pytest.raises(ManagedNetworkStopped): fetch(client)

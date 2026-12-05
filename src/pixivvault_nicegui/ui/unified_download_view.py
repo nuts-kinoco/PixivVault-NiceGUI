@@ -22,7 +22,7 @@ from datetime import datetime
 from nicegui import ui
 
 from .view_lifetime import register_view_cleanup
-from ..account_scope import AccountMismatch
+from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
 from .management_dialog import focus_after_dialog, managed_dialog
@@ -960,7 +960,7 @@ class UnifiedDownloadView:
             self._mirror_to_legacy()
 
     # ------------------------------------------------------------------ actions (run)
-    def run(self):
+    async def run(self):
         if self.mode == "bookmark":
             if self.run_block_reason():
                 self.set_notice(self.run_block_reason())
@@ -974,6 +974,9 @@ class UnifiedDownloadView:
         ids = [uid for uid in self.target_ids() if _is_author_id(uid)]
         if not ids:
             return False
+        reader = getattr(self.services, 'live_client', None)
+        self.starting = True
+        self.render_controls()
         try:
             eligible_ids = set(ids)
             chosen = [target for target in self.targets if str(target["user_id"]) in eligible_ids]
@@ -983,8 +986,8 @@ class UnifiedDownloadView:
             account_id = next(iter(accounts), None)
             if account_id is None and any(target["origin"] != "id" for target in chosen):
                 raise AccountMismatch()
-            self._displayed_handle = self.services.start_batch_run(
-                tuple(ids), origin="id" if account_id is None else "manual",
+            handle = await asyncio.to_thread(
+                self.services.start_batch_run, tuple(ids), origin="id" if account_id is None else "manual",
                 target_type=self.target_type, account_id=account_id or self._history_account())
         except AccountMismatch:
             self.set_notice("同期先アカウントを確認できません。ダウンロード画面を再読込してください。")
@@ -993,6 +996,13 @@ class UnifiedDownloadView:
             self.set_notice("開始できませんでした。設定を確認してください。"
                             if not isinstance(exc, RuntimeError) else "いまダウンロードが走っています。終わってから実行してください。")
             return False
+        finally:
+            self.starting = False
+            if not self.closed:
+                self.render_controls()
+        if self.closed or getattr(self.services, 'live_client', None) is not reader:
+            return False
+        self._displayed_handle = handle
         self.run_target_ids = ids
         self.progress = U.RunProgress(ids)
         self.progress.state = "running"
@@ -1014,10 +1024,11 @@ class UnifiedDownloadView:
             self.set_notice(reason)
             return False
         chosen = [v for v, on in (("show", self.bm_show), ("hide", self.bm_hide)) if on]
+        reader = getattr(self.services, "live_client", None)
         self.starting = True
         self.render_controls()
         try:
-            self._displayed_handle = await self.services.start_bookmark_run(
+            handle = await self.services.start_bookmark_run(
                 tuple(chosen), origin="manual", target_type=self.target_type,
                 expected_account=self._run_view_account())
         except Exception as exc:
@@ -1028,6 +1039,9 @@ class UnifiedDownloadView:
             self.render_controls()
             return False
         self.starting = False
+        if self.closed or getattr(self.services, "live_client", None) is not reader:
+            return False
+        self._displayed_handle = handle
         ids = [VISIBILITY_ROWS[v] for v in chosen]
         self.run_target_ids = ids
         self.progress = U.RunProgress(ids)
@@ -1109,29 +1123,37 @@ class UnifiedDownloadView:
         self.unfollowed_view.show()
         return True
 
-    def toggle_pause(self):
-        return self._control_run(pause=True)
+    async def toggle_pause(self):
+        return await self._control_run(pause=True)
 
-    def stop(self):
-        return self._control_run(pause=False)
+    async def stop(self):
+        return await self._control_run(pause=False)
 
-    def _control_run(self, *, pause):
+    async def _control_run(self, *, pause):
         engine = self.engine
         handle = self._displayed_handle
-        if engine is None or handle is None or handle.account_id != self._run_view_account():
+        account = self._run_view_account()
+        if engine is None or handle is None or (account is not None and handle.account_id != account):
             return False
-        status = engine.status(handle)
-        if status is None:
-            return False
-        try:
+        reader = getattr(self.services, "live_client", None)
+
+        def control():
+            if account is None:
+                AccountScope(handle.account_id, reader).verify_current(self.services)
+            status = engine.status(handle)
+            if status is None:
+                return False
             if pause:
-                changed = engine.resume(handle) if status[0] == "paused" else engine.pause(handle)
-            else:
-                changed = engine.stop(handle)
+                return engine.resume(handle) if status[0] == "paused" else engine.pause(handle)
+            return engine.stop(handle)
+
+        try:
+            changed = await asyncio.to_thread(control)
         except AccountMismatch:
             return False
-        self.sync_engine()
-        self.render_controls()
+        if not self.closed:
+            self.sync_engine()
+            self.render_controls()
         return changed
 
     def _history_account(self):
@@ -1142,7 +1164,7 @@ class UnifiedDownloadView:
 
     def _verified_bookmark_account(self):
         reader = getattr(self.services, "live_client", None)
-        return getattr(reader, "_verified_identity", None)
+        return observed_account(reader)
 
     def _run_view_account(self):
         observed = self._verified_bookmark_account()
@@ -1156,6 +1178,7 @@ class UnifiedDownloadView:
         if (not callable(resume) or self.running or self.starting or offered is None
                 or offered.account_id != self._run_view_account()):
             return False
+        reader = getattr(self.services, "live_client", None)
         self.starting = True
         self.render_controls()
         try:
@@ -1169,7 +1192,8 @@ class UnifiedDownloadView:
         finally:
             self.starting = False
             self.render_controls()
-        if self.closed or handle.account_id != self._run_view_account():
+        if (self.closed or getattr(self.services, "live_client", None) is not reader
+                or handle.account_id != self._run_view_account()):
             return False
         self._adopt_active_run(handle)
         self.refresh_chip_status()  # a resumed run has a new target set and progress
@@ -1180,22 +1204,31 @@ class UnifiedDownloadView:
         self.sync_engine()
         return True
 
-    def discard_interrupted(self):
+    async def discard_interrupted(self):
         discard = getattr(self.services, "discard_batch_run", None)
         offered = self.resumable
-        if (offered is None or not callable(discard)
+        if (self.starting or offered is None or not callable(discard)
                 or offered.account_id != self._run_view_account()):
             return False
+        self.starting = True
+        self.render_controls()
         try:
-            discard(offered.handle)
+            await asyncio.to_thread(discard, offered.handle)
         except AccountMismatch:
             self.set_notice("表示した実行とアカウントを確認できません。ダウンロード画面を再読込してください。")
             return False
         except Exception:
             self.set_notice("破棄できませんでした。")
             return False
-        self.resumable = None
-        self._render_band()
+        finally:
+            self.starting = False
+            if not self.closed:
+                self.render_controls()
+        if self.closed:
+            return False
+        if self.resumable is offered:
+            self.resumable = None
+            self._render_band()
         return True
 
     # ------------------------------------------------------------------ engine → screen

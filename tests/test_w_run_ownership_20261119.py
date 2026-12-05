@@ -47,7 +47,7 @@ async def test_b_cannot_control_active_a_author_run(tmp_path, action):
             await a_view.reload()
         a_view.toggle_pick(X)
         assert a_view.target_ids() == [X]
-        assert a_view.run()
+        assert await a_view.run()
         assert await asyncio.to_thread(started.wait, 5)
         owner_run = svc.batch_runs.run_id
         before = ledger.run(owner_run)
@@ -65,7 +65,7 @@ async def test_b_cannot_control_active_a_author_run(tmp_path, action):
         assert {row['account_id'] for row in b_view.authors} == {B}
         button = getattr(b_view, f'{action}_button')
         enabled = button.visible and not button.props.get('disabled')
-        changed = b_view.toggle_pause() if action == 'pause' else b_view.stop()
+        changed = await (b_view.toggle_pause() if action == 'pause' else b_view.stop())
         after = ledger.run(owner_run)
         print(f'{action}: visible-and-enabled={enabled}; returned={changed}; '
               f'A run {before.state}@{before.revision} -> {after.state}@{after.revision}')
@@ -108,9 +108,9 @@ async def test_id_only_author_run_has_working_offered_action(tmp_path, action):
             await view.reload()
         view.query = '2001'
         assert view.pick_from_id()
-        assert view.run()
+        assert await view.run()
         assert await asyncio.to_thread(blocked.wait, 5)
-        assert view.stop()
+        assert await view.stop()
         clear.set()
         assert await asyncio.to_thread(svc.batch_runs.join, 5)
         run_id = svc.batch_runs.run_id
@@ -120,7 +120,7 @@ async def test_id_only_author_run_has_working_offered_action(tmp_path, action):
         view.refresh_resumable()
         assert view.resumable.run_id == run_id
         assert getattr(view, f'{action}_button').visible
-        result = await view.resume_interrupted() if action == 'resume' else view.discard_interrupted()
+        result = await view.resume_interrupted() if action == 'resume' else await view.discard_interrupted()
         if result:
             assert await asyncio.to_thread(svc.batch_runs.join, 5)
         print(f'ID-only {action}: account={run.account_id}; result={result}; '
@@ -245,10 +245,10 @@ async def test_a_owns_resume_and_discard(tmp_path, action):
             view = UnifiedDownloadView(a)
             await view.reload()
         view.toggle_pick(X)
-        assert view.target_ids() == [X] and view.run()
+        assert view.target_ids() == [X] and await view.run()
         assert await asyncio.to_thread(started.wait, 5)
         original = a.batch_runs.run_id
-        assert view.stop()
+        assert await view.stop()
         unblock.set()
         assert await asyncio.to_thread(a.batch_runs.join, 5)
         before = ledger.run(original)
@@ -272,7 +272,7 @@ async def test_a_owns_resume_and_discard(tmp_path, action):
               f'offer-is-A={offer is not None and offer.run_id == original}')
         assert offer is not None and offer.run_id == original
         if action == 'discard':
-            assert view.discard_button.visible and view.discard_interrupted()
+            assert view.discard_button.visible and await view.discard_interrupted()
             assert ledger.resumable_run(account_id=A) is None
         else:
             assert view.resume_button.visible and await view.resume_interrupted()

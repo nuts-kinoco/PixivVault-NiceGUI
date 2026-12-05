@@ -442,10 +442,12 @@ class SchedulerView:
             from ..job_service import UNFINISHED
             owner, revision = self._settings_owner, self.revision
 
+            from ..managed_scheduler import reserve_scheduler_dispatch
+
             def inspect():
                 # Never silently requeue an ambiguous accepted job; the
                 # existing JobService owns reconciliation and receipt checks.
-                with self.services._scheduler_dispatch_lock:
+                with reserve_scheduler_dispatch(self.services):
                     if any(job.state in UNFINISHED for job in self.services.jobs.snapshot()):
                         raise RuntimeError('unfinished managed jobs must be inspected first')
                     return self.services.managed_schedule_runner.acknowledge_interrupted(
@@ -704,7 +706,7 @@ class SchedulerView:
         self.run_button.set_enabled(False)
         self.save_button.set_enabled(False)
         try:
-            from ..managed_scheduler import submit_author_batch
+            from ..managed_scheduler import reserve_scheduler_dispatch, submit_author_batch
             ledger = self.services.managed_scheduler
             slot = f'manual-{uuid4().hex}'
             guarded = getattr(ledger, '_account_guard', False)
@@ -713,7 +715,7 @@ class SchedulerView:
                 self._verify_result(owner)
 
             def submit():
-                with self.services._scheduler_dispatch_lock:
+                with reserve_scheduler_dispatch(self.services):
                     if owner is not None:
                         editor = ledger.read_editor(owner=owner)
                         if not (editor.owns_history or editor.unbound):

@@ -10,6 +10,7 @@ import hashlib, json, os, re, stat
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
+from .job_service import JobCancelled
 from .managed_downloads import _read_bounded
 from .media_parity_policy import NovelDocument
 from .novel_export import render_novel_epub, render_novel_txt
@@ -246,7 +247,7 @@ class NovelExportStore:
                 _lock(fd)
                 acquired = True
                 yield
-        except NovelStorageError:
+        except (JobCancelled, NovelStorageError):
             raise
         except OSError:
             raise NovelStorageIOError() from None
@@ -364,7 +365,7 @@ class NovelExportStore:
                         f"outputs/{generation}/{_RECEIPT}",
                         hashlib.sha256(receipt).hexdigest(),
                     ) from None
-            except NovelStoragePublicationUncertain:
+            except (JobCancelled, NovelStoragePublicationUncertain):
                 raise
             except NovelStorageError:
                 raise

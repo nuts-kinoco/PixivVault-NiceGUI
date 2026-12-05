@@ -471,6 +471,8 @@ class _ReadResponse:
     body: bytes = field(repr=False)
     set_cookie: tuple[str, ...] = field(repr=False)
     sent_cookies: tuple = field(default=(), repr=False)
+    cookie_generation: object = field(default=None, repr=False)
+    auth_epoch: int | None = field(default=None, repr=False)
 
 
 def _read_response(opener, request: Request, timeout: float,
@@ -683,6 +685,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             if isinstance(error, ManagedNetworkGateStorageError):
                 _attach_gate_cleanup(rejected, error)
             raise rejected from None
+        from .job_service import JobCancelled, JobRequestPaused
+        if isinstance(error, (JobCancelled, JobRequestPaused)):
+            raise error
         if isinstance(error, _PeerRateStopped):
             raise error
         if isinstance(error, ManagedNetworkGateStorageError) and error.authority is not None:
@@ -847,6 +852,8 @@ class LivePixivReadClient:
         # download and explicit detail requests on different worker threads.
         # Protect the entire identity transition, not just individual fields.
         self._identity_lock = RLock()
+        self._auth_epoch = 0
+        self._identity_owner = None
         self._closed = False
         self._expiry_coordinator = None
         self._expiry_cancel_lock = RLock()
@@ -861,14 +868,15 @@ class LivePixivReadClient:
     def close(self) -> None:
         # Revoke only this client's default I/O; injected transports are borrowed.
         # The request worker remains responsible for draining its owned aliases.
-        with (getattr(self, '_expiry_cancel_lock', None) or nullcontext()):
+        with self._identity_lock:
             self._closed = True
+            self._invalidate_identity_locked()
+        with (getattr(self, '_expiry_cancel_lock', None) or nullcontext()):
             if self._retry_policy is not None:
                 self._retry_policy.unregister_notice_reader(self)
             owned = getattr(self, "_owned_transport", None)
             if owned is not None:
                 owned.close()
-            self._verified_identity = None
             self._cookie_user_id = None
             self._cookies.clear()
 
@@ -954,29 +962,26 @@ class LivePixivReadClient:
             deadline = min(deadline, scoped_deadline)
         coordinator = getattr(self, '_expiry_coordinator', None)
         cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
-        with (coordinator.lock if coordinator is not None and cdn is None else nullcontext()):
-            def attempt():
-                if coordinator is not None:
-                    if cdn is None:
-                        coordinator.ensure_current(self)
-                    else:
-                        with coordinator.lock:
-                            coordinator.ensure_current(self)
-                options = ({'display_cdn': True, 'display_transport': cdn}
-                           if display_cdn and kind == 'image' else {})
-                return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
+        def attempt():
+            if coordinator is not None and kind in ('image', 'ugoira_zip'):
+                with coordinator.lock:
+                    coordinator.ensure_current(self)
+            options = ({'display_cdn': True, 'display_transport': cdn}
+                       if display_cdn and kind == 'image' else {})
+            return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
 
-            with request_scope(checkpoint=self._ensure_open):
-                policy = self._retry_policy
-                gates = getattr(self._transport, '_notice_gates', None)
-                if policy is None:
-                    with gate_request_route(gates):
-                        return execute_single_get(attempt, deadline=deadline)
-                return policy.execute(attempt, deadline=deadline, notice_gates=gates,
-                                      checks_selection=getattr(self._transport, '_checks_notice_selection', False))
+        with request_scope(checkpoint=self._ensure_open):
+            policy = self._retry_policy
+            gates = getattr(self._transport, '_notice_gates', None)
+            if policy is None:
+                with gate_request_route(gates):
+                    return execute_single_get(attempt, deadline=deadline)
+            return policy.execute(attempt, deadline=deadline, notice_gates=gates,
+                                  checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
     def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
+        from .job_service import JobCancelled, JobRequestPaused
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
             request_send_checkpoint, serial_get_wait,
@@ -1009,16 +1014,26 @@ class LivePixivReadClient:
             })
         request = Request(url, method="GET", headers=headers)
         sent_cookies = ()
+        generation = epoch = None
         if kind in ("image", "ugoira_zip"):
             request.remove_header("Accept")
             request.add_header("Accept", "image/avif,image/webp,image/*")
         else:
             # Construct a frozen snapshot of the Cookie header, rather than
             # allowing any Set-Cookie response to mutate authentication.
-            self._cookies.add_cookie_header(request)
-            if capture_cookies and getattr(self, '_expiry_coordinator', None) is not None:
-                sent_cookies = tuple((cookie.domain.lower(), cookie.path, cookie.name, cookie.value)
-                    for cookie in self._cookies._cookies_for_request(request))
+            coordinator = getattr(self, '_expiry_coordinator', None)
+            with (coordinator.lock if coordinator is not None else nullcontext()):
+                epoch = getattr(self, '_auth_epoch', 0)
+                if coordinator is not None:
+                    try:
+                        generation = coordinator.generation_token(self)
+                    except CookieSourceRejected:
+                        self._invalidate_identity(epoch)
+                        raise
+                self._cookies.add_cookie_header(request)
+                if capture_cookies and coordinator is not None:
+                    sent_cookies = tuple((cookie.domain.lower(), cookie.path, cookie.name, cookie.value)
+                        for cookie in self._cookies._cookies_for_request(request))
             cookie_header = request.get_header("Cookie") or ""
             if (len(cookie_header) > 16384
                     or any(ord(char) < 32 or ord(char) == 127 for char in cookie_header)):
@@ -1040,18 +1055,27 @@ class LivePixivReadClient:
         try:
             with serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext():
                 response = transport(request, timeout, limit, per_request_deadline)
+        except (JobCancelled, JobRequestPaused):
+            raise
         except _SerialGetNotSent as refusal:
             from .managed_network_stop_gate import _carry_gate_cleanup
             error = _carry_gate_cleanup(refusal, refusal.error)
             error._serial_get_unsent = True
             raise error from None
+        except HTTPStatusRejected as error:
+            if error.status_code in (401, 403) and epoch is not None:
+                self._invalidate_identity(epoch)
+            raise
         except PixivReadError:
             raise
         except HTTPError as error:
             status=error.code
             try:error.close()
             except Exception:pass
-            if type(status) is int and 100<=status<=599:raise HTTPStatusRejected(status) from None
+            if type(status) is int and 100 <= status <= 599:
+                if status in (401, 403) and epoch is not None:
+                    self._invalidate_identity(epoch)
+                raise HTTPStatusRejected(status) from None
             raise ResponseRejected() from None
         except Exception as error:
             if getattr(error, 'gate_cleanup_errors', ()):
@@ -1070,56 +1094,114 @@ class LivePixivReadClient:
             raise ResponseLimitExceeded()
         request_checkpoint()
         self._ensure_open()
+        if epoch is not None:
+            if coordinator is not None:
+                with coordinator.lock:
+                    try:
+                        coordinator.ensure_current(self)
+                    except CookieSourceRejected:
+                        self._invalidate_identity(epoch)
+                        raise
+            if epoch != getattr(self, '_auth_epoch', 0):
+                raise AuthenticationMissing()
         if capture_cookies and kind not in ('image', 'ugoira_zip'):
-            return _ReadResponse(response.body, response.set_cookie, sent_cookies)
+            return _ReadResponse(response.body, response.set_cookie, sent_cookies, generation, epoch)
         return response.body
 
     def _json(self, kind: str, url: str, *, deadline: float, _deferred=None) -> object:
+        response = self._get(kind, url, deadline=deadline, capture_cookies=True)
+        try:
+            packet = json.loads(
+                response.body, object_pairs_hook=_payload_unique_keys,
+                parse_constant=_payload_invalid_constant,
+            )
+        except (ValueError, UnicodeError):
+            raise InvalidPayload() from None
+        if type(packet) is not dict:
+            raise InvalidPayload()
+        if packet.get("error") is not False:
+            raise ApiRejected()
+        if "body" not in packet:
+            raise InvalidPayload()
+        if response.set_cookie:
+            if _deferred is not None:
+                _deferred.append((url, response))
+            else:
+                self._observe_expiry(url, response)
+        return packet["body"]
+
+    def _observe_expiry(self, url, response):
         coordinator = getattr(self, '_expiry_coordinator', None)
-        with (coordinator.lock if coordinator is not None else nullcontext()):
-            response = self._get(kind, url, deadline=deadline, capture_cookies=True)
-            try:
-                packet = json.loads(
-                    response.body, object_pairs_hook=_payload_unique_keys,
-                    parse_constant=_payload_invalid_constant,
-                )
-            except (ValueError, UnicodeError):
-                raise InvalidPayload() from None
-            if type(packet) is not dict:
-                raise InvalidPayload()
-            if packet.get("error") is not False:
-                raise ApiRejected()
-            if "body" not in packet:
-                raise InvalidPayload()
-            if coordinator is not None and response.set_cookie:
-                if self._verified_identity is not None:
-                    from .request_policy import request_checkpoint
-                    request_checkpoint()
-                    self._ensure_open()
-                    coordinator.observe(self, url, response.set_cookie, response.sent_cookies)
-                elif _deferred is not None:
-                    _deferred.append((url, response, coordinator.generation_token(self)))
-            return packet["body"]
+        if coordinator is None:
+            return
+        from .request_policy import request_checkpoint
+        request_checkpoint()
+        with coordinator.lock, self._identity_lock:
+            identity = self._verified_identity
+            if identity is not None and response.auth_epoch == getattr(self, '_auth_epoch', 0):
+                coordinator.observe(self, url, response.set_cookie, response.sent_cookies,
+                                    generation=response.cookie_generation, verified_identity=identity)
 
-    def verify_identity(self) -> str:
-        with self._identity_lock:
-            return self._verify_identity_locked()
-
-    def require_identity(self) -> str:
-        """Verify once per immutable cookie source, preserving thread safety."""
+    def _identity_snapshot(self):
         with self._identity_lock:
             self._ensure_open()
-            return (self._verified_identity if self._verified_identity is not None
-                    else self._verify_identity_locked())
+            return self._verified_identity, getattr(self, '_auth_epoch', 0)
 
-    def _verify_identity_locked(self, *, deadline=None) -> str:
-        self._ensure_open()
+    def _invalidate_identity_locked(self):
         self._verified_identity = None
-        deadline = (time.monotonic() + MAX_OPERATION_SECONDS if deadline is None else deadline)
+        self._auth_epoch = getattr(self, '_auth_epoch', 0) + 1
+
+    def _invalidate_identity(self, epoch):
+        with self._identity_lock:
+            if getattr(self, '_auth_epoch', 0) == epoch:
+                self._invalidate_identity_locked()
+
+    @contextmanager
+    def _verified_read(self):
+        identity, epoch = self._identity_snapshot()
+        if identity is None:
+            raise AuthenticationMissing()
+        yield identity, epoch
+        if (identity, epoch) != self._identity_snapshot():
+            raise AuthenticationMissing()
+
+    def verify_identity(self) -> str:
+        return self._verify_identity()
+
+    def require_identity(self) -> str:
+        """Use the committed proof, or establish the first proof for this reader."""
+        identity, _ = self._identity_snapshot()
+        return identity if identity is not None else self._verify_identity()
+
+    def _verify_identity(self, *, deadline=None) -> str:
+        from .job_service import JobCancelled, JobRequestPaused
+
+        identity, epoch = self._identity_snapshot()
+        try:
+            return self._probe_identity(identity, epoch, deadline=deadline)
+        except (JobCancelled, JobRequestPaused):
+            raise
+        except BaseException:
+            self._invalidate_identity(epoch)
+            raise
+
+    def _probe_identity(self, identity, epoch, *, deadline=None):
+        from .request_policy import request_checkpoint
+
+        deadline = time.monotonic() + MAX_OPERATION_SECONDS if deadline is None else deadline
         homepage = self._get("home", API_ORIGIN + "/", deadline=deadline)
         actual = _identity_from_home(homepage)
-        if self._cookie_user_id is not None and self._cookie_user_id != actual:
-            raise AuthenticationMissing()
+        # A different principal given by the server revokes the old proof
+        # before awaiting any further response.
+        with self._identity_lock:
+            self._ensure_open()
+            if getattr(self, '_auth_epoch', 0) != epoch:
+                raise AuthenticationMissing()
+            for expected in (identity, self._verified_identity, getattr(self, '_identity_owner', None),
+                             self._cookie_user_id):
+                if expected is not None and expected != actual:
+                    self._invalidate_identity_locked()
+                    raise AuthenticationMissing()
         pending_expiry = []
         body = self._json("identity", API_ORIGIN + "/ajax/user/extra", deadline=deadline,
                           _deferred=pending_expiry)
@@ -1140,24 +1222,21 @@ class LivePixivReadClient:
         response_id = next(iter(response_ids), None)
         if response_id is not None and response_id != actual:
             raise AuthenticationMissing()
+        request_checkpoint()
         coordinator = getattr(self, '_expiry_coordinator', None)
-        with (coordinator.lock if coordinator is not None else nullcontext()):
+        with (coordinator.lock if coordinator is not None else nullcontext()), self._identity_lock:
             self._ensure_open()
+            if (getattr(self, '_auth_epoch', 0) != epoch
+                    or self._verified_identity not in (None, actual)):
+                raise AuthenticationMissing()
             if coordinator is not None:
                 coordinator.ensure_current(self)
                 coordinator.bind_identity(actual)
-            self._verified_identity = actual
-            try:
-                if coordinator is not None and pending_expiry:
-                    url, response, generation = pending_expiry[0]
-                    if coordinator.generation_token(self) != generation:
-                        raise CookieSourceRejected()
-                    from .request_policy import request_checkpoint
-                    request_checkpoint()
-                    coordinator.observe(self, url, response.set_cookie, response.sent_cookies)
-            except Exception:
-                self._verified_identity = None
-                raise
+                if pending_expiry:
+                    url, response = pending_expiry[0]
+                    coordinator.observe(self, url, response.set_cookie, response.sent_cookies,
+                                        generation=response.cookie_generation, verified_identity=actual)
+            self._identity_owner = self._verified_identity = actual
         return actual
 
     def _assert_identity(self, my_user_id: str) -> str:
@@ -1165,12 +1244,9 @@ class LivePixivReadClient:
             requested = _identifier(my_user_id)
         except InvalidPayload:
             raise AuthenticationMissing() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                self.verify_identity()
-            if requested != self._verified_identity:
-                raise AuthenticationMissing()
+        actual = self.verify_identity()
+        if requested != actual:
+            raise AuthenticationMissing()
         return requested
 
     @contextmanager
@@ -1506,28 +1582,21 @@ class LivePixivReadClient:
             wid = _identifier(work_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                raise AuthenticationMissing()
-            expected_identity = self._verified_identity
-            deadline = time.monotonic() + MAX_OPERATION_SECONDS
-            try:
+        expected_identity, _ = self._identity_snapshot()
+        if expected_identity is None:
+            raise AuthenticationMissing()
+        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        try:
+            with self._verified_read():
                 body = self._json("artwork", f"{API_ORIGIN}/ajax/illust/{wid}", deadline=deadline)
-            except (HTTPStatusRejected, ApiRejected) as error:
-                if isinstance(error, HTTPStatusRejected) and error.status_code != 403:
-                    raise
-                # A private/deleted work and an expired login may share 403
-                # or an API rejection. Revalidate the SAME account once under
-                # the original deadline before classifying this one row.
-                # Auth/transport/429 failures in this verification propagate;
-                # they must stop a bulk operation, not multiply across rows.
-                actual = self._verify_identity_locked(deadline=deadline)
-                if actual != expected_identity:
-                    self._verified_identity = None
-                    raise AuthenticationMissing()
-                raise ArtworkUnavailable() from None
-            self._ensure_open()
+        except (HTTPStatusRejected, ApiRejected) as error:
+            if isinstance(error, HTTPStatusRejected) and error.status_code != 403:
+                raise
+            # Preserve rejection as a work-level outcome only if the same
+            # account can still be proved through the existing STOP gate.
+            if self._verify_identity(deadline=deadline) != expected_identity:
+                raise AuthenticationMissing()
+            raise ArtworkUnavailable() from None
         if type(body) is dict and body.get('isMasked') is True:
             raise ArtworkUnavailable()
         if type(body) is not dict or ("isMasked" in body and body["isMasked"] is not False):
@@ -1598,15 +1667,11 @@ class LivePixivReadClient:
             author_id = _identifier(expected_author_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                raise AuthenticationMissing()
+        with self._verified_read():
             from .request_policy import request_scope
             with request_scope(allow_retry=False):
                 body = self._json("artwork", f"{API_ORIGIN}/ajax/illust/{wid}",
                                   deadline=time.monotonic() + MAX_OPERATION_SECONDS)
-            self._ensure_open()
         if type(body) is not dict or body.get("isMasked") is True:
             raise InvalidPayload()
         try:
@@ -1626,19 +1691,14 @@ class LivePixivReadClient:
         url=API_ORIGIN+'/ranking.php?'+urlencode(params)
         _validate_destination(url,'ranking')
         self.require_identity()
-        coordinator = getattr(self, '_expiry_coordinator', None)
-        with (coordinator.lock if coordinator is not None else nullcontext()):
-            response=self._get('ranking',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS,capture_cookies=True)
-            try:packet=json.loads(response.body,object_pairs_hook=_payload_unique_keys,parse_constant=_payload_invalid_constant)
-            except (ValueError,UnicodeError):raise InvalidPayload() from None
-            if type(packet) is not dict or type(packet.get('contents')) is not list:raise InvalidPayload()
-            if packet.get('error'):raise ApiRejected()
-            if coordinator is not None and response.set_cookie and self._verified_identity is not None:
-                from .request_policy import request_checkpoint
-                request_checkpoint()
-                self._ensure_open()
-                coordinator.observe(self, url, response.set_cookie, response.sent_cookies)
-            return packet['contents']
+        response=self._get('ranking',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS,capture_cookies=True)
+        try:packet=json.loads(response.body,object_pairs_hook=_payload_unique_keys,parse_constant=_payload_invalid_constant)
+        except (ValueError,UnicodeError):raise InvalidPayload() from None
+        if type(packet) is not dict or type(packet.get('contents')) is not list:raise InvalidPayload()
+        if packet.get('error'):raise ApiRejected()
+        if response.set_cookie:
+            self._observe_expiry(url, response)
+        return packet['contents']
 
     def get_novel_ranking(self, *, mode='daily', page=1, date=None):
         """One explicit public GET from /ajax/ranking/novel, never ranking.php.
@@ -1849,13 +1909,9 @@ class LivePixivReadClient:
             wid = _identifier(work_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                raise AuthenticationMissing()
+        with self._verified_read():
             body = self._json("novel", f"{API_ORIGIN}/ajax/novel/{wid}",
                               deadline=time.monotonic() + MAX_OPERATION_SECONDS)
-            self._ensure_open()
         try:
             if type(body) is not dict:
                 raise InvalidPayload()
@@ -1877,13 +1933,9 @@ class LivePixivReadClient:
             author_id = _identifier(expected_author_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                raise AuthenticationMissing()
+        with self._verified_read():
             body = self._json("novel", f"{API_ORIGIN}/ajax/novel/{wid}",
                               deadline=time.monotonic() + MAX_OPERATION_SECONDS)
-            self._ensure_open()
         try:
             parse_novel_detail(body, work_id=wid, expected_author_id=author_id)
             return body
@@ -1907,10 +1959,7 @@ class LivePixivReadClient:
             uid = _identifier(author_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        with self._identity_lock:
-            self._ensure_open()
-            if self._verified_identity is None:
-                raise AuthenticationMissing()
+        with self._verified_read():
             query = urlencode([
                 ('work_category', 'illustManga'), ('is_first_page', '1'),
                 ('ids[]', wid),
@@ -1918,7 +1967,6 @@ class LivePixivReadClient:
             body = self._json('author_details',
                               f'{API_ORIGIN}/ajax/user/{uid}/profile/illusts?{query}',
                               deadline=time.monotonic() + MAX_OPERATION_SECONDS)
-            self._ensure_open()
         if (type(body) is not dict or type(body.get('works')) is not dict
                 or set(body['works']) != {wid}):
             raise InvalidPayload()

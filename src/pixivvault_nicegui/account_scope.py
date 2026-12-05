@@ -1,8 +1,7 @@
 """Fail closed when an account-scoped result belongs to another account."""
 
 
-from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 
@@ -18,9 +17,14 @@ def require_same_account(expected_owner, observed, *, error=None):
         raise AccountMismatch() if error is None else error
 
 
+def observed_account(reader):
+    """Observe the last committed principal without a network or lock wait."""
+    return None if getattr(reader, '_closed', False) else getattr(reader, '_verified_identity', None)
+
+
 def require_current_account(services, reader, account, *, error=None):
     """Recheck the reader that produced the result before adopting it."""
-    observed = getattr(reader, '_verified_identity', None)
+    observed = observed_account(reader)
     if reader is None or services.live_client is not reader or observed is None:
         raise AccountMismatch() if error is None else error
     require_same_account(account, observed, error=error)
@@ -30,23 +34,27 @@ def require_current_account(services, reader, account, *, error=None):
 class AccountScope:
     account_id: str
     reader: object | None = None
+    epoch: int = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if type(self.account_id) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', self.account_id) is None:
             raise AccountMismatch()
+        object.__setattr__(self, 'epoch', getattr(self.reader, '_auth_epoch', 0))
 
     def verify_observed(self) -> None:
-        require_same_account(self.account_id, getattr(self.reader, '_verified_identity', None))
+        if getattr(self.reader, '_auth_epoch', 0) != self.epoch:
+            raise AccountMismatch()
+        require_same_account(self.account_id, observed_account(self.reader))
+        if getattr(self.reader, '_auth_epoch', 0) != self.epoch:
+            raise AccountMismatch()
 
     def verify_current(self, services, *, error=None) -> str:
+        if getattr(self.reader, '_auth_epoch', 0) != self.epoch:
+            raise AccountMismatch() if error is None else error
         require_current_account(services, self.reader, self.account_id, error=error)
+        if getattr(self.reader, '_auth_epoch', 0) != self.epoch:
+            raise AccountMismatch() if error is None else error
         return self.account_id
-
-    def verify_after_refresh(self, services) -> str:
-        # Wait for a fresh observation without starting another read.
-        lock = getattr(self.reader, '_identity_lock', None)
-        with (lock if lock is not None else nullcontext()):
-            return self.verify_current(services)
 
 
 @dataclass(frozen=True, slots=True)

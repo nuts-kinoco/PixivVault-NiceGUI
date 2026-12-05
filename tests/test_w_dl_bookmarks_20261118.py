@@ -273,7 +273,7 @@ async def test_bookmark_progress_reads_as_the_original_count_of_works(tmp_path):
             await asyncio.sleep(0.01)
         view.tick()
         assert view.band_status.text.startswith('公開ブックマーク: ') and view.band_status.text.endswith(' / 3 件')
-        view.stop()
+        await view.stop()
         services.batch_runs.join(10)
     finally:
         finish(services, client)
@@ -318,7 +318,7 @@ async def test_record_boxes_follow_the_run(tmp_path):
         assert view.box_values['start'].text == '' and view.box_values['eta'].text == '算出中…'
         view.toggle_pick('41')
         view.toggle_pick('42')
-        assert view.run()
+        assert await view.run()
         assert services.batch_runs.join(10)
         view.tick()
         assert view.box_values['start'].text != ''
@@ -335,7 +335,7 @@ async def test_first_author_not_done_shows_work_counts_and_title_in_the_box(tmp_
         await view.reload()
         view.toggle_band()
         view.toggle_pick('41')
-        assert view.run()
+        assert await view.run()
         for _ in range(300):
             if services.port.enqueued:
                 break
@@ -344,7 +344,7 @@ async def test_first_author_not_done_shows_work_counts_and_title_in_the_box(tmp_
         view.progress.apply({'event': 'work_progress', 'author_id': '41', 'done': 0, 'queued': 4})
         view.render_band_boxes()
         assert view.box_values['now'].text == '作品 1/4: 桜の下'
-        view.stop()
+        await view.stop()
         services.batch_runs.join(10)
     finally:
         finish(services, client)

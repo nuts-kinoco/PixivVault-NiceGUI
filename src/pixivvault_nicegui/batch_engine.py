@@ -493,7 +493,18 @@ class BatchRunEngine:
         return handle, authors
 
     # -- the run -----------------------------------------------------------
+    def _request_checkpoint(self):
+        from .job_service import JobCancelled
+        if self._stop or self.port.closing:
+            raise JobCancelled('batch stopped')
+
     def _execute(self, handle, authors, preflight=None, on_finish=None, bookmarks=None):
+        from .request_policy import request_scope
+        with request_scope(checkpoint=self._request_checkpoint):
+            self._execute_run(handle, authors, preflight, on_finish, bookmarks)
+
+    def _execute_run(self, handle, authors, preflight, on_finish, bookmarks):
+        from .job_service import JobCancelled
         run_id = handle.run_id
         total = len(authors)
         outcome, code = 'done', ''
@@ -542,12 +553,12 @@ class BatchRunEngine:
                         self._pause_run(handle, closed.code)
                         self._emit(handle, 'run_paused', reason=closed.code, index=index, total=total,
                                    author_id=author_id)
-                    except (RunStopped, RunFailed, AccountMismatch):
+                    except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
                         raise
                     except Exception as error:
                         self._author_failed(handle, index, total, author_id, error)
                         break
-        except RunStopped:
+        except (RunStopped, JobCancelled):
             outcome = 'stopped'
             self._close_author(handle, 'stopped', '')
         except AccountMismatch as error:
@@ -782,6 +793,8 @@ class BatchRunEngine:
         The job ledger caps at 10,000 operations (job_service.MAX_OPERATION_IDS), so after
         `retire_every` finished jobs new work is held back until the port can free them.
         """
+        from .job_service import JobCancelled
+
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
         pending = list(queue)
@@ -814,7 +827,7 @@ class BatchRunEngine:
                         operation_id = self._dispatch.prepare(handle, candidate, operation_id)
                     try:
                         job_id, _created = self.port.enqueue(candidate, operation_id)
-                    except AccountMismatch:
+                    except (AccountMismatch, JobCancelled):
                         raise
                     except Exception as error:
                         if _gate_error(error):
@@ -876,7 +889,7 @@ class BatchRunEngine:
                                    title=getattr(finished[-1][1], 'title', '') or '')
                 if not progressed and (pending or inflight):
                     self._sleep(self.poll_seconds)
-        except (RunStopped, RunFailed, AccountMismatch):
+        except (RunStopped, JobCancelled, RunFailed, AccountMismatch):
             if inflight:
                 self.port.stop_jobs([ref for ref, _ in inflight.values()])
             raise

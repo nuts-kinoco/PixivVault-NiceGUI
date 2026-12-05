@@ -1,6 +1,6 @@
 """Exercise author admission during an in-flight identity proof."""
 
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 
 import pytest
@@ -11,7 +11,7 @@ from test_legacy_failed_retry_parity import isolated_service
 
 
 @pytest.mark.parametrize("valid", (True, False), ids=("same-account", "failed-verification"))
-def test_author_enqueue_waits_for_existing_reverification(tmp_path, monkeypatch, valid):
+def test_author_enqueue_uses_proof_and_rechecks_epoch_after_media_read(tmp_path, monkeypatch, valid):
     services, _, _, _ = isolated_service(tmp_path, [])
     reader = services.live_client
     inventory = (dict(id="202", user_id="91", type=1, page_count=1,
@@ -25,7 +25,8 @@ def test_author_enqueue_waits_for_existing_reverification(tmp_path, monkeypatch,
     release = Event()
     admission_entered = Event()
     get = reader._get
-    open_media = services.author_media._open
+    detail = reader.get_artwork_download_record
+    finish_admission = Event()
 
     def pause_at_home(kind, url, **kwargs):
         if kind == "home" and not release.is_set():
@@ -35,14 +36,16 @@ def test_author_enqueue_waits_for_existing_reverification(tmp_path, monkeypatch,
                 raise AuthenticationMissing()
         return get(kind, url, **kwargs)
 
-    def open_for_enqueue():
-        open_media()
+    def read_detail(*args, **kwargs):
+        result = detail(*args, **kwargs)
         admission_entered.set()
+        assert finish_admission.wait(5)
+        return result
 
     try:
         (candidate,) = services.author_media.preview_owned("91", "illust").rows
         monkeypatch.setattr(reader, "_get", pause_at_home)
-        monkeypatch.setattr(services.author_media, "_open", open_for_enqueue)
+        monkeypatch.setattr(reader, "get_artwork_download_record", read_detail)
         with ThreadPoolExecutor(max_workers=2) as workers:
             confirming = workers.submit(reader.verify_identity)
             pending = None
@@ -50,8 +53,12 @@ def test_author_enqueue_waits_for_existing_reverification(tmp_path, monkeypatch,
                 assert entered.wait(5)
                 pending = workers.submit(services.author_media.enqueue, candidate, "a" * 32)
                 assert admission_entered.wait(5)
-                with pytest.raises(FutureTimeout):
-                    pending.result(timeout=0.2)
+                # HTTP/reauthentication must not have acquired the media mutex.
+                assert services._media_admission_lock.acquire(blocking=False)
+                services._media_admission_lock.release()
+                if valid:
+                    finish_admission.set()
+                    pending.result(timeout=2)
             finally:
                 release.set()
             if valid:
@@ -61,8 +68,10 @@ def test_author_enqueue_waits_for_existing_reverification(tmp_path, monkeypatch,
             else:
                 with pytest.raises(AuthenticationMissing):
                     confirming.result(timeout=5)
+                finish_admission.set()
                 with pytest.raises(AccountMismatch):
                     pending.result(timeout=5)
                 assert not services.jobs.snapshot()
     finally:
+        finish_admission.set()
         services.close()

@@ -237,6 +237,7 @@ class ManagedPixivDownloads:
         self.closed = False
         self.legacy_quarantine = None
         self._writer = Lock()
+        self._writer_active = False
         self._page_writer = Lock()
         self._work_locks_guard = Lock()
         self._work_locks: dict[str, RLock] = {}
@@ -804,8 +805,12 @@ class ManagedPixivDownloads:
                 continue  # A changed/foreign folder cannot be safely removed.
 
     def _run_locked(self, job, context, *, intent=None) -> str:
-        if not self._writer.acquire(blocking=False):
-            raise ManagedDownloadError("managed writer already active")
+        # The reservation preserves one staging writer without holding a
+        # mutex while requests, pacing or cooperative pause wait.
+        with self._writer:
+            if self._writer_active:
+                raise ManagedDownloadError("managed writer already active")
+            self._writer_active = True
         try:
             if self.closed or job.kind != "pixiv-illust" or type(job.target_id) is not str or not _ID.fullmatch(job.target_id):
                 raise ManagedDownloadError("managed job rejected")
@@ -837,6 +842,7 @@ class ManagedPixivDownloads:
             # Read and validate the expected active generation atomically with
             # acceptance's final receipt check, but do not hold the lock over
             # network/image I/O: queued same-ID requests must still deduplicate.
+            reused = None
             with self.work_lock(record.remote_id):
                 start_state = self._generations.state_snapshot()
                 active_entry = start_state['entries'].get(record.remote_id)
@@ -855,10 +861,7 @@ class ManagedPixivDownloads:
                                 receipt['illustration_type'] != record.illustration_type or
                                 receipt['author_id'] != record.author_id):
                             raise ManagedDownloadError('saved artwork metadata changed')
-                        context.progress(record.page_count, record.page_count)
-                        context.checkpoint()
-                        self._cleanup_job_partials(job_id,record.remote_id)
-                        return relative
+                        reused = relative
                 if intent is not None:
                     actual_digest = previous[2] if previous is not None else None
                     current_date = active_entry['update_date'] if active_entry else None
@@ -869,16 +872,20 @@ class ManagedPixivDownloads:
                             and previous[1]['author_id'] == record.author_id
                             and previous[1]['page_count'] == record.page_count
                             and previous[1]['illustration_type'] == record.illustration_type):
-                        context.progress(record.page_count, record.page_count)
-                        context.checkpoint()
-                        self._cleanup_job_partials(job_id,record.remote_id)
-                        return previous[0]
-                    if (actual_digest != intent.expected_receipt_sha256
+                        reused = previous[0]
+                    if reused is None and (actual_digest != intent.expected_receipt_sha256
                             or (previous[0] if previous is not None else None) != intent.expected_relative_receipt
                             or intent.mode == 'new' and previous is not None
                             or intent.mode == 'updated' and previous is None):
                         raise ManagedDownloadError('author download generation changed')
-            self.client.verify_identity()
+            if reused is not None:
+                context.progress(record.page_count, record.page_count)
+                context.checkpoint()
+                self._cleanup_job_partials(job_id, record.remote_id)
+                return reused
+            account = self.client.verify_identity()
+            from .account_scope import AccountScope
+            download_scope = AccountScope(account, self.client) if hasattr(self.client, "_verified_identity") else None
             context.checkpoint()
             if intent is not None:
                 current = self.client.get_artwork_update_revision(record.remote_id, record.author_id)
@@ -964,28 +971,40 @@ class ManagedPixivDownloads:
                     raise ManagedDownloadError('author metadata changed during download')
                 context.checkpoint()
             from .managed_root_writer import writer_fence
-            with writer_fence(self.root), self.work_lock(record.remote_id):
-                if (self.legacy_quarantine is not None
-                        and self.legacy_quarantine.download_state(record)[1]!=legacy_token):
-                    raise ManagedDownloadError('legacy quarantine changed during download')
-                if self._generations.work_state_token(record.remote_id) != work_state_token:
-                    raise ManagedDownloadError('generation compare-and-swap rejected')
-                # Another process may have filled the store since the initial admission check.
-                self._generations.assert_room(record.remote_id, indexed=True)
-                self._generations.prepare_for_publication()
-                receipt['generation'] = self._generations.committed_generation()
-                _write(folder / "receipt.json", json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-                _fsync_dir(folder)
-                folder.rename(final)
-                _fsync_dir(destination)
-                relative = f"generations/{final.name}/receipt.json"
-                _, digest = self._receipt(relative)
+            from .job_service import JobRequestPaused
+            while True:
                 context.checkpoint()
-                self._generations.publish(record.remote_id, relative, digest,
-                    intent.update_date if intent is not None else '',
-                    intent.expected_receipt_sha256 if intent is not None else None,
-                    intent.expected_relative_receipt if intent is not None else None, fingerprint,
-                    expected_work_state_token=work_state_token)
+                try:
+                    with writer_fence(self.root), self.work_lock(record.remote_id):
+                        state_check = getattr(context, 'request_wait_checkpoint', None)
+                        if state_check is not None:
+                            state_check()
+                        if download_scope is not None:
+                            download_scope.verify_observed()
+                        if (self.legacy_quarantine is not None
+                                and self.legacy_quarantine.download_state(record)[1]!=legacy_token):
+                            raise ManagedDownloadError('legacy quarantine changed during download')
+                        if self._generations.work_state_token(record.remote_id) != work_state_token:
+                            raise ManagedDownloadError('generation compare-and-swap rejected')
+                        # Another process may have filled the store since the initial admission check.
+                        self._generations.assert_room(record.remote_id, indexed=True)
+                        self._generations.prepare_for_publication()
+                        receipt['generation'] = self._generations.committed_generation()
+                        _write(folder / "receipt.json", json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+                        _fsync_dir(folder)
+                        folder.rename(final)
+                        _fsync_dir(destination)
+                        relative = f"generations/{final.name}/receipt.json"
+                        _, digest = self._receipt(relative)
+                        self._generations.publish(record.remote_id, relative, digest,
+                            intent.update_date if intent is not None else '',
+                            intent.expected_receipt_sha256 if intent is not None else None,
+                            intent.expected_relative_receipt if intent is not None else None, fingerprint,
+                            expected_work_state_token=work_state_token)
+                    break
+                except JobRequestPaused:
+                    # The nonparking check runs before any publication write.
+                    continue
             self._cleanup_job_partials(job_id,record.remote_id)
             return relative
         except ManagedDownloadError:
@@ -997,4 +1016,5 @@ class ManagedPixivDownloads:
                     else job_failure_code(error))
             raise ManagedDownloadError("managed download failed", reason_code=code) from None
         finally:
-            self._writer.release()
+            with self._writer:
+                self._writer_active = False

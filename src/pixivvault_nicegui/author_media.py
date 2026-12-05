@@ -357,12 +357,12 @@ class AuthorMediaService:
         scope.verify_current(s)
         return OwnedListing(scope, author_id, target_type, tuple(output))
 
-    def _refresh_candidate(self, candidate):
+    def _refresh_candidate(self, candidate, reader):
         """Revalidate one frozen item, never repeat a full author crawl per item."""
         s=self.services
         kind,wid,aid=candidate.kind,candidate.work_id,candidate.author_id
         if kind=='illustration':
-            revision=s.live_client.get_artwork_update_revision(wid,aid)
+            revision=reader.get_artwork_update_revision(wid,aid)
             if (revision['work_id']!=wid or revision['author_id']!=aid
                     or revision['illustration_type']!=candidate.work_type
                     or revision['page_count']!=candidate.page_count):
@@ -388,88 +388,107 @@ class AuthorMediaService:
         selection=replace(selection,intent=replace(selection.intent,expected_source_sha256=_hash(_canonical(body))))
         return replace(candidate,payload=selection,prior_token=prior,update_date=body.get('updateDate') or '')
 
-    def enqueue(self, candidate, operation_id, *, origin='follow'):
-        from .managed_download_requests import ManagedAuthorIntent, accepted_author_fingerprint
-        if type(candidate) is not AuthorMediaCandidate or not candidate.eligible or origin not in ('id','follow'):
+    def _existing_admission(self, candidate, operation_id, spec, jobs):
+        with self._db() as db:
+            row = db.execute('SELECT spec FROM admissions WHERE operation_id=?', (operation_id,)).fetchone()
+        if row is not None and row[0] != spec:
+            raise ValueError('author operation replay differs')
+        existing = next((job for job in jobs.snapshot() if operation_id in jobs.operation_ids(job.job_id)), None)
+        if existing is not None:
+            return existing, False, self._bind(candidate, operation_id, existing)
+        return None
+
+    def _check_admission_setting(self, candidate):
+        if candidate.author_setting_revision is None:
+            return
+        if (type(candidate.author_setting_revision) is not int
+                or candidate.author_setting_revision < 0
+                or candidate.author_setting_target not in (None, 'both', 'illust', 'novel')):
+            raise ValueError('invalid author setting fence')
+        current = self.author_target(candidate.author_id)
+        if (current.revision, current.target_type) != (candidate.author_setting_revision, candidate.author_setting_target):
+            raise AuthorTargetChanged('author settings changed; preview again')
+
+    def enqueue(self, candidate, operation_id, *, origin='follow', max_items=50):
+        from contextlib import nullcontext
+        from .request_policy import request_checkpoint
+        if type(candidate) is not AuthorMediaCandidate or not candidate.eligible or origin not in ('id', 'follow'):
             raise ValueError('unaccepted author media candidate')
         identifier(candidate.author_id)
-        if type(operation_id) is not str or re.fullmatch(r'[a-f0-9]{32}',operation_id) is None:
+        if type(operation_id) is not str or re.fullmatch(r'[a-f0-9]{32}', operation_id) is None:
             raise ValueError('invalid author operation')
-        spec = canonical(candidate.admission())
         s = self.services
-        reader = s.live_client if candidate.account_id is not None else None
+        reader = s.live_client
         scope = AccountScope(candidate.account_id, reader) if candidate.account_id is not None else None
+        spec = canonical(candidate.admission())
 
+        # Replays need no GET and stay valid after settings have changed.
         with self.lock:
             self._open()
             if scope is not None:
-                scope.verify_after_refresh(s)
-            with self._db() as db:
-                row = db.execute('SELECT spec,job_id,fingerprint FROM admissions WHERE operation_id=?',(operation_id,)).fetchone()
-            if row is not None and row[0] != spec:
-                raise ValueError('author operation replay differs')
+                scope.verify_current(s)
             jobs = self._owner_jobs(candidate.kind)
-            existing = next((j for j in jobs.snapshot() if operation_id in jobs.operation_ids(j.job_id)),None)
+            existing = self._existing_admission(candidate, operation_id, spec, jobs)
             if existing is not None:
-                if scope is not None:
-                    scope.verify_after_refresh(s)
-                fingerprint = self._bind(candidate,operation_id,existing)
-                return existing,False,fingerprint
-            # This check shares the same RLock as configure_author_target/zip,
-            # so no other client can change the author setting between the
-            # fence and the new admission. Existing operation replays above
-            # remain legal even when the author's settings have since changed.
-            if candidate.author_setting_revision is not None:
-                if (type(candidate.author_setting_revision) is not int
-                        or candidate.author_setting_revision < 0
-                        or candidate.author_setting_target not in (None,'both','illust','novel')):
-                    raise ValueError('invalid author setting fence')
-                current_setting = self.author_target(candidate.author_id)
-                if (current_setting.revision != candidate.author_setting_revision
-                        or current_setting.target_type != candidate.author_setting_target):
-                    raise AuthorTargetChanged('author settings changed; preview again')
-            if sum(j.state in UNFINISHED for j in self.services.jobs.snapshot()) >= 50:
+                return existing
+            self._check_admission_setting(candidate)
+            if sum(j.state in UNFINISHED for j in s.jobs.snapshot()) >= max_items:
                 raise RuntimeError('managed aggregate queue capacity reached')
-            # Source proof and predecessor are revalidated. Never silently
-            # rebase a frozen UI selection onto another client's generation.
-            match = self._refresh_candidate(candidate)
+
+        match = self._refresh_candidate(candidate, reader)
+        if match is None or not match.eligible or canonical(match.admission()) != spec:
+            raise ValueError('author selection revision changed')
+        record = None
+        if candidate.kind == 'illustration':
+            record = reader.get_artwork_download_record(candidate.work_id)
+            if (record.author_id != candidate.author_id or record.illustration_type != candidate.work_type
+                    or record.page_count != candidate.page_count or not record.page_count_known):
+                raise ValueError('author detail changed')
+        request_checkpoint()
+        with getattr(s, '_media_admission_lock', nullcontext()), self.lock:
+            self._open()
+            # Reject any proof revoked during the reads or the local admission.
+            if s.live_client is not reader:
+                raise AccountMismatch()
             if scope is not None:
-                scope.verify_after_refresh(s)
-            if match is None or not match.eligible or canonical(match.admission()) != spec:
-                raise ValueError('author selection revision changed')
-            with self._db() as db:
-                db.execute('INSERT OR IGNORE INTO admissions(operation_id,media_key,spec) VALUES(?,?,?)',
-                           (operation_id,candidate.key,spec))
-            before={j.job_id for j in jobs.snapshot()}
-            if scope is not None:
-                scope.verify_after_refresh(s)
-            if candidate.kind=='illustration':
-                owner=uuid4().hex
-                work=match.payload
-                with s.managed_downloads.work_lock(candidate.work_id):
-                    current=s.managed_downloads.verified_saved_receipt(candidate.work_id)
-                    if (current[2] if current else None)!=candidate.prior_token:
-                        raise ValueError('author receipt changed')
-                    record=(reader or s.live_client).get_artwork_download_record(candidate.work_id)
-                    if scope is not None:
-                        scope.verify_after_refresh(s)
-                    if (record.author_id!=candidate.author_id or record.illustration_type!=candidate.work_type
-                            or record.page_count!=candidate.page_count or not record.page_count_known):
-                        raise ValueError('author detail changed')
-                    try:
-                        (record,)=s.remember_managed_author_batch(owner,(record,))
-                        intent=ManagedAuthorIntent(record,origin,candidate.update_date,candidate.prior_token,
-                            'updated' if candidate.prior_token else 'new',work['expected_relative_receipt'])
-                        job,_=s.enqueue_managed_download(intent,operation_id,owner=owner,return_created=True)
-                    finally:
-                        s.release_managed_owner(owner)
-            elif candidate.kind=='novel':
-                # Source pin is checked by the worker as well; an update after
-                # this point cannot publish under the old admitted revision.
-                job=s.enqueue_novel_export(match.payload.intent,operation_id)
-            else:
-                job=s.ugoira.enqueue_selection(match.payload,operation_id)
-            return job,job.job_id not in before,self._bind(candidate,operation_id,job)
+                scope.verify_current(s)
+            existing = self._existing_admission(candidate, operation_id, spec, jobs)
+            if existing is not None:
+                return existing
+            self._check_admission_setting(candidate)
+            if sum(j.state in UNFINISHED for j in s.jobs.snapshot()) >= max_items:
+                raise RuntimeError('managed aggregate queue capacity reached')
+            return self._commit_admission(candidate, operation_id, spec, jobs, match, record, scope, origin)
+
+    def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin):
+        from .managed_download_requests import ManagedAuthorIntent
+        s = self.services
+        with self._db() as db:
+            db.execute('INSERT OR IGNORE INTO admissions(operation_id,media_key,spec) VALUES(?,?,?)',
+                       (operation_id, candidate.key, spec))
+        before = {job.job_id for job in jobs.snapshot()}
+        if scope is not None:
+            scope.verify_current(s)
+        if candidate.kind == 'illustration':
+            owner = uuid4().hex
+            with s.managed_downloads.work_lock(candidate.work_id):
+                current = s.managed_downloads.verified_saved_receipt(candidate.work_id)
+                if (current[2] if current else None) != candidate.prior_token:
+                    raise ValueError('author receipt changed')
+                if scope is not None:
+                    scope.verify_current(s)
+                try:
+                    (record,) = s.remember_managed_author_batch(owner, (record,))
+                    intent = ManagedAuthorIntent(record, origin, candidate.update_date, candidate.prior_token,
+                        'updated' if candidate.prior_token else 'new', match.payload['expected_relative_receipt'])
+                    job, _ = s.enqueue_managed_download(intent, operation_id, owner=owner, return_created=True)
+                finally:
+                    s.release_managed_owner(owner)
+        elif candidate.kind == 'novel':
+            job = s.enqueue_novel_export(match.payload.intent, operation_id)
+        else:
+            job = s.ugoira.enqueue_selection(match.payload, operation_id)
+        return job, job.job_id not in before, self._bind(candidate, operation_id, job)
 
     def forget_admissions(self, operation_ids):
         """Drop journal rows of retired static (illustration) operations; return how many.

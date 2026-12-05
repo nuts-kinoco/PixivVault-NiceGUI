@@ -87,7 +87,7 @@ async def test_other_account_cannot_change_author_run_history_after_restart(tmp_
         assert view.authors and {row["account_id"] for row in view.authors} == {B}
         shown = view.resumable is not None and view.resumable.run_id == a_run_id
         if shown and action == "discard" and view.discard_button.visible:
-            assert view.discard_interrupted() is False
+            assert (await view.discard_interrupted()) is False
             assert "再読込" in view.notice_text
         elif shown and action == "resume" and view.resume_button.visible:
             assert await view.resume_interrupted() is False
@@ -384,7 +384,7 @@ async def test_displayed_account_can_discard_its_run_with_no_remaining_follows(t
             view = UnifiedDownloadView(svc)
             await view.reload()
         assert view.authors == [] and view.resumable.run_id == run_id
-        assert view.discard_interrupted() is True
+        assert (await view.discard_interrupted()) is True
         assert batch.resumable_run(account_id=A) is None
         view.close()
     finally:

@@ -157,9 +157,13 @@ class CookieExpiryCoordinator:
                 stack.enter_context(transport.gate.request())
             yield
 
-    def observe(self, reader, url, values, sent_cookies):
+    def observe(self, reader, url, values, sent_cookies, *, generation=None, verified_identity=None):
         self.ensure_current(reader)
-        identity = reader._verified_identity
+        # ensure_current above rejects external changes. A different but
+        # current generation can only have been installed by this coordinator.
+        if generation is not None and generation != (self._snapshot, self._proof):
+            return
+        identity = verified_identity if verified_identity is not None else reader._verified_identity
         if identity is None or self._rows is None:
             return
         self.bind_identity(identity)
@@ -265,8 +269,6 @@ class CookieExpiryCoordinator:
                 return
             with self._commit_admission(reader):
                 with reader._expiry_cancel_lock:
-                    from .request_policy import request_checkpoint
-                    request_checkpoint()
                     reader._ensure_open()
                     self._check()
                     attempted = True
@@ -309,14 +311,14 @@ class CookieExpiryCoordinator:
             self._closed = True
             raise CookieSourceRejected() from None
         except Exception as error:
-            from .job_service import JobCancelled
+            from .job_service import JobCancelled, JobRequestPaused
             from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateBusy
             from .pixiv_read_client import ClientClosed
             if not attempted and store is not None and candidate is not None:
                 store.discard(candidate)
             if isinstance(error, ManagedNetworkGateBusy) and not attempted:
                 return
-            if isinstance(error, (ManagedNetworkStopped, JobCancelled, ClientClosed)):
+            if isinstance(error, (ManagedNetworkStopped, JobCancelled, JobRequestPaused, ClientClosed)):
                 raise
             self._closed = True
             raise CookieSourceRejected() from None
@@ -364,7 +366,8 @@ class CookieExpiryCoordinator:
                 self._closed, self._adopted, self._identity = False, True, identity
                 for reader, (jar, claim) in zip(readers, jars):
                     reader._cookies, reader._cookie_user_id = jar, claim
-                    reader._verified_identity = identity
+                    reader._invalidate_identity_locked()
+                    reader._identity_owner = reader._verified_identity = identity
                     reader._transport.cookie_path = snapshot.cookie_file
                     reader._transport.local_generation = local_revision // 2
                     reader._transport.shared_generation = shared_revision // 2

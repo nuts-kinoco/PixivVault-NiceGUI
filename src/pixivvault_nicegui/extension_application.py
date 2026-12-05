@@ -134,25 +134,22 @@ class ExtensionApplication:
         if type(reader) is not LivePixivReadClient:
             raise RuntimeError('extension media detection unavailable')
         context.checkpoint()
-        # Identity errors (including identity HTTP 404) are outside the artwork
-        # catch. Hold the reader's identity lock so the nested require_identity
-        # in get_discovery_work cannot become a different identity GET.
-        with reader._identity_lock:
-            account = reader.require_identity()
-            if services.closing or services.live_client is not reader:
-                raise RuntimeError('extension reader changed')
-            try:
-                reader.get_discovery_work(command.target_id)
-            except HTTPStatusRejected as error:
-                if error.status_code != 404:
-                    raise
-                media = 'novel'
-            else:
-                media = 'work'
-            reader._ensure_open()
-            if (reader._verified_identity != account or services.closing
-                    or services.live_client is not reader):
-                raise RuntimeError('extension reader changed')
+        from .account_scope import AccountScope
+        scope = AccountScope(reader.require_identity(), reader)
+        if services.closing:
+            raise RuntimeError('extension reader changed')
+        scope.verify_current(services)
+        try:
+            reader.get_discovery_work(command.target_id)
+        except HTTPStatusRejected as error:
+            if error.status_code != 404:
+                raise
+            media = 'novel'
+        else:
+            media = 'work'
+        scope.verify_current(services)
+        if services.closing:
+            raise RuntimeError('extension reader changed')
         context.checkpoint()
         return self._work_media(job.job_id,command.target_id,media) == 'novel'
 

@@ -372,7 +372,7 @@ async def test_run_is_blocked_with_zero_targets_and_says_why(tmp_path):
         assert view.run_button.props.get('disabled') is True
         assert view.run_wrap.props['title'] == NEED_TARGET == '左の一覧で作者を選ぶと押せます'
         assert view.run_button.props['aria-label'] == NEED_TARGET
-        assert not view.run() and services.batch_run_ledger.runs() == ()
+        assert not await view.run() and services.batch_run_ledger.runs() == ()
         assert view.pause_button.props.get('disabled') is True and view.stop_button.props.get('disabled') is True
         view.toggle_pick('1001')
         assert 'disabled' not in view.run_button.props and view.run_wrap.props['title'] == ''
@@ -397,7 +397,7 @@ async def test_without_an_engine_the_screen_still_renders_and_run_stays_off(tmp_
         view.toggle_pick('1001')
         assert view.run_button.props.get('disabled') is True
         assert 'ありません' not in view.run_wrap.props['title'] and '準備' in view.run_wrap.props['title']
-        assert not view.run()
+        assert not await view.run()
     finally:
         finish(services, client)
 
@@ -411,7 +411,7 @@ async def test_run_creates_a_ledger_run_chips_follow_it_and_last_downloaded_is_s
         assert all(a['last_downloaded'] is None for a in view.authors)
         view.toggle_pick('41')
         view.toggle_pick('42')
-        assert view.run()
+        assert await view.run()
         runs = services.batch_run_ledger.runs()
         assert len(runs) == 1 and runs[0].kind == 'authors' and runs[0].origin == 'manual'
         assert runs[0].target_type == 'both' and runs[0].authors_total == 2
@@ -438,7 +438,7 @@ async def test_pause_resume_and_stop_drive_the_engine(tmp_path):
     try:
         await view.reload()
         view.toggle_pick('41')
-        assert view.run()
+        assert await view.run()
         for _ in range(200):                             # the run lists, queues, then waits on the held jobs
             if services.port.enqueued:
                 break
@@ -448,12 +448,12 @@ async def test_pause_resume_and_stop_drive_the_engine(tmp_path):
         assert 'disabled' not in view.pause_button.props and 'disabled' not in view.stop_button.props
         assert view.mode_buttons['bookmark'].props.get('disabled') is True       # no switching mid-run
         assert not view.set_mode('bookmark')
-        view.toggle_pause()
+        await view.toggle_pause()
         assert services.batch_runs.state == 'paused' and view.pause_icon.props['name'] == 'play_arrow'
         assert view.band_status.text == U.PAUSE_TEXT['user']
-        view.toggle_pause()
+        await view.toggle_pause()
         assert services.batch_runs.state == 'running' and view.pause_icon.props['name'] == 'pause'
-        view.stop()
+        await view.stop()
         assert view.band_status.text == '停止しています（いまの作者が終わるまで待っています）…'
         assert services.batch_runs.join(10)
         view.tick()
@@ -461,7 +461,7 @@ async def test_pause_resume_and_stop_drive_the_engine(tmp_path):
         run = services.batch_run_ledger.runs()[0]
         assert run.state == 'stopped'
         assert view.resume_button.visible and view.discard_button.visible        # a stopped run can be continued
-        view.discard_interrupted()
+        await view.discard_interrupted()
         assert not view.resume_button.visible
         assert services.following_sync.snapshot(ACCOUNT).authors[0].last_downloaded is None   # a stop stamps nothing
     finally:
@@ -558,14 +558,14 @@ async def test_running_dims_unpicked_names_and_blocks_changes_until_the_run_ends
     try:
         await view.reload()
         view.toggle_pick('41')
-        assert view.run()
+        assert await view.run()
         assert 'pv-ud-running' in view.root.classes
         view.toggle_pick('42')                           # the list of this round is frozen while it runs
         view.select_all_shown()
         assert view.target_ids() == ['41']
         view.cycle_type()
         assert view.target_type == 'both'
-        view.stop()
+        await view.stop()
         assert services.batch_runs.join(10)
         view.tick()
         assert 'pv-ud-running' not in view.root.classes
@@ -601,7 +601,7 @@ async def test_a_closed_stop_gate_pauses_the_run_instead_of_failing_it(tmp_path)
         await view.reload()
         services.port.gate_closed = True
         view.toggle_pick('41')
-        assert view.run()
+        assert await view.run()
         for _ in range(300):
             view.tick()
             if view.run_state == 'paused':
@@ -612,7 +612,7 @@ async def test_a_closed_stop_gate_pauses_the_run_instead_of_failing_it(tmp_path)
         assert view.progress.failed_authors == set()
         assert services.following_sync.snapshot(ACCOUNT).authors[0].last_downloaded is None
         services.port.gate_closed = False                # recovered; 再開
-        view.toggle_pause()
+        await view.toggle_pause()
         assert services.batch_runs.join(10)
         view.tick()
         assert view.band_status.text == '完了しました。' and services.batch_run_ledger.runs()[0].state == 'done'
@@ -628,7 +628,7 @@ async def test_an_author_that_could_not_be_listed_is_shown_as_failed_not_done(tm
         services.port.failing = {'42'}
         view.toggle_pick('41')
         view.toggle_pick('42')
-        assert view.run()
+        assert await view.run()
         assert services.batch_runs.join(10)
         view.tick()
         status = {c.props['data-user-id']: c.props['data-status'] for c in by_testid(client)['unified-chip']}

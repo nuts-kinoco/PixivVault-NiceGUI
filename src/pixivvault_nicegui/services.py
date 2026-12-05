@@ -2147,11 +2147,10 @@ class ApplicationServices:
             ugoira_format=ugoira_format or ('frames' if ugoira == 'folder' else ugoira),
             new_only=new_only, expected_account=expected_account)
 
-    def enqueue_author_media(self, candidate, operation_id, *, origin='follow'):
+    def enqueue_author_media(self, candidate, operation_id, *, origin='follow', max_items=50):
         if self.closing or self.author_media is None:
             raise RuntimeError('all-media author download unavailable')
-        with self._media_admission_lock:
-            return self.author_media.enqueue(candidate, operation_id, origin=origin)
+        return self.author_media.enqueue(candidate, operation_id, origin=origin, max_items=max_items)
 
     def retire_settled_author_jobs(self, refs, *, settle_timeout=10.0):
         """Free the capped job/intent ledgers after a bulk author run (JobService caps at 10,000).
@@ -3595,7 +3594,7 @@ class ApplicationServices:
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
-                                     return_batch_input=False, _verified_scope=None):
+                                     return_batch_input=False, _verified_scope=None, _checkpoint=None):
         """Publish complete bookmark routes and their verified export account."""
         from .batch_engine import BookmarkRunInput
         if expected_account is not None and self.live_client is None:
@@ -3626,82 +3625,98 @@ class ApplicationServices:
                 if (not self.bookmark_auto_refresh_enabled() or
                         (self._cached_remote_bookmarks is not None and age is not None and age < 120)):
                     return self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
-            reader = self.live_client
-            exports = self.save_exports
-            account = None
-            mismatch = AccountMismatch() if expected_account is not None else None
+            library_before = self.library
+            bookmark_before = getattr(self, '_bookmark_snapshot_token', None)
+        reader = self.live_client
+        exports = self.save_exports
+        account = None
+        read_scope = None
+        mismatch = AccountMismatch() if expected_account is not None else None
 
-            def check_current_read():
-                if self.closing or self.live_client is not reader:
-                    raise RuntimeError('bookmark reader changed')
-                if reader is None:
-                    return
-                if getattr(reader, '_closed', False):
-                    raise RuntimeError('bookmark reader closed')
-                if exports is not self.save_exports:
-                    raise RuntimeError('bookmark export owner changed')
-                if account is not None:
-                    if type(account) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
-                        raise RuntimeError('bookmark account verification changed')
-                    require_current_account(self, reader, account, error=mismatch)
-                if exports is not None:
-                    # Real LivePixivReadClient always has this cache scalar.
-                    # Injected read clients may express the same verified
-                    # contract only through verify_identity's return value.
-                    if (type(account) is not str or
-                            re.fullmatch(r'[1-9][0-9]{0,19}', account) is None):
-                        raise RuntimeError('bookmark account verification changed')
-                    if exports.account is not None:
-                        require_same_account(exports.account, account)
+        def check_current_read():
+            if _checkpoint is not None:
+                _checkpoint()
+            if self.closing or self.live_client is not reader:
+                raise RuntimeError('bookmark reader changed')
+            if reader is None:
+                return
+            if getattr(reader, '_closed', False):
+                raise RuntimeError('bookmark reader closed')
+            if exports is not self.save_exports:
+                raise RuntimeError('bookmark export owner changed')
+            if account is not None:
+                if type(account) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
+                    raise RuntimeError('bookmark account verification changed')
+                read_scope.verify_current(self, error=mismatch)
+            if exports is not None:
+                # Real LivePixivReadClient always has this cache scalar.
+                # Injected read clients may express the same verified
+                # contract only through verify_identity's return value.
+                if (type(account) is not str or
+                        re.fullmatch(r'[1-9][0-9]{0,19}', account) is None):
+                    raise RuntimeError('bookmark account verification changed')
+                if exports.account is not None:
+                    require_same_account(exports.account, account)
 
-            if reader is not None:
-                from .bookmark_remote_adapter import fetch_all_bookmarks
+        if reader is not None:
+            from .bookmark_remote_adapter import fetch_all_bookmarks
 
-                verified_account = (self._bookmark_verified_identity if automatic
-                    and self._bookmark_verified_reader is reader
-                    and getattr(reader, '_verified_identity', None) == self._bookmark_verified_identity
-                    else None)
-                if _verified_scope is not None:
-                    require_same_account(expected_account, _verified_scope.verify_current(self))
-                    verified_account = _verified_scope.account_id
+            verified_account = (self._bookmark_verified_identity if automatic
+                and self._bookmark_verified_reader is reader
+                and getattr(reader, '_verified_identity', None) == self._bookmark_verified_identity
+                else None)
+            if _verified_scope is not None:
+                require_same_account(expected_account, _verified_scope.verify_current(self))
+                verified_account = _verified_scope.account_id
 
-                def read_all():
-                    if self.managed_network_stop is not None:
-                        self.managed_network_stop.require_allowed()
-                    identity = verified_account or reader.verify_identity()
-                    if expected_account is not None:
-                        require_same_account(expected_account, identity, error=mismatch)
-                    require_current_account(self, reader, identity, error=mismatch)
-                    from contextlib import nullcontext
-                    capture = getattr(reader, 'capture_bookmark_ids', None)
-                    with capture() if callable(capture) else nullcontext() as ids:
-                        result = fetch_all_bookmarks(reader, identity)
-                    if not result.ok:
-                        raise RuntimeError("bookmark routes incomplete")
-                    return result.records, identity, frozenset(ids) if ids is not None else None
+            def read_all():
+                from .request_policy import request_scope
+                with request_scope(checkpoint=_checkpoint):
+                    return read_bookmarks()
 
-                self._viewer_bookmark_sync = None
-                records, account, bookmark_ids = await asyncio.to_thread(read_all)
-                check_current_read()
-                remote = tuple(record.as_artwork() for record in records)
-                local = self._cached_local_bookmarks
-                if self.library_repository is not None:
-                    local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
-            else:
-                records, local = await asyncio.to_thread(self._read_legacy_source, 'bookmark_bundle')
-                remote = None if records is None else tuple(record.as_artwork() for record in records)
+            def read_bookmarks():
+                if self.managed_network_stop is not None:
+                    self.managed_network_stop.require_allowed()
+                identity = verified_account or reader.verify_identity()
+                if expected_account is not None:
+                    require_same_account(expected_account, identity, error=mismatch)
+                read_scope = _verified_scope or AccountScope(identity, reader)
+                read_scope.verify_current(self, error=mismatch)
+                from contextlib import nullcontext
+                capture = getattr(reader, 'capture_bookmark_ids', None)
+                with capture() if callable(capture) else nullcontext() as ids:
+                    result = fetch_all_bookmarks(reader, identity)
+                if not result.ok:
+                    raise RuntimeError("bookmark routes incomplete")
+                return result.records, read_scope, frozenset(ids) if ids is not None else None
+
+            self._viewer_bookmark_sync = None
+            records, read_scope, bookmark_ids = await asyncio.to_thread(read_all)
+            account = read_scope.account_id
             check_current_read()
-            if remote is None:
-                raise RuntimeError("bookmark cache unavailable")
+            remote = tuple(record.as_artwork() for record in records)
+            local = self._cached_local_bookmarks
+            if self.library_repository is not None:
+                local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
+        else:
+            records, local = await asyncio.to_thread(self._read_legacy_source, 'bookmark_bundle')
+            remote = None if records is None else tuple(record.as_artwork() for record in records)
+        check_current_read()
+        if remote is None:
+            raise RuntimeError("bookmark cache unavailable")
 
-            prepared = None
-            catalog = None
-            adopted = False
-            if self.managed_downloads is not None:
-                from .managed_download_catalog import build_managed_library
-                prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
-                catalog = prepared[1]
-            try:
+        prepared = None
+        catalog = None
+        adopted = False
+        if self.managed_downloads is not None:
+            from .managed_download_catalog import build_managed_library
+            prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
+            catalog = prepared[1]
+        try:
+            async with self._library_refresh_lock:
+                if (self.library is not library_before
+                        or getattr(self, '_bookmark_snapshot_token', None) is not bookmark_before):
+                    raise RuntimeError("bookmark publication changed during refresh")
                 check_current_read()
                 from contextlib import nullcontext
                 # The final guarded entry is the admission point for this
@@ -3750,14 +3765,13 @@ class ApplicationServices:
                         self.bookmark_cache_fetched_at = stamp
                         if bookmark_ids is not None:
                             self._viewer_bookmark_sync = (reader, account, stamp, bookmark_ids)
-            except BaseException:
-                if catalog is not None and not adopted:
-                    catalog.close()
-                raise
-            if return_batch_input:
-                scope = None if account is None else AccountScope(account, reader)
-                return BookmarkRunInput(scope, tuple(records or ()))
-            return (remote, local, account) if return_account else (remote, local)
+        except BaseException:
+            if catalog is not None and not adopted:
+                catalog.close()
+            raise
+        if return_batch_input:
+            return BookmarkRunInput(read_scope, tuple(records or ()))
+        return (remote, local, account) if return_account else (remote, local)
 
     def begin_vault_shutdown(self):
         begin=getattr(self.external_vault,'begin_shutdown',None)
@@ -3822,7 +3836,8 @@ class ApplicationServices:
                     try:
                         # Manual dispatch and the timer share this barrier. Do not
                         # close JobService/CAS/HTTP while either still uses them.
-                        with self._scheduler_dispatch_lock:
+                        from .managed_scheduler import reserve_scheduler_dispatch
+                        with reserve_scheduler_dispatch(self, shutdown=True):
                             # Metadata GET is bounded by the explicit Pixiv transport;
                             # never close its client/ledger while a request is active.
                             with self._metadata_run_lock:
@@ -4036,7 +4051,7 @@ class ApplicationServices:
             if self.managed_scheduler is None:
                 from .managed_scheduler import (
                     ManagedScheduler, ManagedScheduleRunner, ScheduleAccountError, ScheduleRestartRequired,
-                    legacy_schedule_preferences, submit_author_batch)
+                    legacy_schedule_preferences, reserve_scheduler_dispatch, submit_author_batch)
                 from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkStopped
                 settings = ApplicationServices._legacy_preference_values(
                     self, ('auto_check_interval_hours', 'check_on_startup'))
@@ -4060,7 +4075,11 @@ class ApplicationServices:
                     first_busy = None
                     try:
                         for attempt in range(2):
-                            with self._scheduler_dispatch_lock:
+                            if cancellation.is_set() or self.closing:
+                                if first_busy is not None:
+                                    raise first_busy
+                                return
+                            with reserve_scheduler_dispatch(self):
                                 if cancellation.is_set() or self.closing:
                                     if first_busy is not None:
                                         raise first_busy
@@ -4344,20 +4363,21 @@ class ApplicationServices:
 
     async def _confirm_bookmark_run_account(self):
         """Identify a reopened bookmark view when it has a durable resume offer."""
-        async with self._library_refresh_lock:
-            engine, reader = self.batch_runs, self.live_client
-            if (engine is None or reader is None or self.closing
-                    or getattr(reader, '_verified_identity', None) is not None):
-                return
-            if not await asyncio.to_thread(engine.ledger._has_verified_bookmark_resume):
-                return
+        engine, reader = self.batch_runs, self.live_client
+        if (engine is None or reader is None or self.closing
+                or getattr(reader, '_verified_identity', None) is not None):
+            return
+        if not await asyncio.to_thread(engine.ledger._has_verified_bookmark_resume):
+            return
 
-            def verify():
-                engine.port.require_allowed()
-                return reader.verify_identity()
+        def verify():
+            if self.closing or self.live_client is not reader:
+                raise AccountMismatch()
+            engine.port.require_allowed()
+            return reader.verify_identity()
 
-            account = await asyncio.to_thread(verify)
-            AccountScope(account, reader).verify_current(self)
+        account = await asyncio.to_thread(verify)
+        AccountScope(account, reader).verify_current(self)
 
     async def resume_batch_run(self, handle):
         """Verify the current reader before continuing the displayed execution."""
@@ -4370,7 +4390,7 @@ class ApplicationServices:
             raise AccountMismatch()
         require_same_account(run.account_id, handle.account_id)
         if run.kind != 'bookmarks':
-            return engine.start_unfinished(handle)
+            return await asyncio.to_thread(engine.start_unfinished, handle)
         if not engine.ledger.has_verified_bookmark_account(handle.run_id):
             from .batch_engine import RunNeedsConfirmation
             raise RunNeedsConfirmation('account_unknown')
@@ -4392,11 +4412,27 @@ class ApplicationServices:
         def refresh_bookmarks():
             from .batch_engine import RunNeedsConfirmation
             scope.verify_current(self, error=RunNeedsConfirmation())
-            refresh = self.refresh_bookmark_cache(expected_account=scope.account_id, return_batch_input=True,
-                                                  _verified_scope=scope)
-            return asyncio.run_coroutine_threadsafe(refresh, loop).result()
+            from concurrent.futures import TimeoutError
+            from .job_service import JobCancelled
 
-        return engine.start_unfinished(handle, bookmark_refresh=refresh_bookmarks)
+            refresh = self.refresh_bookmark_cache(expected_account=scope.account_id, return_batch_input=True,
+                                                  _verified_scope=scope, _checkpoint=engine._request_checkpoint)
+            future = asyncio.run_coroutine_threadsafe(refresh, loop)
+            # All publications on the loop call the same stop fence. Cancelling
+            # the Future ends the wait even if an already-sent GET is draining.
+            try:
+                while True:
+                    engine._request_checkpoint()
+                    try:
+                        return future.result(timeout=0.05)
+                    except TimeoutError:
+                        if future.done():
+                            raise
+            except JobCancelled:
+                future.cancel()
+                raise
+
+        return await asyncio.to_thread(engine.start_unfinished, handle, bookmark_refresh=refresh_bookmarks)
 
     def discard_batch_run(self, handle):
         engine = self.batch_runs
@@ -4418,7 +4454,7 @@ class ApplicationServices:
     def dispatch_author_check(self, ledger, slot, cancellation, *, wait=True, authors=None, displayed_owner=None):
         """One periodic / manual ☆ check: on the engine when provisioned, else the old queue handoff.
 
-        The caller holds `_scheduler_dispatch_lock`."""
+        The caller owns the scheduler dispatch reservation."""
         if authors is None:
             source = getattr(self, 'scheduler_favourite_authors', None)
             if source is None:
@@ -4497,8 +4533,9 @@ class ApplicationServices:
         engine = self.batch_runs
         if engine is None or self.closing:
             raise RuntimeError('author batch runs are not enabled')
-        return engine.start(tuple(visibilities), kind='bookmarks', origin=origin, target_type=target_type,
-                            account_id=account, verified_bookmark_account=True, bookmarks=bookmarks)
+        return await asyncio.to_thread(engine.start, tuple(visibilities), kind='bookmarks', origin=origin,
+                                       target_type=target_type, account_id=account,
+                                       verified_bookmark_account=True, bookmarks=bookmarks)
 
     def bookmark_layout(self):
         """The bookmark projection layout and optional per-work folders."""
