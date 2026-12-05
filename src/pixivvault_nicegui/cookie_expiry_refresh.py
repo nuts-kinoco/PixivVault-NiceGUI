@@ -327,6 +327,10 @@ class CookieExpiryCoordinator:
         self.ensure_current(reader)
         return self._snapshot, self._proof
 
+    def matches_generation(self, token):
+        """Compare the published selection without acquiring the commit lock."""
+        return not self._closed and token == (self._snapshot, self._proof)
+
     @contextmanager
     def prepare_verified_recovery(self, snapshot, identity, local_revision, shared_revision):
         """Prepare idle readers under their locks and defer installation until commit."""

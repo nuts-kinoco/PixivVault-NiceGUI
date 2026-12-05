@@ -92,6 +92,10 @@ class CookieSourceRejected(PixivReadError):
     message = "Cookie source rejected"
 
 
+class _ReadCookieAdvanced(PixivReadError):
+    """A prepared GET became stale before the first wire send."""
+
+
 class DestinationRejected(PixivReadError):
     message = "Destination rejected"
 
@@ -868,17 +872,20 @@ class LivePixivReadClient:
     def close(self) -> None:
         # Revoke only this client's default I/O; injected transports are borrowed.
         # The request worker remains responsible for draining its owned aliases.
-        with self._identity_lock:
-            self._closed = True
-            self._invalidate_identity_locked()
+        # An admitted POST has the final response check inside this fence.
+        # Release it before taking the identity lock: expiry adoption may own
+        # the identity lock while waiting for the same local write fence.
         with (getattr(self, '_expiry_cancel_lock', None) or nullcontext()):
-            if self._retry_policy is not None:
-                self._retry_policy.unregister_notice_reader(self)
-            owned = getattr(self, "_owned_transport", None)
-            if owned is not None:
-                owned.close()
-            self._cookie_user_id = None
-            self._cookies.clear()
+            self._closed = True
+        with self._identity_lock:
+            self._invalidate_identity_locked()
+        if self._retry_policy is not None:
+            self._retry_policy.unregister_notice_reader(self)
+        owned = getattr(self, "_owned_transport", None)
+        if owned is not None:
+            owned.close()
+        self._cookie_user_id = None
+        self._cookies.clear()
 
     @property
     def shutdown_unverified(self) -> bool:
@@ -948,10 +955,13 @@ class LivePixivReadClient:
             try:
                 return LivePixivReadClient._get_with_policy(
                     self, kind, url, deadline=deadline, capture_cookies=capture_cookies, display_cdn=display_cdn)
-            except JobRequestPaused as error:
-                if getattr(error, 'gate_cleanup_errors', ()):
+            except (JobRequestPaused, _ReadCookieAdvanced) as error:
+                if (getattr(error, 'gate_cleanup_errors', ())
+                        or getattr(error, 'cleanup_failed', False)
+                        or getattr(error, 'stop_status_unverified', False)):
                     raise
-                # Wait only after admission and its GET intent were released.
+                # Discard an unsent request and wait only after releasing the
+                # durable GET intent. Each preparation keeps the same deadline.
                 request_checkpoint()
 
     def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
@@ -963,9 +973,15 @@ class LivePixivReadClient:
         coordinator = getattr(self, '_expiry_coordinator', None)
         cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
         def attempt():
-            if coordinator is not None and kind in ('image', 'ugoira_zip'):
+            if coordinator is not None:
                 with coordinator.lock:
-                    coordinator.ensure_current(self)
+                    epoch = getattr(self, '_auth_epoch', 0)
+                    try:
+                        coordinator.ensure_current(self)
+                    except CookieSourceRejected:
+                        if kind not in ('image', 'ugoira_zip'):
+                            self._invalidate_identity(epoch)
+                        raise
             options = ({'display_cdn': True, 'display_transport': cdn}
                        if display_cdn and kind == 'image' else {})
             return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
@@ -985,7 +1001,7 @@ class LivePixivReadClient:
         from .managed_network_stop_gate import ManagedNetworkStopped, _carry_gate_cleanup
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
-            request_send_checkpoint, serial_get_wait,
+            request_scope, request_send_checkpoint, serial_get_wait,
         )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
@@ -1015,7 +1031,7 @@ class LivePixivReadClient:
             })
         request = Request(url, method="GET", headers=headers)
         sent_cookies = ()
-        generation = epoch = None
+        coordinator = jar = generation = epoch = None
         if kind in ("image", "ugoira_zip"):
             request.remove_header("Accept")
             request.add_header("Accept", "image/avif,image/webp,image/*")
@@ -1031,10 +1047,11 @@ class LivePixivReadClient:
                     except CookieSourceRejected:
                         self._invalidate_identity(epoch)
                         raise
-                self._cookies.add_cookie_header(request)
+                jar = self._cookies
+                jar.add_cookie_header(request)
                 if capture_cookies and coordinator is not None:
                     sent_cookies = tuple((cookie.domain.lower(), cookie.path, cookie.name, cookie.value)
-                        for cookie in self._cookies._cookies_for_request(request))
+                        for cookie in jar._cookies_for_request(request))
             cookie_header = request.get_header("Cookie") or ""
             if (len(cookie_header) > 16384
                     or any(ord(char) < 32 or ord(char) == 127 for char in cookie_header)):
@@ -1052,9 +1069,21 @@ class LivePixivReadClient:
         from .ugoira_archive import MAX_ARCHIVE_BYTES
         limit = (MAX_ARCHIVE_BYTES if kind == "ugoira_zip" else IMAGE_LIMIT if kind == "image" else
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
-        request_send_checkpoint()
+        def verify_frozen_cookie():
+            # This also runs under transport admission. Taking the coordinator
+            # lock here would invert the order used by Cookie adoption.
+            if self._closed:
+                raise ClientClosed()
+            if epoch != getattr(self, '_auth_epoch', 0):
+                raise AuthenticationMissing()
+            if jar is not self._cookies or (coordinator is not None and
+                    not coordinator.matches_generation(generation)):
+                raise _ReadCookieAdvanced()
+
+        fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
         try:
-            with serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext():
+            with fence, (serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext()):
+                request_send_checkpoint()
                 response = transport(request, timeout, limit, per_request_deadline)
         except (JobCancelled, JobRequestPaused):
             raise
