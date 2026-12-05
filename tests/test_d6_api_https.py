@@ -4,13 +4,14 @@ import gzip
 from select import select
 import socket
 import ssl
-from threading import Thread
-from time import monotonic
+from threading import Thread, Timer
+from time import monotonic, time
+from types import SimpleNamespace
 
 import pytest
 
 from d6_api_tls_fixture import BODY, CDN, EXTRA, HOST, PACKED, loopback, write_cookie
-from pixivvault_nicegui import owned_https
+from pixivvault_nicegui import owned_https, pixiv_read_client, request_policy
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
 from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
 from pixivvault_nicegui.pixiv_read_client import (
@@ -108,22 +109,53 @@ def test_pool_is_per_reader_and_cookie_free_cdn_never_reuses_api_socket(tmp_path
         assert get(second) == BODY and wire.connections == 3
 
 
+def expire_after_received_get(monkeypatch, wire):
+    now = monotonic()
+    deadline = now + .25
+    clock = SimpleNamespace(monotonic=lambda: now, time=time)
+    read_headers = owned_https.OwnedHTTPSConnection.getresponse
+
+    class ClockDrivenTimer(Timer):
+        def start(self):
+            # The response hook advances logical time; no wall-clock wakeup is due.
+            pass
+
+    def read_after_deadline(connection):
+        nonlocal now
+        assert connection.owner.reused_dispatch
+        assert wire.entered.wait(2)
+        assert len(wire.requests) == 2 and wire.connections == 1
+        now = deadline
+        return read_headers(connection)
+
+    for module in (owned_https, pixiv_read_client, request_policy):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(owned_https, "Timer", ClockDrivenTimer)
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, "getresponse", read_after_deadline)
+    return deadline
+
+
 @pytest.mark.parametrize(("disposition", "error"), [
     ("wait", ReadDeadlineExceeded), ("drop", TransportFailed), ("short", ResponseRejected),
 ])
-def test_failed_reused_attempt_discards_without_implicit_replay(tmp_path, gate, wire, disposition, error):
+def test_failed_reused_attempt_discards_without_implicit_replay(
+        tmp_path, gate, wire, disposition, error, monkeypatch):
     with create_exact_managed_read_client(write_cookie(tmp_path), gate) as client:
         assert get(client) == BODY
         wire.reply = 200, disposition, b"{}"
         try:
-            with request_scope(allow_retry=False), pytest.raises(error):
-                get(client, seconds=.25 if disposition == "wait" else 3)
+            with monkeypatch.context() as scoped:
+                deadline = (expire_after_received_get(scoped, wire) if disposition == "wait"
+                            else monotonic() + 3)
+                with request_scope(allow_retry=False), pytest.raises(error):
+                    client._get("identity", EXTRA, deadline=deadline)
         finally:
             wire.release.set()
         assert wire.peers[0].finished.wait(2)
         assert len(wire.requests) == 2 and wire.connections == 1
         wire.reply = 200, "negotiate", BODY
         assert get(client) == BODY and wire.connections == 2
+        assert [request[0] for request in wire.requests] == [0, 0, 1]
 
 
 @pytest.mark.parametrize(("payload", "error"), [
