@@ -107,5 +107,6 @@ class ManagedNetworkStopTransport(_GatedReadTransport):
                 # A plain, exact-type LivePixivReadClient must not enter the
                 # legacy retry policy's 429 wait or issue a second GET.
                 stopped = ManagedNetworkStopped(error.status_code, authority=authority)
+                stopped.observed_response = True
                 raise _carry_gate_cleanup(error, stopped) from None
             raise

@@ -982,6 +982,7 @@ class LivePixivReadClient:
     def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
         from .job_service import JobCancelled, JobRequestPaused
+        from .managed_network_stop_gate import ManagedNetworkStopped, _carry_gate_cleanup
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
             request_send_checkpoint, serial_get_wait,
@@ -1058,10 +1059,22 @@ class LivePixivReadClient:
         except (JobCancelled, JobRequestPaused):
             raise
         except _SerialGetNotSent as refusal:
-            from .managed_network_stop_gate import _carry_gate_cleanup
             error = _carry_gate_cleanup(refusal, refusal.error)
             error._serial_get_unsent = True
+            if isinstance(error, ManagedNetworkStopped) and error.status_code == 401 and epoch is not None:
+                self._invalidate_identity(epoch)
             raise error from None
+        except ManagedNetworkStopped as error:
+            # A durable STOP also fences single-work and CDN responses. Only
+            # an authenticated request can prove loss of this reader's account.
+            # A pre-existing 403 has no endpoint provenance.
+            account_forbidden = (
+                error.status_code == 403 and getattr(error, 'observed_response', False)
+                and kind not in ('artwork', 'pages', 'novel', 'ugoira_meta')
+            )
+            if epoch is not None and (error.status_code == 401 or account_forbidden):
+                self._invalidate_identity(epoch)
+            raise
         except HTTPStatusRejected as error:
             if error.status_code in (401, 403) and epoch is not None:
                 self._invalidate_identity(epoch)
@@ -1175,11 +1188,19 @@ class LivePixivReadClient:
 
     def _verify_identity(self, *, deadline=None) -> str:
         from .job_service import JobCancelled, JobRequestPaused
+        from .managed_network_stop_gate import ManagedNetworkStopped
 
         identity, epoch = self._identity_snapshot()
         try:
             return self._probe_identity(identity, epoch, deadline=deadline)
         except (JobCancelled, JobRequestPaused):
+            raise
+        except ManagedNetworkStopped as error:
+            # GET already handles an observed account 403. A gate refusal
+            # before verification (for example after a single-work 403) says
+            # nothing new about the account.
+            if error.status_code == 401:
+                self._invalidate_identity(epoch)
             raise
         except BaseException:
             self._invalidate_identity(epoch)
