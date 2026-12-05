@@ -1,15 +1,26 @@
 """New acceptance tests use synthetic readers only; accidental connects fail."""
 import os
 import socket
+import sys
+from functools import cache
 from threading import local
 import pytest
+
+@cache
+def _require_loopback_audit_guard():
+    # Emit the real CPython audit event without calling connect or DNS.
+    sys.audit('socket.connect', None, ('127.0.0.1', 9))
+    try:
+        sys.audit('socket.connect', None, ('192.0.2.1', 9))
+    except PermissionError:
+        return
+    raise RuntimeError('loopback mode requires an active network audit guard')
+
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     if os.environ.get('PV29_TEST_LOOPBACK') == '1':
-        # The acceptance harness installs the loopback-only audit at startup.
-        from sitecustomize import LOG
-        assert LOG
+        _require_loopback_audit_guard()
         return
     internal=local()
     original_pair,original_connect=socket.socketpair,socket.socket.connect

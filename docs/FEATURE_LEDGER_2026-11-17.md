@@ -469,14 +469,14 @@ P3-4a 候補（2026-11-18、wt-z）: FL-I05・FL-I06・FL-I12 の実装と隔離
 
 ## 実画面受入記録 2026-12-05
 
-固定候補 `9d6da5e7b823c751816477214b41343833baed1f` の確定46行。原票は監督領域 `goal-20261205/out28/LEDGER_DELTA.md` と同ディレクトリ。out24・out26 の実測は各 `RESULT.md` にあり、台帳行の新規確定は0。F-DL-04 は既報の短い認証保留の復旧を確認し、行全体は未確認。D10 と REQUEST29 の実画面再受入は未実施。
+固定候補 `9d6da5e7b823c751816477214b41343833baed1f` の追記46行をREQUEST31で原票と照合。確定43行（合格35・不合格8）、未確認へ戻した行は3行。原票は監督領域 `goal-20261205/out28/LEDGER_DELTA.md` と同ディレクトリ。out24・out26 の実測は各 `RESULT.md` にあり、台帳行の新規確定は0。F-DL-04 は既報の短い認証保留の復旧を確認し、行全体は未確認。D10 と修正候補の実画面再受入は未実施。
 
-機能57行は合格4・不合格3・未確認49・対象外1。画面233条件は合格55・不合格9・未確認169。
+機能57行は合格2・不合格3・未確認51・対象外1。画面233条件は合格54・不合格9・未確認170。
 
 | 台帳ID | 判定 | 根拠 | out28 原票 |
 |---|---|---|---|
-| F-DL-02 | 合格 | 両版で1→60→0、検索1→0、☆6。候補では見出しを名前付きチェックボックスとして公開。 | F-DL-02-native-header-all-verified.jpg, F-DL-02-flet-1280-header-all-confirmed.jpg |
-| F-FA-01 | 合格 | 旧12件の分類・検索・前後・解除・更新。旧0と管理404の上下が一致。明色で検索欄と理由の判読性が改善。 | managed-404-legacy-zero.jpg, F-FA-01-flet-none-confirmed.txt |
+| F-DL-02 | 未確認 | 両版の1→60→0、絞り込み、☆選択の原票は1280×800。1920×1080では元版の部分記録のみで、同条件の操作対照が不足。 | F-DL-02-native-header-all-verified.jpg, F-DL-02-flet-1280-header-all-confirmed.jpg |
+| F-FA-01 | 未確認 | 分類・検索・前後・解除・更新の操作原票は1280×800。1920×1080の通常・空画面だけでは一連の操作を両版で追えない。 | managed-404-legacy-zero.jpg, F-FA-01-flet-none-confirmed.txt |
 | F-RK-01 | 不合格 | 4期間で確定作品5件、候補に取得時刻が見えない。 | F-RK-01-native-weekly.jpg, F-RK-01-flet-weekly.jpg |
 | F-RK-03 | 不合格 | 候補は公式順位を非表示後に詰める。2作品で再現、取消とタブ遷移は両版で成立。 | F-RK-03-native-second-hidden.jpg, F-RK-03-flet-second-hidden.jpg |
 | F-LI-01 | 不合格 | 候補はスクロールを保持。作者一覧復帰時、元カード付近のフォーカスが戻らない。 | F-LI-01-native-first-tab-after-return.jpg, F-LI-01-flet-scroll-return.jpg |
@@ -505,7 +505,7 @@ P3-4a 候補（2026-11-18、wt-z）: FL-I05・FL-I06・FL-I12 の実装と隔離
 | U-S06_1920x1080_dark_normal | 不合格 | 同じ公式5件。Fletに取得時刻があり、候補の確定結果にない。 | compare-1920-dark-native-ranking-normal-final28.jpg, compare-1920-dark-flet-ranking-normal-final28.jpg |
 | U-S06_1920x1080_dark_empty | 合格 | 双方の空応答が0件。候補は条件で該当なしとページ終了を明記。 | compare-1920-dark-native-ranking-empty-final28.jpg, compare-1920-dark-flet-ranking-empty-final28.jpg |
 | U-S06_1920x1080_dark_error | 合格 | 双方とも503を発生。候補は再試行案内と旧5件を維持。 | compare-1920-dark-native-ranking-error-final28.jpg, compare-1920-dark-flet-ranking-error-final28.jpg |
-| U-S09_1920x1080_dark_normal | 合格 | 公開・非公開の正常応答から同じ5件。候補は専用タブに導線を置き、検索と蔵書が独立。 | compare-1920-dark-native-bookmark-normal-final28.jpg, compare-1920-dark-flet-bookmark-normal-final28.jpg |
+| U-S09_1920x1080_dark_normal | 未確認 | 候補原票の同名テキストに取得失敗があり、残存5件を表示。別の候補原票は保存済み5件の表示までで、元版と同じ正常取得を追えない。 | compare-1920-dark-native-bookmark-normal-final28.jpg, compare-1920-dark-flet-bookmark-normal-final28.jpg |
 | U-S09_1920x1080_dark_loading | 合格 | 公開応答の保留を照合。候補は旧5件と読込中を同時表示、Fletは表示を読込中に切替。 | compare-1920-dark-native-bookmark-loading-final28.jpg, compare-1920-dark-flet-bookmark-loading-final28.jpg |
 | U-S09_1920x1080_dark_empty | 合格 | 取得結果が両版0件。候補は独立入口で候補なし・全件0を明示。 | compare-1920-dark-native-bookmark-empty-final28.jpg, compare-1920-dark-flet-bookmark-empty-final28.jpg |
 | U-S09_1920x1080_dark_error | 合格 | 非公開だけ503、旧5件を両版保持。候補は現在の表示が前回保存分であることと再読込を本文で案内。 | compare-1920-dark-native-bookmark-error-final28.jpg, compare-1920-dark-flet-bookmark-error-final28.jpg |

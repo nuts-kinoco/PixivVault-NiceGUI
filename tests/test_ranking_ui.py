@@ -420,3 +420,77 @@ async def test_ranking_loading_does_not_show_a_previous_empty_result_count():
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.parametrize('missing', [None, 0])
+async def test_official_ranking_does_not_label_a_missing_rank_as_first(missing):
+    services, reader, _ = setup()
+    reader.rows = [dict(row(123), rank=missing, view_count=5), dict(row(124), rank=1, view_count=90)]
+    client = Client(ui.page('/_ranking_unknown_rank'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            await view.load()
+            assert list(view.gallery.cards) == ['123', '124']
+            assert view.gallery.cards['123'].data['rank'] == ''
+            assert view.gallery.cards['124'].data['rank'] == '#1'
+            view.sort.set_value('view_count')
+            assert list(view.gallery.cards) == ['124', '123']
+            assert view.gallery.cards['124'].data['rank'] == '#1'
+            assert view.gallery.cards['123'].data['rank'] == ''
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.parametrize('outcome', ['failed-refresh', 'empty-append', '404-append', 'duplicate-append'])
+async def test_ranking_retains_the_previous_fetch_time_without_new_results(outcome, monkeypatch):
+    from datetime import datetime
+    from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
+    from pixivvault_nicegui.ui import ranking_view
+
+    services, reader, _ = setup()
+    client = Client(ui.page('/_ranking_retained_fetch_time'))
+    minute = 7
+    monkeypatch.setattr(ranking_view, 'datetime', type('Clock', (datetime,), {
+        'now': staticmethod(lambda: datetime(2026, 12, 5, 9, minute)),
+    }))
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            await view.load()
+            assert '取得時刻: 09:07' in view.notice.text
+
+            minute = 8
+            if outcome == 'failed-refresh':
+                reader.failure = HTTPStatusRejected(503)
+            elif outcome == '404-append':
+                reader.failure = HTTPStatusRejected(404)
+            elif outcome == 'empty-append':
+                reader.rows = []
+            await view.load(append=outcome != 'failed-refresh')
+
+            assert list(view.gallery.cards) == ['123']
+            assert '取得時刻: 09:07' in view.notice.text
+            if outcome == 'failed-refresh':
+                assert '前の一覧を保持' in view.notice.text
+            elif outcome != 'duplicate-append':
+                assert 'これ以上のページはありません' in view.notice.text
+
+            reader.failure = None
+            reader.rows = [row(124)]
+            minute = 9
+            await view.load()
+            assert '取得時刻: 09:09' in view.notice.text
+            assert list(view.gallery.cards) == ['124']
+
+            reader.rows = [dict(row(125), rank=2)]
+            minute = 10
+            await view.load(append=True)
+            assert '取得時刻: 09:10' in view.notice.text
+            assert list(view.gallery.cards) == ['124', '125']
+    finally:
+        client.delete()
+        services.close()

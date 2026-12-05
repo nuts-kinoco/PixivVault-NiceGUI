@@ -1,19 +1,19 @@
 {
   "native_acceptance_9d6da5e": {
     "tested_head": "9d6da5e7b823c751816477214b41343833baed1f",
-    "scope": "out24とout26の新規確定は0行。out28で確定した46行を記録。REQUEST29の実画面再受入は未実施。",
+    "scope": "out24とout26の新規確定は0行。out28の追記46行を原票照合し、43行を確定、3行を未確認へ訂正。修正候補の実画面再受入は未実施。",
     "feature_acceptance": {
       "total": 57,
-      "passed": 4,
+      "passed": 2,
       "not_passed": 3,
-      "unverified": 49,
+      "unverified": 51,
       "out_of_scope": 1
     },
     "screen_acceptance": {
       "total": 233,
-      "passed": 55,
+      "passed": 54,
       "not_passed": 9,
-      "unverified": 169
+      "unverified": 170
     },
     "partial_observation": "F-DL-04 の既報の短い認証保留は復旧を実測。行全体は未確認。",
     "known_issues": {
@@ -25,7 +25,12 @@
       "goal-20261205/out28/RESULT.md",
       "goal-20261205/out28/LEDGER_DELTA.md",
       "docs/FEATURE_LEDGER_2026-11-17.md"
-    ]
+    ],
+    "evidence_unverified": {
+      "F-DL-02": "両版の1→60→0、絞り込み、☆選択の原票は1280×800。1920×1080では元版の部分記録のみで、同条件の操作対照が不足。",
+      "F-FA-01": "分類・検索・前後・解除・更新の操作原票は1280×800。1920×1080の通常・空画面だけでは一連の操作を両版で追えない。",
+      "U-S09_1920x1080_dark_normal": "候補原票の同名テキストに取得失敗があり、残存5件を表示。別の候補原票は保存済み5件の表示までで、元版と同じ正常取得を追えない。"
+    }
   },
   "candidate_20261204": {
     "reviewed_code_head": "89019a9fd48cecb91b3a784a70f5b3fbb88c1142",

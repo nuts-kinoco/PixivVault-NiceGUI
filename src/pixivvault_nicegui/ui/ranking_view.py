@@ -40,8 +40,9 @@ class _RankingGallery(GalleryView):
         self.viewer.page.bind(title)
 
     def _card_data(self, art, rank):
-        rank = getattr(self.owner, '_official_ranks', {}).get(art.work_id, rank)
         data = super()._card_data(art, rank)
+        official_rank = self.owner._official_ranks.get(art.work_id)
+        data['rank'] = f'#{official_rank}' if official_rank else ''
         if art.work_id in self._unavailable_works:
             data['open_without_image'] = False
         return data
@@ -136,6 +137,8 @@ class RankingView(RankingCardMenus):
         self._condition_task=None;self._condition_pending=False;self._syncing_controls=False
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
         self._ranking_date = None
+        self._official_ranks = {}
+        self._fetched_at = None
         self._image_records = {}
         self._image_reader = None
         self.client=ui.context.client
@@ -346,8 +349,13 @@ class RankingView(RankingCardMenus):
         self.sort.set_enabled(matches and not self.page.query.tag)
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
         self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
+    def _timed_order_label(self):
+        if self._fetched_at is None:
+            return self.page.order_label
+        return f'取得時刻: {self._fetched_at:%H:%M} · {self.page.order_label}'
+
     def _retained_notice(self,text):
-        return text+(f' 前の一覧を保持しています。{self.page.order_label}' if self.page is not None else '')
+        return text+(f' 前の一覧を保持しています。{self._timed_order_label()}' if self.page is not None else '')
 
     async def refresh(self):
         """「取得・更新」: 好みの集合を引き直してから取得する（元 _on_refresh, ranking_tab.py:1275-1277）。"""
@@ -427,8 +435,11 @@ class RankingView(RankingCardMenus):
             # explanation immediately. Keep the reason visible with results.
             r18_note=(' · このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。'
                       if query.mode in ('monthly','rookie') and not query.tag else '')
-            fetched_at = '' if query.tag else f'取得時刻: {datetime.now():%H:%M} · '
-            self.notice.set_text(f'{fetched_at}{merged.order_label} · {len(merged.items)} 件'
+            if query.tag:
+                self._fetched_at = None
+            elif not append or merged.items != old_page.items:
+                self._fetched_at = datetime.now()
+            self.notice.set_text(f'{self._timed_order_label()} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note + self._borrowed_ranking_note(merged))
             if rebuild_preferences:
