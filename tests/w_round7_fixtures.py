@@ -108,9 +108,12 @@ def read_child(root):
         print(str(error), flush=True)
         sys.exit(81)
 
-def run_child(*args, **kwargs):
+def run_child(*args, env=None, **kwargs):
+    # This fixture prints Japanese diagnostics over redirected stdio.
+    child_env = dict(os.environ if env is None else env, PYTHONIOENCODING='utf-8')
     return subprocess.Popen([sys.executable, '-B', __file__, *map(str,args)],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            encoding='utf-8', env=child_env, **kwargs)
 
 def read_in_child(root):
     with run_child('read',root) as child:
