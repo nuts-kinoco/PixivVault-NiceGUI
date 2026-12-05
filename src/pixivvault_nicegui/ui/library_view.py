@@ -268,8 +268,9 @@ class LibraryView(ViewerController):
                 controls = (self.search_input, self.scope_library, self.scope_pixiv, self.scope_pending, self.pixiv_submit, self.filter_toggle,
                             *self.sort_buttons.values(), *self.size_buttons.values())
                 controls_toolbar, _, _ = manual_toolbar(self.root, 'library', controls, index=1)
-            if navigation_view == 'downloaded':
+            if navigation_view != 'bookmarks':
                 focus_region(self.authors_panel, self.detail_title)
+                focus_region(self.pages_panel)
             toolbar.set_visibility(navigation_view != 'bookmarks')
             if self.bookmark_state is not None:
                 self.bookmarks = BookmarkView(
@@ -1818,13 +1819,17 @@ class LibraryView(ViewerController):
             self.render_pages()
             self._sync_panels()
             self._restore_scroll(self.pages_scroll, reset=True)
-            if self.navigation_view == 'downloaded' and self.client.has_socket_connection:
-                self.client.run_javascript(f'''requestAnimationFrame(() => {{
-                    const heading = document.getElementById('{self.detail_title.html_id}');
-                    const authors = document.getElementById('{self.authors_panel.html_id}');
-                    window.pvFocus.restore({{origin: heading, excluded: authors, retiring:true,
-                        replaceFallback: authors}});
-                }})''')
+            if self.client.has_socket_connection:
+                self.client.run_javascript(f'''(() => {{
+                    const detail = document.getElementById('{self.pages_panel.html_id}');
+                    if (detail) detail.pvFocusOrigin = {self._author_opener(author_id)};
+                    requestAnimationFrame(() => {{
+                        const heading = document.getElementById('{self.detail_title.html_id}');
+                        const authors = document.getElementById('{self.authors_panel.html_id}');
+                        window.pvFocus.restore({{origin: heading, excluded: authors, retiring: true,
+                            replaceFallback: authors}});
+                    }});
+                }})()''')
 
     def close_author(self) -> None:
         if self.closed or not self.active or self.subview != "downloaded":
@@ -1844,11 +1849,13 @@ class LibraryView(ViewerController):
                 const atViewport = window.pvFocus.viewportVersion();
                 requestAnimationFrame(() => {{
                     const root = document.getElementById('{self.root.html_id}');
+                    const detail = document.getElementById('{self.pages_panel.html_id}');
+                    const authors = document.getElementById('{self.authors_scroll.html_id}');
                     const node = {self._author_opener(author_id)};
                     if (root?.dataset.active === 'true' &&
-                        root.dataset.libraryGeneration === '{self.state.generation}' && node)
-                        window.pvFocus.restore({{origin: node, near: root, atViewport,
-                            excluded: document.getElementById('{self.pages_panel.html_id}')}});
+                        root.dataset.libraryGeneration === '{self.state.generation}')
+                        window.pvFocus.restore({{origin: node, near: authors, atViewport,
+                            excluded: detail, retiring: true, replaceFallback: detail}});
                 }});
             }})()""")
 

@@ -18,7 +18,7 @@ def library_browser(tmp_path_factory):
     from tools import p5_design_evidence as p5, uiux_audit as audit, uiux_fixture
 
     if os.name != 'nt':
-        pytest.skip('This isolated browser fixture uses Windows Edge on S:')
+        pytest.skip('This isolated browser fixture uses Windows and an isolated profile on S:')
     sync_api = pytest.importorskip('playwright.sync_api')
     audit.allow_browser()
     base = tmp_path_factory.mktemp('ui-fix4-browser')
@@ -49,7 +49,7 @@ def library_browser(tmp_path_factory):
         browser_env = os.environ | {'LOCALAPPDATA': str(base / 'browser-local'),
                                     'APPDATA': str(base / 'browser-roaming')}
         with runtime.chromium.launch_persistent_context(
-            str(base / 'browser'), channel='msedge', headless=True, env=browser_env,
+            str(base / 'browser'), channel='chromium', headless=True, env=browser_env,
             viewport={'width': 1280, 'height': 800}, service_workers='block',
             args=['--disable-gpu', '--disable-background-networking', '--no-first-run',
                   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
@@ -134,7 +134,7 @@ def test_bookmark_scroll_keeps_usable_height_in_small_content_panel(library_page
 
     page = library_page
     try:
-        audit.set_browser_zoom(page.context, 200)
+        audit.set_browser_zoom(page.context, 200, settings_url='chrome://settings/appearance')
         page.reload(wait_until='domcontentloaded')
         assert page.evaluate('() => [innerWidth, innerHeight, devicePixelRatio]') == [640, 400, 2]
         open_tab(page, 'bookmarks')
@@ -160,7 +160,7 @@ def test_bookmark_scroll_keeps_usable_height_in_small_content_panel(library_page
         card.scroll_into_view_if_needed()
         expect(card).to_be_in_viewport()
     finally:
-        audit.set_browser_zoom(page.context, 100)
+        audit.set_browser_zoom(page.context, 100, settings_url='chrome://settings/appearance')
 
 
 def test_history_dialog_moves_focus_and_escape_restores_opener(library_page):

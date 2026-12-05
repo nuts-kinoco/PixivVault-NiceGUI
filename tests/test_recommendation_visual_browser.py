@@ -108,7 +108,7 @@ def _check_browser(tmp_path):
         origin = f'http://127.0.0.1:{port}'
         with playwright.sync_playwright() as runtime:
             context = runtime.chromium.launch_persistent_context(
-                str(tmp_path / 'browser'), channel='msedge', headless=True,
+                str(tmp_path / 'browser'), channel='chromium', headless=True,
                 args=['--disable-background-networking'], viewport={'width': 1280, 'height': 800})
             try:
                 context.route('**/*', lambda request: request.continue_()

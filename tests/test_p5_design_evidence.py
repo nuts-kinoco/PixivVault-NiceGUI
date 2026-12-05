@@ -8,7 +8,7 @@ from tools.p5_design_evidence import PROFILES, SCREENS, compose, selected_screen
 def design_browser():
     playwright = pytest.importorskip('playwright.sync_api')
     with playwright.sync_playwright() as runner, runner.chromium.launch(
-        channel='msedge', headless=True,
+        channel='chromium', headless=True,
         args=['--disable-background-networking', '--disable-component-update',
               '--proxy-server=http://127.0.0.1:1', '--host-resolver-rules=MAP * ~NOTFOUND'],
     ) as browser:

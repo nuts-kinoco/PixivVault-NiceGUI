@@ -85,7 +85,7 @@ def _exercise_visual_settings(tmp_path):
             if QUIET.is_file():
                 raise QuietWindow
             context = runtime.chromium.launch_persistent_context(
-                str(tmp_path / 'browser'), channel='msedge', headless=True,
+                str(tmp_path / 'browser'), channel='chromium', headless=True,
                 args=['--disable-background-networking', '--no-proxy-server',
                       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
                 viewport={'width': 1280, 'height': 800})

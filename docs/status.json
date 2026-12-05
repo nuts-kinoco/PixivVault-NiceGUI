@@ -1,4 +1,32 @@
 {
+  "native_acceptance_9d6da5e": {
+    "tested_head": "9d6da5e7b823c751816477214b41343833baed1f",
+    "scope": "out24とout26の新規確定は0行。out28で確定した46行を記録。REQUEST29の実画面再受入は未実施。",
+    "feature_acceptance": {
+      "total": 57,
+      "passed": 4,
+      "not_passed": 3,
+      "unverified": 49,
+      "out_of_scope": 1
+    },
+    "screen_acceptance": {
+      "total": 233,
+      "passed": 55,
+      "not_passed": 9,
+      "unverified": 169
+    },
+    "partial_observation": "F-DL-04 の既報の短い認証保留は復旧を実測。行全体は未確認。",
+    "known_issues": {
+      "R5-01": "製品自身のセッション期限更新中に、正当な更新が整合異常として通知され得る。21点。REQUEST29の候補では未修正。"
+    },
+    "evidence": [
+      "goal-20261205/out24/RESULT.md",
+      "goal-20261205/out26/RESULT.md",
+      "goal-20261205/out28/RESULT.md",
+      "goal-20261205/out28/LEDGER_DELTA.md",
+      "docs/FEATURE_LEDGER_2026-11-17.md"
+    ]
+  },
   "candidate_20261204": {
     "reviewed_code_head": "89019a9fd48cecb91b3a784a70f5b3fbb88c1142",
     "scope": "候補を採用。2026-12-04 本人承認。行14は未達のまま段階統合する。",

@@ -450,8 +450,7 @@ class NovelLibraryView:
             self.root.update()
             self.dialog.open()
             if self.pixiv_actions is not None:
-                metadata = entry.saved.metadata or {}
-                self.pixiv_actions.bind(entry.work_id, metadata.get('author_id'),
+                self.pixiv_actions.bind(entry.work_id, entry.saved.author_id,
                     author_name=entry.author, work_kind='novel',
                     is_current=lambda: (self._valid(epoch) and generation == self.generation
                                         and self.reader_entry is entry and self.dialog.value))

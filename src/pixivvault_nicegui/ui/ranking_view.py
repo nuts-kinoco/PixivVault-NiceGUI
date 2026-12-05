@@ -40,7 +40,7 @@ class _RankingGallery(GalleryView):
         self.viewer.page.bind(title)
 
     def _card_data(self, art, rank):
-        rank = getattr(self.owner, '_borrowed_ranks', {}).get(art.work_id, rank)
+        rank = getattr(self.owner, '_official_ranks', {}).get(art.work_id, rank)
         data = super()._card_data(art, rank)
         if art.work_id in self._unavailable_works:
             data['open_without_image'] = False
@@ -345,6 +345,7 @@ class RankingView(RankingCardMenus):
         self.gallery.more_button.set_enabled(matches)
         self.sort.set_enabled(matches and not self.page.query.tag)
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
+        self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
     def _retained_notice(self,text):
         return text+(f' 前の一覧を保持しています。{self.page.order_label}' if self.page is not None else '')
 
@@ -426,7 +427,8 @@ class RankingView(RankingCardMenus):
             # explanation immediately. Keep the reason visible with results.
             r18_note=(' · このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。'
                       if query.mode in ('monthly','rookie') and not query.tag else '')
-            self.notice.set_text(f'{merged.order_label} · {len(merged.items)} 件'
+            fetched_at = '' if query.tag else f'取得時刻: {datetime.now():%H:%M} · '
+            self.notice.set_text(f'{fetched_at}{merged.order_label} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note + self._borrowed_ranking_note(merged))
             if rebuild_preferences:
@@ -508,8 +510,8 @@ class RankingView(RankingCardMenus):
         items=self.page.items if self.page.query.tag else sorted_items(
             self.page.items,self.sort.value,borrowed=self.page.route=='borrowed')
         if hidden:items=tuple(i for i in items if i.record.work_id not in hidden)
-        self._borrowed_ranks = ({item.record.work_id: item.rank for item in items}
-                                if self.page.route=='borrowed' and not self.page.query.tag else {})
+        self._official_ranks = ({item.record.work_id: item.rank for item in items if item.rank}
+                                if not self.page.query.tag else {})
         self.gallery._unavailable_works = {item.record.work_id for item in items if item.unavailable}
         self.gallery.empty.set_text('取得した条件に該当する作品がありません。')
         # The hidden work leaves the ranking while its open viewer retains the selection.

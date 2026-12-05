@@ -466,3 +466,60 @@ P3-4a 候補（2026-11-18、wt-z）: FL-I05・FL-I06・FL-I12 の実装と隔離
 | D9-SAVED | 旧保存フォルダー | `ReadonlyLocalMediaCatalog` → ライブラリ画像登録 | 複製 220 ファイル。旧 DB 105 作品のうち先頭ページを 61 作品で表示用に読込（修正前 56）。残りは静止画の候補無し 38 件、うごイラ 6 件。 |
 
 候補・測定条件・原証拠は [D5・D9 実証記録](../verify/d5-proof-20261124/OUTCOME.md) を参照。
+
+## 実画面受入記録 2026-12-05
+
+固定候補 `9d6da5e7b823c751816477214b41343833baed1f` の確定46行。原票は監督領域 `goal-20261205/out28/LEDGER_DELTA.md` と同ディレクトリ。out24・out26 の実測は各 `RESULT.md` にあり、台帳行の新規確定は0。F-DL-04 は既報の短い認証保留の復旧を確認し、行全体は未確認。D10 と REQUEST29 の実画面再受入は未実施。
+
+機能57行は合格4・不合格3・未確認49・対象外1。画面233条件は合格55・不合格9・未確認169。
+
+| 台帳ID | 判定 | 根拠 | out28 原票 |
+|---|---|---|---|
+| F-DL-02 | 合格 | 両版で1→60→0、検索1→0、☆6。候補では見出しを名前付きチェックボックスとして公開。 | F-DL-02-native-header-all-verified.jpg, F-DL-02-flet-1280-header-all-confirmed.jpg |
+| F-FA-01 | 合格 | 旧12件の分類・検索・前後・解除・更新。旧0と管理404の上下が一致。明色で検索欄と理由の判読性が改善。 | managed-404-legacy-zero.jpg, F-FA-01-flet-none-confirmed.txt |
+| F-RK-01 | 不合格 | 4期間で確定作品5件、候補に取得時刻が見えない。 | F-RK-01-native-weekly.jpg, F-RK-01-flet-weekly.jpg |
+| F-RK-03 | 不合格 | 候補は公式順位を非表示後に詰める。2作品で再現、取消とタブ遷移は両版で成立。 | F-RK-03-native-second-hidden.jpg, F-RK-03-flet-second-hidden.jpg |
+| F-LI-01 | 不合格 | 候補はスクロールを保持。作者一覧復帰時、元カード付近のフォーカスが戻らない。 | F-LI-01-native-first-tab-after-return.jpg, F-LI-01-flet-scroll-return.jpg |
+| U-S01_1280x800_dark_normal | 合格 | 同じ60作者、保存数と対象欄を表示。同じ窓で候補が一度に多くの作者行を表示。 | compare-1280-dark-native-downloads.jpg, compare-1280-dark-flet-downloads.jpg |
+| U-S02_1280x800_dark_empty | 合格 | 両版空。候補は0件明示、作者名と作品IDの検索欄、専用ログ切替ボタンを表示。 | compare-1280-dark-native-queue.jpg, compare-1280-dark-flet-queue.jpg |
+| U-S03_1280x800_dark_normal | 合格 | 同じ旧失敗12件。候補は旧記録と管理件数を分離し、理由と検索の読み取りが明確。 | compare-1280-dark-native-failed.jpg, compare-1280-dark-flet-failed.jpg |
+| U-S03_1280x800_dark_empty | 合格 | 双方とも真の0件。候補に旧記録0と管理0、再試行不可が表示される。 | compare-1280-dark-native-failed-empty28.jpg, compare-1280-dark-flet-failed-empty28.jpg |
+| U-S01_1280x800_light_normal | 合格 | 同じ60作者、保存数と対象欄を表示。同じ窓で候補が一度に多くの作者行を表示。 | compare-1280-light-native-downloads.jpg, compare-1280-light-flet-downloads.jpg |
+| U-S03_1280x800_light_normal | 合格 | 同じ旧失敗12件。候補は旧記録と管理件数を分離し、理由と検索の読み取りが明確。 | compare-1280-light-native-failed.jpg, compare-1280-light-flet-failed.jpg |
+| U-S03_1280x800_light_empty | 合格 | 双方とも真の0件。候補に旧記録0と管理0、再試行不可が表示される。 | compare-1280-light-native-failed-empty28.jpg, compare-1280-light-flet-failed-empty28.jpg |
+| U-S01_1920x1080_dark_normal | 合格 | 同じ60作者、保存数と対象欄を表示。同じ窓で候補が一度に多くの作者行を表示。 | compare-1920-dark-native-downloads.jpg, compare-1920-dark-flet-downloads.jpg |
+| U-S02_1920x1080_dark_empty | 合格 | 両版空。候補は0件明示、作者名と作品IDの検索欄、専用ログ切替ボタンを表示。 | compare-1920-dark-native-queue.jpg, compare-1920-dark-flet-queue.jpg |
+| U-S03_1920x1080_dark_normal | 合格 | 同じ旧失敗12件。候補は旧記録と管理件数を分離し、理由と検索の読み取りが明確。 | compare-1920-dark-native-failed.jpg, compare-1920-dark-flet-failed.jpg |
+| U-S01_1920x1080_light_normal | 合格 | 同じ60作者、保存数と対象欄を表示。同じ窓で候補が一度に多くの作者行を表示。 | compare-1920-light-native-downloads.jpg, compare-1920-light-flet-downloads.jpg |
+| U-S02_1920x1080_light_empty | 合格 | 両版空。候補は0件明示、作者名と作品IDの検索欄、専用ログ切替ボタンを表示。 | compare-1920-light-native-queue.jpg, compare-1920-light-flet-queue.jpg |
+| U-S03_1920x1080_light_normal | 合格 | 同じ旧失敗12件。候補は旧記録と管理件数を分離し、理由と検索の読み取りが明確。 | compare-1920-light-native-failed.jpg, compare-1920-light-flet-failed.jpg |
+| U-S09_1280x800_dark_empty | 合格 | 両版とも空応答。候補は専用の常時表示タブから到達し、既知0件を判別できる。 | compare-1280-dark-native-bookmark-empty28.jpg, compare-1280-dark-flet-bookmark-empty28.jpg |
+| U-S09_1280x800_dark_normal | 合格 | 同一の正常取得5件。候補はブックマーク内検索の状態が蔵書と独立し、共通の一覧へ切替しても対象を維持。 | compare-1280-dark-native-bookmark-normal28.jpg, compare-1280-dark-flet-bookmark-normal28.jpg |
+| U-S09_1280x800_dark_loading | 合格 | 同じ応答保留。候補は読み込み中の文と旧5件を保持。元版は読込文に切替して旧カードは隠れる。 | compare-1280-dark-native-bookmark-hold28-confirmed.jpg, compare-1280-dark-flet-bookmark-hold28-confirmed.jpg |
+| U-S09_1280x800_dark_error | 合格 | 非公開一覧だけ503、双方が旧結果を保持。候補は表示中が保存済みの旧一覧であること、再読込できることを本文で案内。 | compare-1280-dark-native-bookmark-partial28.jpg, compare-1280-dark-flet-bookmark-partial28.jpg |
+| U-S09_1280x800_light_normal | 合格 | 同一の正常取得5件。候補はブックマーク内検索の状態が蔵書と独立し、共通の一覧へ切替しても対象を維持。 | compare-1280-light-native-bookmark-normal28.jpg, compare-1280-light-flet-bookmark-normal28.jpg |
+| U-S09_1280x800_light_loading | 合格 | 同じ応答保留。候補は読み込み中の文と旧5件を保持。元版は読込文に切替して旧カードは隠れる。 | compare-1280-light-native-bookmark-hold28-confirmed.jpg, compare-1280-light-flet-bookmark-hold28-confirmed.jpg |
+| U-S09_1280x800_light_error | 合格 | 非公開一覧だけ503、双方が旧結果を保持。候補は表示中が保存済みの旧一覧であること、再読込できることを本文で案内。 | compare-1280-light-native-bookmark-partial28.jpg, compare-1280-light-flet-bookmark-partial28.jpg |
+| U-S08_1280x800_dark_normal | 不合格 | 候補で作者詳細から一覧へ戻るとスクロールを保持する一方、Tabは元カード付近でなく小説タブへ進む。 | F-LI-01-native-first-tab-after-return.jpg, F-LI-01-flet-scroll-return.jpg |
+| U-S03_1920x1080_dark_empty | 合格 | 双方とも旧記録0。候補は管理と旧の0件、および再試行不可を明示。 | compare-1920-dark-native-failed-empty-final28.jpg, compare-1920-dark-flet-failed-empty-final28.jpg |
+| U-S06_1920x1080_dark_normal | 不合格 | 同じ公式5件。Fletに取得時刻があり、候補の確定結果にない。 | compare-1920-dark-native-ranking-normal-final28.jpg, compare-1920-dark-flet-ranking-normal-final28.jpg |
+| U-S06_1920x1080_dark_empty | 合格 | 双方の空応答が0件。候補は条件で該当なしとページ終了を明記。 | compare-1920-dark-native-ranking-empty-final28.jpg, compare-1920-dark-flet-ranking-empty-final28.jpg |
+| U-S06_1920x1080_dark_error | 合格 | 双方とも503を発生。候補は再試行案内と旧5件を維持。 | compare-1920-dark-native-ranking-error-final28.jpg, compare-1920-dark-flet-ranking-error-final28.jpg |
+| U-S09_1920x1080_dark_normal | 合格 | 公開・非公開の正常応答から同じ5件。候補は専用タブに導線を置き、検索と蔵書が独立。 | compare-1920-dark-native-bookmark-normal-final28.jpg, compare-1920-dark-flet-bookmark-normal-final28.jpg |
+| U-S09_1920x1080_dark_loading | 合格 | 公開応答の保留を照合。候補は旧5件と読込中を同時表示、Fletは表示を読込中に切替。 | compare-1920-dark-native-bookmark-loading-final28.jpg, compare-1920-dark-flet-bookmark-loading-final28.jpg |
+| U-S09_1920x1080_dark_empty | 合格 | 取得結果が両版0件。候補は独立入口で候補なし・全件0を明示。 | compare-1920-dark-native-bookmark-empty-final28.jpg, compare-1920-dark-flet-bookmark-empty-final28.jpg |
+| U-S09_1920x1080_dark_error | 合格 | 非公開だけ503、旧5件を両版保持。候補は現在の表示が前回保存分であることと再読込を本文で案内。 | compare-1920-dark-native-bookmark-error-final28.jpg, compare-1920-dark-flet-bookmark-error-final28.jpg |
+| U-S11-backup_1920x1080_dark_normal | 合格 | 同じ合成作者一覧で候補は60作者を明示し、作者名付きボタンとして到達できる。 | compare-1920-dark-native-backups-normal-final28.jpg, compare-1920-dark-flet-backups-normal-final28.jpg |
+| U-S03_1920x1080_light_empty | 合格 | 双方とも旧記録0。候補は管理と旧の0件、および再試行不可を明示。 | compare-1920-light-native-failed-empty-final28.jpg, compare-1920-light-flet-failed-empty-final28.jpg |
+| U-S06_1920x1080_light_normal | 不合格 | 同じ公式5件。Fletに取得時刻があり、候補の確定結果にない。 | compare-1920-light-native-ranking-normal-final28.jpg, compare-1920-light-flet-ranking-normal-final28.jpg |
+| U-S06_1920x1080_light_empty | 合格 | 双方の空応答が0件。候補は条件で該当なしとページ終了を明記。 | compare-1920-light-native-ranking-empty-final28.jpg, compare-1920-light-flet-ranking-empty-final28.jpg |
+| U-S09_1920x1080_light_normal | 合格 | 公開・非公開の正常応答から同じ5件。候補は専用タブに導線を置き、検索と蔵書が独立。 | compare-1920-light-native-bookmark-normal-final28.jpg, compare-1920-light-flet-bookmark-normal-final28.jpg |
+| U-S09_1920x1080_light_loading | 合格 | 公開応答の保留を照合。候補は旧5件と読込中を同時表示、Fletは表示を読込中に切替。 | compare-1920-light-native-bookmark-loading-final28.jpg, compare-1920-light-flet-bookmark-loading-final28.jpg |
+| U-S09_1920x1080_light_empty | 合格 | 取得結果が両版0件。候補は独立入口で候補なし・全件0を明示。 | compare-1920-light-native-bookmark-empty-final28.jpg, compare-1920-light-flet-bookmark-empty-final28.jpg |
+| U-S09_1920x1080_light_error | 合格 | 非公開だけ503、旧5件を両版保持。候補は現在の表示が前回保存分であることと再読込を本文で案内。 | compare-1920-light-native-bookmark-error-final28.jpg, compare-1920-light-flet-bookmark-error-final28.jpg |
+| U-S11-backup_1920x1080_light_normal | 合格 | 同じ合成作者一覧で候補は60作者を明示し、作者名付きボタンとして到達できる。 | compare-1920-light-native-backups-normal-final28.jpg, compare-1920-light-flet-backups-normal-final28.jpg |
+| U-S06_1920x1080_light_error | 合格 | 503の3回目で取得終了を確認。候補は再試行を案内し旧5件を保持。元版は取得失敗を表示。 | compare-1920-light-native-ranking-error-final28-confirmed.jpg, compare-1920-light-flet-ranking-error-final28.jpg |
+| U-S06_1920x1080_dark_loading | 不合格 | 旧0件の状態で次の応答を保留。候補は取得中の横に0 / 0件を表示。元版は取得中を表示。 | compare-1920-dark-native-ranking-loading-after-zero.jpg, compare-1920-dark-flet-ranking-loading-after-zero.jpg |
+| U-S06_1920x1080_light_loading | 不合格 | 暗色と同じ条件。0件が新しい条件の確定結果に見える余地が残る。 | compare-1920-light-native-ranking-loading-after-zero.jpg, compare-1920-light-flet-ranking-loading-after-zero.jpg |
+
+- R5-01。製品自身のセッション期限更新中に、正当な更新が整合異常として通知され得る。21点。REQUEST29の候補では未修正。

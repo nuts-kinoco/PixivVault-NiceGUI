@@ -57,7 +57,7 @@ def check_keyboard(tmp_path):
                     time.sleep(.2)
             with sync_playwright() as pw:
                 try:
-                    browser = pw.chromium.launch(channel='msedge', headless=True)
+                    browser = pw.chromium.launch(channel='chromium', headless=True)
                 except Error:
                     browser = pw.chromium.launch(headless=True)
                 page = browser.new_page()

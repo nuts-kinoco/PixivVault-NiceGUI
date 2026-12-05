@@ -878,10 +878,10 @@ def browser_profile(scratch, zoom):
     return folder
 
 
-def set_browser_zoom(context, zoom):
-    """Set and read back Edge's own zoom in the owned profile."""
+def set_browser_zoom(context, zoom, *, settings_url='edge://settings/appearance'):
+    """Set and read back the browser zoom in the owned profile."""
     page = context.pages[0]
-    page.goto('edge://settings/appearance', wait_until='domcontentloaded', timeout=15000)
+    page.goto(settings_url, wait_until='domcontentloaded', timeout=15000)
     verified = page.evaluate("""async target => {
         chrome.settingsPrivate.setDefaultZoom(target);
         return await new Promise(resolve => chrome.settingsPrivate.getDefaultZoom(resolve));

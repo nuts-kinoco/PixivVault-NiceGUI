@@ -37,7 +37,7 @@ def application(tmp_path_factory, request):
                         tone_mode=True, personal_fixture=True, server_script=Path(__file__).resolve(),
                         extra_env={'PV_UIUX_STATE': 'long'}):
         with playwright.sync_playwright() as runner, runner.chromium.launch(
-            channel='msedge', headless=True,
+            channel='chromium', headless=True,
             env=os.environ | {'LOCALAPPDATA': str(work / 'local'), 'APPDATA': str(work / 'roaming')},
             args=['--disable-gpu', '--disable-background-networking', '--no-proxy-server',
                   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],

@@ -134,7 +134,7 @@ def zoom_page(browser_fixture, request, tmp_path_factory):
     zoom = getattr(request, 'param', 100)
     work = tmp_path_factory.mktemp('common-ui-edge')
     context = runner.chromium.launch_persistent_context(
-        audit.browser_profile(work, zoom), channel='msedge', headless=True,
+        audit.browser_profile(work, zoom), channel='chromium', headless=True,
         accept_downloads=False, service_workers='block', reduced_motion='reduce',
         env=os.environ | {'LOCALAPPDATA': str(work / 'local'), 'APPDATA': str(work / 'roaming')},
         args=['--disable-gpu', '--disable-background-networking', '--no-proxy-server',
@@ -147,7 +147,7 @@ def zoom_page(browser_fixture, request, tmp_path_factory):
         context.route_web_socket('**/*', lambda route: route.connect_to_server()
                                  if route.url.startswith('ws' + origin[4:] + '/') else route.close())
         if zoom == 200:
-            audit.set_browser_zoom(context, zoom)
+            audit.set_browser_zoom(context, zoom, settings_url='chrome://settings/appearance')
         yield context.pages[0], origin, zoom
     finally:
         context.close()
@@ -1698,3 +1698,23 @@ def test_neon_failed_search_recovery(zoom_page, theme):
     assert empty.evaluate('e => getComputedStyle(e).textAlign') == 'center'
     button.click()
     expect(button).to_be_hidden()
+
+
+@pytest.mark.parametrize('back_id', ['library-back', 'library-detail-close'])
+def test_library_return_restores_the_opening_author_card(zoom_page, back_id):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-library').click()
+    scroll = page.get_by_test_id('library-authors-scroll')
+    scroll.evaluate("node => { node.style.flex = 'none'; node.style.height = '120px'; }")
+    opener = page.get_by_test_id('library-author-open').last
+    opener.scroll_into_view_if_needed()
+    assert scroll.evaluate('node => node.scrollTop') > 0
+    opener.click()
+    back = page.get_by_test_id(back_id)
+    back.click()
+    expect(opener).to_be_focused()
+    page.keyboard.press('Enter')
+    expect(back).to_be_visible()

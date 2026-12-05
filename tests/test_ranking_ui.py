@@ -341,3 +341,82 @@ async def test_empty_ranking_is_hidden_while_followup_response_is_pending(fail):
             await task
         client.delete()
         services.close()
+
+
+@pytest.mark.parametrize('mode', ['daily', 'weekly', 'monthly', 'rookie'])
+async def test_official_ranking_shows_fetch_time_on_confirmed_result(mode, monkeypatch):
+    from datetime import datetime
+    from pixivvault_nicegui.ui import ranking_view
+
+    services, _, _ = setup()
+    client = Client(ui.page('/_ranking_fetch_time'))
+    monkeypatch.setattr(ranking_view, 'datetime', type('Clock', (datetime,), {
+        'now': staticmethod(lambda: datetime(2026, 12, 5, 9, 7)),
+    }))
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            view._syncing_controls = True
+            view.mode.set_value(mode)
+            view._syncing_controls = False
+            await view.load()
+            assert '取得時刻: 09:07' in view.notice.text
+    finally:
+        client.delete()
+        services.close()
+
+
+async def test_public_ranking_keeps_official_numbers_after_hiding_and_sorting(monkeypatch):
+    services, reader, _ = setup()
+    reader.rows = [row(123), dict(row(124), rank=3, view_count=90), dict(row(125), rank=7)]
+    client = Client(ui.page('/_ranking_official_numbers'))
+    hidden = set()
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            monkeypatch.setattr(view, 'hidden_work_ids', lambda: frozenset(hidden))
+            await view.load()
+            hidden.add('123')
+            view.render()
+            view.sort.set_value('view_count')
+            assert list(view.gallery.cards) == ['124', '125']
+            assert [card.data['rank'] for card in view.gallery.cards.values()] == ['#3', '#7']
+    finally:
+        client.delete()
+        services.close()
+
+
+async def test_ranking_loading_does_not_show_a_previous_empty_result_count():
+    services, reader, _ = setup()
+    reader.rows = []
+    client = Client(ui.page('/_ranking_loading_after_empty'))
+    entered, release = Event(), Event()
+    fetch = reader.get_ranking
+
+    def delayed(**query):
+        entered.set()
+        assert release.wait(5)
+        return fetch(**query)
+
+    try:
+        with client:
+            view = RankingView(services)
+            view.active = True
+            await view.load()
+            assert view.gallery.counter.visible and view.gallery.empty.visible
+            reader.get_ranking = delayed
+            task = asyncio.create_task(view.load())
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                assert view.notice.text == '取得中…'
+                assert not view.gallery.empty.visible
+                assert not view.gallery.counter.visible
+            finally:
+                release.set()
+                await task
+            assert view.gallery.counter.visible and view.gallery.empty.visible
+    finally:
+        client.delete()
+        services.close()
