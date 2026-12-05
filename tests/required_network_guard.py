@@ -9,8 +9,21 @@ import pytest
 @cache
 def _require_loopback_audit_guard():
     # Emit the real CPython audit event without calling connect or DNS.
+    sys.audit('socket.connect', None, ('localhost', 9))
     sys.audit('socket.connect', None, ('127.0.0.1', 9))
+    sys.audit('socket.connect', None, ('::1', 9, 0, 0))
     for event, *args in (
+        ('socket.connect', None, ('isolation.invalid', 9)),
+        ('socket.sendto', None, ('isolation.invalid', 9)),
+        ('socket.getaddrinfo', '192.0.2.1', 9, 0, 0, 0),
+        ('socket.getaddrinfo', '2001:db8::1', 9, 0, 0, 0),
+        ('socket.gethostbyname', '192.0.2.1'),
+        ('socket.gethostbyaddr', 'isolation.invalid'),
+        ('socket.gethostbyaddr', '2001:db8::1'),
+        ('socket.getnameinfo', ('isolation.invalid', 9)),
+        ('socket.getnameinfo', ('2001:db8::1', 9, 0, 0)),
+        ('socket.connect', None, ('localhost', 22386)),
+        ('socket.sendto', None, ('localhost', 22386)),
         ('socket.connect', None, ('192.0.2.1', 9)),
         ('socket.connect', None, ('2001:db8::1', 9, 0, 0)),
         ('socket.sendto', None, ('192.0.2.1', 9)),
