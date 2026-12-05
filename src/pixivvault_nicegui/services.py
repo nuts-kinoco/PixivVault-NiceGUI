@@ -558,6 +558,9 @@ class ApplicationServices:
         self.library_readonly_db = library_readonly_db
         self.library_image_root = library_image_root
         self._library_refresh_lock = asyncio.Lock()
+        self._bookmark_refresh_sequence = 0
+        self._bookmark_refresh_publication = None
+        self._bookmark_automatic_refresh = None
         if library_readonly_db is not None:
             from .library_repository import ReadonlyLibraryRepository
             from .local_media_adapter import ReadonlyLocalMediaCatalog
@@ -3596,6 +3599,39 @@ class ApplicationServices:
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
                                      return_batch_input=False, _verified_scope=None, _checkpoint=None):
         """Publish complete bookmark routes and their verified export account."""
+        if (not automatic or expected_account is not None or return_account or return_batch_input
+                or _verified_scope is not None or _checkpoint is not None):
+            return await self._refresh_bookmark_cache(
+                automatic=automatic, expected_account=expected_account, return_account=return_account,
+                return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint)
+
+        # Automatic views share a result, without serializing the library or
+        # making a caller with explicit execution/stop ownership join it.
+        reader = self.live_client
+        active = self._bookmark_automatic_refresh
+        if active is not None and active[0] is reader:
+            return await asyncio.shield(active[1])
+        future = asyncio.get_running_loop().create_future()
+        active = (reader, future)
+        self._bookmark_automatic_refresh = active
+        try:
+            result = await self._refresh_bookmark_cache(automatic=True)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
+        except Exception as error:
+            future.set_exception(error)
+            future.exception()  # The owner propagates the error even with no followers.
+            raise
+        else:
+            future.set_result(result)
+            return result
+        finally:
+            if self._bookmark_automatic_refresh is active:
+                self._bookmark_automatic_refresh = None
+
+    async def _refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
+                                      return_batch_input=False, _verified_scope=None, _checkpoint=None):
         from .batch_engine import BookmarkRunInput
         if expected_account is not None and self.live_client is None:
             from .batch_engine import RunNeedsConfirmation
@@ -3608,13 +3644,13 @@ class ApplicationServices:
         async with self._library_refresh_lock:
             if self.closing:
                 raise RuntimeError("application services are closed")
+            cache_store = self._bookmark_cache_store
             try:
-                cache_revision = (self._bookmark_cache_store.revision()
-                                  if self._bookmark_cache_store is not None else None)
+                cache_revision = cache_store.revision() if cache_store is not None else None
             except Exception:
                 self.bookmark_cache_persist_failed = True
-                self._bookmark_cache_store.close()
-                self._bookmark_cache_store = None
+                cache_store.close()
+                self._bookmark_cache_store = cache_store = None
                 cache_revision = None
             if automatic:
                 from datetime import datetime
@@ -3625,10 +3661,11 @@ class ApplicationServices:
                 if (not self.bookmark_auto_refresh_enabled() or
                         (self._cached_remote_bookmarks is not None and age is not None and age < 120)):
                     return self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
-            library_before = self.library
-            bookmark_before = getattr(self, '_bookmark_snapshot_token', None)
-        reader = self.live_client
-        exports = self.save_exports
+            self._bookmark_refresh_sequence += 1
+            sequence = self._bookmark_refresh_sequence
+            reader = self.live_client
+            exports = self.save_exports
+            repository = self.library_repository
         account = None
         read_scope = None
         mismatch = AccountMismatch() if expected_account is not None else None
@@ -3638,6 +3675,8 @@ class ApplicationServices:
                 _checkpoint()
             if self.closing or self.live_client is not reader:
                 raise RuntimeError('bookmark reader changed')
+            if self.library_repository is not repository:
+                raise RuntimeError('bookmark repository changed')
             if reader is None:
                 return
             if getattr(reader, '_closed', False):
@@ -3695,9 +3734,6 @@ class ApplicationServices:
             account = read_scope.account_id
             check_current_read()
             remote = tuple(record.as_artwork() for record in records)
-            local = self._cached_local_bookmarks
-            if self.library_repository is not None:
-                local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
         else:
             records, local = await asyncio.to_thread(self._read_legacy_source, 'bookmark_bundle')
             remote = None if records is None else tuple(record.as_artwork() for record in records)
@@ -3708,15 +3744,37 @@ class ApplicationServices:
         prepared = None
         catalog = None
         adopted = False
-        if self.managed_downloads is not None:
-            from .managed_download_catalog import build_managed_library
-            prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
-            catalog = prepared[1]
         try:
             async with self._library_refresh_lock:
-                if (self.library is not library_before
-                        or getattr(self, '_bookmark_snapshot_token', None) is not bookmark_before):
-                    raise RuntimeError("bookmark publication changed during refresh")
+                check_current_read()
+                previous = self._bookmark_refresh_publication
+                if previous is not None:
+                    previous_sequence, previous_scope, previous_token = previous
+                    same_owner = (read_scope is previous_scope or
+                                  (read_scope is not None and previous_scope is not None
+                                   and read_scope.reader is previous_scope.reader
+                                   and read_scope.account_id == previous_scope.account_id
+                                   and read_scope.epoch == previous_scope.epoch))
+                    if same_owner and previous_token is self._bookmark_snapshot_token:
+                        if previous_sequence > sequence:
+                            if return_batch_input:
+                                return BookmarkRunInput(read_scope, self._remote_records)
+                            snapshots = self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
+                            return (*snapshots, account) if return_account else snapshots
+                        if (cache_store is getattr(self, '_bookmark_persisted_store', None)
+                                and previous_token is getattr(self, '_bookmark_persisted_token', None)):
+                            cache_revision = self._bookmark_persisted_revision
+
+                # Read the current local inputs after any concurrent library
+                # reload. The Pixiv GETs have already completed outside this lock.
+                if reader is not None:
+                    local = self._cached_local_bookmarks
+                    if repository is not None:
+                        local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
+                if self.managed_downloads is not None:
+                    from .managed_download_catalog import build_managed_library
+                    prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
+                    catalog = prepared[1]
                 check_current_read()
                 from contextlib import nullcontext
                 # The final guarded entry is the admission point for this
@@ -3743,6 +3801,7 @@ class ApplicationServices:
                             self._legacy_local_bookmarks = tuple(local)
                     self._cached_remote_bookmarks = remote
                     self._bookmark_snapshot_token = object()
+                    self._bookmark_refresh_publication = (sequence, read_scope, self._bookmark_snapshot_token)
                     self._cached_local_bookmarks = local
                     with self._managed_target_lock:
                         self._remote_records = records or ()
@@ -3751,9 +3810,9 @@ class ApplicationServices:
                         self._bookmark_restore_attempted = True
                         from datetime import datetime
                         stamp = datetime.now().isoformat()
-                        if self._bookmark_cache_store is not None:
+                        if cache_store is not None and cache_store is self._bookmark_cache_store:
                             try:
-                                written = self._bookmark_cache_store.write(account, stamp, records,
+                                written = cache_store.write(account, stamp, records,
                                     expected_revision=cache_revision)
                                 self.bookmark_cache_persist_failed = not written
                                 if written and type(cache_revision) is int:
