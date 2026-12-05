@@ -1,6 +1,7 @@
 """Fail closed when an account-scoped result belongs to another account."""
 
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import re
 
@@ -40,6 +41,12 @@ class AccountScope:
     def verify_current(self, services, *, error=None) -> str:
         require_current_account(services, self.reader, self.account_id, error=error)
         return self.account_id
+
+    def verify_after_refresh(self, services) -> str:
+        # Wait for a fresh observation without starting another read.
+        lock = getattr(self.reader, '_identity_lock', None)
+        with (lock if lock is not None else nullcontext()):
+            return self.verify_current(services)
 
 
 @dataclass(frozen=True, slots=True)

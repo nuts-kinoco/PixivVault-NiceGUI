@@ -403,7 +403,7 @@ class AuthorMediaService:
         with self.lock:
             self._open()
             if scope is not None:
-                scope.verify_current(s)
+                scope.verify_after_refresh(s)
             with self._db() as db:
                 row = db.execute('SELECT spec,job_id,fingerprint FROM admissions WHERE operation_id=?',(operation_id,)).fetchone()
             if row is not None and row[0] != spec:
@@ -412,7 +412,7 @@ class AuthorMediaService:
             existing = next((j for j in jobs.snapshot() if operation_id in jobs.operation_ids(j.job_id)),None)
             if existing is not None:
                 if scope is not None:
-                    scope.verify_current(s)
+                    scope.verify_after_refresh(s)
                 fingerprint = self._bind(candidate,operation_id,existing)
                 return existing,False,fingerprint
             # This check shares the same RLock as configure_author_target/zip,
@@ -434,7 +434,7 @@ class AuthorMediaService:
             # rebase a frozen UI selection onto another client's generation.
             match = self._refresh_candidate(candidate)
             if scope is not None:
-                scope.verify_current(s)
+                scope.verify_after_refresh(s)
             if match is None or not match.eligible or canonical(match.admission()) != spec:
                 raise ValueError('author selection revision changed')
             with self._db() as db:
@@ -442,7 +442,7 @@ class AuthorMediaService:
                            (operation_id,candidate.key,spec))
             before={j.job_id for j in jobs.snapshot()}
             if scope is not None:
-                scope.verify_current(s)
+                scope.verify_after_refresh(s)
             if candidate.kind=='illustration':
                 owner=uuid4().hex
                 work=match.payload
@@ -452,7 +452,7 @@ class AuthorMediaService:
                         raise ValueError('author receipt changed')
                     record=(reader or s.live_client).get_artwork_download_record(candidate.work_id)
                     if scope is not None:
-                        scope.verify_current(s)
+                        scope.verify_after_refresh(s)
                     if (record.author_id!=candidate.author_id or record.illustration_type!=candidate.work_type
                             or record.page_count!=candidate.page_count or not record.page_count_known):
                         raise ValueError('author detail changed')
