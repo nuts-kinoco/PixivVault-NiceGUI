@@ -10,11 +10,25 @@ import pytest
 def _require_loopback_audit_guard():
     # Emit the real CPython audit event without calling connect or DNS.
     sys.audit('socket.connect', None, ('127.0.0.1', 9))
-    try:
-        sys.audit('socket.connect', None, ('192.0.2.1', 9))
-    except PermissionError:
-        return
-    raise RuntimeError('loopback mode requires an active network audit guard')
+    for event, *args in (
+        ('socket.connect', None, ('192.0.2.1', 9)),
+        ('socket.connect', None, ('2001:db8::1', 9, 0, 0)),
+        ('socket.sendto', None, ('192.0.2.1', 9)),
+        ('socket.sendto', None, ('2001:db8::1', 9, 0, 0)),
+        ('socket.getaddrinfo', 'isolation.invalid', 9, 0, 0, 0),
+        ('socket.gethostbyname', 'isolation.invalid'),
+        ('socket.gethostbyaddr', '192.0.2.1'),
+        ('socket.getnameinfo', ('192.0.2.1', 9)),
+        ('socket.connect', None, ('127.0.0.1', 22386)),
+        ('socket.connect', None, ('::1', 22386, 0, 0)),
+        ('socket.sendto', None, ('127.0.0.1', 22386)),
+        ('socket.sendto', None, ('::1', 22386, 0, 0)),
+    ):
+        try:
+            sys.audit(event, *args)
+        except PermissionError:
+            continue
+        raise RuntimeError(f'loopback mode requires an active network audit guard: {event} allowed {args!r}')
 
 
 @pytest.fixture(autouse=True)

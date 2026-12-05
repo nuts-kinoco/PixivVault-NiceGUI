@@ -426,7 +426,7 @@ class RankingView(RankingCardMenus):
             if candidate_provider is not None:
                 self.pin = self.proxy.images = candidate_provider
             self.page=merged
-            self.render()
+            visible_items = self.render()
             if candidate_provider is not None and old_pin is not None:
                 old_pin.close()
             self._image_records, self._image_reader = records, reader
@@ -439,8 +439,12 @@ class RankingView(RankingCardMenus):
                       if query.mode in ('monthly','rookie') and not query.tag else '')
             if query.tag:
                 self._fetched_at = None
-            elif not append or merged.items != old_page.items:
+            elif not append:
                 self._fetched_at = datetime.now()
+            elif merged.items != old_page.items:
+                previous_items = {item.record.work_id: item for item in old_page.items}
+                if any(previous_items.get(item.record.work_id) != item for item in visible_items or ()):
+                    self._fetched_at = datetime.now()
             self.notice.set_text(f'{self._timed_order_label()} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note + self._borrowed_ranking_note(merged))
@@ -530,6 +534,7 @@ class RankingView(RankingCardMenus):
         self.gallery.replace_artworks(tuple(i.record.as_artwork() for i in items), keep_viewer=keep_viewer)
         self.gallery.more_cell.set_visibility(not self.page.exhausted)
         self._sync_result_controls()
+        return items
     async def open_unknown(self,work_id,provider,epoch,request):
         from ..request_policy import request_scope
 

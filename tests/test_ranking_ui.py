@@ -444,7 +444,7 @@ async def test_official_ranking_does_not_label_a_missing_rank_as_first(missing):
         services.close()
 
 
-@pytest.mark.parametrize('outcome', ['failed-refresh', 'empty-append', '404-append', 'duplicate-append'])
+@pytest.mark.parametrize('outcome', ['failed-refresh', 'empty-append', '404-append', 'duplicate-append', 'hidden-append'])
 async def test_ranking_retains_the_previous_fetch_time_without_new_results(outcome, monkeypatch):
     from datetime import datetime
     from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
@@ -470,14 +470,20 @@ async def test_ranking_retains_the_previous_fetch_time_without_new_results(outco
                 reader.failure = HTTPStatusRejected(404)
             elif outcome == 'empty-append':
                 reader.rows = []
+            elif outcome == 'hidden-append':
+                monkeypatch.setattr(view, 'hidden_work_ids', lambda: frozenset({'126'}))
+                reader.rows = [dict(row(126), rank=3)]
             await view.load(append=outcome != 'failed-refresh')
 
             assert list(view.gallery.cards) == ['123']
             assert '取得時刻: 09:07' in view.notice.text
             if outcome == 'failed-refresh':
                 assert '前の一覧を保持' in view.notice.text
-            elif outcome != 'duplicate-append':
+            elif outcome in ('empty-append', '404-append'):
                 assert 'これ以上のページはありません' in view.notice.text
+            elif outcome == 'hidden-append':
+                assert view.page.page == 2 and not view.page.exhausted
+                assert [item.record.work_id for item in view.page.items] == ['123', '126']
 
             reader.failure = None
             reader.rows = [row(124)]
