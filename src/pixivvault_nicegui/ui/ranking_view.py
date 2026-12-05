@@ -28,6 +28,7 @@ class _RankingGallery(GalleryView):
     def __init__(self, services, *, card_size='large', on_size_change=None, defer_empty_viewer=False,
                  toolbar_host=None):
         self._unavailable_works = set()
+        self.official_ranks = None
         super().__init__(services, card_size=card_size, on_size_change=on_size_change,
                          defer_empty_viewer=defer_empty_viewer, toolbar_host=toolbar_host)
 
@@ -41,8 +42,9 @@ class _RankingGallery(GalleryView):
 
     def _card_data(self, art, rank):
         data = super()._card_data(art, rank)
-        official_rank = self.owner._official_ranks.get(art.work_id)
-        data['rank'] = f'#{official_rank}' if official_rank else ''
+        if self.official_ranks is not None:
+            official_rank = self.official_ranks.get(art.work_id)
+            data['rank'] = f'#{official_rank}' if official_rank else ''
         if art.work_id in self._unavailable_works:
             data['open_without_image'] = False
         return data
@@ -137,7 +139,6 @@ class RankingView(RankingCardMenus):
         self._condition_task=None;self._condition_pending=False;self._syncing_controls=False
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
         self._ranking_date = None
-        self._official_ranks = {}
         self._fetched_at = None
         self._image_records = {}
         self._image_reader = None
@@ -350,9 +351,10 @@ class RankingView(RankingCardMenus):
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
         self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
     def _timed_order_label(self):
-        if self._fetched_at is None:
+        fetched_at = getattr(self, '_fetched_at', None)
+        if fetched_at is None:
             return self.page.order_label
-        return f'取得時刻: {self._fetched_at:%H:%M} · {self.page.order_label}'
+        return f'取得時刻: {fetched_at:%H:%M} · {self.page.order_label}'
 
     def _retained_notice(self,text):
         return text+(f' 前の一覧を保持しています。{self._timed_order_label()}' if self.page is not None else '')
@@ -521,8 +523,7 @@ class RankingView(RankingCardMenus):
         items=self.page.items if self.page.query.tag else sorted_items(
             self.page.items,self.sort.value,borrowed=self.page.route=='borrowed')
         if hidden:items=tuple(i for i in items if i.record.work_id not in hidden)
-        self._official_ranks = ({item.record.work_id: item.rank for item in items if item.rank}
-                                if not self.page.query.tag else {})
+        self.gallery.official_ranks = {item.record.work_id: item.rank for item in items if item.rank}
         self.gallery._unavailable_works = {item.record.work_id for item in items if item.unavailable}
         self.gallery.empty.set_text('取得した条件に該当する作品がありません。')
         # The hidden work leaves the ranking while its open viewer retains the selection.

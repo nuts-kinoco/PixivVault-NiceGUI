@@ -55,6 +55,7 @@ async def test_personal_actual_controls_append_filter_and_persistence(tmp_path,m
             assert view.r18.enabled and view.r18.value is True  # FL-J12: 元は既定 ON・借用検索が使えるときは操作できる
             view.add_tag('tag');assert view.selected_tags()==('tag',)
             view.add_tag('tag');await view.load();first=view.gallery.cards['123'];assert view.page.offset==1
+            assert first.data['rank'] == '#1'
             transport.response={'illusts':[raw(124)],'next_url':'next'};await view.load(append=True)
             assert view.gallery.cards['123'] is first and len(view.gallery.cards)==2 and pins[0].closed
             view._toggle_filters()
