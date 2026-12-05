@@ -132,12 +132,12 @@ def zoom_page(browser_fixture, request, tmp_path_factory):
     if audit.QUIET.is_file():
         pytest.skip('D6 quiet window')
     zoom = getattr(request, 'param', 100)
-    work = tmp_path_factory.mktemp('common-ui-edge')
+    work = tmp_path_factory.mktemp('common-ui-chromium')
     context = runner.chromium.launch_persistent_context(
         audit.browser_profile(work, zoom), channel='chromium', headless=True,
         accept_downloads=False, service_workers='block', reduced_motion='reduce',
         env=os.environ | {'LOCALAPPDATA': str(work / 'local'), 'APPDATA': str(work / 'roaming')},
-        args=['--disable-gpu', '--disable-background-networking', '--no-proxy-server',
+        args=['--disable-gpu', '--disable-background-networking', '--proxy-server=http://127.0.0.1:1',
               '--disable-crash-reporter', '--no-first-run',
               '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
     )

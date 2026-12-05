@@ -140,7 +140,6 @@ def test_all_round_buttons_are_circular_across_viewports(tmp_path):
     try:
         _wait_ready(proc)
         with playwright.sync_playwright() as runner, runner.chromium.launch(
-            channel='chromium',
             headless=True,
             env=os.environ | {'LOCALAPPDATA': str(tmp_path / 'local'), 'APPDATA': str(tmp_path / 'roaming')},
             args=['--disable-gpu', '--disable-background-networking', '--no-proxy-server',

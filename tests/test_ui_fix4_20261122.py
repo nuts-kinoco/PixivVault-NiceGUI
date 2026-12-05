@@ -52,6 +52,7 @@ def library_browser(tmp_path_factory):
             str(base / 'browser'), channel='chromium', headless=True, env=browser_env,
             viewport={'width': 1280, 'height': 800}, service_workers='block',
             args=['--disable-gpu', '--disable-background-networking', '--no-first-run',
+                  '--proxy-server=http://127.0.0.1:1',
                   '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
         ) as browser:
             browser.route('**/*', lambda route: route.continue_() if route.request.url.startswith(url + '/') else route.abort())

@@ -258,7 +258,7 @@ def _browser():
     from playwright.sync_api import sync_playwright
     pw = sync_playwright().start()
     try:
-        return pw, pw.chromium.launch(channel='chromium', headless=True)
+        return pw, pw.chromium.launch(headless=True)
     except Exception:
         pw.stop()
         pytest.skip('同梱 Chromium が起動できない')
