@@ -125,10 +125,13 @@ def test_healthy_display_batch_yields_to_waiting_operation(tmp_path, monkeypatch
 def test_other_process_sends_after_the_live_batch(tmp_path, open_during_batch):
     local, shared, credential = linked_owners(tmp_path)
     first_sent, release = Event(), Event()
+    display_finished = tmp_path / 'display-finished'
+    child_sends = tmp_path / 'child-sends'
 
     def wire(*_):
         first_sent.set()
         assert release.wait(10)
+        display_finished.touch()
         return b'fixture'
 
     script = '''
@@ -145,6 +148,14 @@ from contextlib import closing
 
 profile, owner, cookie = map(Path, sys.argv[1:4])
 open_during_batch = sys.argv[4] == 'during'
+display_finished, child_sends = map(Path, sys.argv[5:7])
+
+def send(*_):
+    phase = 'after-display' if display_finished.exists() else 'before-display'
+    with child_sends.open('a', encoding='ascii') as log:
+        log.write(phase + '\\n')
+    return b'fixture'
+
 def await_batch():
     print('ready', flush=True)
     assert sys.stdin.readline().strip() == 'go'
@@ -168,7 +179,7 @@ shared = ManagedUserNetworkStopScope(owner)
 local.shared_owner = shared
 with closing(NativeProfileStore(profile)) as store:
     with create_shared_profile_reader(local, cookie, shared.gate, shared_owner_check=shared._check_owner,
-                                      transport=lambda *_: b'fixture') as reader:
+                                      transport=send) as reader:
         coordinator = CookieExpiryCoordinator(store, None)
         coordinator.register(reader)
         if not open_during_batch:
@@ -182,7 +193,8 @@ with closing(NativeProfileStore(profile)) as store:
             coordinator = CookieExpiryCoordinator(store, None)
             coordinator.register(reader)
             child_args = [sys.executable, '-B', '-c', script, str(local.root), str(shared.root),
-                          str(credential), 'during' if open_during_batch else 'before']
+                          str(credential), 'during' if open_during_batch else 'before',
+                          str(display_finished), str(child_sends)]
             with subprocess.Popen(child_args, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   creationflags=subprocess.CREATE_NO_WINDOW) as child:
@@ -199,6 +211,7 @@ with closing(NativeProfileStore(profile)) as store:
                     assert image.result(5) == b'fixture'
                     assert pool.submit(child.stdout.readline).result(5).strip() == b'sent'
                     assert child.wait(5) == 0
+                    assert child_sends.read_text(encoding='ascii').splitlines() == ['after-display']
                 finally:
                     release.set()
                     if child.poll() is None:

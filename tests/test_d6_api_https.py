@@ -4,14 +4,14 @@ import gzip
 from select import select
 import socket
 import ssl
-from threading import Thread, Timer
-from time import monotonic, time
-from types import SimpleNamespace
+from threading import Thread
+from time import monotonic
 
 import pytest
 
 from d6_api_tls_fixture import BODY, CDN, EXTRA, HOST, PACKED, loopback, write_cookie
-from pixivvault_nicegui import owned_https, pixiv_read_client, request_policy
+from read_test_clock import LogicalTimer, ReadClock
+from pixivvault_nicegui import owned_https
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
 from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
 from pixivvault_nicegui.pixiv_read_client import (
@@ -109,29 +109,28 @@ def test_pool_is_per_reader_and_cookie_free_cdn_never_reuses_api_socket(tmp_path
         assert get(second) == BODY and wire.connections == 3
 
 
-def expire_after_received_get(monkeypatch, wire):
-    now = monotonic()
-    deadline = now + .25
-    clock = SimpleNamespace(monotonic=lambda: now, time=time)
-    read_headers = owned_https.OwnedHTTPSConnection.getresponse
+def expire_during_header_read(monkeypatch, wire, observed):
+    clock = ReadClock(monkeypatch, owned_https)
+    deadline = clock.monotonic() + .25
+    read_socket = ssl.SSLSocket.recv_into
 
-    class ClockDrivenTimer(Timer):
-        def start(self):
-            # The response hook advances logical time; no wall-clock wakeup is due.
-            pass
-
-    def read_after_deadline(connection):
-        nonlocal now
-        assert connection.owner.reused_dispatch
+    def read_and_expire(sock, *args, **kwargs):
+        if sock.server_side or observed:
+            return read_socket(sock, *args, **kwargs)
+        # The header parser is now asking the reused TLS socket for bytes.
+        # Hold the deadline until the server has actually accepted this GET.
         assert wire.entered.wait(2)
         assert len(wire.requests) == 2 and wire.connections == 1
-        now = deadline
-        return read_headers(connection)
+        observed.append("header receive entered")
+        clock.advance_to(deadline)
+        try:
+            return read_socket(sock, *args, **kwargs)
+        except TimeoutError:
+            observed.append("header socket timed out")
+            raise
 
-    for module in (owned_https, pixiv_read_client, request_policy):
-        monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(owned_https, "Timer", ClockDrivenTimer)
-    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, "getresponse", read_after_deadline)
+    monkeypatch.setattr(owned_https, "Timer", LogicalTimer)
+    monkeypatch.setattr(ssl.SSLSocket, "recv_into", read_and_expire)
     return deadline
 
 
@@ -143,9 +142,10 @@ def test_failed_reused_attempt_discards_without_implicit_replay(
     with create_exact_managed_read_client(write_cookie(tmp_path), gate) as client:
         assert get(client) == BODY
         wire.reply = 200, disposition, b"{}"
+        header_read = []
         try:
             with monkeypatch.context() as scoped:
-                deadline = (expire_after_received_get(scoped, wire) if disposition == "wait"
+                deadline = (expire_during_header_read(scoped, wire, header_read) if disposition == "wait"
                             else monotonic() + 3)
                 with request_scope(allow_retry=False), pytest.raises(error):
                     client._get("identity", EXTRA, deadline=deadline)
@@ -153,6 +153,8 @@ def test_failed_reused_attempt_discards_without_implicit_replay(
             wire.release.set()
         assert wire.peers[0].finished.wait(2)
         assert len(wire.requests) == 2 and wire.connections == 1
+        if disposition == "wait":
+            assert header_read == ["header receive entered", "header socket timed out"]
         wire.reply = 200, "negotiate", BODY
         assert get(client) == BODY and wire.connections == 2
         assert [request[0] for request in wire.requests] == [0, 0, 1]

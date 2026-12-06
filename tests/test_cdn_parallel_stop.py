@@ -364,13 +364,13 @@ def test_cdn_owner_check_covers_only_already_joined_requests(tmp_path, monkeypat
 
 
 def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_network_stop_cdn_batch import _OwnerCheck
     from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError
 
     local, shared, credential = linked_owners(tmp_path)
-    from pixivvault_nicegui.managed_network_stop_cdn_batch import _OwnerCheck
-
-    first_sent, first_check, second_check, release, finish = (Event() for _ in range(5))
+    first_sent, first_check, release, finish = (Event() for _ in range(4))
     checks, sent, waits = [], [], []
+    trace_lock = Lock()
     init_check = _OwnerCheck.__init__
 
     def observe_first_check(check):
@@ -381,13 +381,18 @@ def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_pat
     monkeypatch.setattr(_OwnerCheck, '__init__', observe_first_check)
 
     def validate():
-        checks.append(None)
-        if len(checks) == 1:
-            first_check.set()
-            assert release.wait(5)
-        else:
-            second_check.set()
-            raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+        with trace_lock:
+            number = 1 + sum(phase == 'start' for phase, _ in checks)
+            checks.append(('start', number))
+        try:
+            if number == 1:
+                first_check.set()
+                assert release.wait(5)
+            else:
+                raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+        finally:
+            with trace_lock:
+                checks.append(('end', number))
 
     def wire(request, *_):
         sent.append(request.full_url)
@@ -408,15 +413,14 @@ def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_pat
                 assert first_check.wait(3)
                 later = late_worker.submit(reader.get_display_image_bytes, image(2))
                 assert waits[0].wait(3), 'late owner check did not wait for the in-flight proof'
-                assert not second_check.is_set()
                 release.set()
                 with pytest.raises(ManagedNetworkGateStorageError):
                     later.result(3)
-                assert second_check.is_set()
             finally:
                 release.set()
                 finish.set()
             assert primary.result(3) == next_image.result(3) == b'image'
+    assert checks == [('start', 1), ('end', 1), ('start', 2), ('end', 2)]
     assert sorted(sent) == [image(0), image(1)]
 
 
