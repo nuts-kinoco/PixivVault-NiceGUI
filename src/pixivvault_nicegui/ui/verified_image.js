@@ -93,7 +93,8 @@ export default {
   },
   data() {
     return { frames: [], imageNodes: new Map(), displayVersion: 0, version: 0,
-             preloadFrame: null, preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null };
+             preloadFrame: null, preloadSerial: 0, firstFrame: null, firstSequence: 0,
+             state: 'empty', elapsed: 0, floatingTarget: null };
   },
   computed: {
     verificationRequest() {
@@ -103,7 +104,8 @@ export default {
       return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id];
     },
     renderedFrames() {
-      return this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
+      const frames = this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
+      return this.firstFrame ? [...frames, this.firstFrame] : frames;
     },
   },
   watch: {
@@ -126,9 +128,31 @@ export default {
     clearTimeout(this.elapsedTimer);
     this.frames = [];
     this.preloadFrame = null;
+    this.firstFrame = null;
     this.imageNodes.clear();
   },
   methods: {
+    startRecommendation(path) {
+      const current = this.firstFrame || this.frames.find(frame => frame.path === path);
+      if (current?.path === path) {
+        const image = this.imageNodes.get(current.id);
+        if (!image?.complete || image.naturalWidth) return true;
+      }
+      // A different explicit click retires even an already-adopted frame
+      // that is still decoding, before the next server update arrives.
+      const url = this.imageUrl(path + this.retireRecommendation() + '.png');
+      const frame = {id: --this.preloadSerial, path, url};
+      this.firstFrame = frame;
+      frame.decoded = this.decodeFrame(frame);
+      // The matching server selection consumes this result, including errors.
+      frame.decoded.catch(() => {});
+      return true;
+    },
+    retireRecommendation() {
+      if (this.firstFrame || this.frames.some(frame => frame.path)) ++this.version;
+      this.firstFrame = null;
+      return ++this.firstSequence;
+    },
     startLoading() {
       this.state = 'loading';
       this.elapsed = 0;
@@ -214,9 +238,14 @@ export default {
       }
     },
     async verify() {
-      const version = ++this.version;
       const source = this.src || '';
       const reportedSource = this.event_source || source;
+      const url = this.imageUrl(source);
+      const first = source.startsWith('/media/recommend-open/') ? this.firstFrame : null;
+      // A late viewer update must neither reveal another click nor reissue its GET.
+      if (source.startsWith('/media/recommend-open/') &&
+          first?.url !== url.split('#', 1)[0]) return;
+      const version = ++this.version;
       const continuing = source && this.preparingSource && this.preparingSource === reportedSource;
       this.preparingSource = this.awaiting_source ? reportedSource : null;
       if (!continuing) clearTimeout(this.elapsedTimer);
@@ -258,7 +287,6 @@ export default {
         return;
       }
       if (!continuing) this.startLoading();
-      const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
       // The verified-view query only restricts whether that route can read
@@ -266,11 +294,14 @@ export default {
       const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) &&
         preloaded.owner + 1 === this.request_id &&
         preloaded.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
-      let candidate = warmed ? preloaded : {id: version, url};
+      let candidate = first || (warmed ? preloaded : {id: version, url});
       this.frames = [...this.frames, candidate];
+      if (first) this.firstFrame = null;
       try {
         let image;
-        if (warmed) {
+        if (first) {
+          image = await first.decoded;
+        } else if (warmed) {
           try {
             image = candidate.ready ? this.imageNodes.get(candidate.id) : await candidate.decoded;
           } catch (_) {

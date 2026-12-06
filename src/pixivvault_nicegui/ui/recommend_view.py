@@ -14,7 +14,9 @@ from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
-from ..recommendation_media import RecommendationDisplayGroup, RecommendationMediaSnapshot, RecommendationVisual
+from ..recommendation_media import (RecommendationDisplayGroup, RecommendationMediaSnapshot,
+                                    RecommendationMediaUnavailable, RecommendationVisual)
+from ..request_policy import request_scope
 from ..viewer_metadata import pixiv_url
 from .action_controls import notify_action, primary_button
 from .card_size_control import size_buttons, update_size_buttons
@@ -59,11 +61,12 @@ class RecommendView:
         self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
         self._resolved_details={}
+        self._card_open_sequence = 0
         self._visual_display=None;self._visual_shadow=None
         self._author_browser=None
         self.client=ui.context.client
         self._card_actions=CardActions(services,lambda text:self.notice.set_text(text),lambda:self.active and not self.closed)
-        with ui.column().classes('pv-metadata-view pv-tone-recommend w-full').props('data-testid=recommend-view data-busy=false') as self.root:
+        with ui.column().classes('pv-metadata-view pv-tone-recommend w-full').props('data-testid=recommend-view data-busy=false data-recommend-epoch=0') as self.root:
             with ui.row().classes('pv-nav-fixed-tools pv-tone-toolbar w-full') as tools:
                 ui.label('おすすめ').classes('pv-library-heading pv-serif-heading')
                 ui.space()
@@ -157,6 +160,7 @@ class RecommendView:
         active=bool(active) and not self.closed
         if active==self.active:return
         self.active=active;self.epoch+=1
+        self.root.props['data-recommend-epoch'] = str(self.epoch)
         self._recommend_viewer.set_viewer_active(active)
         if not active:
             self._management_menu.close()
@@ -623,13 +627,58 @@ class RecommendView:
         work=RecommendationWork(art.work_id,art.title,art.author_id,art.author,tags=art.tags)
         return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current)
 
-    async def open_work(self,work_id,*,generation,work_ids=None,navigating=False):
+    def _bind_card_open(self, card, work, generation, work_ids):
+        def open_card(event):
+            payload = event.args
+            sequence = payload.get('sequence') if isinstance(payload, dict) else None
+            if type(sequence) is int:
+                if payload.get('epoch') != str(self.epoch):
+                    return
+            else:
+                sequence = None
+            return self.open_work(work.work_id, generation=generation, work_ids=work_ids,
+                                  click_sequence=sequence)
+
+        click = None
+        enter = 'event => {event.preventDefault();emit();}'
+        if (getattr(core.app.state, 'recommendation_open', False)
+                and isinstance(self._media, RecommendationMediaSnapshot)):
+            async def open_first(epoch, sequence, source, current_catalog):
+                def owns_media():
+                    return (self.client.has_socket_connection
+                            and current_catalog() is self.services.images)
+
+                if epoch == self.epoch and owns_media():
+                    return await self.open_work(work.work_id, generation=generation, work_ids=work_ids,
+                                                click_sequence=sequence, first_image_source=source,
+                                                media_current=owns_media)
+
+            image_id = self._recommend_viewer.viewer_image.id
+            dispatch = f"""const image = getElement({image_id});
+                const epoch = document.getElementById('{self.root.html_id}')?.dataset.recommendEpoch;"""
+            if work.work_id not in self._media.reserved and work.illust_type != 2:
+                card.open_recommendation_image = open_first
+                prefix = f'/media/recommend-open/{self.client.id}/{card.id}/'
+                dispatch += f"""if (epoch !== undefined && window.did_handshake && window.socket?.connected &&
+                        image?.startRecommendation?.('{prefix}' + epoch + '/')) return;"""
+            dispatch += "emit({epoch, sequence: image?.retireRecommendation?.()});"
+            click = f"event => {{{dispatch}}}"
+            enter = f"event => {{event.preventDefault(); if (!event.repeat) {{{dispatch}}}}}"
+        card.on('click', open_card, js_handler=click)
+        card.on('keydown.enter', open_card, js_handler=enter)
+
+    async def open_work(self,work_id,*,generation,work_ids=None,navigating=False,
+                        click_sequence=None, first_image_source=None, media_current=None):
         if (self.closed or not self.active or self.busy
                 or not self._card_generation_current(generation) or self._media is None):return
         if work_ids is None:
             work_ids = next((ids for ids in self._viewer_lists.values() if work_id in ids), ())
         if work_id not in work_ids:
             return
+        if click_sequence is not None:
+            if not self._card_open_sequence < click_sequence <= 2**53 - 1:
+                return
+            self._card_open_sequence = click_sequence
         viewer = self._recommend_viewer
         if (self._opening is None and self._selection_media is self._media
                 and viewer.has_selection(work_id, work_ids)):
@@ -650,7 +699,19 @@ class RecommendView:
             return (self.active and not self.closed and epoch==self.epoch
                 and self._card_generation_current(generation) and request==self._open_generation
                 and not getattr(self.services, 'closing', False) and self._media is media
+                and (media_current is None or media_current())
                 and reader is (getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)))
+        def guarded_read(method, *args):
+            def check():
+                if not current():
+                    raise RecommendationMediaUnavailable()
+
+            with request_scope(checkpoint=check, before_send=check, wait_checkpoint=check):
+                check()
+                result = method(*args)
+                check()
+                return result
+
         selection=None
         try:
             resolved=None
@@ -663,14 +724,23 @@ class RecommendView:
                     resolved = None
                 if resolved is None:
                     self.notice.set_text('作品のページ情報を確認しています…')
-                    resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
+                    # Preserve the normal background lane. Reject a retired
+                    # HTTP selection at the existing dispatch checkpoints too.
+                    if first_image_source is None:
+                        resolved = await asyncio.to_thread(media.read_detail, work_id)
+                    else:
+                        resolved = await asyncio.to_thread(guarded_read, media.read_detail, work_id)
                     if not current():return
                     self._resolved_details[work_id] = (reader, resolved)
             if selection is None:
                 selection=media.select(work_id,resolved)
             if selection.images is not None and selection.images.needs_metadata(work_id):
                 self.notice.set_text('作品のページ情報を確認しています…')
-                artwork=await asyncio.to_thread(selection.images.prepare_artwork,work_id)
+                prepare = selection.images.prepare_artwork
+                if first_image_source is None:
+                    artwork = await asyncio.to_thread(prepare, work_id)
+                else:
+                    artwork = await asyncio.to_thread(guarded_read, prepare, work_id)
                 if not current():return
                 if artwork is None or artwork.work_id!=work_id:
                     raise ValueError('recommendation page identity changed')
@@ -678,8 +748,12 @@ class RecommendView:
                 selection.artwork=replace(artwork,x_restrict=selection.artwork.x_restrict)
             if not current():return
             media.ensure_source(work_id)
+            images = selection.images
+            first_source = (first_image_source if images is not None and first_image_source is not None
+                            and work_id not in media.reserved and not images.is_animation(work_id) else None)
             self._recommend_viewer.show(
                 selection, card_size=self.card_size, work_ids=work_ids,
+                first_image_source=first_source,
                 source_check=media.ensure_source if selection.images is None else None,
                 view_observer=media.borrowed_view_observer if selection.images is None else None,
                 on_select_work=lambda target: self.open_work(
@@ -691,6 +765,11 @@ class RecommendView:
                 old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
             self.notice.set_text('')
+            if first_source is not None:
+                # The browser already requested this frame. Its response uses
+                # the same pinned registry, gate and byte validation as /media.
+                blob = await asyncio.to_thread(guarded_read, images.get, work_id, 0, 'view')
+                return blob if current() else None
         except Exception:
             if current():
                 self.notice.set_text('作品情報や画像を準備できません。画面を開き直すか、カードを押して再試行してください。')
@@ -1025,11 +1104,7 @@ class RecommendView:
                                     f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
                                 if not work.deleted:
                                     preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                    def open_card(e, w=work.work_id, g=generation, ids=work_ids):
-                                        return self.open_work(w, generation=g, work_ids=ids)
-                                    preview.on('click', open_card)
-                                    preview.on('keydown.enter', open_card,
-                                        js_handler='event => {event.preventDefault();emit();}')
+                                    self._bind_card_open(preview, work, generation, work_ids)
                                 else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
                                 thumbnail=None
                                 caption='サムネイル未取得'
