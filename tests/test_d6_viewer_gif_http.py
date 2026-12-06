@@ -184,4 +184,10 @@ def test_viewer_http_resource_routes_are_covered():
     routes = [node.args[0].value for node in ast.walk(tree)
               if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
               and node.func.attr == 'add_api_route']
-    assert sorted(routes) == ['/media/viewer-gif/{key}.gif', '/media/{work_id}/{page_no}/{variant}.png']
+    assert sorted(routes) == [
+        # The real route, including its selection guards, is exercised in
+        # test_request57_recommend_open.py.
+        '/media/recommend-open/{client_id}/{card_id}/{epoch}/{sequence}.png',
+        '/media/viewer-gif/{key}.gif',
+        '/media/{work_id}/{page_no}/{variant}.png',
+    ]
