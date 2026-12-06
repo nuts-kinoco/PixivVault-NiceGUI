@@ -248,6 +248,9 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true] {
   display:flex !important; visibility:hidden; opacity:0; pointer-events:none;
 }
+/* Give the first decoded image its final geometry before revealing the viewer. */
+.pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true]
+  [data-testid=recommend-viewer-image] img:only-of-type { position:static !important; }
 .pv-viewer .q-btn { color:var(--pv-text) !important; }
 .pv-viewer-header-action { border:1px solid var(--pv-border); border-radius:8px; height:32px; min-height:32px; background:var(--pv-surface) !important; font-size:12px; font-weight:400; }
 .pv-viewer-header-action .q-icon { font-size:14px; }
