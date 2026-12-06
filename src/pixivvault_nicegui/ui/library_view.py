@@ -265,7 +265,7 @@ class LibraryView(ViewerController):
                 self._remember_scroll(self.pages_scroll)
 
             for button in (self.detail_back, detail_close):
-                button.on('click', self.close_author, js_handler=f"""() => {{
+                button.on('click', self._receive_author_return, js_handler=f"""() => {{
                     const root = document.getElementById('{self.root.html_id}');
                     const authors = document.getElementById('{self.authors_panel.html_id}');
                     const pages = document.getElementById('{self.pages_panel.html_id}');
@@ -1866,6 +1866,9 @@ class LibraryView(ViewerController):
                             replaceFallback: authors}});
                     }});
                 }})()''')
+
+    def _receive_author_return(self, event) -> None:
+        self.close_author(event)
 
     def close_author(self, event=None) -> None:
         if event is not None:

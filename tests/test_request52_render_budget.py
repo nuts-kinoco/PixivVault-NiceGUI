@@ -171,15 +171,34 @@ assert.equal(deadlines.size, 0);
 
 
 @pytest.mark.asyncio
-async def test_author_return_rejects_an_older_browser_generation(library):
-    from types import SimpleNamespace
+@pytest.mark.parametrize('test_id', ['library-back', 'library-detail-close'])
+@pytest.mark.parametrize('invalid', [False, True], ids=['stale', 'malformed'])
+async def test_author_return_dispatches_and_validates_browser_generation(library, test_id, invalid):
+    view, _, client = library
+    button = next(element for element in view.pages_panel.descendants()
+                  if element.props.get('data-testid') == test_id)
+    listener = next(event for event in button._event_listeners.values() if event.type == 'click')
 
-    view, _, _ = library
+    def deliver(generation):
+        client.handle_event({'id': button.id, 'listener_id': listener.id,
+                             'args': [json.dumps(generation)]})
+
     view.open_author('demo-author-01')
-    view.close_author(SimpleNamespace(args='invalid'))
-    assert 'data-author-return-ack' not in view.root.props
-    view.close_author(SimpleNamespace(args=str(view.state.generation - 1)))
-    assert view.state.selected_author_id == 'demo-author-01'
-    view.close_author(SimpleNamespace(args=str(view.state.generation)))
+    first_generation = str(view.state.generation)
+    deliver(first_generation)
     assert view.state.selected_author_id is None
     assert not view.page_cards
+
+    # The original click arrives after its retry closed A and the user opened B.
+    view.open_author('demo-author-02')
+    prior_ack = view.root.props.get('data-author-return-ack')
+    deliver('invalid' if invalid else first_generation)
+    assert view.state.selected_author_id == 'demo-author-02'
+    assert view.root.props.get('data-author-return-ack') == (prior_ack if invalid else first_generation)
+    current = str(view.state.generation)
+    deliver(current)
+    assert view.root.props['data-author-return-ack'] == current
+    closed_generation = view.state.generation
+    deliver(current)
+    assert view.state.selected_author_id is None
+    assert view.state.generation == closed_generation
