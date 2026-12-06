@@ -10,6 +10,7 @@ from time import monotonic
 import pytest
 
 from d6_api_tls_fixture import BODY, CDN, EXTRA, HOST, PACKED, loopback, write_cookie
+from read_test_clock import LogicalTimer, ReadClock
 from pixivvault_nicegui import owned_https
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
 from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
@@ -108,22 +109,55 @@ def test_pool_is_per_reader_and_cookie_free_cdn_never_reuses_api_socket(tmp_path
         assert get(second) == BODY and wire.connections == 3
 
 
+def expire_during_header_read(monkeypatch, wire, observed):
+    clock = ReadClock(monkeypatch, owned_https)
+    deadline = clock.monotonic() + .25
+    read_socket = ssl.SSLSocket.recv_into
+
+    def read_and_expire(sock, *args, **kwargs):
+        if sock.server_side or observed:
+            return read_socket(sock, *args, **kwargs)
+        # The header parser is now asking the reused TLS socket for bytes.
+        # Hold the deadline until the server has actually accepted this GET.
+        assert wire.entered.wait(2)
+        assert len(wire.requests) == 2 and wire.connections == 1
+        observed.append("header receive entered")
+        clock.advance_to(deadline)
+        try:
+            return read_socket(sock, *args, **kwargs)
+        except TimeoutError:
+            observed.append("header socket timed out")
+            raise
+
+    monkeypatch.setattr(owned_https, "Timer", LogicalTimer)
+    monkeypatch.setattr(ssl.SSLSocket, "recv_into", read_and_expire)
+    return deadline
+
+
 @pytest.mark.parametrize(("disposition", "error"), [
     ("wait", ReadDeadlineExceeded), ("drop", TransportFailed), ("short", ResponseRejected),
 ])
-def test_failed_reused_attempt_discards_without_implicit_replay(tmp_path, gate, wire, disposition, error):
+def test_failed_reused_attempt_discards_without_implicit_replay(
+        tmp_path, gate, wire, disposition, error, monkeypatch):
     with create_exact_managed_read_client(write_cookie(tmp_path), gate) as client:
         assert get(client) == BODY
         wire.reply = 200, disposition, b"{}"
+        header_read = []
         try:
-            with request_scope(allow_retry=False), pytest.raises(error):
-                get(client, seconds=.25 if disposition == "wait" else 3)
+            with monkeypatch.context() as scoped:
+                deadline = (expire_during_header_read(scoped, wire, header_read) if disposition == "wait"
+                            else monotonic() + 3)
+                with request_scope(allow_retry=False), pytest.raises(error):
+                    client._get("identity", EXTRA, deadline=deadline)
         finally:
             wire.release.set()
         assert wire.peers[0].finished.wait(2)
         assert len(wire.requests) == 2 and wire.connections == 1
+        if disposition == "wait":
+            assert header_read == ["header receive entered", "header socket timed out"]
         wire.reply = 200, "negotiate", BODY
         assert get(client) == BODY and wire.connections == 2
+        assert [request[0] for request in wire.requests] == [0, 0, 1]
 
 
 @pytest.mark.parametrize(("payload", "error"), [

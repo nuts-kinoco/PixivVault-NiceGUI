@@ -11,6 +11,9 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from cdn_turn_sync import observe_wait
+from read_test_clock import ReadClock
+
 from pixivvault_nicegui import managed_network_stop_gate as gates
 from pixivvault_nicegui.cookie_expiry_refresh import CookieExpiryCoordinator
 from pixivvault_nicegui.job_service import JobContext, JobService
@@ -35,16 +38,7 @@ class Cancelled(RuntimeError):
 
 
 def observe_serial_wait(monkeypatch, prefix):
-    queued = Event()
-    original = gates._STOP_TURN.wait
-
-    def observe(*args, **kwargs):
-        if current_thread().name.startswith(prefix):
-            queued.set()
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(gates._STOP_TURN, 'wait', observe)
-    return queued
+    return observe_wait(monkeypatch, gates._STOP_TURN, prefix)
 
 
 @pytest.mark.parametrize('operation', ('api', 'html', 'identity', 'draft-auth', 'csrf', 'saved', 'ugoira',
@@ -73,6 +67,8 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
         return b'fixture'
 
     queued = observe_serial_wait(monkeypatch, 'serial-contender')
+    clock = ReadClock(monkeypatch) if mode == 'deadline' else None
+    now = clock.monotonic if clock is not None else monotonic
     with ExitStack() as resources:
         store = NativeProfileStore(local.root)
         resources.callback(store.close)
@@ -90,7 +86,7 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
         else:
             candidate = guarded_reader(local, shared, credential, wire)
         reader = resources.enter_context(candidate)
-        policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5))
+        policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5), clock=now)
         reader.set_retry_policy(policy)
         if mode == 'healthy' and operation in ('identity', 'draft-auth'):
             get_json = reader._json
@@ -139,11 +135,13 @@ def test_serial_get_revalidates_after_cdn_wait(tmp_path, monkeypatch, operation,
         held = image_pool.submit(display.get_display_image_bytes, FIRST)
         try:
             assert entered.wait(3)
-            deadline = monotonic() + (1.0 if mode == 'deadline' else 20)
+            deadline = now() + (1.0 if mode == 'deadline' else 20)
             work = serial_pool.submit(read, deadline)
             assert queued.wait(3), 'serial contender did not enter the CDN condition wait'
             if mode == 'cancel':
                 cancelled.set()
+            elif mode == 'deadline':
+                clock.advance_to(deadline)
             elif mode == 'close':
                 reader.close()
             elif mode == 'healthy':
@@ -180,6 +178,8 @@ def test_final_get_checkpoint_runs_inside_owned_gate_after_generation(tmp_path, 
     reached, release, cancelled = Event(), Event(), Event()
     sent = []
     kind = 'home'
+    clock = ReadClock(monkeypatch) if mode == 'deadline' else None
+    now = clock.monotonic if clock is not None else monotonic
     create = (lambda wire: guarded_reader(local, shared, credential, wire)) if paired else (
         lambda wire: shared.create_reader(credential, transport=wire))
     with create(lambda *_: sent.append(HOME)) as reader, ThreadPoolExecutor(1) as pool:
@@ -202,7 +202,7 @@ def test_final_get_checkpoint_runs_inside_owned_gate_after_generation(tmp_path, 
                 return reader._get(kind, HOME, deadline=deadline)
 
         monkeypatch.setattr(type(adapter), '_require_generation', require)
-        deadline = monotonic() + (1 if mode == 'deadline' else 20)
+        deadline = now() + (1 if mode == 'deadline' else 20)
         read = pool.submit(contender, deadline)
         try:
             assert reached.wait(3)
@@ -212,10 +212,7 @@ def test_final_get_checkpoint_runs_inside_owned_gate_after_generation(tmp_path, 
             elif mode == 'close':
                 reader.close()
             else:
-                delay = Event()
-                # Windows may return from a timed wait before its deadline.
-                while (remaining := deadline - monotonic()) > 0:
-                    delay.wait(remaining)
+                clock.advance_to(deadline)
         finally:
             release.set()
         expected = {'cancel': Cancelled, 'send-permission': Cancelled,
@@ -319,6 +316,8 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
     release_image, image_entered, reconnect, allow_reconnect, cancelled = (Event() for _ in range(5))
     sent = []
     queued = observe_serial_wait(monkeypatch, 'serial-contender')
+    clock = ReadClock(monkeypatch) if mode == 'deadline' else None
+    now = clock.monotonic if clock is not None else monotonic
 
     def wire(request, *_):
         sent.append((request.full_url, _FRESH_GET.get()))
@@ -332,7 +331,7 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
     with guarded_reader(local, shared, credential, wire) as reader, \
             guarded_reader(local, shared, credential, wire) as display, ThreadPoolExecutor(2) as images, \
             ThreadPoolExecutor(1, thread_name_prefix='serial-contender') as reads:
-        reader.set_retry_policy(RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5)))
+        reader.set_retry_policy(RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5), clock=now))
         cls = type(reader._transport)
         call = cls.__call__
 
@@ -350,7 +349,7 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
                 return reader._get('home', HOME, deadline=deadline)
 
         monkeypatch.setattr(cls, '__call__', block_fresh)
-        deadline = monotonic() + (2 if mode == 'deadline' else 20)
+        deadline = now() + (2 if mode == 'deadline' else 20)
         work = reads.submit(contender, deadline)
         try:
             assert reconnect.wait(3)
@@ -363,6 +362,7 @@ def test_fresh_reconnect_rechecks_after_waiting_for_display(tmp_path, monkeypatc
                 with pytest.raises(Cancelled):
                     work.result(4)
             elif mode == 'deadline':
+                clock.advance_to(deadline)
                 with pytest.raises(ReadDeadlineExceeded):
                     work.result(4)
             elif mode == 'close':
@@ -393,6 +393,10 @@ async def test_real_writer_rechecks_mark_dispatch_after_cdn_wait(tmp_path, monke
     preflight_done, allow_admission, image_sent, release, cancelled = (Event() for _ in range(5))
     marked, posts, order, deadline = [], [], [], []
     queued = observe_serial_wait(monkeypatch, 'pixiv-actions')
+    if mode == 'deadline':
+        from pixivvault_nicegui import pixiv_actions, pixiv_write_client
+
+        clock = ReadClock(monkeypatch, pixiv_actions, pixiv_write_client)
 
     def wire(request, *_):
         path = urlsplit(request.full_url).path
@@ -453,7 +457,7 @@ async def test_real_writer_rechecks_mark_dispatch_after_cdn_wait(tmp_path, monke
             if mode == 'cancel':
                 cancelled.set()
             elif mode == 'deadline':
-                await asyncio.sleep(max(0, deadline[0] - monotonic()))
+                clock.advance_to(deadline[0])
             else:
                 late = pool.submit(reader.get_display_image_bytes, LATE)
             assert not marked and not posts
@@ -493,8 +497,9 @@ def test_cross_process_get_revalidates_after_the_cdn_byte_lock(tmp_path, mode):
 from pathlib import Path
 import sys
 from threading import Event, Thread
-from time import monotonic
-from pixivvault_nicegui import managed_network_stop_gate as gates
+from time import monotonic, time
+from types import SimpleNamespace
+from pixivvault_nicegui import managed_network_stop_gate as gates, pixiv_read_client, request_policy
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.managed_network_stop_shared_scope import ManagedUserNetworkStopScope
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
@@ -530,22 +535,31 @@ def wire(*_):
 gates._set_cdn_turn_byte = wait_probe
 with create_shared_profile_reader(local, cookie, shared.gate, transport=wire,
                                   shared_owner_check=shared._check_owner) as reader:
-    policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5))
-    reader.set_retry_policy(policy)
     print('ready', flush=True)
     assert sys.stdin.readline().strip() == 'start'
+    now = monotonic
+    if mode == 'deadline':
+        logical = [monotonic()]
+        clock = SimpleNamespace(monotonic=lambda: logical[0], time=time)
+        pixiv_read_client.time = request_policy.time = clock
+        now = clock.monotonic
+    deadline = now() + (2 if mode == 'deadline' else 20)
+    policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5), clock=now)
+    reader.set_retry_policy(policy)
+
     def control():
         command = sys.stdin.readline().strip()
         if command == 'cancel':
             cancelled.set()
+        elif command == 'deadline':
+            logical[0] = deadline
         elif command == 'close':
             reader.close()
     watcher = Thread(target=control)
     watcher.start()
     try:
         with request_scope(checkpoint=checkpoint):
-            assert reader._get('home', 'https://www.pixiv.net/',
-                               deadline=monotonic() + (2 if mode == 'deadline' else 20)) == b'fixture'
+            assert reader._get('home', 'https://www.pixiv.net/', deadline=deadline) == b'fixture'
     except (Cancelled, ReadDeadlineExceeded, ClientClosed) as error:
         assert type(error) is {'cancel': Cancelled, 'deadline': ReadDeadlineExceeded, 'close': ClientClosed}[mode]
         print('refused', flush=True)

@@ -3,6 +3,8 @@ from threading import Event, Lock
 
 import pytest
 
+from cdn_turn_sync import observe_wait
+
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
 from pixivvault_nicegui.owned_https import _HTTP_STOP_OBSERVER
@@ -15,7 +17,7 @@ def image(number):
 
 
 @pytest.mark.parametrize('limit', (8, 10))
-def test_display_cdn_limit_plus_one_waits(tmp_path, limit):
+def test_display_cdn_limit_plus_one_waits(tmp_path, limit, monkeypatch):
     local, shared, credential = linked_owners(tmp_path)
     limit_started = Event()
     extra_started = Event()
@@ -37,11 +39,15 @@ def test_display_cdn_limit_plus_one_waits(tmp_path, limit):
     with create_shared_profile_reader(local, credential, shared.gate,
                                       shared_owner_check=shared._check_owner, transport=transport) as reader:
         reader.set_display_image_concurrency(limit)
-        with ThreadPoolExecutor(max_workers=limit + 1) as workers:
+        queued = observe_wait(monkeypatch, reader._transport.cdn.changed, 'extra-display')
+        with (ThreadPoolExecutor(max_workers=limit) as workers,
+              ThreadPoolExecutor(1, thread_name_prefix='extra-display') as extra):
             try:
-                pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(limit + 1)]
+                pending = [workers.submit(reader.get_display_image_bytes, image(i)) for i in range(limit)]
                 assert limit_started.wait(4)
-                assert not extra_started.wait(.1)
+                pending.append(extra.submit(reader.get_display_image_bytes, image(limit)))
+                assert queued.wait(3), 'extra display request did not wait for capacity'
+                assert not extra_started.is_set()
             finally:
                 release.set()
             assert all(item.result(5) == b"synthetic image" for item in pending)
@@ -84,6 +90,11 @@ def test_lower_limit_rechecks_an_admitted_image_before_sending(tmp_path, monkeyp
                                       shared_owner_check=shared._check_owner, transport=wire) as reader, \
             ThreadPoolExecutor(9) as pool, ThreadPoolExecutor(1, thread_name_prefix='last-display') as last:
         reader.set_display_image_concurrency(10)
+        cdn = reader._transport.cdn
+        full = observe_wait(monkeypatch, cdn.changed, 'last-display',
+                            when=lambda: cdn.concurrency.sending == 9)
+        still_full = observe_wait(monkeypatch, cdn.changed, 'last-display',
+                                  when=lambda: cdn.concurrency.sending == 8)
         try:
             first = [pool.submit(reader.get_display_image_bytes, image(i)) for i in range(9)]
             assert nine_sent.wait(5)
@@ -91,10 +102,12 @@ def test_lower_limit_rechecks_an_admitted_image_before_sending(tmp_path, monkeyp
             assert joined.wait(5)
             reader.set_display_image_concurrency(8)
             validate.set()
-            assert not sent_last.wait(.15)
+            assert full.wait(3)
+            assert not sent_last.is_set()
             release[0].set()
             assert first[0].result(5) == b'fixture'
-            assert not sent_last.wait(.15)
+            assert still_full.wait(3)
+            assert not sent_last.is_set()
             release[1].set()
             assert sent_last.wait(5)
             assert extra.result(5) == b'fixture'
@@ -351,20 +364,35 @@ def test_cdn_owner_check_covers_only_already_joined_requests(tmp_path, monkeypat
 
 
 def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_network_stop_cdn_batch import _OwnerCheck
     from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError
 
     local, shared, credential = linked_owners(tmp_path)
-    first_sent, first_check, second_check, late_joined, release, finish = (Event() for _ in range(6))
-    checks, sent = [], []
+    first_sent, first_check, release, finish = (Event() for _ in range(4))
+    checks, sent, waits = [], [], []
+    trace_lock = Lock()
+    init_check = _OwnerCheck.__init__
+
+    def observe_first_check(check):
+        init_check(check)
+        if not waits:
+            waits.append(observe_wait(monkeypatch, check.done, 'late-owner-check'))
+
+    monkeypatch.setattr(_OwnerCheck, '__init__', observe_first_check)
 
     def validate():
-        checks.append(None)
-        if len(checks) == 1:
-            first_check.set()
-            assert release.wait(5)
-        else:
-            second_check.set()
-            raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+        with trace_lock:
+            number = 1 + sum(phase == 'start' for phase, _ in checks)
+            checks.append(('start', number))
+        try:
+            if number == 1:
+                first_check.set()
+                assert release.wait(5)
+            else:
+                raise ManagedNetworkGateStorageError('owner changed', authority='shared')
+        finally:
+            with trace_lock:
+                checks.append(('end', number))
 
     def wire(request, *_):
         sent.append(request.full_url)
@@ -376,32 +404,23 @@ def test_cdn_does_not_overlap_owner_checks_or_reuse_one_for_a_later_join(tmp_pat
                                       shared_owner_check=shared._check_owner, transport=wire) as reader:
         cdn = reader._transport.cdn
         cdn.validate_owner = validate
-        original_join = cdn._join
-
-        def join(deadline):
-            exchange = original_join(deadline)
-            if len(exchange.batch.exchanges) == 3:
-                late_joined.set()
-            return exchange
-
-        monkeypatch.setattr(cdn, '_join', join)
-        with ThreadPoolExecutor(max_workers=3) as workers:
+        with (ThreadPoolExecutor(2) as workers,
+              ThreadPoolExecutor(1, thread_name_prefix='late-owner-check') as late_worker):
             primary = workers.submit(reader.get_display_image_bytes, image(0))
             try:
                 assert first_sent.wait(3)
                 next_image = workers.submit(reader.get_display_image_bytes, image(1))
                 assert first_check.wait(3)
-                later = workers.submit(reader.get_display_image_bytes, image(2))
-                assert late_joined.wait(3)
-                assert not second_check.wait(.15)
+                later = late_worker.submit(reader.get_display_image_bytes, image(2))
+                assert waits[0].wait(3), 'late owner check did not wait for the in-flight proof'
                 release.set()
                 with pytest.raises(ManagedNetworkGateStorageError):
                     later.result(3)
-                assert second_check.is_set()
             finally:
                 release.set()
                 finish.set()
             assert primary.result(3) == next_image.result(3) == b'image'
+    assert checks == [('start', 1), ('end', 1), ('start', 2), ('end', 2)]
     assert sorted(sent) == [image(0), image(1)]
 
 

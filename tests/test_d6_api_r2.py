@@ -6,10 +6,12 @@ from select import select
 import socket
 import ssl
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import monotonic
 from types import SimpleNamespace
 
 import pytest
+
+from read_test_clock import LogicalTimer, ReadClock
 
 from d6_api_tls_fixture import BODY, CDN, EXTRA, HOST, PACKED, loopback, write_cookie
 from pixivvault_nicegui import owned_https, pixiv_read_client as reads
@@ -121,44 +123,46 @@ def test_idle_disposal_keeps_pool_state_query_available(tmp_path, gate, wire, mo
 
 
 def test_late_body_read_uses_remaining_deadline_and_gate_drains(tmp_path, gate, wire, monkeypatch):
-    original = ssl.SSLSocket.recv_into
+    clock = ReadClock(monkeypatch, owned_https)
+    start = clock.monotonic()
+    deadline = start + 1.4
     observed = []
-    headers_read = False
-    errors = []
+    reading_body = False
     wire.reply = 200, "stalled-body", BODY
+    read_body = owned_https._EarlyObservedHTTPResponse.read1
+    recv_bytes = ssl.SSLSocket.recv_into
+
+    def read_after_headers(response, size=-1):
+        nonlocal reading_body
+        if not reading_body:
+            assert wire.headers_sent.wait(2)
+            clock.advance_to(start + .65)
+            reading_body = True
+        return read_body(response, size)
 
     def recv(sock, *args, **kwargs):
-        nonlocal headers_read
-        if not sock.server_side and headers_read:
-            observed.append((sock.gettimeout(), deadline-monotonic()))
-        count = original(sock, *args, **kwargs)
-        if not sock.server_side and count:
-            headers_read = True
-        return count
+        if sock.server_side or not reading_body:
+            return recv_bytes(sock, *args, **kwargs)
+        observed.append((sock.gettimeout(), deadline - clock.monotonic()))
+        try:
+            return recv_bytes(sock, *args, **kwargs)
+        except TimeoutError:
+            clock.advance_to(deadline)
+            raise
 
+    monkeypatch.setattr(owned_https, "Timer", LogicalTimer)
+    monkeypatch.setattr(owned_https._EarlyObservedHTTPResponse, "read1", read_after_headers)
     monkeypatch.setattr(ssl.SSLSocket, "recv_into", recv)
     with reader(tmp_path, gate) as client:
-        def request():
-            try:
-                client._get("identity", EXTRA, deadline=deadline)
-            except Exception as error:
-                errors.append(type(error))
-
-        deadline = monotonic()+1.4
-        worker = Thread(target=request)
-        worker.start()
+        wire.header_release.set()
         try:
-            sleep(.65)
-            wire.header_release.set()
-            assert wire.headers_sent.wait(2)
-            worker.join(3)
+            with pytest.raises(reads.ReadDeadlineExceeded):
+                client._get("identity", EXTRA, deadline=deadline)
             assert observed and observed[0][0] <= observed[0][1] + .075
-            assert errors == [reads.ReadDeadlineExceeded]
+            assert observed[0][1] == pytest.approx(.75)
             assert not gate.snapshot().blocked
         finally:
             wire.release.set()
-            worker.join(4)
-        assert not worker.is_alive()
 
 
 def test_two_concurrent_gets_lease_distinct_sockets_and_retain_one(tmp_path, wire):
