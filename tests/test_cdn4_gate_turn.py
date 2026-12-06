@@ -4,6 +4,9 @@ from threading import Event, Lock
 
 import pytest
 
+from cdn_turn_sync import observe_wait
+from pixivvault_nicegui import managed_network_stop_gate as gates
+
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
 from test_fix_notice_round7_20261122 import linked_owners
 
@@ -14,7 +17,7 @@ def test_waiting_api_goes_before_new_cdn_participants(tmp_path, monkeypatch, pro
     first = 'https://i.pximg.net/generated/1.png'
     late = 'https://i.pximg.net/generated/2.png'
     api_url = 'https://www.pixiv.net/'
-    first_sent, late_sent, api_entered, release_first = (Event() for _ in range(4))
+    first_sent, late_sent, release_first = (Event() for _ in range(3))
     sent = []
     lock = Lock()
 
@@ -31,23 +34,18 @@ def test_waiting_api_goes_before_new_cdn_participants(tmp_path, monkeypatch, pro
     reader = (create_shared_profile_reader(local, credential, shared.gate,
                                            shared_owner_check=shared._check_owner, transport=wire)
               if profile_reader else shared.create_reader(credential, transport=wire))
-    transport_class = type(reader._transport)
-    dispatch = transport_class.__call__
-
-    def tracked_dispatch(self, request, *args):
-        if request.full_url == api_url:
-            api_entered.set()
-        return dispatch(self, request, *args)
-
-    monkeypatch.setattr(transport_class, '__call__', tracked_dispatch)
-    with reader, ThreadPoolExecutor(max_workers=3) as workers:
+    serial_waiting = observe_wait(monkeypatch, gates._STOP_TURN, 'cdn4-serial')
+    late_waiting = observe_wait(monkeypatch, reader._transport.cdn.changed, 'cdn4-display')
+    with reader, ThreadPoolExecutor(2, thread_name_prefix='cdn4-display') as workers, \
+            ThreadPoolExecutor(1, thread_name_prefix='cdn4-serial') as serial:
         early = workers.submit(reader.get_display_image_bytes, first)
         try:
             assert first_sent.wait(2)
-            api = workers.submit(reader._get, 'home', api_url, deadline=10**12)
-            assert api_entered.wait(2)
+            api = serial.submit(reader._get, 'home', api_url, deadline=10**12)
+            assert serial_waiting.wait(3), 'API did not register a serial turn'
             trailing = workers.submit(reader.get_display_image_bytes, late)
-            assert not late_sent.wait(.65)
+            assert late_waiting.wait(3), 'late image did not wait behind the serial turn'
+            assert not late_sent.is_set()
         finally:
             release_first.set()
         assert early.result(5) == b'fixture'

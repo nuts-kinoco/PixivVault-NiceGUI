@@ -8,6 +8,10 @@ from time import monotonic
 
 import pytest
 
+from cdn_turn_sync import observe_wait
+from read_test_clock import ReadClock
+from pixivvault_nicegui import managed_network_stop_gate as gates
+
 from pixivvault_nicegui.cookie_expiry_refresh import CookieExpiryCoordinator
 from pixivvault_nicegui.managed_network_stop_write import write_admission
 from pixivvault_nicegui.native_profile import NativeProfileStore
@@ -24,10 +28,24 @@ HOME = 'https://www.pixiv.net/'
 IDENTITY = b'''<meta id="meta-global-data" content='{"userData":{"id":"55"}}'>'''
 
 
+def hold_past_lock_limit():
+    deadline = monotonic() + .7
+    wait = Event()
+    while (remaining := deadline - monotonic()) > 0:
+        wait.wait(remaining)
+
+
 @pytest.mark.parametrize('operation', ('api', 'write-permission', 'save', 'auth', 'other-reader'))
 def test_healthy_display_batch_yields_to_waiting_operation(tmp_path, monkeypatch, operation):
     local, shared, credential = linked_owners(tmp_path)
-    first_sent, release, queued, late_sent = (Event() for _ in range(4))
+    first_sent, release, late_sent = (Event() for _ in range(3))
+    now = monotonic
+    if operation == 'api':
+        from pixivvault_nicegui import managed_network_stop_cdn_batch as cdn_batch, pixiv_read_client
+
+        clock = ReadClock(monkeypatch)
+        now = clock.monotonic
+        monkeypatch.setattr(cdn_batch, 'monotonic', now)
     order = []
 
     def wire(request, *_):
@@ -53,13 +71,15 @@ def test_healthy_display_batch_yields_to_waiting_operation(tmp_path, monkeypatch
         other = resources.enter_context(guarded_reader(local, shared, credential, wire))
         coordinator.register(reader)
         coordinator.register(other)
-        policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5))
+        policy = RequestRetryPolicy(lambda: RequestPreferences(0, 3, 5), clock=now)
         reader.set_retry_policy(policy)
         other.set_retry_policy(policy)
-        pool = resources.enter_context(ThreadPoolExecutor(max_workers=3))
+        pool = resources.enter_context(ThreadPoolExecutor(2, thread_name_prefix='cdn5-display'))
+        serial = resources.enter_context(ThreadPoolExecutor(1, thread_name_prefix='cdn5-serial'))
+        queued = observe_wait(monkeypatch, gates._STOP_TURN, 'cdn5-serial')
+        late_waiting = observe_wait(monkeypatch, reader._transport.cdn.changed, 'cdn5-display')
 
         def contender():
-            queued.set()
             if operation == 'write-permission':
                 with write_admission(reader, local, shared):
                     order.append('write permitted')
@@ -69,7 +89,7 @@ def test_healthy_display_batch_yields_to_waiting_operation(tmp_path, monkeypatch
             if operation == 'auth':
                 return reader.verify_identity()
             connection = other if operation == 'other-reader' else reader
-            return connection._get('home', HOME, deadline=monotonic() + 15)
+            return connection._get('home', HOME, deadline=now() + 15)
 
         first = pool.submit(reader.get_display_image_bytes, FIRST)
         try:
@@ -77,14 +97,16 @@ def test_healthy_display_batch_yields_to_waiting_operation(tmp_path, monkeypatch
             if operation == 'api':
                 # Shrink the wire budget after the first image has entered.
                 # The queued API spends its wire budget only after admission.
-                from pixivvault_nicegui import pixiv_read_client
                 monkeypatch.setattr(pixiv_read_client, 'MAX_REQUEST_SECONDS', .5)
-            waiting = pool.submit(contender)
-            assert queued.wait(3)
-            # Keep the first response held beyond the ordinary 0.5s lock limit.
-            assert not Event().wait(.7)
+            waiting = serial.submit(contender)
+            assert queued.wait(3), 'contender did not register a serial turn'
+            # Retain the legacy lock-limit stress after observing the actual wait.
+            hold_past_lock_limit()
+            if operation == 'api':
+                clock.advance_to(now() + .7)
             late = pool.submit(reader.get_display_image_bytes, LATE)
-            assert not late_sent.wait(.15)
+            assert late_waiting.wait(3), 'late image did not wait behind the serial turn'
+            assert not late_sent.is_set()
             assert not waiting.done()
         finally:
             release.set()
@@ -113,6 +135,7 @@ def test_other_process_sends_after_the_live_batch(tmp_path, open_during_batch):
 from pathlib import Path
 import sys
 from time import monotonic
+from pixivvault_nicegui import managed_network_stop_gate as gates
 from pixivvault_nicegui.managed_network_stop_shared_scope import ManagedUserNetworkStopScope
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.native_profile import NativeProfileStore
@@ -124,8 +147,20 @@ profile, owner, cookie = map(Path, sys.argv[1:4])
 open_during_batch = sys.argv[4] == 'during'
 def await_batch():
     print('ready', flush=True)
-    sys.stdin.readline()
-    print('queued', flush=True)
+    assert sys.stdin.readline().strip() == 'go'
+
+byte_lock = gates._set_cdn_turn_byte
+announced = False
+
+def report_wait(stream, offset, **options):
+    global announced
+    granted = byte_lock(stream, offset, **options)
+    if offset == 1 << 30 and options.get('shared') and options['lock'] and not granted and not announced:
+        announced = True
+        print('waiting', flush=True)
+    return granted
+
+gates._set_cdn_turn_byte = report_wait
 if open_during_batch:
     await_batch()
 local = ManagedProfileNetworkStopScope(profile)
@@ -157,8 +192,8 @@ with closing(NativeProfileStore(profile)) as store:
                     assert first_sent.wait(3)
                     child.stdin.write(b'go\n')
                     child.stdin.flush()
-                    assert pool.submit(child.stdout.readline).result(5).strip() == b'queued'
-                    assert not Event().wait(.7)
+                    assert pool.submit(child.stdout.readline).result(5).strip() == b'waiting'
+                    hold_past_lock_limit()
                     assert child.poll() is None
                     release.set()
                     assert image.result(5) == b'fixture'
