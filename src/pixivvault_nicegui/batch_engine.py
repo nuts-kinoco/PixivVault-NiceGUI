@@ -24,6 +24,7 @@ from uuid import uuid4
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
+from .managed_network_stop_gate import ManagedNetworkGateBusy
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
@@ -628,14 +629,20 @@ class BatchRunEngine:
             pass
         self._emit(handle, 'author_failed', index=index, total=total, author_id=author_id, error_code=code)
 
-    def _gate(self):
+    def _gate(self, *, defer_busy=False):
         try:
             self.port.require_allowed()
+        except ManagedNetworkGateBusy as error:
+            if (defer_busy and error._known_stop is None and not getattr(error, 'gate_cleanup_errors', ())
+                    and not getattr(error, 'cleanup_failed', False)):
+                return False
+            raise GateClosed('network_gate_unavailable') from None
         except Exception as error:
             if _gate_error(error):
                 raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
                                  else 'network_gate_unavailable') from None
             raise
+        return True
 
     def _target_for(self, author_id):
         # Original core.py:1185-1189: an author's own setting beats the run's toggle.
@@ -793,12 +800,12 @@ class BatchRunEngine:
         The job ledger caps at 10,000 operations (job_service.MAX_OPERATION_IDS), so after
         `retire_every` finished jobs new work is held back until the port can free them.
         """
-        from .job_service import JobCancelled
+        from .job_service import JobCancelled, _ADMISSION_DEFER_MAX_SECONDS
 
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
         pending = list(queue)
-        drain_since = None
+        drain_since = gate_busy_since = None
         try:
             while pending or inflight:
                 jobs_held = self._check_state(inflight=inflight)
@@ -818,7 +825,17 @@ class BatchRunEngine:
                     drain_since, draining = None, False
                     self._next_drain_at = len(self._settled) + self.retire_every
                 while pending and not holding and len(inflight) < self.max_in_flight:
-                    self._gate()
+                    # An accepted author's worker may be inside a guarded GET.
+                    # Recheck admission before dispatch, while still polling it.
+                    defer_busy = self.kind == 'authors' and (bool(inflight) or gate_busy_since is not None)
+                    if not self._gate(defer_busy=defer_busy):
+                        now = self._monotonic()
+                        if gate_busy_since is None:
+                            gate_busy_since = now
+                        elif now - gate_busy_since >= _ADMISSION_DEFER_MAX_SECONDS:
+                            raise GateClosed('network_gate_unavailable')
+                        break
+                    gate_busy_since = None
                     if scope is not None:
                         self.port.verify_author_scope(scope)
                     candidate = pending[0]
