@@ -11,7 +11,7 @@ from .fs_paths import native_io_path
 from .managed_downloads import _read_bounded,_write,_safe_path,_fsync_dir
 from .legacy_zip_export import _INVALID_FILENAME
 from . import ugoira_storage
-from .managed_ugoira import MAX_GIF_BYTES
+from .managed_ugoira import MAX_GIF_BYTES, MAX_INTENT_BYTES
 
 
 def arcname(name,wid):
@@ -122,14 +122,23 @@ def novel_snapshot(services,wid,fmt):
 def ugoira_snapshot(services,wid,fmt,use_work_folder=False):
     owner=services.ugoira;entry=owner.current(wid,fmt)
     if entry is None:raise ValueError('saved ugoira unavailable')
-    spec=entry['spec'];folder=(owner.root/entry['proof']['receipt']).parent
+    spec=entry['spec'];proof=entry['proof'];receipt_path=owner.root/proof['receipt']
+    folder=receipt_path.parent
     title=spec['title'];safe=_INVALID_FILENAME.sub('_',title)+'('+wid+')';files=[]
-    if fmt in ('gif','mp4'):
-        name='animation.'+fmt;path=folder/name
-        # current() verified the complete output and its receipt before this read.
+    actual=entry['actual_output']
+    if actual in ('gif','mp4'):
+        # A fallback keeps the MP4 request proof, and may reference an
+        # existing GIF for its bytes. Both seals are checked by current().
+        raw=_read_bounded(receipt_path,MAX_INTENT_BYTES*2)
+        if sha256(raw).hexdigest()!=proof['sha256']:raise ValueError('ugoira receipt changed')
+        receipt=json.loads(raw)
+        output_folder=(owner.root/entry['gif_receipt']).parent if 'gif_receipt' in entry else folder
+        path=output_folder/('animation.'+actual)
         data=_read_bounded(path,MAX_GIF_BYTES)
-        files.append(dict(path=path,relative=safe+'.'+fmt,sha256=sha256(data).hexdigest(),bytes=len(data)))
-    elif fmt=='frames':
+        digest=sha256(data).hexdigest()
+        if digest!=receipt[actual+'_sha256']:raise ValueError('ugoira output changed')
+        files.append(dict(path=path,relative=safe+'.'+actual,sha256=digest,bytes=len(data)))
+    elif actual=='frames':
         receipt=json.loads(_read_bounded(folder/'receipt.json',ugoira_storage.MAX_RECEIPT_BYTES))
         frame_dir=_INVALID_FILENAME.sub('_',title)[:30]+'('+wid+')'
         for frame in receipt['frames']:
@@ -140,7 +149,7 @@ def ugoira_snapshot(services,wid,fmt,use_work_folder=False):
         relative='ugoira_meta.json' if use_work_folder else frame_dir+'/ugoira_meta.json'
         files.append(dict(path=folder/'ugoira_meta.json',relative=relative,sha256=sha256(data).hexdigest(),bytes=len(data)))
     else:raise ValueError('unsupported ugoira format')
-    return dict(proof=entry['proof']['sha256'],author_id=spec['author_id'],title=title,author=spec['author'],files=files)
+    return dict(proof=proof['sha256'],author_id=spec['author_id'],title=title,author=spec['author'],files=files)
 
 
 def snapshot(services,kind,wid,fmt,use_work_folder=False):
