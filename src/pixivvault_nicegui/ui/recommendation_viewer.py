@@ -28,13 +28,12 @@ class RecommendationViewer(ViewerController):
         self._work_ids: tuple[str, ...] = ()
         self._on_select_work = None
         self._nav_serial = 0
-        self._first_image_source = None
         self._init_viewer(_ViewerServices(services), GalleryState(()), host,
                           test_id=test_id, image_test_id='recommend-viewer-image')
         self.set_viewer_active(False)
 
     def show(self, selection, *, card_size, work_ids=None, on_select_work=None,
-             source_check=None, view_observer=None, first_image_source=None):
+             source_check=None, view_observer=None):
         if self.closed or selection.closed:
             raise RuntimeError('recommendation viewer closed')
         # Do not call the public close callback while adopting this request.
@@ -55,16 +54,7 @@ class RecommendationViewer(ViewerController):
         self._on_select_work = on_select_work
         self._nav_serial += 1
         self.set_viewer_active(True)
-        self._first_image_source = first_image_source
-        try:
-            super().open(selection.artwork.work_id)
-        finally:
-            self._first_image_source = None
-
-    def _viewer_image_url(self, provider, work_id, page_no):
-        if self._first_image_source is not None:
-            return self._first_image_source
-        return super()._viewer_image_url(provider, work_id, page_no)
+        super().open(selection.artwork.work_id)
 
     def has_selection(self, work_id, work_ids) -> bool:
         return (not self._stage2_failure and self.selection is not None and not self.selection.closed

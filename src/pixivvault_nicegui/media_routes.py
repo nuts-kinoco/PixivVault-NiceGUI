@@ -8,7 +8,6 @@ from weakref import WeakValueDictionary
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
-from nicegui import Client
 
 from .media import DemoImageCatalog
 
@@ -35,7 +34,6 @@ class ViewerGif:
 def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=None) -> None:
     viewer_gifs: WeakValueDictionary[str, ViewerGif] = WeakValueDictionary()
     app.state.viewer_gifs = viewer_gifs
-    app.state.recommendation_open = True
     if current_catalog is None:
         current_catalog = lambda: catalog
 
@@ -53,31 +51,6 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             headers['Content-Length'] = str(len(source.data))
             return Response(content=b'', media_type='image/gif', headers=headers)
         return Response(content=source.data, media_type='image/gif', headers=headers)
-
-    async def open_recommendation(client_id: str, card_id: int, epoch: int,
-                                  sequence: int, request: Request) -> Response:
-        # A card can start this image request only in its connected page.
-        if (request.headers.get('sec-fetch-site') != 'same-origin'
-                or request.headers.get('sec-fetch-dest') != 'image'
-                or not 0 < sequence <= 2**53 - 1):
-            raise HTTPException(status_code=404)
-        client = Client.instances.get(client_id)
-        if client is None or not client.has_socket_connection:
-            raise HTTPException(status_code=404)
-        card = client.elements.get(card_id)
-        callback = getattr(card, 'open_recommendation_image', None)
-        if callback is None or card.is_deleted or await request.is_disconnected():
-            raise HTTPException(status_code=404)
-        # Pass the canonical path to the viewer. It must confirm the same image
-        # node that initiated this request, including the click sequence.
-        source = f'/media/recommend-open/{client_id}/{card_id}/{epoch}/{sequence}.png'
-        with client:
-            blob = await callback(epoch, sequence, source, current_catalog)
-        if blob is None or not client.has_socket_connection:
-            raise HTTPException(status_code=404)
-        return Response(blob.data, media_type=blob.media_type, headers={
-            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'ETag': blob.etag,
-        })
 
     def serve(work_id: str, page_no: str, variant: str, request: Request) -> Response:
         catalog = current_catalog()
@@ -124,7 +97,5 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             return Response(content=b"", media_type=blob.media_type, headers=headers)
         return Response(content=blob.data, media_type=blob.media_type, headers=headers)
 
-    app.add_api_route('/media/recommend-open/{client_id}/{card_id}/{epoch}/{sequence}.png',
-                      open_recommendation, methods=['GET'], include_in_schema=False)
     app.add_api_route("/media/{work_id}/{page_no}/{variant}.png", serve, methods=["GET", "HEAD"], include_in_schema=False)
     app.add_api_route('/media/viewer-gif/{key}.gif', serve_viewer_gif, methods=['GET', 'HEAD'], include_in_schema=False)
