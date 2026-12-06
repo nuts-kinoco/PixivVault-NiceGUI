@@ -121,7 +121,10 @@ class RecommendationAcquisition:
                 for row in trends:
                     text(row['tag']);text(row.get('display') or row['tag'])
                 unavailable.discard('trend')
+                self.errors.pop('trend',None)
             except Exception:
+                trends=()
+                unavailable.add('trend')
                 self.errors['trend']='trend_unavailable'
         if not env['added']:
             sections.setdefault('trend_added',())

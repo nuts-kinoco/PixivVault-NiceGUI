@@ -1391,7 +1391,9 @@ class LibraryView(ViewerController):
         elif self.search_scope == 'pixiv' and self.pixiv_error:
             self.empty.set_text('pixiv本体の検索に失敗しました。再検索してください。')
         else:
-            self.empty.set_text("保存済み作品がありません" if not self.state.total_author_count
+            self.empty.set_text("ダウンロード済みの作品がまだありません。"
+                                "ダウンロードタブから作品を保存すると、ここに作者ごとに並びます。"
+                                if not self.state.total_author_count
                                 else "条件に合う作者がいません")
         self.empty.set_visibility(not visible)
         self.author_more_button.set_visibility(self.state.has_more_authors)

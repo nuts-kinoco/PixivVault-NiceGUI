@@ -1391,7 +1391,7 @@ class UnifiedDownloadView:
                 entry['row'].delete()
                 del self._rows[uid]
         with self.author_list:
-            if not window and self._loaded:
+            if not window and self._loaded and (self.authors or self.author_snapshot_account is None):
                 message = ("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
                            if not self.authors else "条件に合う作者はいません。")
                 if self._empty_author_row is None:
