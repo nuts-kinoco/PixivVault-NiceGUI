@@ -103,7 +103,7 @@ assert.deepEqual(actions, ['hidden', 'emit', 'focus']);
 
 
 @pytest.mark.asyncio
-async def test_author_return_switches_existing_panels_before_server_update(library):
+async def test_author_return_recovers_if_the_first_event_is_lost(library):
     view, _, _ = library
     view.open_author('demo-author-01')
     ids = [view.root.html_id, view.authors_panel.html_id, view.pages_panel.html_id]
@@ -121,6 +121,10 @@ const nodes = new Map([[ids[0], root], [ids[1], authors], [ids[2], pages]]);
 global.document = {getElementById: id => nodes.get(id)};
 global.window = {did_handshake: true, socket: {connected: true}};
 let confirmed;
+const deadlines = new Map();
+let timerId = 0;
+global.setTimeout = callback => { deadlines.set(++timerId, callback); return timerId; };
+global.clearTimeout = id => deadlines.delete(id);
 global.MutationObserver = class {
     constructor(callback) { confirmed = callback; }
     observe() {}
@@ -139,17 +143,30 @@ back();
 assert.equal(emits, 1);
 back();
 assert.equal(emits, 1);
+window.socket.connected = false;
+assert.equal(deadlines.size, 1, 'lost delivery must have a recovery deadline');
+const [id, expire] = deadlines.entries().next().value;
+deadlines.delete(id);
+expire();
+assert.equal(root.dataset.pvAuthorReturn, undefined);
+assert.equal(pages.dataset.pvFocusAfterUpdate, undefined);
+assert.equal(authors.inert, false);
+window.socket.connected = true;
+back();
+assert.equal(emits, 2, 'the same button must be able to resend after reconnect');
 root.dataset.libraryGeneration = '24';
 confirmed();
 assert.equal(root.dataset.pvAuthorReturn, undefined);
 assert.equal(pages.dataset.pvFocusAfterUpdate, undefined);
 assert.equal(authors.inert, false);
+assert.equal(deadlines.size, 0);
 root.dataset.libraryGeneration = '23';
 back();
 root.dataset.authorReturnAck = '23';
 confirmed();
 assert.equal(root.dataset.pvAuthorReturn, undefined);
 assert.equal(authors.inert, false);
+assert.equal(deadlines.size, 0);
 """)
 
 

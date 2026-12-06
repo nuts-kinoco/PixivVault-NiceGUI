@@ -278,15 +278,20 @@ class LibraryView(ViewerController):
                         authors.inert = true;
                         pages.dataset.pvFocusAfterUpdate = 'true';
                         root.dataset.pvAuthorReturn = generation;
-                        const settle = new MutationObserver(() => {{
-                            if (root.dataset.libraryGeneration === generation &&
-                                root.dataset.authorReturnAck !== generation &&
-                                root.dataset.active === 'true') return;
+                        const release = () => {{
                             settle.disconnect();
+                            clearTimeout(deadline);
                             delete root.dataset.pvAuthorReturn;
                             delete pages.dataset.pvFocusAfterUpdate;
                             authors.inert = false;
+                        }};
+                        const settle = new MutationObserver(() => {{
+                            if (root.dataset.libraryGeneration !== generation ||
+                                root.dataset.authorReturnAck === generation ||
+                                root.dataset.active !== 'true') release();
                         }});
+                        // If the click was lost, show the detail and let the user retry.
+                        const deadline = setTimeout(release, 1000);
                         settle.observe(root, {{attributes: true, attributeFilter:
                             ['data-library-generation', 'data-author-return-ack', 'data-active']}});
                     }}
