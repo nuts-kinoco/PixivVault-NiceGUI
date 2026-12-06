@@ -403,7 +403,7 @@ class DiscoveryRecommendationSource:
             works.append(RecommendationWork.from_record(dict(row,id=wid,work_id=wid)))
         return RecommendationSnapshot(
             sections=(('superlike',(RecommendationGroup('superlike',LABELS['superlike'],tuple(works)),)),),
-            unavailable=('certain','boosted'),
+            unavailable=(),
             judged=frozenset(identifier(str(v)) for v in value['judged_ids']), search_mode=mode)
 
 
@@ -421,6 +421,8 @@ class CombinedRecommendationSource:
         works.extend(w for g in previous for w in g.works if w.work_id not in new.judged and w.work_id not in seen)
         sections['superlike']=(RecommendationGroup('superlike',LABELS['superlike'],tuple(works)),)
         return RecommendationSnapshot(tuple(sections.items()),old.hidden_works,old.hidden_authors,
-            old.order,old.collapsed,tuple(k for k in old.unavailable if k!='superlike'),
+            # In the combined source a missing legacy carryover is an empty
+            # starting shelf. A failed read still propagates from load().
+            old.order,old.collapsed,tuple(k for k in old.unavailable if k not in ('superlike','certain','boosted')),
             old.boosted,old.judged|new.judged,old.added_tags,new.search_mode,old.certain_group_collapsed,
             old.hidden_work_titles,old.hidden_author_names)

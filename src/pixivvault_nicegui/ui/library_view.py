@@ -237,7 +237,7 @@ class LibraryView(ViewerController):
                 "data-testid=library-detail"
             ) as self.pages_panel:
                 with ui.row().classes("pv-library-detail-header w-full"):
-                    self.detail_back = ui.button("← 作者一覧", color=None, on_click=self.close_author).classes('pv-hit28').props(
+                    self.detail_back = ui.button("← 作者一覧", color=None).classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-back")
                     self.detail_title = ui.label().classes("pv-library-detail-title").props(
                         'role=heading aria-level=3 tabindex=-1 data-pv-focus-heading data-testid=library-detail-heading')
@@ -247,7 +247,7 @@ class LibraryView(ViewerController):
                         'flat dense no-caps data-testid=library-legacy-zip-export')
                     self.zip_export_button.on('click', self._zip_export_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.zipExportEpoch}})}}")
-                    ui.button(icon="close", color=None, on_click=self.close_author).classes('pv-hit28').props(
+                    detail_close = ui.button(icon="close", color=None).classes('pv-hit28').props(
                         "flat dense round aria-label=作者一覧へ戻る data-testid=library-detail-close")
                 self.zip_export_status = ui.label().classes('pv-subtitle').props(
                     'role=status data-testid=library-legacy-zip-status')
@@ -263,6 +263,40 @@ class LibraryView(ViewerController):
                     add_library_card_titles(self.page_grid, caption='.pv-library-card-title', action='作品を開く')
                     self.more_cell = self.more_button = MoreCell(self.page_grid)
                 self._remember_scroll(self.pages_scroll)
+
+            for button in (self.detail_back, detail_close):
+                button.on('click', self._receive_author_return, js_handler=f"""() => {{
+                    const root = document.getElementById('{self.root.html_id}');
+                    const authors = document.getElementById('{self.authors_panel.html_id}');
+                    const pages = document.getElementById('{self.pages_panel.html_id}');
+                    if (root?.dataset.active !== 'true' || !authors || !pages ||
+                        pages.classList.contains('hidden') || root.dataset.pvAuthorReturn !== undefined) return;
+                    const generation = root.dataset.libraryGeneration;
+                    if (window.did_handshake && window.socket?.connected) {{
+                        // The existing author grid becomes interactive after its
+                        // new server epoch arrives. Restore focus at that point.
+                        authors.inert = true;
+                        pages.dataset.pvFocusAfterUpdate = 'true';
+                        root.dataset.pvAuthorReturn = generation;
+                        const release = () => {{
+                            settle.disconnect();
+                            clearTimeout(deadline);
+                            delete root.dataset.pvAuthorReturn;
+                            delete pages.dataset.pvFocusAfterUpdate;
+                            authors.inert = false;
+                        }};
+                        const settle = new MutationObserver(() => {{
+                            if (root.dataset.libraryGeneration !== generation ||
+                                root.dataset.authorReturnAck === generation ||
+                                root.dataset.active !== 'true') release();
+                        }});
+                        // If the click was lost, show the detail and let the user retry.
+                        const deadline = setTimeout(release, 1000);
+                        settle.observe(root, {{attributes: true, attributeFilter:
+                            ['data-library-generation', 'data-author-return-ack', 'data-active']}});
+                    }}
+                    emit(generation);
+                }}""")
 
             if navigation_view == 'downloaded':
                 controls = (self.search_input, self.scope_library, self.scope_pixiv, self.scope_pending, self.pixiv_submit, self.filter_toggle,
@@ -1391,7 +1425,9 @@ class LibraryView(ViewerController):
         elif self.search_scope == 'pixiv' and self.pixiv_error:
             self.empty.set_text('pixiv本体の検索に失敗しました。再検索してください。')
         else:
-            self.empty.set_text("保存済み作品がありません" if not self.state.total_author_count
+            self.empty.set_text("ダウンロード済みの作品がまだありません。"
+                                "ダウンロードタブから作品を保存すると、ここに作者ごとに並びます。"
+                                if not self.state.total_author_count
                                 else "条件に合う作者がいません")
         self.empty.set_visibility(not visible)
         self.author_more_button.set_visibility(self.state.has_more_authors)
@@ -1831,7 +1867,18 @@ class LibraryView(ViewerController):
                     }});
                 }})()''')
 
-    def close_author(self) -> None:
+    def _receive_author_return(self, event) -> None:
+        self.close_author(event)
+
+    def close_author(self, event=None) -> None:
+        if event is not None:
+            generation = event.args
+            if not (isinstance(generation, str) and 1 <= len(generation) <= 20
+                    and generation.isascii() and generation.isdecimal()):
+                return
+            self.root.props['data-author-return-ack'] = generation
+            if generation != str(self.state.generation):
+                return
         if self.closed or not self.active or self.subview != "downloaded":
             return
         author_id = self.state.selected_author_id

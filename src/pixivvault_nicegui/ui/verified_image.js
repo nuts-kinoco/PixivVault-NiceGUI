@@ -298,17 +298,19 @@ export default {
         this.frames = [candidate];
         clearTimeout(this.elapsedTimer);
         this.state = 'ready';
-        await this.$nextTick();
         let revealed = false;
-        if (this.auto_reveal && version === this.version && image === this.imageNodes.get(candidate.id)) {
+        if (this.auto_reveal) {
           const overlay = this.$el?.closest?.('.pv-viewer-overlay');
           if (overlay && overlay.dataset.viewerPending === 'true' && overlay.classList.contains('hidden')) {
+            // Queue the frame patch and reveal in the same render turn. Vue's
+            // microtask presents the verified frame before the browser paints.
             overlay.classList.remove('hidden');
             overlay.setAttribute('aria-hidden', 'false');
             overlay.dataset.pvAutoRevealed = 'true';
             revealed = true;
           }
         }
+        await this.$nextTick();
         if (!revealed) {
           await new Promise(resolve => requestAnimationFrame(resolve));
         }

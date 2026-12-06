@@ -244,6 +244,13 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-viewer { width:100%; height:100%; max-width:100%; max-height:100%; min-height:0; min-width:0; margin:0; padding:14px; background:var(--pv-bg); color:var(--pv-text); border:0; border-radius:0; box-sizing:border-box; overflow:hidden; display:flex; flex-direction:column; gap:8px; }
 .pv-viewer-overlay { position:absolute; inset:0; z-index:10; }
 .pv-viewer-overlay.hidden { display:none !important; }
+/* Prepare the cold recommendation viewer's layout while its image loads. */
+.pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true] {
+  display:flex !important; visibility:hidden; opacity:0; pointer-events:none;
+}
+/* Give the first decoded image its final geometry before revealing the viewer. */
+.pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true]
+  [data-testid=recommend-viewer-image] img:only-of-type { position:static !important; }
 .pv-viewer .q-btn { color:var(--pv-text) !important; }
 .pv-viewer-header-action { border:1px solid var(--pv-border); border-radius:8px; height:32px; min-height:32px; background:var(--pv-surface) !important; font-size:12px; font-weight:400; }
 .pv-viewer-header-action .q-icon { font-size:14px; }
@@ -323,6 +330,13 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-library-scope { font-size:11px; }
 .pv-library-sizes { margin-left:auto; gap:2px; flex-wrap:nowrap; }
 .pv-library-panel { flex:1 1 0; min-height:0; min-width:0; overflow:hidden; gap:6px; }
+.pv-library[data-active=true][data-pv-author-return] .pv-library-panel:not(.pv-library-detail) {
+  display:flex !important;
+}
+/* Keep the closing control focused until the server's focus restoration. */
+.pv-library[data-active=true][data-pv-author-return] .pv-library-detail {
+  position:absolute; opacity:0; pointer-events:none;
+}
 .pv-library-summary { align-items:center; gap:4px; flex:0 0 auto; }
 .pv-library-detail-header { align-items:center; flex-wrap:nowrap; gap:6px; flex:0 0 auto; }
 .pv-library-detail-title { font-size:12.5px; line-height:1.3; flex:1 1 0; min-width:0; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
