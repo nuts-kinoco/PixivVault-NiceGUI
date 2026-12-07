@@ -530,6 +530,37 @@ def test_component_dialog_cycles_and_returns_focus(zoom_page, kind, opener_id, d
     expect(opener).to_be_focused()
 
 
+def test_ugoira_reduced_motion_waits_for_explicit_play(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    page.emulate_media(reduced_motion='reduce')
+    load(page, origin, '/_focus-surface/ugoira')
+    page.get_by_role('button', name='再生', exact=True).click()
+    page.get_by_test_id('finish-fixture-read').click()
+    canvas = page.get_by_test_id('ugoira-canvas')
+    expect(canvas).to_have_attribute('data-frame', '0')
+    expect(canvas).to_have_attribute('data-paused', 'true')
+    page.wait_for_timeout(350)
+    assert canvas.get_attribute('data-elapsed') == '0'
+    page.get_by_test_id('ugoira-play-toggle').click()
+    expect(canvas).to_have_attribute('data-paused', 'false')
+    page.wait_for_function("Number(document.querySelector('[data-testid=ugoira-canvas]').dataset.elapsed) > 100")
+
+
+def test_card_sizes_history_and_settings_hint_are_readable(zoom_page):
+    from pixivvault_nicegui.ui.theme import CSS
+
+    page, _, _ = zoom_page
+    page.set_content('''<div class="pv-library"><button class="pv-card-size">大</button></div>
+        <div class="pv-grid"><div class="pv-card-author pv-history-facts">履歴</div></div>
+        <div class="pv-field-hint">説明</div>''')
+    page.add_style_tag(content=CSS)
+    assert page.locator('.pv-card-size').evaluate('e => parseFloat(getComputedStyle(e).fontSize)') >= 11
+    assert page.locator('.pv-history-facts').evaluate('e => parseFloat(getComputedStyle(e).fontSize)') >= 11
+    assert page.locator('.pv-field-hint').evaluate('e => parseFloat(getComputedStyle(e).lineHeight) / parseFloat(getComputedStyle(e).fontSize)') >= 1.5
+
+
 def walk_focus(page, surface, expected_order):
     controls = [surface.locator(selector).element_handle(timeout=3000) for selector in expected_order]
     try:

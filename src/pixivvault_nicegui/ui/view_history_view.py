@@ -55,6 +55,7 @@ class ViewHistoryView:
         self.parent, self.storage = parent, storage
         self.closed = self.busy = self.opened = False
         self.error = ''
+        self._read_failed = False
         self.rows = []
         self.shown = 50
         self.generation = 0
@@ -179,6 +180,8 @@ class ViewHistoryView:
             rows = await self.storage.view_history()
             if self.closed or epoch != self.generation:return
             self._revision = revision
+            self._read_failed = False
+            self.empty.set_visibility(not rows)
             self.button.set_text(f'閲覧履歴 · {len(rows)}件')
             if self.on_count is not None:self.on_count(len(rows))
             if rows != self.rows:
@@ -188,6 +191,8 @@ class ViewHistoryView:
             self._show_notice(self.error or f'{len(rows)}件', error=bool(self.error))
         except Exception:
             if not self.closed:
+                self._read_failed = True
+                self.empty.set_visibility(False)
                 self._show_notice('閲覧履歴を読み込めません。保存先を確認して再度開いてください。', error=True)
         finally:
             self.busy = False
@@ -233,7 +238,7 @@ class ViewHistoryView:
         sources = self._thumbnail_sources(visible) if visible else {}
         size = self._setting('grid_card_size_mode', 'large')
         self.grid.style(f'--pv-max-cols:{MAX_COLUMNS.get(size, MAX_COLUMNS["large"])}')
-        self.empty.set_visibility(not self.rows)
+        self.empty.set_visibility(not self.rows and not self._read_failed)
         self.list_body.clear()
         self.grid.set_visibility(self.mode != 'list' and bool(visible))
         if self.mode != 'list':

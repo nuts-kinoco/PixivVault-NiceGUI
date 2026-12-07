@@ -312,7 +312,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-trend-count { flex:0 0 auto; min-width:96px; font-size:10.5px; text-align:right; white-space:nowrap; }
 .pv-view-title { font-size:20px; }
 .pv-description { color:var(--pv-text); font-size:13px; white-space:pre-wrap; }
-.pv-card-size { font-size:9px; line-height:1.2; min-width:32px; padding:3px 5px !important; }
+.pv-card-size { font-size:11px; line-height:1.2; min-width:32px; padding:3px 5px !important; }
 .pv-card-size .q-icon { font-size:16px; }
 .pv-library { flex:1 1 0; min-width:0; min-height:0; overflow:hidden; display:flex; flex-direction:column; gap:6px; }
 .pv-library-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; width:100%; flex:0 0 auto; }
@@ -323,7 +323,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-library .q-btn.pv-library-subview-selected, .pv-library .q-btn.pv-size-selected { background:var(--pv-fill) !important; color:var(--pv-on-fill-lib) !important; border-radius:8px; }
 .pv-library .q-btn.pv-library-scope-selected { background:var(--pv-tab-selected) !important; color:var(--pv-text) !important; }
 .pv-library .q-btn.pv-library-scope-selected .q-btn__content { color:var(--pv-text) !important; }
-.pv-library .pv-card-size { font-size:9px; }
+.pv-library .pv-card-size { font-size:11px; }
 .pv-library-search { flex:1 1 180px; min-width:160px; max-width:300px; }
 .pv-library-search .q-field__control, .pv-library-search .q-field__marginal { min-height:34px; height:34px; }
 .pv-library-search .q-field__native { padding-top:3px; padding-bottom:3px; }
@@ -579,7 +579,7 @@ CSS += """
   width:32rem; max-width:calc(100vw - 3rem); max-height:calc(100dvh - 3rem); overflow:auto; flex-wrap:nowrap;
 }
 .pv-tone-b-history-card > * { flex-shrink:0; }
-.pv-card-author.pv-history-facts { white-space:normal; overflow-wrap:anywhere; }
+.pv-grid .pv-card-author.pv-history-facts { font-size:11px; white-space:normal; overflow-wrap:anywhere; }
 .q-dialog__inner > .pv-tone-b-unfollowed-card { width:clamp(40rem, 50vw, 58rem); max-width:calc(100vw - 3rem); }
 .pv-tone-b-list { overflow-y:auto; flex-wrap:nowrap; scrollbar-gutter:stable; }
 .pv-tone-b-history-list { height:min(22.5rem, 48dvh); }
@@ -644,7 +644,7 @@ CSS += """
 }
 .q-btn.pv-btn-primary, .q-btn.pv-btn-secondary, .q-btn.pv-btn-danger { border-radius:var(--pv-radius-control); padding-inline:10px; }
 .pv-section-heading { font-family:"Yu Mincho", "YuMincho", serif; color:var(--pv-text-main); font-size:15px; font-weight:700; }
-.pv-field-hint { color:var(--pv-muted); font-size:11.5px; line-height:1.4; }
+.pv-field-hint { color:var(--pv-muted); font-size:11.5px; line-height:1.5; }
 .pv-alert-banner, .pv-warning-banner { padding:6px 10px; line-height:1.45; border-radius:var(--pv-radius-control); }
 .pv-alert-banner { color:var(--pv-error-text); background:var(--pv-error-bg); border:1px solid currentColor; }
 .pv-warning-banner { color:var(--pv-warn-text); background:var(--pv-accent-tint); }

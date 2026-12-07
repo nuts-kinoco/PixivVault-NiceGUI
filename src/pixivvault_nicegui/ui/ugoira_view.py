@@ -162,9 +162,9 @@ class UgoiraLibraryView:
                 const active=()=>r?.dataset.active==='true'&&r?.dataset.playbackGeneration==='{generation}';
                 if(!c||!active())return false;
                 if(c.pv)c.pv.stop();
-                const data={packet}; let stopped=false,paused=false,elapsed=0,last=null,raf=null;
+                const data={packet}; let stopped=false,paused=window.matchMedia('(prefers-reduced-motion: reduce)').matches,elapsed=0,last=null,raf=null;
                 const state={{stop:()=>{{stopped=true;cancelAnimationFrame(raf);}},toggle:()=>{{paused=!paused;last=null;c.dataset.paused=String(paused);}}}};
-                c.pv=state;c.dataset.paused='false';c.width=data.width;c.height=data.height;
+                c.pv=state;c.dataset.paused=String(paused);c.width=data.width;c.height=data.height;
                 const images=await Promise.all(data.frames.map(f=>new Promise((resolve,reject)=>{{const i=new Image();i.onload=()=>resolve(i);i.onerror=reject;i.src=f.src;}})));
                 if(stopped||c.pv!==state||!active()){{state.stop();if(c.pv===state)delete c.pv;return false;}}
                 const ctx=c.getContext('2d');

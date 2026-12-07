@@ -47,6 +47,8 @@ async def test_duplicate_tab_creates_confirmation_on_demand(owned):
             await view.confirm()
             assert view.confirm_dialog.value
             assert '1枚' in view.confirm_title.text
+            assert any('各組に1枚以上残ります' in getattr(element, 'text', '')
+                       for element in view.confirm_dialog.descendants())
     finally:
         client.delete()
 

@@ -84,6 +84,12 @@ async def test_u_s01_download_distinguishes_synced_zero(tmp_path, dark):
             await view.reload()
             assert view.count_label.text == '0 / 0 人'
             assert view._empty_author_row is None
+            def fail_snapshot():
+                raise OSError('synthetic snapshot failure')
+            services.unified_download_author_snapshot = fail_snapshot
+            assert await view.reload() is False
+            assert '読み込' in view.count_label.text
+            assert view._empty_author_row is None
             view.close()
     finally:
         client.delete()

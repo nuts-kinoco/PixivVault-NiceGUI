@@ -158,6 +158,7 @@ class DuplicateView:
                     self.confirm_title=ui.label().classes('text-lg').props('data-testid=duplicate-confirm-title')
                     dialog.props['aria-labelledby']=f'c{self.confirm_title.id}'
                     self.confirm_impact=ui.label().props('data-testid=duplicate-confirm-impact')
+                    ui.label('各組に1枚以上残ります。').classes('pv-subtitle')
                     self.confirm_method=ui.label().classes('pv-subtitle')
                     self.relocation_choice=ui.checkbox(
                         'この管理領域の元ページを隔離先へ物理移動する（元保存場所から除き、二重保存を避ける）',

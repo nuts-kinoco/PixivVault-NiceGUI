@@ -218,6 +218,8 @@ class UnifiedDownloadView:
         self._rows: dict[str, dict] = {}
         self._empty_author_row = None
         self._loaded = False
+        self._author_load_error = False
+        self._author_loading = False
         self.engine_error = ""
         self._provision_engine()
         ui.add_css(CSS)
@@ -678,15 +680,23 @@ class UnifiedDownloadView:
         snapshot = getattr(self.services, "unified_download_author_snapshot", None)
         read = getattr(self.services, "unified_download_authors", None)
         account = None
+        self._author_loading = True
+        self._author_load_error = False
+        self.render_list()
         try:
             if callable(snapshot):
                 account, rows = await asyncio.to_thread(snapshot)
             else:
                 rows = await asyncio.to_thread(read) if callable(read) else ()
         except Exception:
-            account, rows = None, ()
+            if not self.closed:
+                self._author_loading = False
+                self._author_load_error = True
+                self.render_list()
+            return False
         if self.closed:
             return False
+        self._author_loading = False
         self._replace_authors(rows, account)
         identify = getattr(self.services, "_confirm_bookmark_run_account", None)
         if callable(identify):
@@ -1391,7 +1401,7 @@ class UnifiedDownloadView:
                 entry['row'].delete()
                 del self._rows[uid]
         with self.author_list:
-            if not window and self._loaded and (self.authors or self.author_snapshot_account is None):
+            if not window and self._loaded and not self._author_loading and not self._author_load_error and (self.authors or self.author_snapshot_account is None):
                 message = ("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
                            if not self.authors else "条件に合う作者はいません。")
                 if self._empty_author_row is None:
@@ -1411,7 +1421,11 @@ class UnifiedDownloadView:
                 entry['count'].set_text(str(self.work_counts.get(uid, 0)))
         self._rows = {uid: self._rows[uid] for uid in visible}
         total = len(shown)
-        if total == 0:
+        if self._author_loading:
+            note = '作者一覧を読み込み中…'
+        elif self._author_load_error:
+            note = '作者一覧を読み込めません。再度開いてください。'
+        elif total == 0:
             note = f"0 / {len(self.authors)} 人"
         else:
             start = self.page * PAGE_SIZE

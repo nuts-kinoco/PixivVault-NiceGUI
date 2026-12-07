@@ -130,9 +130,11 @@ async def test_history_read_error_uses_live_status_and_clears_on_success(client)
             await view.refresh()
             assert view.notice.props['role'] == 'status'
             assert 'pv-tone-b-error' in view.notice.classes
+            assert not view.empty.visible
             failing = False
             await view.refresh()
             assert 'pv-tone-b-error' not in view.notice.classes
+            assert view.empty.visible
         finally:
             view.close()
 
