@@ -233,6 +233,7 @@ class AutomationDialog:
         self.button.props['aria-controls'] = self.dialog.html_id
         self.select(key)
         self.dialog.open()
+        self.focus_tab()
 
     def build(self):
         self.labels, self.ack_buttons, self.confirmed, self.recover_buttons = {}, {}, {}, {}
