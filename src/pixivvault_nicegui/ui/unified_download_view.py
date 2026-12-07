@@ -764,7 +764,7 @@ class UnifiedDownloadView:
         return [str(t["user_id"]) for t in self.targets]
 
     def header_check_state(self):
-        shown = {str(a["user_id"]) for a in self.shown_authors()}
+        shown = {str(a["user_id"]) for a in self.window()[1]}
         if not shown:
             return "empty"
         n = len(shown & set(self.target_ids()))
@@ -851,13 +851,13 @@ class UnifiedDownloadView:
     def select_all_shown(self):
         if self.running:
             return
-        self.targets = U.add_targets_bulk(self.targets, self.shown_authors())
+        self.targets = U.add_targets_bulk(self.targets, self.window()[1])
         self.after_targets_changed()
 
     def deselect_all_shown(self):
         if self.running:
             return
-        self.targets = U.remove_targets_bulk(self.targets, [a["user_id"] for a in self.shown_authors()])
+        self.targets = U.remove_targets_bulk(self.targets, [a["user_id"] for a in self.window()[1]])
         self.after_targets_changed()
 
     def toggle_header_check(self):
