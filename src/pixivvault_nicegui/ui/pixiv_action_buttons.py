@@ -287,6 +287,7 @@ class PixivActionButtons:
         valid = self.actions is not None and self._visible()
         for kind, button in (('bookmark', self.bookmark), ('follow', self.follow)):
             label = 'ブクマ' if kind == 'bookmark' else 'フォロー'
+            observed = None
             selection = None
             enabled = False
             state = None
@@ -365,6 +366,10 @@ class PixivActionButtons:
             # Avoid sending identical element updates on the periodic poll.
             if button.text != label:
                 button.set_text(label)
+            if kind == 'bookmark':
+                icon = 'favorite' if observed is True else 'favorite_border'
+                if button.props.get('icon') != icon:
+                    button.props(f'icon={icon}')
             if button.enabled != enabled:
                 button.set_enabled(enabled)
             changed = False
@@ -416,8 +421,8 @@ class PixivActionButtons:
 
         self._busy = kind
         self._message('Pixivの状態を確認しています…')
-        self.hub.refresh()
         try:
+            self.hub.refresh()
             observing = selection.action.startswith('observe_')
             if observing:
                 from ..premium_read import VaultError, require_own_read_safe
@@ -481,6 +486,10 @@ class PixivActionButtons:
             if not cancelled():
                 self._message(pixiv_action_failure_message(
                     error, '認証または接続を確認できませんでした。再操作できます。'))
+            return False
+        except Exception:
+            if not cancelled():
+                self._message('変更結果を確認できませんでした。状態を確認してください。')
             return False
         finally:
             self._busy = None
