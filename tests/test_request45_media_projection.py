@@ -87,3 +87,81 @@ def test_f_dl_06_both_and_mp4_fallback_in_author_batch(tmp_path, monkeypatch, fi
             assert any(b'Synthetic offline text' in book.read(name) for name in book.namelist())
     finally:
         services.close()
+
+
+@pytest.fixture
+def projected_gif(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.bookmark_projection import ugoira_snapshot
+    services, _, _, _ = isolated_service(tmp_path, [])
+    owner = services.ugoira
+    def unavailable(*args, **kwargs):
+        raise UgoiraMp4Error(failures={'opencv': 'unavailable', 'imageio': 'unavailable'})
+    monkeypatch.setattr('pixivvault_nicegui.ugoira_mp4.render_mp4', unavailable)
+    try:
+        for fmt in ('gif', 'mp4'):
+            job = owner.enqueue_selection(owner.preview('123', '91', fmt), 'negative-' + fmt)
+            with owner.jobs._condition:
+                assert owner.jobs._condition.wait_for(
+                    lambda: owner.jobs.retained_job(job.job_id).state in ('done', 'error'), timeout=15)
+            assert owner.jobs.retained_job(job.job_id).state == 'done'
+        services.configure_save_exports(tmp_path / 'exports', '99')
+        exports = services.save_exports
+        source = ugoira_snapshot(services, '123', 'mp4')
+        identity = dict(media='ugoira', work_id='123', format='mp4', use_work_folder=False,
+                        sha256=source['proof'], author_id='91', mode='link', account='99',
+                        output_scope='author')
+        context = SimpleNamespace(checkpoint=lambda: None)
+        yield services, exports, identity, context, source
+    finally:
+        services.close()
+
+
+@pytest.mark.parametrize('same', [True, False], ids=['same-bytes', 'different-bytes'])
+def test_f_dl_06_existing_gif_never_overwritten(projected_gif, tmp_path, same):
+    from pixivvault_nicegui.bookmark_projection import destinations, export_media
+    services, exports, identity, context, source = projected_gif
+    relative = destinations(identity, source['title'], source['author'], source['files'][0]['relative'])[0]
+    target = exports.projection.root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    before = source['files'][0]['path'].read_bytes() if same else b'existing user data'
+    target.write_bytes(before)
+    with pytest.raises(ValueError):
+        export_media(exports, identity, context, tmp_path / 'manifest.json')
+    assert target.read_bytes() == before
+
+
+@pytest.mark.parametrize('tamper', ['receipt', 'referenced-gif'])
+def test_f_dl_06_detects_tampered_fallback(projected_gif, tamper):
+    from pixivvault_nicegui.bookmark_projection import ugoira_snapshot
+    services, _, _, _, source = projected_gif
+    entry = services.ugoira.current('123', 'mp4')
+    assert 'gif_receipt' in entry
+    path = (services.ugoira.root / entry['proof']['receipt'] if tamper == 'receipt'
+            else source['files'][0]['path'])
+    path.write_bytes(path.read_bytes() + b'tampered')
+    with pytest.raises((ValueError, OSError)):
+        ugoira_snapshot(services, '123', 'mp4')
+
+
+def test_f_dl_06_manifest_failure_retries_without_data_loss(projected_gif, tmp_path, monkeypatch):
+    from pixivvault_nicegui import bookmark_projection as projection
+    services, exports, identity, context, source = projected_gif
+    manifest = exports.root / 'manifest.json'
+    relative = projection.destinations(identity, source['title'], source['author'], source['files'][0]['relative'])[0]
+    target = exports.projection.root / relative
+    expected = source['files'][0]['path'].read_bytes()
+    publish = projection.publish_bytes
+    def fail_manifest(path, data, check):
+        if path == manifest:
+            raise OSError('synthetic manifest failure')
+        return publish(path, data, check)
+    monkeypatch.setattr(projection, 'publish_bytes', fail_manifest)
+    with pytest.raises(OSError, match='synthetic manifest failure'):
+        projection.export_media(exports, identity, context, manifest)
+    assert target.read_bytes() == expected
+    assert not manifest.exists()
+    monkeypatch.setattr(projection, 'publish_bytes', publish)
+    projection.export_media(exports, identity, context, manifest)
+    assert target.read_bytes() == expected
+    assert json.loads(manifest.read_bytes())['files'][0]['sha256'] == sha256(expected).hexdigest()

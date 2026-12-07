@@ -224,7 +224,9 @@ def export_media(exports,identity,context,manifest):
             if target.exists():
                 exports._owned_bytes(target,projected_sha)
                 if not os.path.samefile(body,target):raise ValueError('unowned media projection collision')
-            else:os.link(body,target)
+            else:
+                os.link(body,target)
+                _fsync_dir(target.parent)
             record=dict(path=str(relative),sha256=projected_sha,bytes=len(data))
             if identity.get('reference_layout')==1:
                 record.update(source_sha256=file['sha256'],source_bytes=file['bytes'])

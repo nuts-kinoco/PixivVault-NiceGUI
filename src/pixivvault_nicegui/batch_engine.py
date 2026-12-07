@@ -24,7 +24,8 @@ from uuid import uuid4
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
-from .managed_network_stop_gate import ManagedNetworkGateBusy
+from .managed_network_stop_gate import (ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
+                                        ManagedNetworkStopped)
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
@@ -83,8 +84,7 @@ def _queue_full(error):
 
 
 def _gate_error(error):
-    return type(error).__name__ in ('ManagedNetworkStopped', 'ManagedNetworkGateStorageError',
-                                    'ManagedNetworkGateBusy')
+    return isinstance(error, (ManagedNetworkStopped, ManagedNetworkGateStorageError))
 
 
 @dataclass(frozen=True, slots=True)
@@ -541,12 +541,17 @@ class BatchRunEngine:
                             self._process_bookmarks(handle, index, total, author_id, bookmarks)
                         else:
                             if author_account is None:
-                                self._gate()
-                                try:
-                                    author_account = self.port.verified_author_account()
-                                except Exception:
-                                    self._gate()
-                                    raise
+                                while True:
+                                    self._author_gate_wait()
+                                    try:
+                                        author_account = self.port.verified_author_account()
+                                        break
+                                    except Exception as error:
+                                        if self._transient_busy(error):
+                                            self._sleep(self.poll_seconds)
+                                            continue
+                                        self._gate()
+                                        raise
                             self._process_author(handle, index, total, author_id, author_account)
                         break
                     except GateClosed as closed:
@@ -644,6 +649,21 @@ class BatchRunEngine:
             raise
         return True
 
+    def _author_gate_wait(self):
+        # Busy alone is transient. Recheck the real gate without sending requests;
+        # a durable stop or cleanup failure still takes the normal pause path.
+        while True:
+            self._check_state()
+            if self._gate(defer_busy=True):
+                return
+            self._sleep(self.poll_seconds)
+
+    @staticmethod
+    def _transient_busy(error):
+        return (isinstance(error, ManagedNetworkGateBusy) and error._known_stop is None
+                and not getattr(error, 'gate_cleanup_errors', ())
+                and not getattr(error, 'cleanup_failed', False))
+
     def _target_for(self, author_id):
         # Original core.py:1185-1189: an author's own setting beats the run's toggle.
         own = self.port.author_target(author_id)
@@ -651,17 +671,23 @@ class BatchRunEngine:
 
     def _process_author(self, handle, index, total, author_id, expected_account):
         run_id = handle.run_id
-        self._gate()
+        self._author_gate_wait()
         self.ledger.update_author(run_id, author_id, state='listing', account_id=handle.account_id)
         self._emit(handle, 'author_start', index=index, total=total, author_id=author_id)
         target = self._target_for(author_id)
-        try:
-            listing = self.port.list_author(author_id, target, expected_account=expected_account)
-        except Exception as error:
-            if _gate_error(error):
-                raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
-                                 else 'network_gate_unavailable') from None
-            raise
+        while True:
+            self._author_gate_wait()
+            try:
+                listing = self.port.list_author(author_id, target, expected_account=expected_account)
+                break
+            except Exception as error:
+                if self._transient_busy(error):
+                    self._sleep(self.poll_seconds)
+                    continue
+                if _gate_error(error):
+                    raise GateClosed('network_stopped' if isinstance(error, ManagedNetworkStopped)
+                                     else 'network_gate_unavailable') from None
+                raise
         self._check_state()
         if type(listing) is not OwnedListing or listing.author_id != author_id:
             raise AccountMismatch()
@@ -800,12 +826,12 @@ class BatchRunEngine:
         The job ledger caps at 10,000 operations (job_service.MAX_OPERATION_IDS), so after
         `retire_every` finished jobs new work is held back until the port can free them.
         """
-        from .job_service import JobCancelled, _ADMISSION_DEFER_MAX_SECONDS
+        from .job_service import JobCancelled
 
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
         pending = list(queue)
-        drain_since = gate_busy_since = None
+        drain_since = pending_operation = None
         try:
             while pending or inflight:
                 jobs_held = self._check_state(inflight=inflight)
@@ -827,26 +853,23 @@ class BatchRunEngine:
                 while pending and not holding and len(inflight) < self.max_in_flight:
                     # An accepted author's worker may be inside a guarded GET.
                     # Recheck admission before dispatch, while still polling it.
-                    defer_busy = self.kind == 'authors' and (bool(inflight) or gate_busy_since is not None)
-                    if not self._gate(defer_busy=defer_busy):
-                        now = self._monotonic()
-                        if gate_busy_since is None:
-                            gate_busy_since = now
-                        elif now - gate_busy_since >= _ADMISSION_DEFER_MAX_SECONDS:
-                            raise GateClosed('network_gate_unavailable')
+                    if not self._gate(defer_busy=self.kind == 'authors'):
                         break
-                    gate_busy_since = None
                     if scope is not None:
                         self.port.verify_author_scope(scope)
                     candidate = pending[0]
-                    operation_id = uuid4().hex
-                    if self._dispatch is not None:
-                        operation_id = self._dispatch.prepare(handle, candidate, operation_id)
+                    if pending_operation is None:
+                        pending_operation = uuid4().hex
+                        if self._dispatch is not None:
+                            pending_operation = self._dispatch.prepare(handle, candidate, pending_operation)
+                    operation_id = pending_operation
                     try:
                         job_id, _created = self.port.enqueue(candidate, operation_id)
                     except (AccountMismatch, JobCancelled):
                         raise
                     except Exception as error:
+                        if self.kind == 'authors' and self._transient_busy(error):
+                            break
                         if _gate_error(error):
                             raise GateClosed('network_stopped' if type(error).__name__ == 'ManagedNetworkStopped'
                                              else 'network_gate_unavailable') from None
@@ -859,11 +882,13 @@ class BatchRunEngine:
                             self.port.verify_author_scope(scope)
                             self._dispatch.fail(handle, candidate, operation_id)
                         pending.pop(0)
+                        pending_operation = None
                         failed += 1
                         self.ledger.record_items(run_id, author_id, (
                             (candidate.key, candidate.kind, operation_id, None, 'error'),), account_id=handle.account_id)
                         continue
                     pending.pop(0)
+                    pending_operation = None
                     progressed = True
                     self._emit(handle, 'work_info', index=index, total=total, author_id=author_id,
                                title=getattr(candidate, 'title', '') or '')
