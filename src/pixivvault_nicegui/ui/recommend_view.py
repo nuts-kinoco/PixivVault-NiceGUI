@@ -1221,11 +1221,11 @@ class RecommendView:
             if saved:
                 self._save_operations.pop(work_id, None)
             if self.active and not self.closed:
-                self.notice.set_text('作品を保存しました。' if saved else '作品を保存できませんでした。')
-            return saved
+                self.notice.set_text((f'作品を保存しました。保存先: {saved}' if isinstance(saved, str) else '作品を保存しました。') if saved else '作品を保存できませんでした。')
+            return bool(saved)
         except Exception:
             if current():
-                self.notice.set_text('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
+                self.notice.set_text('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
         finally:self._saving.discard(work_id)
         return False
     def change_card_size(self,size):

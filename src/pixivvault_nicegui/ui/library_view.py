@@ -70,6 +70,8 @@ class LibraryView(ViewerController):
                  on_size_change=None, on_premium_search=None, navigation_view=None,
                  opening_bookmarks=False) -> None:
         self.services = services
+        if hasattr(services, '_explicit_save_views'):
+            services._explicit_save_views.add(self)
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
         self.active = True
@@ -2040,6 +2042,13 @@ class LibraryView(ViewerController):
         if self.active and not self.closed and self.subview == 'downloaded':
             self.reload(preserve=True, after_viewer=True, history_only=True)
 
+    def explicit_save_refreshed(self):
+        if not self.closed and self.active:
+            with self.client:
+                if self.bookmark_state is not None:
+                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
+                self.reload(preserve=True, after_viewer=True)
+
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
         if changed:
@@ -2057,6 +2066,8 @@ class LibraryView(ViewerController):
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         self._sync_card_grids_active()
         if active:
+            if changed and self.services.library_snapshot() is not self.state.snapshot:
+                self.reload(preserve=True, after_viewer=True)
             self.refresh_search_scope()
             if self._reload_after_viewer:
                 self.reload(preserve=True, after_viewer=True, history_only=self._history_only_after_viewer)

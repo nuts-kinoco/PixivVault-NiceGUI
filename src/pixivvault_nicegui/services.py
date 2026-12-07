@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 from threading import Event, Lock, RLock
+from weakref import WeakSet
 
 from .fixtures import generate_demo_artworks
 from .image_concurrency import DisplayImageConcurrency
@@ -486,6 +487,7 @@ class ApplicationServices:
         # The author batch run ("実行 1 回") engine and its ledger: provisioned by enable_batch_runs.
         self.batch_runs = None
         self.batch_run_ledger = None
+        self._explicit_save_views = WeakSet()
         self._batch_listeners = []
         self._batch_listener_lock = Lock()
         self._favourite_book = None
@@ -2129,7 +2131,15 @@ class ApplicationServices:
             if job is None or job.attempt != accepted.attempt:
                 return False
             if job.state not in ('queued', 'running'):
-                return job.state == 'done' and bool(job.result)
+                if job.state != 'done' or not job.result:
+                    return False
+                await self.refresh_library_snapshot()
+                for view in tuple(getattr(self, '_explicit_save_views', ())):
+                    view.explicit_save_refreshed()
+                storage = (self.ugoira if accepted.kind.startswith('ugoira-')
+                           else getattr(self, 'managed_downloads', None))
+                root = getattr(storage, 'root', None)
+                return str((Path(root) / job.result).parent) if root is not None else True
             await asyncio.sleep(.25)
         return False
 

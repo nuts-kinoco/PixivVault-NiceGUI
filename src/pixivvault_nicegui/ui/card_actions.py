@@ -155,12 +155,12 @@ class CardActions:
                     return True
                 notify('作品を保存しています…')
                 saved = await self.services.wait_for_explicit_save(job)
-                notify('作品を保存しました。' if saved else '作品を保存できませんでした。')
+                notify((f'作品を保存しました。保存先: {saved}' if isinstance(saved, str) else '作品を保存しました。') if saved else '作品を保存できませんでした。')
                 if saved:
                     self._save_operations.pop(work_id, None)
-                return saved
+                return bool(saved)
         except Exception:
-            notify('保存受付を確認できません。同じ操作で再確認できます。キューも確認してください。')
+            notify('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
         finally:
             self._busy.discard(key)
         return False
