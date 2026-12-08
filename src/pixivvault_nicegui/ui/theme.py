@@ -509,7 +509,7 @@ CSS += """
 .pv-personal-ranking > [data-testid=personal-chips] > * { flex-shrink:0; }
 .pv-personal-status { flex-shrink:0; }
 .pv-personal-status [data-error] { color:var(--pv-download-danger-text); }
-.pv-personal-body { flex:1 0 228px; min-height:228px; }
+.pv-personal-ranking > .pv-personal-body { flex:1 1 0; min-height:0; }
 .pv-personal-body > .pv-library-filter-panel { flex-basis:min(280px,52%); min-width:0; }
 .pv-personal-body > .pv-library-filter-panel > * { flex-shrink:0; }
 .pv-personal-body > .pv-library-filter-panel > .q-field { width:100%; }
