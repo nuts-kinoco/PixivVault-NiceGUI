@@ -164,7 +164,7 @@ def test_success_and_background_observation_keep_fixed_notice(tmp_path, monkeypa
         assert not policy.has_gate_notices()
 
 
-def test_refused_get_stays_fixed_across_busy_and_open_polls(tmp_path, monkeypatch):
+def test_refused_get_stays_fixed_while_busy_then_clears_after_admission(tmp_path, monkeypatch):
     local, shared, selected = linked_owners(tmp_path)
     clock = [0.0]
     snapshot = None
@@ -187,8 +187,7 @@ def test_refused_get_stays_fixed_across_busy_and_open_polls(tmp_path, monkeypatc
         snapshot = None
         clock[0] = 601.0
         policy.recheck_gate_notices()
-        assert policy.progress_snapshot() == fixed
-        assert policy.confirm_gate_notices()
+        assert not policy.progress_snapshot()
         assert not policy.has_gate_notices()
 
 
