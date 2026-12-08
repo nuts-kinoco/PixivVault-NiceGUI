@@ -52,3 +52,17 @@ async def test_bookmark_result_updates_button_and_releases_busy(monkeypatch, res
             controls.close()
     finally:
         client.delete()
+
+
+def test_hub_refresh_isolates_broken_binding():
+    called = []
+    def broken():
+        raise RuntimeError('closed')
+    hub = object.__new__(module._ClientActions)
+    hub.closed = False
+    hub._sync_timer = lambda: None
+    hub.bindings = [SimpleNamespace(refresh=broken), SimpleNamespace(refresh=lambda: called.append(True))]
+    hub.refresh()
+    assert called == [True]
+
+

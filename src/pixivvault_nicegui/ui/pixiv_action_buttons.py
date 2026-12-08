@@ -94,7 +94,10 @@ class _ClientActions:
         if not self.closed:
             self._sync_timer()
             for binding in tuple(self.bindings):
-                binding.refresh()
+                try:
+                    binding.refresh()
+                except Exception:
+                    pass
 
     def add(self, binding):
         self.bindings.add(binding)
