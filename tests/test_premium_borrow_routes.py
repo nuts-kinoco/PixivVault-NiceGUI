@@ -8,7 +8,7 @@ import json
 import pytest
 from pixivvault_nicegui import external_vault_transport as wire
 from pixivvault_nicegui.external_vault import ExternalVaultService, VaultError
-from pixivvault_nicegui.ranking_source import RankingSource, RankingQuery
+from pixivvault_nicegui.ranking_source import RankingSource, RankingQuery, RankingUnavailable
 from test_external_vault import FixtureCrypto, FixtureTransport
 
 NOW = 1000
@@ -608,9 +608,8 @@ def test_borrowed_ranking_preserves_cursor_positions_and_filters_unknown_ai():
 def test_unsupported_borrowed_ranking_does_not_send_own(content):
     own, premium = OwnReader(), ConfiguredPremium()
     source = RankingSource(own, premium)
-    with pytest.raises(ValueError) as failure:
+    with pytest.raises(RankingUnavailable, match='借用プレミアム'):
         source.fetch(RankingQuery(content=content))
-    assert getattr(failure.value, 'code', None) == 'borrow-unsupported'
     assert own.calls == premium.calls == []
     premium.enabled = False
     if content != 'novel':
