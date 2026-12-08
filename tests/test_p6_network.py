@@ -1,4 +1,5 @@
 import json
+import pytest
 import sys
 from pathlib import Path
 
@@ -122,3 +123,22 @@ def test_product_https_uses_one_response_parser():
     root = Path(__file__).resolve().parents[1]
     sites = p6_network.inventory(root / 'src')
     assert not p6_network.check_observed_https(sites)
+
+@pytest.mark.parametrize('which', ('local', 'shared'))
+def test_following_page_respects_both_owned_stop_gates(tmp_path, monkeypatch, which):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+    from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
+    from test_stage5_r1_shared_stop_transport import generated_owners
+
+    local, shared, _, credential = generated_owners(tmp_path)
+    sent = []
+    reader = create_shared_profile_reader(local, credential, shared,
+                                          transport=lambda *args: sent.append(True))
+    try:
+        monkeypatch.setattr(reader, '_assert_identity', lambda account: account)
+        (local.gate if which == 'local' else shared).trip(429)
+        with pytest.raises(ManagedNetworkStopped):
+            reader.get_following_users('55')
+        assert sent == []
+    finally:
+        reader.close()
