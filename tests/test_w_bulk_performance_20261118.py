@@ -25,9 +25,14 @@ async def test_select_many_targets_has_bounded_rendering(tmp_path, count):
         started = time.perf_counter()
         view.select_all_shown()
         elapsed = time.perf_counter() - started
+        for page in range(1, 9):
+            view.go_page(1)
+            view.select_all_shown()
         print(f'count={count} select={elapsed:.3f}s chips={len(view._chips)}')
-        assert [row['user_id'] for row in view.targets] == [row['user_id'] for row in view.window()[1]]
-        assert len(view.targets) == len(view._chips) == 50
+        assert [row['user_id'] for row in view.targets] == [row['user_id'] for row in view.shown_authors()[:450]]
+        assert len(view.targets) == 450
+        assert len(view._chips) == 400
+        assert any(getattr(element, 'text', None) == '\u307b\u304b 50 \u4eba' for element in client.elements.values())
         assert elapsed < 1.0
     finally:
         finish(services, client)
@@ -38,12 +43,14 @@ async def test_many_targets_keep_chip_element_count_bounded(tmp_path):
     services, client, view = make(tmp_path, author_rows(5000))
     try:
         await view.reload()
-        for page in range(7):
-            view.select_all_shown()
-            view.go_page(1)
         before = len(client.elements)
-        view.select_all_shown()
-        assert len(view.targets) == len(view._chips) == 400
+        for page in range(9):
+            if page:
+                view.go_page(1)
+            view.select_all_shown()
+        assert len(view.targets) == 450
+        assert len(view._chips) == 400
+        assert any(getattr(element, 'text', None) == '\u307b\u304b 50 \u4eba' for element in client.elements.values())
         # Static author text does not need thousands of individually reactive elements.
         assert len(client.elements) - before <= 1700
     finally:
@@ -147,10 +154,14 @@ async def test_large_run_start_and_active_tick(tmp_path, count):
     services, client, view = make(tmp_path, author_rows(count), hold=True)
     try:
         await view.reload()
-        view.select_all_shown()
+        # Prepare the same targets as page-by-page selection without timing hundreds of UI renders.
+        view.targets = U.add_targets_bulk(view.targets, view.shown_authors())
+        view.after_targets_changed()
+        assert len(view.targets) == count
         started = time.perf_counter()
         assert await view.run()
         elapsed = time.perf_counter() - started
+        assert len(view.progress.target_ids) == count
         view._events.put({'event': 'author_start', 'author_id': '1001', 'handle': view._displayed_handle})
         view._events.put({'event': 'work_progress', 'author_id': '1001', 'done': 0, 'queued': 2,
                           'handle': view._displayed_handle})
