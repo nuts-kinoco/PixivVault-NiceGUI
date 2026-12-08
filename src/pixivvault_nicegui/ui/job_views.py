@@ -906,10 +906,10 @@ class QueueView:
                         button.on('click',lambda event,jid=entry.job_id:self._retained_event(event,jid),
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
         self.retained_list.set_visibility(bool(offers))
+        error_count = sum(job.state == "error" for job in jobs)
+        if self._on_failed_count is not None:
+            self._on_failed_count(error_count)
         if self.alongside_legacy:
-            error_count = sum(job.state == "error" for job in jobs)
-            if self._on_failed_count is not None:
-                self._on_failed_count(error_count)
             self._has_failed_content = bool(offers or messages or error_count)
             self.root.set_visibility(self._has_failed_content)
         before = len(self.selected)

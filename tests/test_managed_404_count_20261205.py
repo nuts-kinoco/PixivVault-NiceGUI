@@ -41,7 +41,8 @@ async def test_managed_404_reported_without_a_global_empty_message(tmp_path, mon
             assert (await terminal(services, job.job_id)).state == "done"
             managed.refresh()
             assert "管理取得の失敗 0 件" in legacy.counter.text
-            assert not managed.root.visible
+            assert managed.root.visible
+            assert not legacy.root.visible
             assert db.read_bytes() == original
     finally:
         if shell is not None:
