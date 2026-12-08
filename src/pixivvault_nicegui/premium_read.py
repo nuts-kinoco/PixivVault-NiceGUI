@@ -54,6 +54,8 @@ def unavailable_message(code, *, reason=None):
         'invalid-response':'作品情報の応答を確認できませんでした（invalid-response）。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
         'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした（premium-read-rejected）。',
+        'viewer-read-bad-request':'作品情報の要求を受け付けませんでした（HTTP 400）。作品の条件や要求内容を確認してください。',
+        'viewer-work-unavailable':'借用したアカウントでは作品情報を取得できませんでした（HTTP 404）。作品が存在しないか、閲覧できない可能性があります。',
         'invalid-grant':'借用アカウントの認証が無効です。',
         'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',

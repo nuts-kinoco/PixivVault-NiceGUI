@@ -311,7 +311,8 @@ class ViewerRead:
             except VaultError as error:
                 if self.own_once:
                     raise
-                diagnostic_codes = ('public-illust-unavailable', 'premium-read-rejected', 'invalid-response')
+                diagnostic_codes = ('public-illust-unavailable', 'premium-read-rejected', 'invalid-response',
+                                    'viewer-read-bad-request', 'viewer-work-unavailable')
                 if error.code in diagnostic_codes:
                     import json
                     import logging

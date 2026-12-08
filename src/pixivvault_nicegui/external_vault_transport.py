@@ -828,6 +828,8 @@ class ShaftTransport:
             raise BorrowedRateLimited(min(1e12-1,now+max(1,seconds)))
         if response.status in (401,403,429):raise VaultError('pixiv-network-stopped')
         if response.status==400 and 'invalid_grant' in json.dumps(response.body):raise VaultError('invalid-grant')
+        if route==DETAIL and response.status==400:raise VaultError('viewer-read-bad-request')
+        if route==DETAIL and response.status==404:raise VaultError('viewer-work-unavailable')
         if response.status in (400,404):raise VaultError('premium-read-rejected')
         if not 200<=response.status<300:raise VaultError('search-failed')
         return response.body
