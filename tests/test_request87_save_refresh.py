@@ -98,3 +98,33 @@ async def test_ugoira_saved_path_is_logical_and_real_view_refreshes(tmp_path):
             view.close()
     finally:
         client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state,result', [('failed', 'receipt'), ('done', '')])
+async def test_unsuccessful_job_does_not_publish(state, result):
+    job = SimpleNamespace(kind='pixiv-illust', job_id='job', attempt=1, state=state, result=result)
+    async def refresh(): pytest.fail('failed save refreshed the snapshot')
+    service = SimpleNamespace(ugoira=None, static_jobs=SimpleNamespace(retained_job=lambda _: job),
+                              closing=False, refresh_library_snapshot=refresh)
+    assert not await ApplicationServices.wait_for_explicit_save(service, job)
+
+
+@pytest.mark.asyncio
+async def test_recommend_save_clears_operation_after_committed_save_even_if_refresh_fails(tmp_path):
+    from pixivvault_nicegui.ui.recommend_view import RecommendView
+    job = SimpleNamespace(kind='pixiv-illust', job_id='job', attempt=1, state='done', result='work/receipt.json')
+    async def refresh(): raise RuntimeError('refresh failed')
+    service = SimpleNamespace(ugoira=None, static_jobs=SimpleNamespace(retained_job=lambda _: job),
+        managed_downloads=SimpleNamespace(root=tmp_path), closing=False, refresh_library_snapshot=refresh, live_client=None)
+    service.wait_for_explicit_save = lambda accepted: ApplicationServices.wait_for_explicit_save(service, accepted)
+    async def enqueue(*args, **kwargs): return job
+    view = object.__new__(RecommendView)
+    view.active, view.closed, view.epoch = True, False, 0
+    view.on_enqueue, view.services = enqueue, service
+    view._saving, view._save_operations = set(), {}
+    messages = []
+    view.notice = SimpleNamespace(set_text=messages.append)
+    assert await view.save_work('123', card_current=lambda: True)
+    assert not view._save_operations and not view._saving
+    assert str(tmp_path / 'work') in messages[-1]
