@@ -50,8 +50,10 @@ def unavailable_message(code, *, reason=None):
         'locked': _LOCKED_VAULT_GUIDANCE,
         'vault-unlock-required': _LOCKED_VAULT_GUIDANCE,
         'borrow-unsupported':'この条件では借用プレミアムを利用できません。',
+        'public-illust-unavailable':'作品の公開情報を取得できませんでした（public-illust-unavailable）。',
+        'invalid-response':'作品情報の応答を確認できませんでした（invalid-response）。',
         'transport-unavailable':'借用アカウントとの接続を利用できません。',
-        'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした。',
+        'premium-read-rejected':'この条件での取得を借用先が受け付けませんでした（premium-read-rejected）。',
         'invalid-grant':'借用アカウントの認証が無効です。',
         'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
@@ -159,9 +161,9 @@ def require_borrow_ready(vault):
         raise VaultError('busy')
 
 
-def borrow_failure(vault, error, reader, own_note, *, own_supported=True):
+def borrow_failure(vault, error, reader, own_note, *, own_supported=True, extra_codes=()):
     """Offer a fresh choice only for a known availability failure."""
-    if error.code not in AVAILABILITY_CODES:
+    if error.code not in AVAILABILITY_CODES and error.code not in extra_codes:
         raise error
     try:
         require_own_read_safe(vault)

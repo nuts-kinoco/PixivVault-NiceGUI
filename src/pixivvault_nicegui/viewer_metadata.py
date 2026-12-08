@@ -311,9 +311,15 @@ class ViewerRead:
             except VaultError as error:
                 if self.own_once:
                     raise
-                if error.code in ('public-illust-unavailable', 'premium-read-rejected', 'invalid-response'):
-                    error = VaultError('borrow-unsupported')
-                raise borrow_failure(self.vault, error, self.own_reader, '') from None
+                diagnostic_codes = ('public-illust-unavailable', 'premium-read-rejected', 'invalid-response')
+                if error.code in diagnostic_codes:
+                    import json
+                    import logging
+                    logging.getLogger(__name__).warning(json.dumps({
+                        'event': 'borrowed_viewer_read_failed', 'reason': error.code,
+                    }, separators=(',', ':')))
+                raise borrow_failure(self.vault, error, self.own_reader, '',
+                                     extra_codes=diagnostic_codes) from None
 
     def _load_detail(self):
         from .premium_read import VaultError
