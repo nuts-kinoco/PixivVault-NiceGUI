@@ -68,7 +68,7 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             }.get(status, '取得停止の理由を確認してください。')
             messages.append('通信を止めています。' + guidance)
         elif record.get('stop_cause') == 'gate_busy':
-            messages.append('別の通信が実行中か確認と競合したため、取得できる状態を確認できません。')
+            messages.append('別の通信が実行中か確認と競合したため、今回の取得で状態を確認できませんでした。')
         elif phase=='stopped' and record.get('stop_cause')=='gate_unverified':
             subject = '前の通信結果' if record.get('gate_problem') == 'uncertain' else '通信の状態'
             messages.append(f'{subject}を確認できないため、取得を止めています。'

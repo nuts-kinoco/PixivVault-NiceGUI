@@ -508,5 +508,5 @@ async def test_busy_gate_gives_up_after_the_bounded_retries(tmp_path, monkeypatc
     monkeypatch.setattr(binding, '_check_authentication_with_identity', always_busy)
     await binding.refresh_auth_status(startup=True)
     assert len(calls) == 3  # first try + two retries, then it stops
-    assert binding.auth_status.status.text.startswith('▲ [通信停止中]')
+    assert binding.auth_status.status.text.startswith('▲ [認証確認未完了]')
     binding.close()

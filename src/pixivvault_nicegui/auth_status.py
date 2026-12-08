@@ -97,6 +97,8 @@ def status_from_result(result, user_id=None, days_left=None) -> AuthHeaderStatus
             'warning_red',
             f'▲ [警告/残り3日以内] Cookie有効期限 残り約{days}日 (3日以内/赤色アラート) - ID: {uid}',
             RED, ok=True, user_id=user_id)
+    if code == 'busy':
+        return AuthHeaderStatus('stopped', f'▲ [認証確認未完了] {result.message}', YELLOW, stop_reason=code)
     if code == 'communication_failed':
         return AuthHeaderStatus('network_error', f'▲ [通信エラー] {NETWORK_MESSAGE}', YELLOW)
     if code in ('cookie_unreadable', 'identity_unverified', 'remote_denied'):
