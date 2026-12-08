@@ -36,7 +36,11 @@ async def test_managed_filtered_export_retry_and_confirmed_clear(tmp_path, monke
             assert '202' not in view.failure_csv().decode('utf-8-sig')
             view.select_failure_category('not_found')
             wire.missing.clear()
-            assert await view.apply_failure_action('retry', ((job.job_id, failed.control_revision),))
+            downloads = []
+            monkeypatch.setattr(ui.download, 'content', lambda data, name, mime: downloads.append((data, name, mime)))
+            view.export_failures()
+            assert len(downloads) == 1 and b'202' in downloads[0][0]
+            await view.retry_failures()
             assert (await terminal(services, job.job_id)).state == 'done'
             wire.missing.add('/img-original/img/2026/10/01/12/00/00/203_p0.png')
             job2 = await services.save_explicit_work('203')
@@ -49,6 +53,7 @@ async def test_managed_filtered_export_retry_and_confirmed_clear(tmp_path, monke
             dialogs[-1].submit(True)
             await task
             assert all(item.job_id != job2.job_id for item in services.jobs.snapshot())
+            assert any(item.job_id == job.job_id and item.state == 'done' for item in services.jobs.snapshot())
     finally:
         if shell is not None:
             with client:
