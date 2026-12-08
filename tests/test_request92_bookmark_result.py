@@ -66,3 +66,22 @@ def test_hub_refresh_isolates_broken_binding():
     assert called == [True]
 
 
+@pytest.mark.asyncio
+async def test_message_exception_releases_busy(monkeypatch):
+    actions = SimpleNamespace(cached_verified_account_id='999', state=lambda *args: SimpleNamespace(pending=False, unknown=False, observed=False))
+    services = SimpleNamespace(closing=False, pixiv_actions=actions)
+    client = Client(ui.page('/_request92_message'))
+    try:
+        with client:
+            controls = module.PixivActionButtons(services)
+            controls.bind('123', '456')
+            token = controls.bookmark.props['data-action-token']
+            monkeypatch.setattr(controls, '_message', lambda *_: (_ for _ in ()).throw(RuntimeError('closed')))
+            try:
+                await controls.click('bookmark', token)
+            except RuntimeError:
+                pass
+            assert controls._busy is None
+            controls.close()
+    finally:
+        client.delete()

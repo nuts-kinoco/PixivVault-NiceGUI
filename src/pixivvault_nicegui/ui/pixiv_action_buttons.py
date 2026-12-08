@@ -423,8 +423,8 @@ class PixivActionButtons:
         cancelled = request.cancelled
 
         self._busy = kind
-        self._message('Pixivの状態を確認しています…')
         try:
+            self._message('Pixivの状態を確認しています…')
             self.hub.refresh()
             observing = selection.action.startswith('observe_')
             if observing:
