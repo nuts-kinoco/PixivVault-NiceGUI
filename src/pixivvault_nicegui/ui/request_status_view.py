@@ -146,7 +146,7 @@ class RequestStatusView:
             self.confirm_status = status_label(testid=f'{gate_prefix}-confirm-result')
             self.confirm_status.set_visibility(False)
             self.unrecheckable_status = status_label(testid=f'{gate_prefix}-confirm-unavailable')
-            self.unrecheckable_status.set_text('停止は維持中です。確認に使える取得経路がないため、ここから再確認できません。')
+            self.unrecheckable_status.set_text('確認に使える取得経路がないため、ここから通信状態を再確認できません。')
             self.unrecheckable_status.props['title'] = self.unrecheckable_status.text
             self.dismiss_button = secondary_button('閉じる', testid=f'{prefix}-dismiss')
             self.dismiss_button.props['aria-label'] = '取得の通知を閉じる'
