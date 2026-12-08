@@ -53,6 +53,7 @@ async def test_save_notifies_view_and_reports_destination_or_refresh_failure(tmp
     service.refresh_library_snapshot = fail
     assert await actions.enqueue('123', wait_for_save=True)
     assert str(tmp_path / 'outputs' / 'work') in messages[-1]
+    assert '\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' in messages[-1]
 
 
 @pytest.mark.asyncio
@@ -128,3 +129,4 @@ async def test_recommend_save_clears_operation_after_committed_save_even_if_refr
     assert await view.save_work('123', card_current=lambda: True)
     assert not view._save_operations and not view._saving
     assert str(tmp_path / 'work') in messages[-1]
+    assert '\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' in messages[-1]

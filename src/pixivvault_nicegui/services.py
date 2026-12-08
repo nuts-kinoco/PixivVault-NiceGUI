@@ -96,6 +96,12 @@ def _legacy_managed_capabilities(path):
     return frozenset(capable), signature, before, tuple(warnings)
 
 
+class _SaveRefreshFailure(str):
+    refresh_failed = True
+    def __bool__(self):
+        return True
+
+
 class ApplicationServices:
     def __init__(self, *args, **kwargs):
         self._legacy_copy_owner = None
@@ -2133,10 +2139,12 @@ class ApplicationServices:
             if job.state not in ('queued', 'running'):
                 if job.state != 'done' or not job.result:
                     return False
+                refresh_failed = False
                 try:
                     await self.refresh_library_snapshot()
                 except Exception:
                     _LOG.exception('Could not refresh library after explicit save')
+                    refresh_failed = True
                 for view in tuple(getattr(self, '_explicit_save_views', ())):
                     try:
                         view.explicit_save_refreshed()
@@ -2146,7 +2154,10 @@ class ApplicationServices:
                            else getattr(self, 'managed_downloads', None))
                 root = getattr(storage, 'root', None)
                 from .fs_paths import logical_path
-                return str(logical_path((Path(root) / job.result).parent)) if root is not None else True
+                destination = str(logical_path((Path(root) / job.result).parent)) if root is not None else None
+                if refresh_failed:
+                    return _SaveRefreshFailure(destination or "")
+                return destination if destination is not None else True
             await asyncio.sleep(.25)
         return False
 
