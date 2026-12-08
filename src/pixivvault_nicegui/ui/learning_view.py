@@ -584,6 +584,12 @@ class LearningView:
         wid, text, known = self._summary_source()
         item = self.state.current_artwork
         identity = (wid, item.author_id if item else None, text, known)
+        # A refill can update the cached text for the same work while an
+        # explicit request is in flight. It must not invalidate that click.
+        if (self._summary_identity is not None and
+                identity[:2] == self._summary_identity[:2] and
+                identity[:2] in self._summary_pending):
+            self._summary_identity = identity
         if identity != self._summary_identity:
             self._summary_identity = identity
             self._summary_epoch += 1
