@@ -65,3 +65,37 @@ async def test_preference_reenable_restarts_one_timer_for_all_proxies(action_bin
     assert timer.active
     assert all(control.hub.timer is timer for control in controls)
     assert all(control.follow.enabled for control in controls)
+
+
+@pytest.mark.parametrize('phase', ['start', 'result', 'action_error'])
+async def test_notice_failure_does_not_escape_and_buttons_reenable(action_bindings, monkeypatch, phase):
+    from pixivvault_nicegui.pixiv_actions import ActionBusy
+    _, _, _, actions, controls = action_bindings
+    control = controls[0]
+    original = control.notice.set_text
+    calls = []
+    def set_text(message):
+        calls.append(message)
+        if phase == 'start' or (phase != 'start' and len(calls) > 1):
+            raise RuntimeError('disconnected notice')
+        original(message)
+    monkeypatch.setattr(control.notice, 'set_text', set_text)
+    if phase == 'action_error':
+        async def busy(*args, **kwargs):
+            raise ActionBusy()
+        monkeypatch.setattr(actions, 'execute', busy)
+    assert not await control.click('follow', control.follow.props['data-action-token'])
+    assert control._busy is None
+    assert control.follow.enabled and control.bookmark.enabled
+    assert all(other.follow.enabled for other in controls)
+
+
+async def test_timer_failure_does_not_prevent_button_refresh(action_bindings, monkeypatch):
+    _, _, _, _, controls = action_bindings
+    control = controls[0]
+    def fail():
+        raise RuntimeError('disconnected timer')
+    monkeypatch.setattr(control.hub, '_sync_timer', fail)
+    assert await control.click('follow', control.follow.props['data-action-token'])
+    assert control._busy is None
+    assert all(other.follow.enabled and other.bookmark.enabled for other in controls)

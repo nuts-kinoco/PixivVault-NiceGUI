@@ -92,7 +92,10 @@ class _ClientActions:
 
     def refresh(self):
         if not self.closed:
-            self._sync_timer()
+            try:
+                self._sync_timer()
+            except Exception:
+                pass
             for binding in tuple(self.bindings):
                 try:
                     binding.refresh()
@@ -238,6 +241,12 @@ class PixivActionButtons:
             return
         self.notice.set_text(message)
         self.notice.set_visibility(bool(message))
+
+    def _safe_message(self, message):
+        try:
+            self._message(message)
+        except Exception:
+            pass
 
     def _synced_state(self, account, kind, target):
         if not account:
@@ -479,20 +488,20 @@ class PixivActionButtons:
             return outcome.status in ('confirmed', 'already', 'observed')
         except ActionNeedsReconciliation:
             if not cancelled():
-                self._message('先の送信結果が未確認です。結果を確認してください。')
+                self._safe_message('先の送信結果が未確認です。結果を確認してください。')
             return False
         except ActionBusy:
             if not cancelled():
-                self._message('この対象は別の画面で処理中です。完了を待ってください。')
+                self._safe_message('この対象は別の画面で処理中です。完了を待ってください。')
             return False
         except ActionError as error:
             if not cancelled():
-                self._message(pixiv_action_failure_message(
+                self._safe_message(pixiv_action_failure_message(
                     error, '認証または接続を確認できませんでした。再操作できます。'))
             return False
         except Exception:
             if not cancelled():
-                self._message('変更結果を確認できませんでした。状態を確認してください。')
+                self._safe_message('変更結果を確認できませんでした。状態を確認してください。')
             return False
         finally:
             self._busy = None
