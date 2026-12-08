@@ -81,6 +81,8 @@ class UgoiraDownloadView:
 class UgoiraLibraryView:
     def __init__(self,services):
         self.services=services
+        if hasattr(services, '_explicit_save_views'):
+            services._explicit_save_views.add(self)
         self.client=ui.context.client
         self.active=self.closed=self.busy=False
         self.epoch=0
@@ -113,6 +115,11 @@ class UgoiraLibraryView:
             if (root.dataset.active === 'true' && root.contains(button))
                 window.pvFocus.restore({{origin: button, near: root}});
         }}''')
+    def explicit_save_refreshed(self):
+        if self.closed or not self.active:return
+        self.epoch += 1
+        if not self.busy:asyncio.create_task(self.refresh())
+
     async def refresh(self):
         if not self.active or self.closed or self.busy:return
         self.busy=True; epoch=self.epoch

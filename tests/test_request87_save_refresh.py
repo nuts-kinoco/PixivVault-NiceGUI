@@ -69,3 +69,32 @@ async def test_one_broken_view_does_not_hide_success_or_block_other_views(tmp_pa
                               SimpleNamespace(explicit_save_refreshed=lambda: updated.append(True))])
     assert await ApplicationServices.wait_for_explicit_save(service, job) == str(tmp_path / 'work')
     assert updated == [True]
+
+
+@pytest.mark.asyncio
+async def test_ugoira_saved_path_is_logical_and_real_view_refreshes(tmp_path):
+    import asyncio
+    from weakref import WeakSet
+    from nicegui import Client, ui
+    from pixivvault_nicegui.fs_paths import native_io_path
+    from pixivvault_nicegui.ui.ugoira_view import UgoiraLibraryView
+    job = SimpleNamespace(kind='ugoira-gif', job_id='job', attempt=1, state='done', result='work/receipt.json')
+    entries = []
+    ugoira = SimpleNamespace(root=native_io_path(tmp_path), jobs=SimpleNamespace(retained_job=lambda _: job),
+                             library=lambda: tuple(entries))
+    async def snapshot(): pass
+    service = SimpleNamespace(ugoira=ugoira, closing=False, refresh_library_snapshot=snapshot, _explicit_save_views=WeakSet())
+    client = Client(ui.page('/_request87_ugoira'))
+    try:
+        with client:
+            view = UgoiraLibraryView(service)
+            view.set_active(True)
+            await asyncio.sleep(.1)
+            entries.append(dict(spec=dict(title='sample', output='gif', work_id='123'), actual_output='gif'))
+            result = await ApplicationServices.wait_for_explicit_save(service, job)
+            await asyncio.sleep(.1)
+            assert result == str(tmp_path / 'work')
+            assert len(view.entries) == 1
+            view.close()
+    finally:
+        client.delete()

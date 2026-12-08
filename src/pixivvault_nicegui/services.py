@@ -2145,7 +2145,8 @@ class ApplicationServices:
                 storage = (self.ugoira if accepted.kind.startswith('ugoira-')
                            else getattr(self, 'managed_downloads', None))
                 root = getattr(storage, 'root', None)
-                return str((Path(root) / job.result).parent) if root is not None else True
+                from .fs_paths import logical_path
+                return str(logical_path((Path(root) / job.result).parent)) if root is not None else True
             await asyncio.sleep(.25)
         return False
 
