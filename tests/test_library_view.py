@@ -594,3 +594,18 @@ async def test_author_context_opens_pinned_saved_image(tmp_path, monkeypatch, wi
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.asyncio
+async def test_explicit_save_notifies_real_library_and_inactive_view_refreshes_on_return(library):
+    from pixivvault_nicegui.library_models import LibraryWork
+    from pixivvault_nicegui.models import Artwork
+    view, services, client = library
+    assert view in services._explicit_save_views
+    view.set_active(False)
+    saved = Artwork('998877', 'saved sample', 'sample author')
+    services.library = LibrarySnapshot((*services.library_snapshot().works, LibraryWork(saved, '9988')))
+    view.explicit_save_refreshed()
+    with client:
+        view.set_active(True)
+    assert any(work.artwork.work_id == '998877' for work in view.state.snapshot.works)
