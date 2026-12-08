@@ -620,12 +620,15 @@ class RequestRetryPolicy:
         with self._status_lock:
             return any(self._confirmation_plan().values())
 
-    def confirm_gate_notices(self, *, recovered_shared_get=None):
+    def confirm_gate_notices(self, *, recovered_shared_get=None, busy_only=False):
         """Confirm notices locally. GET recovery can confirm only the archived intent's gate."""
         from .pixiv_read_client import PixivReadError
 
         with self._status_lock:
             plan = self._confirmation_plan()
+            if busy_only:
+                plan = {key: options for key, options in plan.items()
+                        if self._records[key].get('stop_cause') == 'gate_busy'}
             if recovered_shared_get is not None:
                 shared_file = _gate_file(recovered_shared_get)
                 plan = {key: options for key, options in plan.items()
@@ -742,8 +745,16 @@ class RequestRetryPolicy:
                         self._records, self._serial = reconcile_gate_notices(
                             self._records, snapshot, self.clock(), self._serial,
                             watched_request=self._gate_watch_context)
-                    if current and not self._recheck_again:
-                        return
+                    done = current and not self._recheck_again
+                if done:
+                    # A busy refusal is transient. Retire it only after the
+                    # original admission route passes its local, fenced check.
+                    if (snapshot.consistent and snapshot.states and all(
+                            state.state == 'open' and state.status is None
+                            and not state.inflight and not state.admission_refused
+                            and not state.cleanup_unverified for state in snapshot.states)):
+                        self.confirm_gate_notices(busy_only=True)
+                    return
         finally:
             with self._status_lock:
                 self._recheck_running = self._recheck_again = False
