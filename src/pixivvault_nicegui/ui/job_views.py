@@ -15,6 +15,7 @@ from nicegui import ui
 
 from ..job_service import UNFINISHED
 from ..job_failure import job_failure_text
+from ..failed_records_state import CATEGORIES, classify_reason
 from .action_controls import danger_button
 from .download_status_details import DownloadStatusDetails
 from .management_dialog import focus_after_dialog, managed_dialog
@@ -32,6 +33,17 @@ ACTION_LABELS = {"pause": "一時停止", "resume": "再開", "stop": "停止",
 ACTION_STATES = {"pause": {"queued", "running"}, "resume": {"paused"},
                  "stop": {"queued", "running", "paused"}, "retry": {"error"},
                  "delete": set(LABELS)}
+
+
+def _failure_category(job):
+    category = {
+        'http_not_found': 'not_found', 'operation_timeout': 'communication',
+        'permission_denied': 'save_dest', 'disk_full': 'save_dest',
+        'storage_capacity': 'save_dest', 'novel_storage_io': 'save_dest',
+        'image_format_invalid': 'format', 'image_size_limit': 'format',
+        'ugoira_mp4_failed': 'format',
+    }.get(job.error_code)
+    return category or classify_reason(job_failure_text(job.error_code))
 
 
 def _novel_identity(job):
@@ -299,6 +311,7 @@ class QueueView:
         self.epoch = 0
         self.query = ""
         self.filter = "error" if failed_only else "all"
+        self.failure_category = 'all'
         self.page = 0
         self.selected = set()
         self.selection_revision = 0
@@ -339,6 +352,14 @@ class QueueView:
                     js_handler=f"value => emit({{value,epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props(f"data-testid={self.prefix}-count")
             self.chips = {}
+            self.failure_categories = {}
+            if failed_only:
+                with ui.row().classes('pv-job-chips'):
+                    for category, label in [('all', 'すべて'), *((key, label) for key, label, _ in CATEGORIES)]:
+                        button = ui.button(label, color=None).props(
+                            f'flat dense no-caps data-testid={self.prefix}-category-{category}')
+                        button.on('click', lambda e, category=category: self.select_failure_category(category))
+                        self.failure_categories[category] = button
             if not failed_only:
                 with ui.row().classes("pv-job-chips"):
                     for state, label in {"all": "すべて", **LABELS}.items():
@@ -540,6 +561,8 @@ class QueueView:
         jobs = [
             job for job in self._latest
             if (self.filter == "all" or job.state == self.filter)
+            and (not self.failed_only or self.failure_category == 'all'
+                 or _failure_category(job) == self.failure_category)
             and self.query in (
                 f"{job.title} {job.target_id} "
                 f"{managed_authors.get(job.job_id, '') if job.kind == 'pixiv-illust' else authors.get(job.target_id, '')} "
@@ -549,6 +572,14 @@ class QueueView:
         if not self.failed_only:
             jobs.sort(key=lambda job: job.state not in UNFINISHED)
         return jobs
+
+    def select_failure_category(self, category):
+        if not self._valid() or not self.failed_only or category not in self.failure_categories:
+            return
+        self.failure_category = category
+        self.page = 0
+        self._bump_view()
+        self.refresh()
 
     async def _bulk_event(self, event, action):
         if self._valid() and _browser_event(event, epoch=self.epoch,
@@ -860,6 +891,12 @@ class QueueView:
             count = len(jobs) if state == "all" else sum(job.state == state for job in jobs)
             button.set_text(f"{'すべて' if state == 'all' else LABELS[state]} {count}")
             button.props["aria-pressed"] = str(state == self.filter).lower()
+        for category, button in self.failure_categories.items():
+            errors = [job for job in jobs if job.state == 'error']
+            count = sum(category == 'all' or _failure_category(job) == category for job in errors)
+            label = 'すべて' if category == 'all' else next(label for key, label, _ in CATEGORIES if key == category)
+            button.set_text(f'{label} {count}')
+            button.props['aria-pressed'] = str(category == self.failure_category).lower()
         self.counter.set_text(f"{len(matching)}件")
         self.page_label.set_text(f"{self.page + 1} / {page_count}")
         self.previous.set_enabled(self.page > 0)
