@@ -266,6 +266,17 @@ class LibraryView(ViewerController):
                     self.more_cell = self.more_button = MoreCell(self.page_grid)
                 self._remember_scroll(self.pages_scroll)
 
+            self.pages_panel.on('keydown', js_handler=f"""event => {{
+                if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented ||
+                    event.target.closest('[role=dialog], [role=menu], input, textarea, [contenteditable=true]')) return;
+                const back = document.getElementById('{self.detail_back.html_id}');
+                if (back && back.getClientRects().length) {{
+                    event.preventDefault();
+                    event.stopPropagation();
+                    back.click();
+                }}
+            }}""")
+
             for button in (self.detail_back, detail_close):
                 button.on('click', self._receive_author_return, js_handler=f"""() => {{
                     const root = document.getElementById('{self.root.html_id}');

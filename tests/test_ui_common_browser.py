@@ -1749,3 +1749,20 @@ def test_library_return_restores_the_opening_author_card(zoom_page, back_id):
     expect(opener).to_be_focused()
     page.keyboard.press('Enter')
     expect(back).to_be_visible()
+
+
+def test_library_author_detail_escape_restores_opener(zoom_page):
+    from playwright.sync_api import expect
+
+    page, origin, _ = zoom_page
+    load(page, origin, '/')
+    page.get_by_test_id('tab-library').click()
+    opener = page.get_by_test_id('library-author-open').first
+    opener.focus()
+    page.keyboard.press('Enter')
+    expect(page.get_by_test_id('library-back')).to_be_visible()
+    page.evaluate("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, isComposing: true}))")
+    expect(page.get_by_test_id('library-back')).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(page.get_by_test_id('library-back')).to_be_hidden()
+    expect(opener).to_be_focused()
