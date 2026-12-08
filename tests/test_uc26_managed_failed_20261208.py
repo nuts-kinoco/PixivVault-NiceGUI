@@ -18,8 +18,8 @@ async def test_managed_only_failed_tab_exposes_failure_tools(tmp_path, monkeypat
         with client:
             shell = DemoShell(services)
             shell.show('failed')
-            assert shell.failed_records is not None
-            assert shell.failed_records.root.visible
+            assert shell.failed_records is None
+            assert shell.job_views['failed'].root.visible
             managed = shell.job_views['failed']
             assert managed.failure_categories
             assert managed.failure_retry_all is not None

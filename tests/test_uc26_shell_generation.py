@@ -18,8 +18,8 @@ async def test_managed_jobs_without_legacy_retry_still_show_failed_records(tmp_p
         with client:
             shell = DemoShell(services)
             shell.show('failed')
-            assert shell.failed_records is not None
-            assert shell.failed_records.root.visible
+            assert shell.failed_records is None
+            assert shell.job_views['failed'].root.visible
             assert 'failed' in shell.job_views
     finally:
         if shell is not None:

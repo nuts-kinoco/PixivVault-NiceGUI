@@ -204,3 +204,51 @@ async def test_stale_failure_event_is_ignored(tmp_path, monkeypatch):
             with client: shell.close()
         client.delete()
         await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+async def test_empty_connected_legacy_db_does_not_duplicate_managed_tools(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    client = Client(ui.page('/uc26-empty-legacy'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            legacy = shell.failed_records
+            assert legacy is not None
+            async with asyncio.timeout(10):
+                while not legacy._loaded:
+                    await asyncio.sleep(0.01)
+            assert not legacy.state.records
+            assert not legacy.root.visible
+            assert shell.job_views['failed'].root.visible
+    finally:
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
+async def test_nonempty_connected_legacy_db_remains_visible(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [('202', '91', 'illust', 'work')])
+    client = Client(ui.page('/uc26-nonempty-legacy'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            legacy = shell.failed_records
+            async with asyncio.timeout(10):
+                while not legacy._loaded:
+                    await asyncio.sleep(0.01)
+            assert len(legacy.state.records) == 1
+            assert legacy.root.visible
+            assert shell.job_views['failed'].alongside_legacy
+    finally:
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)

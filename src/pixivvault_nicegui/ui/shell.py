@@ -622,6 +622,17 @@ class DemoShell:
                 button.classes(remove="pv-tab-active")
                 button.props.pop("aria-current", None)
 
+    def _legacy_failed_refreshed(self, legacy):
+        if self.closed or legacy is not self.failed_records:
+            return
+        present = bool(legacy.state.records) or legacy.state.error
+        legacy.root.set_visibility(self.active_tab == 'failed' and present)
+        managed = self.job_views.get('failed')
+        if managed is not None:
+            managed.alongside_legacy = present
+            managed.root.set_visibility(managed.active and (not present or managed._has_failed_content))
+            managed.refresh()
+
     def show(self, tab: str) -> None:
         if self.closed or tab == self.active_tab or not self._tab_available(tab):
             return
@@ -694,7 +705,7 @@ class DemoShell:
         if tab == "failed" and self.failed_records is None and self.services.failed_records_available:
             from .failed_records_view import FailedRecordsView
             with self.content:
-                self.failed_records = FailedRecordsView(self.services)
+                self.failed_records = FailedRecordsView(self.services, on_refreshed=self._legacy_failed_refreshed)
         if (tab in {"download", "queue"} or
                 (tab == "failed" and self.services.jobs is not None)) and tab not in self.job_views:
             from .job_views import DownloadView, QueueView
@@ -745,7 +756,9 @@ class DemoShell:
             self.learning.root.set_visibility(tab == "learning")
             self.learning.set_active(tab == "learning")
         if self.failed_records is not None:
-            self.failed_records.root.set_visibility(tab == "failed")
+            legacy = self.failed_records
+            self.failed_records.root.set_visibility(
+                tab == "failed" and (not legacy._loaded or legacy.state.error or bool(legacy.state.records)))
             if tab == "failed":
                 self.failed_records.set_active(True)
         if self.duplicate_view is not None:

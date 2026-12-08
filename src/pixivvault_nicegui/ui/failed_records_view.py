@@ -51,8 +51,9 @@ CSS = """
 
 
 class FailedRecordsView:
-    def __init__(self, services) -> None:
+    def __init__(self, services, *, on_refreshed=None) -> None:
         self.services = services
+        self._on_refreshed = on_refreshed
         self.client = ui.context.client
         self.active = True
         self.closed = False
@@ -763,6 +764,8 @@ class FailedRecordsView:
             with self.client:
                 self._invalidate()
                 self.render()
+                if self._on_refreshed is not None:
+                    self._on_refreshed(self)
 
     def set_active(self, active: bool) -> None:
         if self.closed:
