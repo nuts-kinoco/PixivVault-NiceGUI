@@ -98,3 +98,23 @@ async def test_clear_confirmation_and_stopped_gate(tmp_path, monkeypatch):
                 shell.close()
         client.delete()
         await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+async def test_failed_tab_without_legacy_database_shows_only_managed_view(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    monkeypatch.setattr(type(services), 'failed_records_available', property(lambda self: False))
+    client = Client(ui.page('/uc26-managed-only'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            assert shell.failed_records is None
+            assert shell.job_views['failed'].alongside_legacy is False
+    finally:
+        if shell is not None:
+            with client:
+                shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)

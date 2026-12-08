@@ -691,7 +691,7 @@ class DemoShell:
                     event_services=self.services,
                     open_trash=(getattr(self.services,'open_duplicate_quarantine',None)
                         if getattr(self.services,'desktop',None) is not None else None))
-        if tab == "failed" and self.failed_records is None:
+        if tab == "failed" and self.failed_records is None and self.services.failed_records_available:
             from .failed_records_view import FailedRecordsView
             with self.content:
                 self.failed_records = FailedRecordsView(self.services)
