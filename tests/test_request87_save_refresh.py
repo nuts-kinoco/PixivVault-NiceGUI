@@ -17,14 +17,13 @@ async def test_explicit_save_refreshes_library_after_committed_job():
 
 
 @pytest.mark.asyncio
-async def test_saved_receipt_returns_destination_and_refresh_failure_propagates(tmp_path):
+async def test_saved_receipt_returns_destination_despite_refresh_failure(tmp_path):
     job = SimpleNamespace(kind='pixiv-illust', job_id='job', attempt=1, state='done', result='outputs/work/receipt.json')
     async def refresh():
         raise RuntimeError('refresh failed')
     service = SimpleNamespace(ugoira=None, static_jobs=SimpleNamespace(retained_job=lambda _: job),
                               managed_downloads=SimpleNamespace(root=tmp_path), closing=False, refresh_library_snapshot=refresh)
-    with pytest.raises(RuntimeError, match='refresh failed'):
-        await ApplicationServices.wait_for_explicit_save(service, job)
+    assert await ApplicationServices.wait_for_explicit_save(service, job) == str(tmp_path / 'outputs' / 'work')
     async def success():
         pass
     service.refresh_library_snapshot = success
@@ -52,5 +51,21 @@ async def test_save_notifies_view_and_reports_destination_or_refresh_failure(tmp
     async def fail():
         raise RuntimeError('refresh failed')
     service.refresh_library_snapshot = fail
-    assert not await actions.enqueue('123', wait_for_save=True)
-    assert '更新を確認できません' in messages[-1]
+    assert await actions.enqueue('123', wait_for_save=True)
+    assert str(tmp_path / 'outputs' / 'work') in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_one_broken_view_does_not_hide_success_or_block_other_views(tmp_path):
+    job = SimpleNamespace(kind='pixiv-illust', job_id='job', attempt=1, state='done', result='work/receipt.json')
+    updated = []
+    def broken():
+        raise RuntimeError('view closed')
+    async def refresh():
+        raise RuntimeError('snapshot unavailable')
+    service = SimpleNamespace(ugoira=None, static_jobs=SimpleNamespace(retained_job=lambda _: job),
+        managed_downloads=SimpleNamespace(root=tmp_path), closing=False, refresh_library_snapshot=refresh,
+        _explicit_save_views=[SimpleNamespace(explicit_save_refreshed=broken),
+                              SimpleNamespace(explicit_save_refreshed=lambda: updated.append(True))])
+    assert await ApplicationServices.wait_for_explicit_save(service, job) == str(tmp_path / 'work')
+    assert updated == [True]

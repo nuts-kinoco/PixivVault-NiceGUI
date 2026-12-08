@@ -2133,9 +2133,15 @@ class ApplicationServices:
             if job.state not in ('queued', 'running'):
                 if job.state != 'done' or not job.result:
                     return False
-                await self.refresh_library_snapshot()
+                try:
+                    await self.refresh_library_snapshot()
+                except Exception:
+                    _LOG.exception('Could not refresh library after explicit save')
                 for view in tuple(getattr(self, '_explicit_save_views', ())):
-                    view.explicit_save_refreshed()
+                    try:
+                        view.explicit_save_refreshed()
+                    except Exception:
+                        _LOG.exception('Could not notify view after explicit save')
                 storage = (self.ugoira if accepted.kind.startswith('ugoira-')
                            else getattr(self, 'managed_downloads', None))
                 root = getattr(storage, 'root', None)
