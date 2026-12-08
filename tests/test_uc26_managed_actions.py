@@ -35,6 +35,11 @@ async def test_managed_filtered_export_retry_and_confirmed_clear(tmp_path, monke
             view.select_failure_category('communication')
             assert '202' not in view.failure_csv().decode('utf-8-sig')
             view.select_failure_category('not_found')
+            wire.missing.add('/img-original/img/2026/10/01/12/00/00/203_p0.png')
+            job2 = await services.save_explicit_work('203')
+            failed2 = await terminal(services, job2.job_id)
+            assert failed2.state == 'error'
+            view.search('202')
             wire.missing.clear()
             downloads = []
             monkeypatch.setattr(ui.download, 'content', lambda data, name, mime: downloads.append((data, name, mime)))
@@ -42,10 +47,8 @@ async def test_managed_filtered_export_retry_and_confirmed_clear(tmp_path, monke
             assert len(downloads) == 1 and b'202' in downloads[0][0]
             await view.retry_failures()
             assert (await terminal(services, job.job_id)).state == 'done'
-            wire.missing.add('/img-original/img/2026/10/01/12/00/00/203_p0.png')
-            job2 = await services.save_explicit_work('203')
-            failed2 = await terminal(services, job2.job_id)
-            assert failed2.state == 'error'
+            assert next(item for item in services.jobs.snapshot() if item.job_id == job2.job_id).state == 'error'
+            view.search('')
             view.refresh()
             task = asyncio.create_task(view.confirm_clear_failures())
             await asyncio.sleep(0)
@@ -247,6 +250,35 @@ async def test_nonempty_connected_legacy_db_remains_visible(tmp_path, monkeypatc
             assert len(legacy.state.records) == 1
             assert legacy.root.visible
             assert shell.job_views['failed'].alongside_legacy
+    finally:
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['retry', 'delete'])
+async def test_partial_storage_failure_is_counted_and_logged(tmp_path, monkeypatch, action):
+    from pixivvault_nicegui.job_service import JobStorageError
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    client = Client(ui.page('/uc26-partial-' + action))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            view = shell.job_views['failed']
+            def control(job_id, *args, **kwargs):
+                if job_id == 'broken':
+                    raise JobStorageError('storage')
+                return True
+            monkeypatch.setattr(services.jobs, 'control', control)
+            assert not await view.apply_failure_action(action, (('ok', 1), ('broken', 1)))
+            assert '\u53d7\u74061\u4ef6' in view.notice.text
+            assert '\u5931\u65571\u4ef6' in view.notice.text
+            assert any('\u5931\u6557' in str(entry) for entry in services.shared_log.snapshot())
     finally:
         if shell is not None:
             with client: shell.close()
