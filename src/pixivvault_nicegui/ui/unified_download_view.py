@@ -606,11 +606,11 @@ class UnifiedDownloadView:
         self._details_opener = self.bookmark_open_button if mode == "bookmark" else self.details_button
         self.legacy_open = True
         self._mirror_to_legacy()
+        self._set_legacy_active()
         if mode in ("bookmark", "author"):
             managed = self.managed
             if managed is not None and hasattr(managed, "set_target_mode"):
                 managed.set_target_mode(mode)
-        self._set_legacy_active()
         self.dialog.open()
         return True
 
