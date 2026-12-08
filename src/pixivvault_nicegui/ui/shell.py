@@ -691,9 +691,7 @@ class DemoShell:
                     event_services=self.services,
                     open_trash=(getattr(self.services,'open_duplicate_quarantine',None)
                         if getattr(self.services,'desktop',None) is not None else None))
-        use_legacy_failed = (self.services.jobs is None or
-                             getattr(self.services, 'legacy_failed_retry_available', False))
-        if tab == "failed" and use_legacy_failed and self.failed_records is None:
+        if tab == "failed" and self.failed_records is None:
             from .failed_records_view import FailedRecordsView
             with self.content:
                 self.failed_records = FailedRecordsView(self.services)
@@ -723,7 +721,7 @@ class DemoShell:
                 elif tab == "download":
                     self.job_views[tab] = DownloadView(self.services)
                 else:
-                    alongside_legacy = tab == "failed" and use_legacy_failed
+                    alongside_legacy = tab == "failed" and self.failed_records is not None
                     self.job_views[tab] = QueueView(
                         self.services, failed_only=tab == "failed", alongside_legacy=alongside_legacy,
                         on_failed_count=self.failed_records.set_managed_failure_count if alongside_legacy else None,
