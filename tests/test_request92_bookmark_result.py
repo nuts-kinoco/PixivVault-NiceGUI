@@ -4,6 +4,7 @@ import pytest
 from nicegui import Client, ui
 
 from pixivvault_nicegui.ui import pixiv_action_buttons as module
+from test_original_author_follow import action_stack
 
 
 @pytest.mark.asyncio
@@ -86,41 +87,39 @@ async def test_message_exception_releases_busy(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_indeterminate_bookmark_reconciles_without_resending(monkeypatch):
-    from pixivvault_nicegui.pixiv_actions import ActionOutcome, ActionState
-    class Actions:
-        cached_verified_account_id = '999'
-        outcome = None
-        def state(self, *args):
-            return ActionState(unknown=self.outcome is not None, observed=None,
-                               operation_id=self.outcome.intent.operation_id if self.outcome else None)
-        def result(self, operation_id):
-            return self.outcome
-    actions = Actions()
-    calls = []
-    class Request:
-        def __init__(self, services, current):
-            self.actions, self.account = actions, '999'
-            self.cancelled = lambda: not current()
-        async def verify_account(self): return '999'
-        async def submit(self, intent, **kwargs):
-            calls.append((intent, kwargs.get('reconcile', False)))
-            if len(calls) == 1:
-                actions.outcome = ActionOutcome(intent, 'indeterminate', None, 'timeout')
-                return actions.outcome
-            actions.outcome = None
-            return ActionOutcome(intent, 'observed', True, 'reconciled')
-    monkeypatch.setattr(module, 'PixivActionRequest', Request)
+async def test_indeterminate_bookmark_reconciles_without_resending(action_stack, monkeypatch):
+    from urllib.parse import urlsplit
+    from nicegui import core
+    import asyncio
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    stack = action_stack
+    reads, posts = [], []
+    present = [False]
+    def metadata(wid, aid):
+        reads.append((wid, aid))
+        return {'id': wid, 'userId': aid,
+                'bookmarkData': {'id': '888', 'private': False} if present[0] else None}
+    def post(request, *args):
+        posts.append(urlsplit(request.full_url).path)
+        raise TimeoutError('synthetic uncertain result')
+    stack.reader.get_artwork_metadata_raw = metadata
+    stack.actions._writer._transport = post
     client = Client(ui.page('/_request92_reconcile'))
     try:
         with client:
-            controls = module.PixivActionButtons(SimpleNamespace(closing=False, pixiv_actions=actions))
+            services = SimpleNamespace(closing=False, pixiv_actions=stack.actions, live_client=stack.reader)
+            controls = module.PixivActionButtons(services)
             controls.bind('123', '456')
             assert not await controls.click('bookmark', controls.bookmark.props['data-action-token'])
             assert controls._selections['bookmark'].action == 'reconcile'
+            assert posts == ['/ajax/illusts/bookmarks/add']
+            before = len(reads)
+            present[0] = True
             assert await controls.click('bookmark', controls.bookmark.props['data-action-token'])
-            assert len(calls) == 2 and calls[0][1] is False and calls[1][1] is True
-            assert calls[0][0] == calls[1][0]
+            assert len(reads) > before
+            assert posts == ['/ajax/illusts/bookmarks/add']
+            assert controls.bookmark.text == '\u30d6\u30af\u30de\u89e3\u9664'
             controls.close()
     finally:
         client.delete()
