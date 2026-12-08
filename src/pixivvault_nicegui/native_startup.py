@@ -458,6 +458,34 @@ class NativeProfileBinding:
             notice = NOTICE_UPDATED
         self.auth_status.publish(status, notice if status.ok else None)
 
+    async def reconcile_busy_auth_status(self):
+        """Clear only a stale busy header after the same local gate admits requests."""
+        from .auth_status import UNCHECKED
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+        from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+
+        async with self._auth_lock:
+            status = self.auth_status.status
+            scope, shared = self.managed_network_stop_scope, self.shared_network_stop_scope
+            if (status.stop_reason != 'busy' or self._closed or self._applying_profile
+                    or not self.auth_stop_required or scope is None
+                    or (self.auth_shared_stop_required and shared is None)):
+                return
+            try:
+                result = await asyncio.to_thread(self._confirm_request_notice_reader, scope, shared, selected=False)
+            except ManagedNetworkStopped as error:
+                from .native_auth_result import NativeAuthResult
+                if (self.auth_status.status is status and not self._closed and not self._applying_profile
+                        and scope is self.managed_network_stop_scope and shared is self.shared_network_stop_scope):
+                    self._publish_auth(NativeAuthResult('stopped', error.status_code), False, identity=None)
+                return
+            except (ManagedNetworkGateStorageError, SharedGetOutcomeUncertain, OSError):
+                return
+            if (result is not None and self.auth_status.status is status and not self._closed
+                    and not self._applying_profile and scope is self.managed_network_stop_scope
+                    and shared is self.shared_network_stop_scope):
+                self.auth_status.publish(UNCHECKED)
+
     async def reconcile_shared_get_recovery(self, scope):
         from .auth_status import UNCHECKED
 

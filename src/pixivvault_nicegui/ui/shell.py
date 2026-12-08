@@ -355,6 +355,7 @@ class DemoShell:
         holder = profile.auth_status
         self._auth_unsubscribe = holder.subscribe(self._render_auth_status)
         self._render_auth_status(holder.status)
+        self._auth_gate_timer = ui.timer(2, profile.reconcile_busy_auth_status)
         self._attach_followup(profile)
         # Once per process, only for a STOP-fenced profile; a no-op otherwise.
         profile.start_startup_auth_check()
@@ -845,6 +846,8 @@ class DemoShell:
         if self.closed:
             return
         self.closed = True
+        if getattr(self, '_auth_gate_timer', None) is not None:
+            self._auth_gate_timer.cancel()
         if self._visual_timer is not None:
             self._visual_timer.cancel()
         if self._borrow_timer is not None:self._borrow_timer.deactivate()
