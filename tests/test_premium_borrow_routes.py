@@ -608,8 +608,9 @@ def test_borrowed_ranking_preserves_cursor_positions_and_filters_unknown_ai():
 def test_unsupported_borrowed_ranking_does_not_send_own(content):
     own, premium = OwnReader(), ConfiguredPremium()
     source = RankingSource(own, premium)
-    with pytest.raises(RankingUnavailable, match='借用プレミアム'):
+    with pytest.raises(ValueError) as failure:
         source.fetch(RankingQuery(content=content))
+    assert getattr(failure.value, 'code', None) == 'borrow-unsupported'
     assert own.calls == premium.calls == []
     premium.enabled = False
     if content != 'novel':

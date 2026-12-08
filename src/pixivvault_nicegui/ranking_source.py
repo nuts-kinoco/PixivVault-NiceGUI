@@ -17,7 +17,7 @@ CONTENTS={'illust':'イラスト','manga':'マンガ','ugoira':'うごイラ','n
 SORTS={'rank':'公式順','rating_count':'評価数','view_count':'閲覧数','momentum':'伸びしろ'}
 
 class RankingUnavailable(ValueError):
-    def __init__(self, message='このモードは利用できません。'): super().__init__(message)
+    def __init__(self, message='このモードは利用できません。', *, code=None): self.code=code; super().__init__(message)
 class RankingReadFailed(ValueError):
     def __init__(self,code=None): self.code=code;super().__init__('ranking read failed')
 
@@ -237,7 +237,7 @@ class RankingSource:
             deadline=time.monotonic()+MAX_OPERATION_SECONDS
             enabled = borrow_enabled(self.vault)
             if (enabled or borrow_only) and not borrowable:
-                raise RankingUnavailable('この作品種別の公式ランキングは借用プレミアムに対応していません。借用を OFF にして取得してください。')
+                raise RankingUnavailable('この作品種別の公式ランキングは借用プレミアムに対応していません。借用を OFF にして取得してください。', code='borrow-unsupported')
             if previous is not None:
                 route = previous.route
                 if borrow_only and route != 'borrowed':
