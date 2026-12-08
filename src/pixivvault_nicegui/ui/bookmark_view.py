@@ -159,9 +159,10 @@ class BookmarkView:
         if self.on_author is not None:
             menu.append(dict(key='author', label='作者を開く…', enabled=True,
                              testid='bookmark-author-open'))
-        if self.on_similar is not None:
-            menu.append(dict(key='similar', label='似た絵を探す', enabled=True,
-                             testid='bookmark-similar-open'))
+        menu.append(dict(key='similar', label='似た絵を探す',
+                         enabled=self.on_similar is not None,
+                         disabled_reason='類似検索の保存データが設定されていません',
+                         testid='bookmark-similar-open'))
         return dict(work_id=art.work_id, title=art.title, author=art.author, author_id=art.author_id,
                     src=self.image_url(art.work_id) if self.image_url is not None else None,
                     disabled=self.can_open is not None and not self.can_open(art.work_id),
