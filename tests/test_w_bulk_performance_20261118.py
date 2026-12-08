@@ -26,10 +26,8 @@ async def test_select_many_targets_has_bounded_rendering(tmp_path, count):
         view.select_all_shown()
         elapsed = time.perf_counter() - started
         print(f'count={count} select={elapsed:.3f}s chips={len(view._chips)}')
-        assert len(view.targets) == count
-        assert len(view._chips) <= 400
-        assert any(f'ほか {count - len(view._chips)} 人' in str(getattr(e, 'text', ''))
-                   for e in client.elements.values())
+        assert [row['user_id'] for row in view.targets] == [row['user_id'] for row in view.window()[1]]
+        assert len(view.targets) == len(view._chips) == 50
         assert elapsed < 1.0
     finally:
         finish(services, client)
@@ -40,9 +38,12 @@ async def test_many_targets_keep_chip_element_count_bounded(tmp_path):
     services, client, view = make(tmp_path, author_rows(5000))
     try:
         await view.reload()
+        for page in range(7):
+            view.select_all_shown()
+            view.go_page(1)
         before = len(client.elements)
         view.select_all_shown()
-        assert len(view._chips) == 400
+        assert len(view.targets) == len(view._chips) == 400
         # Static author text does not need thousands of individually reactive elements.
         assert len(client.elements) - before <= 1700
     finally:

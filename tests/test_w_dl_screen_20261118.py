@@ -649,7 +649,10 @@ async def test_four_hundred_authors_select_all_and_chips_update_in_place(tmp_pat
     try:
         await view.reload()
         t0 = time.monotonic()
-        view.select_all_shown()
+        for page in range(8):
+            view.select_all_shown()
+            if page < 7:
+                view.go_page(1)
         assert len(view._chips) == 400 and view.target_count.text == '400 人'
         view.toggle_pick('1001')                         # one chip goes, none is rebuilt
         survivor = view._chips['1002']['row']
@@ -660,7 +663,7 @@ async def test_four_hundred_authors_select_all_and_chips_update_in_place(tmp_pat
         view.refresh_chip_status()
         assert view._chips['1002']['row'] is survivor and view._chips['1002']['status'].text == '完了'
         assert time.monotonic() - t0 < 20
-        assert view.page_count() == 8 and view.count_label.text.endswith('1 / 8 ページ')
+        assert view.page_count() == 8 and view.count_label.text.endswith('8 / 8 ページ')
     finally:
         finish(services, client)
 
