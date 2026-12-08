@@ -229,8 +229,8 @@ def test_d002_non_frozen_primary_text_meets_13px_and_frozen_exceptions_stay_unch
                 assert sizes[key] >= 13.0, f'{key} font-size {sizes[key]} < 13px'
             # Table header remains auxiliary >= 11px.
             assert sizes['ud-head-name'] == 11.0
-            # Frozen A8 exceptions in docs/UIUX_EXCEPTIONS_20261124.md must remain unchanged.
-            assert sizes['size-btn'] == 9.0
+            # REQUEST83 raised the size control to 11px; other A8 exceptions stay unchanged.
+            assert sizes['size-btn'] == 11.0
             assert sizes['lib-info'] == 9.5
             assert sizes['bm-author'] == 10.0
             assert sizes['personal-author'] == 10.0

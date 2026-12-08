@@ -312,7 +312,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-trend-count { flex:0 0 auto; min-width:96px; font-size:10.5px; text-align:right; white-space:nowrap; }
 .pv-view-title { font-size:20px; }
 .pv-description { color:var(--pv-text); font-size:13px; white-space:pre-wrap; }
-.pv-card-size { font-size:9px; line-height:1.2; min-width:32px; padding:3px 5px !important; }
+.pv-card-size { font-size:11px; line-height:1.2; min-width:32px; padding:3px 5px !important; }
 .pv-card-size .q-icon { font-size:16px; }
 .pv-library { flex:1 1 0; min-width:0; min-height:0; overflow:hidden; display:flex; flex-direction:column; gap:6px; }
 .pv-library-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; width:100%; flex:0 0 auto; }
@@ -323,7 +323,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-library .q-btn.pv-library-subview-selected, .pv-library .q-btn.pv-size-selected { background:var(--pv-fill) !important; color:var(--pv-on-fill-lib) !important; border-radius:8px; }
 .pv-library .q-btn.pv-library-scope-selected { background:var(--pv-tab-selected) !important; color:var(--pv-text) !important; }
 .pv-library .q-btn.pv-library-scope-selected .q-btn__content { color:var(--pv-text) !important; }
-.pv-library .pv-card-size { font-size:9px; }
+.pv-library .pv-card-size { font-size:11px; }
 .pv-library-search { flex:1 1 180px; min-width:160px; max-width:300px; }
 .pv-library-search .q-field__control, .pv-library-search .q-field__marginal { min-height:34px; height:34px; }
 .pv-library-search .q-field__native { padding-top:3px; padding-bottom:3px; }
