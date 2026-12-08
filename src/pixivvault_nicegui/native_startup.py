@@ -459,10 +459,12 @@ class NativeProfileBinding:
         self.auth_status.publish(status, notice if status.ok else None)
 
     async def reconcile_busy_auth_status(self):
-        """Clear only a stale busy header after the same local gate admits requests."""
+        """Reconcile a busy header through the fenced notice observation path."""
         from .auth_status import UNCHECKED
-        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
-        from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+        from .managed_network_stop_gate import ManagedNetworkGateBusy
+        from .native_auth_result import NativeAuthResult
+        from .pixiv_read_client import HTTPStatusRejected
+        from .request_policy import is_pinned_notice
 
         async with self._auth_lock:
             status = self.auth_status.status
@@ -471,20 +473,43 @@ class NativeProfileBinding:
                     or not self.auth_stop_required or scope is None
                     or (self.auth_shared_stop_required and shared is None)):
                 return
-            try:
-                result = await asyncio.to_thread(self._confirm_request_notice_reader, scope, shared, selected=False)
-            except ManagedNetworkStopped as error:
-                from .native_auth_result import NativeAuthResult
-                if (self.auth_status.status is status and not self._closed and not self._applying_profile
-                        and scope is self.managed_network_stop_scope and shared is self.shared_network_stop_scope):
-                    self._publish_auth(NativeAuthResult('stopped', error.status_code), False, identity=None)
-                return
-            except (ManagedNetworkGateStorageError, SharedGetOutcomeUncertain, OSError):
-                return
+            policy = self.auth_retry_policy
+            def check():
+                try:
+                    policy.require_rate_open()
+                except HTTPStatusRejected:
+                    return NativeAuthResult('rate_limited', 429)
+                gates = scope.gate, shared.gate if shared is not None else None
+                if not policy.has_gate_notices():
+                    policy.report_preflight_refusal(ManagedNetworkGateBusy('busy'), gates, False)
+                policy.recheck_gate_notices()
+                try:
+                    policy.require_rate_open()
+                except HTTPStatusRejected:
+                    return NativeAuthResult('rate_limited', 429)
+                records = [record for record in policy.progress_snapshot() if is_pinned_notice(record)]
+                if any(record.get('gate_problem') == 'uncertain' for record in records):
+                    return NativeAuthResult('uncertain')
+                if any(record.get('gate_problem') == 'storage' for record in records):
+                    return NativeAuthResult('local_unavailable')
+                stopped = next((record for record in records if record.get('stop_cause') == 'durable_gate'), None)
+                if stopped:
+                    code = stopped.get('status')
+                    return NativeAuthResult('rate_limited' if code == 429 else 'stopped', code)
+                return None if records else UNCHECKED
+            result = await asyncio.to_thread(check)
             if (result is not None and self.auth_status.status is status and not self._closed
                     and not self._applying_profile and scope is self.managed_network_stop_scope
                     and shared is self.shared_network_stop_scope):
-                self.auth_status.publish(UNCHECKED)
+                if result is UNCHECKED:
+                    # Commit the header while the same lock excludes a new rate
+                    # stop or notice published after the confirmation completed.
+                    with policy._status_lock:
+                        if not policy._rate_stopped and not any(
+                                is_pinned_notice(record) for record in policy._records.values()):
+                            self.auth_status.publish(UNCHECKED)
+                else:
+                    self._publish_auth(result, False, identity=None)
 
     async def reconcile_shared_get_recovery(self, scope):
         from .auth_status import UNCHECKED
