@@ -6,8 +6,13 @@ from pathlib import Path
 
 def test_summary_browser_refill_during_fetch(tmp_path):
     env = os.environ | {'TEMP': str(tmp_path), 'TMP': str(tmp_path), 'LOCALAPPDATA': str(tmp_path / 'local'), 'APPDATA': str(tmp_path / 'roaming'), 'NICEGUI_STORAGE_PATH': str(tmp_path / 'storage'), 'NICEGUI_SCREEN_TEST_PORT': '0'}
-    result = subprocess.run([sys.executable, '-B', __file__, str(tmp_path)], env=env, capture_output=True, text=True, errors='replace', timeout=60)
-    assert result.returncode == 0, result.stdout + result.stderr
+    output = tmp_path / 'browser-subprocess.log'
+    # Browser descendants can outlive the Python child and inherit its pipe.
+    # A file preserves diagnostics without making communicate wait for EOF.
+    with output.open('w', encoding='utf-8') as stream:
+        result = subprocess.run([sys.executable, '-B', __file__, str(tmp_path)], env=env,
+                                stdout=stream, stderr=subprocess.STDOUT, timeout=60)
+    assert result.returncode == 0, output.read_text(encoding='utf-8', errors='replace')
 
 
 def run(root):
