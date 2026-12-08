@@ -50,7 +50,7 @@ MAX_BOOKMARKS_PER_ROUTE = 50000
 MAX_ARTWORK_PAGES = 1000
 MAX_AUTHOR_WORKS = 50000
 MAX_FOLLOWED_AUTHORS = 10000
-FOLLOWING_PAGE_SIZE = 24
+FOLLOWING_PAGE_SIZE = 100
 BOOKMARK_PAGE_SIZE = 48
 API_ORIGIN = "https://www.pixiv.net"
 CDN_HOST = "i.pximg.net"
@@ -432,7 +432,7 @@ def _validate_destination(url: str, kind: str) -> None:
             if not _FOLLOWING_PATH.fullmatch(parsed.path):
                 raise DestinationRejected()
             if not re.fullmatch(
-                    r'offset=(0|[1-9][0-9]*)&limit=24&rest=(show|hide)&lang=ja',
+                    r'offset=(0|[1-9][0-9]*)&limit=(24|100)&rest=(show|hide)&lang=ja',
                     parsed.query):
                 raise DestinationRejected()
         elif kind == "author_novel_details":
@@ -1435,17 +1435,25 @@ class LivePixivReadClient:
         deadline = time.monotonic() + MAX_OPERATION_SECONDS
         found: list[dict] = []
         seen: set[str] = set()
-        for page in range((MAX_FOLLOWED_AUTHORS // FOLLOWING_PAGE_SIZE) + 2):
+        offset = 0
+        page_size = FOLLOWING_PAGE_SIZE
+        for page in range((MAX_FOLLOWED_AUTHORS // 24) + 3):
             _check_time(deadline)
-            query = urlencode({'offset': page * FOLLOWING_PAGE_SIZE,
-                               'limit': FOLLOWING_PAGE_SIZE, 'rest': rest_type,
+            query = urlencode({'offset': offset,
+                               'limit': page_size, 'rest': rest_type,
                                'lang': 'ja'})
-            body = self._json('following', f'{API_ORIGIN}/ajax/user/{uid}/following?{query}',
-                              deadline=deadline)
+            try:
+                body = self._json('following', f'{API_ORIGIN}/ajax/user/{uid}/following?{query}',
+                                  deadline=deadline)
+            except ApiRejected:
+                if offset or page_size != FOLLOWING_PAGE_SIZE:
+                    raise
+                page_size = 24
+                continue
             if type(body) is not dict or type(body.get('users')) is not list:
                 raise InvalidPayload()
             users = body['users']
-            if len(users) > FOLLOWING_PAGE_SIZE:
+            if len(users) > page_size:
                 raise InvalidPayload()
             if not users:
                 return tuple(found)
@@ -1485,6 +1493,7 @@ class LivePixivReadClient:
                     raise ResponseLimitExceeded()
             if progress == 0:
                 raise InvalidPayload()  # Repeated nonempty page cannot end a crawl.
+            offset += len(users)
         raise ResponseLimitExceeded()
 
     def get_author_artworks(self, user_id: str) -> tuple[dict, ...]:
