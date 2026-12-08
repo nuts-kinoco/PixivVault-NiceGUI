@@ -79,6 +79,7 @@ class UgoiraDownloadView:
     def close(self): self.closed=True; self.active=False; self.epoch+=1
 
 class UgoiraLibraryView:
+    explicit_save_kind_prefix = 'ugoira-'
     def __init__(self,services):
         self.services=services
         if hasattr(services, '_explicit_save_views'):

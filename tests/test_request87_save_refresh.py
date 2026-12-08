@@ -130,3 +130,30 @@ async def test_recommend_save_clears_operation_after_committed_save_even_if_refr
     assert not view._save_operations and not view._saving
     assert str(tmp_path / 'work') in messages[-1]
     assert '\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_static_save_does_not_interrupt_ugoira_preparation(tmp_path):
+    from weakref import WeakSet
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.ugoira_view import UgoiraLibraryView
+    static = SimpleNamespace(kind='pixiv-illust', job_id='static', attempt=1, state='done', result='work/receipt.json')
+    animation = SimpleNamespace(kind='ugoira-gif', job_id='animation', attempt=1, state='done', result='work/receipt.json')
+    async def snapshot(): pass
+    owner = SimpleNamespace(retained_job=lambda job_id: static if job_id == 'static' else animation)
+    service = SimpleNamespace(ugoira=SimpleNamespace(root=tmp_path, jobs=owner), static_jobs=owner,
+        managed_downloads=SimpleNamespace(root=tmp_path), closing=False,
+        refresh_library_snapshot=snapshot, _explicit_save_views=WeakSet())
+    client = Client(ui.page('/_request87_static_ugoira'))
+    try:
+        with client:
+            view = UgoiraLibraryView(service)
+            view.active, view.busy = True, True
+            epoch = view.epoch
+            assert await ApplicationServices.wait_for_explicit_save(service, static)
+            assert view.epoch == epoch
+            assert await ApplicationServices.wait_for_explicit_save(service, animation)
+            assert view.epoch == epoch + 1
+            view.close()
+    finally:
+        client.delete()

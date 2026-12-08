@@ -2146,6 +2146,9 @@ class ApplicationServices:
                     _LOG.exception('Could not refresh library after explicit save')
                     refresh_failed = True
                 for view in tuple(getattr(self, '_explicit_save_views', ())):
+                    prefix = getattr(view, 'explicit_save_kind_prefix', None)
+                    if prefix is not None and not accepted.kind.startswith(prefix):
+                        continue
                     try:
                         view.explicit_save_refreshed()
                     except Exception:
