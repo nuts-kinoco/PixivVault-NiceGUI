@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import math
 import re
 from threading import Event
@@ -15,7 +17,7 @@ from nicegui import ui
 
 from ..job_service import UNFINISHED
 from ..job_failure import job_failure_text
-from ..failed_records_state import CATEGORIES, classify_reason
+from ..failed_records_state import CATEGORIES, classify_reason, _csv_safe
 from .action_controls import danger_button
 from .download_status_details import DownloadStatusDetails
 from .management_dialog import focus_after_dialog, managed_dialog
@@ -318,6 +320,7 @@ class QueueView:
         self.view_generation = 0
         self.selection_mode = False
         self.bulk_busy = False
+        self._failure_confirming = False
         self.busy = set()
         self.rows = {}
         self._rows_signature = None
@@ -360,6 +363,13 @@ class QueueView:
                             f'flat dense no-caps data-testid={self.prefix}-category-{category}')
                         button.on('click', lambda e, category=category: self.select_failure_category(category))
                         self.failure_categories[category] = button
+                with ui.row().classes('items-center'):
+                    self.failure_retry_all = ui.button('表示中の失敗を再試行', on_click=self.retry_failures).props(
+                        f'flat data-testid={self.prefix}-retry-all')
+                    self.failure_export = ui.button('表示中の失敗をCSV出力', on_click=self.export_failures).props(
+                        f'flat data-testid={self.prefix}-export')
+                    self.failure_clear = ui.button('管理ジョブの失敗を全件クリア', on_click=self.confirm_clear_failures).props(
+                        f'flat data-testid={self.prefix}-clear')
             if not failed_only:
                 with ui.row().classes("pv-job-chips"):
                     for state, label in {"all": "すべて", **LABELS}.items():
@@ -580,6 +590,83 @@ class QueueView:
         self.page = 0
         self._bump_view()
         self.refresh()
+
+    def failure_csv(self):
+        stream = io.StringIO(newline='')
+        writer = csv.writer(stream, lineterminator='\r\n')
+        writer.writerow(('job_id', 'target_id', 'title', 'error_reason', 'retry_count'))
+        for job in self._matching():
+            reason = job_failure_text(job.error_code) or '処理に失敗しました'
+            writer.writerow([_csv_safe(value) for value in (job.job_id, job.target_id, job.title, reason)]
+                            + [max(0, job.attempt - 1)])
+        return stream.getvalue().encode('utf-8-sig')
+
+    def export_failures(self):
+        if not self._valid() or not self.failed_only:
+            return
+        with self.client:
+            ui.download.content(self.failure_csv(), 'managed_failed_queue.csv', 'text/csv;charset=utf-8')
+        self.notice.set_text(f'{len(self._matching())} 件のCSVダウンロードを開始しました')
+
+    async def retry_failures(self):
+        if not self._valid() or self.bulk_busy:
+            return
+        self.refresh()
+        targets = tuple((job.job_id, job.control_revision) for job in self._matching())
+        await self.apply_failure_action('retry', targets)
+
+    async def confirm_clear_failures(self):
+        if not self._valid() or self.bulk_busy or self._failure_confirming or self.services.jobs is None:
+            return
+        targets = tuple((job.job_id, job.control_revision) for job in self.services.jobs.snapshot()
+                        if job.state == 'error')
+        if not targets:
+            return
+        epoch = self.epoch
+        self._failure_confirming = True
+        with self.client:
+            with managed_dialog(focus_after_update=True) as dialog, ui.card():
+                heading = ui.label(f'管理ジョブの失敗 {len(targets)} 件を全件クリアしますか？')
+                dialog.props['aria-labelledby'] = heading.html_id
+                ui.label('ジョブ履歴を削除します。保存済みファイルと旧失敗DBは変更しません。')
+                with ui.row():
+                    ui.button('キャンセル', on_click=lambda: dialog.submit(False)).props('flat autofocus')
+                    danger_button('全件クリア', lambda: dialog.submit(True), testid='managed-failed-clear-confirm')
+        try:
+            confirmed = await dialog
+        finally:
+            self._failure_confirming = False
+            if not dialog.is_deleted:
+                dialog.delete()
+        if confirmed and self._valid(epoch):
+            await self.apply_failure_action('delete', targets)
+
+    async def apply_failure_action(self, action, targets):
+        service = self.services.jobs
+        if (not self._valid() or not self.failed_only or self.bulk_busy or service is None
+                or service.faulted or action not in ('retry', 'delete') or not targets):
+            return False
+        self.bulk_busy = True
+        results = []
+        def apply():
+            for job_id, revision in targets:
+                try:
+                    results.append(service.control(job_id, action, expected_control_revision=revision))
+                except Exception:
+                    results.append(False)
+        try:
+            task = asyncio.create_task(_accepted_call(apply))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+            return bool(results) and all(results)
+        finally:
+            self.bulk_busy = False
+            if not self.closed:
+                self.notice.set_text(f'{ACTION_LABELS[action]}: 受理 {sum(results)} 件 / 対象 {len(targets)} 件')
+                self.refresh()
 
     async def _bulk_event(self, event, action):
         if self._valid() and _browser_event(event, epoch=self.epoch,
@@ -898,6 +985,10 @@ class QueueView:
             button.set_text(f'{label} {count}')
             button.props['aria-pressed'] = str(category == self.failure_category).lower()
         self.counter.set_text(f"{len(matching)}件")
+        if self.failed_only:
+            self.failure_retry_all.set_enabled(bool(matching) and not self.bulk_busy and not service.faulted)
+            self.failure_export.set_enabled(bool(matching))
+            self.failure_clear.set_enabled(any(job.state == 'error' for job in jobs) and not self.bulk_busy and not service.faulted)
         self.page_label.set_text(f"{self.page + 1} / {page_count}")
         self.previous.set_enabled(self.page > 0)
         self.next.set_enabled(self.page + 1 < page_count)
