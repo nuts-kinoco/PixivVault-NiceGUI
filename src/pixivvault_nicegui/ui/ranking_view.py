@@ -152,7 +152,7 @@ class RankingView(RankingCardMenus):
                 self.content=ui.select(CONTENTS,value='illust',label='作品種別').props(
                     'outlined dense data-testid=ranking-content').style('min-width:165px')
                 self.date_button=ui.button('今日…',icon='calendar_month',on_click=self.open_calendar).props(
-                    'flat no-caps data-testid=ranking-date-calendar aria-label=ランキングの日付を選ぶ… aria-haspopup=dialog').classes('pv-hit28')
+                    'flat no-caps data-testid=ranking-date-calendar aria-label=ランキングの日付を選ぶ… aria-haspopup=dialog').classes('pv-hit28').style('flex:none;min-width:max-content')
                 self.r18=ui.switch('R-18',value=False).props('data-testid=ranking-r18').classes('pv-filter-switch pv-focus-ring')
                 self.ai=ui.switch('AIを除外',value=False).props('data-testid=ranking-exclude-ai').classes('pv-filter-switch pv-focus-ring')
                 self.tag=ui.input('タグ検索').props('outlined dense data-testid=ranking-tag')
@@ -167,6 +167,7 @@ class RankingView(RankingCardMenus):
             self.gallery=_RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
                                         toolbar_host=filter_controls)
             self.gallery.owner=self
+            self.gallery.search_input.props('placeholder=取得済み一覧を検索')
             # Initial no-request state is not a successful empty response.
             self.gallery.empty.set_text('ランキングは未取得です。条件を選び「取得・更新」を押してください。')
         for control in (self.mode,self.content,self.r18,self.ai):
@@ -454,9 +455,9 @@ class RankingView(RankingCardMenus):
                 await asyncio.to_thread(self._rebuild_preferred)
                 if not self.closed and self.active and epoch == self.epoch:
                     self.gallery.refresh_hearts()
-        except RankingUnavailable:
+        except RankingUnavailable as error:
             if not self.closed and self.active and epoch==self.epoch:
-                self.notice.set_text(self._retained_notice('このモードは利用できません。'))
+                self.notice.set_text(self._retained_notice(str(error)))
         except Exception as error:
             if not self.closed and self.active and epoch==self.epoch:
                 from ..premium_read import unavailable_message
