@@ -41,7 +41,7 @@ def fetch_unfollowed_authors(reader, *, kinds=KINDS, visibilities=VISIBILITIES,
                 if index>=max_items_per_route or not isinstance(row,dict):raise ValueError()
                 yield row
             check()
-        authors={}
+        candidates=[]
         for kind in kinds:
             method=reader.get_bookmarked_works if kind=='illustration' else reader.get_bookmarked_novels
             for rest in visibilities:
@@ -51,20 +51,23 @@ def fetch_unfollowed_authors(reader, *, kinds=KINDS, visibilities=VISIBILITIES,
                     name=row.get('user_name') or ''
                     # The old UI omits inaccessible/deleted authors.
                     if raw is None or name=='-----':continue
-                    if type(name) is not str or len(name)>256 or any(ord(ch)<32 for ch in name):raise ValueError()
-                    aid=identifier(raw)
-                    wid=identifier(row.get('id'))
-                    preview=thumbnail_url(row['thumb_url']) if row.get('thumb_url') else ''
-                    item=UnfollowedAuthor(aid,name,wid,kind,preview)
-                    if aid not in authors or (not authors[aid].thumbnail and preview):
-                        authors[aid]=item
-        if authors:
+                    candidates.append((identifier(raw),name,row,kind))
+        authors={}
+        if candidates:
             following=set()
             for rest in VISIBILITIES:
                 check()
                 for row in bounded(reader.get_following_users(account,rest_type=rest)):
                     following.add(identifier(row.get('user_id')))
-            authors={aid:item for aid,item in authors.items() if aid not in following}
+            for aid,name,row,kind in candidates:
+                check()
+                if aid in following:continue
+                if type(name) is not str or len(name)>256 or any(ord(ch)<32 for ch in name):raise ValueError()
+                wid=identifier(row.get('id'))
+                preview=thumbnail_url(row['thumb_url']) if row.get('thumb_url') else ''
+                item=UnfollowedAuthor(aid,name,wid,kind,preview)
+                if aid not in authors or (not authors[aid].thumbnail and preview):
+                    authors[aid]=item
         check()
         return UnfollowedAuthors(account,tuple(authors.values()))
     except Exception:

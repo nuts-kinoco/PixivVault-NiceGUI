@@ -136,3 +136,13 @@ def test_empty_bookmarks_do_not_fetch_unneeded_following_lists():
     result = fetch(reader, kinds=('illustration', 'novel'), visibilities=('hide',))
     assert result.authors == ()
     assert reader.calls == ['verify', ('illustration', 'hide'), ('novel', 'hide')]
+
+
+@pytest.mark.parametrize("bad_field", ["id", "thumb_url", "user_name"])
+def test_followed_rows_are_skipped_before_strict_validation(bad_field):
+    reader = Reader()
+    followed = row("10")
+    followed[bad_field] = {"id": "invalid", "thumb_url": "https://s.pximg.net/placeholder.png", "user_name": "bad\nname"}[bad_field]
+    reader.routes[("illustration", "show")] = [followed, row("20")]
+    result = fetch(reader, kinds=("illustration",), visibilities=("show",))
+    assert [author.author_id for author in result.authors] == ["20"]
