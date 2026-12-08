@@ -33,15 +33,15 @@ class AuthorMediaView:
             ui.label('選択作者の全媒体保存').classes('pv-subtitle')
             with ui.row().classes('w-full items-center'):
                 self.target=ui.select({'author':'作者別設定に従う','both':'全作者: イラストとうごイラ・小説','illust':'全作者: イラストとうごイラ','novel':'全作者: 小説'},value='author',label='今回の差分確認対象').props('dense outlined data-testid=author-media-target-mode')
-                self.novel_format=ui.select({'EPUB':'EPUB','TXT':'TXT','BOTH':'EPUBとTXT'},value=novel_default,label='小説形式').props('dense outlined')
-                self.ugoira_format=ui.select({'gif':'GIF','mp4':'MP4','frames':'フォルダー'},value=ugoira_default,label='うごイラ形式').props('dense outlined')
+                self.novel_format=ui.select({'EPUB':'EPUB','TXT':'TXT','BOTH':'EPUBとTXT'},value=novel_default,label='小説形式').props('dense outlined').style('min-width: 12rem')
+                self.ugoira_format=ui.select({'gif':'GIF','mp4':'MP4','frames':'フォルダー'},value=ugoira_default,label='うごイラ形式').props('dense outlined').style('min-width: 12rem')
                 self.preview_button=ui.button('全媒体の差分を確認').props('flat no-caps data-testid=author-media-preview')
             for control in (self.target,self.novel_format,self.ugoira_format):
                 control.on_value_change(self._changed)
             with ui.row().classes('w-full items-center'):
                 self.setting_author=ui.select({},value=None,label='設定する作者').props('dense outlined data-testid=author-media-setting-author')
                 self.setting_author.on_value_change(self._setting_author_changed)
-                self.target_setting_choice=ui.select({'both':'両方','illust':'イラスト・うごイラ','novel':'小説'},value='both',label='この作者の媒体').props('dense outlined data-testid=author-media-setting-target')
+                self.target_setting_choice=ui.select({'both':'両方','illust':'イラスト・うごイラ','novel':'小説'},value='both',label='この作者の媒体').props('dense outlined data-testid=author-media-setting-target').style('min-width: 12rem')
                 self.target_setting_choice.on_value_change(lambda _e: setattr(self, '_target_setting_edited', True))
                 self.setting_save=ui.button('この作者の対象を保存').props('flat no-caps data-testid=author-media-setting-save')
                 self.setting_clear=ui.button('作者個別設定を解除').props('flat no-caps data-testid=author-media-setting-clear')
