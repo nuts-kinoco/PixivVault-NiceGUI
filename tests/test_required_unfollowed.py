@@ -45,8 +45,8 @@ def test_routes_dedupe_following_and_missing_preview():
     assert [a.author_id for a in result.authors]==['13','14']
     assert result.authors[0].thumbnail.endswith('generated.jpg')
     assert result.authors[0].kind=='novel'
-    assert reader.calls==['verify',('follow','show'),('follow','hide'),('illustration','show'),
-                          ('illustration','hide'),('novel','show'),('novel','hide')]
+    assert reader.calls==['verify',('illustration','show'),('illustration','hide'),
+                          ('novel','show'),('novel','hide'),('follow','show'),('follow','hide')]
 
 
 def test_selected_route_only_and_no_partial_success():
@@ -129,3 +129,10 @@ async def test_thumbnails_are_local_bounded_and_dialog_owned():
             assert len(images)==12 and all(x.source.startswith('data:image/jpeg;base64,') for x in images)
             view.hide();view.close()
     finally:gate.set();client.delete()
+
+
+def test_empty_bookmarks_do_not_fetch_unneeded_following_lists():
+    reader = Reader()
+    result = fetch(reader, kinds=('illustration', 'novel'), visibilities=('hide',))
+    assert result.authors == ()
+    assert reader.calls == ['verify', ('illustration', 'hide'), ('novel', 'hide')]
