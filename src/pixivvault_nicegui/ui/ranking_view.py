@@ -160,7 +160,7 @@ class RankingView(RankingCardMenus):
                 self.sort=ui.select(SORTS,value='rank',label='並び順',on_change=lambda _:self.render()).props('outlined dense data-testid=ranking-sort')
                 self._build_hide_manager()
             self.fetch_button.move(fixed)
-            _, _, filter_controls = manual_toolbar(self.root, 'ranking', tuple(conditions.default_slot.children), index=1)
+            _, _, filter_controls = manual_toolbar(self.root, 'ranking', tuple(conditions.default_slot.children), opened=True, index=1)
             conditions.delete()
             self.notice=ui.label('条件を選び、取得してください。').props('role=status data-testid=ranking-notice')
             self._build_hide_status()
