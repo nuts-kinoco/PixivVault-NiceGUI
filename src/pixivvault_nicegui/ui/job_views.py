@@ -361,15 +361,21 @@ class QueueView:
                     for category, label in [('all', 'すべて'), *((key, label) for key, label, _ in CATEGORIES)]:
                         button = ui.button(label, color=None).props(
                             f'flat dense no-caps data-testid={self.prefix}-category-{category}')
-                        button.on('click', lambda e, category=category: self.select_failure_category(category))
+                        button.on('click', lambda e, category=category: self._failure_event(e, lambda: self.select_failure_category(category)),
+                                  js_handler=self._failure_event_js())
                         self.failure_categories[category] = button
                 with ui.row().classes('items-center'):
-                    self.failure_retry_all = ui.button('表示中の失敗を再試行', on_click=self.retry_failures).props(
+                    self.failure_retry_all = ui.button('表示中の失敗を再試行').props(
                         f'flat data-testid={self.prefix}-retry-all')
-                    self.failure_export = ui.button('表示中の失敗をCSV出力', on_click=self.export_failures).props(
+                    self.failure_export = ui.button('表示中の失敗をCSV出力').props(
                         f'flat data-testid={self.prefix}-export')
-                    self.failure_clear = ui.button('管理ジョブの失敗を全件クリア', on_click=self.confirm_clear_failures).props(
+                    self.failure_clear = ui.button('管理ジョブの失敗を全件クリア').props(
                         f'flat data-testid={self.prefix}-clear')
+                    for button, callback in ((self.failure_retry_all, self.retry_failures),
+                                             (self.failure_export, self.export_failures),
+                                             (self.failure_clear, self.confirm_clear_failures)):
+                        button.on('click', lambda e, callback=callback: self._failure_event(e, callback),
+                                  js_handler=self._failure_event_js())
             if not failed_only:
                 with ui.row().classes("pv-job-chips"):
                     for state, label in {"all": "すべて", **LABELS}.items():
@@ -583,6 +589,15 @@ class QueueView:
             jobs.sort(key=lambda job: job.state not in UNFINISHED)
         return jobs
 
+    def _failure_event_js(self):
+        return f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,viewGeneration:d.viewGeneration}})}}"
+
+    async def _failure_event(self, event, callback):
+        if self._valid() and _browser_event(event, epoch=self.epoch, view_generation=self.view_generation):
+            result = callback()
+            if asyncio.iscoroutine(result):
+                await result
+
     def select_failure_category(self, category):
         if not self._valid() or not self.failed_only or category not in self.failure_categories:
             return
@@ -609,7 +624,7 @@ class QueueView:
         self.notice.set_text(f'{len(self._matching())} 件のCSVダウンロードを開始しました')
 
     async def retry_failures(self):
-        if not self._valid() or self.bulk_busy:
+        if not self._valid() or self.bulk_busy or self._failure_confirming:
             return
         self.refresh()
         targets = tuple((job.job_id, job.control_revision) for job in self._matching())
@@ -623,7 +638,9 @@ class QueueView:
         if not targets:
             return
         epoch = self.epoch
+        generation = self.view_generation
         self._failure_confirming = True
+        self.refresh()
         with self.client:
             with managed_dialog(focus_after_update=True) as dialog, ui.card():
                 heading = ui.label(f'管理ジョブの失敗 {len(targets)} 件を全件クリアしますか？')
@@ -636,9 +653,11 @@ class QueueView:
             confirmed = await dialog
         finally:
             self._failure_confirming = False
+            if not self.closed:
+                self.refresh()
             if not dialog.is_deleted:
                 dialog.delete()
-        if confirmed and self._valid(epoch):
+        if confirmed and self._valid(epoch) and generation == self.view_generation:
             await self.apply_failure_action('delete', targets)
 
     async def apply_failure_action(self, action, targets):
@@ -647,25 +666,37 @@ class QueueView:
                 or service.faulted or action not in ('retry', 'delete') or not targets):
             return False
         self.bulk_busy = True
+        self.busy.update(job_id for job_id, _ in targets)
+        self.refresh()
+        cancelled = Event()
         results = []
         def apply():
             for job_id, revision in targets:
+                if cancelled.is_set():
+                    return
                 try:
-                    results.append(service.control(job_id, action, expected_control_revision=revision))
+                    accepted = service.control(job_id, action, expected_control_revision=revision)
+                    results.append('accepted' if accepted else 'rejected')
                 except Exception:
-                    results.append(False)
+                    results.append('failed')
+        task = asyncio.create_task(_accepted_call(apply))
         try:
-            task = asyncio.create_task(_accepted_call(apply))
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-            return bool(results) and all(results)
+            await asyncio.shield(task)
+            return len(results) == len(targets) and all(result == 'accepted' for result in results)
+        except asyncio.CancelledError:
+            cancelled.set()
+            await task
+            raise
         finally:
+            observed = tuple(results)
+            failed = observed.count('failed')
+            if failed:
+                from ..shared_events import emit_shared
+                emit_shared(self.services, f'\u5931\u6557\u30ea\u30b9\u30c8\u306e\u4e00\u62ec\u64cd\u4f5c\u3067{failed}\u4ef6\u5931\u6557\u3057\u307e\u3057\u305f\u3002', level='error')
+            self.busy.difference_update(job_id for job_id, _ in targets)
             self.bulk_busy = False
             if not self.closed:
-                self.notice.set_text(f'{ACTION_LABELS[action]}: 受理 {sum(results)} 件 / 対象 {len(targets)} 件')
+                self.notice.set_text(f'{ACTION_LABELS[action]}: \u53d7\u7406{observed.count("accepted")}\u4ef6\u30fb\u62d2\u5426{observed.count("rejected")}\u4ef6\u30fb\u5931\u6557{failed}\u4ef6')
                 self.refresh()
 
     async def _bulk_event(self, event, action):
@@ -986,9 +1017,9 @@ class QueueView:
             button.props['aria-pressed'] = str(category == self.failure_category).lower()
         self.counter.set_text(f"{len(matching)}件")
         if self.failed_only:
-            self.failure_retry_all.set_enabled(bool(matching) and not self.bulk_busy and not service.faulted)
+            self.failure_retry_all.set_enabled(bool(matching) and not self.bulk_busy and not self._failure_confirming and service is not None and not service.faulted)
             self.failure_export.set_enabled(bool(matching))
-            self.failure_clear.set_enabled(any(job.state == 'error' for job in jobs) and not self.bulk_busy and not service.faulted)
+            self.failure_clear.set_enabled(any(job.state == 'error' for job in jobs) and not self.bulk_busy and not self._failure_confirming and service is not None and not service.faulted)
         self.page_label.set_text(f"{self.page + 1} / {page_count}")
         self.previous.set_enabled(self.page > 0)
         self.next.set_enabled(self.page + 1 < page_count)

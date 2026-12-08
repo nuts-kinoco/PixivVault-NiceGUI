@@ -118,3 +118,84 @@ async def test_failed_tab_without_legacy_database_shows_only_managed_view(tmp_pa
                 shell.close()
         client.delete()
         await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+async def test_failure_bulk_reports_storage_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    client = Client(ui.page('/uc26-bulk-storage'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            view = shell.job_views['failed']
+            def fail(*args, **kwargs):
+                raise RuntimeError('storage')
+            monkeypatch.setattr(services.jobs, 'control', fail)
+            assert not await view.apply_failure_action('retry', (('id', 1),))
+            assert '\u5931\u65571\u4ef6' in view.notice.text
+            assert any('\u5931\u6557' in str(entry) for entry in services.shared_log.snapshot())
+    finally:
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+async def test_failure_bulk_cancel_stops_before_next_job(tmp_path, monkeypatch):
+    import threading
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    client = Client(ui.page('/uc26-bulk-cancel'))
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            view = shell.job_views['failed']
+            def control(job_id, *args, **kwargs):
+                calls.append(job_id)
+                entered.set()
+                release.wait(5)
+                return True
+            monkeypatch.setattr(services.jobs, 'control', control)
+            task = asyncio.create_task(view.apply_failure_action('delete', (('first', 1), ('second', 1))))
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert calls == ['first']
+    finally:
+        release.set()
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+@pytest.mark.asyncio
+async def test_stale_failure_event_is_ignored(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services, _, _, _ = isolated_service(tmp_path, [])
+    client = Client(ui.page('/uc26-stale'))
+    shell = None
+    try:
+        with client:
+            shell = DemoShell(services)
+            shell.show('failed')
+            view = shell.job_views['failed']
+            event = SimpleNamespace(args={'epoch': str(view.epoch), 'viewGeneration': str(view.view_generation)})
+            view.search('new')
+            calls = []
+            await view._failure_event(event, lambda: calls.append(True))
+            assert calls == []
+    finally:
+        if shell is not None:
+            with client: shell.close()
+        client.delete()
+        await asyncio.to_thread(services.close)
