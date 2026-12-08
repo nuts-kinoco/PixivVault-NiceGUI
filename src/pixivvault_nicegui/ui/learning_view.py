@@ -1355,6 +1355,7 @@ class LearningView:
 
     def _update_buttons(self) -> None:
         item = self.state.current_artwork
+        self._summary_buttons()
         work_id = item.work_id if item else ""
         props = f'data-work-id="{work_id}" data-generation={self.state.generation}'
         available = self.active and not self.services.closing and self._storage_ready and not self._storage_busy and not self.state.saving and not self._settings_busy and not self._review_mutating
