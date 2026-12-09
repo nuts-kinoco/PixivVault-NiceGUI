@@ -1,12 +1,14 @@
 import asyncio
 import time
 from types import SimpleNamespace
+from threading import Event
 
 import pytest
 from nicegui import Client, ui
 
 from pixivvault_nicegui.bookmark_remote_adapter import fetch_all_bookmarks
-from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient, ReadDeadlineExceeded
+from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient, ReadDeadlineExceeded, CookieSourceRejected, ClientClosed
+from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
 from pixivvault_nicegui.queue_log import QueueLog
 from pixivvault_nicegui.request_policy import request_scope
 from pixivvault_nicegui.ui.shared_log_view import SharedLogView
@@ -56,6 +58,21 @@ def test_network_stop_does_not_try_other_routes():
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize('error_type', [
+    ManagedNetworkGateStorageError, ManagedNetworkGateBusy, CookieSourceRejected, ClientClosed,
+])
+def test_fail_closed_errors_do_not_try_other_routes(error_type):
+    calls = []
+    class Source:
+        def get_bookmarked_works(self, *_args, **_kwargs):
+            calls.append(1)
+            raise error_type()
+        get_bookmarked_novels = get_bookmarked_works
+    with pytest.raises(error_type):
+        fetch_all_bookmarks(Source(), '1')
+    assert len(calls) == 1
+
+
 @pytest.mark.asyncio
 async def test_cancel_while_real_service_waits_for_lock_releases_ui(tmp_path):
     from pixivvault_nicegui.services import ApplicationServices
@@ -84,6 +101,48 @@ async def test_cancel_while_real_service_waits_for_lock_releases_ui(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancel_while_real_service_waits_for_publication_lock(tmp_path):
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.managed_download_view import ManagedDownloadView
+    from test_managed_download_services import FakeSource
+    source = FakeSource()
+    entered, release = Event(), Event()
+    original = source.get_bookmarked_works
+    def delayed(*args, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return original(*args, **kwargs)
+    source.get_bookmarked_works = delayed
+    services = ApplicationServices(live_client=source, pixiv_download_root=tmp_path / 'managed')
+    client = Client(ui.page('/f5-publication-lock'))
+    locked = False
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            task = asyncio.create_task(view.refresh_bookmarks())
+            assert await asyncio.to_thread(entered.wait, 2)
+            await services._library_refresh_lock.acquire()
+            locked = True
+            release.set()
+            for _ in range(100):
+                await asyncio.sleep(.01)
+                if services._library_refresh_lock._waiters:
+                    break
+            assert services._library_refresh_lock._waiters
+            view.cancel_bookmark_refresh()
+            assert not await asyncio.wait_for(task, 1)
+            await asyncio.sleep(.01)
+            assert not view.refreshing and services._library_refresh_lock.locked()
+            view.close()
+    finally:
+        release.set()
+        if locked:
+            services._library_refresh_lock.release()
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
 async def test_real_service_applies_deadline_inside_reader_thread(tmp_path):
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.pixiv_read_client import _READ_DEADLINE
@@ -104,3 +163,28 @@ async def test_real_service_applies_deadline_inside_reader_thread(tmp_path):
         assert observed and all(value == checkpoint.deadline for value in observed)
     finally:
         await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
+async def test_submit_is_disabled_during_refresh():
+    from pixivvault_nicegui.ui.managed_download_view import ManagedDownloadView
+    from test_managed_download_view import FakeServices, record
+    services = FakeServices([record(1)])
+    services.hold = asyncio.Event()
+    client = Client(ui.page('/f5-submit-during-refresh'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.select('1', True)
+            task = asyncio.create_task(view.refresh_bookmarks())
+            await asyncio.sleep(.01)
+            assert not view.submit_button.enabled
+            assert not await view.submit()
+            assert not services.accepted
+            services.hold.set()
+            await task
+            assert view.submit_button.enabled
+            view.close()
+    finally:
+        services.hold.set()
+        client.delete()

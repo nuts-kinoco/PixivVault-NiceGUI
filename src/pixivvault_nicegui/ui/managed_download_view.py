@@ -481,7 +481,7 @@ class ManagedDownloadView:
         self.submit_button.set_enabled(bool(self.selected)
             and self.services.managed_downloads is not None
             and self.services.jobs is not None and self.active
-            and not self.closed and not self.busy)
+            and not self.closed and not self.busy and not self.refreshing)
         self.details.refresh()
 
     def _remove_target_event(self, event, work_id):
@@ -511,6 +511,7 @@ class ManagedDownloadView:
             return False
         self.refreshing = True
         self._refresh_stopping = False
+        self._render_targets()
         self.refresh_button.set_text('更新を中断')
         self.refresh_button.set_enabled(self.active)
         issued_epoch = self.epoch
@@ -555,6 +556,7 @@ class ManagedDownloadView:
                 if not self.closed:
                     self.refresh_button.set_text('ブックマーク更新')
                     self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading)
+                    self._render_targets()
         try:
             done, _ = await asyncio.wait((worker, waiter), timeout=BOOKMARK_REFRESH_TIMEOUT,
                                          return_when=asyncio.FIRST_COMPLETED)
@@ -1243,7 +1245,7 @@ class ManagedDownloadView:
         return await asyncio.shield(task)
 
     async def submit(self, epoch=None):
-        if (not self._valid(epoch) or self.busy or self.author_loading or not self.selected
+        if (not self._valid(epoch) or self.busy or self.refreshing or self.author_loading or not self.selected
                 or self.services.managed_downloads is None or self.services.jobs is None):
             return False
         self.busy = True
