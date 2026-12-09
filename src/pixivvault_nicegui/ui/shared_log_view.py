@@ -76,6 +76,9 @@ class SharedLogView:
             return
         self.root.set_visibility(tab not in LOG_HIDDEN_TABS)
         if self.root.visible:
+            if self.timer._is_canceled:
+                with self.root:
+                    self.timer = ui.timer(2, self.refresh, active=False, immediate=False)
             self.timer.activate()
             self.refresh()
             self._scroll()
