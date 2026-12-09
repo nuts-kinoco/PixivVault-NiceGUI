@@ -695,6 +695,7 @@ class LearningView:
             return self.toggle_summary()
         except SummaryNotFound:
             if self._summary_click_current(payload):
+                self._summary_failed.discard(item.work_id)
                 self._summary_not_found.add(key)
                 self._summary_retrying = False
                 self._summary_buttons()
