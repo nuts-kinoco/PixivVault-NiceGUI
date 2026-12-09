@@ -61,6 +61,7 @@ class ViewHistoryView:
         self.generation = 0
         self._open_serial = 0
         self._close_serial = 0
+        self._resume = None
         self._selected_record = None
         self._revision = None
         self._thumb_rows = ()
@@ -141,6 +142,44 @@ class ViewHistoryView:
         self._open_serial += 1
         self._close_serial += 1
         self._selected_record = None
+        # 元(Flet)は履歴ダイアログの上にビューアを重ねるため、閉じると同じ位置の履歴へ戻る。
+        resume, self._resume = self._resume, None
+        if resume is not None and not self.closed and self.parent.active:
+            from nicegui import background_tasks
+            background_tasks.create(self._resume_history(resume), name='view history resume')
+
+    def forget_resume(self):
+        """別タブへ移るなど、ビューアを閉じても履歴へ戻さない場合に呼ぶ。"""
+        self._resume = None
+
+    def _scroll_chain_js(self):
+        return (f"const chain=[];for(let n=document.getElementById('{self.body.html_id}');n;n=n.parentElement)"
+                "chain.push(n);")
+
+    async def _capture_scroll(self):
+        client = self.dialog.client
+        if not client.has_socket_connection:
+            return []
+        try:
+            return await client.run_javascript(
+                f"(()=>{{{self._scroll_chain_js()}return chain.map(n=>n.scrollTop);}})()", timeout=1.0) or []
+        except Exception:
+            return []
+
+    def _restore_scroll(self, tops):
+        client = self.dialog.client
+        if not any(tops) or not client.has_socket_connection:
+            return
+        client.run_javascript(
+            f"(()=>{{const tops={list(tops)};const apply=()=>{{{self._scroll_chain_js()}"
+            "chain.forEach((n,i)=>{if(tops[i])n.scrollTop=tops[i];});};"
+            "requestAnimationFrame(()=>{apply();setTimeout(apply,150);});})()")
+
+    async def _resume_history(self, resume):
+        if self.closed or self.dialog.value:
+            return
+        await self.open(shown=resume['shown'])
+        self._restore_scroll(resume['scroll'])
 
     def hide(self):
         self.opened = False
@@ -156,10 +195,10 @@ class ViewHistoryView:
         self.notice.set_text(text)
         self.notice.classes(add='pv-tone-b-error' if error else None, remove=None if error else 'pv-tone-b-error')
 
-    async def open(self):
+    async def open(self, *, shown=50):
         self.error = ''
         self.opened = True
-        self.shown = 50
+        self.shown = shown
         self.grid.set_active(True)
         self.grid.retry_failed_images()
         self.render()
@@ -420,6 +459,12 @@ class ViewHistoryView:
                 selected_record = None
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
                 selection = RecommendationSelection(artwork, self.parent.services.images)
+            resume = None
+            if selection is not None and work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
+                scroll = await self._capture_scroll()
+                if not current():
+                    return
+                resume = dict(shown=self.shown, scroll=scroll)
             if selection is not None:
                 self.viewer.show(
                     selection, card_size='large',
@@ -429,6 +474,7 @@ class ViewHistoryView:
                 self._selected_record = selected_record
                 selection = None  # The viewer owns the pin.
             if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
+                self._resume = resume
                 self.dialog.close()
         except Exception:
             if current():

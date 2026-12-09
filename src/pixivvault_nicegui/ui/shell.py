@@ -641,6 +641,7 @@ class DemoShell:
             return
         previous = self.active_tab
         if self.view_history is not None:
+            self.view_history.forget_resume()
             self.view_history.viewer.close_viewer(restore_focus=False)  # 履歴から開いた作品は別タブへ持ち越さない
         if previous == 'ranking':
             self.gallery.set_viewer_active(False)
