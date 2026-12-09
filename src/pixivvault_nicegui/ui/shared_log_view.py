@@ -72,11 +72,11 @@ class SharedLogView:
             self.client.run_javascript(f"requestAnimationFrame(() => requestAnimationFrame(() => {{ const e=document.getElementById('{self.panel.html_id}'); if(e) e.scrollTop=e.scrollHeight; }}))")
 
     def show_tab(self, tab):
-        if self.closed:
+        if self.closed or self.root.is_deleted or self.client.is_deleted:
             return
         self.root.set_visibility(tab not in LOG_HIDDEN_TABS)
         if self.root.visible:
-            if self.timer._is_canceled:
+            if self.timer._is_canceled or self.timer.is_deleted or self.timer.callback is None:
                 with self.root:
                     self.timer = ui.timer(2, self.refresh, active=False, immediate=False)
             self.timer.activate()
