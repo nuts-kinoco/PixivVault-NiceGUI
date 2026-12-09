@@ -11,7 +11,7 @@ import json
 import os
 import re
 import sys
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 from .fs_paths import native_io_path, logical_path
 
 
@@ -482,13 +482,28 @@ class TrayController:
         self.exit_pending=False
         self._state_lock=RLock()
         self._close_lock=Lock()
+        self.on_failure=None
 
     def start(self):
         with self._state_lock:
             if self.closed: raise DesktopUnavailable('トレイは終了しています。')
             if self.icon is None:
                 self.icon=self.factory(self.restore,self.exit_from_tray)
+                if hasattr(self.icon, 'set_failure_handler'):
+                    self.icon.set_failure_handler(self._icon_failed)
             return self.icon is not None
+
+    def _icon_failed(self, icon):
+        with self._state_lock:
+            if self.icon is not icon:
+                return
+            self.icon = None
+            if self.on_failure is not None:
+                self.on_failure()
+        try:
+            icon.stop()
+        except Exception as error:
+            _tray_failure('stop', error)
 
     def minimize(self):
         with self._state_lock:
@@ -549,10 +564,14 @@ def _tray_event(stage):
 
 
 class _TraySafeLog:
+    def __init__(self, icon):
+        self.icon = icon
+
     def error(self, *_args, **_kwargs):
         error = sys.exc_info()[1]
         if error is not None:
             _tray_failure('loop', error)
+            self.icon.report_failure()
 
     def warning(self, *_args, **_kwargs):
         print('tray warning', file=sys.stderr, flush=True)
@@ -568,12 +587,42 @@ class PystrayFactory:
             raise DesktopUnavailable('タスクトレイの実行依存がありません。') from None
         image=Image.new('RGB',(64,64),(52,152,219))
         ImageDraw.Draw(image).rectangle((16,16,48,48),fill=(41,128,185))
+        ready = Event()
         class DiagnosticIcon(pystray.Icon):
+            _failure_handler = None
+            _startup_failed = False
+
+            def _message(self, code, flags, **kwargs):
+                if sys.platform != 'win32':
+                    return super()._message(code, flags, **kwargs)
+                from pystray import _win32
+                win32 = _win32.win32
+                if code != win32.NIM_ADD:
+                    return super()._message(code, flags, **kwargs)
+                import ctypes
+                data = win32.NOTIFYICONDATAW(cbSize=ctypes.sizeof(win32.NOTIFYICONDATAW),
+                    hWnd=self._hwnd, hID=id(self), uFlags=flags, **kwargs)
+                if not win32.Shell_NotifyIcon(code, data):
+                    raise OSError('tray shell registration failed')
+
+            def set_failure_handler(self, handler):
+                self._failure_handler = handler
+                if self._startup_failed:
+                    handler(self)
+
+            def report_failure(self):
+                self._startup_failed = True
+                ready.set()
+                handler = self._failure_handler
+                if handler is not None:
+                    handler(self)
+
             def _run(self):
                 try:
                     return super()._run()
                 except Exception as error:
                     _tray_failure('thread', error)
+                    self.report_failure()
                     if not getattr(self, '_running', False):
                         pending = getattr(self, '_Icon__queue', None)
                         if pending is not None:
@@ -586,12 +635,21 @@ class PystrayFactory:
                 icon.visible = True
             except Exception as error:
                 _tray_failure('setup', error)
+                icon.report_failure()
+                return
+            ready.set()
 
         icon=DiagnosticIcon('PixivVault',image,'PixivVault',pystray.Menu(
             pystray.MenuItem('PixivVaultを開く',lambda *_:on_show(),default=True),
             pystray.MenuItem('終了',lambda *_:on_exit()),
         ))
         if hasattr(icon, '_log'):
-            icon._log = _TraySafeLog()
+            icon._log = _TraySafeLog(icon)
         icon.run_detached(setup=setup)
+        if not ready.wait(3) or icon._startup_failed:
+            try:
+                icon.stop()
+            except Exception as error:
+                _tray_failure('stop', error)
+            raise DesktopUnavailable('Tray startup failed')
         return icon

@@ -1,8 +1,9 @@
 import sys
 from types import SimpleNamespace
+import pytest
 
 from pixivvault_nicegui.native_lifecycle import NativeTrayBridge
-from pixivvault_nicegui.desktop_integration import PystrayFactory
+from pixivvault_nicegui.desktop_integration import DesktopUnavailable, PystrayFactory
 
 
 def test_tray_factory_failure_reports_only_exception_type(capsys):
@@ -31,7 +32,8 @@ def test_tray_worker_failure_reports_only_exception_type(monkeypatch, capsys):
             pass
     module = SimpleNamespace(Icon=Icon, Menu=lambda *args: None, MenuItem=lambda *args, **kw: None)
     monkeypatch.setitem(sys.modules, 'pystray', module)
-    PystrayFactory()(lambda: None, lambda: None)
+    with pytest.raises(DesktopUnavailable):
+        PystrayFactory()(lambda: None, lambda: None)
     output = capsys.readouterr().err
     assert 'OSError' in output and 'private failure content' not in output
 
@@ -50,6 +52,7 @@ def test_tray_setup_failure_reports_only_exception_type(monkeypatch, capsys):
             setup(self)
     module = SimpleNamespace(Icon=Icon, Menu=lambda *args: None, MenuItem=lambda *args, **kw: None)
     monkeypatch.setitem(sys.modules, 'pystray', module)
-    PystrayFactory()(lambda: None, lambda: None)
+    with pytest.raises(DesktopUnavailable):
+        PystrayFactory()(lambda: None, lambda: None)
     output = capsys.readouterr().err
     assert 'ValueError' in output and 'private failure content' not in output

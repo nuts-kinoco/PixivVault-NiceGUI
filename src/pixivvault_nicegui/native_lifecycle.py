@@ -31,6 +31,7 @@ class NativeTrayBridge:
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
         self.controller=TrayController(preferences,show=self.restore,hide=self.hide,
             request_shutdown=self.request_exit,factory=factory)
+        self.controller.on_failure=self._tray_failed
         Thread(target=self._receive_results,daemon=True).start()
         app.native.on('shown',self.shown)
         app.native.on('minimized',self.minimized)
@@ -40,6 +41,9 @@ class NativeTrayBridge:
     @property
     def available(self):
         return not self.closed and self.controller.icon is not None
+
+    def _tray_failed(self):
+        self.failed = True
 
     def shown(self,*_):
         if self.closed or self.failed:return
