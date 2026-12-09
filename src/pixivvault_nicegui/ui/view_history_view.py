@@ -1,6 +1,9 @@
 """Artwork history, with verdict badges from the current DB join."""
 import asyncio
 import csv
+import json
+import logging
+import math
 from io import StringIO
 from types import SimpleNamespace
 from .manual_toolbar import manual_toolbar
@@ -102,6 +105,7 @@ class ViewHistoryView:
         from .recommendation_viewer import RecommendationViewer
         self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,
                                            test_id='view-history-viewer')
+        self.viewer._before_author_navigation = self.forget_resume
         self.viewer._history_storage = storage
         self.timer = ui.timer(1, self.poll)
         self.initial = ui.timer(.1, self.refresh, once=True)
@@ -153,27 +157,45 @@ class ViewHistoryView:
         self._resume = None
 
     def _scroll_chain_js(self):
-        return (f"const chain=[];for(let n=document.getElementById('{self.body.html_id}');n;n=n.parentElement)"
-                "chain.push(n);")
+        return f"const n=document.getElementById({json.dumps(self.body.html_id)});"
+
+    @staticmethod
+    def _valid_scroll(tops):
+        if not isinstance(tops, (list, tuple)) or len(tops) != 1:
+            return []
+        value = tops[0]
+        if type(value) not in (int, float) or value < 0 or value > 1_000_000_000 or not math.isfinite(value):
+            return []
+        return [value]
 
     async def _capture_scroll(self):
         client = self.dialog.client
         if not client.has_socket_connection:
             return []
         try:
-            return await client.run_javascript(
-                f"(()=>{{{self._scroll_chain_js()}return chain.map(n=>n.scrollTop);}})()", timeout=1.0) or []
-        except Exception:
+            result = await client.run_javascript(
+                f"(()=>{{{self._scroll_chain_js()}return n ? [n.scrollTop] : [];}})()", timeout=1.0)
+            return self._valid_scroll(result)
+        except Exception as error:
+            logging.getLogger(__name__).warning('history scroll stage=capture type=%s', type(error).__name__)
             return []
 
     def _restore_scroll(self, tops):
-        client = self.dialog.client
-        if not any(tops) or not client.has_socket_connection:
+        tops = self._valid_scroll(tops)
+        if not tops or not tops[0]:
             return
-        client.run_javascript(
-            f"(()=>{{const tops={list(tops)};const apply=()=>{{{self._scroll_chain_js()}"
-            "chain.forEach((n,i)=>{if(tops[i])n.scrollTop=tops[i];});};"
-            "requestAnimationFrame(()=>{apply();setTimeout(apply,150);});})()")
+        try:
+            client = self.dialog.client
+            if not client.has_socket_connection:
+                return
+            client.run_javascript(
+                f"(()=>{{const tops={json.dumps(tops, allow_nan=False)};const start=performance.now();"
+                f"const apply=()=>{{{self._scroll_chain_js()}"
+                "if(n && n.isConnected && n.clientHeight>0){n.scrollTop=tops[0];"
+                "if(Math.abs(n.scrollTop-tops[0])<1 && performance.now()-start>=400)return;}"
+                "if(performance.now()-start<2000)setTimeout(apply,50);};requestAnimationFrame(apply);})()")
+        except Exception as error:
+            logging.getLogger(__name__).warning('history scroll stage=restore type=%s', type(error).__name__)
 
     async def _resume_history(self, resume):
         if self.closed or self.dialog.value:

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -101,6 +103,177 @@ async def test_tab_switch_close_does_not_reopen_history(monkeypatch):
             view.viewer.close_viewer(restore_focus=False)
             await asyncio.sleep(0.2)
             assert not view.dialog.value
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_author_navigation_does_not_reopen_history(monkeypatch):
+    from pixivvault_nicegui.ui import viewer_controller
+    client, parent = _make(monkeypatch, '/_uc58_author_navigation')
+    parent.services.artworks = [Artwork('101', 'synthetic', 'synthetic', author_id='11')]
+    shown = []
+    async def show(*_):
+        shown.append(True)
+    monkeypatch.setattr(viewer_controller, 'author_browse_available', lambda *_: True)
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            await view.open()
+            await view.open_work('101')
+            view.hide()
+            view.viewer._author_browser = SimpleNamespace(reader=None, show=show, close=lambda: None)
+            await view.viewer._open_author()
+            await asyncio.sleep(.2)
+            assert shown and not view.dialog.value and view._resume is None
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_shell_tab_switch_closes_history_viewer_without_reopening(monkeypatch):
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.shell import DemoShell
+    from pixivvault_nicegui.ui.view_history_view import HeaderHistoryHost
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    services = ApplicationServices(2)
+    services.artworks = [Artwork('101', 'synthetic', 'synthetic')]
+    client = Client(ui.page('/_uc58_real_shell'))
+    try:
+        with client:
+            shell = DemoShell(services)
+            if shell.view_history is not None:
+                shell.view_history.close()
+            storage = _Storage()
+            view = ViewHistoryView(HeaderHistoryHost(shell, storage), storage)
+            view.timer.cancel()
+            view.initial.cancel()
+            shell.view_history = view
+            await view.open()
+            await view.open_work('101')
+            view.hide()
+            assert view.viewer._viewer_state.viewer_open
+            shell.show('ranking')
+            await asyncio.sleep(.2)
+            assert not view.dialog.value and not view.viewer._viewer_state.viewer_open
+            shell.close()
+    finally:
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
+async def test_restore_scroll_validates_values_and_does_not_walk_background(monkeypatch):
+    client, parent = _make(monkeypatch, '/_uc58_scroll_safety')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            monkeypatch.setattr(client, 'run_javascript', lambda code, **_: scripts.append(code))
+            for invalid in (None, [None], [True], ['bad'], [float('nan')], [-1], [10**1000]):
+                view._restore_scroll(invalid)
+            assert not scripts
+            view._restore_scroll([123.5])
+            assert len(scripts) == 1 and '123.5' in scripts[0]
+            assert 'parentElement' not in scripts[0]
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_restore_script_waits_for_delayed_layout_and_preserves_background(monkeypatch):
+    node = shutil.which('node')
+    assert node is not None
+    client, parent = _make(monkeypatch, '/_uc58_scroll_delayed')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            monkeypatch.setattr(client, 'run_javascript', lambda code, **_: scripts.append(code))
+            view._restore_scroll([500])
+            harness = r'''
+let now=0, queue=[], background={scrollTop:321}, top=0;
+const element={isConnected:true,clientHeight:100,parentElement:background,
+  get scrollHeight(){return now<500?200:1000},get scrollTop(){return top},
+  set scrollTop(v){top=Math.min(v,this.scrollHeight-this.clientHeight)}};
+const document={getElementById:()=>element};
+const performance={now:()=>now};
+const requestAnimationFrame=(fn)=>queue.push([16,fn]);
+const setTimeout=(fn,delay)=>queue.push([delay,fn]);
+SCRIPT
+while(queue.length){let [delay,fn]=queue.shift();now+=delay;fn();if(now>3000)break;}
+if(top!==500 || background.scrollTop!==321 || now<500)process.exit(1);
+'''.replace('SCRIPT', scripts[0])
+            result = subprocess.run([node, '-e', harness], capture_output=True, timeout=10, check=False)
+            assert result.returncode == 0
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_restore_javascript_failure_is_classified_without_exception_text(monkeypatch, caplog):
+    client, parent = _make(monkeypatch, '/_uc58_scroll_exception')
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            def fail(*_args, **_kwargs):
+                raise RuntimeError('private synthetic error')
+            monkeypatch.setattr(client, 'run_javascript', fail)
+            view._restore_scroll([20])
+            assert 'stage=restore type=RuntimeError' in caplog.text
+            assert 'private synthetic error' not in caplog.text
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_viewer_close_runs_real_capture_and_restore(monkeypatch):
+    client, parent = _make(monkeypatch, '/_uc58_real_scroll_resume')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            await view.open()
+            view.load_more()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            def javascript(code, **kwargs):
+                scripts.append(code)
+                if 'timeout' in kwargs:
+                    async def result():
+                        return [125.5]
+                    return result()
+                return None
+            monkeypatch.setattr(client, 'run_javascript', javascript)
+            await view.open_work('101')
+            view.hide()
+            view.viewer.close_viewer()
+            await _settle(view)
+            assert view.opened and view.dialog.value and view.shown == 100
+            assert any('return n ? [n.scrollTop]' in code for code in scripts)
+            assert any('const tops=[125.5]' in code for code in scripts)
             view.close()
     finally:
         client.delete()

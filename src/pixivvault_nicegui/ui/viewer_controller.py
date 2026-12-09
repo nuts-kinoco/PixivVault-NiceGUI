@@ -904,6 +904,9 @@ class ViewerController:
             from .author_browse_view import AuthorBrowseView
             with self._viewer_host:
                 self._author_browser=AuthorBrowseView(self.services,reader,card_size=self._viewer_state.card_size)
+        before_navigation = getattr(self, '_before_author_navigation', None)
+        if callable(before_navigation):
+            before_navigation()
         self.close_viewer(restore_focus=False)
         if saved_first:
             self._author_browser.show_saved(art.author_id, art.author)
