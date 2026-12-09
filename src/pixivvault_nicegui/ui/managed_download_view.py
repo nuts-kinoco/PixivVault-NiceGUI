@@ -569,13 +569,7 @@ class ManagedDownloadView:
                 worker.add_done_callback(finished)
                 return False
             await worker
-            if not self._valid():
-                if not self.closed:
-                    if not self._load_cached():
-                        raise RuntimeError('cache unavailable')
-                    self._render_pending = True
-                    self.notice.set_text('ブックマークを更新しました')
-                    return True
+            if not self._valid(issued_epoch):
                 return False
             if not self._load_cached():
                 raise RuntimeError("cache unavailable")
