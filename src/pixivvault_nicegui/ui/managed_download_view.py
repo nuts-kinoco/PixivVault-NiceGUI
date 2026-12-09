@@ -519,12 +519,17 @@ class ManagedDownloadView:
         self._refresh_stage = 'lock'
         loop = asyncio.get_running_loop()
         deadline = monotonic() + BOOKMARK_REFRESH_TIMEOUT
+        waiting_for_lock = False
+        def lock_waiting(waiting):
+            nonlocal waiting_for_lock
+            waiting_for_lock = waiting
         def checkpoint():
             if cancelled.is_set():
                 raise BookmarkRefreshInterrupted()
             if monotonic() >= deadline:
                 raise ReadDeadlineExceeded()
         checkpoint.deadline = deadline
+        checkpoint.lock_waiting = lock_waiting
         def progress(stage):
             self._refresh_stage = stage
             def apply():
@@ -559,7 +564,7 @@ class ManagedDownloadView:
                 if not self.closed:
                     self.refresh_button.set_text('中断中…')
                     self.refresh_button.set_enabled(False)
-                if self._refresh_stage == 'lock':
+                if waiting_for_lock:
                     worker.cancel()
                 name = 'BookmarkRefreshInterrupted' if waiter in done else 'TimeoutError'
                 logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s', self._refresh_stage, name)
@@ -577,7 +582,9 @@ class ManagedDownloadView:
             self.notice.set_text("ブックマークを更新しました")
             return True
         except asyncio.CancelledError:
-            cancelled.set()
+            self.cancel_bookmark_refresh()
+            if waiting_for_lock:
+                worker.cancel()
             worker.add_done_callback(finished)
             raise
         except Exception as error:

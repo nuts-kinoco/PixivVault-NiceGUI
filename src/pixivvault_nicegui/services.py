@@ -3707,6 +3707,10 @@ class ApplicationServices:
             if _progress is not None:
                 _LOG.warning('bookmark refresh stage=%s', stage)
                 _progress(stage)
+        def lock_waiting(waiting):
+            callback = getattr(_checkpoint, 'lock_waiting', None)
+            if callback is not None:
+                callback(waiting)
         progress('lock')
         if expected_account is not None and self.live_client is None:
             from .batch_engine import RunNeedsConfirmation
@@ -3716,7 +3720,9 @@ class ApplicationServices:
                 return BookmarkRunInput(None, self.bookmark_download_candidates())
             snapshots = self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
             return (*snapshots, None) if return_account else snapshots
+        lock_waiting(True)
         async with self._library_refresh_lock:
+            lock_waiting(False)
             if self.closing:
                 raise RuntimeError("application services are closed")
             cache_store = self._bookmark_cache_store
@@ -3837,7 +3843,9 @@ class ApplicationServices:
         catalog = None
         adopted = False
         try:
+            lock_waiting(True)
             async with self._library_refresh_lock:
+                lock_waiting(False)
                 check_current_read()
                 previous = self._bookmark_refresh_publication
                 if previous is not None:

@@ -165,6 +165,8 @@ async def test_slow_cache_revision_is_interruptible_without_network(tmp_path, mo
             task = asyncio.create_task(view.refresh_bookmarks())
             assert await asyncio.to_thread(entered.wait, 3)
             assert not await asyncio.wait_for(task, 2)
+            assert services._library_refresh_lock.locked()
+            assert view.refreshing and not view.refresh_button.enabled
             release.set()
             for _ in range(200):
                 await asyncio.sleep(.01)
