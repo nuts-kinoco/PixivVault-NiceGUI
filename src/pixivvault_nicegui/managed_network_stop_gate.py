@@ -324,6 +324,12 @@ def _run_gate_cleanup(action, message, *, primary=None, authority=None, rechecka
 
 def _trip_before_admission(trip, stopped):
     """Retry transient transfer contention only before any teardown failure."""
+    from .request_policy import known_stop_transfer
+    with known_stop_transfer():
+        return _trip_before_admission_guarded(trip, stopped)
+
+
+def _trip_before_admission_guarded(trip, stopped):
     try:
         trip(stopped.status_code)
     except ManagedNetworkGateStorageError as failure:

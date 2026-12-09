@@ -38,6 +38,7 @@ _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
 _LANE=ContextVar('pixivvault_request_lane',default='background')
 _SERIAL_GET_WAIT = ContextVar('pixivvault_serial_get_wait', default=None)
 _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
+_KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
@@ -283,6 +284,16 @@ def explicit_gate_is_waiting():
 
 
 @contextmanager
+def known_stop_transfer():
+    """Finish durable propagation of an observed STOP before honoring cancellation."""
+    token = _KNOWN_STOP_TRANSFER.set(True)
+    try:
+        yield
+    finally:
+        _KNOWN_STOP_TRANSFER.reset(token)
+
+
+@contextmanager
 def serial_get_wait(deadline, ensure_open):
     if _EXPLICIT_GATE_WAIT.get():
         deadline = min(deadline, time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS)
@@ -304,6 +315,8 @@ def serial_get_is_managed():
 
 def serial_get_checkpoint(deadline=None):
     """Poll during gate waits, and recheck send permission at actual dispatch."""
+    if _KNOWN_STOP_TRANSFER.get():
+        return
     admission = _SERIAL_GET_WAIT.get()
     if deadline is None and (admission is None or not admission.waiting):
         return

@@ -107,6 +107,12 @@ def transfer_current_local_stop(local_gate, shared_gate, *, expected_revision=No
 
 
 def _transfer_known_stop(local_gate, shared_gate, stopped):
+    from .request_policy import known_stop_transfer
+    with known_stop_transfer():
+        return _transfer_known_stop_guarded(local_gate, shared_gate, stopped)
+
+
+def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
     if stopped.status_code == 401 and hasattr(stopped, 'gate_revision'):
         try:
             if stopped.authority == 'local':
