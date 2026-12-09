@@ -1000,6 +1000,14 @@ class ApplicationServices:
                 exports.remember_bookmark('novel', wid, aid)
         return rows
 
+    def novel_catalog_page(self, author_id=None, rest='show', *, offset=0):
+        rows, more, account = self.novel_fixture_source.catalog_page(author_id, rest, offset=offset)
+        exports = self.save_exports
+        if account is not None and exports is not None and exports.account == account and not self.closing:
+            for wid, aid, _title in rows:
+                exports.remember_bookmark('novel', wid, aid)
+        return rows, more
+
     def configure_similarity_index(self, root, *, model_file=None, provider='auto'):
         """Explicit managed output. No model inference or API on configuration."""
         from .media_jobs import validate_media_roots, validate_readonly_boundaries

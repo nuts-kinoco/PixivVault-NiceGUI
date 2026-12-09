@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 from uuid import uuid4
 
@@ -14,6 +15,19 @@ from .management_dialog import managed_dialog
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
 from .job_views import _accepted_call, _browser_event
 from .pixiv_action_buttons import PixivActionButtons
+
+
+def catalog_failure_reason(error):
+    from ..pixiv_read_client import AuthenticationMissing, HTTPStatusRejected, ResponseLimitExceeded
+    from ..managed_network_stop_gate import ManagedNetworkStopped
+    if isinstance(error, (HTTPStatusRejected, ManagedNetworkStopped)) and error.status_code == 429:
+        return 'stopped'
+    if isinstance(error, AuthenticationMissing) or (isinstance(error, (HTTPStatusRejected, ManagedNetworkStopped))
+                                                    and error.status_code in (401, 403)):
+        return 'auth'
+    if isinstance(error, ResponseLimitExceeded):
+        return 'limit'
+    return 'other'
 
 
 class NovelDownloadView:
@@ -31,6 +45,7 @@ class NovelDownloadView:
         self.selection = None
         self.operation_id = None
         self.submitted = False
+        self._catalog_next = None
         with ui.column().classes("pv-jobs-view pv-novel-download w-full").props(
                 "data-testid=novel-download-view data-active=true data-epoch=0 data-selection-revision=0") as self.root:
             with ui.row().classes("pv-toolbar"):
@@ -51,6 +66,8 @@ class NovelDownloadView:
                     ui.button('作者の小説一覧', on_click=lambda: self.load_catalog('author')).props('flat data-testid=novel-author-list')
                     ui.button('公開ブックマーク', on_click=lambda: self.load_catalog('show')).props('flat data-testid=novel-bookmarks-show')
                     ui.button('非公開ブックマーク', on_click=lambda: self.load_catalog('hide')).props('flat data-testid=novel-bookmarks-hide')
+                    self.catalog_next_button = ui.button('続きを取得', on_click=self.load_catalog_next).props('flat data-testid=novel-catalog-next')
+                    self.catalog_next_button.set_visibility(False)
                 self.catalog_rows = ui.column().classes('w-full pv-novel-catalog').style('max-height:160px;overflow:auto')
                 for control in (self.author_input, self.chapters_input, self.series_input):
                     control.on_value_change(lambda _: self._practical_changed())
@@ -82,28 +99,51 @@ class NovelDownloadView:
         register_view_cleanup(self.client, self.close)
         self._sync()
 
-    async def load_catalog(self, mode):
+    async def load_catalog_next(self):
+        if self._catalog_next is not None:
+            mode, author, offset, revision = self._catalog_next
+            if revision == self.selection_revision:
+                await self.load_catalog(mode, offset=offset, author=author)
+
+    async def load_catalog(self, mode, *, offset=0, author=None):
         if not self._valid() or self.busy:
             return
+        if offset == 0:
+            self._catalog_next = None
+            self.catalog_next_button.set_visibility(False)
         self.busy = True
         epoch, revision = self.epoch, self.selection_revision
         self._sync()
         try:
-            source = self.services.novel_fixture_source
-            rows = await asyncio.to_thread(self.services.novel_catalog,
-                str(self.author_input.value or '').strip() if mode == 'author' else None,
-                mode if mode != 'author' else 'show')
+            author = (str(self.author_input.value or '').strip() if mode == 'author' else None) if offset == 0 else author
+            rows, more = await asyncio.to_thread(self.services.novel_catalog_page,
+                author, mode if mode != 'author' else 'show', offset=offset)
             if not self._valid(epoch) or revision != self.selection_revision:
                 return
             self.catalog_rows.clear()
+            next_offset = more if type(more) is int else offset + len(rows)
+            self._catalog_next = (mode, author, next_offset, revision) if more else None
+            self.catalog_next_button.set_visibility(more)
             with self.catalog_rows:
                 for wid, aid, title in rows:
                     ui.button(f'{title} · {wid}', on_click=lambda w=wid, a=aid, e=epoch, r=revision:
                         self.choose_catalog(w, a, e, r)).props(f'flat no-caps data-testid=novel-catalog-{wid}')
-            self.notice.set_text(f'小説 {len(rows)} 件。作品を選んで確認してください。')
-        except Exception:
-            if self._valid(epoch):
-                self.notice.set_text('一覧を取得できません。認証・作者・件数上限を確認してください。')
+            self.notice.set_text(f'小説 {len(rows)} 件。作品を選んで確認してください。' +
+                                 (' 続きを取得できます。' if more else ''))
+        except Exception as error:
+            reason = catalog_failure_reason(error)
+            status = getattr(error, 'status_code', None)
+            status = status if type(status) is int and 100 <= status <= 599 else None
+            logging.getLogger(__name__).warning('novel catalog failure stage=read type=%s status=%s',
+                                               type(error).__name__, status)
+            if self._valid(epoch) and revision == self.selection_revision:
+                if not offset:
+                    self._catalog_next = None
+                    self.catalog_next_button.set_visibility(False)
+                self.notice.set_text({'auth': '一覧を取得できません。認証状態を確認してください。',
+                                      'limit': '一覧の取得上限に達しました。条件を見直してください。',
+                                      'stopped': '取得が停止されています。停止状態を確認してください。',
+                                      'other': '一覧を取得できません。通信または作者の指定を確認してください。'}[reason])
         finally:
             self.busy = False
             if not self.closed:
@@ -121,6 +161,8 @@ class NovelDownloadView:
 
     def _practical_changed(self):
         if self._valid():
+            self._catalog_next = None
+            self.catalog_next_button.set_visibility(False)
             self._invalidate()
             self._sync()
 
@@ -137,6 +179,9 @@ class NovelDownloadView:
                                                 selection_revision=self.selection_revision)
 
     def _invalidate(self):
+        self._catalog_next = None
+        if hasattr(self, 'catalog_next_button'):
+            self.catalog_next_button.set_visibility(False)
         self.selection_revision += 1
         self.selection = None
         if self.pixiv_actions is not None:
@@ -266,6 +311,8 @@ class NovelDownloadView:
 
     def _sync(self):
         ready = self._valid() and not self.busy and not self.services.closing
+        if hasattr(self, 'catalog_next_button'):
+            self.catalog_next_button.set_enabled(ready and self._catalog_next is not None)
         self.lookup_button.set_enabled(ready and bool(self.work_id))
         self.submit_button.set_enabled(ready and self.selection is not None
                                        and self.selection.saved is None and not self.submitted)

@@ -189,6 +189,27 @@ class PinnedNovelSource:
         # Catalog rows do not enqueue or pin every item; the user selects one.
         return (tuple(rows), account) if include_account else tuple(rows)
 
+    def catalog_page(self, author_id=None, rest='show', *, offset=0):
+        """Return a bounded page; a later explicit request rechecks the source."""
+        from itertools import islice
+        _require(type(offset) is int and 0 <= offset <= 50000)
+        account = None
+        if author_id is not None:
+            rows = ((wid, author_id, wid) for wid in self._reader.get_author_novel_ids(author_id))
+        else:
+            account = self._reader.require_identity()
+            page_reader = getattr(self._reader, 'get_bookmarked_novels_page', None)
+            if callable(page_reader):
+                entries = tuple(page_reader(account, rest, offset=offset))
+                rows = tuple((item['id'], item['user_id'], item['title']) for item, _ in entries)
+                next_offset = entries[-1][1] if entries else offset
+                more = next_offset if len(entries) == 256 and next_offset < 50000 else False
+                return rows, more, account
+            rows = ((item['id'], item['user_id'], item['title'])
+                    for item in self._reader.get_bookmarked_novels(account, rest))
+        page = tuple(islice(rows, offset, offset + 257))
+        return page[:256], len(page) > 256, account
+
     def bundle(self, body, intent, context):
         from .novel_practical_export import NovelAsset, render_practical_bundle
         import time

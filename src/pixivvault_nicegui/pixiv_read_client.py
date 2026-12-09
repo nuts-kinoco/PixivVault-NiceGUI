@@ -417,10 +417,11 @@ def _validate_destination(url: str, kind: str) -> None:
             if not _BOOKMARK_PATH.fullmatch(parsed.path):
                 raise DestinationRejected()
             # URL is built internally, but verify the complete query shape.
-            if not re.fullmatch(
-                r"tag=&offset=(0|[1-9][0-9]*)&limit=48&rest=(show|hide)&lang=ja",
+            query = re.fullmatch(
+                r"tag=&offset=(0|[1-9][0-9]*)&limit=([1-9][0-9]*)&rest=(show|hide)&lang=ja",
                 parsed.query,
-            ):
+            )
+            if query is None or not 1 <= int(query.group(2)) <= BOOKMARK_PAGE_SIZE:
                 raise DestinationRejected()
         elif kind == "pages":
             if not _PAGES_PATH.fullmatch(parsed.path) or parsed.query:
@@ -1309,7 +1310,8 @@ class LivePixivReadClient:
         finally:
             _BOOKMARK_SYNC_IDS.reset(token)
 
-    def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool):
+    def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool,
+                   start_offset=0, max_results=None):
         self._ensure_open()
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
@@ -1318,11 +1320,17 @@ class LivePixivReadClient:
         category = "novels" if novel else "illusts"
         seen: set[str] = set()
         total = 0
+        emitted = 0
+        next_offset = start_offset
         for page_no in range(MAX_ROUTE_PAGES):
             _check_time(deadline)
-            offset = page_no * BOOKMARK_PAGE_SIZE
+            offset = page_no * BOOKMARK_PAGE_SIZE if max_results is None else next_offset
+            if max_results is not None and offset >= MAX_BOOKMARKS_PER_ROUTE:
+                return
+            page_size = (BOOKMARK_PAGE_SIZE if max_results is None else
+                         min(BOOKMARK_PAGE_SIZE, max_results - emitted, MAX_BOOKMARKS_PER_ROUTE - offset))
             query = urlencode({
-                "tag": "", "offset": offset, "limit": BOOKMARK_PAGE_SIZE,
+                "tag": "", "offset": offset, "limit": page_size,
                 "rest": rest_type, "lang": "ja",
             })
             url = f"{API_ORIGIN}/ajax/user/{uid}/{category}/bookmarks?{query}"
@@ -1330,12 +1338,12 @@ class LivePixivReadClient:
             if not isinstance(body, dict) or type(body.get("works")) is not list:
                 raise InvalidPayload()
             works = body["works"]
-            if len(works) > BOOKMARK_PAGE_SIZE:
+            if len(works) > page_size:
                 raise InvalidPayload()
             if not works:
                 return
             novel_count = 0
-            for work in works:
+            for position, work in enumerate(works):
                 if not isinstance(work, dict):
                     raise InvalidPayload()
                 if "isMasked" in work and type(work["isMasked"]) is not bool:
@@ -1408,10 +1416,15 @@ class LivePixivReadClient:
                     row["page_count"] = int(pages)
                 else:
                     row["type"] = "novel"
-                yield row
+                emitted += 1
+                yield (row, offset + position + 1) if max_results is not None else row
+                if max_results is not None and emitted >= max_results:
+                    return
             if novel_count == 0:
                 # Repeated pages must never masquerade as a completed crawl.
                 raise InvalidPayload()
+            if max_results is not None:
+                next_offset = offset + len(works)
         raise ResponseLimitExceeded()
 
     def get_bookmarked_works(self, my_user_id: str, rest_type: str = "show"):
@@ -1419,6 +1432,12 @@ class LivePixivReadClient:
 
     def get_bookmarked_novels(self, my_user_id: str, rest_type: str = "show"):
         yield from self._bookmarks(my_user_id, rest_type, novel=True)
+
+    def get_bookmarked_novels_page(self, my_user_id: str, rest_type: str, *, offset: int):
+        if type(offset) is not int or not 0 <= offset <= MAX_BOOKMARKS_PER_ROUTE:
+            raise DestinationRejected()
+        yield from self._bookmarks(my_user_id, rest_type, novel=True,
+                                   start_offset=offset, max_results=256)
 
     def get_following_users(self, my_user_id: str, rest_type: str = 'show') -> tuple[dict, ...]:
         """Bounded GET-only list of the verified account's followed authors."""
