@@ -6,7 +6,7 @@ import asyncio
 from dataclasses import replace
 import logging
 import re
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from uuid import uuid4
 
@@ -23,7 +23,7 @@ from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGat
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
 
-BOOKMARK_REFRESH_TIMEOUT = 60.0
+BOOKMARK_REFRESH_TIMEOUT = 45.0  # Maximum time without a completed page or stage change.
 _REFRESH_LABELS = {'lock': '開始待ち', 'identity': '認証確認', 'network': '一覧取得',
                    'local': '保存状態照合', 'catalog': '保存済みデータ検証',
                    'publish': '一覧反映', 'cache': '一覧保存'}
@@ -519,7 +519,10 @@ class ManagedDownloadView:
         self._refresh_cancel, self._refresh_wakeup = cancelled, wakeup
         self._refresh_stage = 'lock'
         loop = asyncio.get_running_loop()
-        deadline = monotonic() + BOOKMARK_REFRESH_TIMEOUT
+        activity = asyncio.Event()
+        activity_lock = Lock()
+        last_progress = monotonic()
+        pages_completed = 0
         waiting_for_lock = False
         def lock_waiting(waiting):
             nonlocal waiting_for_lock
@@ -527,25 +530,38 @@ class ManagedDownloadView:
         def checkpoint():
             if cancelled.is_set():
                 raise BookmarkRefreshInterrupted()
-            if monotonic() >= deadline:
-                raise ReadDeadlineExceeded()
-        checkpoint.deadline = deadline
+            with activity_lock:
+                if monotonic() - last_progress >= BOOKMARK_REFRESH_TIMEOUT:
+                    raise ReadDeadlineExceeded()
         checkpoint.lock_waiting = lock_waiting
         def progress(stage):
-            self._refresh_stage = stage
+            nonlocal last_progress, pages_completed
+            with activity_lock:
+                if stage == 'page':
+                    pages_completed += 1
+                    last_progress = monotonic()
+                elif stage != self._refresh_stage:
+                    self._refresh_stage = stage
+                    last_progress = monotonic()
+                page_count = pages_completed
             def apply():
                 if self._valid() and self._refresh_cancel is cancelled and self.refreshing and not cancelled.is_set():
-                    self.notice.set_text(f'ブックマーク更新中：{_REFRESH_LABELS.get(stage, "処理中")}')
+                    label = _REFRESH_LABELS.get(self._refresh_stage, '処理中')
+                    suffix = f'（{page_count}頁取得）' if self._refresh_stage == 'network' and page_count else ''
+                    self.notice.set_text(f'ブックマーク更新中：{label}{suffix}')
             try:
                 loop.call_soon_threadsafe(apply)
+                loop.call_soon_threadsafe(activity.set)
             except RuntimeError:
                 if not loop.is_closed():
                     raise
+        checkpoint.page_progress = lambda: progress('page')
         method = getattr(self.services, 'refresh_bookmark_cache_with_progress', None)
         call = (method(checkpoint=checkpoint, progress=progress) if callable(method)
                 else self.services.refresh_bookmark_cache())
         worker = asyncio.create_task(call)
         waiter = asyncio.create_task(wakeup.wait())
+        activity_waiter = asyncio.create_task(activity.wait())
         def finished(task):
             if not task.cancelled():
                 task.exception()
@@ -558,8 +574,21 @@ class ManagedDownloadView:
                     self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading)
                     self._render_targets()
         try:
-            done, _ = await asyncio.wait((worker, waiter), timeout=BOOKMARK_REFRESH_TIMEOUT,
-                                         return_when=asyncio.FIRST_COMPLETED)
+            while True:
+                with activity_lock:
+                    remaining = max(0.0, BOOKMARK_REFRESH_TIMEOUT - (monotonic() - last_progress))
+                done, _ = await asyncio.wait((worker, waiter, activity_waiter), timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if worker in done or waiter in done:
+                    break
+                if activity_waiter in done:
+                    activity.clear()
+                    activity_waiter = asyncio.create_task(activity.wait())
+                    continue
+                with activity_lock:
+                    if monotonic() - last_progress < BOOKMARK_REFRESH_TIMEOUT:
+                        continue
+                break
             if worker not in done:
                 cancelled.set()
                 self._refresh_stopping = True
@@ -571,7 +600,7 @@ class ManagedDownloadView:
                 name = 'BookmarkRefreshInterrupted' if waiter in done else 'TimeoutError'
                 logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s', self._refresh_stage, name)
                 if not self.closed:
-                    message = '中断を要求しました' if waiter in done else '時間上限に達したため中断を要求しました'
+                    message = '中断を要求しました' if waiter in done else '進捗のない時間が上限に達したため中断を要求しました'
                     self.notice.set_text(f'{message}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{name}）。以前の一覧を保持しています')
                 worker.add_done_callback(finished)
                 return False
@@ -602,6 +631,7 @@ class ManagedDownloadView:
             return False
         finally:
             waiter.cancel()
+            activity_waiter.cancel()
             if worker.done():
                 finished(worker)
 

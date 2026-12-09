@@ -37,6 +37,7 @@ _FRESH_GET=ContextVar('pixivvault_fresh_get',default=False)
 _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
 _LANE=ContextVar('pixivvault_request_lane',default='background')
 _SERIAL_GET_WAIT = ContextVar('pixivvault_serial_get_wait', default=None)
+_BOOKMARK_PAGE_PROGRESS = ContextVar('pixivvault_bookmark_page_progress', default=None)
 _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
 _KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
@@ -267,6 +268,25 @@ class _SerialGetAdmission:
     deadline: float
     ensure_open: Callable[[], None]
     waiting: bool = True
+
+
+@contextmanager
+def bookmark_page_scope(callback):
+    token = _BOOKMARK_PAGE_PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _BOOKMARK_PAGE_PROGRESS.reset(token)
+
+
+def bookmark_page_is_monitored():
+    return _BOOKMARK_PAGE_PROGRESS.get() is not None
+
+
+def bookmark_page_completed():
+    callback = _BOOKMARK_PAGE_PROGRESS.get()
+    if callback is not None:
+        callback()
 
 
 @contextmanager

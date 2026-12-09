@@ -1312,6 +1312,7 @@ class LivePixivReadClient:
 
     def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool,
                    start_offset=0, max_results=None):
+        from .request_policy import bookmark_page_is_monitored, bookmark_page_completed
         self._ensure_open()
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
@@ -1323,6 +1324,8 @@ class LivePixivReadClient:
         emitted = 0
         next_offset = start_offset
         for page_no in range(MAX_ROUTE_PAGES):
+            if bookmark_page_is_monitored():
+                deadline = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             offset = page_no * BOOKMARK_PAGE_SIZE if max_results is None else next_offset
             if max_results is not None and offset >= MAX_BOOKMARKS_PER_ROUTE:
@@ -1341,6 +1344,7 @@ class LivePixivReadClient:
             if len(works) > page_size:
                 raise InvalidPayload()
             if not works:
+                bookmark_page_completed()
                 return
             novel_count = 0
             for position, work in enumerate(works):
@@ -1423,6 +1427,7 @@ class LivePixivReadClient:
             if novel_count == 0:
                 # Repeated pages must never masquerade as a completed crawl.
                 raise InvalidPayload()
+            bookmark_page_completed()
             if max_results is not None:
                 next_offset = offset + len(works)
         raise ResponseLimitExceeded()

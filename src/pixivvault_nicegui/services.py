@@ -3794,7 +3794,7 @@ class ApplicationServices:
                 verified_account = _verified_scope.account_id
 
             def read_all():
-                from .request_policy import request_scope, explicit_gate_wait
+                from .request_policy import request_scope, explicit_gate_wait, bookmark_page_scope
                 from .pixiv_read_client import read_deadline_scope
                 from contextlib import nullcontext
                 def refresh_checkpoint():
@@ -3803,9 +3803,11 @@ class ApplicationServices:
                     if _checkpoint is not None:
                         _checkpoint()
                 deadline = getattr(_checkpoint, 'deadline', None)
+                page_progress = getattr(_checkpoint, 'page_progress', None)
                 with (request_scope(checkpoint=refresh_checkpoint),
                       read_deadline_scope(deadline) if deadline is not None else nullcontext(),
-                      explicit_gate_wait() if _checkpoint is not None else nullcontext()):
+                      explicit_gate_wait() if _checkpoint is not None else nullcontext(),
+                      bookmark_page_scope(page_progress) if page_progress is not None else nullcontext()):
                     refresh_checkpoint()
                     return read_bookmarks(refresh_checkpoint)
 
