@@ -36,7 +36,9 @@ def fetch_summary(reader, work_id: str, author_id: str) -> str:
         raise SummaryFetchFailed('description reader unavailable')
     stage = 'read'
     try:
-        raw = method(work_id, author_id)
+        from .request_policy import explicit_gate_wait
+        with explicit_gate_wait():
+            raw = method(work_id, author_id)
         stage = 'validate'
         if (type(raw) is not dict or str(raw.get('id')) != work_id
                 or str(raw.get('userId')) != author_id or 'description' not in raw):

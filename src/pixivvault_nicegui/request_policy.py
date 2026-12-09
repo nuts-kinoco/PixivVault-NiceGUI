@@ -37,6 +37,8 @@ _FRESH_GET=ContextVar('pixivvault_fresh_get',default=False)
 _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
 _LANE=ContextVar('pixivvault_request_lane',default='background')
 _SERIAL_GET_WAIT = ContextVar('pixivvault_serial_get_wait', default=None)
+_EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
+EXPLICIT_GATE_WAIT_SECONDS = 15.0
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
 MAX_BACKGROUND_DEFER_SECONDS=2.0
@@ -267,7 +269,23 @@ class _SerialGetAdmission:
 
 
 @contextmanager
+def explicit_gate_wait():
+    """Allow only the enclosing explicit operation to await gate contention."""
+    token = _EXPLICIT_GATE_WAIT.set(True)
+    try:
+        yield
+    finally:
+        _EXPLICIT_GATE_WAIT.reset(token)
+
+
+def explicit_gate_is_waiting():
+    return _EXPLICIT_GATE_WAIT.get() and serial_get_is_waiting()
+
+
+@contextmanager
 def serial_get_wait(deadline, ensure_open):
+    if _EXPLICIT_GATE_WAIT.get():
+        deadline = min(deadline, time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS)
     token = _SERIAL_GET_WAIT.set(_SerialGetAdmission(deadline, ensure_open))
     try:
         yield

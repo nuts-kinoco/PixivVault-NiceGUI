@@ -217,12 +217,22 @@ def _stop_file_turn(stream, *, wait_for_cdn=True):
 
 
 def _acquire_stop_byte_after_turn(stream, waited):
-    if waited:
-        from .request_policy import serial_get_checkpoint
+    from .request_policy import explicit_gate_is_waiting, serial_get_checkpoint
+    if waited or explicit_gate_is_waiting():
 
         # A peer that queued during the same display batch may already be
         # completing a serial GET. Retain priority so a new batch cannot cut in.
-        while not _set_cdn_turn_byte(stream, 0, lock=True):
+        def acquire():
+            if os.name == 'nt':
+                return _set_cdn_turn_byte(stream, 0, lock=True)
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except OSError as error:
+                if _byte_lock_contended(error):
+                    return False
+                raise
+        while not acquire():
             serial_get_checkpoint()
             sleep(.01)
     else:
@@ -434,7 +444,7 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
     A fatal HTTP result remains serialized and durable before a later request
     can enter. Temporary contention never clears or changes the stored latch.
     """
-    from .request_policy import serial_get_checkpoint, serial_get_is_waiting
+    from .request_policy import explicit_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting
 
     with _serial_stop_turn() if wait_for_cdn else nullcontext():
         with pending_refusal_check():
@@ -442,12 +452,14 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
             # turn. Keep the existing refusal bound for ordinary contention.
             drained = wait_for_cdn and getattr(_STOP_TURN_LOCAL, 'kind', None) == 'drained'
             timeout = -1 if drained else _THREAD_LOCK_TIMEOUT_SECONDS
-            if drained and serial_get_is_waiting():
+            if (drained and serial_get_is_waiting()) or (wait_for_cdn and explicit_gate_is_waiting()):
                 while not _THREAD_LOCK.acquire(timeout=.05):
                     serial_get_checkpoint()
             elif not _THREAD_LOCK.acquire(timeout=timeout):
                 raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
         with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
+            if wait_for_cdn and explicit_gate_is_waiting():
+                serial_get_checkpoint()
             yield
 
 

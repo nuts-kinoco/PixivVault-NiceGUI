@@ -3794,7 +3794,7 @@ class ApplicationServices:
                 verified_account = _verified_scope.account_id
 
             def read_all():
-                from .request_policy import request_scope
+                from .request_policy import request_scope, explicit_gate_wait
                 from .pixiv_read_client import read_deadline_scope
                 from contextlib import nullcontext
                 def refresh_checkpoint():
@@ -3803,14 +3803,26 @@ class ApplicationServices:
                     if _checkpoint is not None:
                         _checkpoint()
                 deadline = getattr(_checkpoint, 'deadline', None)
-                with request_scope(checkpoint=refresh_checkpoint), (read_deadline_scope(deadline) if deadline is not None else nullcontext()):
+                with (request_scope(checkpoint=refresh_checkpoint),
+                      read_deadline_scope(deadline) if deadline is not None else nullcontext(),
+                      explicit_gate_wait() if _checkpoint is not None else nullcontext()):
                     refresh_checkpoint()
-                    return read_bookmarks()
+                    return read_bookmarks(refresh_checkpoint)
 
-            def read_bookmarks():
+            def read_bookmarks(refresh_checkpoint):
                 progress('identity')
                 if self.managed_network_stop is not None:
-                    self.managed_network_stop.require_allowed()
+                    if _checkpoint is None:
+                        self.managed_network_stop.require_allowed()
+                    else:
+                        import time
+                        from .request_policy import serial_get_wait, _SerialGetNotSent, EXPLICIT_GATE_WAIT_SECONDS
+                        from .managed_network_stop_gate import _carry_gate_cleanup
+                        try:
+                            with serial_get_wait(time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS, refresh_checkpoint):
+                                self.managed_network_stop.require_allowed()
+                        except _SerialGetNotSent as refusal:
+                            raise _carry_gate_cleanup(refusal, refusal.error) from None
                 identity = verified_account or reader.verify_identity()
                 if expected_account is not None:
                     require_same_account(expected_account, identity, error=mismatch)
