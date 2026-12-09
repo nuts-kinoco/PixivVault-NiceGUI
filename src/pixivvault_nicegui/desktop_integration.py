@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from threading import Lock, RLock
 from .fs_paths import native_io_path, logical_path
 
@@ -539,6 +540,24 @@ class TrayController:
                     if self.icon is icon:self.icon=None
 
 
+def _tray_failure(stage, error):
+    print(f'tray stage={stage} type={type(error).__name__}', file=sys.stderr, flush=True)
+
+
+def _tray_event(stage):
+    print(f'tray stage={stage}', file=sys.stderr, flush=True)
+
+
+class _TraySafeLog:
+    def error(self, *_args, **_kwargs):
+        error = sys.exc_info()[1]
+        if error is not None:
+            _tray_failure('loop', error)
+
+    def warning(self, *_args, **_kwargs):
+        print('tray warning', file=sys.stderr, flush=True)
+
+
 class PystrayFactory:
     """Optional runtime dependency; import failure is surfaced, never installed."""
     def __call__(self,on_show,on_exit):
@@ -549,9 +568,30 @@ class PystrayFactory:
             raise DesktopUnavailable('タスクトレイの実行依存がありません。') from None
         image=Image.new('RGB',(64,64),(52,152,219))
         ImageDraw.Draw(image).rectangle((16,16,48,48),fill=(41,128,185))
-        icon=pystray.Icon('PixivVault',image,'PixivVault',pystray.Menu(
+        class DiagnosticIcon(pystray.Icon):
+            def _run(self):
+                try:
+                    return super()._run()
+                except Exception as error:
+                    _tray_failure('thread', error)
+                    if not getattr(self, '_running', False):
+                        pending = getattr(self, '_Icon__queue', None)
+                        if pending is not None:
+                            pending.put(None)
+
+        def setup(icon):
+            if not getattr(icon, '_running', False):
+                return
+            try:
+                icon.visible = True
+            except Exception as error:
+                _tray_failure('setup', error)
+
+        icon=DiagnosticIcon('PixivVault',image,'PixivVault',pystray.Menu(
             pystray.MenuItem('PixivVaultを開く',lambda *_:on_show(),default=True),
             pystray.MenuItem('終了',lambda *_:on_exit()),
         ))
-        icon.run_detached()
+        if hasattr(icon, '_log'):
+            icon._log = _TraySafeLog()
+        icon.run_detached(setup=setup)
         return icon

@@ -9,7 +9,7 @@ from threading import RLock, Thread
 from multiprocessing import Pipe
 from contextlib import ExitStack
 
-from .desktop_integration import TrayController, PystrayFactory
+from .desktop_integration import TrayController, PystrayFactory, _tray_failure, _tray_event
 from .native_tray_exit import (
     configure_owned_tray_exit, release_owned_tray_exit, send_owned_tray_exit,
     send_owned_tray_restore, send_owned_window_exit,
@@ -35,6 +35,7 @@ class NativeTrayBridge:
         app.native.on('shown',self.shown)
         app.native.on('minimized',self.minimized)
         app.native.on('closed',self._on_closed)
+        _tray_event('bound')
 
     @property
     def available(self):
@@ -42,8 +43,11 @@ class NativeTrayBridge:
 
     def shown(self,*_):
         if self.closed or self.failed:return
+        _tray_event('shown')
         try:self.controller.start()
-        except Exception:self.failed=True
+        except Exception as error:
+            self.failed=True
+            _tray_failure('factory', error)
 
     def minimized(self,*_):
         if self.closed:return
