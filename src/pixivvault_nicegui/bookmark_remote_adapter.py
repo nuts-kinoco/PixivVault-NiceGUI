@@ -193,8 +193,8 @@ def fetch_all_bookmarks(
         raise ValueError("max_items_per_route must be positive")
     from .request_policy import request_checkpoint
     from .job_service import JobCancelled, JobRequestPaused
-    from .managed_network_stop_gate import ManagedNetworkStopped
-    from .pixiv_read_client import AuthenticationMissing, ReadDeadlineExceeded
+    from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
+    from .pixiv_read_client import AuthenticationMissing, ReadDeadlineExceeded, CookieSourceRejected, ClientClosed
     found: list[RemoteBookmark] = []
     failures: list[RouteFailure] = []
     for visibility in VISIBILITIES:
@@ -212,7 +212,8 @@ def fetch_all_bookmarks(
                     record = parse_bookmark(item, kind=kind, visibility=visibility)
                     if record is not None:
                         found.append(record)
-            except (ManagedNetworkStopped, AuthenticationMissing, JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
+            except (ManagedNetworkStopped, ManagedNetworkGateStorageError, AuthenticationMissing,
+                    CookieSourceRejected, ClientClosed, JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
                 raise
             except Exception as exc:
                 request_checkpoint()

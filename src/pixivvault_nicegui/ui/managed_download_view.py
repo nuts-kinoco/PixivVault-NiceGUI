@@ -18,8 +18,8 @@ from ..author_download import AuthorTarget, Difference, filter_authors, select_a
 from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, select_many_authors
 from ..managed_download_requests import ManagedAuthorIntent
 from ..job_service import JobCancelled
-from ..pixiv_read_client import ReadDeadlineExceeded, AuthenticationMissing
-from ..managed_network_stop_gate import ManagedNetworkStopped
+from ..pixiv_read_client import ReadDeadlineExceeded, AuthenticationMissing, CookieSourceRejected
+from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
 
@@ -592,7 +592,8 @@ class ManagedDownloadView:
                                                self._refresh_stage, type(error).__name__)
             if not self.closed:
                 reason = ('取得停止中です' if isinstance(error, ManagedNetworkStopped) else
-                          '認証を確認してください' if isinstance(error, AuthenticationMissing) else
+                          '取得停止の状態を確認できません' if isinstance(error, ManagedNetworkGateStorageError) else
+                          '認証を確認してください' if isinstance(error, (AuthenticationMissing, CookieSourceRejected)) else
                           '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
                           '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
                 self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{type(error).__name__}）。以前の一覧を保持しています')
