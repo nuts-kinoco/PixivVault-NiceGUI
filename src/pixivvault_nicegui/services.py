@@ -3666,13 +3666,14 @@ class ApplicationServices:
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
-                                     return_batch_input=False, _verified_scope=None, _checkpoint=None):
+                                     return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None):
         """Publish complete bookmark routes and their verified export account."""
         if (not automatic or expected_account is not None or return_account or return_batch_input
-                or _verified_scope is not None or _checkpoint is not None):
+                or _verified_scope is not None or _checkpoint is not None or _progress is not None):
             return await self._refresh_bookmark_cache(
                 automatic=automatic, expected_account=expected_account, return_account=return_account,
-                return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint)
+                return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint,
+                _progress=_progress)
 
         # Automatic views share a result, without serializing the library or
         # making a caller with explicit execution/stop ownership join it.
@@ -3700,8 +3701,13 @@ class ApplicationServices:
                 self._bookmark_automatic_refresh = None
 
     async def _refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
-                                      return_batch_input=False, _verified_scope=None, _checkpoint=None):
+                                      return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None):
         from .batch_engine import BookmarkRunInput
+        def progress(stage):
+            if _progress is not None:
+                _LOG.warning('bookmark refresh stage=%s', stage)
+                _progress(stage)
+        progress('lock')
         if expected_account is not None and self.live_client is None:
             from .batch_engine import RunNeedsConfirmation
             raise RunNeedsConfirmation()
@@ -3715,12 +3721,16 @@ class ApplicationServices:
                 raise RuntimeError("application services are closed")
             cache_store = self._bookmark_cache_store
             try:
-                cache_revision = cache_store.revision() if cache_store is not None else None
+                cache_revision = await asyncio.to_thread(cache_store.revision) if cache_store is not None else None
             except Exception:
                 self.bookmark_cache_persist_failed = True
                 cache_store.close()
                 self._bookmark_cache_store = cache_store = None
                 cache_revision = None
+            if _checkpoint is not None:
+                _checkpoint()
+            if self.closing:
+                raise RuntimeError('application services are closed')
             if automatic:
                 from datetime import datetime
                 try:
@@ -3779,10 +3789,17 @@ class ApplicationServices:
 
             def read_all():
                 from .request_policy import request_scope
-                with request_scope(checkpoint=_checkpoint):
+                def refresh_checkpoint():
+                    if self.closing or self.live_client is not reader or getattr(reader, '_closed', False):
+                        raise RuntimeError('bookmark reader changed')
+                    if _checkpoint is not None:
+                        _checkpoint()
+                with request_scope(checkpoint=refresh_checkpoint):
+                    refresh_checkpoint()
                     return read_bookmarks()
 
             def read_bookmarks():
+                progress('identity')
                 if self.managed_network_stop is not None:
                     self.managed_network_stop.require_allowed()
                 identity = verified_account or reader.verify_identity()
@@ -3793,8 +3810,11 @@ class ApplicationServices:
                 from contextlib import nullcontext
                 capture = getattr(reader, 'capture_bookmark_ids', None)
                 with capture() if callable(capture) else nullcontext() as ids:
+                    progress('network')
                     result = fetch_all_bookmarks(reader, identity)
                 if not result.ok:
+                    for failure in result.failures:
+                        _LOG.warning('bookmark refresh stage=network type=%s', failure.error_type)
                     raise RuntimeError("bookmark routes incomplete")
                 return result.records, read_scope, frozenset(ids) if ids is not None else None
 
@@ -3837,10 +3857,12 @@ class ApplicationServices:
                 # Read the current local inputs after any concurrent library
                 # reload. The Pixiv GETs have already completed outside this lock.
                 if reader is not None:
+                    progress('local')
                     local = self._cached_local_bookmarks
                     if repository is not None:
                         local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
                 if self.managed_downloads is not None:
+                    progress('catalog')
                     from .managed_download_catalog import build_managed_library
                     prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
                     catalog = prepared[1]
@@ -3856,6 +3878,7 @@ class ApplicationServices:
                            else nullcontext())
                 with binding:
                     check_current_read()
+                    progress('publish')
                     if prepared is not None:
                         managed_snapshot, catalog, managed_local = prepared
                         self._publish_managed_library(managed_snapshot, catalog, managed_local,
@@ -3881,6 +3904,7 @@ class ApplicationServices:
                         stamp = datetime.now().isoformat()
                         if cache_store is not None and cache_store is self._bookmark_cache_store:
                             try:
+                                progress('cache')
                                 written = cache_store.write(account, stamp, records,
                                     expected_revision=cache_revision)
                                 self.bookmark_cache_persist_failed = not written
@@ -3900,6 +3924,9 @@ class ApplicationServices:
         if return_batch_input:
             return BookmarkRunInput(read_scope, tuple(records or ()))
         return (remote, local, account) if return_account else (remote, local)
+
+    async def refresh_bookmark_cache_with_progress(self, *, checkpoint, progress):
+        return await self.refresh_bookmark_cache(_checkpoint=checkpoint, _progress=progress)
 
     def begin_vault_shutdown(self):
         begin=getattr(self.external_vault,'begin_shutdown',None)

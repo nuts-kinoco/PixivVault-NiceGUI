@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import logging
 import re
+from threading import Event
+from time import monotonic
 from uuid import uuid4
 
 from nicegui import ui
@@ -16,6 +19,15 @@ from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, sel
 from ..managed_download_requests import ManagedAuthorIntent
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
+
+BOOKMARK_REFRESH_TIMEOUT = 60.0
+_REFRESH_LABELS = {'lock': '開始待ち', 'identity': '認証確認', 'network': '一覧取得',
+                   'local': '保存状態照合', 'catalog': '保存済みデータ検証',
+                   'publish': '一覧反映', 'cache': '一覧保存'}
+
+
+class BookmarkRefreshInterrupted(RuntimeError):
+    pass
 
 
 def _supported(record: object) -> bool:
@@ -35,6 +47,9 @@ class ManagedDownloadView:
         self.closed = False
         self.busy = False
         self.refreshing = False
+        self._refresh_cancel = None
+        self._refresh_wakeup = None
+        self._refresh_stage = 'lock'
         self.looking_up = False
         self.author_loading = False
         self.author_media_view = None
@@ -472,16 +487,67 @@ class ManagedDownloadView:
 
     async def _refresh_event(self, event):
         if self._valid() and _browser_event(event, epoch=self.epoch):
-            await self.refresh_bookmarks(event.args["epoch"])
+            if self.refreshing:
+                self.cancel_bookmark_refresh()
+            else:
+                await self.refresh_bookmarks(event.args["epoch"])
+
+    def cancel_bookmark_refresh(self):
+        if self._refresh_cancel is not None:
+            self._refresh_cancel.set()
+        if self._refresh_wakeup is not None:
+            self._refresh_wakeup.set()
 
     async def refresh_bookmarks(self, epoch=None):
         if not self._valid(epoch) or self.refreshing or self.busy or self.author_loading:
             return False
         self.refreshing = True
-        self.refresh_button.set_enabled(False)
+        self.refresh_button.set_text('更新を中断')
+        self.refresh_button.set_enabled(self.active)
         issued_epoch = self.epoch
+        cancelled, wakeup = Event(), asyncio.Event()
+        self._refresh_cancel, self._refresh_wakeup = cancelled, wakeup
+        self._refresh_stage = 'lock'
+        loop = asyncio.get_running_loop()
+        deadline = monotonic() + BOOKMARK_REFRESH_TIMEOUT
+        def checkpoint():
+            if cancelled.is_set():
+                raise BookmarkRefreshInterrupted()
+            if monotonic() >= deadline:
+                raise TimeoutError()
+        def progress(stage):
+            def apply():
+                if self._valid(issued_epoch) and self.refreshing and not cancelled.is_set():
+                    self._refresh_stage = stage
+                    self.notice.set_text(f'ブックマーク更新中：{_REFRESH_LABELS.get(stage, "処理中")}')
+            loop.call_soon_threadsafe(apply)
+        method = getattr(self.services, 'refresh_bookmark_cache_with_progress', None)
+        call = (method(checkpoint=checkpoint, progress=progress) if callable(method)
+                else self.services.refresh_bookmark_cache())
+        worker = asyncio.create_task(call)
+        waiter = asyncio.create_task(wakeup.wait())
+        def finished(task):
+            if not task.cancelled():
+                task.exception()
+            if self._refresh_cancel is cancelled:
+                self._refresh_cancel = self._refresh_wakeup = None
+                self.refreshing = False
+                if not self.closed:
+                    self.refresh_button.set_text('ブックマーク更新')
+                    self.refresh_button.set_enabled(self.active)
         try:
-            await self.services.refresh_bookmark_cache()
+            done, _ = await asyncio.wait((worker, waiter), timeout=BOOKMARK_REFRESH_TIMEOUT,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if worker not in done:
+                cancelled.set()
+                name = 'BookmarkRefreshInterrupted' if waiter in done else 'TimeoutError'
+                logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s', self._refresh_stage, name)
+                if self._valid(issued_epoch):
+                    message = '中断を要求しました' if waiter in done else '時間上限に達したため中断を要求しました'
+                    self.notice.set_text(f'{message}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{name}）。以前の一覧を保持しています')
+                worker.add_done_callback(finished)
+                return False
+            await worker
             if not self._valid(issued_epoch):
                 return False
             if not self._load_cached():
@@ -489,14 +555,20 @@ class ManagedDownloadView:
             self.render()
             self.notice.set_text("ブックマークを更新しました")
             return True
-        except Exception:
+        except asyncio.CancelledError:
+            cancelled.set()
+            worker.add_done_callback(finished)
+            raise
+        except Exception as error:
+            logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s',
+                                               self._refresh_stage, type(error).__name__)
             if self._valid(issued_epoch):
-                self.notice.set_text("更新に失敗しました。以前の一覧を保持しています")
+                self.notice.set_text(f'更新に失敗しました（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{type(error).__name__}）。以前の一覧を保持しています')
             return False
         finally:
-            self.refreshing = False
-            if not self.closed:
-                self.refresh_button.set_enabled(self.active)
+            waiter.cancel()
+            if worker.done():
+                finished(worker)
 
     async def _lookup_event(self, event):
         if self._valid() and _browser_event(event, epoch=self.epoch):
@@ -1199,7 +1271,7 @@ class ManagedDownloadView:
             self._render_pending = False
             self.render()
         self._render_targets()
-        self.refresh_button.set_enabled(self.active and not self.refreshing)
+        self.refresh_button.set_enabled(self.active)
         self.direct_button.set_enabled(self.active and not self.looking_up)
         self.author_add_button.set_enabled(self.active and not self.author_loading)
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets) and not self.author_loading)
@@ -1214,6 +1286,7 @@ class ManagedDownloadView:
 
     def close(self):
         if not self.closed:
+            self.cancel_bookmark_refresh()
             self.closed = True
             if self.unfollowed_view is not None:self.unfollowed_view.close()
             if self.author_media_view is not None:

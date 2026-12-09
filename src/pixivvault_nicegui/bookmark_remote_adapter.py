@@ -191,21 +191,26 @@ def fetch_all_bookmarks(
         return BookmarkFetch(False, (), (RouteFailure("identity", "", "InvalidUserId"),))
     if type(max_items_per_route) is not int or max_items_per_route < 1:
         raise ValueError("max_items_per_route must be positive")
+    from .request_policy import request_checkpoint
     found: list[RemoteBookmark] = []
     failures: list[RouteFailure] = []
     for visibility in VISIBILITIES:
         for kind in KINDS:
+            request_checkpoint()
             try:
                 method = (client.get_bookmarked_works if kind == "illustration"
                           else client.get_bookmarked_novels)
                 iterable: Iterable[object] = method(my_user_id, rest_type=visibility)
                 for i, item in enumerate(iterable):
+                    if i % 64 == 0:
+                        request_checkpoint()
                     if i >= max_items_per_route:
                         raise OverflowError("bookmark result limit exceeded")
                     record = parse_bookmark(item, kind=kind, visibility=visibility)
                     if record is not None:
                         found.append(record)
             except Exception as exc:
+                request_checkpoint()
                 # Error classes, never exception strings: messages can contain
                 # account identifiers, response bodies, or cookies.
                 failures.append(RouteFailure(kind, visibility, type(exc).__name__))
