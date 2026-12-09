@@ -17,6 +17,9 @@ from ..bookmark_remote_adapter import RemoteBookmark
 from ..author_download import AuthorTarget, Difference, filter_authors, select_author
 from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, select_many_authors
 from ..managed_download_requests import ManagedAuthorIntent
+from ..job_service import JobCancelled
+from ..pixiv_read_client import ReadDeadlineExceeded, AuthenticationMissing
+from ..managed_network_stop_gate import ManagedNetworkStopped
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
 
@@ -26,7 +29,7 @@ _REFRESH_LABELS = {'lock': '開始待ち', 'identity': '認証確認', 'network'
                    'publish': '一覧反映', 'cache': '一覧保存'}
 
 
-class BookmarkRefreshInterrupted(RuntimeError):
+class BookmarkRefreshInterrupted(JobCancelled):
     pass
 
 
@@ -50,6 +53,7 @@ class ManagedDownloadView:
         self._refresh_cancel = None
         self._refresh_wakeup = None
         self._refresh_stage = 'lock'
+        self._refresh_stopping = False
         self.looking_up = False
         self.author_loading = False
         self.author_media_view = None
@@ -495,6 +499,10 @@ class ManagedDownloadView:
     def cancel_bookmark_refresh(self):
         if self._refresh_cancel is not None:
             self._refresh_cancel.set()
+            self._refresh_stopping = True
+            if not self.closed:
+                self.refresh_button.set_text('中断中…')
+                self.refresh_button.set_enabled(False)
         if self._refresh_wakeup is not None:
             self._refresh_wakeup.set()
 
@@ -502,6 +510,7 @@ class ManagedDownloadView:
         if not self._valid(epoch) or self.refreshing or self.busy or self.author_loading:
             return False
         self.refreshing = True
+        self._refresh_stopping = False
         self.refresh_button.set_text('更新を中断')
         self.refresh_button.set_enabled(self.active)
         issued_epoch = self.epoch
@@ -514,13 +523,18 @@ class ManagedDownloadView:
             if cancelled.is_set():
                 raise BookmarkRefreshInterrupted()
             if monotonic() >= deadline:
-                raise TimeoutError()
+                raise ReadDeadlineExceeded()
+        checkpoint.deadline = deadline
         def progress(stage):
+            self._refresh_stage = stage
             def apply():
-                if self._valid(issued_epoch) and self.refreshing and not cancelled.is_set():
-                    self._refresh_stage = stage
+                if self._valid() and self._refresh_cancel is cancelled and self.refreshing and not cancelled.is_set():
                     self.notice.set_text(f'ブックマーク更新中：{_REFRESH_LABELS.get(stage, "処理中")}')
-            loop.call_soon_threadsafe(apply)
+            try:
+                loop.call_soon_threadsafe(apply)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
         method = getattr(self.services, 'refresh_bookmark_cache_with_progress', None)
         call = (method(checkpoint=checkpoint, progress=progress) if callable(method)
                 else self.services.refresh_bookmark_cache())
@@ -532,23 +546,36 @@ class ManagedDownloadView:
             if self._refresh_cancel is cancelled:
                 self._refresh_cancel = self._refresh_wakeup = None
                 self.refreshing = False
+                self._refresh_stopping = False
                 if not self.closed:
                     self.refresh_button.set_text('ブックマーク更新')
-                    self.refresh_button.set_enabled(self.active)
+                    self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading)
         try:
             done, _ = await asyncio.wait((worker, waiter), timeout=BOOKMARK_REFRESH_TIMEOUT,
                                          return_when=asyncio.FIRST_COMPLETED)
             if worker not in done:
                 cancelled.set()
+                self._refresh_stopping = True
+                if not self.closed:
+                    self.refresh_button.set_text('中断中…')
+                    self.refresh_button.set_enabled(False)
+                if self._refresh_stage == 'lock':
+                    worker.cancel()
                 name = 'BookmarkRefreshInterrupted' if waiter in done else 'TimeoutError'
                 logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s', self._refresh_stage, name)
-                if self._valid(issued_epoch):
+                if not self.closed:
                     message = '中断を要求しました' if waiter in done else '時間上限に達したため中断を要求しました'
                     self.notice.set_text(f'{message}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{name}）。以前の一覧を保持しています')
                 worker.add_done_callback(finished)
                 return False
             await worker
-            if not self._valid(issued_epoch):
+            if not self._valid():
+                if not self.closed:
+                    if not self._load_cached():
+                        raise RuntimeError('cache unavailable')
+                    self._render_pending = True
+                    self.notice.set_text('ブックマークを更新しました')
+                    return True
                 return False
             if not self._load_cached():
                 raise RuntimeError("cache unavailable")
@@ -562,8 +589,12 @@ class ManagedDownloadView:
         except Exception as error:
             logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s',
                                                self._refresh_stage, type(error).__name__)
-            if self._valid(issued_epoch):
-                self.notice.set_text(f'更新に失敗しました（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{type(error).__name__}）。以前の一覧を保持しています')
+            if not self.closed:
+                reason = ('取得停止中です' if isinstance(error, ManagedNetworkStopped) else
+                          '認証を確認してください' if isinstance(error, AuthenticationMissing) else
+                          '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
+                          '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
+                self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}・{type(error).__name__}）。以前の一覧を保持しています')
             return False
         finally:
             waiter.cancel()
@@ -1271,7 +1302,7 @@ class ManagedDownloadView:
             self._render_pending = False
             self.render()
         self._render_targets()
-        self.refresh_button.set_enabled(self.active)
+        self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading and not self._refresh_stopping)
         self.direct_button.set_enabled(self.active and not self.looking_up)
         self.author_add_button.set_enabled(self.active and not self.author_loading)
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets) and not self.author_loading)

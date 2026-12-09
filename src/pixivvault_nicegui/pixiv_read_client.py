@@ -1223,7 +1223,7 @@ class LivePixivReadClient:
         identity, epoch = self._identity_snapshot()
         try:
             return self._probe_identity(identity, epoch, deadline=deadline)
-        except (JobCancelled, JobRequestPaused):
+        except (JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
             raise
         except ManagedNetworkStopped as error:
             # GET already handles an observed account 403. A gate refusal

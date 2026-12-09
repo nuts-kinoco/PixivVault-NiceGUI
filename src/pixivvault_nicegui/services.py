@@ -3789,12 +3789,15 @@ class ApplicationServices:
 
             def read_all():
                 from .request_policy import request_scope
+                from .pixiv_read_client import read_deadline_scope
+                from contextlib import nullcontext
                 def refresh_checkpoint():
                     if self.closing or self.live_client is not reader or getattr(reader, '_closed', False):
                         raise RuntimeError('bookmark reader changed')
                     if _checkpoint is not None:
                         _checkpoint()
-                with request_scope(checkpoint=refresh_checkpoint):
+                deadline = getattr(_checkpoint, 'deadline', None)
+                with request_scope(checkpoint=refresh_checkpoint), (read_deadline_scope(deadline) if deadline is not None else nullcontext()):
                     refresh_checkpoint()
                     return read_bookmarks()
 
