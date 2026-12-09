@@ -1,7 +1,7 @@
 # GPU 視覚嗜好学習 — 製品への落とし込み案（承認依頼）
 
 作成: 2026-11-22 未明（PV 監督 Claude）。状態: **設計のみ。実装・GPU 実行・モデル導入は未着手。本人の承認待ち。**
-入力: 壁打ち `PV_ANALYSIS.md`、`PV_GPU_STYLE_PREFERENCE_WALL_DISCUSSION_20261121.md`（本人の確定事項は §25）、独立監査 3 本（Neon＝技術、Argon＝製品親和性、Sol＝実装計画。原文は `S:\Projects\PV-DEV-20261117\tmp\rv_gpu_neon.md`、`rv_gpu_argon.md`、`C:\Users\nat\.codex\hybrid-dev\runs\20261121T151745Z-f9bdba2e\result.md`）。監査はコードを読んで確かめたもので、実 GPU・実データでの効果は誰も測っていない。
+入力: 壁打ち `PV_ANALYSIS.md`、`PV_GPU_STYLE_PREFERENCE_WALL_DISCUSSION_20261121.md`（本人の確定事項は §25）、独立監査 3 本（Neon＝技術、Argon＝製品親和性、Sol＝実装計画。原文は `S:\Projects\PV-DEV-20261117\tmp\rv_gpu_neon.md`、`rv_gpu_argon.md`、`C:\Users\<USER>\.codex\hybrid-dev\runs\20261121T151745Z-f9bdba2e\result.md`）。監査はコードを読んで確かめたもので、実 GPU・実データでの効果は誰も測っていない。
 
 ## 1. 結論
 

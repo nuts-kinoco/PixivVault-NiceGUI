@@ -65,13 +65,13 @@ E   pixivvault_nicegui.managed_network_stop_transport.StaleCredentialReader: rea
 _______________ test_cancel_during_cookie_save_finishes_commit ________________
 tests\test_h2_401_recovery.py:534: in test_cancel_during_cookie_save_finishes_commit
     asyncio.run(cancel())
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
     return runner.run(main)
            ^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
 tests\test_h2_401_recovery.py:532: in cancel

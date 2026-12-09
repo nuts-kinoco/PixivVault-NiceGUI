@@ -40,12 +40,12 @@ _____________ test_shared_default_serializes_ort_run_and_tag_load _____________
 tests\test_gpuarb_inference.py:165: in test_shared_default_serializes_ort_run_and_tag_load
     assert len(inference.result(5)['style']) == 4096
                ^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\concurrent\futures\_base.py:456: in result
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\concurrent\futures\_base.py:456: in result
     return self.__get_result()
            ^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\concurrent\futures\_base.py:401: in __get_result
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\concurrent\futures\_base.py:401: in __get_result
     raise self._exception
-C:\Users\nat\miniconda3\envs\stenv\Lib\concurrent\futures\thread.py:59: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\concurrent\futures\thread.py:59: in run
     result = self.fn(*self.args, **self.kwargs)
              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 src\pixivvault_nicegui\egara_inference.py:246: in infer

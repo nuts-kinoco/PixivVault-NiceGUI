@@ -72,13 +72,13 @@ _ test_prefetch_passes_existing_result_without_extra_dispatch_or_lru_touches __
 
 tests\test_visual_preference_shadow.py:181: 
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
     return runner.run(main)
            ^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _

@@ -55,7 +55,7 @@ tests\test_smalldec_failed_retry_20261122.py:87: in test_exclusion_explains_non_
 src\pixivvault_nicegui\ui\failed_records_view.py:376: in _retry_exclusion_reason
     if re.fullmatch(r'[1-9][0-9]{0,19}', item.work_id) is None:
        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\re\__init__.py:172: in fullmatch
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\re\__init__.py:172: in fullmatch
     return _compile(pattern, flags).fullmatch(string)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 E   TypeError: expected string or bytes-like object, got 'NoneType'
@@ -66,7 +66,7 @@ tests\test_smalldec_failed_retry_20261122.py:87: in test_exclusion_explains_non_
 src\pixivvault_nicegui\ui\failed_records_view.py:378: in _retry_exclusion_reason
     if re.fullmatch(r'[1-9][0-9]{0,19}', item.user_id) is None:
        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\re\__init__.py:172: in fullmatch
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\re\__init__.py:172: in fullmatch
     return _compile(pattern, flags).fullmatch(string)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 E   TypeError: expected string or bytes-like object, got 'int'

@@ -3,13 +3,13 @@ FF.                                                                      [100%]
 _ test_native_profile_save_schedules_auth_only_when_allowed[protected-open-gates] _
 tests\test_stage5_r1_native_auth_stop_boundary.py:172: in test_native_profile_save_schedules_auth_only_when_allowed
     asyncio.run(save())
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
     return runner.run(main)
            ^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
 tests\test_stage5_r1_native_auth_stop_boundary.py:166: in save
@@ -20,13 +20,13 @@ E    +  and   0 = int(False)
 _ test_native_profile_save_schedules_auth_only_when_allowed[protected-local-401] _
 tests\test_stage5_r1_native_auth_stop_boundary.py:172: in test_native_profile_save_schedules_auth_only_when_allowed
     asyncio.run(save())
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
     return runner.run(main)
            ^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
 tests\test_stage5_r1_native_auth_stop_boundary.py:167: in save

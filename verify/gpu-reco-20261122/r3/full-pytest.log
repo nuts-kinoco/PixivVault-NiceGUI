@@ -76,20 +76,20 @@ src\pixivvault_nicegui\services.py:1333: in apply_preferences
     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 E   AttributeError: 'FakeServices' object has no attribute 'sync_visual_preference'
 _____ test_recommendation_viewer_change_is_applied_after_inflight_refresh _____
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\tasks.py:507: in wait_for
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\tasks.py:507: in wait_for
     return await fut
            ^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\locks.py:213: in wait
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\locks.py:213: in wait
     await fut
 E   asyncio.exceptions.CancelledError
 
 The above exception was the direct cause of the following exception:
 tests\test_d6_cardgrid_r4.py:115: in test_recommendation_viewer_change_is_applied_after_inflight_refresh
     await asyncio.wait_for(done.wait(), 2)
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\tasks.py:506: in wait_for
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\tasks.py:506: in wait_for
     async with timeouts.timeout(timeout):
                ^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\timeouts.py:116: in __aexit__
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\timeouts.py:116: in __aexit__
     raise TimeoutError from exc_val
 E   TimeoutError
 __ test_recommendation_lazy_media_and_dismissals_with_actual_work7_settings ___
@@ -122,10 +122,10 @@ tests/test_recommendation_visual_browser.py::test_recommendation_lazy_media_and_
   S:\Projects\PixivVault-NiceGUI\.venv\Lib\site-packages\_pytest\threadexception.py:58: PytestUnhandledThreadExceptionWarning: Exception in thread Thread-1237 (<lambda>)
   
   Traceback (most recent call last):
-    File "C:\Users\nat\miniconda3\envs\stenv\Lib\threading.py", line 1044, in _bootstrap_inner
+    File "C:\Users\<USER>\miniconda3\envs\stenv\Lib\threading.py", line 1044, in _bootstrap_inner
       self.run()
       ~~~~~~~~^^
-    File "C:\Users\nat\miniconda3\envs\stenv\Lib\threading.py", line 995, in run
+    File "C:\Users\<USER>\miniconda3\envs\stenv\Lib\threading.py", line 995, in run
       self._target(*self._args, **self._kwargs)
       ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
     File "S:\Work\PV\gpu-reco-20261122\tests\test_recommendation_visual_browser.py", line 77, in <lambda>
@@ -145,7 +145,7 @@ tests/test_recommendation_visual_browser.py::test_recommendation_lazy_media_and_
     warnings.warn(pytest.PytestUnhandledThreadExceptionWarning(msg))
 
 tests/test_required_legacy_duplicates.py::test_unsafe_or_duplicate_zip_members_do_not_publish[same.png]
-  C:\Users\nat\miniconda3\envs\stenv\Lib\zipfile\__init__.py:1655: UserWarning: Duplicate name: 'same.png'
+  C:\Users\<USER>\miniconda3\envs\stenv\Lib\zipfile\__init__.py:1655: UserWarning: Duplicate name: 'same.png'
     return self._open_to_write(zinfo, force_zip64=force_zip64)
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html

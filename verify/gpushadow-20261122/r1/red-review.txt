@@ -39,13 +39,13 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001CE78E7F410>
 
 tests\test_visual_preference_shadow.py:151: 
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:195: in run
     return runner.run(main)
            ^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\runners.py:118: in run
     return self._loop.run_until_complete(task)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\asyncio\base_events.py:725: in run_until_complete
     return future.result()
            ^^^^^^^^^^^^^^^
 _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _

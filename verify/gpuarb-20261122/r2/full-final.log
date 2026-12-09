@@ -98,7 +98,7 @@ E       ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 E     File "S:\Work\PV\gpu-arb-20261122\src\pixivvault_nicegui\managed_generations.py", line 186, in _replace_retrying
 E       native_io_path(source).replace(native_io_path(target))
 E       ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
-E     File "C:\Users\nat\miniconda3\envs\stenv\Lib\pathlib\_local.py", line 780, in replace
+E     File "C:\Users\<USER>\miniconda3\envs\stenv\Lib\pathlib\_local.py", line 780, in replace
 E       os.replace(self, target)
 E       ~~~~~~~~~~^^^^^^^^^^^^^^
 E   PermissionError: [WinError 5] アクセスが拒否されました。: '\\\\?\\S:\\Work\\_tmp\\PV\\gpu-arb-20261122-r2\\pytest-r2-full-final-extra-long-isolation\\test_separate_reader_during_co1\\root\\generation-incomplete\\head-fbd8c5cc313546ccba5e169abd90b571.tmp' -> '\\\\?\\S:\\Work\\_tmp\\PV\\gpu-arb-20261122-r2\\pytest-r2-full-final-extra-long-isolation\\test_separate_reader_during_co1\\root\\active-generations.head'
@@ -112,7 +112,7 @@ tests/test_l14_bookmark_count.py: 12 warnings
     value.endswith((' ', '.')) or PureWindowsPath(value).is_reserved()):
 
 tests/test_required_legacy_duplicates.py::test_unsafe_or_duplicate_zip_members_do_not_publish[same.png]
-  C:\Users\nat\miniconda3\envs\stenv\Lib\zipfile\__init__.py:1655: UserWarning: Duplicate name: 'same.png'
+  C:\Users\<USER>\miniconda3\envs\stenv\Lib\zipfile\__init__.py:1655: UserWarning: Duplicate name: 'same.png'
     return self._open_to_write(zinfo, force_zip64=force_zip64)
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html

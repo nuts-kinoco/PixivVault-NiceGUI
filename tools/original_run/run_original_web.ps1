@@ -11,6 +11,6 @@ $env:PIXIVVAULT_DB_PATH = "$copy\data\pv_iso.db"   # 空 DB（本番判定は M:
 $env:PV_WEB_PORT = "$WebPort"; $env:PV_LOCK_PORT = "$($WebPort+1)"; $env:PV_SERVER_PORT = "$($WebPort+2)"
 $env:PV_NO_TRAY = '1'; $env:PV_NO_BROWSER_COOKIES = '1'   # トレイ無し / ブラウザ Cookie 自動抽出を無効化
 # cwd = original_copy なので cookies.txt・Images・cache・各ログはすべてコピー側（cookies.txt は作らない＝未認証）
-$p = Start-Process 'C:\Users\nat\miniconda3\envs\stenv\python.exe' -ArgumentList '-B','main.py' -WorkingDirectory $copy `
+$p = Start-Process $(if ($env:PV_ORIGINAL_PYTHON) { $env:PV_ORIGINAL_PYTHON } else { 'python' }) -ArgumentList '-B','main.py' -WorkingDirectory $copy `
   -RedirectStandardOutput "$tmp\out.log" -RedirectStandardError "$tmp\err.log" -PassThru -WindowStyle Hidden
 $p.Id | Set-Content "$tmp\pid.txt"; "PID $($p.Id)  http://127.0.0.1:$WebPort/"

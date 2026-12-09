@@ -24,7 +24,7 @@ if not ROOT.is_relative_to(WORKTREE):
     raise ValueError('the source snapshot must belong to this worktree')
 sys.path.insert(0, str(ROOT))
 ORIGINAL = Path('S:/Projects/PixivVault')
-ORIGINAL_PYTHON = Path('C:/Users/nat/miniconda3/envs/stenv/python.exe')
+ORIGINAL_PYTHON = Path(os.environ.get('PV_ORIGINAL_PYTHON', 'python'))
 ORIGINAL_PORT, NICE_PORT = 22730, 22740
 WORKS, AUTHORS, LEARNING = 2000, 200, 60
 EXTRA_PAGES = int(os.environ.get('PV_D6_EXTRA_PAGES', '24'))

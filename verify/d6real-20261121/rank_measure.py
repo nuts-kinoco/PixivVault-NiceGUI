@@ -18,7 +18,7 @@ from ranking_server import ORIGINAL_IMAGE, PORTS, nice_scope
 from timing import StopRun, summarize_pairs
 
 HERE = Path(__file__).resolve().parent
-PYTHON = {"original": Path("C:/Users/nat/miniconda3/envs/stenv/python.exe"),
+PYTHON = {"original": Path(os.environ.get('PV_ORIGINAL_PYTHON', 'python')),
           "nice": Path(sys.executable)}
 
 ORIGINAL_STATUS = r"""() => {

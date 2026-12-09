@@ -24,7 +24,7 @@ src\pixivvault_nicegui\local_tagger.py:478: in predict
 src\pixivvault_nicegui\local_tagger.py:500: in predict_with_fingerprint
     with tagger._gpu_arbiter.stop_scope():
          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-C:\Users\nat\miniconda3\envs\stenv\Lib\contextlib.py:148: in __exit__
+C:\Users\<USER>\miniconda3\envs\stenv\Lib\contextlib.py:148: in __exit__
     next(self.gen)
 src\pixivvault_nicegui\gpu_arbiter.py:77: in stop_scope
     raise GpuInferenceStopped('GPU inference stopped')
