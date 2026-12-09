@@ -16,6 +16,10 @@ class SummaryFetchFailed(ValueError):
     """Public failure without source bytes, account details, URLs or HTTP body."""
 
 
+class SummaryNotFound(SummaryFetchFailed):
+    """The selected illustration detail returned HTTP 404."""
+
+
 def fetch_summary(reader, work_id: str, author_id: str) -> str:
     """Return verified HTML source text; a truly empty description is ``''``.
 
@@ -50,4 +54,6 @@ def fetch_summary(reader, work_id: str, author_id: str) -> str:
             status = None
         logging.getLogger(__name__).warning('summary failure stage=%s type=%s status=%s',
                                            stage, type(error).__name__, status)
+        if stage == 'read' and isinstance(error, HTTPStatusRejected) and status == 404:
+            raise SummaryNotFound('description unavailable') from None
         raise SummaryFetchFailed('description unavailable') from None

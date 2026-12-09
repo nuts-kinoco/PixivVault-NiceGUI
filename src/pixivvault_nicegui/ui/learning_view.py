@@ -15,7 +15,7 @@ from ..learning_review import ReviewFilter, PAGE_SIZE, requeue_outcome, review_t
 from ..learning_trend_layout import PreferenceCapacity, displayed_rows, layout_mode
 from ..discovery_refill import DiscoveryRefill
 from ..discovery_description import layout as summary_layout, is_blank as summary_is_blank, MAX_DESCRIPTION
-from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed
+from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed, SummaryNotFound
 
 from nicegui import background_tasks, ui
 
@@ -111,6 +111,7 @@ class LearningView:
         self._summary_fetched = {}
         self._summary_pending = set()
         self._summary_failed = set()
+        self._summary_not_found = set()
         self._summary_retrying = False
         self._summary_epoch = 0
         self._managed_owner = uuid4().hex
@@ -562,6 +563,9 @@ class LearningView:
             return 'none'
         if self._summary_retrying:
             return 'retrying'
+        item = self.state.current_artwork
+        if item is not None and (item.work_id, item.author_id) in self._summary_not_found:
+            return 'not_found'
         if work_id in self._summary_failed:
             return 'failed'
         if not known:
@@ -612,7 +616,7 @@ class LearningView:
         opened = self._summary_open and state == 'ready'
         labels = {'ready': '概要 ▾' if opened else '概要 ▸',
                   'none': '概要 ▸', 'unavailable': '概要を取得' if live else '概要 未取得',
-                  'failed': '概要 取り直す', 'retrying': '概要 取得中'}
+                  'failed': '概要 取り直す', 'retrying': '概要 取得中', 'not_found': '概要 取得不可'}
         self.summary_button.set_text(labels[state])
         item = self.state.current_artwork
         self.summary_button.props(
@@ -628,10 +632,12 @@ class LearningView:
                     'none':'この作品には説明がありません',
                     'unavailable':'選択した作品の概要本文を明示的に取得します' if live else '概要本文はまだ取得されていません',
                     'failed':'説明文を確認できませんでした。押すと明示的に取り直します',
-                    'retrying':'概要本文を再確認しています'}
+                    'retrying':'概要本文を再確認しています',
+                    'not_found':'この作品は取得できません（削除または非公開の可能性）'}
         self.summary_button.props(f"aria-label={tooltips[state]}")
         self._set_summary_status(
             '説明文の表示に失敗しました。再試行できます。' if state == 'failed'
+            else 'この作品は取得できません（削除または非公開の可能性）。' if state == 'not_found'
             else '選択した作品の概要を取得しています。' if state == 'retrying'
             else 'この作品には説明がありません。' if state == 'none' and item is not None
             else '')
@@ -687,6 +693,12 @@ class LearningView:
             if summary_is_blank(raw):
                 return True
             return self.toggle_summary()
+        except SummaryNotFound:
+            if self._summary_click_current(payload):
+                self._summary_not_found.add(key)
+                self._summary_retrying = False
+                self._summary_buttons()
+            return False
         except SummaryFetchFailed:
             if self._summary_click_current(payload):
                 self._summary_retrying = False
