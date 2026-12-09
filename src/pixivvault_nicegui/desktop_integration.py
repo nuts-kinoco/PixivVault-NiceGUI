@@ -11,7 +11,7 @@ import json
 import os
 import re
 import sys
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Thread
 from .fs_paths import native_io_path, logical_path
 
 
@@ -483,6 +483,7 @@ class TrayController:
         self._state_lock=RLock()
         self._close_lock=Lock()
         self.on_failure=None
+        self._hidden=False
 
     def start(self):
         with self._state_lock:
@@ -498,8 +499,15 @@ class TrayController:
             if self.icon is not icon:
                 return
             self.icon = None
+            restore = self._hidden and not self.closed
+            self._hidden = False
             if self.on_failure is not None:
                 self.on_failure()
+        if restore:
+            try:
+                self.show()
+            except Exception as error:
+                _tray_failure('restore', error)
         try:
             icon.stop()
         except Exception as error:
@@ -509,15 +517,19 @@ class TrayController:
         with self._state_lock:
             enabled=(not self.closed and self.icon is not None
                 and self.preferences.get_setting('minimize_to_tray','1')=='1')
-        if enabled:
-            self.hide()
-            return True
+            if enabled:
+                self.hide()
+                self._hidden = True
+                return True
         return False
 
     def restore(self):
         with self._state_lock:
             enabled=not self.closed
-        if enabled: self.show()
+        if enabled:
+            result = self.show()
+            if result is not False:
+                with self._state_lock:self._hidden = False
 
     def close_requested(self, *, confirmed=False):
         with self._state_lock:
@@ -577,6 +589,9 @@ class _TraySafeLog:
         print('tray warning', file=sys.stderr, flush=True)
 
 
+TRAY_START_TIMEOUT = 3.0
+
+
 class PystrayFactory:
     """Optional runtime dependency; import failure is surfaced, never installed."""
     def __call__(self,on_show,on_exit):
@@ -588,9 +603,30 @@ class PystrayFactory:
         image=Image.new('RGB',(64,64),(52,152,219))
         ImageDraw.Draw(image).rectangle((16,16,48,48),fill=(41,128,185))
         ready = Event()
+        startup_lock = Lock()
         class DiagnosticIcon(pystray.Icon):
             _failure_handler = None
             _startup_failed = False
+            _requested_stop = False
+
+            def _start_setup(self, setup):
+                if sys.platform != 'win32':
+                    return super()._start_setup(setup)
+                def run_setup():
+                    self._Icon__queue.get()
+                    if setup is not None:
+                        setup(self)
+                self._setup_thread = Thread(target=run_setup, daemon=True)
+                self._setup_thread.start()
+
+            def _run_detached(self):
+                if sys.platform != 'win32':
+                    return super()._run_detached()
+                Thread(target=self._run, daemon=True).start()
+
+            def stop(self):
+                self._requested_stop = True
+                return super().stop()
 
             def _message(self, code, flags, **kwargs):
                 if sys.platform != 'win32':
@@ -627,17 +663,24 @@ class PystrayFactory:
                         pending = getattr(self, '_Icon__queue', None)
                         if pending is not None:
                             pending.put(None)
+                finally:
+                    if not self._requested_stop and not self._startup_failed:
+                        self.report_failure()
 
         def setup(icon):
-            if not getattr(icon, '_running', False):
-                return
-            try:
-                icon.visible = True
-            except Exception as error:
-                _tray_failure('setup', error)
-                icon.report_failure()
-                return
-            ready.set()
+            with startup_lock:
+                if icon._startup_failed:
+                    icon.stop()
+                    return
+                if not getattr(icon, '_running', False):
+                    return
+                try:
+                    icon.visible = True
+                except Exception as error:
+                    _tray_failure('setup', error)
+                    icon.report_failure()
+                    return
+                ready.set()
 
         icon=DiagnosticIcon('PixivVault',image,'PixivVault',pystray.Menu(
             pystray.MenuItem('PixivVaultを開く',lambda *_:on_show(),default=True),
@@ -646,7 +689,12 @@ class PystrayFactory:
         if hasattr(icon, '_log'):
             icon._log = _TraySafeLog(icon)
         icon.run_detached(setup=setup)
-        if not ready.wait(3) or icon._startup_failed:
+        ready.wait(TRAY_START_TIMEOUT)
+        with startup_lock:
+            failed = not ready.is_set() or icon._startup_failed
+            if failed:
+                icon._startup_failed = True
+        if failed:
             try:
                 icon.stop()
             except Exception as error:
