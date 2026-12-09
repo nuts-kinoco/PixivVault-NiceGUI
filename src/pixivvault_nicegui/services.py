@@ -28,6 +28,15 @@ _LOG = logging.getLogger(__name__)
 _SCHEDULER_CONFIRMATION_DRAIN_SECONDS = 5.0
 
 
+@contextmanager
+def _managed_admission_stage(stage):
+    try:
+        yield
+    except Exception as error:
+        _LOG.warning('managed admission failure stage=%s type=%s', stage, type(error).__name__)
+        raise
+
+
 def _scheduler_output_owner(ledger, services, account_id):
     """A missing display authority must never interrupt receipt reconciliation."""
     if not getattr(ledger, '_account_guard', False):
@@ -2883,10 +2892,20 @@ class ApplicationServices:
         selection = record.record if hasattr(record, 'record') else record
         if self.managed_downloads is None or not isinstance(getattr(selection, 'work_id', None), str):
             raise ValueError('invalid managed selection')
-        with self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
-            self._assert_media_capacity(self.static_jobs, operation_id, 'pixiv-illust', selection.work_id)
-            return self._enqueue_managed_download_locked(
-                record, operation_id, owner=owner, return_created=return_created)
+        stage = 'work_lock'
+        try:
+            with self._media_admission_lock, self.managed_downloads.work_lock(selection.work_id):
+                stage = 'capacity'
+                self._assert_media_capacity(self.static_jobs, operation_id, 'pixiv-illust', selection.work_id)
+                stage = None
+                result = self._enqueue_managed_download_locked(
+                    record, operation_id, owner=owner, return_created=return_created)
+                stage = 'work_lock'
+                return result
+        except Exception as error:
+            if stage is not None:
+                _LOG.warning('managed admission failure stage=%s type=%s', stage, type(error).__name__)
+            raise
 
     def _enqueue_managed_download_locked(self, record, operation_id, *, owner=None, return_created=False):
         """Accept one frozen selection off-loop, then let the app own its job.
@@ -2906,22 +2925,33 @@ class ApplicationServices:
             if self.legacy_author_bridge is not None:
                 # A source DB replacement between preview and acceptance must
                 # never authorize a job under a stale tombstone/ZIP verdict.
-                self.legacy_author_bridge.assert_source_unchanged()
+                with _managed_admission_stage('source'):
+                    self.legacy_author_bridge.assert_source_unchanged()
             with self._managed_target_lock:
-                if selection not in self.download_candidates(owner=owner):
-                    raise ValueError("download selection changed; refresh the candidates")
+                with _managed_admission_stage('candidate'):
+                    if selection not in self.download_candidates(owner=owner):
+                        raise ValueError("download selection changed; refresh the candidates")
                 existing = next((job for job in self.static_jobs.snapshot()
                                  if job.kind == "pixiv-illust" and job.target_id == selection.work_id
                                  and job.state in UNFINISHED), None)
                 previous = self._managed_job_records.get(existing.job_id) if existing is not None else None
-                if (existing is not None and previous is not None and
-                        not self._managed_requests.equivalent(previous, record)):
-                    raise ValueError("an earlier selection is still being processed")
+                with _managed_admission_stage('conflict'):
+                    if (existing is not None and previous is not None and
+                            not self._managed_requests.equivalent(previous, record)):
+                        raise ValueError("an earlier selection is still being processed")
             # A durable intent alone is not an accepted job. Only the committed
             # operations ledger above authorizes recovery of this exact input.
-            self._managed_requests.store(operation_id, record)
-            accepted = self.static_jobs.enqueue("pixiv-illust", selection.work_id,
-                                         title=selection.title, operation_id=operation_id)
+            stage = 'store_intent'
+            try:
+                self._managed_requests.store(operation_id, record)
+                stage = 'enqueue'
+                accepted = self.static_jobs.enqueue("pixiv-illust", selection.work_id,
+                                             title=selection.title, operation_id=operation_id)
+            except Exception as error:
+                import logging
+                logging.getLogger(__name__).warning('managed admission failure stage=%s type=%s',
+                                                   stage, type(error).__name__)
+                raise
             self._managed_job_records.setdefault(accepted.job_id, record)
             live_ids = {job.job_id for job in self.static_jobs.snapshot()}
             self._managed_job_records = {key: value for key, value in self._managed_job_records.items()
