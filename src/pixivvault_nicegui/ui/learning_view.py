@@ -633,6 +633,7 @@ class LearningView:
         self._set_summary_status(
             '説明文の表示に失敗しました。再試行できます。' if state == 'failed'
             else '選択した作品の概要を取得しています。' if state == 'retrying'
+            else 'この作品には説明がありません。' if state == 'none' and item is not None
             else '')
 
     def _set_summary_status(self, text: str) -> None:

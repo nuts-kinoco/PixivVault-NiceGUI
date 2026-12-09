@@ -5,7 +5,11 @@ verified GET method is called, with both selected work/author IDs supplied.
 """
 from __future__ import annotations
 
+import logging
+
 from .discovery_description import MAX_DESCRIPTION, layout
+from .pixiv_read_client import HTTPStatusRejected
+from .managed_network_stop_gate import ManagedNetworkStopped
 
 
 class SummaryFetchFailed(ValueError):
@@ -26,8 +30,10 @@ def fetch_summary(reader, work_id: str, author_id: str) -> str:
     method = getattr(reader, 'get_artwork_metadata_raw', None)
     if not callable(method):
         raise SummaryFetchFailed('description reader unavailable')
+    stage = 'read'
     try:
         raw = method(work_id, author_id)
+        stage = 'validate'
         if (type(raw) is not dict or str(raw.get('id')) != work_id
                 or str(raw.get('userId')) != author_id or 'description' not in raw):
             raise SummaryFetchFailed('description identity or field unavailable')
@@ -38,5 +44,10 @@ def fetch_summary(reader, work_id: str, author_id: str) -> str:
         # the untrusted HTML nor arbitrary reader exceptions enter UI/logs.
         layout(description, 24.0, 12)
         return description
-    except Exception:
+    except Exception as error:
+        status = error.status_code if isinstance(error, (HTTPStatusRejected, ManagedNetworkStopped)) else None
+        if type(status) is not int or not 100 <= status <= 599:
+            status = None
+        logging.getLogger(__name__).warning('summary failure stage=%s type=%s status=%s',
+                                           stage, type(error).__name__, status)
         raise SummaryFetchFailed('description unavailable') from None
