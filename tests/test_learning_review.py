@@ -51,6 +51,7 @@ async def test_review_undo_redo_is_atomic_idempotent_and_updates_preferences(ser
     await service._wait(service.submit_review_restore(review.session_id,'undo','redo'))
     after=await service.review_snapshot(review.session_id)
     assert after['rows'][0]['verdict']=='like' and after['rows'][0]['revision']>r['revision']
+    assert after['rows'][0]['judged_at']==r['judged_at']
     assert after['tags']==before['tags'] and after['authors']==before['authors']
     with pytest.raises(LearningConflict):await service.revert(main.session_id,Judgment('demo-0001','like','judge'),'old-stack-undo')
 
@@ -165,6 +166,93 @@ async def test_review_ui_requeues_and_refuses_stale_closed_actions(tmp_path,monk
         view._close_review()
         with client:await view._review_change(row)
         assert len((await services.learning.review_snapshot(session.session_id))['rows'])==1
+    finally:
+        view.close();await asyncio.gather(*tasks,return_exceptions=True)
+        await asyncio.to_thread(services.close);client.delete()
+
+
+async def test_review_restore_preserves_original_judged_at_order_and_persistence(tmp_path):
+    arts=generate_demo_artworks(2)
+    older_ts='2026-12-09T20:21:50.324333'
+    newer_ts='2026-12-10T01:02:03.456789'
+    s=LearningService(tmp_path/'learning',arts)
+    try:
+        session=await s.open_session()
+        await s.record(session.session_id,Judgment('demo-0001','skip','j1'))
+        await s.record(session.session_id,Judgment('demo-0002','like','j2'))
+        def set_timestamps():
+            with s._db._transaction():
+                s._db.conn.execute(
+                    'UPDATE discovery_swipe_history SET judged_at=? WHERE work_id=?',
+                    (older_ts,'demo-0001'),
+                )
+                s._db.conn.execute(
+                    'UPDATE discovery_swipe_history SET judged_at=? WHERE work_id=?',
+                    (newer_ts,'demo-0002'),
+                )
+                s._db._recompute_consecutive_skips(arts[0].author_id)
+                s._db._recompute_consecutive_skips(arts[1].author_id)
+        await s._wait(s._submit(set_timestamps))
+        before=await s.review_snapshot(session.session_id)
+        assert [r['work_id'] for r in before['rows']]==['demo-0002','demo-0001']
+        target=next(r for r in before['rows'] if r['work_id']=='demo-0001')
+        assert target['judged_at']==older_ts
+        await s._wait(s.submit_review_undo(session.session_id,'demo-0001',target['revision'],'undo-old'))
+        await s._wait(s.submit_review_restore(session.session_id,'undo-old','restore-old'))
+        after=await s.review_snapshot(session.session_id)
+        assert [r['work_id'] for r in after['rows']]==['demo-0002','demo-0001']
+        restored=next(r for r in after['rows'] if r['work_id']=='demo-0001')
+        assert restored['judged_at']==older_ts
+        for col in ('work_id','verdict','judged_at','source','reason','tags','author_id','opened','bookmarked','thumbnail_url'):
+            assert restored[col]==target[col]
+        assert after['tags']==before['tags']
+        assert after['authors']==before['authors']
+    finally:
+        await asyncio.to_thread(s.close)
+    reopened=LearningService(tmp_path/'learning',arts)
+    try:
+        session=await reopened.open_session()
+        rows=await history(reopened,session.session_id)
+        assert [(r['work_id'],r['judged_at']) for r in rows]==[('demo-0002',newer_ts),('demo-0001',older_ts)]
+    finally:
+        await asyncio.to_thread(reopened.close)
+
+
+async def test_review_ui_restore_preserves_original_judged_at(tmp_path,monkeypatch):
+    from nicegui import Client,ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.learning_view import LearningView
+    tasks=[]
+    def start(awaitable,**_):
+        task=asyncio.create_task(awaitable);tasks.append(task);return task
+    monkeypatch.setattr('pixivvault_nicegui.ui.learning_view.background_tasks.create',start)
+    original_ts='2026-12-09T20:21:50.324333'
+    services=ApplicationServices(count=2,learning_sandbox=tmp_path/'ui-review-ts')
+    session=await services.learning.open_session()
+    await services.learning.record(session.session_id,Judgment('demo-0001','like','record'))
+    def backdate():
+        with services.learning._db._transaction():
+            services.learning._db.conn.execute(
+                'UPDATE discovery_swipe_history SET judged_at=? WHERE work_id=?',
+                (original_ts,'demo-0001'),
+            )
+    await services.learning._wait(services.learning._submit(backdate))
+    client=Client(ui.page('/_review_ts_test'))
+    with client,ui.card():view=LearningView(services)
+    try:
+        view.set_active(True)
+        await tasks[0]
+        with client:await view.open_review()
+        row=view._review_rows[0]
+        assert row['judged_at']==original_ts
+        with client:await view._review_change(row)
+        await asyncio.gather(*tasks)
+        operation=view._review_undone['demo-0001'][1]
+        with client:await view._review_change(row,operation)
+        await asyncio.gather(*tasks)
+        assert view._review_rows[0]['judged_at']==original_ts
+        persisted=(await services.learning.review_snapshot(session.session_id))['rows'][0]
+        assert persisted['judged_at']==original_ts
     finally:
         view.close();await asyncio.gather(*tasks,return_exceptions=True)
         await asyncio.to_thread(services.close);client.delete()

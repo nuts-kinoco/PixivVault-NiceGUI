@@ -250,7 +250,6 @@ class LearningRepository:
                                    bool(saved['opened']), bool(saved['bookmarked']), sign=1,
                                    display_tags=saved.get('_review_display_tags'),display_name=saved.get('_review_author_name'))
             columns = ('work_id','verdict','judged_at','source','reason','tags','author_id','opened','bookmarked','thumbnail_url')
-            restored = dict(saved, judged_at=datetime.now().isoformat())
             self.db.conn.execute('INSERT INTO discovery_swipe_history ('+','.join(columns)+') VALUES ('+
-                                 ','.join('?' for _ in columns)+')', tuple(restored.get(key) for key in columns))
+                                 ','.join('?' for _ in columns)+')', tuple(saved.get(key) for key in columns))
             self.db._recompute_consecutive_skips(saved['author_id'])
