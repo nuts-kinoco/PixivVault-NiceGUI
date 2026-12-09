@@ -1,6 +1,8 @@
 """Per-client explicit settings form; unsupported consumers remain unavailable."""
 import asyncio
 from contextlib import contextmanager
+from importlib.util import find_spec
+from importlib import import_module
 from nicegui import background_tasks, ui
 from .deferred_slot import DeferredSlot
 from .management_dialog import managed_dialog
@@ -10,6 +12,7 @@ from .action_controls import (
 from .. import __version__
 from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError, download_interval_choices
 from ..legacy_metadata_export import LegacyMetadataExportError
+from ..notifications import windows_notifications_available
 
 
 EXTENSION_STATUS_LABELS = {
@@ -41,6 +44,27 @@ UNAVAILABLE_REASONS = {
     'meta_backfill_enabled': 'この起動ではPixivの取得元または専用保存先が接続されていないため、自動後埋めは動きません。',
     'embed_auto_on_download': '解析モデルが未選択、または画像の参照元がないため、自動の推論は動きません。モデルは上の「画像解析・GPU」で選びます。',
 }
+
+
+def tray_unavailable_reason():
+    try:
+        missing = find_spec('pystray') is None
+    except (ImportError, ValueError):
+        missing = False
+    if missing:
+        return 'Windowsトレイの実行依存（pystray）がこの環境にはありません。'
+    try:
+        for name in ('pystray', 'PIL.Image', 'PIL.ImageDraw'):
+            import_module(name)
+    except Exception:
+        return 'Windowsトレイの実行依存（pystray または Pillow）を読み込めません。'
+    return UNAVAILABLE_REASONS['minimize_to_tray']
+
+
+def notification_unavailable_reason():
+    if windows_notifications_available():
+        return 'この起動では Windows 通知が接続されていません。'
+    return UNAVAILABLE_REASONS['enable_notifications']
 # 元 gui.py の _settings_item_desc 相当（項目の下に出す説明）。
 DESCRIPTIONS = {
     'display_image_concurrency': (
@@ -176,6 +200,10 @@ class PreferencesView:
         if pixiv_actions_mode != 'preferences':
             self.enabled_keys=self.enabled_keys-{'pixiv_actions_enabled'}
         self.reasons=dict(UNAVAILABLE_REASONS)
+        if 'minimize_to_tray' not in self.enabled_keys:
+            self.reasons['minimize_to_tray'] = tray_unavailable_reason()
+        if 'enable_notifications' not in self.enabled_keys:
+            self.reasons['enable_notifications'] = notification_unavailable_reason()
         self.reasons.update(unavailable_reasons or {})
         if pixiv_actions_mode == 'readonly':
             self.reasons['pixiv_actions_enabled']='この起動はGET専用です。この項目は通常起動の設定から変更できます。'
