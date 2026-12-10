@@ -184,6 +184,9 @@ def compose_library(
             if current is None:
                 raise ValueError("managed source selection unavailable")
             item = _merge_work(prior, current)
+            legacy_name = legacy_snapshot.author_names.get(item.author_id, "")
+            if item.display_author_name in ("", item.author_id) and legacy_name:
+                item = replace(item, author_name=legacy_name)
             selection = LibrarySelection("managed", pages[work_id], counts[work_id],
                                          prior, current)
         else:
@@ -203,7 +206,9 @@ def compose_library(
             local.append(by_id[work_id].artwork)
             seen.add(work_id)
     names = dict(legacy_snapshot.author_names)
-    names.update(managed_snapshot.author_names)
+    for author_id, name in managed_snapshot.author_names.items():
+        if (name and name != author_id) or not names.get(author_id):
+            names[author_id] = name
     for item in works:
         if selections[item.work_id].source == "managed":
             names[item.author_id] = item.display_author_name
