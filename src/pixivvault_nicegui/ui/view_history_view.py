@@ -182,7 +182,7 @@ class ViewHistoryView:
 
     def _restore_scroll(self, tops):
         tops = self._valid_scroll(tops)
-        if not tops or not tops[0]:
+        if not tops:
             return
         try:
             client = self.dialog.client
@@ -200,8 +200,13 @@ class ViewHistoryView:
     async def _resume_history(self, resume):
         if self.closed or self.dialog.value:
             return
+        mode = resume.get('mode')
+        if mode in ('grid', 'list') and mode != self.mode:
+            self.mode = mode
+            self._sync_layout_button()
         await self.open(shown=resume['shown'])
-        self._restore_scroll(resume['scroll'])
+        if not self.closed and self.opened:
+            self._restore_scroll(resume['scroll'])
 
     def hide(self):
         self.opened = False
@@ -486,7 +491,7 @@ class ViewHistoryView:
                 scroll = await self._capture_scroll()
                 if not current():
                     return
-                resume = dict(shown=self.shown, scroll=scroll)
+                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll)
             if selection is not None:
                 self.viewer.show(
                     selection, card_size='large',

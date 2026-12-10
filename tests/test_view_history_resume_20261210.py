@@ -277,3 +277,123 @@ async def test_viewer_close_runs_real_capture_and_restore(monkeypatch):
             view.close()
     finally:
         client.delete()
+
+
+@pytest.mark.asyncio
+async def test_viewer_close_explicitly_restores_zero_scroll_and_preserves_grid_and_shown(monkeypatch):
+    node = shutil.which('node')
+    assert node is not None
+    client, parent = _make(monkeypatch, '/_uc09_zero_scroll_resume')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            await view.open()
+            view.load_more()
+            assert view.mode == 'grid' and view.shown == 100
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            def javascript(code, **kwargs):
+                scripts.append(code)
+                if 'timeout' in kwargs:
+                    async def result():
+                        return [0]
+                    return result()
+                return None
+            monkeypatch.setattr(client, 'run_javascript', javascript)
+            await view._open_grid_card(SimpleNamespace(
+                args=dict(epoch=view.grid.render_epoch, action='open', work_id='101')))
+            assert not view.dialog.value
+            view.hide()
+            view.viewer.close_viewer()
+            await _settle(view)
+            assert view.opened and view.dialog.value
+            assert view.shown == 100 and view.mode == 'grid' and view.grid.visible
+            restore_scripts = [code for code in scripts if 'const tops=[0]' in code]
+            assert any('return n ? [n.scrollTop]' in code for code in scripts)
+            assert len(restore_scripts) == 1
+            assert 'parentElement' not in restore_scripts[0]
+            harness = r'''
+let now=0, queue=[], background={scrollTop:321}, top=0, drifted=false;
+const element={isConnected:true,clientHeight:837,parentElement:background,
+  get scrollHeight(){return 915},get scrollTop(){
+    if(!drifted && now>=80){drifted=true;top=78;}
+    return top;
+  },
+  set scrollTop(v){top=Math.max(0,Math.min(v,this.scrollHeight-this.clientHeight));}};
+const document={getElementById:()=>element};
+const performance={now:()=>now};
+const requestAnimationFrame=(fn)=>queue.push([16,fn]);
+const setTimeout=(fn,delay)=>queue.push([delay,fn]);
+SCRIPT
+while(queue.length){let [delay,fn]=queue.shift();now+=delay;fn();if(now>3000)break;}
+if(!drifted || top!==0 || background.scrollTop!==321)process.exit(1);
+'''.replace('SCRIPT', restore_scripts[0])
+            result = subprocess.run([node, '-e', harness], capture_output=True, timeout=10, check=False)
+            assert result.returncode == 0
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_restore_scroll_accepts_zero_and_rejects_false_and_empty(monkeypatch):
+    client, parent = _make(monkeypatch, '/_uc09_zero_validation')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            monkeypatch.setattr(client, 'run_javascript', lambda code, **_: scripts.append(code))
+            for invalid in ([], [False]):
+                view._restore_scroll(invalid)
+            assert not scripts
+            view._restore_scroll([0])
+            view._restore_scroll([0.0])
+            assert len(scripts) == 2
+            assert 'const tops=[0]' in scripts[0]
+            assert 'const tops=[0.0]' in scripts[1]
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_resume_restores_captured_layout_mode_and_shown(monkeypatch):
+    client, parent = _make(monkeypatch, '/_uc09_mode_resume')
+    scripts = []
+    try:
+        with client:
+            parent.root = ui.column()
+            view = ViewHistoryView(parent, _Storage())
+            view.timer.cancel()
+            view.initial.cancel()
+            await view.open()
+            view.load_more()
+            monkeypatch.setattr(type(client), 'has_socket_connection', property(lambda _: True))
+            def javascript(code, **kwargs):
+                scripts.append(code)
+                if 'timeout' in kwargs:
+                    async def result():
+                        return [0]
+                    return result()
+                return None
+            monkeypatch.setattr(client, 'run_javascript', javascript)
+            await view.open_work('101')
+            view.hide()
+            view.mode = 'list'
+            view._sync_layout_button()
+            view.viewer.close_viewer()
+            await _settle(view)
+            assert view.opened and view.dialog.value
+            assert view.shown == 100 and view.mode == 'grid' and view.grid.visible
+            assert view.layout_button.props['aria-label'] == '一覧表示'
+            assert any('const tops=[0]' in code for code in scripts)
+            view.close()
+    finally:
+        client.delete()
