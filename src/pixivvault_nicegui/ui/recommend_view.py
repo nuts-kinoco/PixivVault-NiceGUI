@@ -876,8 +876,11 @@ class RecommendView:
                     self._management_title = ui.label().props('role=heading aria-level=2')
                     self._management_dialog.props['aria-labelledby'] = self._management_title.html_id
                     ui.space()
-                    ui.button('閉じる', on_click=self._management_dialog.close).props(
-                        'flat data-testid=recommend-management-close')
+                    close_btn = ui.button(icon='close', color=None, on_click=self._management_dialog.close).classes('pv-hit28').props(
+                        'flat dense round data-testid=recommend-management-close')
+                    close_btn.props['aria-label'] = '閉じる'
+                    with close_btn:
+                        ui.tooltip('閉じる')
                 self._management_body = ui.column().classes('w-full')
 
     def _open_management(self, kind):
@@ -956,10 +959,18 @@ class RecommendView:
                 if kind=='trend' and len(data.get('trends',()))>40:
                     ui.label(f"+{len(data['trends'])-40}").classes('pv-subtitle')
                 ui.space()
-                button=ui.button('展開' if kind in data['collapsed'] else '折りたたむ',on_click=lambda e,k=kind:self.collapse(k)).props('flat dense no-caps')
+                collapsed=kind in data['collapsed']
+                toggle_label='この節を開く' if collapsed else 'この節を閉じる'
+                button=ui.button(icon='expand_more' if collapsed else 'expand_less',color=None,on_click=lambda e,k=kind:self.collapse(k)).classes('pv-hit28').props('flat dense round')
+                button.props['aria-label']=toggle_label
+                with button:
+                    ui.tooltip(toggle_label)
                 button.set_enabled(data['writable'])
-                for label,delta in (('上へ',-1),('下へ',1)):
-                    b=ui.button(label,on_click=lambda e,k=kind,d=delta:self.move(k,d)).props('flat dense no-caps')
+                for label,icon,delta in (('上へ','arrow_upward',-1),('下へ','arrow_downward',1)):
+                    b=ui.button(icon=icon,color=None,on_click=lambda e,k=kind,d=delta:self.move(k,d)).classes('pv-hit28').props('flat dense round')
+                    b.props['aria-label']=label
+                    with b:
+                        ui.tooltip(label)
                     b.set_enabled(data['writable'] and 0<=list(data['order']).index(kind)+delta<len(data['order']))
             if kind in data['collapsed']:return
             if kind=='trend':
@@ -1006,7 +1017,11 @@ class RecommendView:
                                   else f'「{group.title}」の新着')
                         ui.label(subtitle).classes('pv-subtitle pv-recommend-description').props['title'] = subtitle
                     if kind=='certain':
-                        b=ui.button('このタグを開く' if closed else 'このタグを閉じる',on_click=lambda e,t=group.key:self.collapse_certain_group(t)).props('flat dense no-caps').classes('pv-hit28')
+                        tag_label='このタグを開く' if closed else 'このタグを閉じる'
+                        b=ui.button(icon='expand_more' if closed else 'expand_less',color=None,on_click=lambda e,t=group.key:self.collapse_certain_group(t)).classes('pv-hit28').props('flat dense round')
+                        b.props['aria-label']=tag_label
+                        with b:
+                            ui.tooltip(tag_label)
                         self._certain_buttons[group.key]=b
                         b.set_enabled(data['writable'])
                 if closed:continue

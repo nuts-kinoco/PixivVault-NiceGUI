@@ -177,8 +177,11 @@ class ManagedDownloadView:
                     self.follow_sort = ui.select({'follow_order':'フォロー登録順','name':'名前順','id':'作者ID順'},
                         value=self.follow_sort_key, label='並び替え').props('dense outlined data-testid=managed-download-follow-sort')
                     self.follow_sort.on_value_change(lambda e: self._set_follow_sort(e.value))
-                    self.follow_direction = ui.button('昇順', color=None).props(
-                        'flat no-caps data-testid=managed-download-follow-direction')
+                    self.follow_direction = ui.button(icon='arrow_upward', color=None).classes('pv-hit28').props(
+                        'flat dense data-testid=managed-download-follow-direction')
+                    self.follow_direction.props['aria-label'] = '昇順'
+                    with self.follow_direction:
+                        self.follow_direction_tooltip = ui.tooltip('昇順')
                     self.follow_direction.on_click(lambda: self._set_follow_direction(not self.follow_descending))
                     self.follow_star_filter = ui.button('☆のみ', color=None).classes('pv-managed-star-filter').props(
                         'flat no-caps data-testid=managed-download-follow-star-only')
@@ -473,7 +476,10 @@ class ManagedDownloadView:
                 with ui.row().classes("w-full items-center"):
                     target_label = ui.label(record.title).classes("pv-job-title")
                     target_label.props["title"] = record.title
-                    button = ui.button("解除", color=None).props("flat dense no-caps")
+                    button = ui.button(icon="close", color=None).classes("pv-hit28").props("flat dense")
+                    button.props["aria-label"] = "取り消す"
+                    with button:
+                        ui.tooltip("取り消す")
                     button.on("click", lambda e, wid=record.work_id: self._remove_target_event(e, wid),
                         js_handler=f"""() => {{const d=document.getElementById('{self.root.html_id}').dataset;
                             emit({{epoch:d.epoch,selectionRevision:d.selectionRevision}})}}""")
@@ -708,8 +714,11 @@ class ManagedDownloadView:
             for author in self.author_targets[:self.author_chips_shown]:
                 with ui.row().classes('w-full items-center'):
                     ui.label(f'{author.display_name} ({author.origin})').classes('pv-subtitle')
-                    button = ui.button('解除', color=None).props(
-                        'flat dense no-caps data-testid=managed-download-author-remove')
+                    button = ui.button(icon='close', color=None).classes('pv-hit28').props(
+                        'flat dense data-testid=managed-download-author-remove')
+                    button.props['aria-label'] = '取り消す'
+                    with button:
+                        ui.tooltip('取り消す')
                     button.on('click', lambda _e, uid=author.user_id, epoch=self.epoch,
                               revision=self.author_revision: self._remove_author(uid, epoch, revision))
                     button.set_enabled(self.active and not self.author_loading)
@@ -791,7 +800,11 @@ class ManagedDownloadView:
         if not self._valid() or self.author_loading or type(descending) is not bool:
             return False
         self.follow_descending = descending
-        self.follow_direction.set_text('降順' if descending else '昇順')
+        label = '降順' if descending else '昇順'
+        self.follow_direction.props['icon'] = 'arrow_downward' if descending else 'arrow_upward'
+        self.follow_direction.props['aria-label'] = label
+        self.follow_direction.update()
+        self.follow_direction_tooltip.set_text(label)
         self.follow_shown = 48
         self._render_follow_list()
         return True
@@ -922,8 +935,11 @@ class ManagedDownloadView:
                 picked = author.user_id in selected_ids
                 with ui.row().classes('items-center no-wrap'):
                     if author.is_favorite is not None:
-                        star = ui.button('★' if author.is_favorite else '☆', color=None).classes('pv-managed-star-btn pv-hit28').props(
+                        star = ui.button(icon='star' if author.is_favorite else 'star_border', color=None).classes('pv-managed-star-btn pv-hit28').props(
                             'flat dense data-testid=managed-download-follow-star')
+                        star.props['aria-label'] = '☆自動監視の切り替え'
+                        with star:
+                            ui.tooltip('☆自動監視の切り替え')
                         star.on('click', lambda _e, uid=author.user_id, epoch=self.epoch,
                                 generation=self.follow_render_generation: self._toggle_author_favorite(uid, epoch, generation))
                         star.set_enabled(self.active and not self.author_loading)

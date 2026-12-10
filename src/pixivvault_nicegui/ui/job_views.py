@@ -386,16 +386,22 @@ class QueueView:
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                         self.chips[state] = button
                 with ui.row().classes("w-full items-center gap-2") as self.selection_toolbar:
-                    self.select_mode_button = ui.button("選択", color=None).classes('pv-focus-ring').props("outline data-testid=queue-select-mode")
+                    self.select_mode_button = ui.button("選ぶ", icon="checklist", color=None).classes('pv-focus-ring').props("outline data-testid=queue-select-mode")
+                    self.select_mode_button.props["aria-label"] = "選ぶ"
+                    with self.select_mode_button:
+                        ui.tooltip("選ぶ")
                     self.select_all_button = ui.button("この絞り込みの全件を選ぶ", color=None).props("flat data-testid=queue-select-all")
-                    self.select_clear_button = ui.button("選択を終了", color=None).props("flat data-testid=queue-select-clear")
-                    self.bulk_delete_button = ui.button("まとめて削除", color=None).props("flat data-testid=queue-bulk-delete")
+                    self.select_clear_button = ui.button(icon="close", color=None).classes("pv-hit28").props("flat dense round data-testid=queue-select-clear")
+                    self.select_clear_button.props["aria-label"] = "選択モードを終了"
+                    with self.select_clear_button:
+                        ui.tooltip("選択モードを終了")
+                    self.bulk_delete_button = ui.button("まとめて削除", icon="delete_outline", color=None).props("flat data-testid=queue-bulk-delete")
                     self.bulk_delete_button.on("click", self._bulk_delete_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision,viewGeneration:d.viewGeneration}})}}")
                     self.selection_count = ui.label().props("data-testid=queue-selection-count")
                     self.bulk_buttons = {}
                     for action in ("pause", "resume", "stop"):
-                        button = ui.button(ACTION_LABELS[action], color=None).props(
+                        button = ui.button(ACTION_LABELS[action], icon=ACTION_ICONS[action], color=None).props(
                             f"flat data-testid=queue-bulk-{action}")
                         button.on("click", lambda e, action=action: self._bulk_event(e, action),
                             js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision,viewGeneration:d.viewGeneration}})}}")
@@ -414,11 +420,17 @@ class QueueView:
                 self.list.on('dblclick', self.toggle_log,
                     js_handler="e => { if (!e.target.closest('button, input, [role=checkbox], a')) emit(); }")
             with ui.row().classes("w-full items-center justify-end"):
-                self.previous = ui.button("前へ", color=None).props(f"flat dense data-testid={self.prefix}-previous")
+                self.previous = ui.button(icon="chevron_left", color=None).classes("pv-hit28").props(f"flat dense data-testid={self.prefix}-previous")
+                self.previous.props["aria-label"] = "前のページ"
+                with self.previous:
+                    ui.tooltip("前のページ")
                 self.previous.on("click", lambda e: self._page_event(e, -1),
                     js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.page_label = ui.label().props(f"data-testid={self.prefix}-page")
-                self.next = ui.button("次へ", color=None).props(f"flat dense data-testid={self.prefix}-next")
+                self.next = ui.button(icon="chevron_right", color=None).classes("pv-hit28").props(f"flat dense data-testid={self.prefix}-next")
+                self.next.props["aria-label"] = "次のページ"
+                with self.next:
+                    ui.tooltip("次のページ")
                 self.next.on("click", lambda e: self._page_event(e, 1),
                     js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
             if not failed_only:

@@ -1852,7 +1852,10 @@ class LearningView:
                                 save_button = ui.button('保存する',
                                     on_click=lambda _,wid=row['work_id']:self.save_managed(wid)).props('flat data-testid=discovery-review-save')
                                 save_button.set_enabled(not self._review_busy and not self._review_refresh_busy)
-                        button=ui.button('取り消す',on_click=lambda _,row=row:self._review_change(row)).props(f"flat data-testid=learning-review-undo-{row['work_id']}")
+                        button=ui.button(icon='undo',color=None,on_click=lambda _,row=row:self._review_change(row)).classes('pv-hit28').props(f"flat dense round data-testid=learning-review-undo-{row['work_id']}")
+                        button.props['aria-label']='取り消す'
+                        with button:
+                            ui.tooltip('取り消す')
                         button.set_enabled(not self._review_busy and not self._review_refresh_busy and not self._storage_busy and not self.state.saving)
                 with ui.row():
                     previous=ui.button('前',on_click=lambda _,positive=positive:self._review_page(positive,-1)).props('flat')

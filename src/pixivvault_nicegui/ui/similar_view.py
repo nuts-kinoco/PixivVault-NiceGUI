@@ -64,7 +64,10 @@ class SimilarView:
                           page:Number(button.dataset.analyzePage),
                           generation:Number(button.dataset.analyzeGeneration)});
                 }""")
-                ui.button('閉じる',on_click=self.invalidate).props('flat data-testid=similar-close')
+                close_btn=ui.button(icon='close',color=None,on_click=self.invalidate).classes('pv-hit28').props('flat dense round data-testid=similar-close')
+                close_btn.props['aria-label']='閉じる'
+                with close_btn:
+                    ui.tooltip('閉じる')
             ui.label('保存済み全ページの解析').classes('text-subtitle2')
             self.analysis_text=ui.label('未実行（解析ワーカー未接続）').props(
                 'role=status data-testid=similar-analysis-status')

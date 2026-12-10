@@ -146,7 +146,10 @@ class AuthorBrowseView:
                 ui.space()
                 self.follow_actions = PixivActionButtons(services, prefix='author-browse')
                 self.follow_actions.bookmark.set_visibility(False)
-                close = ui.button('閉じる').props('flat data-testid=author-browse-close')
+                close = ui.button(icon='close', color=None).classes('pv-hit28').props('flat dense round data-testid=author-browse-close')
+                close.props['aria-label'] = '閉じる'
+                with close:
+                    ui.tooltip('閉じる')
                 close.on('click', self.hide, js_handler=dismiss_focus_js(self.root))
             with ui.row().classes('items-center gap-2 w-full'):
                 self.saved_tab = ui.button('保存済み', on_click=self._show_saved_tab).props(
