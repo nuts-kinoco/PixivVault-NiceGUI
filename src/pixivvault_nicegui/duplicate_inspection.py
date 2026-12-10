@@ -19,7 +19,10 @@ from uuid import uuid4
 from PIL import Image
 from .fs_paths import sqlite_readonly_uri
 from .managed_downloads import ManagedDownloadError, ManagedPixivDownloads
-from .managed_quarantine import TrashEmptyResult, check_trash_confirmation
+from .managed_quarantine import (
+    QuarantineListing, QuarantineWorkEntry, TrashEmptyResult,
+    check_trash_confirmation, sort_quarantine_issues, sort_quarantine_works,
+)
 
 THRESHOLD=4
 PER_AUTHOR_FILE_LIMIT=2000
@@ -472,6 +475,56 @@ class ManagedDuplicateInspection:
                            purgeable_bytes=current.purgeable_bytes+old.purgeable_bytes,
                            excluded_pages=current.excluded_pages+old.excluded_pages,
                            location=self.owner.root)
+
+    def quarantine_entries(self):
+        """Read-only combined list of quarantined works and damaged/missing copies."""
+        with self._lock:
+            self._check()
+            if self.owner is None:return self.legacy.list_entries()
+            current=self.owner.quarantine.list_entries()
+            if self.legacy is None:return current
+            reader=getattr(self.legacy,'list_entries',None)
+            if not callable(reader):return current
+            old=reader()
+            if self.owner._generations.state_snapshot(verify_quarantine_payloads=False,tolerate_missing=True)['revision']!=current.state_revision:
+                raise DuplicateInspectionError('quarantine snapshot changed')
+            merged={}
+            for entry in (*current.works,*old.works):
+                prev=merged.get(entry.work_id)
+                if prev is None:
+                    merged[entry.work_id]=entry
+                else:
+                    stamp=prev.quarantined_at
+                    if entry.quarantined_at and (stamp is None or entry.quarantined_at>stamp):
+                        stamp=entry.quarantined_at
+                    merged[entry.work_id]=QuarantineWorkEntry(
+                        work_id=prev.work_id,
+                        title=prev.title or entry.title,
+                        author_id=prev.author_id or entry.author_id,
+                        author_name=prev.author_name or entry.author_name,
+                        excluded_pages=tuple(sorted(set(prev.excluded_pages)|set(entry.excluded_pages))),
+                        total_pages=prev.total_pages if prev.total_pages is not None else entry.total_pages,
+                        quarantined_at=stamp,
+                        healthy_count=prev.healthy_count+entry.healthy_count,
+                        missing_count=prev.missing_count+entry.missing_count,
+                        corrupt_count=prev.corrupt_count+entry.corrupt_count,
+                        unconfirmed_count=prev.unconfirmed_count+entry.unconfirmed_count,
+                        purged_count=prev.purged_count+entry.purged_count,
+                        source='mixed' if prev.source!=entry.source else prev.source,
+                    )
+            works=sort_quarantine_works(merged.values())
+            issues=sort_quarantine_issues((*current.issues,*old.issues))
+            return QuarantineListing(
+                'ready' if current.state=='ready' or old.state=='ready' else 'uncreated',
+                current.state_revision,
+                works,
+                issues,
+                current.excluded_pages+old.excluded_pages,
+                current.copy_count+old.copy_count,
+                current.missing_count+old.missing_count,
+                current.corrupt_count+old.corrupt_count,
+                current.unconfirmed_count+old.unconfirmed_count,
+            )
 
     def quarantine_location(self):
         with self._lock:

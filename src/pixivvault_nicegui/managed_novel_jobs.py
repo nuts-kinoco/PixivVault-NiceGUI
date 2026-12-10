@@ -19,9 +19,9 @@ from threading import RLock
 from uuid import uuid4
 
 from .job_service import JobService, UNFINISHED
-from .job_failure import JobFailure
+from .job_failure import JobFailure, job_failure_code
 from .managed_downloads import _json_unique, _read_bounded
-from .pixiv_read_client import read_saved_image
+from .pixiv_read_client import HTTPStatusRejected, read_saved_image
 from .media_parity_policy import parse_novel_detail
 from .novel_storage import (
     NovelExportStore, NovelStoragePublicationUncertain, SavedNovel,
@@ -171,6 +171,8 @@ class PinnedNovelSource:
             return deepcopy(body)
         except (JobCancelled, JobRequestPaused):
             raise
+        except HTTPStatusRejected as error:
+            raise ManagedNovelError(reason_code=job_failure_code(error)) from None
         except Exception:
             raise ManagedNovelError() from None
 

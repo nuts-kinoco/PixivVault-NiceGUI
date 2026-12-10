@@ -37,11 +37,19 @@ ACTION_ICONS = {"pause": "pause", "resume": "play_arrow", "stop": "stop",
 ACTION_STATES = {"pause": {"queued", "running"}, "resume": {"paused"},
                  "stop": {"queued", "running", "paused"}, "retry": {"error"},
                  "delete": set(LABELS)}
+ORDER_ACTIONS = ("move_up", "move_down")
+ORDER_LABELS = {"move_up": "前へ移す", "move_down": "後ろへ移す"}
+ORDER_ICONS = {"move_up": "arrow_upward", "move_down": "arrow_downward"}
+ORDER_BOUNDARY_REASONS = {
+    "move_up": "待機中の先頭のため前へ移せません",
+    "move_down": "待機中の末尾のため後ろへ移せません",
+}
 
 
 def _failure_category(job):
     category = {
-        'http_not_found': 'not_found', 'operation_timeout': 'communication',
+        'http_not_found': 'not_found', 'http_forbidden': 'permission_age',
+        'operation_timeout': 'communication',
         'permission_denied': 'save_dest', 'disk_full': 'save_dest',
         'storage_capacity': 'save_dest', 'novel_storage_io': 'save_dest',
         'image_format_invalid': 'format', 'image_size_limit': 'format',
@@ -610,7 +618,9 @@ class QueueView:
             ).casefold()
         ]
         if not self.failed_only:
-            jobs.sort(key=lambda job: job.state not in UNFINISHED)
+            unfinished = [job for job in reversed(jobs) if job.state in UNFINISHED]
+            finished = [job for job in jobs if job.state not in UNFINISHED]
+            return unfinished + finished
         return jobs
 
     def _failure_event_js(self):
@@ -830,7 +840,7 @@ class QueueView:
                     # Actual selection remains server-side and revision-fenced.
                     root.on("click", lambda e, jid=job.job_id: self._toggle_row_event(e, jid),
                         js_handler=f"""event => {{
-                            if (event.target.closest('button, input, .q-checkbox')) return;
+                            if (event.target.closest('button, input, .q-checkbox, .pv-job-order-wrap')) return;
                             const d=document.getElementById('{self.root.html_id}').dataset;
                             emit({{epoch:d.epoch,selectionRevision:d.selectionRevision,
                                    viewGeneration:d.viewGeneration}});
@@ -863,7 +873,29 @@ class QueueView:
                         target = ui.label(target_text).classes("pv-subtitle pv-job-id-seat")
                         target.props["title"] = target_text
                         buttons = {}
+                        order_wraps = {}
+                        order_buttons = {}
+                        order_tooltips = {}
                         with ui.row().classes("pv-job-actions"):
+                            if not self.failed_only:
+                                for action in ORDER_ACTIONS:
+                                    label = ORDER_LABELS[action]
+                                    with ui.element("span").classes("pv-job-order-wrap inline-flex items-center") as wrap:
+                                        button = ui.button("", icon=ORDER_ICONS[action], color=None).classes('pv-hit28').props(
+                                            f"flat dense data-testid=job-{action.replace('_', '-')} data-action={action} data-job-id={job.job_id}")
+                                        button.props["aria-label"] = label
+                                        button.on("click", self._action_event, js_handler=f"""event => {{
+                                            const button = event.currentTarget;
+                                            emit({{id:button.dataset.jobId, action:button.dataset.action,
+                                                   revision:button.dataset.revision,
+                                                   controlRevision:button.dataset.controlRevision,
+                                                   epoch:document.getElementById('{self.root.html_id}').dataset.epoch,
+                                                   viewGeneration:'{self.view_generation}'}});
+                                        }}""")
+                                        tip = ui.tooltip(label)
+                                    order_wraps[action] = wrap
+                                    order_buttons[action] = button
+                                    order_tooltips[action] = tip
                             for action in (("retry", "delete") if self.failed_only else
                                            ("pause", "resume", "stop", "delete")):
                                 label = "キューから削除" if self.failed_only and action == "delete" else ACTION_LABELS[action]
@@ -891,6 +923,7 @@ class QueueView:
         return {"root": root, "attention": attention, "status_icon": status_icon,
                 "title": title, "target": target, "progress": progress,
                 "state": state, "tooltip": tooltip, "count": count, "buttons": buttons,
+                "order_wraps": order_wraps, "order_buttons": order_buttons, "order_tooltips": order_tooltips,
                 "checkbox": checkbox, "result": result, "rendered": None}
 
     def refresh(self):
@@ -962,6 +995,9 @@ class QueueView:
                 with self.list:
                     ui.label("失敗したジョブはありません" if self.failed_only else (
                         "現在のジョブはありません" if not jobs else "該当するジョブはありません")).classes("pv-empty")
+        queued_ids = tuple(job.job_id for job in reversed(jobs) if job.state == "queued")
+        first_queued = queued_ids[0] if queued_ids else None
+        last_queued = queued_ids[-1] if queued_ids else None
         for job in visible:
             row = self.rows[job.job_id]
             display_title, display_target = _novel_identity(job)
@@ -974,9 +1010,11 @@ class QueueView:
                     f"作者 {author_id} · 作品 {job.target_id}" if author_id
                     else f"作品 {job.target_id}"
                 )
+            is_first_queued = job.state == "queued" and job.job_id == first_queued
+            is_last_queued = job.state == "queued" and job.job_id == last_queued
             rendering = (job.revision, job.job_id in self.busy, service.faulted,
                          self.selection_mode, job.job_id in self.selected,
-                         display_title, display_target)
+                         display_title, display_target, is_first_queued, is_last_queued)
             if row["rendered"] == rendering:
                 continue
             row["rendered"] = rendering
@@ -1027,6 +1065,29 @@ class QueueView:
                 checkbox.set_enabled(not self.bulk_busy)
                 checkbox.props["data-selection-revision"] = str(self.selection_revision)
                 checkbox.update()
+                show_order = not self.selection_mode and job.state == "queued"
+                for action, button in row["order_buttons"].items():
+                    wrap = row["order_wraps"][action]
+                    tip = row["order_tooltips"][action]
+                    at_boundary = is_first_queued if action == "move_up" else is_last_queued
+                    can_move = (job.state == "queued" and not at_boundary
+                                and job.job_id not in self.busy and not service.faulted)
+                    if job.state != "queued":
+                        tip_text = "待機中のジョブのみ順序を変更できます"
+                    elif service.faulted:
+                        tip_text = "保存失敗により順序を変更できません"
+                    elif at_boundary:
+                        tip_text = ORDER_BOUNDARY_REASONS[action]
+                    else:
+                        tip_text = ORDER_LABELS[action]
+                    button.props["data-revision"] = str(job.revision)
+                    button.props["data-control-revision"] = str(job.control_revision)
+                    button.props["aria-label"] = tip_text
+                    button.props["title"] = tip_text
+                    wrap.set_visibility(show_order)
+                    button.set_enabled(can_move)
+                    tip.set_text(tip_text)
+                    button.update()
             for action, button in row["buttons"].items():
                 button.props["data-revision"] = str(job.revision)
                 button.props["data-control-revision"] = str(job.control_revision)
@@ -1122,7 +1183,8 @@ class QueueView:
 
     async def command(self, job_id, action, revision=None, epoch=None, control_revision=None):
         service = self.services.jobs
-        if not self._valid(epoch) or service is None or job_id in self.busy or action not in ACTION_STATES:
+        allowed = action in ACTION_STATES or (not self.failed_only and action in ORDER_ACTIONS)
+        if not self._valid(epoch) or service is None or job_id in self.busy or not allowed:
             return False
         self.busy.add(job_id)
         self.refresh()
@@ -1131,7 +1193,10 @@ class QueueView:
                 expected_revision=revision if control_revision is None else None,
                 expected_control_revision=control_revision)
             if not self.closed:
-                self.notice.set_text("操作を受け付けました" if changed else "状態が変わったため操作しませんでした")
+                if action in ORDER_ACTIONS:
+                    self.notice.set_text("待機中の順序を変更しました" if changed else "状態または順序が変わったため操作しませんでした")
+                else:
+                    self.notice.set_text("操作を受け付けました" if changed else "状態が変わったため操作しませんでした")
             return changed
         except Exception:
             from ..shared_events import emit_shared

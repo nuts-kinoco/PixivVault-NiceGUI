@@ -409,7 +409,7 @@ class DemoShell:
             else:
                 dialog.delete()
 
-    def open_preferences(self):
+    def open_preferences(self, *, focus_key=None):
         if self.closed:
             return
         profile = getattr(self.services, 'native_profile', None)
@@ -428,10 +428,14 @@ class DemoShell:
                 on_change=self.apply_preferences,
                 clear_cache=self.services.clear_shared_image_cache if self.services.shared_image_cache else None,
                 desktop=self.services.desktop,
+                pick_external_viewer=getattr(profile, 'pick_external_viewer', None),
                 export_legacy=(self.services.export_legacy_metadata
                                if self.services.legacy_metadata_export_available() else None),
                 export_metadata=(self.services.export_legacy_metadata_only
                                  if self.services.legacy_metadata_export_available() else None),
+                create_backup=(self.services.create_lightweight_backup
+                               if getattr(self.services, 'lightweight_backup_available', lambda: False)() else None),
+                pick_backup_folder=(profile.pick_folder if profile is not None else None),
                 extension_status=lambda:getattr(self.services,"extension_bridge_status","disabled"),
                 extension_snapshot=lambda: self.services.extension_bridge.response_snapshot() if self.services.extension_bridge is not None else ({}, {}),
                 native_profile=self.profile_view, following_sync=self.following_view,
@@ -445,7 +449,7 @@ class DemoShell:
                 build_learning_reset=(self._build_learning_reset if
                     getattr(self.services, 'discovery', None) is not None or
                     getattr(self.services, 'learning', None) is not None else None))
-        self.preferences_view.open()
+        self.preferences_view.open(focus_key=focus_key)
 
     def refresh_open_settings(self, page):
         preferences = self.preferences_view
@@ -656,7 +660,8 @@ class DemoShell:
         if tab == 'history' and self.backup_view is None:
             from .viewer_backup_view import ViewerBackupView
             with self.content:
-                self.backup_view=ViewerBackupView(self.services,card_size=self.card_size,on_size_change=self.change_card_size)
+                self.backup_view=ViewerBackupView(self.services,card_size=self.card_size,on_size_change=self.change_card_size,
+                                                  on_open_preferences=self.open_preferences)
         if tab == "learning":
             self._ensure_learning_view()
         if tab == "library" and self.library is None:
@@ -665,7 +670,8 @@ class DemoShell:
                 if self.multiple_media:
                     from .media_views import MediaLibraryView
                     self.library = MediaLibraryView(self.services, card_size=self.card_size,
-                                                   on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded")
+                                                   on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
+                                                   on_open_preferences=self.open_preferences)
                 elif self.services.ugoira is not None:
                     from .ugoira_view import UgoiraLibraryView
                     self.library = UgoiraLibraryView(self.services)
@@ -674,7 +680,8 @@ class DemoShell:
                     self.library = NovelLibraryView(self.services)
                 else:
                     self.library = LibraryView(self.services, card_size=self.card_size,
-                                           on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded")
+                                           on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
+                                           on_open_preferences=self.open_preferences)
         if tab == 'bookmarks' and self.bookmarks_host is None:
             from .library_view import LibraryView
             with self.content:

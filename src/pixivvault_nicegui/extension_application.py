@@ -331,7 +331,7 @@ class ExtensionApplication:
 
     def author_status(self, author_id):
         # Only verified local receipts; never fetch a remote total to answer status.
-        count=sum(row[1]['author_id']==author_id for row in self.services.managed_downloads.saved_receipts_with_dates())
+        count=sum(row[1]['author_id']==author_id for row in self.services._managed_read_dates())
         if self.services.novel_jobs is not None:
             count+=sum(json.loads(_read_bounded(self.services.novel_jobs.store.root / entry.relative_receipt,65536))['author_id']==author_id
                 for entry in self.services.novel_jobs.saved_entries())

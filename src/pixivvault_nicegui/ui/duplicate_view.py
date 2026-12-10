@@ -1,6 +1,7 @@
 """Duplicate review with explicit single/group-batch quarantine confirmation."""
 from __future__ import annotations
 import asyncio
+from datetime import datetime
 import inspect
 from functools import cached_property
 from uuid import uuid4
@@ -19,6 +20,7 @@ from .card_size_control import size_buttons, update_size_buttons
 from .management_dialog import focus_after_dialog, managed_dialog
 
 THUMB_SIZES = {'small':88, 'medium':144, 'large':200}
+TRASH_LIST_PAGE_SIZE = 20
 
 def format_trash_size(n):
     """Original gui.py:5599 `_format_size`: 95B / 1.5KB / 2.0MB (1024 based)."""
@@ -27,6 +29,21 @@ def format_trash_size(n):
             return f'{n:.0f}{unit}' if unit=='B' else f'{n:.1f}{unit}'
         n/=1024
     return f'{n:.1f}TB'
+
+def _format_quarantine_time(value):
+    if not value:
+        return '不明'
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return parsed.astimezone().strftime('%Y-%m-%d %H:%M')
+    except ValueError:
+        return str(value)
+
+def _format_quarantine_pages(pages, total_pages):
+    page_list = ', '.join(f'p.{page}' for page in pages)
+    if total_pages is not None:
+        return f'隔離 {len(pages)} / 全{total_pages}ページ（{page_list}）'
+    return f'隔離 {len(pages)}ページ（{page_list}）'
 
 class DuplicateView:
     def __init__(self,source,*,open_trash=None,event_services=None):
@@ -43,6 +60,9 @@ class DuplicateView:
         self._trash_epoch=0;self._trash_state='unloaded';self._trash_snapshot=None
         self._trash_reading=False;self._trash_opening=False;self._trash_emptying=False
         self._trash_moves=();self._trash_restore_buttons=[]
+        self._trash_list_epoch=0;self._trash_list_state='unloaded';self._trash_listing=None
+        self._trash_list_reading=False;self._trash_list_page=0;self._trash_issues_page=0
+        self._opening_trash_list=False;self._trash_list_task=None
         self._restore_candidate=None
         self.mode='undecidable'  # Original gui.py:5022, 5445-5469.
         self.undecidable_groups=None
@@ -114,7 +134,7 @@ class DuplicateView:
     def trash_dialog(self):
         with self.root:
             with managed_dialog(return_focus=self.trash_button).props('transition-duration=150 data-testid=duplicate-trash-dialog') as dialog:
-                with ui.card().classes('w-full').style('max-width:640px') as trash_card:
+                with ui.card().classes('w-full').style('max-width:720px') as trash_card:
                     self.trash_title=ui.label('ごみ箱').classes('text-lg').props('data-testid=duplicate-trash-title')
                     dialog.props['aria-labelledby']=f'c{self.trash_title.id}'
                     # Original gui.py:5604-5702: title, one warning line, the typed count, 閉じる / 空にする.
@@ -124,6 +144,43 @@ class DuplicateView:
                     # Only shown while loading, on errors or when something needs attention.
                     self.trash_status=ui.label('ごみ箱の内容は未確認です。').props(
                         'role=status data-testid=duplicate-trash-status')
+                    with ui.expansion('隔離した作品を一覧',value=False,
+                            on_value_change=self._on_trash_list_toggle).classes(
+                            'w-full pv-trash-list-expansion').props(
+                            'dense header-class=pv-focus-ring data-testid=duplicate-trash-list') as self.trash_list_section:
+                        self.trash_list_status=ui.label('開くと隔離済みの作品を読み込みます。').classes('pv-subtitle').props(
+                            'role=status data-testid=duplicate-trash-list-status')
+                        self.trash_list_rows=ui.column().classes('pv-trash-list-rows w-full gap-1').props(
+                            'data-testid=duplicate-trash-list-rows')
+                        with ui.row().classes('pv-trash-pager w-full').props(
+                                'data-testid=duplicate-trash-list-pager') as self.trash_list_pager:
+                            self.trash_list_prev_button=ui.button('前のページ',
+                                on_click=lambda:self.set_trash_list_page(self._trash_list_page-1)).props(
+                                'flat dense no-caps data-testid=duplicate-trash-list-prev')
+                            self.trash_list_page_label=ui.label('').classes('pv-subtitle').props(
+                                'data-testid=duplicate-trash-list-page')
+                            self.trash_list_next_button=ui.button('次のページ',
+                                on_click=lambda:self.set_trash_list_page(self._trash_list_page+1)).props(
+                                'flat dense no-caps data-testid=duplicate-trash-list-next')
+                        self.trash_list_pager.set_visibility(False)
+                        with ui.column().classes('pv-trash-issues w-full').props(
+                                'data-testid=duplicate-trash-issues') as self.trash_issues_section:
+                            self.trash_issues_title=ui.label('').classes('pv-trash-issues-title').props(
+                                'data-testid=duplicate-trash-issues-title')
+                            self.trash_issues_rows=ui.column().classes('pv-trash-issues-rows w-full gap-1').props(
+                                'data-testid=duplicate-trash-issues-rows')
+                            with ui.row().classes('pv-trash-pager w-full').props(
+                                    'data-testid=duplicate-trash-issues-pager') as self.trash_issues_pager:
+                                self.trash_issues_prev_button=ui.button('前のページ',
+                                    on_click=lambda:self.set_trash_issues_page(self._trash_issues_page-1)).props(
+                                    'flat dense no-caps data-testid=duplicate-trash-issues-prev')
+                                self.trash_issues_page_label=ui.label('').classes('pv-subtitle').props(
+                                    'data-testid=duplicate-trash-issues-page')
+                                self.trash_issues_next_button=ui.button('次のページ',
+                                    on_click=lambda:self.set_trash_issues_page(self._trash_issues_page+1)).props(
+                                    'flat dense no-caps data-testid=duplicate-trash-issues-next')
+                            self.trash_issues_pager.set_visibility(False)
+                        self.trash_issues_section.set_visibility(False)
                     # Not in the original: kept (earlier requirements) but folded away by default.
                     with ui.expansion('詳細・復元').props('dense data-testid=duplicate-trash-details') as self.trash_details:
                         self.trash_copy_count=ui.label('公開済みの隔離コピー: 未確認').props(
@@ -251,6 +308,17 @@ class DuplicateView:
             self.trash_empty_button.set_enabled(bool(can_empty and self._trash_count_confirmed()))
             for button in self._trash_restore_buttons:
                 button.set_enabled(enabled and self.trash_dialog.value and not self._trash_reading)
+            list_ready=(enabled and self.trash_dialog.value and not self._trash_reading
+                and not self._trash_list_reading and self._trash_list_state=='ready'
+                and self._trash_listing is not None)
+            works_count=len(self._trash_listing.works) if list_ready else 0
+            works_pages=max(1,(works_count+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+            self.trash_list_prev_button.set_enabled(list_ready and self._trash_list_page>0)
+            self.trash_list_next_button.set_enabled(list_ready and self._trash_list_page+1<works_pages)
+            issues_count=len(self._trash_listing.issues) if list_ready else 0
+            issues_pages=max(1,(issues_count+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+            self.trash_issues_prev_button.set_enabled(list_ready and self._trash_issues_page>0)
+            self.trash_issues_next_button.set_enabled(list_ready and self._trash_issues_page+1<issues_pages)
         self.undecidable_refresh.set_enabled(enabled and self._has_undecidable_source()
             and self.undecidable_state!='loading')
         for name,button in self.mode_buttons.items():
@@ -270,6 +338,10 @@ class DuplicateView:
     def _trash_current(self,epoch,generation):
         return (not self.closed and self.active and self.trash_dialog.value
             and epoch==self._trash_epoch and generation==self.generation)
+
+    def _trash_list_current(self,list_epoch,trash_epoch,generation):
+        return (self._trash_current(trash_epoch,generation)
+            and list_epoch==self._trash_list_epoch)
 
     def _set_trash_link(self,snapshot):
         """Entry link like the original (gui.py:5612): ごみ箱 N件・容量."""
@@ -347,6 +419,18 @@ class DuplicateView:
                 + f' ごみ箱の件数（{snapshot.purgeable_count}件）には、壊れた隔離コピーや復元済みの控えも含み、空にするとすべて削除されます。')
         self.trash_status.set_visibility(self.trash_status.text not in (
             'ごみ箱の内容を確認しました。','ごみ箱に隔離コピーはありません。'))
+        if snapshot is None:
+            self.trash_list_section.set_text('隔離した作品を一覧')
+        else:
+            issues_total=(getattr(snapshot,'corrupt_count',0)+getattr(snapshot,'missing_count',0)
+                +getattr(snapshot,'unconfirmed_count',0))
+            if issues_total:
+                self.trash_list_section.set_text(
+                    f'隔離した作品を一覧（除外中 {snapshot.excluded_pages}ページ・要確認 {issues_total}件）')
+            elif snapshot.excluded_pages:
+                self.trash_list_section.set_text(f'隔離した作品を一覧（除外中 {snapshot.excluded_pages}ページ）')
+            else:
+                self.trash_list_section.set_text('隔離した作品を一覧（0件）')
         self.trash_restore_rows.clear()
         self._trash_restore_buttons=[]
         if self._trash_state=='ready' and self._trash_moves:
@@ -363,6 +447,167 @@ class DuplicateView:
                             'flat data-testid=duplicate-restore-choice')
                         self._trash_restore_buttons.append(button)
 
+    def _render_trash_list(self):
+        if 'trash_dialog' not in self.__dict__:
+            return
+        self.trash_list_rows.clear()
+        self.trash_issues_rows.clear()
+        self.trash_list_pager.set_visibility(False)
+        self.trash_issues_pager.set_visibility(False)
+        self.trash_issues_section.set_visibility(False)
+        messages={
+            'unloaded':'開くと隔離済みの作品を読み込みます。',
+            'loading':'隔離した作品を読み込んでいます…',
+            'error':'隔離した作品の一覧を読み取れませんでした。再読込してください。',
+            'unavailable':'隔離した作品の一覧はこの保存先では利用できません。',
+        }
+        listing=self._trash_listing
+        if self._trash_list_state!='ready' or listing is None:
+            self.trash_list_status.set_text(messages.get(self._trash_list_state,messages['unloaded']))
+            return
+        works=listing.works
+        issues=listing.issues
+        if not works and not issues:
+            self.trash_list_status.set_text('隔離中の作品はありません。')
+            return
+        if works:
+            self.trash_list_status.set_text(
+                f'隔離中の作品: {len(works)}作品（通常の一覧から除外中: {listing.excluded_pages}ページ）')
+            total_pages=max(1,(len(works)+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+            self._trash_list_page=max(0,min(self._trash_list_page,total_pages-1))
+            start=self._trash_list_page*TRASH_LIST_PAGE_SIZE
+            visible_works=works[start:start+TRASH_LIST_PAGE_SIZE]
+            with self.trash_list_rows:
+                for entry in visible_works:
+                    author=entry.author_name or (f'作者ID {entry.author_id}' if entry.author_id else '作者不明')
+                    page_text=_format_quarantine_pages(entry.excluded_pages,entry.total_pages)
+                    time_text=_format_quarantine_time(entry.quarantined_at)
+                    notes=[]
+                    if entry.corrupt_count:notes.append(f'破損 {entry.corrupt_count}件')
+                    if entry.missing_count:notes.append(f'実体不明 {entry.missing_count}件')
+                    if entry.unconfirmed_count:notes.append(f'確認不可 {entry.unconfirmed_count}件')
+                    if entry.purged_count:notes.append(f'コピー削除済み（除外維持） {entry.purged_count}件')
+                    meta=f'{author} · {page_text} · 隔離日時: {time_text}'
+                    if notes:meta+=' · '+' / '.join(notes)
+                    with ui.column().classes('pv-trash-work-row w-full').props(
+                            f'data-testid=duplicate-trash-work-row data-work-id={entry.work_id}'):
+                        with ui.row().classes('w-full items-baseline justify-between gap-2'):
+                            ui.label(entry.title or '（無題）').classes('pv-trash-work-title')
+                            ui.label(f'ID: {entry.work_id}').classes('pv-trash-work-id')
+                        ui.label(meta).classes('pv-subtitle pv-trash-work-meta')
+            if total_pages>1:
+                self.trash_list_page_label.set_text(
+                    f'{self._trash_list_page+1} / {total_pages} ページ（全 {len(works)} 作品）')
+                self.trash_list_pager.set_visibility(True)
+        else:
+            self.trash_list_status.set_text('通常の一覧から除外中の作品はありません（問題のある隔離コピーを確認してください）。')
+        if issues:
+            parts=[]
+            if listing.corrupt_count:parts.append(f'破損 {listing.corrupt_count}件')
+            if listing.missing_count:parts.append(f'実体不明 {listing.missing_count}件')
+            if listing.unconfirmed_count:parts.append(f'確認不可 {listing.unconfirmed_count}件')
+            breakdown=': '+'・'.join(parts) if parts else ''
+            self.trash_issues_title.set_text(f'問題のある隔離コピー（計 {len(issues)}件{breakdown}）')
+            issue_pages=max(1,(len(issues)+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+            self._trash_issues_page=max(0,min(self._trash_issues_page,issue_pages-1))
+            start=self._trash_issues_page*TRASH_LIST_PAGE_SIZE
+            visible_issues=issues[start:start+TRASH_LIST_PAGE_SIZE]
+            kind_labels={'corrupt':'破損','missing':'実体不明','unconfirmed':'確認不可'}
+            with self.trash_issues_rows:
+                for issue in visible_issues:
+                    badge=kind_labels.get(issue.kind,issue.kind)
+                    author=issue.author_name or (f'作者ID {issue.author_id}' if issue.author_id else '作者不明')
+                    meta=f'{author} · 隔離日時: {_format_quarantine_time(issue.quarantined_at)}'
+                    with ui.column().classes('pv-trash-issue-row w-full').props(
+                            f'data-testid=duplicate-trash-issue-row data-issue-kind={issue.kind} data-work-id={issue.work_id}'):
+                        with ui.row().classes('w-full items-center gap-2'):
+                            ui.label(badge).classes('pv-trash-issue-badge')
+                            ui.label(issue.title or '（無題）').classes('pv-trash-work-title')
+                            ui.label(f'ID: {issue.work_id} / p.{issue.page}').classes('pv-trash-work-id')
+                        ui.label(meta).classes('pv-subtitle pv-trash-work-meta')
+                        ui.label(f'理由: {issue.reason}').classes('pv-trash-issue-reason')
+            if issue_pages>1:
+                self.trash_issues_page_label.set_text(
+                    f'{self._trash_issues_page+1} / {issue_pages} ページ（全 {len(issues)} 件）')
+                self.trash_issues_pager.set_visibility(True)
+            self.trash_issues_section.set_visibility(True)
+
+    def _on_trash_list_toggle(self,event):
+        if not event.value or self._opening_trash_list:
+            return
+        if (self.closed or not self.active or 'trash_dialog' not in self.__dict__
+                or not self.trash_dialog.value or self._trash_reading or self._trash_list_reading):
+            return
+        if self._trash_list_state in ('unloaded','error'):
+            try:
+                self._trash_list_task=asyncio.get_running_loop().create_task(
+                    self.refresh_trash_list(),name='duplicate trash list read')
+            except RuntimeError:
+                pass
+
+    async def open_trash_list(self):
+        if (self.closed or not self.active or 'trash_dialog' not in self.__dict__
+                or not self.trash_dialog.value):
+            return
+        self._opening_trash_list=True
+        try:
+            self.trash_list_section.set_value(True)
+        finally:
+            self._opening_trash_list=False
+        await self.refresh_trash_list()
+
+    async def refresh_trash_list(self):
+        if (self.closed or not self.active or self.busy or self._trash_reading
+                or self._trash_list_reading or 'trash_dialog' not in self.__dict__
+                or not self.trash_dialog.value):
+            return
+        reader=getattr(self.source,'quarantine_entries',None)
+        if not callable(reader):
+            self._trash_list_state='unavailable'
+            self._trash_listing=None
+            self._render_trash_list();self.sync()
+            return
+        self._trash_list_epoch+=1
+        list_epoch,trash_epoch,generation=self._trash_list_epoch,self._trash_epoch,self.generation
+        self._trash_list_reading=True
+        self._trash_listing=None
+        self._trash_list_state='loading'
+        self._render_trash_list();self.sync()
+        try:
+            listing=await asyncio.to_thread(reader)
+            if self._trash_list_current(list_epoch,trash_epoch,generation):
+                self._trash_listing=listing
+                self._trash_list_state='ready'
+                self._render_trash_list()
+        except Exception:
+            if self._trash_list_current(list_epoch,trash_epoch,generation):
+                self._trash_listing=None
+                self._trash_list_state='error'
+                self._render_trash_list()
+        finally:
+            self._trash_list_reading=False
+            if not self.closed:self.sync()
+
+    def set_trash_list_page(self,page):
+        if self._trash_list_state!='ready' or self._trash_listing is None:
+            return
+        total=max(1,(len(self._trash_listing.works)+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+        target=max(0,min(int(page),total-1))
+        if target==self._trash_list_page:
+            return
+        self._trash_list_page=target
+        self._render_trash_list();self.sync()
+
+    def set_trash_issues_page(self,page):
+        if self._trash_list_state!='ready' or self._trash_listing is None:
+            return
+        total=max(1,(len(self._trash_listing.issues)+TRASH_LIST_PAGE_SIZE-1)//TRASH_LIST_PAGE_SIZE)
+        target=max(0,min(int(page),total-1))
+        if target==self._trash_issues_page:
+            return
+        self._trash_issues_page=target
+        self._render_trash_list();self.sync()
+
     async def open_trash(self):
         if self.closed or not self.active or self.busy or self._trash_reading:return
         self.trash_dialog.open()
@@ -370,26 +615,38 @@ class DuplicateView:
 
     def close_trash(self):
         self._trash_epoch+=1
+        self._trash_list_epoch+=1
         if 'trash_dialog' in self.__dict__:
-            if not self.closed:self.trash_confirm_count.set_value('')
+            if not self.closed:
+                self.trash_confirm_count.set_value('')
+                self.trash_list_section.set_value(False)
             self.trash_dialog.close()
         self.cancel_restore()
         self._trash_snapshot=None
         self._trash_moves=()
         self._trash_state='unloaded'
+        self._trash_listing=None
+        self._trash_list_state='unloaded'
+        self._trash_list_page=0
+        self._trash_issues_page=0
         if not self.closed:self.sync()
 
     async def refresh_trash(self):
         if (self.closed or not self.active or self.busy or self._trash_reading
                 or 'trash_dialog' not in self.__dict__ or not self.trash_dialog.value):return
         self._trash_epoch+=1
+        self._trash_list_epoch+=1
         epoch,generation=self._trash_epoch,self.generation
         self._trash_reading=True
         self._trash_snapshot=None
         self._trash_moves=()
         self._trash_state='loading'
+        self._trash_listing=None
+        self._trash_list_state='unloaded'
+        self._trash_list_page=0
+        self._trash_issues_page=0
         self.trash_confirm_count.set_value('')
-        self._render_trash();self.sync()
+        self._render_trash();self._render_trash_list();self.sync()
         try:
             reader=getattr(self.source,'quarantine_snapshot',None)
             if not callable(reader):raise RuntimeError('quarantine overview unavailable')
@@ -410,6 +667,10 @@ class DuplicateView:
         finally:
             self._trash_reading=False
             if not self.closed:self.sync()
+        if (not self.closed and self._trash_current(epoch,generation)
+                and self._trash_state in ('ready','uncreated')
+                and self.trash_list_section.value):
+            await self.refresh_trash_list()
 
     async def empty_trash(self):
         """Original gui.py:5640-5669: permanent deletion after the typed count matched."""

@@ -169,8 +169,10 @@ class NativeProfileBinding:
         self._refresh_again = None
         self._background_tasks = set()
         self.save_profile_settings = None
+        self.move_profile_storage = None
         self.import_cookie = None
         self.apply_profile_settings = None
+        self._pending_profile_notice = None
         self._applying_profile = False
         self._cookie_activation_task = None
         self._pending_cookie_profile = None
@@ -351,6 +353,14 @@ class NativeProfileBinding:
         except Exception:
             return False
 
+    def set_profile_notice(self, message: str, *, tone: str = 'info') -> None:
+        self._pending_profile_notice = (str(message), str(tone))
+
+    def consume_profile_notice(self):
+        notice = self._pending_profile_notice
+        self._pending_profile_notice = None
+        return notice
+
     def create_view(self, *, allow_auth=True):
         from .ui.native_profile_view import NativeProfileView
 
@@ -361,6 +371,7 @@ class NativeProfileBinding:
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
+            view.move_profile_storage = self.move_profile_storage
             view.import_cookie = self.import_cookie
             if view.import_cookie is not None:
                 view.recovery_available = self.can_check_auth_recovery
@@ -368,6 +379,7 @@ class NativeProfileBinding:
             view.apply_profile_settings = self.apply_profile_settings
             if view.save_profile_settings is None:
                 view.on_saved = self.request_cookie_check
+        view.consume_profile_notice = self.consume_profile_notice
         view.request_retry_policy = self.auth_retry_policy
         view.default_parent = self.default_parent
         return view
@@ -380,7 +392,7 @@ class NativeProfileBinding:
         from .ui.stop_migration_view import StopMigrationView
         return StopMigrationView(self.create_migration_service(), pick_folder=self.pick_folder)
 
-    async def _pick(self, *, folder, model=False):
+    async def _pick(self, *, folder, model=False, executable=False):
         from nicegui import app
         from webview import FileDialog
 
@@ -392,6 +404,7 @@ class NativeProfileBinding:
                 allow_multiple=False,
                 file_types=() if folder else
                     ('ONNX model (*.onnx)', 'All files (*.*)') if model else
+                    ('Executable files (*.exe;*.bat;*.cmd;*.com)', 'All files (*.*)') if executable else
                     ('Cookie files (*.txt)', 'All files (*.*)'),
             )
             if self._closed or not selected:
@@ -408,6 +421,9 @@ class NativeProfileBinding:
 
     async def pick_model(self):
         return await self._pick(folder=False, model=True)
+
+    async def pick_external_viewer(self):
+        return await self._pick(folder=False, executable=True)
 
     async def verify_auth(self, cookie_file):
         return (await self.check_authentication(cookie_file)).ok

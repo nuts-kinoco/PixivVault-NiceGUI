@@ -615,10 +615,36 @@ class JobService:
                 raise
             return tuple(sorted(retire))
 
+    def _move_queued_locked(self, job_id: str, delta: int) -> bool:
+        entries = list(self._jobs.items())
+        queued_indices = [index for index, (_, item) in enumerate(entries) if item.state == "queued"]
+        position = next((idx for idx, entry_idx in enumerate(queued_indices)
+                         if entries[entry_idx][0] == job_id), None)
+        if position is None:
+            return False
+        target_position = position + delta
+        if not 0 <= target_position < len(queued_indices):
+            return False
+        src_index = queued_indices[position]
+        dst_index = queued_indices[target_position]
+        src_id, src_job = entries[src_index]
+        dst_id, dst_job = entries[dst_index]
+        entries[src_index] = (
+            dst_id,
+            replace(dst_job, revision=dst_job.revision + 1, control_revision=dst_job.control_revision + 1),
+        )
+        entries[dst_index] = (
+            src_id,
+            replace(src_job, revision=src_job.revision + 1, control_revision=src_job.control_revision + 1),
+        )
+        self._commit(dict(entries))
+        return True
+
     def control(self, job_id: str, action: str, expected_revision: int | None = None,
                 expected_control_revision: int | None = None) -> bool:
         with self._condition:
-            if self._closing or self._fatal or (self._native_exit_freeze and action in {"retry", "resume"}):
+            if (self._closing or self._fatal
+                    or (self._native_exit_freeze and action in {"retry", "resume", "move_up", "move_down"})):
                 return False
             job = self._jobs.get(job_id)
             if job is None or (expected_revision is not None and (
@@ -649,6 +675,8 @@ class JobService:
                 if self._thread is None:
                     self._thread = Thread(target=self._work, name="pixivvault-jobs", daemon=True)
                     self._thread.start()
+            elif action in {"move_up", "move_down"} and job.state == "queued":
+                return self._move_queued_locked(job_id, -1 if action == "move_up" else 1)
             else:
                 return False
             return True

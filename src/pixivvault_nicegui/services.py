@@ -28,6 +28,21 @@ _LOG = logging.getLogger(__name__)
 _SCHEDULER_CONFIRMATION_DRAIN_SECONDS = 5.0
 
 
+def _managed_author_saved_works(downloads):
+    for_diff = getattr(downloads, 'saved_receipts_with_dates_for_diff', None)
+    if callable(for_diff):
+        return {receipt['work_id']: (digest, date, relative, present)
+                for relative, receipt, digest, date, present in for_diff()}
+    with_dates = getattr(downloads, 'saved_receipts_with_dates', None)
+    if callable(with_dates):
+        return {receipt['work_id']: (digest, date, relative, True)
+                for relative, receipt, digest, date in with_dates()}
+    current_date = getattr(downloads, 'saved_update_date', None)
+    return {receipt['work_id']: (digest, current_date(receipt['work_id'])
+            if callable(current_date) else None, relative)
+            for relative, receipt, digest in downloads.saved_receipts()}
+
+
 @contextmanager
 def _managed_admission_stage(stage):
     try:
@@ -544,6 +559,8 @@ class ApplicationServices:
         self._author_owned_pins: dict[str, frozenset[str]] = {}
         self._managed_receipts = ()
         self._managed_catalog_snapshot = None
+        self._managed_unreadable_works = ()
+        self._last_logged_unreadable_works = ()
         self._managed_library_snapshot = LibrarySnapshot(())
         self._managed_local_bookmarks = ()
         self._legacy_library_snapshot = None
@@ -654,6 +671,7 @@ class ApplicationServices:
         self._viewer_page_lock = Lock()
         self._legacy_export_lock = Lock()
         self._legacy_export_stop = Event()
+        self._lightweight_backup_lock = Lock()
         def require_no_unmigrated_root_stop(root):
             # A new native profile is not allowed to adopt old media storage
             # while ignoring a stop already persisted there by a different
@@ -681,6 +699,7 @@ class ApplicationServices:
             try:
                 self.managed_downloads = ManagedPixivDownloads(
                     Path(pixiv_download_root), live_client, resolve_record=self._resolve_managed_record)
+                self.managed_downloads._unreadable_observer = self._observe_managed_unreadable
                 if self._legacy_library_snapshot is not None:
                     from .legacy_quarantine import LegacyQuarantine
                     self.legacy_quarantine = LegacyQuarantine(
@@ -874,6 +893,7 @@ class ApplicationServices:
                 legacy_settings = self._legacy_preference_values(LEGACY_GENERAL_PREFERENCE_KEYS)
                 self.preferences = PreferencesStore(Path(preferences_root) / 'preferences.sqlite3',
                                                     legacy_settings=legacy_settings)
+                self._bind_desktop_external_viewer()
                 self._apply_display_image_concurrency(self.preferences.snapshot())
                 from .local_tagger import TaggerManager
                 self.local_tagger = TaggerManager(self.preferences, provider=lambda: self._egara_provider)
@@ -1107,7 +1127,7 @@ class ApplicationServices:
             return ()
         pages, managed = [], set()
         if self.managed_downloads is not None:
-            current = self.managed_downloads.catalog_snapshot(verify_pages=False)
+            current = self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False)
             managed = set(current.source_pages)
             pages.extend((wid, page + 1) for wid, numbers in current.source_pages.items() for page in numbers)
         legacy = self._similarity_legacy_inputs
@@ -1401,7 +1421,22 @@ class ApplicationServices:
                             'visual_preference_thumb_prefetch'))
         if self.notifications is not None and self.notifications.available:enabled.add('enable_notifications')
         if self.tray is not None and self.tray.available:enabled.add('minimize_to_tray')
+        if (self.preferences is not None and self.desktop is not None
+                and getattr(self.desktop, 'launcher', None) is not None):
+            enabled.add('external_viewer_path')
         return enabled
+
+    def _bind_desktop_external_viewer(self):
+        desktop = getattr(self, 'desktop', None)
+        if (desktop is not None and self.preferences is not None
+                and callable(getattr(desktop, 'set_external_viewer', None))
+                and getattr(desktop, 'external_viewer', None) is None):
+            desktop.set_external_viewer(self._configured_external_viewer)
+
+    def _configured_external_viewer(self):
+        if self.closing or self.preferences is None:
+            return ''
+        return self.preferences.get_setting('external_viewer_path', '')
 
     def _ensure_pixiv_actions_owner(self):
         with self._pixiv_actions_lock:
@@ -1815,8 +1850,9 @@ class ApplicationServices:
         source = self._legacy_library_snapshot or self.library
         saved={work.work_id for work in source.works}
         if self.managed_downloads is not None:
-            current = self.managed_downloads.catalog_snapshot()
+            current = self.managed_downloads.catalog_snapshot_tolerant()
             saved.difference_update(current.source_pages)
+            saved.difference_update(item.work_id for item in current.unreadable)
             saved.update(key for key, pages in current.source_pages.items() if pages)
         if self.ugoira is not None:
             saved.update(entry['spec']['work_id'] for entry in self.ugoira.library())
@@ -2014,6 +2050,38 @@ class ApplicationServices:
                 Path(self.library_readonly_db), Path(self.preferences_root) / 'exports',
                 image_root=self.library_image_root if include_images else None,
                 cancelled=self._legacy_export_stop.is_set)
+
+    def lightweight_backup_available(self) -> bool:
+        """Lightweight data backup is available whenever at least one owned data store exists."""
+        if self.closing or self.closed:
+            return False
+        from .lightweight_backup import collect_service_backup_targets
+        targets, _ = collect_service_backup_targets(self)
+        return bool(targets)
+
+    def create_lightweight_backup(self, destination, *, _before_publish=None):
+        """Create a verified read-only backup of lightweight data in the chosen folder."""
+        from . import lightweight_backup
+        from .shared_events import emit_shared
+        with self._lightweight_backup_lock:
+            if self.closing or self.closed:
+                raise lightweight_backup.LightweightBackupError(
+                    'io_error', 'アプリ終了処理中のためバックアップを作成できません。')
+            targets, protected = lightweight_backup.collect_service_backup_targets(self)
+            try:
+                result = lightweight_backup.create_lightweight_backup(
+                    targets, destination, protected_roots=protected,
+                    _before_publish=_before_publish)
+            except lightweight_backup.LightweightBackupError as exc:
+                emit_shared(self, f'データバックアップに失敗しました: {exc}', level='error')
+                raise
+            emit_shared(
+                self,
+                f'データバックアップを作成しました: {result.path}（{result.file_count}件 / '
+                f'{lightweight_backup.format_bytes(result.total_bytes)}）',
+                level='success',
+            )
+            return result
 
     async def recent_legacy_backup_authors(self):
         """Read the original H01 author history without touching its DB or files.
@@ -2585,18 +2653,7 @@ class ApplicationServices:
         if self.closing or self.managed_downloads is None:
             raise RuntimeError('managed downloads unavailable')
 
-        def verified():
-            with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
-            if callable(with_dates):
-                return {receipt['work_id']: (digest, date, relative)
-                        for relative, receipt, digest, date in with_dates()}
-            items = self.managed_downloads.saved_receipts()
-            current_date = getattr(self.managed_downloads, 'saved_update_date', None)
-            return {receipt['work_id']: (digest, current_date(receipt['work_id'])
-                    if callable(current_date) else None, relative)
-                    for relative, receipt, digest in items}
-
-        result = await asyncio.to_thread(verified)
+        result = await asyncio.to_thread(_managed_author_saved_works, self.managed_downloads)
         if self.closing:
             raise RuntimeError('managed downloads unavailable')
         return result
@@ -2659,30 +2716,24 @@ class ApplicationServices:
                 legacy_scan = None
             saved = saved_snapshot
             if saved is None:
-                with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
-                if callable(with_dates):
-                    saved = {receipt['work_id']: (digest, date, relative)
-                             for relative, receipt, digest, date in with_dates()}
-                else:
-                    items = self.managed_downloads.saved_receipts()
-                    current_date = getattr(self.managed_downloads, 'saved_update_date', None)
-                    saved = {receipt['work_id']: (digest, current_date(receipt['work_id'])
-                             if callable(current_date) else None, relative)
-                             for relative, receipt, digest in items}
+                saved = _managed_author_saved_works(self.managed_downloads)
             output = []
             for work in works:
                 if work['type'] not in (0, 1):
                     continue
                 prior = saved.get(work['id'])
                 legacy = legacy_scan.saved.get(work['id']) if legacy_scan is not None else None
-                difference = decide_difference(
-                    saved=prior is not None or legacy is not None,
-                    remote_update_date=work['update_date'],
-                    saved_update_date=(prior[1] if prior is not None else
-                                       legacy.update_date if legacy is not None else None),
-                    deleted=legacy.deleted if legacy is not None and prior is None else False,
-                    files_present=(True if prior is not None else
-                                   legacy.files_present if legacy is not None else None))
+                if prior is not None and len(prior) > 3 and prior[3] is False and work['update_date']:
+                    difference = Difference.MISSING
+                else:
+                    difference = decide_difference(
+                        saved=prior is not None or legacy is not None,
+                        remote_update_date=work['update_date'],
+                        saved_update_date=(prior[1] if prior is not None else
+                                           legacy.update_date if legacy is not None else None),
+                        deleted=legacy.deleted if legacy is not None and prior is None else False,
+                        files_present=(True if prior is not None else
+                                       legacy.files_present if legacy is not None else None))
                 if bridge is not None and not complete and prior is None:
                     difference = Difference.UNKNOWN
                 if bridge is None and self.library_repository is not None and prior is None:
@@ -2853,13 +2904,15 @@ class ApplicationServices:
         if any(isinstance(intent, ManagedAuthorIntent) for _, intent in interrupted):
             verified = {receipt['work_id']: (relative, receipt, digest, date)
                         for relative, receipt, digest, date
-                        in self.managed_downloads.saved_receipts_with_dates()}
+                        in self._managed_read_dates()}
         for job, intent in interrupted:
             if isinstance(intent, RemoteBookmark):
                 self.static_jobs.reconcile_interrupted(job.job_id)
                 continue
             if not isinstance(intent, ManagedAuthorIntent):
                 raise ValueError("managed job has no durable accepted request")
+            if any(item.work_id == intent.work_id for item in self.managed_unreadable_works()):
+                continue
             match = verified.get(intent.work_id)
             active = self.managed_downloads._generations.current(intent.work_id)
             fingerprint = accepted_author_fingerprint(intent, job.job_id)
@@ -3122,9 +3175,42 @@ class ApplicationServices:
         self._managed_receipts = receipts
         self._managed_catalog_snapshot = managed_version
         self._cached_local_bookmarks = visible_local
+        unreadable = tuple(getattr(catalog, 'unreadable_works', ()))
+        self._managed_unreadable_works = unreadable
+        if unreadable:
+            if unreadable != self._last_logged_unreadable_works:
+                from .shared_events import emit_shared
+                emit_shared(self, self.managed_unreadable_notice(), level='error')
+                self._last_logged_unreadable_works = unreadable
+        else:
+            self._last_logged_unreadable_works = ()
         discovery = getattr(self, 'discovery', None)
         if discovery is not None and self.local_tag_view is not None and not self.closing:
             discovery.refresh_saved_seeds()
+
+    def _observe_managed_unreadable(self, unreadable, verify_pages):
+        if not verify_pages:
+            current = {item.work_id: item for item in unreadable}
+            for item in self._managed_unreadable_works:
+                if item.work_id not in current:
+                    current[item.work_id] = item
+            unreadable = tuple(sorted(current.values(), key=lambda item: item.work_id))
+        self._managed_unreadable_works = tuple(unreadable)
+
+    def _managed_read_dates(self, *, verify_pages=True):
+        reader = getattr(self.managed_downloads, 'saved_receipts_with_dates_tolerant', None)
+        if reader is None:
+            reader = self.managed_downloads.saved_receipts_with_dates
+        return reader() if verify_pages else reader(verify_pages=False)
+
+    def managed_unreadable_works(self) -> tuple:
+        """Read-only tuple of managed works excluded during library construction."""
+        return self._managed_unreadable_works
+
+    def managed_unreadable_notice(self) -> str:
+        """Fixed-format status text for managed works excluded from the library list."""
+        from .managed_downloads import format_unreadable_managed_works_notice
+        return format_unreadable_managed_works_notice(self._managed_unreadable_works)
 
     def _remote_images(self, records, *, reader=_CURRENT_IMAGE_READER):
         if reader is _CURRENT_IMAGE_READER:
@@ -4537,7 +4623,7 @@ class ApplicationServices:
             return {}
         repository = self.library_repository
         legacy_works = repository.saved_work_keys() if repository is not None else ()
-        with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
+        with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates_tolerant', None) or getattr(self.managed_downloads, 'saved_receipts_with_dates', None)
         receipts = with_dates(verify_pages=False) if callable(with_dates) else ()
         other_works = set()
         if self.novel_jobs is not None:
@@ -4988,11 +5074,7 @@ class ApplicationServices:
 
     def _metadata_candidates(self, ledger, limit):
         from .metadata_policy import MetadataCandidate, select_candidates
-        try:
-            receipts = self.managed_downloads.catalog_snapshot(verify_pages=False).receipts
-        except Exception:
-            # 保存済みの 1 件が壊れていても、一覧全体を止めない。壊れた作品だけ候補から外す。
-            receipts, _skipped = self.managed_downloads.saved_receipts_tolerant(verify_pages=False)
+        receipts = self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False).receipts
         rows = []
         for _relative, receipt, digest in receipts:
             try:
@@ -5090,10 +5172,7 @@ class ApplicationServices:
             return MetadataStatus()
         cached = self._metadata_total_cache
         if cached is None or time.monotonic() - cached[0] > 60:
-            try:
-                total = len(self.managed_downloads.catalog_snapshot(verify_pages=False).receipts)
-            except Exception:
-                total = cached[1] if cached is not None else 0
+            total = len(self.managed_downloads.catalog_snapshot_tolerant(verify_pages=False).receipts)
             cached = self._metadata_total_cache = (time.monotonic(), total)
         total = cached[1]
         counts = self.managed_metadata_progress()

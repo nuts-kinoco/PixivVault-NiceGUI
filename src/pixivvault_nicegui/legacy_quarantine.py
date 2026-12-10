@@ -26,8 +26,11 @@ from .local_media_adapter import (
 )
 from .managed_downloads import (ManagedDownloadError, _safe_path, _write, _read_bounded,
                                 _json_unique, _fsync_dir, MARKER, IDENTITY)
-from .managed_quarantine import (QuarantineResult, QuarantineSnapshot, TrashEmptyResult,
-                                 check_trash_confirmation, inspect_quarantine_copy)
+from .managed_quarantine import (QuarantineIssueEntry, QuarantineListing, QuarantineResult,
+                                 QuarantineSnapshot, QuarantineWorkEntry, TrashEmptyResult,
+                                 _iso_mtime, check_trash_confirmation, inspect_quarantine_copy,
+                                 inspect_quarantine_copy_detail, quarantine_issue_reason,
+                                 sort_quarantine_issues, sort_quarantine_works)
 from .library_models import LibrarySnapshot
 from .media import ImageBlob
 from .managed_root_writer import fenced_writer, writer_fence
@@ -571,6 +574,76 @@ class LegacyQuarantine:
         return QuarantineSnapshot('ready',count,total,len(items),
                                   self.root if self.root and native_io_path(self.root).exists() else None,
                                   state['revision'],missing,corrupt,0,purgeable,purgeable_bytes)
+
+    def list_entries(self):
+        """Read-only per-work list of legacy quarantined pages and issue rows."""
+        state=self.state(verify_outputs=False,recover=False)
+        items=state['exclusions'].values()
+        location=self.root if self.root and native_io_path(self.root).exists() else None
+        count=missing=corrupt=0
+        buckets={}
+        issues=[]
+        op_times={}
+        for item in items:
+            wid=item['work_id'];page=item['page']
+            work=self.catalog.works.get(wid)
+            title=work.artwork.title if work is not None else ''
+            author_id=work.author_id if work is not None else ''
+            author_name=work.display_author_name if work is not None else ''
+            total_pages=(work.page_count if work.page_count_known else None) if work is not None else None
+            copy_path=self._path(item['copy'])
+            parts=PurePosixPath(item['copy']).parts
+            op_id=parts[1] if len(parts)>=2 else ''
+            parent=copy_path.parent
+            if parent not in op_times:
+                op_times[parent]=_iso_mtime(parent/'state.json')
+            op_time=op_times[parent] or _iso_mtime(copy_path)
+            bucket=buckets.get(wid)
+            if bucket is None:
+                bucket={
+                    'work_id':wid,'title':title,'author_id':author_id,'author_name':author_name,
+                    'total_pages':total_pages,'pages':set(),'quarantined_at':None,
+                    'healthy':0,'missing':0,'corrupt':0,'purged':0,
+                }
+                buckets[wid]=bucket
+            bucket['pages'].add(page)
+            if op_time and (bucket['quarantined_at'] is None or op_time>bucket['quarantined_at']):
+                bucket['quarantined_at']=op_time
+            if item.get('purged'):
+                bucket['purged']+=1
+                continue
+            status,_,detail=inspect_quarantine_copy_detail(copy_path,item['size'],item['sha256'])
+            if status=='missing':
+                missing+=1;bucket['missing']+=1
+                issues.append(QuarantineIssueEntry(
+                    'missing',wid,page,title,author_id,author_name,
+                    quarantine_issue_reason('missing'),op_time,'legacy',op_id,
+                ))
+            elif status=='corrupt':
+                corrupt+=1;bucket['corrupt']+=1
+                issues.append(QuarantineIssueEntry(
+                    'corrupt',wid,page,title,author_id,author_name,
+                    quarantine_issue_reason('corrupt',detail),op_time,'legacy',op_id,
+                ))
+            else:
+                count+=1;bucket['healthy']+=1
+        if self.state(verify_outputs=False,recover=False)['revision']!=state['revision']:
+            raise ValueError('legacy quarantine snapshot changed')
+        works=sort_quarantine_works(
+            QuarantineWorkEntry(
+                work_id=b['work_id'],title=b['title'],author_id=b['author_id'],author_name=b['author_name'],
+                excluded_pages=tuple(sorted(b['pages'])),total_pages=b['total_pages'],
+                quarantined_at=b['quarantined_at'],healthy_count=b['healthy'],
+                missing_count=b['missing'],corrupt_count=b['corrupt'],purged_count=b['purged'],
+                source='legacy',
+            )
+            for b in buckets.values() if b['pages']
+        )
+        return QuarantineListing(
+            'ready' if location is not None else 'uncreated',
+            state['revision'],works,sort_quarantine_issues(issues),
+            len(items),count,missing,corrupt,0,
+        )
 
     def _delete_copy(self,relative):
         """Delete exactly one exclusion copy; state.json and active ZIPs share its folder."""

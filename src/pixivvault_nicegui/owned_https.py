@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from functools import lru_cache
 import http.client
 import io
+import re
 from select import select
 import socket
 import ssl
@@ -205,6 +206,17 @@ class HTTPSOwner:
             raise TimeoutError('HTTPS request interrupted')
 
 
+class _CompleteHeaderReader:
+    def __init__(self, stream):
+        self._stream = stream
+
+    def readline(self, limit):
+        line = self._stream.readline(limit)
+        if len(line) < limit and not line.endswith(b'\r\n'):
+            raise ConnectionError('incomplete HTTPS response headers')
+        return line
+
+
 class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
     """Report parsed numeric status before http.client parses headers.
 
@@ -220,6 +232,7 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         self._pixiv_stop = pixiv_stop
         self._deferred_stop = deferred_stop
         self._pending_stop = None
+        self._strict_403_framing = False
 
     def read1(self, size=-1):
         # The response file can still own the socket after http.client or
@@ -228,6 +241,50 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         if self.fp is not None:
             self._read_socket.settimeout(self._status_owner.remaining())
         return super().read1(size)
+
+    def begin(self):
+        stream = self.fp
+        try:
+            super().begin()
+        except OSError:
+            if self._strict_403_framing:
+                self._status_owner._single_work_403_headers_incomplete = True
+            raise
+        finally:
+            if self._strict_403_framing:
+                self.fp = stream
+        if (self._strict_403_framing and not self.chunked
+                and self.headers.get('Transfer-Encoding', '').strip().lower() == 'chunked'):
+            # Use the same optional whitespace as the 403 framing check.
+            self.chunked = True
+            self.chunk_left = None
+            self.length = None
+
+    def _get_chunk_left(self):
+        if self._strict_403_framing and self.chunk_left == 0:
+            if self._safe_read(2) != b'\r\n':
+                raise http.client.IncompleteRead(b'')
+            self.chunk_left = None
+        return super()._get_chunk_left()
+
+    def _read_next_chunk_size(self):
+        if not self._strict_403_framing:
+            return super()._read_next_chunk_size()
+        line = self.fp.readline(http.client._MAXLINE + 1)
+        if len(line) > http.client._MAXLINE:
+            raise http.client.LineTooLong("chunk size")
+        size = line[:-2].partition(b';')[0]
+        if not line.endswith(b'\r\n') or not re.fullmatch(rb'[0-9a-fA-F]+', size):
+            raise http.client.IncompleteRead(b'')
+        return int(size, 16)
+
+    def _read_and_discard_trailer(self):
+        if not self._strict_403_framing:
+            return super()._read_and_discard_trailer()
+        # http.client accepts EOF after a zero chunk. A 403 needs a
+        # positively complete response before clearing the deferred STOP.
+        if http.client._read_headers(self.fp)[-1] != b'\r\n':
+            raise http.client.IncompleteRead(b'')
 
     def _read_status(self):
         owner = self._status_owner
@@ -251,7 +308,10 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
             owner.status_line_status = status
             try:
                 if self._pixiv_stop and status in STOP_STATUSES:
-                    deferred = status == self._deferred_stop
+                    self._strict_403_framing = (
+                        complete and status == 403 and getattr(owner, '_defer_single_work_403', False)
+                    )
+                    deferred = status == self._deferred_stop or self._strict_403_framing
                     if deferred:
                         self._pending_stop = status
                     self._observe_stop(status, deferred=deferred)
@@ -263,6 +323,8 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
                     observer(status, complete=complete)
         if not complete:
             raise http.client.BadStatusLine('invalid or incomplete HTTPS status line')
+        if self._strict_403_framing:
+            self.fp = _CompleteHeaderReader(stream)
         return version, status, reason
 
     @staticmethod

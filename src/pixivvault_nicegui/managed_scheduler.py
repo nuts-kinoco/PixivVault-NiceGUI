@@ -1034,7 +1034,8 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
     try:
         saved = {receipt['work_id']: (digest, date, relative)
                  for relative, receipt, digest, date
-                 in services.managed_downloads.saved_receipts_with_dates()}
+                 in (services._managed_read_dates() if hasattr(services, '_managed_read_dates')
+                     else services.managed_downloads.saved_receipts_with_dates())}
         reader = services.live_client
         full_reader = getattr(reader, 'get_author_artworks_complete', None)
         if not callable(full_reader):
@@ -1086,6 +1087,10 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                 if work['user_id'] != author_id:
                     raise ScheduleError('complete inventory author changed')
                 if wid in pending:
+                    deferred += 1
+                    continue
+                unreadable = getattr(services, 'managed_unreadable_works', lambda: ())()
+                if any(item.work_id == wid for item in unreadable):
                     deferred += 1
                     continue
                 prior = saved.get(wid)
@@ -1288,6 +1293,10 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
             for c in rows:
                 _require_managed_network_allowed(services)
                 listing.scope.verify_current(services)
+                if (c.kind == 'illustration' and c.difference == Difference.MISSING
+                        and c.prior_token is not None):
+                    deferred += 1
+                    continue
                 if not c.eligible:
                     deferred+=1
                     if ledger is not None and c.difference == Difference.SKIPPED:

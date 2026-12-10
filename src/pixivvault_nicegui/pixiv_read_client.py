@@ -15,6 +15,7 @@ import io
 import json
 import math
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 from http.cookiejar import CookieJar, DefaultCookiePolicy, MozillaCookieJar
 from pathlib import Path
 import re
@@ -37,6 +38,7 @@ from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, status_line_unverifi
 
 COOKIE_LIMIT = 1024 * 1024
 JSON_LIMIT = 2 * 1024 * 1024
+_SINGLE_WORK_KINDS = frozenset(("artwork", "pages", "novel", "ugoira_meta"))
 HTML_LIMIT = 8 * 1024 * 1024
 MAX_IDENTITY_META = 1
 MAX_IDENTITY_SCRIPTS = 1
@@ -131,10 +133,11 @@ class ResponseRejected(PixivReadError):
 class HTTPStatusRejected(ResponseRejected):
     """HTTP status preserved for conservative failure classification only."""
 
-    def __init__(self, status_code: int):
+    def __init__(self, status_code: int, *, single_work_denied=False):
         if type(status_code) is not int or not 100 <= status_code <= 599:
             raise ValueError('invalid HTTP status')
         self.status_code = status_code
+        self.single_work_denied = single_work_denied
         super().__init__()
 
 
@@ -480,6 +483,90 @@ class _ReadResponse:
     auth_epoch: int | None = field(default=None, repr=False)
 
 
+def _read_bounded_body(response, headers, request, limit, deadline, owner, *, verify_framing=False):
+    if sum(len(str(k)) + len(str(v)) for k, v in headers.items()) > MAX_HEADER_BYTES:
+        raise ResponseLimitExceeded()
+    encoding = headers.get("Content-Encoding", "").strip().lower()
+    if len(getattr(headers, "get_all", lambda *_: [])("Content-Encoding", [])) > 1:
+        raise ResponseRejected()
+    decoder = None
+    if encoding == "gzip" and request.get_header("Accept-encoding") == "gzip":
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding not in ("", "identity"):
+        raise ResponseRejected()
+    length = headers.get("Content-Length")
+    if verify_framing:
+        lengths = headers.get_all("Content-Length", [])
+        encodings = headers.get_all("Transfer-Encoding", [])
+        if (headers.defects or len(lengths) > 1
+                or (encodings and (lengths or [v.strip().lower() for v in encodings] != ["chunked"]))):
+            raise ResponseRejected()
+        if owner is not None and not lengths and not encodings:
+            # EOF alone cannot prove a complete response on an owned socket.
+            raise IncompleteRead(b'')
+    if length is not None:
+        if not re.fullmatch(r"[0-9]{1,12}", length.strip()):
+            raise ResponseRejected()
+        if int(length) > limit:
+            raise ResponseLimitExceeded()
+    read = getattr(response, "read1", None)
+    if not callable(read):
+        read = getattr(getattr(response, "fp", None), "read1", None)
+    if not callable(read):
+        read = response.read  # Compatibility for explicitly injected test responses.
+    data = bytearray()
+    wire_bytes = 0
+    while True:
+        _check_time(deadline)
+        if owner is not None:
+            owner.check()
+        chunk = read(min(65536, limit + 1 - wire_bytes))
+        _check_time(deadline)
+        if owner is not None:
+            owner.check()
+        if not chunk:
+            break
+        wire_bytes += len(chunk)
+        if wire_bytes > limit:
+            raise ResponseLimitExceeded()
+        if decoder is None:
+            data.extend(chunk)
+        else:
+            data.extend(decoder.decompress(chunk, limit + 1 - len(data)))
+            if len(data) > limit:
+                raise ResponseLimitExceeded()
+            if decoder.unused_data:
+                raise ResponseRejected()
+    if verify_framing and length is not None and wire_bytes != int(length):
+        raise IncompleteRead(b'')
+    if decoder is not None and not decoder.eof:
+        raise ResponseRejected()
+    if getattr(response, "length", None) not in (None, 0):
+        raise ResponseRejected()
+    return bytes(data)
+
+
+def _verify_single_work_403(response, headers, request, limit, deadline, owner):
+    """Keep only the structured error proof, never the Pixiv message or body."""
+    if headers is None:
+        return False
+    media_types = headers.get_all('Content-Type', [])
+    if len(media_types) != 1:
+        return False
+    media_type = media_types[0].split(';', 1)[0].strip().lower()
+    if media_type != 'application/json' and not re.fullmatch(r"application/[a-z0-9!#$%&'*.^_+-]+\+json", media_type):
+        return False
+    try:
+        body = _read_bounded_body(response, headers, request, min(limit, 65536),
+                                  deadline, owner, verify_framing=True)
+        packet = json.loads(body, object_pairs_hook=_payload_unique_keys,
+                            parse_constant=_payload_invalid_constant)
+    except (ValueError, UnicodeError, RecursionError, zlib.error,
+            ResponseRejected, ResponseLimitExceeded, InvalidPayload):
+        return False
+    return type(packet) is dict and packet.get('error') is True
+
+
 def _read_response(opener, request: Request, timeout: float,
                    limit: int, deadline: float, *, owner=None,
                    observe_status=None, capture_cookies=False):
@@ -505,56 +592,9 @@ def _read_response(opener, request: Request, timeout: float,
                 if type(status) is int and 100<=status<=599:raise HTTPStatusRejected(status)
                 raise ResponseRejected()
             headers = response.headers
-            if sum(len(str(k)) + len(str(v)) for k, v in headers.items()) > MAX_HEADER_BYTES:
-                raise ResponseLimitExceeded()
-            encoding = headers.get("Content-Encoding", "").strip().lower()
-            if len(getattr(headers, "get_all", lambda *_: [])("Content-Encoding", [])) > 1:
-                raise ResponseRejected()
-            decoder = None
-            if encoding == "gzip" and request.get_header("Accept-encoding") == "gzip":
-                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            elif encoding not in ("", "identity"):
-                raise ResponseRejected()
-            length = headers.get("Content-Length")
-            if length is not None:
-                if not re.fullmatch(r"[0-9]{1,12}", length.strip()):
-                    raise ResponseRejected()
-                if int(length) > limit:
-                    raise ResponseLimitExceeded()
-            read = getattr(response, "read1", None)
-            if not callable(read):
-                read = getattr(getattr(response, "fp", None), "read1", None)
-            if not callable(read):
-                read = response.read  # Compatibility for explicitly injected test responses.
-            data = bytearray()
-            wire_bytes = 0
-            while True:
-                _check_time(deadline)
-                if owner is not None:
-                    owner.check()
-                chunk = read(min(65536, limit + 1 - wire_bytes))
-                _check_time(deadline)
-                if owner is not None:
-                    owner.check()
-                if not chunk:
-                    break
-                wire_bytes += len(chunk)
-                if wire_bytes > limit:
-                    raise ResponseLimitExceeded()
-                if decoder is None:
-                    data.extend(chunk)
-                else:
-                    data.extend(decoder.decompress(chunk, limit + 1 - len(data)))
-                    if len(data) > limit:
-                        raise ResponseLimitExceeded()
-                    if decoder.unused_data:
-                        raise ResponseRejected()
-            if decoder is not None and not decoder.eof:
-                raise ResponseRejected()
-            if getattr(response, "length", None) not in (None, 0):
-                raise ResponseRejected()
+            data = _read_bounded_body(response, headers, request, limit, deadline, owner)
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():
-                return bytes(data)
+                return data
             get_all = getattr(headers, 'get_all', None)
             values = (get_all('Set-Cookie', []) if callable(get_all) else
                       ([headers['Set-Cookie']] if headers.get('Set-Cookie') is not None else []))
@@ -562,7 +602,7 @@ def _read_response(opener, request: Request, timeout: float,
                     or any(type(value) is not str or len(value) > MAX_HEADER_BYTES for value in values)
                     or sum(len(value) for value in values) > MAX_HEADER_BYTES):
                 raise ResponseLimitExceeded()
-            return _ReadResponse(bytes(data), tuple(values))
+            return _ReadResponse(data, tuple(values))
     except PixivReadError:
         raise
     except zlib.error:
@@ -574,15 +614,33 @@ def _read_response(opener, request: Request, timeout: float,
             observe_status(status)
         if owner is not None:
             owner.response(exc)
-        else:
-            try:
-                exc.close()
-            except Exception:
-                pass
+        from .request_policy import _SINGLE_WORK_403
+        denied = incomplete = False
+        try:
+            if (status == 403 and _SINGLE_WORK_403.get() and exc.fp is not None
+                    and (owner is None or owner.status_line_complete)):
+                denied = _verify_single_work_403(exc.fp, exc.headers, request, limit, deadline, owner)
+        except (OSError, IncompleteRead, ReadDeadlineExceeded):
+            incomplete = True
+        finally:
+            if owner is None:
+                try:
+                    exc.close()
+                except Exception:
+                    denied = False
         if type(status) is int and 100 <= status <= 599:
-            raise HTTPStatusRejected(status) from None
+            rejected = HTTPStatusRejected(status, single_work_denied=denied)
+            if incomplete:
+                rejected._single_work_403_incomplete = True
+            raise rejected from None
         raise ResponseRejected() from None
     except (URLError, OSError, ValueError) as error:
+        if getattr(owner, '_single_work_403_headers_incomplete', False):
+            # The 403 status was recorded, but opening the response failed
+            # before the body could supply evidence.
+            rejected = HTTPStatusRejected(403)
+            rejected._single_work_403_incomplete = True
+            raise rejected from None
         # The owned HTTPS socket timeout is derived from this attempt's
         # absolute deadline. On Windows it can fire a few milliseconds before
         # monotonic() crosses that boundary, while the watchdog still owns
@@ -621,11 +679,12 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             raise ResponseRejected()
         effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         from .request_policy import (
-            _FRESH_GET, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
+            _FRESH_GET, _SINGLE_WORK_403, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
             serial_get_checkpoint, serial_get_is_managed,
         )
         api = parsed.netloc == "www.pixiv.net" and port == 443
         keep_alive = api and not _FRESH_GET.get()
+        single_work_403 = api and bool(_SINGLE_WORK_403.get())
         if api and limit == JSON_LIMIT:
             request.add_header("Accept-Encoding", "gzip")
         fatal_status_seen = None
@@ -638,7 +697,8 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 response_status_seen = True
             if type(status) is int and status in (401, 403, 429):
                 fatal_status_seen = status
-                record_request_rate_stop(status)
+                if status != 403 or not single_work_403:
+                    record_request_rate_stop(status)
 
         def before_send():
             if serial_get_is_managed():
@@ -655,6 +715,8 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 exchange = _ACTIVE_CDN_EXCHANGE.get()
                 if exchange is not None:
                     exchange.attach(owner)
+                owner._defer_single_work_403 = single_work_403
+                owner._single_work_403_headers_incomplete = False
                 owner._http_status_observer = observe_status
                 owner._before_send = before_send
                 opener = build_opener(ProxyHandler({}), _NoRedirects(), OwnedHTTPSHandler(owner))
@@ -669,8 +731,14 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             try:
                 self._raise_read_error(error, owner, fatal_status_seen, effective_deadline)
             except PixivReadError as rejected:
+                if single_work_403 and owner is not None and owner.send_started:
+                    rejected._single_work_get_sent = True
                 if self.revocation_unverified:
                     rejected.cleanup_failed = True
+                if isinstance(rejected, HTTPStatusRejected) and (
+                        getattr(rejected, 'cleanup_failed', False)
+                        or getattr(rejected, 'gate_cleanup_errors', ())):
+                    rejected.single_work_denied = False
                 if (fatal_status_seen is None and not response_status_seen
                         and status_line_unverified(owner)):
                     rejected.stop_status_unverified = True
@@ -858,6 +926,7 @@ class LivePixivReadClient:
         # Protect the entire identity transition, not just individual fields.
         self._identity_lock = RLock()
         self._auth_epoch = 0
+        self._single_work_403_breaker = None
         self._identity_owner = None
         self._closed = False
         self._expiry_coordinator = None
@@ -999,10 +1068,15 @@ class LivePixivReadClient:
     def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
         from .job_service import JobCancelled, JobRequestPaused
-        from .managed_network_stop_gate import ManagedNetworkStopped, _carry_gate_cleanup
+        from .managed_network_stop_gate import (
+            ManagedNetworkGateStorageError, ManagedNetworkStopped, _attach_gate_cleanup,
+            _carry_gate_cleanup, _serial_stop_turn, _trip_before_admission,
+        )
+        from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
         from .request_policy import (
-            _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, request_checkpoint,
-            request_scope, request_send_checkpoint, serial_get_wait,
+            _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, _SingleWork403Breaker,
+            is_single_work_denial, request_checkpoint, request_scope,
+            request_send_checkpoint, serial_get_wait, single_work_403_scope,
         )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
@@ -1064,7 +1138,8 @@ class LivePixivReadClient:
         transport = self._transport if display_transport is None else display_transport
         # Managed serial admission can drain a live display batch first. The
         # owned wire starts its per-request clock after the gate is acquired.
-        managed_serial = display_transport is None and getattr(transport, '_notice_gates', None) is not None
+        notice_gates = getattr(transport, '_notice_gates', None)
+        managed_serial = display_transport is None and notice_gates is not None
         per_request_deadline = deadline if managed_serial else min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         timeout = max(0.001, min(MAX_REQUEST_SECONDS, per_request_deadline - time.monotonic()))
         from .ugoira_archive import MAX_ARCHIVE_BYTES
@@ -1081,11 +1156,22 @@ class LivePixivReadClient:
                     not coordinator.matches_generation(generation)):
                 raise _ReadCookieAdvanced()
 
+        breaker = None
+        if (kind in _SINGLE_WORK_KINDS and epoch is not None and cookie_header
+                and type(self._owned_transport) is _OwnedReadTransport and managed_serial
+                and type(notice_gates[1]) is ManagedUserNetworkStopGate):
+            with self._identity_lock:
+                if self._verified_identity is not None and epoch == self._auth_epoch:
+                    if self._single_work_403_breaker is None:
+                        self._single_work_403_breaker = _SingleWork403Breaker()
+                    breaker = self._single_work_403_breaker
         fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
+        wait = serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext()
         try:
-            with fence, (serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext()):
+            with fence, wait:
                 request_send_checkpoint()
-                response = transport(request, timeout, limit, per_request_deadline)
+                with single_work_403_scope(breaker):
+                    response = transport(request, timeout, limit, per_request_deadline)
         except (JobCancelled, JobRequestPaused):
             raise
         except _SerialGetNotSent as refusal:
@@ -1100,13 +1186,43 @@ class LivePixivReadClient:
             # A pre-existing 403 has no endpoint provenance.
             account_forbidden = (
                 error.status_code == 403 and getattr(error, 'observed_response', False)
-                and kind not in ('artwork', 'pages', 'novel', 'ugoira_meta')
+                and (kind not in _SINGLE_WORK_KINDS or (breaker is not None and breaker.escalated))
             )
             if epoch is not None and (error.status_code == 401 or account_forbidden):
                 self._invalidate_identity(epoch)
             raise
         except HTTPStatusRejected as error:
-            if error.status_code in (401, 403) and epoch is not None:
+            settled_here = (breaker is not None
+                            and getattr(error, '_single_work_403_allowed', None) is breaker)
+            if settled_here:
+                local, shared = notice_gates
+                shared._settle_single_work_403(error)
+            if settled_here and not is_single_work_denial(error):
+                # Gate lock or owner cleanup can fail after the shared
+                # decision. Publish STOP before this error reaches the queue.
+                from .managed_network_stop_shared_transport import _transfer_known_stop
+
+                stopped = _carry_gate_cleanup(error, ManagedNetworkStopped(
+                    403, authority='shared' if local is None else 'both'))
+                stopped.observed_response = True
+                self._invalidate_identity(epoch)
+                with _serial_stop_turn():
+                    if local is not None:
+                        _transfer_known_stop(local, shared, stopped)
+                    else:
+                        try:
+                            _trip_before_admission(shared.trip, stopped)
+                        except ManagedNetworkGateStorageError as failure:
+                            _attach_gate_cleanup(stopped, failure)
+                raise stopped from None
+            if not settled_here:
+                error.single_work_denied = False
+                error._single_work_403_allowed = None
+            if error.status_code in (401, 403) and epoch is not None and not settled_here:
+                self._invalidate_identity(epoch)
+            raise
+        except ManagedNetworkGateStorageError:
+            if breaker is not None and breaker.escalated:
                 self._invalidate_identity(epoch)
             raise
         except PixivReadError:
@@ -1122,7 +1238,6 @@ class LivePixivReadClient:
             raise ResponseRejected() from None
         except Exception as error:
             if getattr(error, 'gate_cleanup_errors', ()):
-                from .managed_network_stop_gate import _carry_gate_cleanup
                 raise _carry_gate_cleanup(error, TransportFailed()) from None
             raise TransportFailed() from None
         _check_time(per_request_deadline)
@@ -1193,6 +1308,7 @@ class LivePixivReadClient:
     def _invalidate_identity_locked(self):
         self._verified_identity = None
         self._auth_epoch = getattr(self, '_auth_epoch', 0) + 1
+        self._single_work_403_breaker = None
 
     def _invalidate_identity(self, epoch):
         with self._identity_lock:

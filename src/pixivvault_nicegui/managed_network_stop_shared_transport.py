@@ -30,14 +30,16 @@ from .managed_network_stop_profile_scope import (
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport, _GatedReadTransport
 from .pixiv_read_client import HTTPStatusRejected
-from .request_policy import durable_stop_status, serial_get_checkpoint
+from .request_policy import durable_stop_status, serial_get_checkpoint, single_work_403_was_allowed
 
 
 def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         request, timeout, limit, deadline, *, before_send=None):
     if request.get_method() != "GET" or request.data is not None:
         raise ValueError("managed network transport accepts GET only")
-    fatal_status = None
+    from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+
+    rejected_response = None
     try:
         with _report_stop_authority('local'), local_gate.request():
             try:
@@ -49,8 +51,8 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         return transport(request, timeout, limit, deadline)
                     except HTTPError as error:
                         rejected = _http_gate_rejection(error)
-                        if isinstance(rejected, HTTPStatusRejected) and durable_stop_status(rejected.status_code):
-                            fatal_status = rejected.status_code
+                        if isinstance(rejected, HTTPStatusRejected):
+                            rejected_response = rejected
                         raise rejected from None
                     except ManagedNetworkStopped as stopped:
                         # A raw injected transport can raise Stopped itself.
@@ -59,22 +61,23 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         if stopped.status_code not in STOP_STATUSES:
                             raise ManagedNetworkGateStorageError(
                                 "invalid raw managed stop status") from None
-                        fatal_status = stopped.status_code
-                        raise _carry_gate_cleanup(stopped, HTTPStatusRejected(fatal_status)) from None
+                        rejected_response = _carry_gate_cleanup(stopped, HTTPStatusRejected(stopped.status_code))
+                        raise rejected_response from None
                     except HTTPStatusRejected as error:
-                        if durable_stop_status(error.status_code):
-                            fatal_status = error.status_code
+                        rejected_response = error
                         raise
             except ManagedNetworkGateStorageError as error:
-                if fatal_status is not None:
+                if (rejected_response is not None and not isinstance(error, SharedGetOutcomeUncertain)
+                        and durable_stop_status(rejected_response.status_code, error=rejected_response)):
                     # Shared commit can fail *after* receiving 401/403/429.
                     # The outer local gate still owns its lock: persist the
                     # fatal status here before releasing it. Never turn this
                     # storage fault into a seemingly successful STOP.
-                    _trip_local_after_shared_failure(local_gate, fatal_status, error)
+                    _trip_local_after_shared_failure(local_gate, rejected_response.status_code, error)
                 raise
     except HTTPStatusRejected as error:
-        if durable_stop_status(error.status_code):
+        if (durable_stop_status(error.status_code, error=error)
+                and not single_work_403_was_allowed(error)):
             stopped = ManagedNetworkStopped(error.status_code, authority='both')
             stopped.observed_response = True
             raise _carry_gate_cleanup(error, stopped) from None

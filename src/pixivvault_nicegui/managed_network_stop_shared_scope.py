@@ -45,7 +45,10 @@ from .managed_network_stop_transport import StaleCredentialReader, _GatedReadTra
 from .owned_https import _HTTP_STOP_OBSERVER
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError
 from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
-from .request_policy import durable_stop_status, record_request_rate_stop
+from .request_policy import (
+    _SINGLE_WORK_403, durable_stop_status, is_single_work_denial, record_request_rate_stop,
+    single_work_403_was_allowed,
+)
 
 
 _OWNER_FILE = ".pixivvault-user-stop-owner.v1.json"
@@ -94,6 +97,7 @@ class _InflightLease:
     status: int | None = None
     suffix: bytes = b''
     retain: bool = False
+    pending_single_work_403: bool = False
 
 
 # Keep the actual OS handle alive when teardown was unverified. Recovery also
@@ -268,8 +272,11 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     raise rejected
 
         token = _HTTP_STOP_OBSERVER.set(observe)
-        with _gate_cleanup(lambda: None if lease.retain else self._release_lease(identity),
-                           'shared GET intent close failed', authority='shared'):
+        def release():
+            if not (lease.retain or lease.pending_single_work_403):
+                self._release_lease(identity)
+
+        with _gate_cleanup(release, 'shared GET intent close failed', authority='shared'):
             try:
                 yield identity
             finally:
@@ -294,6 +301,53 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
         self._finish_failed_get(identity, error)
         return None
 
+    def _classify_single_work_403(self, identity, lease, error, breaker):
+        if (breaker is None or lease.suffix != _DEFERRED_STOP_SUFFIXES[403]
+                or lease.status is not None or _cleanup_unverified(error)
+                or getattr(error, 'stop_status_unverified', False)):
+            return
+        if getattr(error, '_single_work_403_incomplete', False):
+            # The status was durable but the body outcome is unknown. Release
+            # the lease and leave its deferred record for restart recovery.
+            raise SharedGetOutcomeUncertain() from None
+        if not error.single_work_denied or breaker.record(403):
+            error.single_work_denied = False
+            return
+        # Keep the durable fence and its lease across both gate unlocks
+        # and the outer transport's owner cleanup.
+        lease.pending_single_work_403 = True
+        error._single_work_403_intent = identity
+        error._single_work_403_allowed = breaker
+
+    def _settle_single_work_403(self, error):
+        identity = error._single_work_403_intent
+        with _report_stop_authority('shared'), gate_refusal_scope(self):
+            if is_single_work_denial(error):
+                completed = False
+                try:
+                    with self._exclusive():
+                        self._finish_inflight(identity)
+                        completed = True
+                except ManagedNetworkGateStorageError as failure:
+                    if completed:
+                        # The GET was settled before this separate lock's
+                        # teardown. Report the storage fault to its caller.
+                        raise
+                    _attach_gate_cleanup(error, failure)
+                else:
+                    return
+
+            lease = _LIVE_GET_LEASES.get((self.inflight_path, identity))
+            if lease is not None:
+                # Publish confirmed 403 evidence before releasing the lease,
+                # even if the subsequent SQLite STOP cannot be written.
+                observed = HTTPStatusRejected(403)
+                self._record_observed_stop(identity, observed)
+                _carry_gate_cleanup(observed, error)
+                if not lease.retain:
+                    _run_gate_cleanup(lambda: self._release_lease(identity),
+                                      'shared GET intent close failed', primary=error)
+
     @contextmanager
     def request(self):
         def settled_stop(error):
@@ -303,6 +357,7 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
 
         with super().request(after_stop=settled_stop), self._inflight() as identity:
             lease = _LIVE_GET_LEASES[self.inflight_path, identity]
+            breaker = _SINGLE_WORK_403.get()
             try:
                 yield
                 if lease.status is not None:
@@ -320,10 +375,20 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     primary.cleanup_failed = _cleanup_unverified(rejected)
                     rejected = primary
                 if isinstance(rejected, HTTPStatusRejected):
-                    record_request_rate_stop(rejected.status_code, cleanup_failed=_cleanup_unverified(rejected))
-                if isinstance(rejected, HTTPStatusRejected) and durable_stop_status(rejected.status_code):
-                    self._record_observed_stop(identity, rejected)
-                else:
+                    status = rejected.status_code
+                    if status == 403:
+                        self._classify_single_work_403(identity, lease, rejected, breaker)
+                    elif breaker is not None:
+                        breaker.record(status)
+                    record_request_rate_stop(status, cleanup_failed=_cleanup_unverified(rejected), error=rejected)
+                elif breaker is not None and getattr(rejected, '_single_work_get_sent', False):
+                    # A send with no HTTP outcome still occupies the rolling
+                    # window. It cannot establish the 200 that resets the streak.
+                    breaker.record(None)
+                if isinstance(rejected, HTTPStatusRejected) and durable_stop_status(rejected.status_code, error=rejected):
+                    if (self.inflight_path, identity) in _LIVE_GET_LEASES:
+                        self._record_observed_stop(identity, rejected)
+                elif not single_work_403_was_allowed(rejected):
                     from .pixiv_write_client import WriteValidationError
                     from .request_policy import _SerialGetNotSent
                     if (isinstance(rejected, (PixivReadError, TimeoutError, WriteValidationError, _SerialGetNotSent))
@@ -334,6 +399,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 raise rejected from None
             else:
                 self._finish_inflight(identity)
+                if breaker is not None:
+                    breaker.record(200)
 
 
 def _file_pair(value):

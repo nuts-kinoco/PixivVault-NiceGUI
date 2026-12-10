@@ -1106,8 +1106,8 @@ class ManagedDownloadView:
                     if work.get('legacy_failed'):
                         old_failures.add(work['id'])
                     rehydrate = (classification in (Difference.RESTORED, Difference.MISSING)
-                                 and work.get('legacy_diff_source') is True
-                                 and not work.get('expected_receipt_sha256'))
+                                 and (work.get('legacy_diff_source') is True
+                                      or bool(work.get('expected_receipt_sha256'))))
                     if classification not in (Difference.NEW, Difference.UPDATED) and not rehydrate:
                         deferred += 1
                         continue
@@ -1164,8 +1164,7 @@ class ManagedDownloadView:
                 date = work.get('update_date', '')
                 next_intent = (ManagedAuthorIntent(
                     record, origin, date, work.get('expected_receipt_sha256'),
-                    'updated' if classification is Difference.UPDATED and
-                                 work.get('expected_receipt_sha256') else 'new',
+                    'updated' if work.get('expected_receipt_sha256') else 'new',
                     work.get('expected_relative_receipt'))
                     if type(date) is str else None)
                 # Preserve the previously accepted operation for an identical

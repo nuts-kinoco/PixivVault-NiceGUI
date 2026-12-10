@@ -6,6 +6,7 @@ No URL, response, Cookie, or exception text is persisted by this policy.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ _SERIAL_GET_WAIT = ContextVar('pixivvault_serial_get_wait', default=None)
 _BOOKMARK_PAGE_PROGRESS = ContextVar('pixivvault_bookmark_page_progress', default=None)
 _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
 _KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
+_SINGLE_WORK_403 = ContextVar('pixivvault_single_work_403', default=None)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
@@ -188,9 +190,51 @@ def interactive_lane():
     finally:_LANE.reset(token)
 
 
-def durable_stop_status(status):
-    """401/403 remain durable; an admitted bounded GET owns its 429 retry."""
-    return status in (401,403) or status==429 and not _BOUNDED_GET_RETRY.get()
+class _SingleWork403Breaker:
+    """Outcomes for one verified reader epoch, recorded under the shared GET gate."""
+
+    def __init__(self):
+        self._recent = deque(maxlen=10)
+        self._consecutive = 0
+        self.escalated = False
+
+    def record(self, status):
+        self._recent.append(status == 403)
+        if status == 200:
+            self._consecutive = 0
+        elif status == 403:
+            self._consecutive += 1
+            self.escalated = self._consecutive >= 3 or self._recent.count(True) >= 5
+        return self.escalated
+
+
+@contextmanager
+def single_work_403_scope(candidate):
+    token = _SINGLE_WORK_403.set(candidate)
+    try:
+        yield
+    finally:
+        _SINGLE_WORK_403.reset(token)
+
+
+def is_single_work_denial(error):
+    """Only a clean decision finalized by the shared GET gate can bypass STOP."""
+    return (getattr(error, '_single_work_403_allowed', False)
+            and not getattr(error, 'cleanup_failed', False)
+            and not getattr(error, 'gate_cleanup_errors', ())
+            and not getattr(error, 'stop_status_unverified', False))
+
+
+def single_work_403_was_allowed(error):
+    breaker = _SINGLE_WORK_403.get()
+    return breaker is not None and getattr(error, '_single_work_403_allowed', None) is breaker
+
+
+def durable_stop_status(status, *, error=None):
+    """An admitted bounded GET owns its 429 retry."""
+    if status == 403:
+        return not (single_work_403_was_allowed(error) and is_single_work_denial(error))
+    return status == 401 or status == 429 and not _BOUNDED_GET_RETRY.get()
 
 
 @contextmanager
@@ -358,12 +402,12 @@ def serial_get_checkpoint(deadline=None):
         raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
 
 
-def record_request_rate_stop(status, *, cleanup_failed=False):
+def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
     """Record confirmed stops at the protected response or cleanup boundary."""
     active = _SEND_ATTEMPT.get()
     terminal_rate = (status == 429 and active is not None and _BOUNDED_GET_RETRY.get()
                      and (active.attempt >= active.limit or cleanup_failed))
-    if durable_stop_status(status) or terminal_rate:
+    if durable_stop_status(status, error=error) or terminal_rate:
         record_gate_refusal(stop=True)
     # The single fresh recovery already commits a durable STOP. Keep that
     # path owned by its gate so peers continue to see its durable authority.
@@ -1042,7 +1086,7 @@ class RequestRetryPolicy:
                 except HTTPStatusRejected as error:
                     if error.status_code == 429 and getattr(error, 'gate_cleanup_errors', ()):
                         self._stop_on_rate_limit(token, attempt+2, count)
-                    elif error.status_code == 404:
+                    elif error.status_code == 404 or is_single_work_denial(error):
                         with self._status_lock:self._records.pop(token,None)
                     else:
                         self._publish(token,'failed',attempt+2,count,status=error.status_code)
@@ -1058,7 +1102,7 @@ class RequestRetryPolicy:
                 if isinstance(error,HTTPStatusRejected):
                     status=error.status_code
                     if status not in (408,425,429) and status<500:
-                        if status == 404:
+                        if status == 404 or is_single_work_denial(error):
                             with self._status_lock:
                                 self._records.pop(token, None)
                         else:

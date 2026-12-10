@@ -101,8 +101,9 @@ class ManagedNetworkStopTransport(_GatedReadTransport):
                     # durable gate even when a higher layer handles errors.
                     raise _http_gate_rejection(error) from None
         except HTTPStatusRejected as error:
-            from .request_policy import durable_stop_status
-            if durable_stop_status(error.status_code):
+            from .request_policy import durable_stop_status, single_work_403_was_allowed
+            if (durable_stop_status(error.status_code, error=error)
+                    and not single_work_403_was_allowed(error)):
                 # The gate has persisted this status before leaving request().
                 # A plain, exact-type LivePixivReadClient must not enter the
                 # legacy retry policy's 429 wait or issue a second GET.

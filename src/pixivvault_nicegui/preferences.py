@@ -85,6 +85,7 @@ SPECS = (
     PreferenceSpec('pixiv_disk_thumbnail_cache_size_gb', '全タブ共有ディスクキャッシュ上限（GB）', '12', ('4','8','12','16','24','32'), 'キャッシュ'),
     PreferenceSpec('minimize_to_tray', '最小化時にタスクトレイに格納', '1', ('0','1'), 'Windows'),
     PreferenceSpec('enable_notifications', '通知', '1', ('0','1'), 'Windows'),
+    PreferenceSpec('external_viewer_path', '外部ビューアの実行ファイル', '', (), 'Windows'),
 )
 SPEC_BY_KEY = MappingProxyType({spec.key: spec for spec in SPECS})
 LEGACY_GENERAL_PREFERENCE_KEYS = (
@@ -256,6 +257,8 @@ class PreferencesStore:
     @staticmethod
     def _validate(key,value):
         if key in ('local_tagger_path', 'local_tagger_receipt') and type(value) is str and len(value) <= 32767 and '\x00' not in value:
+            return
+        if key == 'external_viewer_path' and type(value) is str and len(value) <= 32767 and not any(c in value for c in ('\x00', '\r', '\n')):
             return
         if key == 'download_interval' and type(value) is str and _legacy_download_interval(value) == value:
             return

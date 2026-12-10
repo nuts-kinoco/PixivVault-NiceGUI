@@ -9,6 +9,7 @@ import asyncio
 import inspect
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 from nicegui import background_tasks, ui
 
@@ -19,6 +20,10 @@ from .action_controls import (
 )
 
 from ..native_profile import NativeProfileConflict, NativeProfileError, default_save_parent
+from ..native_storage_move import (
+    MOVE_KEEP_ORIGINAL_NOTICE, StorageMoveError, copy_and_verify_storage,
+    format_bytes, has_existing_storage_data, inspect_storage_move,
+)
 
 
 class NativeProfileView:
@@ -44,8 +49,22 @@ class NativeProfileView:
         # rechecks the saved Cookie and updates the header login status.
         self.on_saved = None
         self.save_profile_settings = None
+        self.move_profile_storage = None
+        self.consume_profile_notice = None
         self.import_cookie = None
         self.apply_profile_settings = None
+        self.move_dialog = None
+        self.move_mode_radio = None
+        self.move_count_label = None
+        self.move_size_label = None
+        self.move_dest_label = None
+        self.move_dialog_status = None
+        self._move_confirm_button = None
+        self._move_cancel_button = None
+        self._move_abort_button = None
+        self._pending_move_summary = None
+        self._move_cancel_event = None
+        self._moving = False
         self.dialog = managed_dialog().props('persistent no-shake data-testid=native-profile-dialog')
 
         @background_tasks.await_on_shutdown
@@ -191,6 +210,13 @@ class NativeProfileView:
             self.status = ui.label('' if self.snapshot else '設定を読み込めません。旧設定は保持されています。').classes(
                 'pv-subtitle pv-compact-status').props(
                 'data-testid=native-profile-status role=status')
+            if self.snapshot is not None and self.consume_profile_notice is not None:
+                pending_notice = self.consume_profile_notice()
+                if pending_notice is not None:
+                    notice_text, notice_tone = pending_notice
+                    self.status.set_text(notice_text)
+                    if notice_tone in ('positive', 'warning'):
+                        notify_action(notice_text, type=notice_tone, important=True)
             if self.import_cookie is None or not embedded or self.recovery_available is not None:
                 with dialog_actions() as actions:
                     if embedded and self.recovery_available is not None:
@@ -318,9 +344,232 @@ class NativeProfileView:
 
     async def choose_folder(self) -> None:
         value = await self._choose(self.pick_folder)
-        if value is not None:
-            self.draft_parent = value
-            await self._save_folder()
+        if value is None or self.snapshot is None or not self._active:
+            return
+        current_parent = self.snapshot.save_parent
+        if current_parent is not None and value != current_parent:
+            has_data = await asyncio.to_thread(has_existing_storage_data, current_parent)
+            if has_data:
+                try:
+                    summary = await asyncio.to_thread(
+                        inspect_storage_move,
+                        current_parent,
+                        value,
+                        profile_root=self.store.root,
+                    )
+                except StorageMoveError as exc:
+                    self.status.set_text(str(exc))
+                    return
+                if summary.has_data:
+                    self._open_move_dialog(summary)
+                    return
+        self.draft_parent = value
+        await self._save_folder()
+
+    def _close_move_dialog(self) -> None:
+        dialog = self.move_dialog
+        self._pending_move_summary = None
+        self._move_cancel_event = None
+        self._moving = False
+        if dialog is not None:
+            dialog.close()
+
+    def _open_move_dialog(self, summary) -> None:
+        previous_dialog = self.move_dialog
+        self._close_move_dialog()
+        if previous_dialog is not None and not previous_dialog.is_deleted:
+            previous_dialog.delete()
+        self._pending_move_summary = summary
+        epoch = self._epoch
+        host_client = self.folder_button.client if self.folder_button is not None else ui.context.client
+        with host_client:
+            self.move_dialog = managed_dialog(
+                return_focus=self.folder_button,
+            ).props('persistent no-shake data-testid=native-storage-move-dialog')
+            with self.move_dialog, dialog_card('保存先の変更と既存データの移行', size='md', classes='pv-settings-modal'):
+                with ui.column().classes('w-full gap-1').props('data-testid=native-storage-move-summary'):
+                    ui.label(f'移動元: {summary.source_base}').classes('pv-field-hint').props(
+                        'data-testid=native-storage-move-source')
+                    self.move_dest_label = ui.label(f'移動先: {summary.dest_base}').classes('pv-field-hint').props(
+                        'data-testid=native-storage-move-dest')
+                    self.move_count_label = ui.label(
+                        f'件数: 保存作品 {summary.work_count} 件（ファイル {summary.file_count} 件）'
+                    ).classes('pv-field-hint').props('data-testid=native-storage-move-count')
+                    self.move_size_label = ui.label(
+                        f'容量: {format_bytes(summary.total_bytes)}（移動先の空き容量: {format_bytes(summary.free_bytes)}）'
+                    ).classes('pv-field-hint').props('data-testid=native-storage-move-size')
+                self.move_mode_radio = ui.radio(
+                    {
+                        'keep': '移さない（保存先だけ切り替える）',
+                        'move': '既存データを新しい保存先へ移す',
+                    },
+                    value='keep',
+                    on_change=lambda _: self._sync_move_dialog(),
+                ).props('dense data-testid=native-storage-move-mode')
+                ui.label(
+                    '既存データを移す場合は、コピーと件数・サイズ・ハッシュ検証の完了後に設定を切り替えます。'
+                    '元の保存先は自動削除されません。'
+                ).classes('pv-field-hint')
+                self.move_dialog_status = ui.label('').classes('pv-subtitle pv-compact-status').props(
+                    'data-testid=native-storage-move-status role=status')
+                with dialog_actions():
+                    self._move_cancel_button = secondary_button(
+                        'キャンセル',
+                        lambda: self.cancel_storage_move() if self._epoch == epoch else None,
+                        testid='native-storage-move-cancel',
+                    )
+                    self._move_abort_button = secondary_button(
+                        '中断',
+                        lambda: self.abort_storage_move() if self._epoch == epoch else None,
+                        testid='native-storage-move-abort',
+                    )
+                    self._move_abort_button.set_visibility(False)
+
+                    async def on_confirm():
+                        if self._epoch == epoch:
+                            await self.confirm_storage_move()
+
+                    self._move_confirm_button = primary_button(
+                        '保存先を変更', on_confirm, testid='native-storage-move-confirm',
+                    )
+        self._sync_move_dialog()
+        self.move_dialog.open()
+
+    def _sync_move_dialog(self) -> None:
+        summary = self._pending_move_summary
+        if summary is None or self.move_mode_radio is None:
+            return
+        moving_mode = self.move_mode_radio.value == 'move'
+        if self._move_confirm_button is not None:
+            self._move_confirm_button.set_text('コピーして変更' if moving_mode else '保存先を変更')
+            self._move_confirm_button.set_enabled(not self._moving and self._active)
+        if self._move_cancel_button is not None:
+            self._move_cancel_button.set_visibility(not self._moving)
+        if self._move_abort_button is not None:
+            self._move_abort_button.set_visibility(self._moving)
+        if not self._moving and self.move_dialog_status is not None:
+            if moving_mode and summary.destination_exists:
+                self.move_dialog_status.set_text(
+                    '移動先にすでに PixivVault-NiceGUI フォルダが存在するため、上書きを防いで移動できません。'
+                )
+            elif moving_mode and summary.free_bytes < summary.required_bytes:
+                self.move_dialog_status.set_text(
+                    f'移動先の空き容量が不足しています（必要: {format_bytes(summary.required_bytes)} / '
+                    f'空き: {format_bytes(summary.free_bytes)}）。'
+                )
+            else:
+                self.move_dialog_status.set_text('')
+
+    def cancel_storage_move(self) -> None:
+        if self._moving:
+            self.abort_storage_move()
+            return
+        self._close_move_dialog()
+        if self.snapshot is not None:
+            self.draft_parent = self.snapshot.save_parent
+            self._sync_values()
+
+    def abort_storage_move(self) -> None:
+        if self._move_cancel_event is not None:
+            self._move_cancel_event.set()
+            if self.move_dialog_status is not None:
+                self.move_dialog_status.set_text('移動を中断しています…')
+
+    async def confirm_storage_move(self) -> bool:
+        summary = self._pending_move_summary
+        if summary is None or self._moving or not self._active or self.snapshot is None:
+            return False
+        mode = self.move_mode_radio.value if self.move_mode_radio is not None else 'keep'
+        if mode != 'move':
+            dest_parent = summary.dest_parent
+            self._close_move_dialog()
+            self.draft_parent = dest_parent
+            return await self._save_folder()
+
+        epoch = self._epoch
+        self._moving = True
+        self._busy = True
+        cancel_event = Event()
+        self._move_cancel_event = cancel_event
+        self._sync_values()
+        self._sync_move_dialog()
+        if self.move_dialog_status is not None:
+            self.move_dialog_status.set_text('既存データをコピー・検証しています…')
+
+        loop = asyncio.get_running_loop()
+
+        def on_progress(phase: str, done: int, total: int, _done_bytes: int, _total_bytes: int) -> None:
+            label = 'コピー中' if phase == 'copy' else 'ハッシュ検証中'
+            text = f'{label}… ({done} / {total} 件)'
+
+            def apply_progress() -> None:
+                if self._active and self._moving and self._epoch == epoch and self.move_dialog_status is not None:
+                    self.move_dialog_status.set_text(text)
+
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(apply_progress)
+                except RuntimeError:
+                    pass
+
+        try:
+            if self.move_profile_storage is not None:
+                def on_saved(saved_snapshot):
+                    self._set_snapshot(saved_snapshot)
+                    self.draft_parent = saved_snapshot.save_parent
+
+                code, message = await self.move_profile_storage(
+                    summary.dest_parent,
+                    self._expected_revision,
+                    on_saved=on_saved,
+                    on_progress=on_progress,
+                    cancel_event=cancel_event,
+                )
+            else:
+                try:
+                    await asyncio.to_thread(
+                        copy_and_verify_storage,
+                        summary.source_parent,
+                        summary.dest_parent,
+                        profile_root=self.store.root,
+                        on_progress=on_progress,
+                        cancel_event=cancel_event,
+                    )
+                except StorageMoveError as exc:
+                    code, message = 'move_failed', str(exc)
+                else:
+                    saved = self._persist({'save_parent': summary.dest_parent})
+                    if saved is None:
+                        code = 'save_failed'
+                        message = self.status.text or '設定を保存できませんでした。元の保存先の設定のままです。'
+                    else:
+                        self.draft_parent = saved.save_parent
+                        code, message = 'applied', MOVE_KEEP_ORIGINAL_NOTICE
+        finally:
+            if self._active and self._epoch == epoch:
+                self._moving = False
+                self._busy = False
+                self._move_cancel_event = None
+                self._sync_values()
+
+        if code == 'applied':
+            if self._active and self._epoch == epoch:
+                self._close_move_dialog()
+                self.status.set_text(message)
+                self._sync_values()
+                notify_action(message, type='positive', important=True)
+            return True
+
+        if self._active and self._epoch == epoch:
+            self.draft_parent = self.snapshot.save_parent
+            self._sync_values()
+            self._sync_move_dialog()
+            if self.move_dialog_status is not None:
+                self.move_dialog_status.set_text(message)
+            self.status.set_text(message)
+            if code == 'conflict':
+                self._show_conflict()
+        return False
 
     async def _save_folder(self) -> bool:
         if self.draft_parent == self.snapshot.save_parent and not self._activation_pending:
@@ -561,6 +810,9 @@ class NativeProfileView:
         if self._recovery_timer is not None:
             self._recovery_timer.cancel()
             self._recovery_timer = None
+        if self._move_cancel_event is not None:
+            self._move_cancel_event.set()
+        self._close_move_dialog()
         self._stop_request_status()
         self._cancel_auth_task()
         self._epoch += 1

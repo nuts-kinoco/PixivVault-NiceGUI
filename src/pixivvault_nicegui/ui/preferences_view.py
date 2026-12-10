@@ -3,6 +3,8 @@ import asyncio
 from contextlib import contextmanager
 from importlib.util import find_spec
 from importlib import import_module
+from pathlib import Path
+import inspect
 from nicegui import background_tasks, ui
 from .deferred_slot import DeferredSlot
 from .management_dialog import managed_dialog
@@ -12,6 +14,7 @@ from .action_controls import (
 from .. import __version__
 from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError, download_interval_choices
 from ..legacy_metadata_export import LegacyMetadataExportError
+from ..lightweight_backup import LightweightBackupError, format_bytes
 from ..notifications import windows_notifications_available
 
 
@@ -41,6 +44,7 @@ UNAVAILABLE_REASONS = {
     'pixiv_disk_thumbnail_cache_size_gb': '専用ディスクキャッシュへの適用は未接続です。',
     'minimize_to_tray': 'Windowsトレイの接続がこの起動では利用できません。',
     'enable_notifications': 'Windows通知の実行依存（win11toast）がこの環境にはありません。',
+    'external_viewer_path': 'この起動では外部ビューアの起動経路が接続されていません。',
     'meta_backfill_enabled': 'この起動ではPixivの取得元または専用保存先が接続されていないため、自動後埋めは動きません。',
     'embed_auto_on_download': '解析モデルが未選択、または画像の参照元がないため、自動の推論は動きません。モデルは上の「画像解析・GPU」で選びます。',
 }
@@ -76,6 +80,9 @@ DESCRIPTIONS = {
     'embed_auto_on_download': (
         'ダウンロードした画像から、絵柄と構図の特徴を取り出して保存します。'
         'ダウンロードに合わせて進み、次回は続きから再開します。'),
+    'external_viewer_path': (
+        '画像やZIPを外部ビューアで開くときの実行ファイル（.exe など）を絶対パスで指定します。'
+        '空のままにすると、従来どおり Honeyview を自動探索し、見つからない場合は OS の既定アプリで開きます。'),
 }
 CHOICE_LABELS = {
     'epub':'EPUBのみ', 'txt':'TXTのみ', 'both':'EPUBとTXT両方',
@@ -171,7 +178,7 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
@@ -211,6 +218,10 @@ class PreferencesView:
             self.reasons['pixiv_actions_enabled']='起動オプションで有効に固定されています。解除するには起動オプションを変更して再起動してください。'
         self.on_change=on_change
         self.desktop=desktop
+        self.pick_external_viewer=pick_external_viewer
+        self._external_viewer_picking=False
+        self.external_viewer_pick_button=None
+        self.external_viewer_clear_button=None
         self.extension_status=extension_status
         self.extension_counts=extension_counts
         self.extension_reasons=extension_reasons
@@ -218,6 +229,8 @@ class PreferencesView:
         self.clear_cache=clear_cache
         self.export_legacy=export_legacy
         self.export_metadata=export_metadata
+        self.create_backup=create_backup
+        self.pick_backup_folder=pick_backup_folder
         self.native_profile=native_profile
         self.following_sync=following_sync
         self.export_busy=False
@@ -226,6 +239,17 @@ class PreferencesView:
         self.export_metadata_button=None
         self.export_status=None
         self.export_notices=None
+        self.backup_busy=False
+        self._backup_picking=False
+        self.backup_destination=''
+        self.backup_message=''
+        self.backup_failed=False
+        self.backup_destination_input=None
+        self.backup_pick_button=None
+        self.backup_button=None
+        self.backup_retry_folder_button=None
+        self.backup_status=None
+        self.backup_notices=None
         self.closed=False
         self._epoch=0
         self.opened=False
@@ -236,14 +260,18 @@ class PreferencesView:
         self._finishing=False
         self.controls={}
         self._cache_limit_notes={}
+        self._external_viewer_picking=False
+        self.external_viewer_pick_button=None
+        self.external_viewer_clear_button=None
         self._cache_limit_fields={}
         self.dialog=managed_dialog().props('persistent no-shake data-testid=preferences-dialog')
         self.dialog.on('keyup', self._on_dialog_key, js_handler="(event) => { if (event.key === 'Escape') emit({key: event.key}); }")
 
-    def open(self):
+    def open(self, *, focus_key=None):
         if self._finishing or (self.native_profile is not None and self.native_profile.editing_busy):
             return
-        if self.closed or self.export_busy or (self.learning_reset is not None and self.learning_reset.busy):
+        if (self.closed or self.export_busy or self.backup_busy or self._backup_picking
+                or (self.learning_reset is not None and self.learning_reset.busy)):
             return
         if self.learning_reset is not None:
             self.learning_reset.close()
@@ -269,6 +297,9 @@ class PreferencesView:
         self._finishing=False
         self.controls={}
         self._cache_limit_notes={}
+        self._external_viewer_picking=False
+        self.external_viewer_pick_button=None
+        self.external_viewer_clear_button=None
         if self.native_profile is not None:
             self.native_profile.deactivate()
         if self.following_sync is not None:
@@ -320,6 +351,11 @@ class PreferencesView:
             if self.native_profile is not None:
                 self.native_profile.on_conflict = lambda: self.reload_button.set_visibility(True)
         self.dialog.open()
+        if focus_key is not None and focus_key in self.controls and self.dialog.client.has_socket_connection:
+            target = self.controls[focus_key]
+            ui.run_javascript(
+                f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
+                "el?.scrollIntoView({block:'center'}); el?.querySelector('input')?.focus(); })")
 
     def _build_settings(self, epoch):
         application_notice = '変更は専用設定に保存され、次の操作から使われます。'
@@ -339,6 +375,40 @@ class PreferencesView:
         if self.build_automation is not None:
             with settings_group('自動処理', heading_testid='preferences-automation-heading'):
                 self.build_automation()
+        with settings_group('データバックアップ', heading_testid='preferences-backup-heading'):
+            ui.label(
+                '保存の台帳・索引・世代、学習・閲覧履歴、設定、ジョブ履歴などの軽量データのみを指定フォルダへバックアップします（画像本体・Cookieは含めません）。'
+            ).classes('pv-field-hint').props('data-testid=preferences-backup-description')
+            ui.label(
+                'ヘッダーの「直近のバックアップ」（作者ごとの取得履歴の表示）とは別の機能です。'
+            ).classes('pv-field-hint').props('data-testid=preferences-backup-distinction')
+            self.backup_destination_input = outlined_input(
+                'バックアップ保存先フォルダ', value=self.backup_destination
+            ).classes('w-full').props('data-testid=preferences-backup-destination input-class=pv-focus-ring')
+            self.backup_destination_input.props['title'] = self.backup_destination or ''
+            def _update_backup_dest(event):
+                self.backup_destination = event.value or ''
+                event.sender.props.update(title=self.backup_destination)
+            self.backup_destination_input.on_value_change(_update_backup_dest)
+            with ui.row().classes('pv-toolbar pv-compact-toolbar'):
+                self.backup_pick_button = secondary_button(
+                    '保存先フォルダを選ぶ', self.choose_backup_folder, icon='folder_open',
+                    testid='preferences-backup-pick-folder')
+                self.backup_button = secondary_button(
+                    'バックアップを作成', self.run_data_backup, icon='backup',
+                    testid='preferences-backup-create')
+                self.backup_retry_folder_button = secondary_button(
+                    '保存先を選び直す', self.reselect_backup_folder, icon='folder_open',
+                    testid='preferences-backup-reselect-folder')
+            if self.create_backup is None:
+                ui.label('この起動ではバックアップ対象の軽量データ保存先が接続されていません。').classes('pv-field-hint')
+            with ui.column().classes('w-full gap-0 pv-hide-empty'):
+                self.backup_status = ui.label(self.backup_message).classes(
+                    'pv-compact-status whitespace-pre-wrap break-all'
+                ).props('data-testid=preferences-backup-status role=status')
+                _set_status_alert(self.backup_status, self.backup_failed, normal_role='status')
+                self.backup_notices = ui.column().classes('w-full gap-0 pv-hide-empty')
+            self._sync_backup_controls()
         if self.native_profile is None or self.export_legacy is not None or self.export_metadata is not None:
             with settings_group('エクスポート', heading_testid='preferences-export-heading'):
                 self.export_metadata_button = secondary_button(
@@ -410,7 +480,7 @@ class PreferencesView:
                 ui.label(hint).classes('pv-field-hint')
             with ui.element('div').classes('pv-settings-fields'):
                 for spec in specs:
-                    wide = (spec.key in ('meta_backfill_enabled', 'embed_auto_on_download', 'extension_bridge_enabled')
+                    wide = (spec.key in ('meta_backfill_enabled', 'embed_auto_on_download', 'extension_bridge_enabled', 'external_viewer_path')
                             or spec.key.startswith('visual_preference_'))
                     with ui.column().classes('pv-settings-field' + (' pv-settings-wide' if wide else '')) as field:
                         if spec.key in CACHE_LIMIT_FIELDS.values():
@@ -422,19 +492,39 @@ class PreferencesView:
                             # Keep the QToggle model identical to the stored/acknowledged values.
                             control = ui.switch(spec.label, value=value).classes('pv-filter-switch pv-hit28').props(
                                 'dense true-value=1 false-value=0')
+                        elif not spec.choices:
+                            placeholder = ('空欄＝従来どおり自動探索（例: C:\\Program Files\\Honeyview\\Honeyview.exe）'
+                                           if spec.key == 'external_viewer_path' else None)
+                            control = outlined_input(spec.label, value=value, placeholder=placeholder).classes('w-full').props(
+                                'input-class=pv-focus-ring')
+                            control.props['title'] = value or ''
                         else:
                             labels = KEY_CHOICE_LABELS.get(spec.key, {})
                             choices = download_interval_choices(value) if spec.key == 'download_interval' else spec.choices
                             options = {v: labels.get(v, CHOICE_LABELS.get(v, v)) for v in choices}
                             control = outlined_select(options, label=spec.label, value=value).classes('w-full')
                         control.props['data-testid'] = f'preference-{spec.key}'
-                        control.props['data-value']=str(control.value)
-                        def acknowledge(event, control=control):
-                            control.props['data-value']=str(event.value)
+                        control.props['data-value']=str(control.value or '')
+                        def acknowledge(event, control=control, text_field=not spec.choices):
+                            text = str(event.value or '')
+                            control.props['data-value']=text
+                            if text_field:
+                                control.props['title']=text
                             control.update()
                         control.on_value_change(acknowledge)
                         control.set_enabled(spec.key in self.enabled_keys)
                         self.controls[spec.key]=control
+                        if spec.key == 'external_viewer_path':
+                            with ui.row().classes('pv-toolbar pv-compact-toolbar'):
+                                if self.pick_external_viewer is not None:
+                                    self.external_viewer_pick_button = secondary_button(
+                                        '実行ファイルを選択', self.choose_external_viewer,
+                                        icon='folder_open', testid='preference-external_viewer_path-pick')
+                                    self.external_viewer_pick_button.set_enabled(spec.key in self.enabled_keys)
+                                self.external_viewer_clear_button = secondary_button(
+                                    '自動探索に戻す', self.clear_external_viewer,
+                                    testid='preference-external_viewer_path-clear')
+                                self.external_viewer_clear_button.set_enabled(spec.key in self.enabled_keys)
                         if spec.key in DESCRIPTIONS:
                             ui.label(DESCRIPTIONS[spec.key]).classes('pv-field-hint').props(
                                 f'data-testid=preference-description-{spec.key}')
@@ -630,6 +720,160 @@ class PreferencesView:
     async def run_metadata_export(self):
         await self.run_legacy_export(include_images=False)
 
+    def _sync_backup_controls(self):
+        busy = self.backup_busy or self._backup_picking
+        if self.backup_destination_input is not None:
+            self.backup_destination_input.set_enabled(not busy)
+        if self.backup_pick_button is not None:
+            self.backup_pick_button.set_enabled(self.pick_backup_folder is not None and not busy)
+        if self.backup_button is not None:
+            self.backup_button.set_enabled(self.create_backup is not None and not busy)
+        if self.backup_retry_folder_button is not None:
+            self.backup_retry_folder_button.set_visibility(self.backup_failed)
+            self.backup_retry_folder_button.set_enabled(not busy)
+
+    async def _pick_backup_destination(self):
+        if self.closed or not self.opened or self.backup_busy or self._backup_picking or self.pick_backup_folder is None:
+            return None
+        epoch = self._epoch
+        self._backup_picking = True
+        self._sync_backup_controls()
+        try:
+            selected = self.pick_backup_folder()
+            if inspect.isawaitable(selected):
+                selected = await selected
+            if self.closed or not self.opened or epoch != self._epoch or selected is None or selected == '':
+                return None
+            if not isinstance(selected, (str, Path)) or not Path(selected).is_absolute():
+                self.backup_failed = True
+                self.backup_message = '[失敗] 保存先には絶対パスのフォルダを選択してください。'
+                if self.backup_status is not None:
+                    self.backup_status.set_text(self.backup_message)
+                    _set_status_alert(self.backup_status, True, normal_role='status')
+                return None
+            return Path(selected)
+        except Exception:
+            if not self.closed and self.opened and epoch == self._epoch:
+                self.backup_failed = True
+                self.backup_message = '[失敗] 保存先フォルダの選択を完了できませんでした。別の保存先を選び直してください。'
+                if self.backup_status is not None:
+                    self.backup_status.set_text(self.backup_message)
+                    _set_status_alert(self.backup_status, True, normal_role='status')
+            return None
+        finally:
+            self._backup_picking = False
+            if not self.closed and self.opened and epoch == self._epoch:
+                self._sync_backup_controls()
+
+    async def choose_backup_folder(self):
+        picked = await self._pick_backup_destination()
+        if picked is None:
+            return None
+        self.backup_destination = str(picked)
+        if self.backup_destination_input is not None:
+            self.backup_destination_input.set_value(self.backup_destination)
+        return picked
+
+    async def reselect_backup_folder(self):
+        if self.closed or not self.opened or self.backup_busy or self._backup_picking:
+            return None
+        if self.pick_backup_folder is not None:
+            picked = await self.choose_backup_folder()
+            if picked is not None and not self.closed and self.opened:
+                self.backup_failed = False
+                self.backup_message = f'保存先を変更しました: {picked}\n「バックアップを作成」を押して再実行してください。'
+                if self.backup_notices is not None:
+                    self.backup_notices.clear()
+                if self.backup_status is not None:
+                    self.backup_status.set_text(self.backup_message)
+                    _set_status_alert(self.backup_status, False, normal_role='status')
+                self._sync_backup_controls()
+            return picked
+        if self.backup_destination_input is not None:
+            self.backup_destination_input.run_method('focus')
+        return None
+
+    async def run_data_backup(self):
+        if self.closed or not self.opened or self.backup_busy or self._backup_picking or self.create_backup is None:
+            return
+        destination = (self.backup_destination_input.value if self.backup_destination_input is not None
+                       else self.backup_destination) or ''
+        destination = destination.strip()
+        if not destination and self.pick_backup_folder is not None:
+            picked = await self.choose_backup_folder()
+            if picked is None:
+                return
+            destination = str(picked)
+        if not destination:
+            self.backup_failed = True
+            self.backup_message = '[失敗] 保存先フォルダを指定してください。フォルダを選んでから「バックアップを作成」を押してください。'
+            if self.backup_status is not None:
+                self.backup_status.set_text(self.backup_message)
+                _set_status_alert(self.backup_status, True, normal_role='status')
+            self._sync_backup_controls()
+            return
+
+        epoch = self._epoch
+        self.backup_destination = destination
+        self.backup_busy = True
+        self.backup_failed = False
+        if self.backup_notices is not None:
+            self.backup_notices.clear()
+        self.backup_message = '軽量データのバックアップを作成して検証しています…'
+        if self.backup_status is not None:
+            self.backup_status.set_text(self.backup_message)
+            _set_status_alert(self.backup_status, False, normal_role='status')
+        self._sync_backup_controls()
+        succeeded = False
+        try:
+            result = await asyncio.to_thread(self.create_backup, Path(destination))
+            targets_text = '、'.join(
+                f'{cat.label}（{cat.file_count}件 / {format_bytes(cat.bytes)}）'
+                for cat in result.categories
+            )
+            self.backup_message = (
+                '[完了] 軽量データのバックアップを作成し、manifest を検証しました。\n'
+                f'保存先: {result.path}\n'
+                f'作成対象: {targets_text}\n'
+                f'合計: {result.file_count}件 / {format_bytes(result.total_bytes)}（画像本体は含みません）'
+            )
+            self.backup_failed = False
+            succeeded = True
+        except LightweightBackupError as error:
+            self.backup_failed = True
+            cleanup_note = (
+                '\n※ 一時フォルダの片付けに失敗しましたが、一時名の出力は有効なバックアップとして扱われません。'
+                if error.cleanup_failed else ''
+            )
+            self.backup_message = f'[失敗] {error}{cleanup_note}'
+        except Exception:
+            self.backup_failed = True
+            self.backup_message = '[失敗] バックアップを作成できませんでした。保存先フォルダの権限や空き容量を確認して選び直してください。'
+        finally:
+            self.backup_busy = False
+            if not self.closed:
+                notices = (self.backup_notices
+                           if self.opened and self._epoch == epoch and self.backup_notices is not None
+                           and not self.backup_notices.is_deleted else None)
+                return_focus = None
+                if notices is not None:
+                    self.backup_status.set_text(self.backup_message)
+                    _set_status_alert(self.backup_status, self.backup_failed, normal_role='status')
+                    self._sync_backup_controls()
+                    return_focus = (self.backup_retry_folder_button if self.backup_failed
+                                    else self.backup_button)
+                with self.dialog:
+                    if succeeded:
+                        notify_action('軽量データのバックアップが完了しました。', type='positive')
+                    else:
+                        result_notice = notify_action(
+                            'バックアップの作成に失敗しました。保存先を選び直して再試行できます。',
+                            type='negative', within_dialog=notices, return_focus=return_focus)
+                        if notices is not None:
+                            alert, _, _ = result_notice
+                            ui.run_javascript(
+                                f"document.getElementById('{alert.html_id}')?.scrollIntoView({{block:'nearest'}})")
+
     async def run_legacy_export(self, *, include_images=True):
         """Use one in-flight export per view for both archive choices."""
         export = self.export_legacy if include_images else self.export_metadata
@@ -681,11 +925,44 @@ class PreferencesView:
                             ui.run_javascript(
                                 f"document.getElementById('{alert.html_id}')?.scrollIntoView({{block:'nearest'}})")
 
+    def clear_external_viewer(self):
+        if (self.closed or not self.opened or 'external_viewer_path' not in self.enabled_keys
+                or 'external_viewer_path' not in self.controls):
+            return
+        self.controls['external_viewer_path'].set_value('')
+
+    async def choose_external_viewer(self):
+        if (self.closed or not self.opened or self.pick_external_viewer is None
+                or self._external_viewer_picking or 'external_viewer_path' not in self.enabled_keys
+                or 'external_viewer_path' not in self.controls):
+            return
+        epoch = self._epoch
+        self._external_viewer_picking = True
+        if self.external_viewer_pick_button is not None:
+            self.external_viewer_pick_button.set_enabled(False)
+        try:
+            selected = self.pick_external_viewer()
+            if inspect.isawaitable(selected):
+                selected = await selected
+            if (not self.closed and self.opened and epoch == self._epoch
+                    and selected is not None and str(selected)):
+                self.controls['external_viewer_path'].set_value(str(selected))
+        except Exception:
+            if not self.closed and self.opened and epoch == self._epoch:
+                self.status.set_text('外部ビューアの選択を完了できませんでした。')
+        finally:
+            if not self.closed and self.opened and epoch == self._epoch:
+                self._external_viewer_picking = False
+                if self.external_viewer_pick_button is not None:
+                    self.external_viewer_pick_button.set_enabled('external_viewer_path' in self.enabled_keys)
+
     def pending_changes(self):
         if self.snapshot is None:
             return {}
         values = dict(self._carried_values)
-        values.update({key: self.controls[key].value for key in self.enabled_keys})
+        for key in self.enabled_keys:
+            raw = self.controls[key].value
+            values[key] = (raw or '').strip() if key == 'external_viewer_path' else raw
         if self.tagger is not None:
             values.update(local_tagger_path=self.tagger_path.value or '',
                           local_tagger_enabled='1' if self.tagger_enabled.value else '0')
@@ -783,6 +1060,7 @@ class PreferencesView:
 
     async def finish_editing(self):
         if (self.closed or not self.opened or self._finishing or self.export_busy
+                or self.backup_busy or self._backup_picking
                 or self._visual_confirm is not None
                 or (self.learning_reset is not None and self.learning_reset.busy)):
             return
@@ -800,6 +1078,7 @@ class PreferencesView:
 
     def _on_dialog_key(self, event):
         if (self.opened and not self.closed and not self.export_busy
+                and not self.backup_busy and not self._backup_picking
                 and self._visual_confirm is None and event.args == {'key': 'Escape'}):
             if self.native_profile is None:
                 self.close_dialog()
@@ -831,6 +1110,8 @@ class PreferencesView:
             self._refresh_similarity_status()
 
     def close_dialog(self):
+        if not self.closed and (self.backup_busy or self._backup_picking):
+            return
         if (not self.closed and self.opened and (self.pending_changes() or self._pending_apply)
                 and not self.save()):
             return

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 from contextlib import nullcontext
 from dataclasses import replace
@@ -13,10 +14,11 @@ from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
 
-from .action_controls import notify_action
+from .action_controls import notify_action, retry_button, secondary_button
 from .management_dialog import focus_region
 
 from ..bookmark_state import BookmarkState
+from ..desktop_integration import ExternalViewerError
 from ..library_filters import LibraryFilters
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
 from ..library_state import LibraryState
@@ -68,7 +70,7 @@ def format_capacity(value: int | None) -> str:
 class LibraryView(ViewerController):
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
                  on_size_change=None, on_premium_search=None, navigation_view=None,
-                 opening_bookmarks=False) -> None:
+                 opening_bookmarks=False, on_open_preferences=None) -> None:
         self.services = services
         if hasattr(services, '_explicit_save_views'):
             services._explicit_save_views.add(self)
@@ -94,6 +96,8 @@ class LibraryView(ViewerController):
         self._pixiv_ai_dirty = False
         self.card_size = card_size
         self._on_size_change = on_size_change
+        self._on_open_preferences = on_open_preferences
+        self._external_retry_target = None
         self.filters = LibraryFilters()
         self.bookmark_state = None
         if navigation_view != "downloaded":
@@ -213,6 +217,19 @@ class LibraryView(ViewerController):
                 self.pixiv_retry = ui.button('再検索', on_click=self.retry_pixiv_search).props(
                     'flat dense data-testid=library-pixiv-retry')
             self.pixiv_error_row.set_visibility(False)
+            with ui.row().classes('pv-alert-banner w-full items-center gap-2').props(
+                'role=alert data-testid=library-external-viewer-alert'
+            ) as self.external_viewer_banner:
+                self.external_viewer_message = ui.label('').classes('pv-dialog-alert-message').props(
+                    'data-testid=library-external-viewer-message')
+                self.external_viewer_settings_button = secondary_button(
+                    '外部ビューアを設定', self._open_external_viewer_settings,
+                    icon='settings', testid='library-external-viewer-settings')
+                self.external_viewer_retry_button = retry_button(
+                    self.retry_external_open, testid='library-external-viewer-retry')
+                secondary_button('閉じる', self._clear_external_viewer_notice,
+                                 testid='library-external-viewer-dismiss')
+            self.external_viewer_banner.set_visibility(False)
             with ui.column().classes("pv-library-panel w-full") as self.authors_panel:
                 with ui.row().classes("pv-library-summary w-full"):
                     self.filter_toggle = ui.button("絞り込み ›").classes('pv-hit28').props(
@@ -1096,6 +1113,20 @@ class LibraryView(ViewerController):
             self._build_viewer_state()
             super().open(work_id, 0)
 
+    def _sync_recovery_notice(self) -> None:
+        parts = []
+        legacy = getattr(self.services, 'legacy_quarantine', None)
+        if legacy is not None:
+            text = legacy.recovery_notice()
+            if text:
+                parts.append(text)
+        managed_notice = getattr(self.services, 'managed_unreadable_notice', None)
+        if callable(managed_notice):
+            text = managed_notice()
+            if text:
+                parts.append(text)
+        self.recovery_notice.set_text('。'.join(parts))
+
     def _reload_source(self, snapshot, local_token):
         return (snapshot, local_token, self.search_scope, self._pixiv_records, self._excluded_search_ids()
                 if self.search_scope == 'pixiv' else ())
@@ -1127,6 +1158,7 @@ class LibraryView(ViewerController):
                 self._history_only_after_viewer = False
                 self.refresh_error = False
                 self.error_row.set_visibility(False)
+                self._sync_recovery_notice()
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
                 return
@@ -1182,8 +1214,7 @@ class LibraryView(ViewerController):
             self.load_error = True
             self._sync_panels()
             return
-        legacy=getattr(self.services,'legacy_quarantine',None)
-        self.recovery_notice.set_text(legacy.recovery_notice() if legacy is not None else '')
+        self._sync_recovery_notice()
         self.state = state
         self._viewer_state = viewer_state
         self._viewer_state_key = None
@@ -1397,9 +1428,13 @@ class LibraryView(ViewerController):
         try:
             await self.services.open_external_saved(target.work_id,
                 catalog_token=provider.token,author_id=author.author_id,is_current=current)
+        except ExternalViewerError as error:
+            if current():
+                self._show_external_viewer_error(str(error), retry_target=('author', author, session))
         except Exception:
             if current():notify_action('保存場所を開けませんでした。',type='negative')
         else:
+            self._clear_external_viewer_notice()
             await self._record_external_view(write, target.artwork)
 
     async def open_remote_author(self,author_id,session,menu=None):
@@ -1537,13 +1572,64 @@ class LibraryView(ViewerController):
         self._external_busy=True
         try:
             await self.services.open_external_saved(work_id,page_no+1,catalog_token=token)
+        except ExternalViewerError as error:
+            if not self.closed and self.active and generation==self.state.generation and session is self._page_session:
+                self._show_external_viewer_error(str(error), retry_target=('page', work_id, page_no, generation, session))
         except Exception:
             if not self.closed and self.active and generation==self.state.generation and session is self._page_session:
                 notify_action('保存場所を外部ビューアで開けませんでした。',type='negative')
         else:
+            self._clear_external_viewer_notice()
             if work is not None:
                 await self._record_external_view(write, work.artwork)
         finally:self._external_busy=False
+
+    def _show_external_viewer_error(self, message: str, *, retry_target=None) -> None:
+        banner = getattr(self, 'external_viewer_banner', None)
+        if banner is None:
+            notify_action(message, type='negative')
+            return
+        self._external_retry_target = retry_target
+        self.external_viewer_message.set_text(message)
+        has_settings = callable(getattr(self, '_on_open_preferences', None))
+        self.external_viewer_settings_button.set_visibility(has_settings)
+        self.external_viewer_settings_button.set_enabled(has_settings)
+        self.external_viewer_retry_button.set_visibility(retry_target is not None)
+        self.external_viewer_retry_button.set_enabled(retry_target is not None)
+        banner.set_visibility(True)
+
+    def _clear_external_viewer_notice(self) -> None:
+        self._external_retry_target = None
+        banner = getattr(self, 'external_viewer_banner', None)
+        if banner is not None:
+            banner.set_visibility(False)
+            message = getattr(self, 'external_viewer_message', None)
+            if message is not None:
+                message.set_text('')
+
+    def _open_external_viewer_settings(self) -> None:
+        callback = getattr(self, '_on_open_preferences', None)
+        if not callable(callback):
+            return
+        try:
+            params = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if 'focus_key' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            callback(focus_key='external_viewer_path')
+        else:
+            callback()
+
+    async def retry_external_open(self) -> None:
+        target = getattr(self, '_external_retry_target', None)
+        if target is None or self.closed or not self.active:
+            return
+        if target[0] == 'page':
+            _, work_id, page_no, generation, session = target
+            await self.open_external(work_id, page_no, generation, session)
+        elif target[0] == 'author':
+            _, author, session = target
+            await self.open_author_saved(author, session, None)
 
     async def _record_external_view(self, write, artwork):
         if write is None:
@@ -1862,6 +1948,7 @@ class LibraryView(ViewerController):
         if session is not None and session is not self._author_session:
             return
         if self.state.open_author(author_id):
+            self._clear_external_viewer_notice()
             self._invalidate_capacity()
             self.close_viewer(restore_focus=False)
             self._clear_pages()
@@ -1897,6 +1984,7 @@ class LibraryView(ViewerController):
         author_id = self.state.selected_author_id
         if not self.state.close_author():
             return
+        self._clear_external_viewer_notice()
         if self._author_browser is not None:
             self._author_browser.hide()
         self.close_viewer(restore_focus=False)
@@ -2063,6 +2151,8 @@ class LibraryView(ViewerController):
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
         if changed:
+            if not active:
+                self._clear_external_viewer_notice()
             self._pixiv_epoch += 1
             self._invalidate_capacity()
             self.filter_panel.invalidate()

@@ -268,9 +268,9 @@ class AuthorMediaService:
             if row.get('type') == 2:
                 proof = self._proof('ugoira',wid,ugoira_format)
                 return proof is not None and self._date(media_key('ugoira',wid),proof) == date
-            current = s.managed_downloads.verified_saved_receipt(wid)
+            current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             old = legacy_known.get(wid)
-            return ((current is not None and current[3] == date) or
+            return ((current is not None and (len(current) < 6 or current[5]) and current[3] == date) or
                     (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date))
         if target_type in ('both','illust'):
             scope.verify_current(s)
@@ -290,12 +290,17 @@ class AuthorMediaService:
                 kind = 'ugoira' if work['type'] == 2 else 'illustration'
                 payload, prior, fmt = None, None, ''
                 if kind == 'illustration':
-                    current = s.managed_downloads.verified_saved_receipt(wid)
+                    current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
                     old = legacy.get(wid) if current is None else None
                     prior = None if current is None else current[2]
-                    difference = decide_difference(saved=current is not None or old is not None,
-                        remote_update_date=date, saved_update_date=current[3] if current else old.update_date if old else None,
-                        deleted=old.deleted if old else False, files_present=True if current else old.files_present if old else None)
+                    if current is not None and len(current) > 5 and current[5] is False and date:
+                        difference = Difference.MISSING
+                    else:
+                        difference = decide_difference(saved=current is not None or old is not None,
+                            remote_update_date=date,
+                            saved_update_date=current[3] if current else old.update_date if old else None,
+                            deleted=old.deleted if old else False,
+                            files_present=True if current else old.files_present if old else None)
                     payload = dict(work, expected_relative_receipt=current[0] if current else None,
                                    expected_receipt_sha256=prior)
                 elif getattr(s,'ugoira',None) is not None:
@@ -367,7 +372,7 @@ class AuthorMediaService:
                     or revision['illustration_type']!=candidate.work_type
                     or revision['page_count']!=candidate.page_count):
                 raise ValueError('author revision identity changed')
-            current=s.managed_downloads.verified_saved_receipt(wid)
+            current=(getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             return replace(candidate,update_date=revision['update_date'],
                 prior_token=current[2] if current else None,
                 payload=dict(candidate.payload,expected_relative_receipt=current[0] if current else None))
@@ -472,7 +477,7 @@ class AuthorMediaService:
         if candidate.kind == 'illustration':
             owner = uuid4().hex
             with s.managed_downloads.work_lock(candidate.work_id):
-                current = s.managed_downloads.verified_saved_receipt(candidate.work_id)
+                current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(candidate.work_id)
                 if (current[2] if current else None) != candidate.prior_token:
                     raise ValueError('author receipt changed')
                 if scope is not None:

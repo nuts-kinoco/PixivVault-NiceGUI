@@ -819,6 +819,7 @@ def register_pages(learning_sandbox: Path | None = None,
             from .native_profile_activation import NativeProfileActivation
             activation = NativeProfileActivation(app, native_profile, options)
             native_profile.save_profile_settings = activation.save
+            native_profile.move_profile_storage = activation.move_storage
             native_profile.apply_profile_settings = activation.apply
             native_profile.import_cookie = activation.import_cookie
             register_media_routes(app, services.images, current_catalog=activation.media_catalog)

@@ -839,8 +839,10 @@ class ManagedNetworkStopGate:
                 yield
             except HTTPStatusRejected as error:
                 from .request_policy import durable_stop_status, record_request_rate_stop
-                record_request_rate_stop(error.status_code, cleanup_failed=bool(getattr(error, 'gate_cleanup_errors', ())))
-                if durable_stop_status(error.status_code):
+                record_request_rate_stop(error.status_code,
+                                         cleanup_failed=bool(getattr(error, 'gate_cleanup_errors', ())),
+                                         error=error)
+                if durable_stop_status(error.status_code, error=error):
                     try:
                         self._trip_locked(error.status_code)
                     except ManagedNetworkGateStorageError as storage_error:

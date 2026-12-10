@@ -1342,3 +1342,20 @@ CSS += """
   }
 }
 """
+
+CSS += """
+.pv-trash-list-expansion { border:1px solid var(--pv-border); border-radius:8px; background:var(--pv-surface); }
+.pv-trash-list-rows, .pv-trash-issues-rows { max-height:280px; overflow-y:auto; padding-right:4px; }
+.pv-trash-work-row { padding:6px 8px; border:1px solid var(--pv-border); border-radius:8px; background:var(--pv-raised); gap:2px; }
+.pv-trash-work-title { font-weight:500; color:var(--pv-text); overflow-wrap:anywhere; }
+.pv-trash-work-id { font-size:12px; color:var(--pv-muted); white-space:nowrap; }
+.pv-trash-work-meta { font-size:12px; overflow-wrap:anywhere; }
+.pv-trash-pager { align-items:center; justify-content:space-between; gap:8px; padding-top:4px; }
+.pv-trash-issues { margin-top:8px; padding-top:8px; border-top:1px solid var(--pv-border); gap:6px; }
+.pv-trash-issues-title { font-size:13px; font-weight:600; color:var(--pv-download-danger-text); }
+.pv-trash-issue-row { padding:6px 8px; border:1px solid var(--pv-border); border-left:3px solid var(--pv-download-danger-text); border-radius:8px; background:var(--pv-raised); gap:2px; }
+.pv-trash-issue-row[data-issue-kind=missing] { border-left-color:var(--pv-auth-yellow); }
+.pv-trash-issue-badge { font-size:11px; font-weight:700; padding:1px 6px; border-radius:4px; background:var(--pv-surface); color:var(--pv-download-danger-text); border:1px solid var(--pv-border); white-space:nowrap; }
+.pv-trash-issue-row[data-issue-kind=missing] .pv-trash-issue-badge { color:var(--pv-auth-yellow); }
+.pv-trash-issue-reason { font-size:12px; color:var(--pv-text); overflow-wrap:anywhere; }
+"""

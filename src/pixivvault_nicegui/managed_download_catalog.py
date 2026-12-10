@@ -102,6 +102,7 @@ class ManagedDownloadCatalog:
         if snapshot is not None and snapshot.receipts != receipts:
             raise ValueError('managed catalog snapshot changed')
         self.snapshot = snapshot
+        self.unreadable_works = tuple(getattr(snapshot, 'unreadable', ())) if snapshot is not None else ()
         entries = {}
         works = {}
         pinned = []
@@ -378,8 +379,10 @@ class ManagedDownloadCatalog:
 
 
 def build_managed_library(writer):
-    """Validate every receipt before exposing any works; errors propagate."""
-    reader = getattr(writer, 'catalog_snapshot', None)
+    """Build library listing from verified works; isolate per-work defects when supported."""
+    reader = getattr(writer, 'catalog_snapshot_tolerant', None)
+    if not callable(reader):
+        reader = getattr(writer, 'catalog_snapshot', None)
     snapshot = reader() if callable(reader) else None
     receipts = snapshot.receipts if snapshot is not None else writer.saved_receipts()
     catalog = ManagedDownloadCatalog(writer, receipts, snapshot=snapshot)
