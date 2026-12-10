@@ -285,7 +285,7 @@ class FailedRecordsView:
         elif not self._loaded:
             empty_text = "失敗記録を読み込んでいません"
         elif not state.records:
-            empty_text = ("旧失敗記録は0件です" if self._managed_failure_count is not None
+            empty_text = ("旧失敗記録は0件です" if self._managed_failure_count
                           else "失敗はありません\n失敗した取得は0件です")
         else:
             empty_text = ("一致する旧失敗記録はありません" if self._managed_failure_count is not None

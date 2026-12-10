@@ -626,7 +626,7 @@ class DemoShell:
         if self.closed or legacy is not self.failed_records:
             return
         present = bool(legacy.state.records) or legacy.state.error
-        legacy.root.set_visibility(self.active_tab == 'failed' and present)
+        legacy.root.set_visibility(self.active_tab == 'failed')
         managed = self.job_views.get('failed')
         if managed is not None:
             managed.alongside_legacy = present
@@ -758,8 +758,7 @@ class DemoShell:
             self.learning.set_active(tab == "learning")
         if self.failed_records is not None:
             legacy = self.failed_records
-            self.failed_records.root.set_visibility(
-                tab == "failed" and (not legacy._loaded or legacy.state.error or bool(legacy.state.records)))
+            self.failed_records.root.set_visibility(tab == "failed")
             if tab == "failed":
                 self.failed_records.set_active(True)
         if self.duplicate_view is not None:

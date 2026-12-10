@@ -24,7 +24,7 @@ async def test_managed_failure_category_and_reason(tmp_path, monkeypatch):
             view = shell.job_views['failed']
             view.refresh()
             assert '404' in view.rows[job.job_id]['result'].text
-            assert '1' in view.failure_categories['not_found'].text
+            assert view.failure_category_counts['not_found'].text == '1'
             view.select_failure_category('communication')
             assert not view.rows
             view.select_failure_category('not_found')

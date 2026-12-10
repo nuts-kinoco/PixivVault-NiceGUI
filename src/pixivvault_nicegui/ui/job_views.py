@@ -302,6 +302,8 @@ class QueueView:
     REFRESH_INTERVAL_SECONDS = 2.0
 
     def __init__(self, services, *, failed_only=False, alongside_legacy=False, on_failed_count=None):
+        from .failed_records_view import CSS as FAILURE_CSS
+        ui.add_css(FAILURE_CSS)
         self.services = services
         self.client = ui.context.client
         self.failed_only = failed_only
@@ -357,12 +359,17 @@ class QueueView:
                     js_handler=f"value => emit({{value,epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props(f"data-testid={self.prefix}-count")
             self.chips = {}
+            self.chip_counts = {}
             self.failure_categories = {}
+            self.failure_category_counts = {}
             if failed_only:
                 with ui.row().classes('pv-job-chips'):
                     for category, label in [('all', 'すべて'), *((key, label) for key, label, _ in CATEGORIES)]:
-                        button = ui.button(label, color=None).props(
-                            f'flat dense no-caps data-testid={self.prefix}-category-{category}')
+                        button = ui.button(color=None).props(
+                            f'flat dense no-caps data-testid={self.prefix}-category-{category}').classes('pv-failure-chip')
+                        with button, ui.element('div').classes('pv-failure-chip-text'):
+                            ui.label(label).classes('inline')
+                            self.failure_category_counts[category] = ui.label().classes('pv-failure-chip-count')
                         button.on('click', lambda e, category=category: self._failure_event(e, lambda: self.select_failure_category(category)),
                                   js_handler=self._failure_event_js())
                         self.failure_categories[category] = button
@@ -381,7 +388,10 @@ class QueueView:
             if not failed_only:
                 with ui.row().classes("pv-job-chips"):
                     for state, label in {"all": "すべて", **LABELS}.items():
-                        button = ui.button(label, color=None).props(f"flat dense no-caps data-testid=queue-filter-{state}")
+                        button = ui.button(color=None).props(f"flat dense no-caps data-testid=queue-filter-{state}").classes('pv-failure-chip')
+                        with button, ui.element('div').classes('pv-failure-chip-text'):
+                            ui.label(label).classes('inline')
+                            self.chip_counts[state] = ui.label().classes('pv-failure-chip-count')
                         button.on("click", lambda e, state=state: self._filter_event(e, state),
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                         self.chips[state] = button
@@ -1026,13 +1036,12 @@ class QueueView:
                 button.update()
         for state, button in self.chips.items():
             count = len(jobs) if state == "all" else sum(job.state == state for job in jobs)
-            button.set_text(f"{'すべて' if state == 'all' else LABELS[state]} {count}")
+            self.chip_counts[state].set_text(str(count))
             button.props["aria-pressed"] = str(state == self.filter).lower()
         for category, button in self.failure_categories.items():
             errors = [job for job in jobs if job.state == 'error']
             count = sum(category == 'all' or _failure_category(job) == category for job in errors)
-            label = 'すべて' if category == 'all' else next(label for key, label, _ in CATEGORIES if key == category)
-            button.set_text(f'{label} {count}')
+            self.failure_category_counts[category].set_text(str(count))
             button.props['aria-pressed'] = str(category == self.failure_category).lower()
         self.counter.set_text(f"{len(matching)}件")
         if self.failed_only:
