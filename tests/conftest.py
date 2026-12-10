@@ -252,6 +252,19 @@ _install_audit_sentinel()
 
 
 @pytest.fixture(autouse=True)
+def preserve_nicegui_script_state():
+    """Detect script-mode state leaked from a test into subsequent tests."""
+    from nicegui import core
+
+    mode_before, client_before = core.script_mode, core.script_client
+    yield
+    changed = core.script_mode is not mode_before or core.script_client is not client_before
+    if changed:
+        core.script_mode, core.script_client = mode_before, client_before
+        pytest.fail('Test changed NiceGUI core.script_mode or core.script_client')
+
+
+@pytest.fixture(autouse=True)
 def isolate_real_local_app_data(tmp_path_factory, monkeypatch):
     """Redirect Known Folder, direct-imported stop functions, and AppData env."""
     from pixivvault_nicegui import managed_network_stop_gate as stop_gate

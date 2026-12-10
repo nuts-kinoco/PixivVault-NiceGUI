@@ -11,17 +11,22 @@ from test_legacy_failed_retry_parity import isolated_service
 
 def test_queue_filters_have_separate_count_badges_and_keep_selection():
     service = SimpleNamespace(snapshot=lambda: (), faulted=False)
-    with ui.column():
-        view = QueueView(SimpleNamespace(jobs=service, artworks=()))
+    client = Client(ui.page('/_d2_r2_chips'))
     try:
-        button = view.chips['queued']
-        assert 'pv-failure-chip' in button.classes
-        assert view.chip_counts['queued'].text == '0'
-        assert 'pv-failure-chip-count' in view.chip_counts['queued'].classes
-        view.set_filter('queued')
-        assert button.props['aria-pressed'] == 'true'
+        with client:
+            view = QueueView(SimpleNamespace(jobs=service, artworks=()))
+            try:
+                button = view.chips['queued']
+                assert 'pv-failure-chip' in button.classes
+                assert view.chip_counts['queued'].text == '0'
+                assert 'pv-failure-chip-count' in view.chip_counts['queued'].classes
+                view.set_filter('queued')
+                assert button.props['aria-pressed'] == 'true'
+            finally:
+                view.close()
     finally:
-        view.close()
+        client.delete()
+    assert core.script_mode is False
 
 
 @pytest.mark.asyncio
