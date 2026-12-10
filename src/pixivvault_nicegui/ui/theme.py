@@ -529,7 +529,7 @@ CSS += """
 
 .pv-tone-dedup [data-testid=duplicate-recovery-status]:empty,
 .pv-tone-dedup [data-testid=duplicate-item-results]:empty { display:none; }
-.pv-dedup-near { flex:1 0 240px; min-height:240px; }
+.pv-dedup-near { flex:1 1 0; min-height:0; }
 .pv-dedup-near > * { flex-shrink:0; }
 .pv-dedup-near > .pv-dedup-list { flex:1 1 0; min-height:0; overflow-y:auto; }
 .pv-dedup-list > * { flex-shrink:0; }
@@ -754,6 +754,7 @@ CSS += """
 
 .pv-learning-title-row > .pv-learning-work-title { flex:1 1 0; min-width:0; max-width:none; }
 .pv-learning-title-row > .q-btn { flex:none; }
+.pv-learning-secondary-actions { gap:4px 8px; }
 .pv-learning-summary-message { max-width:35%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
 .pv-learning-summary-message:empty { display:none; }
 .pv-discovery-settings-panel {

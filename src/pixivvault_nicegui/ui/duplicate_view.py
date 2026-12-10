@@ -65,6 +65,8 @@ class DuplicateView:
                 update_size_buttons(self.size_buttons,self.thumb_size)
             _, _, dedup_options = manual_toolbar(tools, 'dedup', (self.search, *self.size_buttons.values()),
                                                  title='絞り込み・注意事項')
+            with dedup_options:
+                self.low_button=ui.button('画質の低い方を一括で選ぶ',on_click=self.select_low).props('flat dense no-caps data-testid=duplicate-bulk-low')
             with ui.row().classes('pv-dedup-status w-full items-center gap-2'):
                 self.notice=ui.label('まだスキャンしていません。').classes('pv-subtitle').props('role=status data-testid=duplicate-status')
                 self.scan_progress=ui.label('').classes('pv-subtitle').props('role=status data-testid=duplicate-progress')
@@ -73,8 +75,6 @@ class DuplicateView:
                     with dedup_options:
                         ui.label('旧フォルダ・ZIPでは、確認後に画像を実移動して元ZIPを更新します。'
                                  '事前にImagesの兄弟quarantineへ退避するため空き容量が必要です。').classes('pv-subtitle w-full')
-            with dedup_options:
-                self.low_button=ui.button('画質の低い方を一括で選ぶ',on_click=self.select_low).props('flat dense no-caps data-testid=duplicate-bulk-low')
             self.scan_bar=ui.linear_progress(value=0).props('data-testid=duplicate-progress-bar')
             self.skipped_notice=ui.label('').classes('whitespace-pre-line').props('role=alert data-testid=duplicate-skipped-authors')
             self.scan_progress.set_visibility(False);self.scan_bar.set_visibility(False);self.skipped_notice.set_visibility(False)

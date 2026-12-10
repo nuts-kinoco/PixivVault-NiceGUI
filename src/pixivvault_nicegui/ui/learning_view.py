@@ -288,7 +288,7 @@ class LearningView:
                 self.superlike_used_label = ui.label().classes("pv-subtitle").style("font-size:10px").props(
                     "data-testid=learning-superlike-used")
             self.superlike_used_label.set_visibility(False)
-            with ui.row().classes("items-center gap-2"):
+            with ui.row().classes("pv-learning-secondary-actions items-center gap-2"):
                 self.undo_button = ui.button("ひとつ戻す（Undo）", color=None).props("flat dense no-caps").classes("pv-undo")
                 self.undo_button.on("click", self._on_undo, js_handler=self._click_js('block-open'))
                 self.retry_button = ui.button("画像を再読込", on_click=self.request_image).props("flat dense no-caps")
@@ -298,7 +298,8 @@ class LearningView:
                 self.bookmark_button = ui.button('pixiv', icon='favorite_border').props(
                     'flat dense no-caps data-testid=learning-bookmark')
                 self.bookmark_button.on('click', self._on_learning_bookmark, js_handler=self._bookmark_click_js())
-                self.bookmark_tip = self.bookmark_button.tooltip('絵が表示されてから押せます')
+                with self.bookmark_button:
+                    self.bookmark_tip = ui.tooltip('絵が表示されてから押せます')
             self.judgment_help = ui.label("矢印キー / WASD / 1〜4 で判定。画面を選択して操作してください。").classes("pv-subtitle")
             if self.discovery is not None:
                 # 元 discovery_tab.py:3295-3302 の「探索の設定 ▸」引き出し。畳んだ行だけが流れに入り、開いた板は重ね置き。
@@ -1328,12 +1329,21 @@ class LearningView:
                         if (layout.style.getPropertyValue('--pv-learning-stage-height')!==stage)
                           layout.style.setProperty('--pv-learning-stage-height',stage);
                         const heading=layout.querySelector('.pv-learning-trend-heading');
-                        const title=layout.querySelector('.pv-learning-candidate-heading');
-                        const controls=layout.querySelector('.pv-learning-judgment-controls');
+                        const side=layout.querySelector('.pv-trend-side');
                         const gap=parseFloat(getComputedStyle(layout).rowGap) || 0;
+                        const sideGap=side ? (parseFloat(getComputedStyle(side).rowGap) || 0) : 0;
                         const art=layout.dataset.stage==='art';
-                        const preceding=art ? (title?.offsetHeight ?? 0)+(controls?.offsetHeight ?? 0)+2*gap : 0;
-                        available=Math.max(1,stageHeight-preceding-(heading?.offsetHeight ?? 0)-gap);
+                        let otherHeight=0;
+                        if (art) {{
+                          const main=layout.querySelector('.pv-trend-main');
+                          for (const child of main ? main.children : []) {{
+                            if (child.classList.contains('pv-learning-art-stage')) continue;
+                            if (getComputedStyle(child).position==='absolute') continue;
+                            const h=child.offsetHeight;
+                            if (h > 0) otherHeight += h + gap;
+                          }}
+                        }}
+                        available=Math.max(1,stageHeight-otherHeight-(heading?.offsetHeight ?? 0)-sideGap);
                       }}
                       if (layout?.dataset.mode==='fold') {{
                         const picture=document.getElementById('{self.picture.html_id}');
@@ -2404,16 +2414,18 @@ class LearningView:
         self.trend_content.clear()
         self.trend_label.set_text(f"これまでの判定: {trend['judged']}枚")
         if not trend['ready']:
+            seed_limit = max(1, min(6, getattr(self, '_trend_rail_rows', 6))) if getattr(self, '_trend_mode', 'rail') == 'rail' else 6
+            seed_rows = trend.get('local_seed_rows', ())[:seed_limit]
             with self.trend_content:
                 ui.label('いまはあなたの保存から出しています').classes('pv-subtitle')
-                for row in trend.get('local_seed_rows', ())[:6]:
+                for row in seed_rows:
                     with ui.row().classes('w-full items-center justify-between no-wrap gap-2'):
                         seed_label = ui.label(row['display']).classes('truncate flex-1 min-w-0')
                         seed_label.props['title'] = row['display']
                         with seed_label:
                             ui.tooltip(row['display']).props(f'target=#{seed_label.html_id}')
                         ui.label(f'保存 {row["count"]} 件').classes('pv-subtitle shrink-0')
-            self._trend_visible_rows = len(trend.get('local_seed_rows', ())[:6])
+            self._trend_visible_rows = len(seed_rows)
             return
         shown = displayed_rows(trend['rows'], self._trend_mode, getattr(self, '_trend_rail_rows', 1))
         self._trend_visible_rows = len(shown)

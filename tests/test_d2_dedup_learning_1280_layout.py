@@ -1,0 +1,227 @@
+"""Regression tests for 1280x800 bottom-edge visibility/scrolling on dedup and learning."""
+from __future__ import annotations
+
+from base64 import b64encode
+from io import BytesIO
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import sys
+from unittest.mock import patch
+
+from PIL import Image
+import pytest
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import p5_design_evidence as p5, uiux_audit as audit, uiux_fixture
+
+
+@pytest.fixture(scope='module')
+def d2_app(tmp_path_factory):
+    if audit.QUIET.is_file():
+        pytest.skip('D6 quiet window')
+    playwright = pytest.importorskip('playwright.sync_api')
+    work = tmp_path_factory.mktemp('d2-layout-1280')
+    original = work / 'original'
+    original.mkdir()
+    profile = work / 'port'
+    p5.seed_profile(profile, original, 'long', tone_mode=False)
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    with p5.running_app('port', sys.executable, profile, port, secrets.token_urlsafe(24),
+                        tone_mode=False, personal_fixture=True,
+                        server_script=Path(__file__).resolve(),
+                        extra_env={'PV_UIUX_STATE': 'long'}):
+        with playwright.sync_playwright() as runner, runner.chromium.launch(
+            headless=True,
+            env=os.environ | {'LOCALAPPDATA': str(work / 'local'), 'APPDATA': str(work / 'roaming')},
+            args=['--disable-gpu', '--disable-background-networking', '--no-proxy-server',
+                  '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+        ) as browser:
+            yield browser, f'http://127.0.0.1:{port}'
+
+
+@pytest.fixture(params=('dark', 'light'))
+def page_1280(d2_app, request):
+    from playwright.sync_api import expect
+
+    browser, origin = d2_app
+    context = browser.new_context(viewport={'width': 1280, 'height': 800},
+                                  reduced_motion='reduce', service_workers='block')
+    context.route('**/*', lambda route: route.continue_()
+                  if route.request.url.startswith(origin + '/') else route.abort())
+    context.route_web_socket('**/*', lambda route: route.connect_to_server()
+                             if route.url.startswith('ws' + origin[4:] + '/') else route.close())
+    try:
+        page = context.new_page()
+        page.set_default_timeout(8000)
+        cell = audit.Cell('ranking', 'long', request.param, 1280, 800, 100, None)
+        audit.load_page(page, origin, cell)
+        # Match D2 conditions: production DB banner + rate-stop header banner + cookie banner.
+        page.get_by_test_id('tab-ranking').click()
+        expect(page.get_by_test_id('request-retry-status')).to_be_visible()
+        yield page, expect, request.param
+    finally:
+        context.close()
+
+
+def test_dedup_bottom_bar_visible_and_list_scrollable_at_1280x800(page_1280):
+    page, expect, _ = page_1280
+    page.get_by_test_id('tab-dedup').click()
+    toggle = page.get_by_test_id('toolbar-toggle-dedup')
+    if toggle.get_attribute('aria-expanded') != 'true':
+        toggle.click()
+    page.get_by_test_id('duplicate-scan').click()
+    expect(page.get_by_test_id('duplicate-status')).to_have_text(re.compile('枚を確認'))
+    page.get_by_test_id('duplicate-mode-near').click()
+    expect(page.get_by_test_id('duplicate-near-panel')).to_be_visible()
+
+    # Check both 1280x800 and 1280x755 (equivalent content height to D2 1280x800 when
+    # request-retry-progress adds a second header line, making content_top ~338px).
+    for height in (800, 755):
+        page.set_viewport_size({'width': 1280, 'height': height})
+        page.wait_for_timeout(150)
+        metrics = page.evaluate("""() => {
+            const view = document.querySelector('[data-testid=duplicate-view]');
+            const panel = document.querySelector('[data-testid=duplicate-near-panel]');
+            const list = panel.querySelector('.pv-dedup-list');
+            const bar = panel.querySelector('.pv-dedup-selection');
+            const plan = document.querySelector('[data-testid=duplicate-plan]');
+            const move = document.querySelector('[data-testid=duplicate-move]');
+            const groups = [...panel.querySelectorAll('[data-testid=duplicate-near-group]')];
+            const rect = el => el.getBoundingClientRect().toJSON();
+            list.scrollTop = list.scrollHeight;
+            const lastGroupAfterScroll = groups.length ? rect(groups[groups.length - 1]) : null;
+            return {
+                viewportHeight: window.innerHeight,
+                viewClientHeight: view.clientHeight,
+                viewScrollHeight: view.scrollHeight,
+                listRect: rect(list),
+                listOverflowY: getComputedStyle(list).overflowY,
+                listScrollHeight: list.scrollHeight,
+                listClientHeight: list.clientHeight,
+                listScrollTop: list.scrollTop,
+                groupCount: groups.length,
+                lastGroupAfterScroll,
+                barRect: rect(bar),
+                planRect: rect(plan),
+                moveRect: rect(move),
+            };
+        }""")
+        assert metrics['groupCount'] == 5, metrics
+        assert metrics['barRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['planRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['moveRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['viewScrollHeight'] <= metrics['viewClientHeight'] + 1, metrics
+        assert metrics['listOverflowY'] in ('auto', 'scroll'), metrics
+        assert metrics['listScrollHeight'] > metrics['listClientHeight'], metrics
+        assert metrics['listScrollTop'] > 0, metrics
+        assert metrics['lastGroupAfterScroll']['bottom'] <= metrics['listRect']['bottom'] + 2, metrics
+
+
+def test_learning_bottom_controls_visible_and_scrollable_at_1280x800(page_1280):
+    page, expect, _ = page_1280
+    page.get_by_test_id('tab-learning').click()
+    learning = page.locator('.pv-learning[data-active=true]')
+    expect(learning).to_be_visible()
+    page.wait_for_function(
+        """() => [...document.querySelectorAll('.pv-learning img')]
+            .some(img => img.complete && img.naturalWidth > 0 && img.src.includes('/media/'))""",
+        timeout=8000,
+    )
+    expect(page.get_by_test_id('discovery-settings-open')).to_be_visible()
+    expect(page.get_by_test_id('discovery-fetch')).to_be_visible()
+    expect(page.get_by_test_id('discovery-save')).to_be_visible()
+
+    for height in (800, 755):
+        page.set_viewport_size({'width': 1280, 'height': height})
+        page.wait_for_timeout(300)
+        metrics = page.evaluate("""() => {
+            const root = document.querySelector('.pv-learning[data-active=true]');
+            const bookmark = document.querySelector('[data-testid=learning-bookmark]');
+            const bookmarkLabel = bookmark.querySelector('.block')?.textContent?.trim() ?? bookmark.textContent.trim();
+            const settings = document.querySelector('[data-testid=discovery-settings-open]');
+            const fetchBtn = document.querySelector('[data-testid=discovery-fetch]');
+            const saveBtn = document.querySelector('[data-testid=discovery-save]');
+            const stage = root.querySelector('.pv-learning-art-stage');
+            const trendItems = root.querySelectorAll('.pv-trend-item').length;
+            const rect = el => el.getBoundingClientRect().toJSON();
+            return {
+                viewportHeight: window.innerHeight,
+                rootOverflowY: getComputedStyle(root).overflowY,
+                rootClientHeight: root.clientHeight,
+                rootScrollHeight: root.scrollHeight,
+                bookmarkLabel,
+                bookmarkRect: rect(bookmark),
+                settingsRect: rect(settings),
+                fetchRect: rect(fetchBtn),
+                saveRect: rect(saveBtn),
+                stageRect: rect(stage),
+                trendItems,
+            };
+        }""")
+        assert metrics['bookmarkLabel'] == 'pixiv', metrics
+        assert metrics['trendItems'] >= 1, metrics
+        assert metrics['settingsRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['fetchRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['saveRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['stageRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
+        assert metrics['rootOverflowY'] in ('auto', 'scroll'), metrics
+
+    # When viewport shrinks vertically, .pv-learning must scroll cleanly to the bottom actions.
+    page.set_viewport_size({'width': 1280, 'height': 620})
+    page.wait_for_timeout(200)
+    scrolled = page.evaluate("""() => {
+        const root = document.querySelector('.pv-learning[data-active=true]');
+        const saveBtn = document.querySelector('[data-testid=discovery-save]');
+        root.scrollTop = root.scrollHeight;
+        return {
+            viewportHeight: window.innerHeight,
+            scrollTop: root.scrollTop,
+            scrollHeight: root.scrollHeight,
+            clientHeight: root.clientHeight,
+            saveRect: saveBtn.getBoundingClientRect().toJSON(),
+        };
+    }""")
+    assert scrolled['saveRect']['bottom'] <= scrolled['viewportHeight'] + 1, scrolled
+
+
+if __name__ == '__main__':
+    assert len(sys.argv) == 4 and sys.argv[1] == '--serve-port'
+    serve_port = p5.serve_port
+
+    def with_d2_fixtures(port, nonce):
+        from pixivvault_nicegui.duplicate_inspection import DuplicateGroup, DuplicatePage, DuplicateScan
+
+        bitmap = BytesIO()
+        Image.new('RGB', (160, 120), '#557ce3').save(bitmap, format='JPEG')
+        b64 = b64encode(bitmap.getvalue()).decode()
+        groups = []
+        for g in range(5):
+            pages = tuple(
+                DuplicatePage(str(20100 + g * 10 + i), 0, str(2001 + g), f'Author {g}', '', '', '',
+                              160 - i * 20, 120 - i * 15, 1600 - i * 200, b64,
+                              filename=f'synthetic pair({20100 + g * 10 + i})_1.png')
+                for i in range(2)
+            )
+            groups.append(DuplicateGroup(f'group-{g}', str(2001 + g), f'Author {g}', pages, ((0, 1, 0),)))
+        scan = DuplicateScan('d2-layout-scan', '', tuple(groups), 10, (), ())
+
+        def configure(services):
+            services.duplicate_inspection.scan = lambda: scan
+            rows = [
+                dict(display=f'合成傾向タグ{i}', score=10 - i * 0.5, like_count=10 - i, shown_count=12, at_cap=i == 0)
+                for i in range(10)
+            ]
+            async def trend_snapshot():
+                return dict(judged=25, ready=True, rows=rows, local_seed_rows=())
+            services.discovery.trend_snapshot = trend_snapshot
+        serve_port(port, nonce, configure_services=configure)
+
+    with patch.object(p5, 'serve_port', with_d2_fixtures):
+        uiux_fixture.serve_port(int(sys.argv[2]), sys.argv[3].split('=', 1)[1])
