@@ -134,7 +134,7 @@ def optional_bookmark_count(value: object) -> int | None:
     return None
 
 
-def parse_bookmark(source: object, *, kind: str, visibility: str) -> RemoteBookmark | None:
+def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: bool = False) -> RemoteBookmark | None:
     """Map a single legacy entry without modifying it or following its URL."""
     if kind not in KINDS or visibility not in VISIBILITIES:
         raise ValueError("invalid bookmark route")
@@ -144,7 +144,15 @@ def parse_bookmark(source: object, *, kind: str, visibility: str) -> RemoteBookm
     preview = source.get("thumb_url")
     if not preview:
         return None
-    preview = thumbnail_url(preview)
+    if legacy_mask and type(preview) is str and preview.partition('?')[0] in (
+        'https://s.pximg.net/common/images/limit_unknown_360.png',
+        'https://s.pximg.net/common/images/limit_unknown_s.png',
+    ):
+        # Pixiv's fixed unavailable-image markers carry no artwork image.
+        # Preserve the bookmark without fetching the marker.
+        preview = ''
+    else:
+        preview = thumbnail_url(preview)
     remote_id = positive_id(source.get("id"))
     if remote_id is None:
         raise ValueError("invalid remote bookmark ID")

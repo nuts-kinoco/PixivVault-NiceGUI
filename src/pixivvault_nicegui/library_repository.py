@@ -436,7 +436,7 @@ class ReadonlyLibraryRepository:
                 # Without kind metadata a bare-ID match cannot prove identity.
                 "bookmark_count": row["local_bookmark_count"] if known_kind else None,
             }
-            record = parse_bookmark(payload, kind=kind, visibility=row["rest_type"])
+            record = parse_bookmark(payload, kind=kind, visibility=row["rest_type"], legacy_mask=True)
             if record is not None:
                 record = replace(record, page_count_known=(kind == "novel" or locally_known), viewed=row.get("_viewed"))
                 records.setdefault(record.work_id, record)
