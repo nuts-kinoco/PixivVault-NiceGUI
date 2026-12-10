@@ -13,6 +13,7 @@ _MESSAGES = {
     "file_missing": "処理に必要なファイルが見つかりません。保存先や入力を確認してください。",
     "image_format_invalid": "画像形式に対応していないか、画像データが破損しています。",
     "image_size_limit": "画像サイズが保存可能な範囲外です。データ量または画素数の上限を確認してください。",
+    "response_too_large": "画像1枚の大きさが取得上限（20MiB）を超えているため保存できませんでした。他の作品の取得は続けます。",
     "download_size_limit": "作品の合計サイズが保存上限を超えています。",
     "storage_capacity": "管理領域の保存作品数（または保存台帳の大きさ）が上限に達しました。これ以上は保存できません。",
     "ugoira_mp4_failed": "MP4変換を完了できませんでした。画像の寸法などの変換条件と既存の動画変換環境を確認してください。",
@@ -46,6 +47,9 @@ def job_failure_code(error):
     from .request_policy import is_single_work_denial
     if type(error) is HTTPStatusRejected and error.status_code == 403 and is_single_work_denial(error):
         return "http_forbidden"
+    from .pixiv_read_client import ResponseLimitExceeded
+    if type(error) is ResponseLimitExceeded:
+        return "response_too_large"
     # Exact built-in types avoid interpreting third-party payload attributes.
     if type(error) is PermissionError:
         return "permission_denied"

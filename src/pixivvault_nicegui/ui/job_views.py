@@ -53,7 +53,7 @@ def _failure_category(job):
         'permission_denied': 'save_dest', 'disk_full': 'save_dest',
         'storage_capacity': 'save_dest', 'novel_storage_io': 'save_dest',
         'image_format_invalid': 'format', 'image_size_limit': 'format',
-        'ugoira_mp4_failed': 'format',
+        'ugoira_mp4_failed': 'format', 'response_too_large': 'format',
     }.get(job.error_code)
     return category or classify_reason(job_failure_text(job.error_code))
 
