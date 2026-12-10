@@ -772,8 +772,8 @@ CSS += """
 @supports (position-area:block-end span-inline-end) {
   [data-testid=discovery-settings-open] { anchor-name:--pv-discovery-settings; }
   .pv-discovery-settings-panel {
-    position:fixed; position-anchor:--pv-discovery-settings; position-area:block-end span-inline-end;
-    position-try-fallbacks:flip-block, flip-inline, flip-block flip-inline, --pv-discovery-settings-viewport;
+    position:fixed; position-anchor:--pv-discovery-settings; position-area:block-start span-inline-end;
+    position-try-fallbacks:flip-inline, --pv-discovery-settings-viewport;
   }
   @position-try --pv-discovery-settings-viewport {
     position-area:none; inset:8px auto auto 8px;

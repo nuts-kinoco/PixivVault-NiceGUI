@@ -205,14 +205,27 @@ def test_learning_settings_never_covers_judgment_buttons(page_1280):
         if toggle.get_attribute('aria-expanded') != 'true':
             toggle.click()
         expect(page.get_by_test_id('discovery-settings-panel')).to_be_visible()
+        # Dismiss the unrelated persistent migration notice as a user can.
+        migration_notice = page.locator('.q-notification').filter(
+            has_text='定期チェックとメタデータ補完は「自動処理」に移りました')
+        if migration_notice.is_visible():
+            migration_notice.get_by_role('button', name='閉じる').click()
+            expect(migration_notice).to_have_count(0)
+        mode = page.get_by_test_id('discovery-settings-mode')
+        expect(mode).to_be_visible()
+        mode.click(trial=True)
         for choice in ('skip', 'hate', 'like', 'superLike'):
             button = page.get_by_test_id(f'learning-judgment-{choice}')
             expect(button).to_be_in_viewport()
-            assert button.evaluate("""el => {
+            hit = button.evaluate("""el => {
                 const r = el.getBoundingClientRect();
                 const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-                return el.contains(target);
-            }"""), (width, height, choice)
+                return {inside: el.contains(target), target: target?.tagName,
+                        targetClass: target?.className, targetId: target?.getAttribute('data-testid'),
+                        button: r.toJSON(), targetRect: target?.getBoundingClientRect().toJSON()};
+            }""")
+            if not hit['inside']:
+                pytest.fail(f'{width}x{height} {choice}: {hit}', pytrace=False)
         toggle.click()
 
 
