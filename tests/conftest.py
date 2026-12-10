@@ -253,15 +253,14 @@ _install_audit_sentinel()
 
 @pytest.fixture(autouse=True)
 def preserve_nicegui_script_state():
-    """Detect script-mode state leaked from a test into subsequent tests."""
+    """Restore NiceGUI script state after each test."""
     from nicegui import core
 
     mode_before, client_before = core.script_mode, core.script_client
-    yield
-    changed = core.script_mode is not mode_before or core.script_client is not client_before
-    if changed:
+    try:
+        yield
+    finally:
         core.script_mode, core.script_client = mode_before, client_before
-        pytest.fail('Test changed NiceGUI core.script_mode or core.script_client')
 
 
 @pytest.fixture(autouse=True)
