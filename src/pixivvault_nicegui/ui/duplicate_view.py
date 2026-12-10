@@ -52,14 +52,18 @@ class DuplicateView:
         self.client=ui.context.client
         with ui.column().classes('pv-metadata-view pv-tone-dedup w-full').props('data-testid=duplicate-view') as self.root:
             with ui.row().classes('pv-nav-fixed-tools pv-tone-toolbar w-full') as tools:
-                ui.label('重複候補の確認').classes('pv-library-heading pv-serif-heading')
+                ui.label('重複整理').classes('pv-library-heading pv-serif-heading')
                 self.search=ui.input(placeholder='作者名・IDで絞り込む',on_change=lambda e:self.filter(e.value)).props('outlined dense clearable debounce=200 data-testid=duplicate-search')
-                self.mode_buttons={}
+                self.mode_buttons={};self.mode_counts={}
                 for label,key in (('決められないもの','undecidable'),('近似重複の候補','near')):
-                    self.mode_buttons[key]=ui.button(label,color=None,on_click=lambda _,value=key:self.set_mode(value)).props(
-                        f'flat dense no-caps aria-pressed=false data-testid=duplicate-mode-{key}').style('width:min(190px, 24vw)')  # 元: 等幅2択
-                self.scan_button=refresh_button(self.scan,label='スキャンして更新',testid='duplicate-scan')
-                self.scan_button.set_text('スキャンして更新').props('no-caps')
+                    button=ui.button(color=None,on_click=lambda _,value=key:self.set_mode(value)).props(
+                        f'flat dense no-caps aria-pressed=false data-testid=duplicate-mode-{key}').classes('pv-dedup-chip').style('width:min(190px, 24vw)')
+                    self.mode_buttons[key]=button
+                    with button, ui.element('div').classes('pv-dedup-chip-content'):
+                        ui.label(label)
+                        self.mode_counts[key]=ui.label('–').classes('pv-dedup-chip-count')
+                self.scan_button=primary_button('スキャンして更新',on_click=self.scan,icon='refresh',testid='duplicate-scan')
+                self.scan_button.props('aria-label=スキャンして更新')
                 self.trash_button=ui.button('ごみ箱',on_click=self.open_trash).props('flat dense no-caps data-testid=duplicate-trash')
                 self.size_buttons=size_buttons(self.change_thumb_size, prefix='duplicate', small_first=True)
                 update_size_buttons(self.size_buttons,self.thumb_size)
@@ -253,6 +257,7 @@ class DuplicateView:
             count=(len(self.undecidable_groups) if self.undecidable_state=='ready'
                    else None) if name=='undecidable' else (
                        len(self.scan_result.groups) if self.scan_result is not None else None)
+            self.mode_counts[name].set_text(str(count) if count is not None else '–')
             text='決められないもの' if name=='undecidable' else '近似重複の候補'
             button.set_text(f'{text}（{count if count is not None else "–"}）')
             button.props(f'aria-pressed={str(name==self.mode).lower()}')

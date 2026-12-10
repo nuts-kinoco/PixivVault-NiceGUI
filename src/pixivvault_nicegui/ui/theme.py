@@ -529,6 +529,12 @@ CSS += """
 
 .pv-tone-dedup [data-testid=duplicate-recovery-status]:empty,
 .pv-tone-dedup [data-testid=duplicate-item-results]:empty { display:none; }
+.pv-dedup-chip { border:1px solid var(--pv-border); border-radius:8px; min-height:34px; padding:0 10px; font-size:12px; }
+.pv-dedup-chip[aria-pressed=true] { border-color:var(--pv-fill); background:var(--pv-accent-tint) !important; color:var(--pv-text) !important; }
+.pv-dedup-chip > .q-btn__content > .block { display:none; }
+.pv-dedup-chip-content { display:flex; width:100%; align-items:center; justify-content:space-between; gap:6px; white-space:nowrap; }
+.pv-dedup-chip-count { min-width:26px; padding:1px 4px; border-radius:4px; text-align:center; background:var(--pv-raised); color:var(--pv-text); }
+.pv-dedup-chip[aria-pressed=true] .pv-dedup-chip-count { background:var(--pv-fill); color:var(--pv-action-text); }
 .pv-dedup-near { flex:1 1 0; min-height:160px; }
 .pv-dedup-near > * { flex-shrink:0; }
 .pv-dedup-near > .pv-dedup-list { flex:1 1 0; min-height:0; overflow-y:auto; }
