@@ -9,6 +9,7 @@ import asyncio
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 import math
 import os
 from pathlib import Path
@@ -21,8 +22,20 @@ from .account_scope import AccountMismatch, AccountScope, ConfirmedFollowingSwit
 from .bookmark_remote_adapter import profile_image_url
 from .fs_paths import native_io_path, sqlite_readonly_uri
 from .managed_downloads import _safe_path, _read_bounded, _write, _fsync_dir
-from .pixiv_read_client import MAX_FOLLOWED_AUTHORS, ReadDeadlineExceeded, read_deadline_scope
-from .request_policy import request_scope
+from .managed_network_stop_gate import (
+    ManagedNetworkGateBusy,
+    ManagedNetworkGateStorageError,
+    ManagedNetworkStopped,
+)
+from .pixiv_read_client import (
+    AuthenticationMissing,
+    CookieSourceRejected,
+    HTTPStatusRejected,
+    MAX_FOLLOWED_AUTHORS,
+    ReadDeadlineExceeded,
+    ResponseLimitExceeded,
+)
+from .request_policy import bookmark_page_scope, request_scope
 from .ugoira_storage import _owner_lock, _OWNER
 
 MARKER = '.pixivvault-following-sync.json'
@@ -38,8 +51,34 @@ _COLUMNS = ('user_id', 'name', 'account', 'profile_img', 'restrict_value',
 
 class FollowingSyncError(RuntimeError):
     code = 'following_sync_failed'
-    def __init__(self):
+    def __init__(self, *, stage=None, error_type=None, status_code=None, category=None):
+        self.stage = stage
+        self.error_type = error_type
+        self.status_code = (status_code if type(status_code) is int and 100 <= status_code <= 599
+                            else None)
+        self.category = category
         super().__init__(self.code)
+
+
+def _classify_sync_error(error):
+    error_type = type(error).__name__
+    raw_status = getattr(error, 'status_code', None)
+    status = raw_status if type(raw_status) is int and 100 <= raw_status <= 599 else None
+    if isinstance(error, ManagedNetworkStopped):
+        return error_type, status, 'stopped'
+    if isinstance(error, ManagedNetworkGateBusy):
+        return error_type, None, 'gate_busy'
+    if isinstance(error, ManagedNetworkGateStorageError):
+        return error_type, None, 'gate_storage'
+    if isinstance(error, (AuthenticationMissing, CookieSourceRejected)):
+        return error_type, None, 'auth'
+    if isinstance(error, ReadDeadlineExceeded):
+        return error_type, None, 'timeout'
+    if isinstance(error, ResponseLimitExceeded):
+        return error_type, None, 'limit'
+    if isinstance(error, HTTPStatusRejected):
+        return error_type, status, 'stopped' if status == 429 else 'other'
+    return error_type, None, 'other'
 
 
 class FollowingSyncConflict(FollowingSyncError):
@@ -372,31 +411,48 @@ class FollowingSyncStore:
         self._publish_owner_change(listeners)
         return result
 
-    def sync(self, reader, *, expected_revision=None, cancelled=None, timeout=120):
+    def sync(self, reader, *, expected_revision=None, cancelled=None, timeout=120, progress=None):
         if not callable(getattr(reader, 'require_identity', None)):
             raise AccountMismatch()
         expected_revision = _revision(expected_revision)
         if (type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0
-                or (cancelled is not None and not callable(cancelled))):
+                or (cancelled is not None and not callable(cancelled))
+                or (progress is not None and not callable(progress))):
             raise FollowingSyncError()
-        deadline = time.monotonic() + timeout
+        progress_lock = RLock()
+        last_progress = time.monotonic()
+        stage = 'identity'
+
+        def mark_progress(event=None):
+            nonlocal last_progress, stage
+            with progress_lock:
+                last_progress = time.monotonic()
+                if event is not None and event != 'page':
+                    stage = event
+            if progress is not None and event is not None:
+                progress(event)
 
         def checkpoint():
             if self._closed:
-                raise FollowingSyncError()
+                raise FollowingSyncError(stage=stage, error_type='FollowingSyncError', category='other')
             if cancelled is not None and cancelled():
-                raise FollowingSyncCancelled()
-            if time.monotonic() >= deadline:
-                raise FollowingSyncTimedOut()
+                raise FollowingSyncCancelled(stage=stage, error_type='FollowingSyncCancelled', category='cancelled')
+            with progress_lock:
+                if time.monotonic() - last_progress >= timeout:
+                    raise FollowingSyncTimedOut(stage=stage, error_type='FollowingSyncTimedOut', category='timeout')
 
         try:
-            with request_scope(checkpoint=checkpoint, allow_retry=False), read_deadline_scope(deadline):
+            with (request_scope(checkpoint=checkpoint, allow_retry=False),
+                  bookmark_page_scope(lambda: mark_progress('page'))):
+                mark_progress('identity')
                 checkpoint()
                 account_id = _identifier(reader.require_identity())
+                mark_progress('snapshot')
                 before = self.snapshot(account_id)
                 if expected_revision is not None and before.revision != expected_revision:
-                    raise FollowingSyncConflict()
+                    raise FollowingSyncConflict(stage=stage, error_type='FollowingSyncConflict', category='conflict')
                 candidate = {}
+                mark_progress('following')
                 for restrict, visibility in enumerate(('show', 'hide')):
                     checkpoint()
                     rows = reader.get_following_users_detailed(account_id, visibility)
@@ -404,18 +460,22 @@ class FollowingSyncStore:
                     for index, row in enumerate(rows):
                         checkpoint()
                         if index >= MAX_FOLLOWED_AUTHORS or type(row) is not dict:
-                            raise FollowingSyncError()
+                            raise FollowingSyncError(stage=stage, error_type='ResponseLimitExceeded'
+                                                     if index >= MAX_FOLLOWED_AUTHORS else 'InvalidPayload',
+                                                     category='limit' if index >= MAX_FOLLOWED_AUTHORS else 'other')
                         if set(row) != {'user_id', 'name', 'account', 'profile_img'}:
-                            raise FollowingSyncError()
+                            raise FollowingSyncError(stage=stage, error_type='InvalidPayload', category='other')
                         uid = _identifier(row['user_id'])
                         order = candidate[uid].follow_order if uid in candidate else len(candidate)
                         candidate[uid] = FollowingAuthor(uid, _text(row['name']), _text(row['account']),
                             _profile(row['profile_img']), restrict, order)
                         if len(candidate) > MAX_AUTHORS:
-                            raise FollowingSyncError()
+                            raise FollowingSyncError(stage=stage, error_type='ResponseLimitExceeded', category='limit')
                 checkpoint()
-                require_same_account(account_id, _identifier(reader.require_identity()), error=FollowingSyncError())
+                require_same_account(account_id, _identifier(reader.require_identity()),
+                                     error=FollowingSyncError(stage=stage, error_type='AuthenticationMissing', category='auth'))
                 checkpoint()
+                mark_progress('commit')
 
                 def publish(connection, previous):
                     connection.execute('UPDATE following_authors SET is_following=0 WHERE account_id=?',
@@ -432,12 +492,23 @@ class FollowingSyncStore:
                     return True
                 return self._commit(account_id, before.revision, publish,
                     synced_at=datetime.now(timezone.utc).isoformat(), checkpoint=checkpoint)
-        except FollowingSyncError:
+        except FollowingSyncError as error:
+            if not isinstance(error, (FollowingSyncCancelled, FollowingSyncConflict)):
+                err_stage = error.stage or stage
+                err_type = error.error_type or type(error).__name__
+                logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                    err_stage, err_type, error.status_code)
             raise
         except ReadDeadlineExceeded:
-            raise FollowingSyncTimedOut() from None
-        except Exception:
-            raise FollowingSyncError() from None
+            logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                stage, 'ReadDeadlineExceeded', None)
+            raise FollowingSyncTimedOut(stage=stage, error_type='ReadDeadlineExceeded', category='timeout') from None
+        except Exception as error:
+            error_type, status_code, category = _classify_sync_error(error)
+            logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                stage, error_type, status_code)
+            raise FollowingSyncError(stage=stage, error_type=error_type,
+                                     status_code=status_code, category=category) from None
 
     def last_synced_account(self):
         """Account of the newest completed sync (the original's saved my_user_id)."""

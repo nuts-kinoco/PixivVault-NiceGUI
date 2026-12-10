@@ -2,17 +2,54 @@
 import asyncio
 import base64
 from io import BytesIO
-from threading import Event
+import logging
+from threading import Event, Lock
+from time import monotonic
 from PIL import Image
 from nicegui import ui
 
 from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
-from ..pixiv_read_client import read_display_image
-from ..unfollowed_authors import fetch_unfollowed_authors
+from ..pixiv_read_client import ReadDeadlineExceeded, read_display_image
+from ..unfollowed_authors import (
+    UnfollowedAuthorFetchError,
+    UnfollowedAuthorsCancelled,
+    classify_unfollowed_error,
+    fetch_unfollowed_authors,
+)
 from .action_controls import dialog_actions, outlined_select, primary_button, secondary_button
 from .pixiv_action_buttons import PixivActionButtons, pixiv_actions_unavailable_reason
+
+UNFOLLOWED_FETCH_TIMEOUT = 45.0  # Maximum time without a completed page or stage change.
+_STAGE_LABELS = {
+    'validate': '条件確認',
+    'identity': '認証確認',
+    'bookmarks': 'ブックマーク取得',
+    'following': 'フォロー一覧取得',
+    'filter': '一覧照合',
+    'render': '一覧表示',
+}
+
+
+def _failure_notice(category, stage, error_type, status_code):
+    stage_label = _STAGE_LABELS.get(stage, '処理中')
+    detail = f'{error_type} {status_code}' if status_code is not None else error_type
+    if category == 'stopped':
+        return f'取得停止中のため取得できませんでした（{stage_label}・{detail}）。停止状態を確認してから再度操作してください。'
+    if category == 'gate_busy':
+        return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}・{detail}）。しばらく待ってから再度操作してください。'
+    if category == 'gate_storage':
+        return f'取得停止の状態を確認できず取得できませんでした（{stage_label}・{detail}）。'
+    if category == 'auth':
+        return f'認証を確認できないため取得できませんでした（{stage_label}・{detail}）。Cookieの設定を確認してください。'
+    if category == 'limit':
+        return f'取得件数の上限に達したため取得できませんでした（{stage_label}・{detail}）。条件を見直してください。'
+    if category == 'timeout':
+        return f'進捗のない時間が上限に達したため取得を中断しました（{stage_label}・{detail}）。'
+    if category == 'cancelled':
+        return f'取得を中断しました（{stage_label}・{detail}）。'
+    return f'全件を取得できませんでした（{stage_label}・{detail}）。接続・利用枠を確認してから再度操作してください。'
 
 
 def _thumbnail(reader,url):
@@ -29,7 +66,7 @@ class UnfollowedAuthorsView:
     def __init__(self,services):
         self.services=services;self.client=ui.context.client
         self.closed=False;self.visible=False;self.busy=False;self.epoch=0
-        self.authors=();self.shown=50;self._cancel=Event()
+        self.authors=();self.shown=50;self._cancel=Event();self._wakeup=None
         self._semaphore=asyncio.Semaphore(8)
         self._account=None;self._reader=None
         self.follow_actions=[]
@@ -74,7 +111,11 @@ class UnfollowedAuthorsView:
         self.visible=True;self._sync_actions_hint();self.dialog.open()
 
     def hide(self):
-        self._cancel.set();self.epoch+=1;self.visible=False;self.busy=False
+        self._cancel.set()
+        if self._wakeup is not None:
+            self._wakeup.set()
+            self._wakeup = None
+        self.epoch+=1;self.visible=False;self.busy=False
         self.authors=();self._account=None;self._reader=None
         self._clear_rows();self.more.set_visibility(False)
         self._set_notice('未取得です。', empty=True)
@@ -110,28 +151,134 @@ class UnfollowedAuthorsView:
         if reader is None:
             self._set_notice('認証済みの読取接続が必要です。', error=True);return False
         self.epoch+=1;epoch=self.epoch
-        self._cancel.set();cancel=Event();self._cancel=cancel
+        self._cancel.set();cancel=Event();wakeup=asyncio.Event();self._cancel=cancel;self._wakeup=wakeup
         kinds=('illustration','novel') if self.kind.value=='both' else (self.kind.value,)
         rests=('show','hide') if self.visibility.value=='both' else (self.visibility.value,)
         self.busy=True;self.authors=();self._clear_rows();self.more.set_visibility(False)
         self.fetch_button.set_enabled(False);self._set_notice('取得しています…')
+        loop = asyncio.get_running_loop()
+        activity = asyncio.Event()
+        activity_lock = Lock()
+        last_progress = monotonic()
+        current_stage = 'identity'
+        pages_completed = 0
+
+        def is_still_current():
+            return not cancel.is_set() and self.services.live_client is reader
+
+        def checkpoint():
+            if not is_still_current():
+                raise UnfollowedAuthorsCancelled()
+            with activity_lock:
+                if monotonic() - last_progress >= UNFOLLOWED_FETCH_TIMEOUT:
+                    raise ReadDeadlineExceeded()
+
+        def progress(stage_event):
+            nonlocal last_progress, current_stage, pages_completed
+            with activity_lock:
+                if stage_event == 'page':
+                    pages_completed += 1
+                    last_progress = monotonic()
+                elif stage_event != current_stage:
+                    current_stage = stage_event
+                    last_progress = monotonic()
+                stage_snapshot = current_stage
+                page_count = pages_completed
+
+            def apply():
+                if self._current(epoch, reader) and self.busy and not cancel.is_set():
+                    label = _STAGE_LABELS.get(stage_snapshot, '処理中')
+                    suffix = (f'（{page_count}頁取得）'
+                              if stage_snapshot in ('bookmarks', 'following') and page_count else '')
+                    self._set_notice(f'取得しています：{label}{suffix}')
+
+            try:
+                loop.call_soon_threadsafe(apply)
+                loop.call_soon_threadsafe(activity.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        checkpoint.page_progress = lambda: progress('page')
+        worker = asyncio.create_task(asyncio.to_thread(
+            fetch_unfollowed_authors, reader, kinds=kinds, visibilities=rests,
+            is_current=is_still_current, checkpoint=checkpoint, progress=progress,
+            network_stop=getattr(self.services, 'managed_network_stop', None),
+        ))
+        waiter = asyncio.create_task(wakeup.wait())
+        activity_waiter = asyncio.create_task(activity.wait())
+
+        def finished(task):
+            if not task.cancelled():
+                task.exception()
+            if self.epoch == epoch:
+                self._wakeup = None
+                self.busy = False
+                if not self.closed:
+                    self.fetch_button.set_enabled(True)
+
         try:
-            result=await asyncio.to_thread(fetch_unfollowed_authors,reader,kinds=kinds,
-                visibilities=rests,is_current=lambda:not cancel.is_set() and self.services.live_client is reader)
+            while True:
+                with activity_lock:
+                    remaining = max(0.0, UNFOLLOWED_FETCH_TIMEOUT - (monotonic() - last_progress))
+                done, _ = await asyncio.wait((worker, waiter, activity_waiter), timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if worker in done or waiter in done:
+                    break
+                if activity_waiter in done:
+                    activity.clear()
+                    activity_waiter = asyncio.create_task(activity.wait())
+                    continue
+                with activity_lock:
+                    if monotonic() - last_progress < UNFOLLOWED_FETCH_TIMEOUT:
+                        continue
+                break
+            if worker not in done:
+                cancel.set()
+                if waiter not in done:
+                    with activity_lock:
+                        stalled_stage = current_stage
+                    logging.getLogger(__name__).warning(
+                        'unfollowed authors fetch stage=%s type=%s status=%s',
+                        stalled_stage, 'TimeoutError', None)
+                    if self._current(epoch, reader):
+                        self.authors = (); self._clear_rows()
+                        self._set_notice(_failure_notice('timeout', stalled_stage, 'TimeoutError', None),
+                                         error=True)
+                worker.add_done_callback(finished)
+                return False
+            result = await worker
             if not self._current(epoch,reader,result.account_id):return False
             self.authors=result.authors;self._account=result.account_id;self._reader=reader;self.shown=50
             self._set_notice(f'未フォロー作者 {len(self.authors)} 人', empty=not self.authors)
             await self._render(epoch)
             return self._current(epoch,reader,result.account_id)
-        except Exception:
+        except asyncio.CancelledError:
+            cancel.set()
+            worker.add_done_callback(finished)
+            raise
+        except Exception as error:
+            if isinstance(error, UnfollowedAuthorFetchError):
+                err_stage, err_type, err_status, err_category = (
+                    error.stage, error.error_type, error.status_code, error.category)
+            else:
+                with activity_lock:
+                    err_stage = current_stage
+                err_type, err_status, err_category = classify_unfollowed_error(error)
+            if not (err_category == 'cancelled' and (cancel.is_set() or not self.visible or self.closed)):
+                logging.getLogger(__name__).warning(
+                    'unfollowed authors fetch stage=%s type=%s status=%s',
+                    err_stage, err_type, err_status)
             if self._current(epoch,reader):
                 self.authors=();self._clear_rows()
-                self._set_notice('全件を取得できませんでした。接続・利用枠を確認してから再度操作してください。',
+                self._set_notice(_failure_notice(err_category, err_stage, err_type, err_status),
                                  error=True)
             return False
         finally:
-            if self.epoch==epoch:
-                self.busy=False;self.fetch_button.set_enabled(True)
+            waiter.cancel()
+            activity_waiter.cancel()
+            if worker.done():
+                finished(worker)
 
     async def _render(self,epoch):
         reader,account=self._reader,self._account

@@ -1453,6 +1453,7 @@ class LivePixivReadClient:
         return self._following_users(my_user_id, rest_type, detailed=True)
 
     def _following_users(self, my_user_id: str, rest_type: str, *, detailed: bool) -> tuple[dict, ...]:
+        from .request_policy import bookmark_page_is_monitored, bookmark_page_completed
         if rest_type not in ('show', 'hide'):
             raise DestinationRejected()
         uid = self._assert_identity(my_user_id)
@@ -1462,6 +1463,8 @@ class LivePixivReadClient:
         offset = 0
         page_size = FOLLOWING_PAGE_SIZE
         for page in range((MAX_FOLLOWED_AUTHORS // 24) + 3):
+            if bookmark_page_is_monitored():
+                deadline = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             query = urlencode({'offset': offset,
                                'limit': page_size, 'rest': rest_type,
@@ -1480,6 +1483,7 @@ class LivePixivReadClient:
             if len(users) > page_size:
                 raise InvalidPayload()
             if not users:
+                bookmark_page_completed()
                 return tuple(found)
             progress = 0
             for entry in users:
@@ -1517,6 +1521,7 @@ class LivePixivReadClient:
                     raise ResponseLimitExceeded()
             if progress == 0:
                 raise InvalidPayload()  # Repeated nonempty page cannot end a crawl.
+            bookmark_page_completed()
             offset += len(users)
         raise ResponseLimitExceeded()
 

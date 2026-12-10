@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import logging
 import math
 import re
-from threading import Event
+from threading import Event, Lock
 import time
 
 from nicegui import background_tasks, ui
@@ -14,9 +15,38 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import require_same_account
 from ..following_sync import (FollowingSyncCancelled, FollowingSyncConflict,
     FollowingSyncError, FollowingSyncTimedOut)
-from ..pixiv_read_client import ReadDeadlineExceeded, read_deadline_scope
-from ..request_policy import request_scope
+from ..pixiv_read_client import ReadDeadlineExceeded
+from ..request_policy import bookmark_page_scope, explicit_gate_wait, request_scope
 from .action_controls import primary_button, secondary_button
+
+_SYNC_STAGE_LABELS = {
+    'identity': '認証確認',
+    'snapshot': '保存状態確認',
+    'following': 'フォロー一覧取得',
+    'commit': '一覧保存',
+}
+
+
+def _sync_failure_message(error, fallback_stage):
+    stage = getattr(error, 'stage', None) or fallback_stage or 'following'
+    stage_label = _SYNC_STAGE_LABELS.get(stage, '処理中')
+    error_type = getattr(error, 'error_type', None) or type(error).__name__
+    status = getattr(error, 'status_code', None)
+    detail = f'{error_type} {status}' if type(status) is int and 100 <= status <= 599 else error_type
+    category = getattr(error, 'category', None)
+    if isinstance(error, FollowingSyncTimedOut) or category == 'timeout':
+        return f'同期が時間内に完了しませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    if category == 'stopped':
+        return f'取得停止中のため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    if category == 'gate_busy':
+        return f'他の通信との競合により同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    if category == 'gate_storage':
+        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    if category == 'auth':
+        return f'認証を確認できないため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    if category == 'limit':
+        return f'取得件数の上限に達したため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+    return f'同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
 
 
 class _PinnedReader:
@@ -225,32 +255,43 @@ class FollowingSyncView:
         finally:
             self._reading -= 1
 
-    def _run_sync(self, store, reader, account, revision, cancelled):
-        deadline = time.monotonic() + self.timeout
+    def _run_sync(self, store, reader, account, revision, cancelled, progress=None):
+        progress_lock = Lock()
+        last_progress = time.monotonic()
+
+        def report(event):
+            nonlocal last_progress
+            with progress_lock:
+                last_progress = time.monotonic()
+            if progress is not None:
+                progress(event)
 
         def checkpoint():
             if cancelled():
                 raise FollowingSyncCancelled()
-            if time.monotonic() >= deadline:
-                raise FollowingSyncTimedOut()
+            with progress_lock:
+                if time.monotonic() - last_progress >= self.timeout:
+                    raise FollowingSyncTimedOut()
 
         try:
-            with request_scope(checkpoint=checkpoint, allow_retry=False), read_deadline_scope(deadline):
+            with (request_scope(checkpoint=checkpoint, allow_retry=False),
+                  explicit_gate_wait(),
+                  bookmark_page_scope(lambda: report('page'))):
+                report('identity')
                 checkpoint()
                 actual = reader.require_identity()
                 checkpoint()
                 if type(actual) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', actual) is None:
-                    raise FollowingSyncError()
+                    raise FollowingSyncError(stage='identity', error_type='InvalidPayload', category='other')
                 if account is not None:
                     require_same_account(account, actual, error=FollowingSyncCancelled())
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise FollowingSyncTimedOut()
                 result = store.sync(_PinnedReader(reader, actual, checkpoint),
                     expected_revision=revision if actual == account else None,
-                    cancelled=cancelled, timeout=remaining)
+                    cancelled=cancelled, timeout=self.timeout, progress=report)
         except ReadDeadlineExceeded:
-            raise FollowingSyncTimedOut() from None
+            logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                'identity', 'ReadDeadlineExceeded', None)
+            raise FollowingSyncTimedOut(stage='identity', error_type='ReadDeadlineExceeded', category='timeout') from None
         # The committed result is authoritative even if the view was dismissed.
         release = getattr(self.services, 'start_managed_scheduler_after_auth', None)
         if release is not None:
@@ -306,12 +347,73 @@ class FollowingSyncView:
                 or not self._can_get(store, reader)
                 or (account is not None and self._cached_account(reader) != account))
 
-        task = asyncio.create_task(asyncio.to_thread(self._run_sync, store, reader, account, revision, cancelled))
+        loop = asyncio.get_running_loop()
+        activity = asyncio.Event()
+        activity_lock = Lock()
+        last_progress = time.monotonic()
+        current_stage = 'identity'
+        pages_completed = 0
+
+        def progress(stage_event):
+            nonlocal last_progress, current_stage, pages_completed
+            with activity_lock:
+                if stage_event == 'page':
+                    pages_completed += 1
+                    last_progress = time.monotonic()
+                elif stage_event != current_stage:
+                    current_stage = stage_event
+                    last_progress = time.monotonic()
+                stage_snapshot = current_stage
+                page_count = pages_completed
+
+            def apply():
+                if self._current(epoch, store, reader) and self._busy and not event.is_set():
+                    label = _SYNC_STAGE_LABELS.get(stage_snapshot, '処理中')
+                    suffix = f'（{page_count}頁取得）' if stage_snapshot == 'following' and page_count else ''
+                    self._message = f'Pixivから同期中：{label}{suffix}'
+                    self._message_is_error = False
+                    self._render()
+
+            try:
+                loop.call_soon_threadsafe(apply)
+                loop.call_soon_threadsafe(activity.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+        task = asyncio.create_task(asyncio.to_thread(
+            self._run_sync, store, reader, account, revision, cancelled, progress))
         self._worker = task
+        activity_waiter = asyncio.create_task(activity.wait())
         abandoned = False
         message = None
         message_is_error = True
         try:
+            while True:
+                with activity_lock:
+                    remaining = max(0.0, self.timeout - (time.monotonic() - last_progress))
+                done, _ = await asyncio.wait((task, activity_waiter), timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if task in done:
+                    break
+                if activity_waiter in done:
+                    activity.clear()
+                    activity_waiter = asyncio.create_task(activity.wait())
+                    continue
+                with activity_lock:
+                    if time.monotonic() - last_progress < self.timeout:
+                        continue
+                break
+            if task not in done:
+                event.set()
+                with activity_lock:
+                    stalled_stage = current_stage
+                logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                    stalled_stage, 'TimeoutError', None)
+                message = _sync_failure_message(
+                    FollowingSyncTimedOut(stage=stalled_stage, error_type='TimeoutError', category='timeout'),
+                    stalled_stage)
+                return False
             result = await asyncio.shield(task)
             if not self._current(epoch, store, reader, result.account_id):
                 return False
@@ -332,11 +434,19 @@ class FollowingSyncView:
         except FollowingSyncCancelled:
             message = '同期を取消しました。保存済みの一覧と最終同期日時は保持されています。'
             message_is_error = False
-        except FollowingSyncTimedOut:
-            message = '同期が時間内に完了しませんでした。保存済みの一覧と最終同期日時は保持されています。'
-        except Exception:
-            message = '同期できませんでした。保存済みの一覧と最終同期日時は保持されています。'
+        except FollowingSyncTimedOut as error:
+            with activity_lock:
+                stalled_stage = current_stage
+            message = _sync_failure_message(error, stalled_stage)
+        except Exception as error:
+            with activity_lock:
+                stalled_stage = current_stage
+            if not isinstance(error, FollowingSyncError):
+                logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
+                                                    stalled_stage, type(error).__name__, None)
+            message = _sync_failure_message(error, stalled_stage)
         finally:
+            activity_waiter.cancel()
             try:
                 if message is not None and self._current(epoch, store, reader):
                     await self.refresh(_during_sync=True)
