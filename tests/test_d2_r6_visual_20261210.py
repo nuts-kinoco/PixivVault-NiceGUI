@@ -37,7 +37,7 @@ async def test_account_controls_follow_original_order(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_personal_ranking_keeps_local_search_collapsed(tmp_path, monkeypatch):
+async def test_personal_ranking_unifies_tag_entry_and_local_search(tmp_path, monkeypatch):
     from nicegui import core
     from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
     from test_external_vault_ui import setup
@@ -48,8 +48,10 @@ async def test_personal_ranking_keeps_local_search_collapsed(tmp_path, monkeypat
     try:
         with client:
             view = PersonalRankingView(services)
-            assert view.gallery.search_section.value is False
-            assert view.gallery.search_input.props['data-testid'] == 'gallery-search'
+            assert view.gallery.search_section.visible is False
+            assert view.tag_chips in list(view.tags.parent_slot.parent.descendants())
+            view.tags.set_value('sample')
+            assert view.gallery.state.query == 'sample'
             view.add_tag('sample')
             assert view.selected_tags() == ('sample',)
     finally:

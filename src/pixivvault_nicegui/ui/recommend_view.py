@@ -1073,7 +1073,7 @@ class RecommendView:
                                     ui.label(author).classes('pv-card-author').props['title'] = author
                                     if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
                             menu=self._card_menu(kind,work,generation,preview,data)
-                            with menu, ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
+                            with ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
                                 if self.on_open is not None:ui.button('保存済みを開く',
                                     on_click=lambda e,w=work.work_id,g=generation:self.open_saved_work(w,generation=g)).props('flat dense no-caps')
                                 if self.on_enqueue is not None:ui.button('保存する',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')

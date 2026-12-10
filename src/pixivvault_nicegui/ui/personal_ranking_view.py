@@ -112,7 +112,6 @@ class PersonalRankingView(RankingView):
                 self.fetch_button=refresh_button(self.refresh,label='取得・更新',testid='personal-fetch')
                 self.fetch_button.set_text('取得・更新').props('no-caps')
                 self.fetch_button.props['aria-label'] = '取得・更新'
-                self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
             self._candidates_open=saved.get(RANKING_CANDIDATES_OPEN_KEY,True) is not False
             self.candidates_toolbar, self.candidates_toggle, panel = manual_toolbar(
                 self.root, 'personal', (), opened=self._candidates_open,
@@ -120,6 +119,7 @@ class PersonalRankingView(RankingView):
             panel.style('box-sizing:border-box')
             with panel:
                 with ui.row().classes('pv-personal-tag-entry items-center no-wrap gap-1') as tag_entry:
+                    self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
                     self.tags = ui.input('選択タグ', placeholder='タグを追加してEnter（AND 検索）').classes('pv-personal-tag-input').props(
                         'outlined dense data-testid=personal-tags aria-label="追加するタグ"')
                     self.tags.on('keydown.enter', self._submit_tag, js_handler=(
@@ -162,6 +162,8 @@ class PersonalRankingView(RankingView):
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
                                                defer_empty_viewer=True, toolbar_host=panel, collapse_search=True)
+                self.gallery.search_section.set_visibility(False)
+                self.tags.on_value_change(lambda e: self.gallery.search(e.value))
                 self.gallery.owner = self
                 self.gallery.empty.set_text('検索結果はまだありません。')
                 self.gallery.empty.set_visibility(True)
