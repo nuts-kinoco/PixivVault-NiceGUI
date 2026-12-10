@@ -322,6 +322,13 @@ class NativeProfileBinding:
                 result.append({'owner':'configured','state':'history_unverified','status_code':None,'authorizes_get':False})
             return tuple(result)
 
+    def auth_recovery_observed(self):
+        """A lock-free hint; the actual recovery still verifies both gates."""
+        local = self.managed_network_stop_scope
+        shared = self.shared_network_stop_scope
+        return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) == 401
+                   for scope in (local, shared))
+
     def can_check_auth_recovery(self):
         """Inspect both STOP authorities without authorizing a request."""
         from .managed_network_stop_gate import ManagedNetworkStopped
@@ -357,6 +364,7 @@ class NativeProfileBinding:
             view.import_cookie = self.import_cookie
             if view.import_cookie is not None:
                 view.recovery_available = self.can_check_auth_recovery
+                view.recovery_observed = self.auth_recovery_observed
             view.apply_profile_settings = self.apply_profile_settings
             if view.save_profile_settings is None:
                 view.on_saved = self.request_cookie_check

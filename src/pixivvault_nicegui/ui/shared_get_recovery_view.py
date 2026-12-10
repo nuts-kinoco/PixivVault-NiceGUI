@@ -114,7 +114,8 @@ class SharedGetRecoveryView:
         except Exception as error:
             status = error.status_code if isinstance(error, ManagedNetworkStopped) else None
             revision = getattr(error, 'gate_revision', None)
-            message = self.failure_message(error)
+            can_check = await self._check_auth_availability() if status == 401 else False
+            message = self.failure_message(error, can_check_auth=can_check)
         if status == 401 and self.recovered_401 is not None:
             cleared = self.recovered_401.revision
             if ((revision is not None and cleared is not None and revision < cleared)
@@ -142,8 +143,14 @@ class SharedGetRecoveryView:
     def _can_check_auth(self):
         return self.can_check_auth() if callable(self.can_check_auth) else self.can_check_auth
 
+    async def _check_auth_availability(self):
+        try:
+            return await asyncio.to_thread(self._can_check_auth)
+        except Exception:
+            return False
+
     def refresh_auth_guidance(self):
-        if self.closed or self.client.is_deleted or self._can_check_auth():
+        if self.closed or self.client.is_deleted:
             return
         guidance = '設定の「選択したCookieの認証を確認」で解除できます。'
         if self._summary_status == 401:
@@ -151,7 +158,7 @@ class SharedGetRecoveryView:
         self.notice.set_text(self.notice.text.replace(guidance, '').replace(
             '設定で「選択したCookieの認証を確認」を押してください。', '認証確認が可能な画面から回復してください。'))
 
-    def failure_message(self, error):
+    def failure_message(self, error, *, can_check_auth=False):
         if isinstance(error, ManagedNetworkStopped):
             reason = {429: 'アクセス制限', 401: '認証エラー', 403: 'アクセス拒否'}.get(error.status_code, '通信エラー')
             message = f'過去のHTTP {error.status_code}（{reason}）によるSTOPが記録されています。この回復では解除できません。'
@@ -160,7 +167,7 @@ class SharedGetRecoveryView:
                             '停止履歴・所有情報を削除せず、確認を依頼してください。'
                             '保存元の正式移行が必要な場合は、起動時の「停止履歴を確認」で確認してください。'
                             '正式移行でもSTOPは維持されます。')
-            elif error.status_code == 401 and self._can_check_auth():
+            elif error.status_code == 401 and can_check_auth:
                 message += '設定の「選択したCookieの認証を確認」で解除できます。'
             return message
         if isinstance(error, ManagedNetworkGateBusy):
@@ -182,7 +189,8 @@ class SharedGetRecoveryView:
             if plan is not None:
                 message = _UNCLASSIFIED_MESSAGE if plan.deferred_status else UNCERTAIN_MESSAGE
         except Exception as error:
-            plan, message = None, self.failure_message(error)
+            can_check = await self._check_auth_availability() if isinstance(error, ManagedNetworkStopped) and error.status_code == 401 else False
+            plan, message = None, self.failure_message(error, can_check_auth=can_check)
         self.busy = False
         if not self.closed:
             self.plan = plan
@@ -201,7 +209,7 @@ class SharedGetRecoveryView:
             recovered = True
             if getattr(plan, 'stop_status', None) == 401:
                 message = '送信中の記録を退避しました。認証エラーによる停止は続いています。'
-                if self._can_check_auth():
+                if await self._check_auth_availability():
                     message += '設定で「選択したCookieの認証を確認」を押してください。'
                 else:
                     message += '認証確認が可能な画面から回復してください。'
@@ -209,7 +217,8 @@ class SharedGetRecoveryView:
             else:
                 message = '送信中の記録を退避しました。元の画面で取得をやり直してください（自動再送はしていません）。'
         except Exception as error:
-            message = self.failure_message(error)
+            can_check = await self._check_auth_availability() if isinstance(error, ManagedNetworkStopped) and error.status_code == 401 else False
+            message = self.failure_message(error, can_check_auth=can_check)
         self.busy = False
         if not self.closed:
             self.plan = None

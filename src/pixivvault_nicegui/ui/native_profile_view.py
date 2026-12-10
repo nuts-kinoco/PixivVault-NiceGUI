@@ -37,6 +37,8 @@ class NativeProfileView:
         self.verify_auth = verify_auth
         self.reserve_auth_button = False
         self.recovery_available = None
+        self.recovery_observed = None
+        self.auth_actions = None
         self._recovery_timer = None
         # Called (no arguments) after a successful save; the application then
         # rechecks the saved Cookie and updates the header login status.
@@ -133,6 +135,7 @@ class NativeProfileView:
         self.cookie_button = None
         self.folder_button = None
         self.auth_button = None
+        self.auth_actions = None
         self.save_button = None
         if not standalone and not embedded:
             if not hasattr(self, 'container'):
@@ -189,7 +192,10 @@ class NativeProfileView:
                 'pv-subtitle pv-compact-status').props(
                 'data-testid=native-profile-status role=status')
             if self.import_cookie is None or not embedded or self.recovery_available is not None:
-                with dialog_actions():
+                with dialog_actions() as actions:
+                    if embedded and self.recovery_available is not None:
+                        self.auth_actions = actions
+                        actions.set_visibility(False)
                     if (self.import_cookie is None or self.recovery_available is not None) and (self.verify_auth is not None or self.reserve_auth_button):
                         self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
                             testid='native-profile-auth-check')
@@ -218,9 +224,13 @@ class NativeProfileView:
         if self.recovery_available is None or not self._active:
             return
         epoch = self._epoch
-        visible = await asyncio.to_thread(self.recovery_available)
+        visible = (await asyncio.to_thread(self.recovery_available)
+                   if self.recovery_observed is None or self.recovery_observed() else False)
         if self._active and self._epoch == epoch and self.auth_button is not None:
-            self.auth_button.set_visibility(bool(visible) and self.verify_auth is not None)
+            visible = bool(visible) and self.verify_auth is not None
+            self.auth_button.set_visibility(visible)
+            if self.auth_actions is not None:
+                self.auth_actions.set_visibility(visible)
 
     def reload_inline(self) -> None:
         if not self.editing_busy:
