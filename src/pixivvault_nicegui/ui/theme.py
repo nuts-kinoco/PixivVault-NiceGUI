@@ -438,7 +438,8 @@ body.body--light .pv-queue-log-info { color:#23578a; }
 .pv-queue-view .pv-job-row[data-state=done] .pv-job-progress .q-linear-progress__model { background:var(--pv-muted) !important; }
 .pv-queue-view .pv-job-progress[data-error=true] .q-linear-progress__track { opacity:1 !important; border-radius:2px !important; background:repeating-linear-gradient(90deg,var(--pv-border) 0 10%,transparent 10% 15%) !important; }
 .pv-queue-view .pv-job-actions { gap:2px; flex:0 0 auto; flex-wrap:nowrap; }
-.pv-queue-view .pv-job-actions .q-btn { min-width:40px; min-height:24px; padding:0 2px; font-size:10px; }
+.pv-queue-view .pv-job-actions .q-btn { min-width:28px; min-height:24px; padding:2px; color:var(--pv-muted); }
+.pv-queue-view .pv-job-actions .q-btn .q-icon { font-size:15px; }
 .pv-queue-view .pv-job-result { white-space:normal; overflow-wrap:anywhere; }
 .pv-queue-view .pv-job-result:empty { display:none; }
 .pv-queue-view .pv-job-row:has(.pv-job-result:not(:empty)) {

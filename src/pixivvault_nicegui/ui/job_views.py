@@ -32,6 +32,8 @@ JOB_ICONS = {
 }
 ACTION_LABELS = {"pause": "一時停止", "resume": "再開", "stop": "停止",
                  "delete": "削除", "retry": "再試行"}
+ACTION_ICONS = {"pause": "pause", "resume": "play_arrow", "stop": "stop",
+                "delete": "delete_outline", "retry": "refresh"}
 ACTION_STATES = {"pause": {"queued", "running"}, "resume": {"paused"},
                  "stop": {"queued", "running", "paused"}, "retry": {"error"},
                  "delete": set(LABELS)}
@@ -842,9 +844,12 @@ class QueueView:
                         with ui.row().classes("pv-job-actions"):
                             for action in (("retry", "delete") if self.failed_only else
                                            ("pause", "resume", "stop", "delete")):
-                                button = ui.button(ACTION_LABELS[action], color=None).classes('pv-hit28').props(
-                                    f"flat dense no-caps data-testid=job-{action} data-action={action} data-job-id={job.job_id}")
-                                button.style("font-size:11px")
+                                label = ACTION_LABELS[action]
+                                button = ui.button(icon=ACTION_ICONS[action], color=None).classes('pv-hit28').props(
+                                    f"flat dense data-testid=job-{action} data-action={action} data-job-id={job.job_id}")
+                                button.props["aria-label"] = label
+                                with button:
+                                    ui.tooltip(label)
                                 button.on("click", self._action_event, js_handler=f"""event => {{
                                     const button = event.currentTarget;
                                     emit({{id:button.dataset.jobId, action:button.dataset.action,
