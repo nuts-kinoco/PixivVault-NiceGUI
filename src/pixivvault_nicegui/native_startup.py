@@ -322,6 +322,28 @@ class NativeProfileBinding:
                 result.append({'owner':'configured','state':'history_unverified','status_code':None,'authorizes_get':False})
             return tuple(result)
 
+    def can_check_auth_recovery(self):
+        """Inspect both STOP authorities without authorizing a request."""
+        from .managed_network_stop_gate import ManagedNetworkStopped
+        local = self.managed_network_stop_scope
+        shared = self.shared_network_stop_scope
+        if (self._closed or not self.auth_stop_required or not self.auth_shared_stop_required
+                or local is None or shared is None):
+            return False
+        try:
+            local_state = local.gate.snapshot()
+            try:
+                plan = shared.preview_uncertain_get_recovery()
+                shared_status = None
+            except ManagedNetworkStopped as error:
+                shared_status = error.status_code
+                plan = None
+            if plan is not None or local_state.status_code in (403, 429) or shared_status in (403, 429):
+                return False
+            return 401 in (local_state.status_code, shared_status)
+        except Exception:
+            return False
+
     def create_view(self, *, allow_auth=True):
         from .ui.native_profile_view import NativeProfileView
 
@@ -333,6 +355,8 @@ class NativeProfileBinding:
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
             view.import_cookie = self.import_cookie
+            if view.import_cookie is not None:
+                view.recovery_available = self.can_check_auth_recovery
             view.apply_profile_settings = self.apply_profile_settings
             if view.save_profile_settings is None:
                 view.on_saved = self.request_cookie_check

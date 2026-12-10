@@ -36,6 +36,8 @@ class NativeProfileView:
         self.auto_switch = None
         self.verify_auth = verify_auth
         self.reserve_auth_button = False
+        self.recovery_available = None
+        self._recovery_timer = None
         # Called (no arguments) after a successful save; the application then
         # rechecks the saved Cookie and updates the header login status.
         self.on_saved = None
@@ -186,12 +188,12 @@ class NativeProfileView:
             self.status = ui.label('' if self.snapshot else '設定を読み込めません。旧設定は保持されています。').classes(
                 'pv-subtitle pv-compact-status').props(
                 'data-testid=native-profile-status role=status')
-            if self.import_cookie is None or not embedded:
+            if self.import_cookie is None or not embedded or self.recovery_available is not None:
                 with dialog_actions():
-                    if self.import_cookie is None and (self.verify_auth is not None or self.reserve_auth_button):
+                    if (self.import_cookie is None or self.recovery_available is not None) and (self.verify_auth is not None or self.reserve_auth_button):
                         self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
                             testid='native-profile-auth-check')
-                        self.auth_button.set_visibility(self.verify_auth is not None)
+                        self.auth_button.set_visibility(self.verify_auth is not None and self.recovery_available is None)
                     if not embedded:
                         reload_profile = self.open if standalone else self.reload_inline
                         self.reload_button = secondary_button('変更を破棄して再読込', reload_profile,
@@ -206,6 +208,19 @@ class NativeProfileView:
                             '閉じる' if standalone else '保存', finish,
                             testid='native-profile-close' if standalone else 'native-profile-save')
             self._sync_values()
+        if self.recovery_available is not None:
+            if self._recovery_timer is not None:
+                self._recovery_timer.cancel()
+            self._recovery_timer = ui.timer(2, self.refresh_recovery_button)
+            ui.timer(.1, self.refresh_recovery_button, once=True)
+
+    async def refresh_recovery_button(self):
+        if self.recovery_available is None or not self._active:
+            return
+        epoch = self._epoch
+        visible = await asyncio.to_thread(self.recovery_available)
+        if self._active and self._epoch == epoch and self.auth_button is not None:
+            self.auth_button.set_visibility(bool(visible) and self.verify_auth is not None)
 
     def reload_inline(self) -> None:
         if not self.editing_busy:
@@ -514,6 +529,8 @@ class NativeProfileView:
                 self.status.set_text(result.message if type(result) is NativeAuthResult else
                     '認証を確認できました。' if ok else '認証を確認できませんでした。')
                 self._sync_values()
+                if self.recovery_available is not None:
+                    await self.refresh_recovery_button()
         if (self.apply_profile_settings is not None and type(result) is NativeAuthResult
                 and result.code == 'recovered_restart' and self._active and self._epoch == epoch
                 and self.snapshot.cookie_file == chosen):
@@ -531,6 +548,9 @@ class NativeProfileView:
 
     def deactivate(self) -> None:
         """Discard late callbacks when the owning dialog closes or rebuilds."""
+        if self._recovery_timer is not None:
+            self._recovery_timer.cancel()
+            self._recovery_timer = None
         self._stop_request_status()
         self._cancel_auth_task()
         self._epoch += 1
