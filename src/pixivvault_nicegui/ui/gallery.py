@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from contextlib import nullcontext
 from inspect import isawaitable
 
 from nicegui import ui
@@ -32,7 +33,8 @@ class GalleryView(ViewerController):
     SIZE_COLS = MAX_COLUMNS
 
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
-                 on_size_change=None, defer_empty_viewer=False, toolbar_host=None) -> None:
+                 on_size_change=None, defer_empty_viewer=False, toolbar_host=None,
+                 collapse_search=False) -> None:
         self.services = services
         self.state = GalleryState(services.artworks)
         self.state.set_card_size(card_size)
@@ -48,13 +50,15 @@ class GalleryView(ViewerController):
         with ui.column().classes("pv-gallery w-full gap-3") as self.root:
             self.toolbar = toolbar_host if toolbar_host is not None else ui.element("div").classes("pv-toolbar")
             with self.toolbar:
-                self.search_input = ui.input(
-                    placeholder="作品名・作者・タグで検索",
-                    on_change=lambda event: self.search(event.value),
-                ).props("outlined dense clearable debounce=200 data-testid=gallery-search").classes("pv-search")
-                self.search_input.on("keydown.enter", lambda _: self.search(self.search_input.value))
-                ui.button("検索", on_click=lambda: self.search(self.search_input.value)).props(
-                    "data-testid=gallery-search-submit")
+                self.search_section = ui.expansion('取得済み一覧を検索', value=False).props('dense') if collapse_search else None
+                with self.search_section if self.search_section is not None else nullcontext():
+                    self.search_input = ui.input(
+                        placeholder="作品名・作者・タグで検索",
+                        on_change=lambda event: self.search(event.value),
+                    ).props("outlined dense clearable debounce=200 data-testid=gallery-search").classes("pv-search")
+                    self.search_input.on("keydown.enter", lambda _: self.search(self.search_input.value))
+                    ui.button("検索", on_click=lambda: self.search(self.search_input.value)).props(
+                        "data-testid=gallery-search-submit")
                 with ui.row().classes("items-center no-wrap gap-2").style("flex:none"):
                     ui.label("カードサイズ").classes("pv-subtitle")
                     self.size_buttons = size_buttons(self.change_size, prefix="gallery")

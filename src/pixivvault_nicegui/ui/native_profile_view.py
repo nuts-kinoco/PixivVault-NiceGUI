@@ -83,7 +83,8 @@ class NativeProfileView:
             self.build(standalone=True)
         self.dialog.open()
 
-    def build(self, *, standalone: bool = False, embedded: bool = False) -> None:
+    def build(self, *, standalone: bool = False, embedded: bool = False,
+              after_cookie=None, after_folder=None) -> None:
         """Inline view, suitable for the application's existing settings card."""
         if self._closed:
             return
@@ -138,7 +139,7 @@ class NativeProfileView:
         else:
             target = ui.context.slot.parent
         with target, ui.column().classes('w-full pv-native-profile gap-2'):
-            with ui.element('div').classes('pv-settings-fields'):
+            with ui.element('div').classes('pv-settings-fields').style('grid-template-columns:minmax(0,1fr)' if embedded else ''):
                 with ui.column().classes('pv-settings-field'):
                     ui.label('Pixiv Cookieファイル').classes('pv-section-heading pv-serif-heading')
                     self.cookie_value = ui.label().classes('pv-field-hint').props('data-testid=native-profile-cookie-value')
@@ -150,6 +151,8 @@ class NativeProfileView:
                         self.cookie_button.set_enabled(self.pick_file is not None and self.snapshot is not None)
                         secondary_button('選択解除', lambda:self.clear_cookie() if self._epoch == epoch else None,
                             testid='native-profile-clear-cookie').set_enabled(self.snapshot is not None)
+                if after_cookie is not None:
+                    after_cookie()
                 with ui.column().classes('pv-settings-field'):
                     ui.label('作品の保存先（親フォルダ）').classes('pv-section-heading pv-serif-heading')
                     self.folder_value = ui.label().classes('pv-field-hint').props('data-testid=native-profile-folder-value')
@@ -163,6 +166,8 @@ class NativeProfileView:
                                 await self.clear_folder()
                         secondary_button('選択解除', clear_folder,
                             testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                if after_folder is not None:
+                    after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(
                     'w-full pv-settings-expansion').props('dense header-class=pv-focus-ring data-testid=native-gpu-section'):
                 self.model_value = ui.label().classes('pv-field-hint').props('data-testid=native-gpu-model')

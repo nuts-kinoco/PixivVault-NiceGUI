@@ -281,17 +281,25 @@ class PreferencesView:
                 self.dialog.props['aria-labelledby'] = title.html_id
             message = ''
             with ui.column().classes('w-full pv-preferences-content'):
-                if self.native_profile is not None:
-                    with settings_group('アカウント'):
-                        self.native_profile.build(embedded=True)
-                if self.following_sync is not None:
-                    with settings_group('フォロー中リストの同期', classes='pv-settings-follow'):
-                        self.following_sync.build(embedded=True)
                 try:
                     self.snapshot = self.store.snapshot()
                     self._expected_revision = self.snapshot.revision
                 except Exception:
                     message = '設定を読み込めません。保存は行いません。'
+                def build_following():
+                    if self.following_sync is not None:
+                        with settings_group('フォロー中リストの同期', classes='pv-settings-follow'):
+                            self.following_sync.build(embedded=True)
+                def build_extension():
+                    if self.snapshot is not None:
+                        self._build_preference_group('ブラウザ拡張機能との自動連携',
+                                                     (SPEC_BY_KEY['extension_bridge_enabled'],))
+                if self.native_profile is not None:
+                    with settings_group('アカウント'):
+                        self.native_profile.build(embedded=True, after_cookie=build_following,
+                                                  after_folder=build_extension)
+                else:
+                    build_following()
                 if self.snapshot is not None:
                     self._build_settings(epoch)
                 if self.build_learning_reset is not None:
@@ -319,6 +327,8 @@ class PreferencesView:
         groups = {}
         for spec in SPECS:
             if spec.group in {'local_tagger_internal', 'ui_internal'} or spec.key == 'grid_card_size_mode':
+                continue
+            if self.native_profile is not None and spec.key == 'extension_bridge_enabled':
                 continue
             title = PREFERENCE_GROUP_TITLES.get(spec.key, PREFERENCE_GROUP_TITLES.get(spec.group, spec.group))
             groups.setdefault(title, []).append(spec)

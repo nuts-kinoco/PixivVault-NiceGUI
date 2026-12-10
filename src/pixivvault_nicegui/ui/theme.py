@@ -678,6 +678,7 @@ CSS += """
 .pv-settings-expansion > .q-expansion-item__container > .q-item .q-item__label { font-family:"Yu Mincho", "YuMincho", serif; font-weight:700; }
 .pv-settings-expansion > .q-expansion-item__container > .q-expansion-item__content { padding-top:var(--pv-gap-compact); }
 .pv-settings-fields { display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); width:100%; gap:var(--pv-gap-compact) var(--pv-gap); }
+.pv-native-profile > .pv-settings-fields > .pv-preferences-group { border:0; padding:0; background:transparent; }
 .pv-settings-field { min-width:0; gap:2px; }
 .pv-settings-wide { grid-column:1 / -1; }
 .pv-preferences-card .pv-filter-switch { font-size:13px; color:var(--pv-text); }

@@ -23,6 +23,18 @@ STATUS_LABELS = {
 }
 FAILED_STATUSES = {'failed', 'error', 'interrupted'}
 
+
+def format_next_due(value):
+    if not value:
+        return '未設定'
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone().strftime('%Y-%m-%d %H:%M')
+    except (TypeError, ValueError, OverflowError, OSError):
+        return '確認できません'
+
 CONFIRMATION_STATUS = {
     'waiting': '認証・フォロー情報の確認待ち',
     'unsynced': 'フォロー同期の完了待ち',
@@ -254,7 +266,7 @@ class SchedulerView:
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(status, '状態不明')
-        self._show_status(f'定期状態: {status_label} / 次回UTC: {state.next_due_utc or "未設定"}',
+        self._show_status(f'定期状態: {status_label} / 次回: {format_next_due(state.next_due_utc)}',
                           error=status in FAILED_STATUSES)
 
     def _show_acknowledgement(self, visible):

@@ -38,6 +38,8 @@ _RATE_STOP_PAST = '再起動後も、過去に記録した通信停止は残り�
 
 def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, compact=False):
     messages=[]
+    cancelled = sum(record['phase'] == 'cancelled' for record in records)
+    cancelled_added = False
     for record in records:
         if is_pinned_notice(record) and record.get('notice_id') in acknowledged:
             if record.get('stop_cause') == 'durable_gate':
@@ -96,7 +98,10 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
         elif phase in ('stopped','failed'):
             messages.append(f'{reason}: 試行 {attempt}/{attempt_limit}で取得を終了しました。')
         elif phase=='cancelled':
-            messages.append('取得または待機を中止しました。必要な場合は、もう一度お試しください。')
+            if not cancelled_added:
+                count = f'（{cancelled} 件）' if cancelled > 1 else ''
+                messages.append(f'取得または待機を中止しました{count}。必要な場合は、もう一度お試しください。')
+                cancelled_added = True
     return '\n'.join(messages if limit is None else messages[-limit:])
 
 

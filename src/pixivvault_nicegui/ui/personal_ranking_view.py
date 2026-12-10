@@ -161,7 +161,7 @@ class PersonalRankingView(RankingView):
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
-                                               defer_empty_viewer=True, toolbar_host=panel)
+                                               defer_empty_viewer=True, toolbar_host=panel, collapse_search=True)
                 self.gallery.owner = self
                 self.gallery.empty.set_text('検索結果はまだありません。')
                 self.gallery.empty.set_visibility(True)
