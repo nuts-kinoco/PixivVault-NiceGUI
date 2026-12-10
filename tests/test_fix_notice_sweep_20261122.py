@@ -165,9 +165,22 @@ def test_each_pinned_kind_has_priority_over_each_other_display_kind(
         view = RequestStatusView(rendered)
     try:
         assert notice_text in view.label.text
-        assert len(view.label.text.splitlines() + view.progress.text.splitlines()) == 3
+        lines = view.label.text.splitlines() + view.progress.text.splitlines()
+        if phase == "cancelled":
+            # R9 combines the two displayed cancellations; the other two remain in details.
+            assert len(lines) == 2
+            assert view.progress.text.count("取得または待機を中止しました") == 1
+            assert "2 件" in view.progress.text
+        else:
+            assert len(lines) == 3
         assert view.more_button.visible and view.more_button.text == "ほか 2 件"
         assert not view.details.visible
+        if phase == "cancelled":
+            view.toggle_more()
+            assert view.details.visible
+            assert view.details.text.count("取得または待機を中止しました") == 1
+            assert "2 件" in view.details.text
+            view.toggle_more()
         view.dismiss()
         assert "確認済み" in view.label.text
         assert is_pinned_notice(pin) and policy.progress_snapshot() == (pin,)
