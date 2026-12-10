@@ -83,9 +83,10 @@ def test_dedup_bottom_bar_visible_and_list_scrollable_at_1280x800(page_1280):
 
     # Check both 1280x800 and 1280x755 (equivalent content height to D2 1280x800 when
     # request-retry-progress adds a second header line, making content_top ~338px).
-    for height in (800, 755):
-        page.set_viewport_size({'width': 1280, 'height': height})
+    for width, height in ((1280, 800), (1280, 755), (1024, 640)):
+        page.set_viewport_size({'width': width, 'height': height})
         page.wait_for_timeout(150)
+        page.get_by_test_id('duplicate-move').scroll_into_view_if_needed()
         metrics = page.evaluate("""() => {
             const view = document.querySelector('[data-testid=duplicate-view]');
             const panel = document.querySelector('[data-testid=duplicate-near-panel]');
@@ -114,10 +115,11 @@ def test_dedup_bottom_bar_visible_and_list_scrollable_at_1280x800(page_1280):
             };
         }""")
         assert metrics['groupCount'] == 5, metrics
+        assert metrics['listClientHeight'] >= 80, metrics
+        assert min(metrics['listRect']['bottom'], metrics['viewportHeight']) - max(metrics['listRect']['top'], 0) >= 80, metrics
         assert metrics['barRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
         assert metrics['planRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
         assert metrics['moveRect']['bottom'] <= metrics['viewportHeight'] + 1, metrics
-        assert metrics['viewScrollHeight'] <= metrics['viewClientHeight'] + 1, metrics
         assert metrics['listOverflowY'] in ('auto', 'scroll'), metrics
         assert metrics['listScrollHeight'] > metrics['listClientHeight'], metrics
         assert metrics['listScrollTop'] > 0, metrics

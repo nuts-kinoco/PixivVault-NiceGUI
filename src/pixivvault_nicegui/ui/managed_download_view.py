@@ -938,6 +938,7 @@ class ManagedDownloadView:
                         star = ui.button(icon='star' if author.is_favorite else 'star_border', color=None).classes('pv-managed-star-btn pv-hit28').props(
                             'flat dense data-testid=managed-download-follow-star')
                         star.props['aria-label'] = '☆自動監視の切り替え'
+                        star.props['aria-pressed'] = str(author.is_favorite).lower()
                         with star:
                             ui.tooltip('☆自動監視の切り替え')
                         star.on('click', lambda _e, uid=author.user_id, epoch=self.epoch,

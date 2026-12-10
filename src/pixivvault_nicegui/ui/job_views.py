@@ -856,8 +856,10 @@ class QueueView:
                         with ui.row().classes("pv-job-actions"):
                             for action in (("retry", "delete") if self.failed_only else
                                            ("pause", "resume", "stop", "delete")):
-                                label = ACTION_LABELS[action]
-                                button = ui.button(icon=ACTION_ICONS[action], color=None).classes('pv-hit28').props(
+                                label = "キューから削除" if self.failed_only and action == "delete" else ACTION_LABELS[action]
+                                icon = "close" if self.failed_only and action == "delete" else ACTION_ICONS[action]
+                                text = label if self.failed_only and action == "retry" else ""
+                                button = ui.button(text, icon=icon, color=None).classes('pv-hit28').props(
                                     f"flat dense data-testid=job-{action} data-action={action} data-job-id={job.job_id}")
                                 button.props["aria-label"] = label
                                 with button:

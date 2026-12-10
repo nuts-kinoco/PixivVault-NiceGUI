@@ -529,7 +529,7 @@ CSS += """
 
 .pv-tone-dedup [data-testid=duplicate-recovery-status]:empty,
 .pv-tone-dedup [data-testid=duplicate-item-results]:empty { display:none; }
-.pv-dedup-near { flex:1 1 0; min-height:0; }
+.pv-dedup-near { flex:1 1 0; min-height:160px; }
 .pv-dedup-near > * { flex-shrink:0; }
 .pv-dedup-near > .pv-dedup-list { flex:1 1 0; min-height:0; overflow-y:auto; }
 .pv-dedup-list > * { flex-shrink:0; }
@@ -1273,7 +1273,7 @@ CSS += """
     font-size:12px;
   }
   .pv-dedup-status { gap:4px; }
-  .pv-dedup-near { flex:1 1 0; min-height:0; }
+  .pv-dedup-near { flex:1 1 0; min-height:160px; }
   .pv-dedup-near > .pv-dedup-selection { padding-block:0; gap:4px; }
   .pv-tone-dedup .pv-dedup-card { padding-block:4px; }
   .pv-content .pv-grid {

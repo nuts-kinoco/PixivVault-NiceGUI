@@ -139,9 +139,18 @@ async def test_managed_download_sort_direction_star_and_remove_icons_and_toggle(
             assert stars[0].text == ""
             assert stars[0].props.get("icon") == "star_border"
             assert stars[0].props.get("aria-label") == "☆自動監視の切り替え"
+            assert stars[0].props.get("aria-pressed") == "false"
             assert _tooltip_texts(stars[0]) == ["☆自動監視の切り替え"]
             assert stars[1].text == ""
             assert stars[1].props.get("icon") == "star"
+            assert stars[1].props.get("aria-pressed") == "true"
+            await _click_handlers(stars[0])[0](None)
+            assert toggled == [("10", False, True)]
+            stars = _by_testid(view.follow_list, "managed-download-follow-star")
+            assert stars[0].props.get("aria-pressed") == "true"
+            await _click_handlers(stars[0])[0](None)
+            stars = _by_testid(view.follow_list, "managed-download-follow-star")
+            assert stars[0].props.get("aria-pressed") == "false"
 
             view._follow_pick("10", view.epoch, view.follow_render_generation)
             author_removes = _by_testid(view.author_chips, "managed-download-author-remove")
@@ -165,6 +174,34 @@ async def test_managed_download_sort_direction_star_and_remove_icons_and_toggle(
             assert _tooltip_texts(bm_removes[0]) == ["取り消す"]
     finally:
         client.delete()
+
+
+@pytest.mark.asyncio
+async def test_failed_job_row_matches_original(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "loop", asyncio.get_running_loop())
+    def fail(job, controls):
+        raise RuntimeError("fixture failure")
+    service = JobService(fail, storage=tmp_path / "failed-row.sqlite")
+    client = Client(ui.page("/_d2_failed_row"))
+    view = None
+    try:
+        service.enqueue("demo", "101", title="fixture")
+        async with asyncio.timeout(10):
+            while any(item.state in ("queued", "running") for item in service.snapshot()):
+                await asyncio.sleep(0.02)
+        with client:
+            view = QueueView(SimpleNamespace(jobs=service, artworks=(), queue_log=None), failed_only=True)
+            retry = _by_testid(view.root, "job-retry")[0]
+            remove = _by_testid(view.root, "job-delete")[0]
+            assert (retry.text, retry.props.get("icon")) == ("再試行", "refresh")
+            assert (remove.text, remove.props.get("icon")) == ("", "close")
+            assert remove.props.get("aria-label") == "キューから削除"
+            assert _tooltip_texts(remove) == ["キューから削除"]
+    finally:
+        if view is not None:
+            view.close()
+        client.delete()
+        service.close()
 
 
 @pytest.mark.asyncio

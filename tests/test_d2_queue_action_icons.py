@@ -21,7 +21,7 @@ EXPECTED_QUEUE_ACTIONS = (
 
 EXPECTED_FAILED_ACTIONS = (
     ("retry", "refresh", "再試行"),
-    ("delete", "delete_outline", "削除"),
+    ("delete", "close", "キューから削除"),
 )
 
 
@@ -140,7 +140,7 @@ async def test_failed_queue_row_actions_use_icons_and_tooltips(tmp_path, monkeyp
             assert tuple(row["buttons"]) == tuple(action for action, _, _ in EXPECTED_FAILED_ACTIONS)
             for action, icon, label in EXPECTED_FAILED_ACTIONS:
                 button = row["buttons"][action]
-                assert button.text == ""
+                assert button.text == ("再試行" if action == "retry" else "")
                 assert button.props.get("icon") == icon
                 assert button.props.get("aria-label") == label
                 assert button.props.get("data-testid") == f"job-{action}"
