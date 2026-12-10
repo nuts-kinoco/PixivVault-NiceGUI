@@ -970,6 +970,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         layout = current_startup_layout()
         window_size = (layout.width, layout.height)
         app.native.window_args.update(native_window_options(layout))
+        # Product profile launches start maximized; source-only isolated launches stay bounded.
+        from .test_owner_runtime import owner_root
+        app.native.window_args['maximized'] = bool(
+            (config.implicit_profile or config.profile_root is not None) and owner_root() is None)
         # pywebview otherwise cancels even an explicit CSV download. In this
         # newly created Windows app only, retain its owned SaveFileDialog so
         # the user chooses the destination (and confirms any replacement).
