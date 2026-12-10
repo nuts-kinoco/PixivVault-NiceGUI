@@ -138,10 +138,11 @@ def _check_browser(tmp_path):
                 assert old_image.evaluate("img => img.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true}))") is False
 
                 dialog = browser.get_by_test_id('recommend-hide-reason-dialog')
-                hide = browser.get_by_test_id('recommend-work-certain-2').get_by_role('button', name='出さない', exact=True)
+                hide = browser.get_by_test_id('recommend-pixiv-context-certain-2').get_by_role('button', name='出さない', exact=True)
                 for dismiss in (lambda: browser.keyboard.press('Escape'),
                                 lambda: dialog.locator('.q-dialog__backdrop').click(position={'x': 10, 'y': 10}),
                                 lambda: dialog.get_by_role('button', name='キャンセル').click()):
+                    browser.get_by_test_id('recommend-open-certain-2').click(button='right')
                     hide.click()
                     playwright.expect(dialog).to_be_visible()
                     browser.wait_for_function('document.activeElement.closest(".q-dialog__inner") !== null')

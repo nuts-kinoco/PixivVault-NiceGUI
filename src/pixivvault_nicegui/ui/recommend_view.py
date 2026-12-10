@@ -72,11 +72,9 @@ class RecommendView:
                 self.update_button=primary_button('おすすめを更新',on_click=self.update,testid='recommend-update')
                 self._build_management()
                 self.reset_button=ui.button('順序を既定に戻す',on_click=self.reset_order).props('flat dense no-caps data-testid=recommend-order-reset')
-            _, _, display_settings = manual_toolbar(
+            manual_toolbar(
                 tools, 'recommend', (*self.size_buttons.values(), self.reset_button),
                 title='表示・棚の設定')
-            with display_settings:
-                self.empty_shelves = ui.column().classes('w-full gap-1')
             self.notice=ui.label().classes('pv-subtitle pv-focus-ring').props('role=status tabindex=0 data-testid=recommend-notice')
             self.busy_notice=ui.label('処理中…').classes('pv-subtitle').props('role=status data-testid=recommend-busy-status')
             self.busy_notice.set_visibility(False)
@@ -823,7 +821,7 @@ class RecommendView:
         self._action_bindings.clear()
         for media in previous_media - {None, self._media, self._selection_media}:
             media.close()
-        self.body.clear();self.empty_shelves.clear();self._certain_buttons={}
+        self.body.clear();self._certain_buttons={}
         self._viewer_lists = {}
         self.update_button.set_enabled(data.get('can_acquire',False))
         self.reset_button.set_enabled(bool(data.get('writable') and tuple(data['order'])!=ORDER and not self.busy))
@@ -840,11 +838,8 @@ class RecommendView:
                         ui.button('学習タブへ',on_click=lambda e=None:self._on_navigate_to_learning()).props(
                             'outline data-testid=recommend-go-learning')
             if not self._all_empty(data):
-                any_populated = any(self._shelf_populated(data, kind) for kind in data['order'])
                 for kind in data['order']:
-                    populated = self._shelf_populated(data, kind)
-                    host = self.body if populated or kind in data['collapsed'] or not any_populated else self.empty_shelves
-                    with host:
+                    with self.body:
                         self._shelf_boxes[kind] = ui.column().classes('pv-recommend-shelf w-full').props(
                             f'data-testid=recommend-section-{kind}')
                     self._render_shelf(kind, slots)
@@ -950,12 +945,10 @@ class RecommendView:
                 if kind not in data['collapsed']:
                     description = _SECTION_DESCRIPTIONS[kind]
                     ui.label(description).classes('pv-subtitle pv-recommend-description').props['title'] = description
-                    if kind=='trend' and not trends:
-                        ui.label('まだ傾向がありません。').classes('pv-subtitle')
-                    elif kind in data['unavailable']:
+                    if kind in data['unavailable']:
                         ui.label('保存済み結果がありません。').classes('pv-subtitle')
-                    elif kind!='trend' and not any(g.works for g in groups):
-                        ui.label('表示対象がありません。').classes('pv-subtitle')
+                    elif not self._shelf_populated(data, kind):
+                        ui.label('今日は該当なし').classes('pv-subtitle')
                 if kind=='trend' and len(data.get('trends',()))>40:
                     ui.label(f"+{len(data['trends'])-40}").classes('pv-subtitle')
                 ui.space()
@@ -1079,8 +1072,8 @@ class RecommendView:
                                     ui.label(title).classes('pv-card-title').props['title'] = title
                                     ui.label(author).classes('pv-card-author').props['title'] = author
                                     if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
-                            self._card_menu(kind,work,generation,preview,data)
-                            with ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
+                            menu=self._card_menu(kind,work,generation,preview,data)
+                            with menu, ui.row().classes('pv-recommend-card-actions w-full items-center') as actions:
                                 if self.on_open is not None:ui.button('保存済みを開く',
                                     on_click=lambda e,w=work.work_id,g=generation:self.open_saved_work(w,generation=g)).props('flat dense no-caps')
                                 if self.on_enqueue is not None:ui.button('保存する',on_click=lambda e,w=work:self.save_work(w.work_id)).props('flat dense no-caps')
@@ -1127,6 +1120,7 @@ class RecommendView:
         testid, entries = self._card_menu_entries(kind,work,generation,data)
         menu,_=build_context_menu(entries,testid=testid)
         open_from_keyboard(card,menu)
+        return menu
 
     def _card_menu_entries(self,kind,work,generation,data,*,card_current=None):
         """元 recommend_tab.py:815-876 の右クリック 12 項目（取り下げるは SuperLike の棚だけ）。"""
