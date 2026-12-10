@@ -100,7 +100,7 @@ body {
 .pv-cookie-banner .pv-banner-body { font-size:14px; line-height:1.5; white-space:pre-line; color:var(--pv-on-surface-variant); }
 .pv-pill { display:inline-flex; align-items:center; gap:8px; padding:8px 18px; border-radius:20px; background:var(--pv-container-pill); color:var(--pv-primary); font-size:14px; text-decoration:none; white-space:nowrap; }
 .pv-nav { display:flex; flex-wrap:wrap; gap:6px 8px; width:100%; flex-shrink:0; overflow:visible; }
-.pv-tab { font-family:inherit; font-size:14px; font-weight:500; text-transform:none; width:auto; min-width:0; flex:0 0 calc((100% - 72px) / 10); height:32px; min-height:32px; padding:0 10px; border-radius:20px !important; box-sizing:border-box; }
+.pv-tab { font-family:inherit; font-size:14px; font-weight:500; text-transform:none; width:auto; min-width:0; flex:0 0 auto; height:32px; min-height:32px; padding:0 10px; border-radius:20px !important; box-sizing:border-box; }
 .pv-tab .q-btn__content { flex-wrap:nowrap; white-space:nowrap; }
 .pv-tab .q-icon { font-size:18px; }
 /* キーボードフォーカスは主色の 2px 枠。Quasar の .no-outline（レイヤ内の outline:0 !important）は outline では上書きできないので、
@@ -1095,13 +1095,9 @@ CSS += """
 .pv-db-compact .q-btn { height:28px; min-height:28px; padding-block:0; flex:none; }
 .pv-nav-region { flex:none; width:100%; min-width:0; position:relative; }
 .pv-nav-toggle { display:none; }
-.pv-nav .pv-tab .q-btn__content { gap:2px; }
+.pv-nav .pv-tab .q-btn__content { gap:4px; }
 .pv-nav .pv-tab .q-icon { margin:0; }
-.pv-nav .pv-tab { font-size:13px; padding-inline:2px; min-height:30px; }
-@media (min-width:1280px) and (max-width:1439px) {
-  .pv-nav .pv-tab .q-btn__content { flex-direction:column; font-size:12px; line-height:1.1; }
-  .pv-nav .pv-tab .q-icon { font-size:15px; }
-}
+.pv-nav .pv-tab { font-size:13px; padding-inline:6px; min-height:30px; }
 @media(max-width:1279px) {
   .pv-nav .pv-tab { flex-basis:calc((100% - 32px) / 5); }
 }

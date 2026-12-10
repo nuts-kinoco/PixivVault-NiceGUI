@@ -1,7 +1,7 @@
 """P2: 共通シェル（ヘッダー・タブバー・配色）を元の Flet 版の見た目へ戻す。
 
 仕様: docs/ORIGINAL_SHELL_SPEC.md。構造は DemoShell の要素木で、配色は theme.CSS の数値で、
-実寸（全タブ同幅）は実ブラウザの計算値で判定する。
+実寸（内容幅・1行横並び）は実ブラウザの計算値で判定する。
 """
 import re
 from types import SimpleNamespace
@@ -264,7 +264,7 @@ def _browser():
         pytest.skip('同梱 Chromium が起動できない')
 
 
-def test_all_tabs_have_the_same_width_and_keep_icon_and_label_visible():
+def test_all_tabs_use_content_width_horizontal_row_and_keep_icon_and_label_visible():
     pw, browser = _browser()
     try:
         page = browser.new_page(viewport={'width': 1280, 'height': 800})
@@ -279,24 +279,30 @@ def test_all_tabs_have_the_same_width_and_keep_icon_and_label_visible():
                          '<style>' + CSS + f'</style><nav class="pv-nav">{buttons}</nav>')
         boxes = page.evaluate('''() => [...document.querySelectorAll('.pv-tab')].map(e => {
             const r = e.getBoundingClientRect(), c = e.querySelector('.q-btn__content').getBoundingClientRect();
-            return {w: Math.round(r.width * 10) / 10, h: Math.round(r.height), fits: c.width <= r.width};})''')
+            const icon = e.querySelector('.q-icon').getBoundingClientRect();
+            const label = e.querySelector('.q-btn__content > span').getBoundingClientRect();
+            return {w: Math.round(r.width * 10) / 10, h: Math.round(r.height), fits: c.width <= r.width,
+                    dir: getComputedStyle(e.querySelector('.q-btn__content')).flexDirection,
+                    iconRight: icon.right, labelLeft: label.left,
+                    sameRow: icon.bottom > label.top && label.bottom > icon.top};})''')
         assert len(boxes) == len(TAB_ORDER)
-        assert len({b['w'] for b in boxes}) == 1, boxes
-        assert all(b['fits'] for b in boxes)
+        assert len({b['w'] for b in boxes}) > 1, boxes
+        assert all(b['fits'] and b['dir'] == 'row' and b['iconRight'] <= b['labelLeft'] + 1 and b['sameRow'] for b in boxes), boxes
         assert len({b['h'] for b in boxes}) == 1
-        # Standard scale fits all ten tabs in one row.
+        # Standard scale fits all ten tabs in one row within 1260px.
         rects = page.evaluate("[...document.querySelectorAll('.pv-tab')].map(e => { const r = e.getBoundingClientRect(); return {top: Math.round(r.top), right: r.right}; })")
         assert len({r['top'] for r in rects}) == 1, rects
-        assert all(r['right'] <= 1280 for r in rects), rects
+        assert max(r['right'] for r in rects) <= 1260, rects
         assert page.evaluate("getComputedStyle(document.querySelector('.pv-nav')).flexWrap") == 'wrap'
         assert page.evaluate("getComputedStyle(document.querySelector('.pv-nav')).overflowX") != 'auto'
         page.set_viewport_size({'width': 1024, 'height': 768})
         tops = page.evaluate("[...document.querySelectorAll('.pv-tab')].map(e => Math.round(e.getBoundingClientRect().top))")
         assert sorted(tops.count(top) for top in set(tops)) == [5, 5], tops
-        # 1920px では 1 行に収まる
-        page.set_viewport_size({'width': 1920, 'height': 1080})
-        tops = page.evaluate("[...document.querySelectorAll('.pv-tab')].map(e => Math.round(e.getBoundingClientRect().top))")
-        assert len(set(tops)) == 1, tops
+        # 1440px / 1920px でも 1 行・横並びのまま収まる
+        for width, height in ((1440, 900), (1920, 1080)):
+            page.set_viewport_size({'width': width, 'height': height})
+            tops = page.evaluate("[...document.querySelectorAll('.pv-tab')].map(e => Math.round(e.getBoundingClientRect().top))")
+            assert len(set(tops)) == 1, (width, tops)
     finally:
         browser.close()
         pw.stop()

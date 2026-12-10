@@ -33,11 +33,11 @@
 | 9 | マイブックマーク | `bookmarks` / bookmarks |
 | 10 | おすすめ | `recommend` / recommend |
 
-Flet の画面順とランキング 2 画面の隣接を保つ。 `tab-bookmarks` を加え、主ナビの `tab-scheduler`／`tab-metadata` は `automation-open` とダイアログ内の選択先に移す。 `history` は起動互換とヘッダー操作のため維持する。**製品では全ラベル＋Material アイコン**を等幅で表示する。ワイヤーフレームの記号は配置の見本。カスタムランキングの内部キー `personal`、セレクター、設定キーは維持する。 `aria-current=page` は背後の選択中タブだけに付け、主ナビは Tab／Enter／Space で到達・操作できるようにする。主ナビの roving tabindex は将来課題。キュー・失敗リスト・学習の役割はツールチップと初回の説明で補い、追加の見出し行は設けない。制限付き起動には従来の利用条件と理由を適用する。
+Flet の画面順とランキング 2 画面の隣接を保つ。 `tab-bookmarks` を加え、主ナビの `tab-scheduler`／`tab-metadata` は `automation-open` とダイアログ内の選択先に移す。 `history` は起動互換とヘッダー操作のため維持する。**製品では全ラベル＋Material アイコン**を元の Flet 版と同じアイコン左・文字右の横並びで表示する（1280 CSS px 以上は内容幅で 1 行）。ワイヤーフレームの記号は配置の見本。カスタムランキングの内部キー `personal`、セレクター、設定キーは維持する。 `aria-current=page` は背後の選択中タブだけに付け、主ナビは Tab／Enter／Space で到達・操作できるようにする。主ナビの roving tabindex は将来課題。キュー・失敗リスト・学習の役割はツールチップと初回の説明で補い、追加の見出し行は設けない。制限付き起動には従来の利用条件と理由を適用する。
 
 最上段に赤い本番 DB 警告を置き、通常文は 28 px を予算とする。641 CSS px 以上の長文は全文を折り返し、追加行を予算に足す。640 CSS px 以下では本番 DB の使用と保存先を要約に常設し、640×400 の試験条件で 1 行に収める。モックの長い保存先はルート名と末尾を表示し、省略を「…」で明示する。「詳細」で保存先の完全な表記と警告全文を開き、Esc または「閉じる」で入口にフォーカスを戻す。ロゴ、ログイン状態、API 切り替えスイッチ、「取得停止の確認・回復」ボタンと取得状態を置く。右上は「バックアップ履歴 → 閲覧履歴 → 保存先 → テーマ → Web → 設定 → 自動処理」。7 個を 40 px、間隔 4 px とすると 304 px。バッジは自動処理アイコンに重ね、未解消の失敗件数を同じヘッダーに置く。状態行はヘッダー直下。狭幅では操作列を次行へ流しても、本番 DB 警告、保存先、取得停止の入口と未解消件数は常時見える位置に置く。アイコンにはツールチップとアクセシブル名を付ける。
 
-標準倍率は OS 100% 相当。1280 CSS px 以上は等幅 10×1。641〜1159 CSS px は等幅 5×2 とし、1280×800 の 125%（実効 1024×640）が該当する。1280 で行を増やさず全ラベルを収めるため、ワイヤーフレームでは幅に応じてアイコンと文字を上下に置く。FL-V03 の 1280px の 2 段裁定から 1 段へ移すには、製品のフォント・Material アイコン・フォーカス枠・操作域が全て収まる計測証拠が条件。条件未達なら 1280px でも等幅 5×2 に戻せる。比較時は警告の各行、ステータス、ツールバーをすべて高さに含める。
+標準倍率は OS 100% 相当。1280 CSS px 以上は内容幅（13 px、左右余白を縮小）でアイコン左・文字右の横並び 1 行（10×1）とし、1280 CSS px の内側幅に全ラベルを収める。641〜1279 CSS px は 5×2 とし、1280×800 の 125%（実効 1024×640）が該当する。本人が承認したのは 10 タブ化のみであり、1280 CSS px 以上での等幅 10 分割やアイコン・文字の上下配置は行わない。FL-V03 の 1280px の 2 段裁定から 1 段へ移すには、製品のフォント・Material アイコン・フォーカス枠・操作域が全て収まる計測証拠が条件。条件未達なら 1280px でも 5×2 に戻せる。比較時は警告の各行、ステータス、ツールバーをすべて高さに含める。
 
 640 CSS px 以下では「現在の画面名 ／ 全画面の一覧を開く」のボタンから 10 画面を開く。DB 警告と保存先、取得停止の入口、未解消件数はナビが閉じていても表示する。開いた一覧は本文上に重ね、Tab で各画面へ進み、Enter／Space で選ぶと閉じる。選択先の作品、または画面の見出しへフォーカスを移す。Tab／Shift+Tab で開閉ボタンを含むナビ領域から出たら閉じ、移動先のフォーカスを保つ。開いている間の Escape は、ナビ内外のどこにフォーカスがあっても閉じて開閉ボタンへ戻す。IME 変換中の Escape はそのまま処理する。
 
@@ -147,7 +147,7 @@ A1 は小さい太字も 4.5:1、大きい文字だけ 3:1（通常 24px 以上�
 
 | 単位 | 所有ファイルと主な試験 |
 | --- | --- |
-| シェル・起動・共通 CSS | `ui/shell.py`、`ui/theme.py`、`startup_tab.py`、`bootstrap.py`、共通折りたたみ部品。起動先を永続化する場合は `preferences.py` もここ。 `tests/test_q_shell_20261117.py`（順・アイコン・等幅・右列）、`test_h02_startup_tab_20261117.py`、`test_u_shell_findings_20261118.py`。接続契約と最終配線を担当。 |
+| シェル・起動・共通 CSS | `ui/shell.py`、`ui/theme.py`、`startup_tab.py`、`bootstrap.py`、共通折りたたみ部品。起動先を永続化する場合は `preferences.py` もここ。 `tests/test_q_shell_20261117.py`（順・アイコン・内容幅横並び・右列）、`test_h02_startup_tab_20261117.py`、`test_u_shell_findings_20261118.py`。接続契約と最終配線を担当。 |
 | ブックマーク独立 | `ui/library_view.py`、`ui/bookmark_view.py`、`ui/media_views.py`、必要時 `ui/library_filter_panel.py` とブックマークのホスト。 `test_ac_library_bookmark_20261119.py`、`test_ac_library_bookmark_persistence_20261119.py`、`test_ac_library_bookmark_persistence_sol_20261119.py`、`test_ac_library_bookmark_sol_20261119.py`、`test_ac_library_preview_20261119.py`、`test_ac_library_search_sol_20261119.py` の旧 `show_subview()` 参照を実際の入口に移す。 `test_bookmark_view.py`、`test_library_view.py`、`test_f37_library_bulk_download.py`、`test_d6_bookmark_cardgrid.py`、L14、必須作者導線、読み取り専用の期待を維持。 |
 | 自動処理ダイアログ・設定 | 新規のダイアログホスト、`ui/scheduler_view.py`、`ui/metadata_view.py`、`ui/preferences_view.py`、`ui/shared_log_view.py`。要約・通知のサービス側接点が必要なら `services.py` の該当部分を所有。 `test_ae_shared_log_20261119.py` の `shell.show('scheduler')` とログ可視性、`test_ui_tone_b_views.py`、`test_i_metadata_view_20261117.py`、`test_i_metadata_auto_20261117.py`、`test_i_settings_switches_20261117.py`、`test_af_scheduler_20261119.py`、`test_flr01_scheduler_progress.py` と scheduler startup、所有者・通知・競合、取得停止の関連試験を継続。 |
 | 候補チップの 1 行化 | `ui/personal_ranking_view.py` と候補 UI 部品。 `test_y_ranking_candidates_toggle_20261118.py`、`test_personal_ranking.py`、`test_y_ranking_personal_20261118.py`。選択・開閉保存・借用変更・検索中の入力を固定し、長い候補、ゼロ件、全候補が収まる場合、全件折りたたみ、拡大、Esc とフォーカスをブラウザ試験へ。 |
