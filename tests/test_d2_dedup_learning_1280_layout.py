@@ -229,12 +229,74 @@ def test_learning_settings_never_covers_judgment_buttons(page_1280):
         toggle.click()
 
 
+def test_learning_settings_with_simultaneous_stop_and_progress(page_1280):
+    page, expect, _ = page_1280
+    page.goto(page.url + '&_d2_retry=simultaneous', wait_until='domcontentloaded')
+    page.wait_for_function('window.did_handshake === true', timeout=10000)
+    status = page.get_by_test_id('request-retry-status')
+    progress = page.get_by_test_id('request-retry-progress')
+    expect(status).to_be_visible()
+    expect(progress).to_be_visible()
+    page.set_viewport_size({'width': 1024, 'height': 640})
+    assert status.get_attribute('title') == status.inner_text()
+    assert progress.get_attribute('title') == progress.inner_text()
+    for name in ('request-gate-confirm', 'request-retry-dismiss'):
+        control = page.get_by_test_id(name)
+        expect(control).to_be_visible()
+        assert control.evaluate('''el => {
+            const r = el.getBoundingClientRect();
+            return el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        }'''), name
+    page.get_by_test_id('tab-learning').click()
+    expect(page.locator('.pv-learning[data-active=true]')).to_be_visible()
+    page.wait_for_function('''() => [...document.querySelectorAll('.pv-learning img')]
+        .some(img => img.complete && img.naturalWidth > 0 && img.src.includes('/media/'))''', timeout=8000)
+    toggle = page.get_by_test_id('discovery-settings-open')
+    expect(toggle).to_be_visible()
+    if toggle.get_attribute('aria-expanded') != 'true':
+        toggle.click()
+    expect(page.get_by_test_id('discovery-settings-panel')).to_be_visible()
+    mode = page.get_by_test_id('discovery-settings-mode')
+    expect(mode).to_be_visible()
+    mode.click(trial=True)
+    for choice in ('skip', 'hate', 'like', 'superLike'):
+        button = page.get_by_test_id(f'learning-judgment-{choice}')
+        expect(button).to_be_in_viewport()
+        hit = button.evaluate('''el => {
+            const r = el.getBoundingClientRect();
+            const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return {inside: el.contains(target), rect: r.toJSON()};
+        }''')
+        assert hit['inside'], (choice, hit)
+    expect(status).to_be_visible()
+    expect(progress).to_be_visible()
+
+
 if __name__ == '__main__':
     assert len(sys.argv) == 4 and sys.argv[1] == '--serve-port'
     serve_port = p5.serve_port
 
     def with_d2_fixtures(port, nonce):
         from pixivvault_nicegui.duplicate_inspection import DuplicateGroup, DuplicatePage, DuplicateScan
+        from pixivvault_nicegui.ui.request_status_view import RequestStatusView
+        from types import SimpleNamespace
+        from nicegui import ui
+
+        original_status_init = RequestStatusView.__init__
+
+        def status_with_simultaneous_records(view, policy, **kwargs):
+            if ui.context.client.request.query_params.get('_d2_retry') == 'simultaneous':
+                records = [
+                    dict(phase='stopped', attempt=1, limit=3, status=429,
+                         stop_cause='durable_gate', notice_id=1),
+                    dict(phase='waiting', attempt=1, limit=3, status=429,
+                         remaining_seconds=5, wait_seconds=5),
+                ]
+                policy = SimpleNamespace(progress_snapshot=lambda: records,
+                                         can_confirm_gate_notices=lambda: True)
+            original_status_init(view, policy, **kwargs)
+
+        RequestStatusView.__init__ = status_with_simultaneous_records
 
         bitmap = BytesIO()
         Image.new('RGB', (160, 120), '#557ce3').save(bitmap, format='JPEG')

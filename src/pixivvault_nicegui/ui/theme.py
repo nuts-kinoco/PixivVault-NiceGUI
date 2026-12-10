@@ -1241,6 +1241,11 @@ CSS += """
 [data-testid=shared-get-recovery-summary] {
   max-width:100%; box-sizing:border-box; overflow-wrap:anywhere;
 }
+@media (min-width:641px) and (max-width:1119px) and (max-height:700px) {
+  /* Let simultaneous notices share the header row on short screens. */
+  .pv-header-request-status:has([data-testid=request-retry-status][data-rate-stop=false])
+    [data-testid=request-retry-progress] { width:auto; flex:1 1 160px; }
+}
 """
 
 CSS += """
