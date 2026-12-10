@@ -137,14 +137,12 @@ def test_learning_bottom_controls_visible_and_scrollable_at_1280x800(page_1280):
         timeout=8000,
     )
     expect(page.get_by_test_id('discovery-settings-open')).to_be_visible()
-    page.get_by_test_id('discovery-settings-open').click()
     expect(page.get_by_test_id('discovery-fetch')).to_be_visible()
     expect(page.get_by_test_id('discovery-save')).to_be_visible()
 
     for height in (800, 755):
         page.set_viewport_size({'width': 1280, 'height': height})
         page.wait_for_timeout(300)
-        page.get_by_test_id('discovery-save').scroll_into_view_if_needed()
         metrics = page.evaluate("""() => {
             const root = document.querySelector('.pv-learning[data-active=true]');
             const bookmark = document.querySelector('[data-testid=learning-bookmark]');
@@ -193,6 +191,29 @@ def test_learning_bottom_controls_visible_and_scrollable_at_1280x800(page_1280):
         };
     }""")
     assert scrolled['saveRect']['bottom'] <= scrolled['viewportHeight'] + 1, scrolled
+
+
+def test_learning_settings_never_covers_judgment_buttons(page_1280):
+    page, expect, _ = page_1280
+    page.get_by_test_id('tab-learning').click()
+    expect(page.locator('.pv-learning[data-active=true]')).to_be_visible()
+    for width, height in ((1280, 800), (1280, 755), (1024, 640)):
+        page.set_viewport_size({'width': width, 'height': height})
+        page.wait_for_timeout(300)
+        toggle = page.get_by_test_id('discovery-settings-open')
+        expect(toggle).to_be_visible()
+        if toggle.get_attribute('aria-expanded') != 'true':
+            toggle.click()
+        expect(page.get_by_test_id('discovery-settings-panel')).to_be_visible()
+        for choice in ('skip', 'hate', 'like', 'superLike'):
+            button = page.get_by_test_id(f'learning-judgment-{choice}')
+            expect(button).to_be_in_viewport()
+            assert button.evaluate("""el => {
+                const r = el.getBoundingClientRect();
+                const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+                return el.contains(target);
+            }"""), (width, height, choice)
+        toggle.click()
 
 
 if __name__ == '__main__':

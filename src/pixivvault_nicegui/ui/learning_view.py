@@ -329,9 +329,6 @@ class LearningView:
                     self.refill_status = ui.label().classes('pv-subtitle').props('role=status data-testid=discovery-refill-status')
                     self.managed_button = ui.button('作品を保存').props('flat dense no-caps data-testid=discovery-save')
                     self.managed_button.on('click', self._on_managed_save, js_handler=self._click_js())
-                for control in (self.undo_button, self.retry_button, self.save_retry_button,
-                                self.reload_button, self.fetch_button, self.refill_status, self.managed_button):
-                    control.move(self.settings_panel)
                 with ui.row().classes('pv-learning-trend-heading w-full items-center') as self.trend_header:
                     ui.label('好みの傾向').classes('pv-card-title')
                     self.trend_label = ui.label().classes('pv-subtitle').props('data-testid=discovery-trend')
