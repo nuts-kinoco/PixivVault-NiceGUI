@@ -180,6 +180,10 @@ class LearningView:
             if self.discovery is None:
                 ui.label(description).classes("pv-subtitle")
             stage_start = len(self.root.default_slot.children)
+            if self.discovery is not None:
+                with ui.column().classes('pv-learning-intro w-full gap-1'):
+                    ui.label('学習').classes('pv-library-heading pv-serif-heading')
+                    ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
             with ui.element('div').classes('pv-learning-candidate-heading w-full relative') as self.candidate_header:
                 with ui.row().classes('pv-learning-title-row w-full items-center no-wrap gap-2'):
                     self.title = ui.label().classes("pv-library-heading pv-serif-heading pv-learning-work-title")
@@ -303,7 +307,6 @@ class LearningView:
             self.judgment_help = ui.label("矢印キー / WASD / 1〜4 で判定。画面を選択して操作してください。").classes("pv-subtitle")
             if self.discovery is not None:
                 # 元 discovery_tab.py:3295-3302 の「探索の設定 ▸」引き出し。畳んだ行だけが流れに入り、開いた板は重ね置き。
-                ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
                 with ui.element('div').classes('relative') as settings_anchor:
                     self.settings_button = ui.button(on_click=self.toggle_discovery_settings).props(
                         'flat dense no-caps align=between aria-expanded=false data-testid=discovery-settings-open')
@@ -326,6 +329,9 @@ class LearningView:
                     self.refill_status = ui.label().classes('pv-subtitle').props('role=status data-testid=discovery-refill-status')
                     self.managed_button = ui.button('作品を保存').props('flat dense no-caps data-testid=discovery-save')
                     self.managed_button.on('click', self._on_managed_save, js_handler=self._click_js())
+                for control in (self.undo_button, self.retry_button, self.save_retry_button,
+                                self.reload_button, self.fetch_button, self.refill_status, self.managed_button):
+                    control.move(self.settings_panel)
                 with ui.row().classes('pv-learning-trend-heading w-full items-center') as self.trend_header:
                     ui.label('好みの傾向').classes('pv-card-title')
                     self.trend_label = ui.label().classes('pv-subtitle').props('data-testid=discovery-trend')
@@ -346,6 +352,7 @@ class LearningView:
                         element.move(self.trend_viewport)
                     else:
                         element.move(self.trend_main)
+                actions.move(self.trend_main, target_index=self.trend_main.default_slot.children.index(self.judgment_controls))
                 self.trend_button.set_visibility(False)
             self.review_button = ui.button('振り返り', on_click=self.open_review).classes('pv-learning-mode').props('flat dense no-caps data-testid=learning-review-open')
             self._view_history = None
@@ -2299,8 +2306,8 @@ class LearningView:
                 self.trend_header.move(self.trend_side, 0)
         self._trend_mode, self._trend_rail_rows = mode, rows
         self.trend_layout.props(f'data-mode={mode}')
-        self.settings_button.set_visibility(mode != 'fold')
-        self.settings_panel.set_visibility(self._settings_open and mode != 'fold')
+        self.settings_button.set_visibility(True)
+        self.settings_panel.set_visibility(self._settings_open)
         self.trend_button.set_visibility(mode == 'fold')
         self._set_trend_open(self._trend_open)
         if changed and self._trend_snapshot is not None:

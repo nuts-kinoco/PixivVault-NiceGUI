@@ -137,12 +137,14 @@ def test_learning_bottom_controls_visible_and_scrollable_at_1280x800(page_1280):
         timeout=8000,
     )
     expect(page.get_by_test_id('discovery-settings-open')).to_be_visible()
+    page.get_by_test_id('discovery-settings-open').click()
     expect(page.get_by_test_id('discovery-fetch')).to_be_visible()
     expect(page.get_by_test_id('discovery-save')).to_be_visible()
 
     for height in (800, 755):
         page.set_viewport_size({'width': 1280, 'height': height})
         page.wait_for_timeout(300)
+        page.get_by_test_id('discovery-save').scroll_into_view_if_needed()
         metrics = page.evaluate("""() => {
             const root = document.querySelector('.pv-learning[data-active=true]');
             const bookmark = document.querySelector('[data-testid=learning-bookmark]');

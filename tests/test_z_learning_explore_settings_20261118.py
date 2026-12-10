@@ -62,6 +62,14 @@ async def test_header_row_is_explore_settings_with_original_tooltip(dview):
     assert not hasattr(view, 'settings_dialog')                       # ダイアログ＋保存ボタンではなくドロワー
 
 
+async def test_learning_rail_contains_original_heading_and_drawer_actions(dview):
+    view, _ = dview
+    assert '学習' in texts(view)
+    for button in (view.fetch_button, view.managed_button, view.undo_button,
+                   view.retry_button, view.reload_button):
+        assert button in view.settings_panel.descendants()
+
+
 async def test_opening_shows_two_original_sliders_with_percent_text(dview):
     view, _ = dview
     await open_drawer(view)
