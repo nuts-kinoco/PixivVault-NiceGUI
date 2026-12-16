@@ -16,7 +16,7 @@ from .artwork_page import PageLabel
 from .gallery import GalleryView
 from .ranking_card_menus import RankingCardMenus
 from .network_stop_message import (PROCESS_RATE_STOP_MESSAGE, is_network_stop, network_stop_message,
-                                   refusal_kind, refusal_message)
+                                   refusal_kind, refusal_message, stop_message)
 from .action_controls import primary_button, refresh_button, secondary_button
 
 
@@ -151,6 +151,7 @@ class RankingView(RankingCardMenus):
         self._preferred=frozenset();self._preferred_base=frozenset();self._preferred_revision=None
         self.active=False;self.closed=False;self.busy=False;self.epoch=0;self._open_generation=0;self.page=None;self.pin=None
         self._condition_task=None;self._condition_pending=False;self._syncing_controls=False
+        self._ranking_stop_notice = None
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
         self._ranking_date = None
         self._fetched_at = None
@@ -194,7 +195,7 @@ class RankingView(RankingCardMenus):
         self._local_revision_timer = (ui.timer(1.0, self._sync_local_revision)
             if getattr(services, 'local_tag_view', None) is not None or getattr(services, '_request_retry', None) is not None
             else None)
-        self._sync_process_stop()
+        self._sync_ranking_stop()
         register_view_cleanup(self.client, self.close)
 
     def local_tags_changed(self):
@@ -203,7 +204,7 @@ class RankingView(RankingCardMenus):
 
     def _sync_local_revision(self):
         if self.active and not self.closed:
-            self._sync_process_stop()
+            self._sync_ranking_stop()
         local = getattr(self.services, 'local_tag_view', None)
         if self.closed or not self.active or local is None or not self._preferred_built:
             return
@@ -237,7 +238,7 @@ class RankingView(RankingCardMenus):
             self._syncing_controls=False
         if not supported:self.notice.set_text('このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。')
         self._sync_result_controls()
-        if refresh and self.active:
+        if refresh and self.active and not self._ranking_stop_notice:
             self._condition_pending=True
             if self._condition_task is None or self._condition_task.done():
                 self._condition_task=asyncio.create_task(self._load_changed_conditions())
@@ -391,6 +392,66 @@ class RankingView(RankingCardMenus):
             self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
         return True
 
+    def _observe_ranking_stop(self):
+        # See the exact Native/CLI owners already bound to the reader. This is
+        # observation only; never run admission, clear a stop, or make a GET.
+        scopes = tuple(getattr(self.services, '_pixiv_actions_stop_scopes', ()) or ())
+        scopes += (getattr(self.services, 'managed_network_stop', None),)
+        seen = set()
+        statuses = set()
+        unreadable = busy = observed = False
+        for scope in scopes:
+            if scope is None:
+                continue
+            try:
+                gate = scope.gate
+                owner_check = getattr(scope, '_check_owner', None)
+                if callable(owner_check):
+                    owner_check()
+                if id(gate) in seen:
+                    continue
+                seen.add(id(gate))
+                state = gate.snapshot()
+                observed = True
+                if state.blocked:
+                    statuses.add(state.status_code)
+            except Exception as error:
+                if refusal_kind(error) == 'busy':
+                    busy = True
+                else:
+                    unreadable = True
+        if 403 in statuses:
+            return stop_message('network_stopped', 403)
+        if 429 in statuses:
+            return stop_message('network_stopped', 429)
+        if unreadable:
+            return stop_message('network_gate_unavailable')
+        # Contention, an unrelated stop, and missing observations never prove recovery.
+        if not observed or busy or statuses:
+            return self._ranking_stop_notice
+        return None
+
+    def _remember_ranking_stop(self, message):
+        self._ranking_stop_notice = message
+        if message:
+            self._condition_pending = False
+            # Opening after an observed refusal is not permission to auto-fetch.
+            self._auto_loaded = True
+
+    def _sync_ranking_stop(self):
+        if self._sync_process_stop():
+            self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
+            return True
+        message = getattr(self, '_ranking_stop_notice', None)
+        if not message:
+            return False
+        self.fetch_button.disable()
+        self.gallery.more_button.disable()
+        self.notice.set_text(self._retained_notice(message))
+        if self.page is None:
+            self.gallery.empty.set_text(message)
+        return True
+
     def _sync_result_controls(self):
         # Keep the last successful cards on a failed request, but never offer
         # append or sorting as though those cards matched the new conditions.
@@ -399,7 +460,7 @@ class RankingView(RankingCardMenus):
         self.sort.set_enabled(matches and not self.page.query.tag)
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
         self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
-        self._sync_process_stop()
+        self._sync_ranking_stop()
     def _timed_order_label(self):
         fetched_at = getattr(self, '_fetched_at', None)
         if fetched_at is None:
@@ -459,8 +520,7 @@ class RankingView(RankingCardMenus):
 
     async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy:return
-        if self._sync_process_stop():
-            self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
+        if self._sync_ranking_stop():
             return
         epoch=self.epoch
         try:query=self.query()
@@ -537,6 +597,8 @@ class RankingView(RankingCardMenus):
                 from ..premium_read import unavailable_message
                 code = getattr(error, 'code', None)
                 display_error = error.display_refusal if isinstance(error, RankingReadFailed) else None
+                refusal = display_error if display_error is not None else error
+                kind = refusal_kind(refusal)
                 if is_network_stop(error):
                     message = network_stop_message(error)
                     if self.page is None:
@@ -547,12 +609,16 @@ class RankingView(RankingCardMenus):
                 elif isinstance(display_error, VaultError) and code == 'pixiv-network-stopped':
                     # Borrowed transport can surface this code for a stop or an unreadable record.
                     message = '取得できません。取得停止の状態を確認してください。'
-                elif display_error is not None and refusal_kind(display_error):
-                    message = refusal_message(display_error)
+                elif (display_error is not None and kind) or kind == 'unknown':
+                    message = refusal_message(refusal)
                 elif isinstance(error,BorrowedReadUnavailable):
                     message = error.message()
                 else:
                     message = unavailable_message(code, reason=getattr(error, 'reason', None)) or '取得できませんでした。再試行してください。'
+                if (kind == 'unknown' or code == 'shared-get-outcome-uncertain'
+                        or (kind == 'stopped' and (getattr(refusal, 'status_code', None) in (403, 429)
+                                                  or code == 'pixiv-network-stopped'))):
+                    self._remember_ranking_stop(message)
                 self.notice.set_text(self._load_failure_notice(query, message, published=published))
         finally:
             if candidate_provider is not None:
@@ -563,7 +629,8 @@ class RankingView(RankingCardMenus):
             self.busy=False
             if not self.closed:
                 self.gallery.more_button.set_text('もっと見る')
-                self.fetch_button.enable();self._sync_result_controls()
+                self.fetch_button.set_enabled(not self._ranking_stop_notice)
+                self._sync_result_controls()
     def _fetch_with_hidden(self,*args,**kwargs):
         # 取得と同じ作業スレッドで、保存済みの「出さない」集合も読む（通信は取得の 1 回だけ）。
         value=self.services.ranking_source.fetch(*args,**kwargs)
@@ -644,12 +711,22 @@ class RankingView(RankingCardMenus):
         self.gallery.open_resolved_artwork(artwork)
     def set_viewer_active(self,active):self.set_active(active)
     def set_active(self,active):
+        reopening = bool(active) and not self.active and not self.closed
         if self.active!=bool(active):self.epoch+=1
         self.active=bool(active) and not self.closed;self.gallery.set_viewer_active(self.active)
         if not self.active:
             self._condition_pending=False;self._close_calendar()
             self._restore_date_after_failure()
         else:
+            if reopening and hasattr(self, '_ranking_stop_notice') and not self._sync_process_stop():
+                previous = self._ranking_stop_notice
+                self._remember_ranking_stop(self._observe_ranking_stop())
+                if previous and not self._ranking_stop_notice:
+                    self.notice.set_text('取得停止は確認されませんでした。必要なら「取得・更新」で検索してください。')
+                    if self.page is None:
+                        self.gallery.empty.set_text('ランキングは未取得です。')
+                    self.fetch_button.set_enabled(not self.busy)
+                    self._sync_result_controls()
             self._schedule_first_load()
             self._schedule_hidden_refresh()
     def _schedule_hidden_refresh(self):
@@ -659,7 +736,7 @@ class RankingView(RankingCardMenus):
     def _schedule_first_load(self):
         # Original ranking_tab.on_tab_open: the first time the tab becomes
         # visible and nothing is cached, fetch once. Only with a live reader.
-        if (self._sync_process_stop() or self._auto_loaded or self.page is not None or self.closed
+        if (self._sync_ranking_stop() or self._auto_loaded or self.page is not None or self.closed
                 or getattr(self.services,'live_client',None) is None
                 or (self._auto_task is not None and not self._auto_task.done())):return
         try:self._auto_task=asyncio.get_running_loop().create_task(self._first_load())
