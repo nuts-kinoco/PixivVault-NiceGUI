@@ -1,0 +1,522 @@
+"""Artwork history, with verdict badges from the current DB join."""
+import asyncio
+import csv
+import json
+import logging
+import math
+from io import StringIO
+from types import SimpleNamespace
+from .manual_toolbar import manual_toolbar
+from .card_grid import CardGrid
+from .grid_layout import MAX_COLUMNS
+from ..bookmark_remote_adapter import thumbnail_url
+from ..viewer_metadata import pixiv_url
+
+from nicegui import ui
+
+from .image_failure import loading_image
+from .management_dialog import managed_dialog
+
+from .action_controls import dialog_actions, notify_action, outlined_input, secondary_button
+
+LABELS = {'like':'いいね','superLike':'SuperLike','skip':'見送り','hate':'合わない'}
+
+class _NoticeStatus:
+    """親の status ラベルの代わり。ヘッダー側ではトーストで知らせる。"""
+
+    @staticmethod
+    def set_text(text):
+        notify_action(text, type='warning')
+
+
+class HeaderHistoryHost:
+    """学習タブの外（ヘッダーの共通部品）から閲覧履歴を出すための親。
+
+    ViewHistoryView が親に求める面（services / root / _images / active / state / discovery / status）だけを
+    持つ。現在のタブを保ったまま履歴を表示する。
+    """
+
+    def __init__(self, shell, storage):
+        self._shell = shell
+        self.services = shell.services
+        self.root = shell.content
+        self._images = shell.services.images
+        self.state = SimpleNamespace(generation=0)
+        self.discovery = getattr(shell.services, 'discovery', None)
+        self.status = _NoticeStatus()
+        self.storage = storage
+        # ダイアログ（Quasar のオーバーレイ）はビューアーより前面に出るので、作品を開くときは閉じる。
+        self.close_dialog_on_open = True
+
+    @property
+    def active(self):
+        return not self._shell.closed
+
+
+class ViewHistoryView:
+    def __init__(self, parent, storage):
+        self.parent, self.storage = parent, storage
+        self.closed = self.busy = self.opened = False
+        self.error = ''
+        self._read_failed = False
+        self.rows = []
+        self.shown = 50
+        self.generation = 0
+        self._open_serial = 0
+        self._close_serial = 0
+        self._resume = None
+        self._selected_record = None
+        self._revision = None
+        self._thumb_rows = ()
+        self._thumb_pin = None
+        self.preferences = getattr(parent.services, 'preferences', None)
+        self.mode = 'list' if self._setting('view_history_layout', 'grid') == 'list' else 'grid'
+        self.on_count = None
+        self.button = ui.button('閲覧履歴', on_click=self.open).props('flat data-testid=view-history-inner')
+        self.button.set_visibility(False)
+        self.button.set_enabled(storage is not None)
+        with managed_dialog().props('data-testid=view-history-dialog') as self.dialog, ui.card().classes('pv-tone-b-history-card w-full gap-2') as card:
+            with ui.row().classes('w-full items-center justify-between'):
+                heading = ui.label('閲覧履歴').classes('pv-dialog-title text-base font-semibold')
+                self.dialog.props['aria-labelledby'] = heading.html_id
+                self.layout_button = ui.button(icon='view_list', color=None, on_click=self.toggle_layout).props(
+                    'flat dense round data-testid=view-history-layout').classes('pv-hit28')
+                self._sync_layout_button()
+            self.notice = ui.label().classes('pv-subtitle pv-tone-b-notice').props('role=status data-testid=view-history-status')
+            with ui.column().classes('pv-tone-b-history-list pv-tone-b-list w-full gap-2') as self.body:
+                self.grid = CardGrid(self._open_grid_card).classes('pv-grid w-full').props('layout=history')
+                self.list_body = ui.column().classes('w-full gap-2')
+                self.empty = ui.label('閲覧履歴はありません。').classes('pv-empty')
+            self.more = secondary_button('もっと見る', self.load_more, testid='view-history-more')
+            with ui.column().classes('w-full').props('data-testid=view-history-danger') as danger:
+                self.delete_summary = ui.label().classes('pv-subtitle')
+                ui.label('削除すると元に戻せません。件数を入力すると「全件削除」が押せます。').classes('pv-subtitle')
+                with ui.row().classes('w-full items-center gap-2'):
+                    self.confirm = outlined_input('削除する履歴の件数を入力').props(
+                        'inputmode=numeric data-testid=view-history-confirm')
+                    self.clear_button = ui.button('全件削除', on_click=self.clear, color='amber').classes('pv-hit28').props(
+                        'unelevated dense no-caps text-color=black data-testid=view-history-clear')
+                    self.confirm.on_value_change(lambda _: self.sync())
+            manual_toolbar(card, 'view-history', (danger,), title='履歴の削除')
+            with dialog_actions().classes('justify-end'):
+                secondary_button('CSV出力', self.export, icon='file_download', outline=True, testid='view-history-export')
+                secondary_button('閉じる', self.dialog.close, testid='view-history-close').props('autofocus')
+        self.dialog.on('hide', self.hide)
+        from .recommendation_viewer import RecommendationViewer
+        self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,
+                                           test_id='view-history-viewer')
+        self.viewer._before_author_navigation = self.forget_resume
+        self.viewer._history_storage = storage
+        self.timer = ui.timer(1, self.poll)
+        self.initial = ui.timer(.1, self.refresh, once=True)
+        self.render()
+
+    def _setting(self, key, default):
+        try:
+            return self.preferences.get_setting(key, default) if self.preferences is not None else default
+        except Exception:
+            return default
+
+    def _sync_layout_button(self):
+        target = '格子表示' if self.mode == 'list' else '一覧表示'
+        self.layout_button.props['aria-label'] = target
+        self.layout_button.props['title'] = target
+        self.layout_button.set_icon('grid_view' if self.mode == 'list' else 'view_list')
+
+    def toggle_layout(self):
+        mode = 'grid' if self.mode == 'list' else 'list'
+        if self.preferences is not None:
+            try:
+                self.preferences.set_setting('view_history_layout', mode)
+            except Exception:
+                notify_action('表示方法を保存できませんでした。', type='warning')
+                return
+        self.mode = mode
+        self._sync_layout_button()
+        self.render()
+
+    async def _open_grid_card(self, event):
+        args = event.args
+        if (isinstance(args, dict) and self.opened and self.mode != 'list' and args.get('epoch') == self.grid.render_epoch
+                and args.get('action') == 'open'
+                and any(row['work_id'] == args.get('work_id') for row in self.rows[:self.shown])):
+            await self.open_work(args['work_id'])
+
+    def _viewer_closed(self):
+        self._open_serial += 1
+        self._close_serial += 1
+        self._selected_record = None
+        # 元(Flet)は履歴ダイアログの上にビューアを重ねるため、閉じると同じ位置の履歴へ戻る。
+        resume, self._resume = self._resume, None
+        if resume is not None and not self.closed and self.parent.active:
+            from nicegui import background_tasks
+            background_tasks.create(self._resume_history(resume), name='view history resume')
+
+    def forget_resume(self):
+        """別タブへ移るなど、ビューアを閉じても履歴へ戻さない場合に呼ぶ。"""
+        self._resume = None
+
+    def _scroll_chain_js(self):
+        return f"const n=document.getElementById({json.dumps(self.body.html_id)});"
+
+    @staticmethod
+    def _valid_scroll(tops):
+        if not isinstance(tops, (list, tuple)) or len(tops) != 1:
+            return []
+        value = tops[0]
+        if type(value) not in (int, float) or value < 0 or value > 1_000_000_000 or not math.isfinite(value):
+            return []
+        return [value]
+
+    async def _capture_scroll(self):
+        client = self.dialog.client
+        if not client.has_socket_connection:
+            return []
+        try:
+            result = await client.run_javascript(
+                f"(()=>{{{self._scroll_chain_js()}return n ? [n.scrollTop] : [];}})()", timeout=1.0)
+            return self._valid_scroll(result)
+        except Exception as error:
+            logging.getLogger(__name__).warning('history scroll stage=capture type=%s', type(error).__name__)
+            return []
+
+    def _restore_scroll(self, tops):
+        tops = self._valid_scroll(tops)
+        if not tops:
+            return
+        try:
+            client = self.dialog.client
+            if not client.has_socket_connection:
+                return
+            client.run_javascript(
+                f"(()=>{{const tops={json.dumps(tops, allow_nan=False)};const start=performance.now();"
+                f"const apply=()=>{{{self._scroll_chain_js()}"
+                "if(n && n.isConnected && n.clientHeight>0){n.scrollTop=tops[0];"
+                "if(Math.abs(n.scrollTop-tops[0])<1 && performance.now()-start>=400)return;}"
+                "if(performance.now()-start<2000)setTimeout(apply,50);};requestAnimationFrame(apply);})()")
+        except Exception as error:
+            logging.getLogger(__name__).warning('history scroll stage=restore type=%s', type(error).__name__)
+
+    async def _resume_history(self, resume):
+        if self.closed or self.dialog.value:
+            return
+        mode = resume.get('mode')
+        if mode in ('grid', 'list') and mode != self.mode:
+            self.mode = mode
+            self._sync_layout_button()
+        await self.open(shown=resume['shown'])
+        if not self.closed and self.opened:
+            self._restore_scroll(resume['scroll'])
+
+    def hide(self):
+        self.opened = False
+        self.generation += 1
+        self.grid.set_active(False)
+
+    def sync(self):
+        self.delete_summary.set_text(f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
+        self.clear_button.set_enabled(not self.busy and bool(self.rows) and self.confirm.value == str(len(self.rows)))
+        self.more.set_visibility(self.shown < len(self.rows))
+
+    def _show_notice(self, text, *, error=False):
+        self.notice.set_text(text)
+        self.notice.classes(add='pv-tone-b-error' if error else None, remove=None if error else 'pv-tone-b-error')
+
+    async def open(self, *, shown=50):
+        self.error = ''
+        self.opened = True
+        self.shown = shown
+        self.grid.set_active(True)
+        self.grid.retry_failed_images()
+        self.render()
+        self.dialog.open()
+        await self.refresh()
+
+    async def poll(self):
+        updated = getattr(self.storage, 'view_history_revision', None) != self._revision
+        if (self.opened or updated) and self.parent.active and not self.closed and not self.busy:
+            await self.refresh()
+
+    async def refresh(self):
+        if self.closed or self.busy or self.storage is None:return
+        self.busy = True
+        epoch = self.generation
+        revision = getattr(self.storage, 'view_history_revision', None)
+        try:
+            rows = await self.storage.view_history()
+            if self.closed or epoch != self.generation:return
+            self._revision = revision
+            self._read_failed = False
+            self.empty.set_visibility(not rows)
+            self.button.set_text(f'閲覧履歴 · {len(rows)}件')
+            if self.on_count is not None:self.on_count(len(rows))
+            if rows != self.rows:
+                self.rows = rows
+                self.confirm.set_value('')
+                self.render()
+            self._show_notice(self.error or f'{len(rows)}件', error=bool(self.error))
+        except Exception:
+            if not self.closed:
+                self._read_failed = True
+                self.empty.set_visibility(False)
+                self._show_notice('閲覧履歴を読み込めません。保存先を確認して再度開いてください。', error=True)
+        finally:
+            self.busy = False
+            if not self.closed:self.sync()
+
+    def _thumbnail_sources(self, visible):
+        images = getattr(self.parent.services, 'images', None)
+        local_url = getattr(images, 'local_url', None)
+        provider = getattr(self.parent, '_images', None)
+        acquire = getattr(self.parent.services, 'acquire_history_thumbnails', None)
+        sources, remote = {}, []
+        for row in visible:
+            wid = row['work_id']
+            try:
+                source = local_url(wid) if local_url else provider.url(wid, 0, 'thumb')
+            except (AttributeError, KeyError, ValueError, RuntimeError):
+                source = None
+            if source:
+                sources[wid] = source
+            elif acquire is not None and row.get('thumbnail_url'):
+                try:
+                    thumbnail_url(row['thumbnail_url'])
+                except ValueError:
+                    continue
+                remote.append(row)
+        key = tuple((row['work_id'], row['thumbnail_url']) for row in remote)
+        if key != self._thumb_rows:
+            pin = acquire(remote) if remote else None
+            if self._thumb_pin is not None:
+                self._thumb_pin.close()
+            self._thumb_pin, self._thumb_rows = pin, key if pin is not None else ()
+        if remote and self._thumb_pin is not None:
+            sources.update((row['work_id'], self._thumb_pin.url(row['work_id'], 0, 'thumb')) for row in remote)
+        return sources
+
+    @staticmethod
+    def _facts(row):
+        opened_at = str(row.get('last_opened_at') or '—').replace('T', ' ', 1).partition('.')[0]
+        return f'開いた回数: {row["open_count"]}　最終: {opened_at}'
+
+    def render(self):
+        visible = self.rows[:self.shown] if self.opened else ()
+        sources = self._thumbnail_sources(visible) if visible else {}
+        size = self._setting('grid_card_size_mode', 'large')
+        self.grid.style(f'--pv-max-cols:{MAX_COLUMNS.get(size, MAX_COLUMNS["large"])}')
+        self.empty.set_visibility(not self.rows and not self._read_failed)
+        self.list_body.clear()
+        self.grid.set_visibility(self.mode != 'list' and bool(visible))
+        if self.mode != 'list':
+            self.grid.publish([
+                dict(work_id=row['work_id'], src=sources.get(row['work_id']), title=row['title'],
+                     author=row.get('author_name') or '', facts=self._facts(row),
+                     badge=LABELS.get(row.get('discovery_verdict'), ''),
+                     pixiv=pixiv_url(row['work_id']), open_without_image=True)
+                for row in visible
+            ], action_fields=('src',))
+            self.sync()
+            return
+        self.grid.publish([])
+        for row in visible:
+            wid = row['work_id']
+            with self.list_body, ui.row().classes('pv-tone-b-history-row').props(
+                    'data-testid=view-history-row') as item:
+                item.props['data-work-id'] = wid
+                source = sources.get(wid)
+                if source:
+                    picture = loading_image(source).classes('pv-tone-b-thumb').props('fit=cover loading=lazy')
+                    picture.on('click', lambda _, w=wid: self.open_work(w))
+                    with picture.add_slot('error'):
+                        ui.icon('image_not_supported').classes('pv-subtitle pv-tone-b-history-placeholder')
+                else:
+                    ui.icon('image_not_supported').classes('pv-tone-b-thumb pv-tone-b-history-placeholder').props(
+                        'role=img aria-label=画像なし')
+                with secondary_button('', lambda _, w=wid: self.open_work(w)).props('align=left').classes('pv-tone-b-history-title'):
+                    with ui.column().classes('gap-0 min-w-0'):
+                        title = ui.label(row['title']).classes('pv-tone-b-history-title-text')
+                        title.props['title'] = row['title']
+                        if row.get('author_name'):
+                            ui.label(row['author_name']).classes('pv-tone-b-history-title-text pv-subtitle')
+                ui.label(self._facts(row)).classes('pv-subtitle pv-tone-b-history-facts')
+                ui.label(LABELS.get(row.get('discovery_verdict'), '')).props('data-testid=view-history-badge').classes(
+                    'pv-subtitle pv-tone-b-history-badge')
+                target = pixiv_url(wid)
+                if target:
+                    ui.button('Pixivで開く…', color=None, on_click=lambda _, url=target: ui.navigate.to(url, new_tab=True)).props(
+                        'flat dense no-caps').classes('pv-tone-b-history-external pv-hit28')
+        self.sync()
+
+    def load_more(self):
+        self.shown += 50
+        self.render()
+
+    def export(self):
+        output = StringIO(newline='')
+        writer = csv.writer(output)
+        fields = ('work_id','title','open_count','first_opened_at','last_opened_at')
+        writer.writerow(fields)
+        for row in self.rows:writer.writerow(row.get(k,'') for k in fields)
+        ui.download.content(output.getvalue().encode('utf-8-sig'),'discovery_view_history_export.csv')
+
+    async def clear(self):
+        if self.busy or not self.rows or self.confirm.value != str(len(self.rows)):return
+        self.busy = True
+        self.sync()
+        failed = False
+        try:
+            await self.storage.clear_view_history(self.rows)
+        except Exception:
+            failed = True
+        finally:
+            self.busy = False
+            self.confirm.set_value('')
+        self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。' if failed else ''
+        await self.refresh()
+        if self.error:
+            self._show_notice(self.error, error=True)
+
+    async def record_open(self, wid, *, is_current=None):
+        work_generation = self.parent.state.generation
+
+        def current():
+            return (not self.closed and self.parent.state.generation == work_generation
+                    and self.parent._can_open_learning_work()
+                    and (is_current is None or is_current()))
+
+        if self.storage is None or not current():
+            return
+        try:
+            await self.storage.record_view(wid, is_current=current)
+        except Exception:
+            if current():
+                self.parent.status.set_text('閲覧履歴を記録できませんでした。')
+        else:
+            if not current():
+                return
+            if self.opened:
+                await self.refresh()
+            else:
+                from nicegui import background_tasks
+                background_tasks.create(self.refresh(), name='view history refresh')
+
+    async def open_work(self, wid, record=False, *, work_ids=None):
+        if self.closed or not self.parent.active:return
+        epoch = self.generation
+        self._open_serial += 1
+        open_serial = self._open_serial
+        close_serial = self._close_serial
+        work_generation = self.parent.state.generation
+        services = self.parent.services
+        source = self.parent.discovery
+        reader = getattr(services, 'live_client', None) or getattr(services, '_vault_images', None)
+
+        def origin_current():
+            return (not self.closed and self.parent.active and not getattr(services, 'closing', False)
+                    and close_serial == self._close_serial and self.parent.discovery is source
+                    and reader is (getattr(services, 'live_client', None) or getattr(services, '_vault_images', None))
+                    and (not record or (self.parent.state.generation == work_generation
+                                        and self.parent._can_open_learning_work())))
+
+        def current():
+            return (origin_current() and (work_ids is not None or epoch == self.generation)
+                    and open_serial == self._open_serial)
+
+        if not current():
+            return
+        from ..recommendation_media import RecommendationSelection
+
+        if work_ids is None:
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+                                              if row.get('work_id'))) if not record else ()
+            nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
+        else:
+            nav_ids = work_ids
+        selection = None
+        try:
+            local_url = getattr(getattr(services, 'images', None), 'local_url', None)
+            library = getattr(services, 'library_snapshot', None)
+            local_artwork = None
+            if local_url is not None and local_url(wid, variant='view') and library is not None:
+                work = library().work_for_id(wid)
+                local_artwork = work.artwork if work is not None else None
+            if local_artwork is not None:
+                selected_record = local_artwork
+                pin = services.acquire_library_images()
+                selection = RecommendationSelection(local_artwork, pin, owns_pin=True)
+            elif source is not None:
+                resolved = None
+                cached = getattr(source, '_candidates', {}).get(wid)
+                if cached is not None:
+                    candidate = source._record_for(cached)
+                else:
+                    from ..viewer_metadata import viewer_borrow_enabled
+                    candidate = None
+                    if not viewer_borrow_enabled(services, wid):
+                        resolved = await source.resolve_history_candidate(wid, is_current=current)
+                        if not current():
+                            return
+                        if getattr(source, 'reader', None) is not reader:
+                            resolved = None
+                        def resolve():return source._record_for(source._candidates[wid])
+                        candidate = await source._wait(source._submit(resolve))
+                if not current():
+                    return
+                selected_record = (reader, candidate)
+                if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
+                    if candidate is None:
+                        from ..models import Artwork
+                        row = next((r for r in self.rows if r['work_id'] == wid), {})
+                        artwork = Artwork(wid, row.get('title') or '', row.get('author_name') or '',
+                                          author_id=row.get('author_id'), thumbnail_url=row.get('thumbnail_url'))
+                        selection = RecommendationSelection(artwork, None)
+                    else:
+                        display_record = resolved or candidate
+                        artwork = display_record.as_artwork()
+                        pin = self.parent.services.acquire_ranking_images((display_record,))
+                        selection = RecommendationSelection(artwork, pin, owns_pin=True,
+                            deferred_view_pages=bool(resolved and resolved.first_view_url and artwork.page_count > 1))
+                        from ..viewer_metadata import viewer_borrow_enabled
+                        needs = getattr(pin, 'needs_metadata', None)
+                        if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):
+                            selection.artwork = await asyncio.to_thread(pin.prepare_artwork, wid)
+                            if not current():
+                                return
+            else:
+                selected_record = None
+                artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
+                selection = RecommendationSelection(artwork, self.parent.services.images)
+            resume = None
+            if selection is not None and work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
+                scroll = await self._capture_scroll()
+                if not current():
+                    return
+                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll)
+            if selection is not None:
+                self.viewer.show(
+                    selection, card_size='large',
+                    work_ids=nav_ids,
+                    on_select_work=(lambda target: self.open_work(target, work_ids=nav_ids)) if nav_ids else None,
+                )
+                self._selected_record = selected_record
+                selection = None  # The viewer owns the pin.
+            if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
+                self._resume = resume
+                self.dialog.close()
+        except Exception:
+            if current():
+                self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
+        finally:
+            if selection is not None:
+                selection.close()
+
+    def close(self):
+        self.closed = True
+        self.hide()
+        self.timer.cancel()
+        self.initial.cancel()
+        if self._thumb_pin is not None:
+            self._thumb_pin.close()
+            self._thumb_pin = None
+        self.viewer.close()
+        self.dialog.close()

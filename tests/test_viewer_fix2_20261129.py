@@ -1,0 +1,234 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace as NS
+
+import pytest
+from nicegui import Client, ui
+
+from pixivvault_nicegui.ui.pixiv_action_buttons import PixivActionButtons
+
+from test_original_author_follow import action_stack
+from z_learning_support_20261118 import open_discovery_view
+
+
+@pytest.mark.parametrize('invalidate', ['disable', 'close', 'account'])
+async def test_learning_bookmark_invalidated_during_verification(tmp_path, monkeypatch, invalidate):
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    sent = []
+
+    async def verify_account(*, cancelled):
+        started.set()
+        await proceed.wait()
+        return '7'
+
+    async def execute(intent, *, cancelled, **kwargs):
+        if cancelled():
+            return NS(status='cancelled', remote_state=None)
+        sent.append(intent.action)
+        return NS(status='confirmed', remote_state=True)
+
+    view, services, _, cleanup = await open_discovery_view(
+        tmp_path, monkeypatch, route='/_fix2_learning_bookmark')
+    actions = NS(cached_verified_account_id=None, verify_account=verify_account, execute=execute)
+    services.pixiv_actions = actions
+    try:
+        view._on_loaded(NS(args=view._image_url))
+        task = asyncio.create_task(view._bookmark_current(dict(
+            work_id=view.state.current_artwork.work_id, generation=view.state.generation)))
+        await asyncio.wait_for(started.wait(), 2)
+        actions.cached_verified_account_id = '9' if invalidate == 'account' else '7'
+        if invalidate == 'disable':
+            services.pixiv_actions = None
+        elif invalidate == 'close':
+            view.close()
+        proceed.set()
+        assert await task is False
+        assert sent == []
+    finally:
+        proceed.set()
+        await cleanup()
+
+
+def _backup_sql_references(tree, relative):
+    # New backup code uses generic names (e.g. target); never exempt them by
+    # name alone. Recognize direct, literal calls in the binding block only.
+    owners = {
+        'learning_service.py': {'_backup_before_reset'},
+        'lightweight_backup.py': {'_backup_sqlite_readonly', 'verify_backup_contents'},
+    }
+    if relative not in owners:
+        return {}
+    references = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in owners[relative]:
+            continue
+        for block in ast.walk(fn):
+            bound = set()
+            if isinstance(block, ast.With) and len(block.items) == 1:
+                item = block.items[0]
+                ctx = item.context_expr
+                if (isinstance(item.optional_vars, ast.Name) and isinstance(ctx, ast.Call)
+                        and ast.unparse(ctx.func) == 'closing' and len(ctx.args) == 1
+                        and isinstance(ctx.args[0], ast.Call) and ast.unparse(ctx.args[0].func) == 'sqlite3.connect'):
+                    bound.add(item.optional_vars.id)
+            elif not isinstance(block, ast.Try):
+                continue
+            for stmt in block.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    name = stmt.targets[0].id
+                    bound.discard(name)
+                    if isinstance(stmt.value, ast.Call) and ast.unparse(stmt.value.func) == 'sqlite3.connect':
+                        bound.add(name)
+                        continue
+                elif not isinstance(stmt, (ast.Expr, ast.If)):
+                    break
+                for call in ast.walk(stmt.test if isinstance(stmt, ast.If) else stmt):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                            and call.func.attr == 'execute' and isinstance(call.func.value, ast.Name)
+                            and call.func.value.id in bound and not call.keywords and len(call.args) == 1
+                            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+                        references[call.func] = (relative, fn.name, call.func.value.id, call.args[0].value)
+                if isinstance(stmt, ast.If):
+                    break
+    return references
+
+
+def test_backup_sql_does_not_exempt_unrelated_execute_references():
+    tree = ast.parse("""
+def _backup_sqlite_readonly():
+    try:
+        dst = sqlite3.connect(path)
+        dst.execute('PRAGMA integrity_check')
+        callback = dst.execute
+        dst.execute(dynamic)
+        dst = other
+        dst.execute('PRAGMA integrity_check')
+    finally:
+        pass
+""")
+    assert list(_backup_sql_references(tree, 'lightweight_backup.py').values()) == [
+        ('lightweight_backup.py', '_backup_sqlite_readonly', 'dst', 'PRAGMA integrity_check')
+    ]
+    assert not _backup_sql_references(tree, 'other.py')
+
+
+def test_only_shared_action_request_can_call_pixiv_execute():
+    root = Path(__file__).resolve().parents[1] / 'src' / 'pixivvault_nicegui'
+    # SQL receivers are allowed only in their current owners. Match the other
+    # references exactly, including methods taken as callbacks before invocation.
+    sql = {
+        'author_media.py': 'db', 'batch_runs.py': 'c connection self._connection',
+        'bookmark_cache_store.py': 'self._db', 'browser_cookie_source.py': 'connection',
+        'capacity_cache.py': 'db self._db', 'discovery_engine.py': 'db.conn',
+        'discovery_learning.py': 'conn db.conn', 'discovery_seed.py': 'conn db.conn target.conn',
+        'discovery_settings.py': 'conn', 'duplicate_inspection.py': 'conn',
+        'extension_application.py': 'db', 'extension_cookie_store.py': 'connection db',
+        'failed_records_repository.py': 'conn', 'failed_record_dismissals.py': 'conn self._conn',
+        'following_sync.py': 'connection self._connection', 'job_service.py': 'connection self.connection',
+        'learning_repository.py': 'self.db.conn', 'learning_service.py': 'connection db.conn',
+        'legacy_author_sync.py': 'conn', 'legacy_ledger_rebuild.py': 'conn',
+        'legacy_library_copies.py': 'checked connection destination marked origin',
+        'legacy_metadata_export.py': 'dest src', 'legacy_similarity_inputs.py': 'db',
+        'library_repository.py': 'self._conn', 'managed_network_stop_gate.py': 'conn',
+        'managed_network_stop_history_readonly.py': 'conn', 'managed_scheduler.py': 'self._db',
+        'managed_similarity.py': 'connection self._conn', 'managed_stop_migration.py': 'c con',
+        'metadata_ledger.py': 'self._db', 'native_profile.py': 'connection self._connection',
+        'preferences.py': 'self._conn', 'recommendation_state.py': 'conn self.db',
+        'services.py': 'conn', 'similar_saved.py': 'connection', 'visual_preference_store.py': 'db',
+        'legacy/database.py': 'conn self.conn',
+    }
+    expected = {
+        'execute': {
+            'duplicate_inspection.py': 'self.legacy self.owner.quarantine',
+            'legacy_quarantine.py': 'self._physical', 'pixiv_actions.py': 'self._writer',
+            'pixiv_read_client.py': 'policy', 'ui/duplicate_view.py': 'self.source self.source',
+            'ui/learning_reset.py': 'self', 'ui/stop_migration_view.py': 'self self.service',
+            'ui/pixiv_action_request.py': 'self.actions',
+        },
+        'reconcile': {
+            'author_media.py': 'self self', 'batch_engine.py': 'media',
+            'managed_novel_jobs.py': 'self.store self.store self.store', 'managed_scheduler.py': 'self self self self',
+            'managed_ugoira.py': 'self.frames', 'services.py': 'self.author_media self.author_media',
+            'ui/pixiv_action_request.py': 'self.actions',
+        },
+        'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},
+    }
+    backup_calls = []
+    raw_calls = []
+    for path in root.rglob('*.py'):
+        relative = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+        backup_sql = _backup_sql_references(tree, relative)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in expected:
+                if node in backup_sql:
+                    backup_calls.append(backup_sql[node])
+                    continue
+                receiver = ast.unparse(node.value)
+                if node.attr == 'execute' and receiver in sql.get(relative, '').split():
+                    continue
+                raw_calls.append((node.attr, relative, receiver))
+    reset = ('learning_service.py', '_backup_before_reset')
+    copy = ('lightweight_backup.py', '_backup_sqlite_readonly')
+    verify = ('lightweight_backup.py', 'verify_backup_contents')
+    assert sorted(backup_calls) == sorted([
+        (*reset, 'old', 'SELECT id, payload FROM learning_service_identity'),
+        (*reset, 'target', 'PRAGMA journal_mode=DELETE'),
+        (*reset, 'target', 'PRAGMA integrity_check'),
+        (*copy, 'src', 'PRAGMA query_only=ON'),
+        (*copy, 'src', 'PRAGMA busy_timeout=5000'),
+        (*copy, 'dst', 'PRAGMA busy_timeout=5000'),
+        (*copy, 'dst', 'PRAGMA journal_mode=DELETE'),
+        (*copy, 'dst', 'PRAGMA integrity_check'),
+        (*verify, 'conn', 'PRAGMA query_only=ON'),
+        (*verify, 'conn', 'PRAGMA integrity_check'),
+    ])
+    assert sorted(raw_calls) == sorted((method, path, receiver)
+        for method, owners in expected.items() for path, receivers in owners.items()
+        for receiver in receivers.split())
+
+
+@pytest.mark.parametrize('invalidate', ['disable', 're-enable', 'close'])
+async def test_follow_guard_runs_at_actual_pre_post_checkpoint(action_stack, monkeypatch, invalidate):
+    stack = action_stack
+    services = NS(pixiv_actions=stack.actions, pixiv_actions_revision=1, live_client=stack.reader)
+    reached_dispatch = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    mark_dispatch = stack.actions._mark_dispatch
+
+    def wait_at_dispatch(control):
+        loop.call_soon_threadsafe(reached_dispatch.set)
+        assert release.wait(5)
+        return mark_dispatch(control)
+
+    monkeypatch.setattr(stack.actions, '_mark_dispatch', wait_at_dispatch)
+    client = Client(ui.page('/_fix2_before_post'))
+    task = None
+    try:
+        with client:
+            button = PixivActionButtons(services)
+            button.bind('11', '91')
+            task = asyncio.create_task(button.click('follow', button.follow.props['data-action-token']))
+            await asyncio.wait_for(reached_dispatch.wait(), 3)
+            if invalidate == 'close':
+                button.close()
+            else:
+                services.pixiv_actions = None
+                services.pixiv_actions_revision += 1
+                if invalidate == 're-enable':
+                    services.pixiv_actions = stack.actions
+                    services.pixiv_actions_revision += 1
+            release.set()
+            assert await task is False
+            assert stack.http.posts == []
+    finally:
+        release.set()
+        if task is not None:
+            await task
+        client.delete()

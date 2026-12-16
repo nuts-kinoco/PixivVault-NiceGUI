@@ -1,0 +1,245 @@
+"""Bridge the owned NiceGUI native window to the original optional tray.
+
+The x button keeps pywebview's confirmation. Tray exit sends a command to the owned child and waits for its real closed event before stopping
+the tray. No optimistic app.shutdown call discards the recovery route.
+"""
+from importlib.util import find_spec
+from secrets import token_hex
+from threading import RLock, Thread
+from multiprocessing import Pipe
+from contextlib import ExitStack
+
+from .desktop_integration import TrayController, PystrayFactory, _tray_failure, _tray_event
+from .native_tray_exit import (
+    configure_owned_tray_exit, release_owned_tray_exit, send_owned_tray_exit,
+    send_owned_tray_restore, send_owned_window_exit,
+    send_owned_vault_close_ready,
+)
+
+
+
+class NativeTrayBridge:
+    def __init__(self,app,preferences,factory,services=None):
+        self.app=app;self.closed=False;self.services=services;self._native_closed=False
+        self._receiver,self._sender=Pipe(duplex=False)
+        self.last_exit_result=None;self._child_ready=False;self._idle_lease=()
+        self._exit_token=token_hex(32)
+        self._exit_lock=RLock()
+        self.exit_unconfirmed=False
+        self._from_window=False
+        self.restore_unconfirmed=False
+        self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
+        self.controller=TrayController(preferences,show=self.restore,hide=self.hide,
+            request_shutdown=self.request_exit,factory=factory)
+        self.controller.on_failure=self._tray_failed
+        Thread(target=self._receive_results,daemon=True).start()
+        app.native.on('shown',self.shown)
+        app.native.on('minimized',self.minimized)
+        app.native.on('closed',self._on_closed)
+        _tray_event('bound')
+
+    @property
+    def available(self):
+        return not self.closed and self.controller.icon is not None
+
+    def _tray_failed(self):
+        self.failed = True
+
+    def shown(self,*_):
+        if self.closed or self.failed:return
+        _tray_event('shown')
+        try:self.controller.start()
+        except Exception as error:
+            self.failed=True
+            _tray_failure('factory', error)
+
+    def minimized(self,*_):
+        if self.closed:return
+        self.controller.minimize()
+
+    def restore(self):
+        window=self.app.native.main_window
+        if not self.closed and window is not None:
+            try:
+                accepted=send_owned_tray_restore(self.app,self._exit_token) is True
+            except Exception:
+                accepted=False
+            self.restore_unconfirmed=not accepted
+            return accepted
+        return False
+
+    def hide(self):
+        window=self.app.native.main_window
+        if not self.closed and window is not None:window.hide()
+
+    def _try_idle_lease(self):
+        """Fence new queue admissions only if every known queue is idle."""
+        from .job_service import STATES, UNFINISHED
+        owners=self._job_owners()
+        if not owners:return ()
+        with ExitStack() as stack:
+            for owner in owners:stack.enter_context(owner._condition)
+            if any(owner._closing or owner._closed or owner._fatal or owner._native_exit_freeze or owner._active is not None
+                   or any(job.state not in STATES or job.state in UNFINISHED for job in owner._jobs.values())
+                   for owner in owners):
+                return ()
+            for owner in owners:owner._native_exit_freeze=True
+        return owners
+
+    def hold_idle_jobs(self):
+        with self._exit_lock:
+            if self.closed or self._native_closed:
+                return ()
+            return self._try_idle_lease()
+
+    def release_idle_jobs(self, owners):
+        self._release_idle_lease(owners)
+
+    def rebind(self, services):
+        with self._exit_lock:
+            self.services = services
+            self.controller.preferences = services.preferences
+
+    def _job_owners(self):
+        from .job_service import JobService
+        from .media_jobs import MediaJobs
+        jobs=self.services.jobs if self.services is not None else None
+        if isinstance(jobs, JobService):
+            owners=(jobs,)
+        elif isinstance(jobs, MediaJobs):
+            owners=[]
+            for owner in jobs.owners:
+                if isinstance(owner, JobService):
+                    owners.append(owner)
+                else:
+                    from .extension_application import ExtensionApplication
+                    if not isinstance(owner, ExtensionApplication) or not isinstance(owner.jobs, JobService):
+                        return ()
+                    owners.append(owner.jobs)
+            owners=tuple(owners)
+        else:
+            return ()
+        if not owners or len({id(owner) for owner in owners}) != len(owners):return ()
+        return tuple(sorted(owners,key=id))
+
+    def _window_activity(self):
+        owners=self._job_owners()
+        if not owners:return 'unknown'
+        with ExitStack() as stack:
+            for owner in owners:stack.enter_context(owner._condition)
+            if any(owner._closing or owner._closed or owner._fatal for owner in owners):return 'unknown'
+            if any(owner._active is not None or any(job.state=='running' for job in owner._jobs.values())
+                   for owner in owners):return 'active'
+        return 'unknown'
+
+    @staticmethod
+    def _release_idle_lease(owners):
+        with ExitStack() as stack:
+            for owner in owners:stack.enter_context(owner._condition)
+            for owner in owners:
+                owner._native_exit_freeze=False
+                owner._condition.notify_all()
+
+    def request_exit(self):
+        with self._exit_lock:
+            if self.closed or self.failed:return False
+            if not self._child_ready:
+                self.exit_unconfirmed=True
+                return False
+            self.exit_unconfirmed=False
+            try:
+                self._idle_lease=self._try_idle_lease()
+                vault=getattr(self.services, 'external_vault', None)
+                options={'prepare_vault': True} if callable(getattr(vault, 'begin_shutdown', None)) else {}
+                if self._from_window:
+                    state = 'idle' if self._idle_lease else self._window_activity()
+                    accepted=send_owned_window_exit(self.app,self._exit_token,state,**options) is True
+                else:
+                    state = False if self._idle_lease else ('active' if self._window_activity() == 'active' else True)
+                    accepted=send_owned_tray_exit(self.app,self._exit_token,state,**options) is True
+            except Exception:
+                accepted=False
+            if not accepted:
+                self.exit_unconfirmed=True
+                self._release_idle_lease(self._idle_lease);self._idle_lease=()
+            return accepted
+
+    def _receive_results(self):
+        while True:
+            try:result=self._receiver.recv()
+            except (EOFError,OSError):
+                with self._exit_lock:
+                    if not self.closed and self.last_exit_result != 'closed':
+                        # The native closed event uses a separate channel and
+                        # may still be in flight. EOF cannot prove cancellation
+                        # or a failed close: keep any pending admission fence.
+                        self.failed=True;self.exit_unconfirmed=True
+                        self.last_exit_result='unconfirmed'
+                return
+            if result=='prepare_vault_close':
+                with self._exit_lock:
+                    if self.closed:return
+                    vault=getattr(self.services, 'external_vault', None)
+                try:
+                    if vault is not None:
+                        vault.begin_shutdown()
+                        vault.wait_for_shutdown()
+                finally:
+                    send_owned_vault_close_ready(self.app,self._exit_token)
+                continue
+            if result not in ('ready','cancelled','failed','closed','close_request'):continue
+            with self._exit_lock:
+                if self.closed:return
+                if result=='ready':
+                    self._child_ready=True
+                    # The child now owns a duplicated writer. Closing ours lets
+                    # EOF reveal child/channel loss instead of waiting forever.
+                    self._sender.close()
+                    continue
+                if result=='close_request':
+                    self._from_window=True
+                    try:self.controller.exit_from_tray()
+                    finally:self._from_window=False
+                    continue
+                self.last_exit_result=result
+                if result in ('cancelled','failed'):
+                    self._release_idle_lease(self._idle_lease);self._idle_lease=()
+                    self.exit_unconfirmed=result=='failed'
+                    self.controller.exit_request_unconfirmed()
+
+    def _on_closed(self,*_):
+        with self._exit_lock:
+            self._native_closed=True
+        self.close()
+
+    def close(self,*_):
+        with self._exit_lock:
+            if not self._native_closed:return
+            if self.closed and self.controller.icon is None:return
+            self.closed=True
+            release_owned_tray_exit(self.app.native,self._exit_token,self._sender)
+        self.controller.complete_close()
+        self._sender.close()
+        self._receiver.close()
+
+
+class _DefaultTrayPreferences:
+    """Use the existing default when no persistent preference store is bound."""
+    def get_setting(self, key, default=None):
+        return default
+
+
+class _NoTrayFactory:
+    def __call__(self, *_):
+        return None
+
+
+def bind_native_tray(app,preferences,*,factory=None,services=None):
+    if preferences is None:
+        preferences = _DefaultTrayPreferences()
+    if factory is None:
+        if find_spec('pystray') is None:
+            factory=_NoTrayFactory()
+        else:
+            factory=PystrayFactory()
+    return NativeTrayBridge(app,preferences,factory,services)

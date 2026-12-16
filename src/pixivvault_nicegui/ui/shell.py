@@ -1,0 +1,937 @@
+"""既存のナビゲーションを維持する、ページ単位のデモシェル。"""
+
+import asyncio
+from pathlib import Path, PureWindowsPath
+
+from nicegui import app, ui
+
+from .management_dialog import dismiss_focus_js, install_focus_recovery, managed_dialog
+
+from ..services import ApplicationServices, get_services
+from .action_controls import control_tooltip, dialog_actions, dialog_card, notify_action, secondary_button
+from .gallery import GalleryView
+from .grid_layout import MAX_COLUMNS
+from .view_host import ViewHost
+from ..auth_status import (BLUE as AUTH_BLUE, CHECKING_TEXT as AUTH_CHECKING_TEXT, GREEN as AUTH_GREEN,
+                           RED as AUTH_RED, YELLOW as AUTH_YELLOW)
+from .theme import CSS, TOKENS
+from ..startup_tab import TAB_INITIAL, shell_tab_key
+from .. import test_owner_runtime
+from ..db_status import db_status
+
+from .automation_dialog import AutomationDialog, PROCESSES
+from .navigation_labels import PERSONAL_RANKING_LABEL
+
+_NAV_SCRIPT = Path(__file__).with_name('navigation.js').read_text(encoding='utf-8')
+_SNAPSHOT_SCRIPT = Path(__file__).with_name('element_snapshots.js').read_text(encoding='utf-8')
+
+NAVIGATION = (
+    ("download", "ダウンロード"), ("queue", "キュー"), ("failed", "失敗リスト"),
+    ("dedup", "重複整理"), ("learning", "学習"), ("ranking", "ランキング"),
+    ("personal", PERSONAL_RANKING_LABEL), ("library", "ライブラリ"),
+    ("bookmarks", "マイブックマーク"), ("recommend", "おすすめ"),
+)
+# 元 gui.py:87-118 のアイコン表（DOWNLOAD/QUEUE/REPORT_PROBLEM/CONTENT_COPY/EXPLORE/LEADERBOARD/
+# PHOTO_LIBRARY/RECOMMEND）。元に無い 3 タブは近い意味の Material アイコン。
+# 「直近のバックアップ」(history) は元どおりタブにせず、ヘッダー右端の history ボタンから開く。
+TAB_ICONS = {
+    "download": "download", "queue": "queue", "failed": "report_problem", "dedup": "content_copy",
+    "learning": "explore", "ranking": "leaderboard", "personal": "military_tech",
+    "library": "photo_library", "bookmarks": "bookmarks", "recommend": "recommend",
+}
+NAVIGATION_DESCRIPTIONS = {
+    'queue': '受付済みの取得と進捗を確認',
+    'failed': '失敗した取得と再試行を確認',
+    'learning': '作品を判定して好みを学習',
+}
+AVAILABLE_TABS = {key for key, _ in NAVIGATION} | {"history", "scheduler", "metadata"}
+
+
+def cookie_banner_second_line(status):
+    """受信が実際に動いているときだけ、元の『自動的に連携されます』を言う。"""
+    if status == 'running':
+        return 'ブラウザでPixivを開くだけで自動的に連携されます。'
+    reason = {'in_use': '他のアプリがポートを使用中です。',
+              'setting_off': '拡張機能の受信が設定で停止中です。'}.get(status, '拡張機能の受信が動いていません。')
+    return reason + '自動連携は使えません。設定からcookies.txtを選んでください。'
+
+
+class DemoShell:
+    def __init__(self, services: ApplicationServices, *, track_client=True) -> None:
+        self.services = services
+        self.multiple_media = sum(owner is not None for owner in (
+            services.managed_downloads, services.novel_jobs, services.ugoira)) > 1
+        self.client = ui.context.client
+        self.active_tab = "ranking"
+        self.backup_view = None
+        self.learning = None
+        self.library = None
+        self.bookmarks_host = None
+        self.failed_records = None
+        self.duplicate_view = None
+        self.recommend_view = None
+        self.personal_view = None
+        self.preferences_view = None
+        self.profile_view = None
+        self.get_recovery_view = None
+        self.request_status_view = None
+        self.following_view = None
+        self.job_views = {}
+        store = getattr(services, "preferences", None)
+        try:
+            self.card_size = store.snapshot().values["grid_card_size_mode"] if store is not None else "large"
+        except Exception:
+            self.card_size = "large"
+        self.closed = False
+        self._syncing_borrow=False
+        self.borrow_switch=None
+        self._borrow_timer=None
+        self.borrow_dialog=None
+        self.buttons: dict[str, ui.button] = {}
+        self.auth_label = None
+        self.cookie_banner = None
+        self._auth_unsubscribe = None
+        self._followup_unsubscribe = None
+        self.account_switch_dialog = None
+        self._banner_dismissed = False
+        owner = getattr(services, 'ugoira', None)
+        self._ugoira_notified = {(job.job_id, job.attempt) for job in owner.jobs.snapshot()
+                                  if job.state in ('done', 'stopped', 'error')} if owner is not None else set()
+        self._ugoira_timer = ui.timer(2, self._notify_ugoira_fallback) if owner is not None else None
+        self.view_history_button = None
+        self.view_history = None
+        self._view_delete_handlers = None
+        if track_client:
+            self.client.on_delete(self.close)
+        else:
+            self._view_delete_handlers = set()
+            self.client.pixivvault_view_delete_handlers = self._view_delete_handlers
+        ui.add_css(CSS)
+        ui.colors(primary=TOKENS["accent"])
+        self.dark_mode = ui.dark_mode(True)
+        install_focus_recovery(self.client)
+        ui.add_head_html(f"<script>{_NAV_SCRIPT}</script>")
+        ui.add_body_html(f'<script type="module">{_SNAPSHOT_SCRIPT}</script>')
+        with ui.column().classes("pv-shell") as self.root:
+            # 元 gui.py:6126 db_status_banner: ヘッダーより上、最上段に常時表示。
+            self._build_db_banner()
+            with ui.element("div").classes("pv-shell-chrome"):
+                with ui.element("div").classes("pv-header"):
+                    with ui.column().classes("pv-header-main"):
+                        ui.label("PixivVault").classes("pv-title").props("role=heading aria-level=1 data-pv-focus-heading")
+                        # 元 gui.py login_status_text: ロゴの直下に常時表示。
+                        if getattr(services, 'native_profile', None) is not None:
+                            self.auth_label = ui.label(AUTH_CHECKING_TEXT).classes('pv-auth').props(
+                                'role=status aria-live=polite data-testid=auth-status data-tone=primary')
+                        # 元 gui.py app_connection_row の「アプリ: 接続中…」は iOS 連携の接続状態。iOS 連携は作らないため表示ごと除外（2026-11-20 本人指示）。「API切り替え」は残す。
+                        with ui.row().classes('pv-conn-row items-center'):
+                            from .request_status_view import RequestStatusView
+                            from .shared_get_recovery_view import SharedGetRecoveryView, shared_get_scope
+                            if getattr(services,'external_vault',None) is not None:
+                                gate=getattr(services,'premium_authorization',None)
+                                if gate is not None:
+                                    from .premium_gate_view import PremiumGateDialog,DEFAULT_UID_PATH
+                                    self.borrow_dialog=PremiumGateDialog(gate,on_change=self.sync_borrow,
+                                        default_uid_path=getattr(services,'default_uid_path',DEFAULT_UID_PATH))
+                                    # Original gui.py:859: an opened vault takes the fixed UID file at start.
+                                    self._reflect_uid_once(self.borrow_dialog)
+                                self.borrow_switch=ui.switch('API切り替え',on_change=self.borrow_changed).props(
+                                    'dense data-testid=premium-borrow-toggle')
+                                # .props の文字列は全角括弧を含む値を捨てる（Props.parse）。完全な値を直接代入する。
+                                self.borrow_switch.props['aria-label'] = '借用プレミアム（API切り替え）'
+                                with self.borrow_switch:ui.tooltip('借用プレミアム')
+                                self._borrow_timer=ui.timer(1,self.sync_borrow)
+                                self.sync_borrow()
+                            else:
+                                self.borrow_switch=ui.switch('API切り替え',value=False).props(
+                                    'dense data-testid=premium-borrow-toggle')
+                                self.borrow_switch.props['aria-label'] = '借用プレミアム（API切り替え）'
+                                self.borrow_switch.disable()
+                                with self.borrow_switch:ui.tooltip('借用プレミアムの保管庫を利用できません。')
+                            shared = shared_get_scope(services)
+                            if shared is not None:
+                                profile = getattr(services, 'native_profile', None)
+                                self.get_recovery_view = SharedGetRecoveryView(
+                                    shared, getattr(profile, 'recovered_401', None),
+                                    can_check_auth=getattr(profile, 'can_check_auth_recovery', False),
+                                    request_policy=getattr(services, '_request_retry', None))
+                        policy=getattr(self.services,'_request_retry',None)
+                        if policy is not None:
+                            self.request_status_view = RequestStatusView(
+                                policy, compact=True, shared_recovery_available=self.get_recovery_view is not None)
+                            self.request_status_view.root.classes('pv-header-request-status')
+                    # 元 gui.py:6125-6136 の右カラム: IconButton 6 個（バックアップ・閲覧履歴・保存フォルダー・テーマ・Pixiv・設定）。
+                    with ui.element("div").classes("pv-header-actions"):
+                        history = ui.button(icon='history', color=None, on_click=lambda _: self.show('history')).classes(
+                            'pv-hbtn').props('flat round data-testid=tab-history aria-label=直近のバックアップ')
+                        history_available = self._tab_available('history')
+                        control_tooltip(
+                            history, '直近のバックアップ' if history_available else 'この起動設定では利用できません')
+                        history.props['aria-label'] = '直近のバックアップ'
+                        history.set_enabled(history_available)
+                        self.buttons['history'] = history
+                        self.view_history_button = ui.button(icon='visibility', color=None,
+                                                             on_click=self.open_view_history).classes('pv-hbtn').props(
+                            'flat round data-testid=view-history-open aria-label=閲覧履歴')
+                        with self.view_history_button:
+                            self.view_history_badge = ui.badge('').props('floating color=primary')
+                            self.view_history_badge.set_visibility(False)
+                        self.view_history_tooltip = control_tooltip(self.view_history_button, '閲覧履歴')
+                        from .saved_folder_button import SavedFolderButton
+                        self.saved_folder_button = SavedFolderButton(services)
+                        self.saved_folder_button.button.classes('pv-hbtn').props('round')
+                        self.theme_button = ui.button(icon='light_mode', color=None, on_click=self.toggle_theme).classes(
+                            'pv-hbtn').props('flat round data-testid=theme-toggle aria-label=ライトモードへ切り替え')
+                        self.theme_tooltip = control_tooltip(self.theme_button, 'ライトモードへ切り替え')
+                        self.pixiv_home = ui.link('', 'https://www.pixiv.net/', new_tab=True).classes('pv-hbtn').props(
+                            'data-testid=pixiv-home-link aria-label=ブラウザでPixivを開く')
+                        self.pixiv_home.on('click', self._log_pixiv_open)
+                        with self.pixiv_home:
+                            ui.icon('public')
+                        control_tooltip(self.pixiv_home, 'ブラウザで Pixiv を開く (ログイン状態確認・自動連携)')
+                        self.pixiv_home.props['aria-label'] = 'ブラウザでPixivを開く'
+                        # NiceGUI's .props parser treats whitespace as a separator:
+                        # ``rel=noopener noreferrer`` serializes only ``noopener``.
+                        # Assign the complete HTML rel value as one property instead.
+                        self.pixiv_home.props['rel'] = 'noopener noreferrer'
+                        settings = ui.button(icon='settings', color=None, on_click=self.open_preferences).classes(
+                            'pv-hbtn').props('flat round data-testid=preferences-open aria-label=設定')
+                        control_tooltip(settings, '設定')
+                        settings.set_enabled(getattr(services, 'preferences', None) is not None
+                                             or getattr(services, 'native_profile', None) is not None)
+                        automation = ui.button(icon='autorenew', color=None,
+                                               on_click=lambda: self.automation.open()).classes(
+                            'pv-hbtn pv-hit28').props(
+                            'flat round data-testid=automation-open aria-haspopup=dialog aria-label=自動処理')
+                        self.automation = AutomationDialog(self, automation, settings)
+                        self.automation.build_status()
+                if self.auth_label is not None:
+                    self._build_cookie_banner()
+                with ui.element('div').classes('pv-nav-region').props('data-pv-navigation'):
+                    with ui.element('button').classes('pv-nav-toggle pv-hit28 pv-focus-ring').props(
+                            'type=button aria-expanded=false data-testid=nav-toggle') as self.nav_toggle:
+                        self.nav_current = ui.label('')
+                        ui.label('画面一覧を開く').props('data-nav-action')
+                        ui.icon('expand_more')
+                    with ui.element("nav").classes("pv-nav").props("aria-label=メインナビゲーション") as nav:
+                        self.nav_toggle.props['aria-controls'] = nav.html_id
+                        for key, label in NAVIGATION:
+                            available = self._tab_available(key)
+                            button = ui.button(label, icon=TAB_ICONS[key], color=None,
+                                               on_click=lambda _, tab=key: self._select_navigation(tab))
+                            button.classes("pv-tab pv-hit28").props(f"flat no-caps data-testid=tab-{key}")
+                            button.set_enabled(available)
+                            if not available:
+                                button.tooltip("この起動設定では利用できません")
+                            elif key in NAVIGATION_DESCRIPTIONS:
+                                description = NAVIGATION_DESCRIPTIONS[key]
+                                button.props['aria-description'] = description
+                                button.tooltip(description)
+                            self.buttons[key] = button
+            with ViewHost().classes("pv-content w-full") as self.content:
+                if services.ranking_source is not None:
+                    from .ranking_view import RankingView
+                    self.gallery = RankingView(services, card_size=self.card_size, on_size_change=self.change_card_size)
+                else:
+                    self.gallery = GalleryView(services, card_size=self.card_size, on_size_change=self.change_card_size)
+            # 閲覧履歴（元 gui.py の閲覧履歴ボタン）は学習タブを開かずに、起動時から件数を出してダイアログを開く。
+            self._build_view_history()
+        self._attach_auth_status()
+        self._visual_timer = (ui.timer(1.0, self._sync_visual_preference)
+                              if getattr(services, 'visual_preference_available', False) else None)
+        # 起動直後のタブは元 TAB_INITIAL（ダウンロード）。--tab で変えられる。
+        # ランキングは開いたときに初回取得する（元 on_tab_open）ので、先に有効化しない。
+        initial = getattr(services, 'startup_tab', None) or shell_tab_key(TAB_INITIAL)
+        if initial in PROCESSES or not self._tab_available(initial):
+            initial = shell_tab_key(TAB_INITIAL)
+        if initial != 'ranking':
+            self._update_tabs()
+            self.show(initial)
+        else:
+            self.gallery.set_viewer_active(True)
+            self._update_tabs()
+        explicit = getattr(services, 'startup_automation', None)
+        if explicit in PROCESSES:
+            self.automation.open(explicit)
+        if getattr(services, 'preferences', None) is not None:
+            ui.timer(0, self.automation.show_hint, once=True)
+
+    def _build_db_banner(self):
+        production, text = db_status(self.services)
+        isolated = test_owner_runtime.owner_root() is not None
+        if not production and getattr(self.services, 'pixiv_download_root', None) is None:
+            tone = 'pv-db-isolated' if isolated else 'pv-db-passive'
+            self.db_banner = ui.label(text).classes(f'pv-db-banner {tone}').props(
+                'role=status data-testid=db-status-banner')
+            return
+        tone = 'pv-db-isolated' if isolated else 'pv-db-production'
+        icon = 'science' if isolated else 'info'
+        with ui.element('div').classes(f'pv-db-banner {tone}').props(
+                'data-testid=db-status-banner') as self.db_banner:
+            label, full_path = text.split(': ', 1)
+            path = PureWindowsPath(full_path)
+            compact = str(path) if len(str(path)) <= 48 else f'{path.anchor}…\\{path.name}'
+            with ui.element('div').classes('pv-db-compact'):
+                with ui.element('div').classes('min-w-0 flex items-center gap-1'):
+                    ui.icon(icon).classes('shrink-0').props('aria-hidden=true')
+                    compact_label = ui.label(f'{label}：{compact}').classes('truncate').props('role=status')
+                    compact_label.props['title'] = text
+                entry = ui.button('詳細', color=None).classes('pv-hit28 pv-focus-ring').props(
+                    'flat dense no-caps aria-haspopup=dialog data-testid=db-warning-details')
+                with managed_dialog(return_focus=entry).props('data-testid=db-warning-dialog') as dialog, dialog_card():
+                    heading = '隔離試験の保存先' if isolated else '本番DBの使用と保存先'
+                    title = ui.label(heading).classes('pv-dialog-title').props(
+                        'role=heading aria-level=2 data-autofocus tabindex=-1')
+                    dialog.props['aria-labelledby'] = title.html_id
+                    with ui.row().classes('w-full items-start no-wrap gap-2'):
+                        ui.icon(icon).classes('shrink-0').props('aria-hidden=true')
+                        ui.label(text).classes('min-w-0 break-all')
+                    with dialog_actions():
+                        secondary_button('閉じる', dialog.close, testid='db-warning-close')
+                entry.on_click(dialog.open)
+
+    def _select_navigation(self, tab):
+        self.show(tab)
+        if self.client.has_socket_connection:
+            self.client.run_javascript(f"""requestAnimationFrame(() => requestAnimationFrame(() =>
+                window.pvNavigation?.focusPage(document.getElementById('{self.content.html_id}'),
+                    document.getElementById('{self.buttons[tab].html_id}'))))""")
+
+    async def _sync_visual_preference(self):
+        if not self.closed:
+            await asyncio.to_thread(self.services.sync_visual_preference, account_only=True)
+
+    def _log_pixiv_open(self, *_):
+        if not self.closed:
+            self.services.shared_log.append(
+                'ブラウザで Pixiv を開きました。PV拡張機能をお使いの場合、ページを開くと自動で Cookie が連携・更新されます。', level='info')
+
+    def _build_cookie_banner(self):
+        # Original gui.py cookie_banner: 青枠の情報帯。ヘッダーとタブバーの間。
+        with ui.row().classes('pv-cookie-banner items-center no-wrap').props(
+                'role=status data-testid=cookie-banner') as self.cookie_banner:
+            ui.icon('info_outline').classes('pv-banner-icon').style('color:var(--pv-auth-blue)')
+            with ui.column().classes('gap-0').style('flex:1 1 0;min-width:0'):
+                ui.label('【Cookie未連携】').classes('pv-banner-title')
+                ui.label('PV拡張機能をご利用中の場合、cookies.txtの手動DLは不要です。\n'
+                         + cookie_banner_second_line(getattr(self.services, 'extension_bridge_status', 'disabled'))
+                         ).classes('pv-banner-body')
+            link = ui.link('', 'https://www.pixiv.net/', new_tab=True).classes('pv-pill').props(
+                'data-testid=cookie-banner-open aria-label=ブラウザでPixivを開く')
+            with link:
+                ui.icon('open_in_browser').style('font-size:18px')
+                ui.label('Pixivを開く')
+            link.props['rel'] = 'noopener noreferrer'
+            close = ui.button(icon='close', color=None).classes('pv-hbtn pv-hit28').props(
+                'flat round dense aria-label=閉じる data-testid=cookie-banner-close')
+            close.on('click', self.close_cookie_banner, js_handler=dismiss_focus_js(self.cookie_banner))
+        self.cookie_banner.set_visibility(False)
+
+    def close_cookie_banner(self):
+        self._banner_dismissed = True
+        if self.cookie_banner is not None:
+            self.cookie_banner.set_visibility(False)
+
+    def _render_auth_status(self, status, notice=None):
+        if self.closed or self.auth_label is None:
+            return
+        self.auth_label.set_text(status.text)
+        # 色は CSS 変数（テーマ別。ライトでも 4.5:1 を保つ）から引く。
+        tone = {AUTH_RED: 'red', AUTH_GREEN: 'green', AUTH_YELLOW: 'yellow',
+                AUTH_BLUE: 'blue'}.get(status.color, 'primary')
+        self.auth_label.props(f'data-tone={tone}')
+        if not status.banner:
+            self._banner_dismissed = False
+        self.cookie_banner.set_visibility(status.banner and not self._banner_dismissed)
+        if notice:
+            with self.client:
+                notify_action(notice, type='positive')
+
+    async def _reconcile_shared_get_recovery(self, scope):
+        if self.closed:
+            return
+        profile = getattr(self.services, 'native_profile', None)
+        if profile is not None:
+            await profile.reconcile_shared_get_recovery(scope)
+        if self.request_status_view is not None and not self.closed:
+            view = self.request_status_view
+            await asyncio.to_thread(view.policy.confirm_gate_notices, recovered_shared_get=scope.gate)
+            view.refresh()
+
+    def _attach_auth_status(self):
+        if self.get_recovery_view is not None:
+            self.get_recovery_view.on_recovered = self._reconcile_shared_get_recovery
+        profile = getattr(self.services, 'native_profile', None)
+        if self.auth_label is None or profile is None:
+            return
+        holder = profile.auth_status
+        self._auth_unsubscribe = holder.subscribe(self._render_auth_status)
+        self._render_auth_status(holder.status)
+        self._auth_gate_timer = ui.timer(2, profile.reconcile_busy_auth_status)
+        self._attach_followup(profile)
+        # Once per process, only for a STOP-fenced profile; a no-op otherwise.
+        profile.start_startup_auth_check()
+
+    def _attach_followup(self, profile):
+        followup = getattr(profile, 'followup', None)
+        if followup is None:
+            return
+        self._followup = followup
+        self._followup_unsubscribe = followup.subscribe(self._on_followup)
+        if followup.pending is not None:
+            self._show_account_switch(followup.pending)
+
+    def _on_followup(self, kind, payload):
+        if self.closed:
+            return
+        with self.client:
+            if kind == 'notice':
+                notify_action(payload['text'], type=payload.get('type', 'info'))
+            elif kind == 'account_switch':
+                self._show_account_switch(self._followup.pending)
+            elif kind == 'account_switch_closed':
+                self._close_account_switch()
+
+    def _show_account_switch(self, request):
+        # Original gui.py confirm_dlg: the irreversible deletion needs an explicit yes.
+        self._close_account_switch()
+        if request is None:
+            return
+        with managed_dialog().props('persistent data-testid=account-switch-dialog') as dialog, dialog_card():
+            title = ui.label('別アカウントのCookieを検出しました').classes('pv-dialog-title').props(
+                'role=heading aria-level=2')
+            dialog.props['aria-labelledby'] = title.html_id
+            ui.label(
+                f'現在保存されているフォロー中データ（お気に入り・ダウンロード状況などを含む）を'
+                f'すべて削除し、アカウント（ID: {request.new_account}）の情報で再取得します。'
+                'この操作は元に戻せません。よろしいですか？'
+            ).classes('pv-subtitle')
+            with dialog_actions():
+                ui.button('キャンセル', on_click=self._followup.cancel_account_switch).props(
+                    'flat no-caps data-testid=account-switch-cancel')
+                ui.button('削除して再取得する', on_click=self._followup.confirm_account_switch).props(
+                    'color=negative no-caps data-testid=account-switch-confirm')
+        dialog.on('hide', dialog.delete)
+        self.account_switch_dialog = dialog
+        dialog.open()
+
+    def _close_account_switch(self):
+        dialog, self.account_switch_dialog = self.account_switch_dialog, None
+        if dialog is not None and not dialog.is_deleted:
+            if dialog.value:
+                dialog.close()
+            else:
+                dialog.delete()
+
+    def open_preferences(self, *, focus_key=None):
+        if self.closed:
+            return
+        profile = getattr(self.services, 'native_profile', None)
+        if profile is not None and self.profile_view is None:
+            self.profile_view = profile.create_view()
+        if getattr(self.services, 'preferences', None) is None:
+            if self.profile_view is not None:
+                self.profile_view.open()
+            return
+        if self.preferences_view is None:
+            from .preferences_view import PreferencesView
+            from .following_sync_view import FollowingSyncView
+            self.following_view = FollowingSyncView(self.services)
+            self.preferences_view = PreferencesView(self.services.preferences,
+                enabled_keys=self.services.preference_consumers(),
+                on_change=self.apply_preferences,
+                clear_cache=self.services.clear_shared_image_cache if self.services.shared_image_cache else None,
+                desktop=self.services.desktop,
+                pick_external_viewer=getattr(profile, 'pick_external_viewer', None),
+                export_legacy=(self.services.export_legacy_metadata
+                               if self.services.legacy_metadata_export_available() else None),
+                export_metadata=(self.services.export_legacy_metadata_only
+                                 if self.services.legacy_metadata_export_available() else None),
+                create_backup=(self.services.create_lightweight_backup
+                               if getattr(self.services, 'lightweight_backup_available', lambda: False)() else None),
+                pick_backup_folder=(profile.pick_folder if profile is not None else None),
+                extension_status=lambda:getattr(self.services,"extension_bridge_status","disabled"),
+                extension_snapshot=lambda: self.services.extension_bridge.response_snapshot() if self.services.extension_bridge is not None else ({}, {}),
+                native_profile=self.profile_view, following_sync=self.following_view,
+                tagger=getattr(self.services, 'local_tagger', None),
+                on_tagger_change=self._tagger_settings_changed,
+                pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'),
+                similarity_status=(self.services.similarity_analysis_status if self.services.similarity_analysis_enabled else None),
+                resume_similarity=(self.services.rescan_similarity_analysis if self.services.similarity_analysis_enabled else None),
+                visual_service=(self.services if getattr(self.services, 'visual_preference_available', False) else None),
+                build_automation=self._build_automation_settings,
+                build_learning_reset=(self._build_learning_reset if
+                    getattr(self.services, 'discovery', None) is not None or
+                    getattr(self.services, 'learning', None) is not None else None))
+        self.preferences_view.open(focus_key=focus_key)
+
+    def refresh_open_settings(self, page):
+        preferences = self.preferences_view
+        profile = self.profile_view
+        if (preferences is None or not preferences.opened or preferences._finishing
+                or profile is None):
+            return False
+        preference_draft = preferences.capture_draft()
+        profile_draft = profile.capture_draft()
+        dark = self.dark_mode.value
+        self.close()
+        page.clear()
+        with page:
+            build_demo_page(track_client=False)
+            shell = self.client.pixivvault_shell
+            if shell.dark_mode.value != dark:
+                shell.toggle_theme()
+            shell.open_preferences()
+        shell.preferences_view.restore_draft(preference_draft)
+        shell.profile_view.restore_draft(profile_draft)
+        return True
+
+    def _build_learning_reset(self, is_open):
+        from .learning_reset import LearningResetView
+
+        learning = self._ensure_learning_view(mount=False)
+        return LearningResetView(learning, learning.storage, is_open=is_open)
+
+    def _build_automation_settings(self):
+        self.automation.refresh_summary()
+        for key, label in PROCESSES.items():
+            with ui.row().classes('w-full items-center gap-1'):
+                self.automation.preference_labels[key] = ui.label(self.automation.current[key].line(key))
+                async def open_details(_, key=key):
+                    await self._open_automation_from_settings(key)
+
+                button = ui.button(f'{label}の詳細を開く…', color=None, on_click=open_details)
+                button.classes('pv-hit28').props(f'flat no-caps data-testid=preferences-automation-{key}')
+                available = self._tab_available(key)
+                button.set_enabled(available)
+                if not available:
+                    reason = ui.label('この起動では利用不可').classes('pv-field-hint').props(
+                        f'data-testid=preferences-automation-{key}-unavailable')
+                    button.props['aria-describedby'] = reason.html_id
+
+    @property
+    def scheduler_view(self):
+        return self.automation.views.get('scheduler')
+
+    @property
+    def metadata_view(self):
+        return self.automation.views.get('metadata')
+
+    async def _open_automation_from_settings(self, key):
+        await self.preferences_view.finish_editing()
+        if not self.preferences_view.opened:
+            shell = self.client.pixivvault_shell
+            if not shell.closed:
+                shell.automation.open(key, from_settings=True)
+
+    def _build_view_history(self):
+        storage = getattr(self.services, 'discovery', None) or getattr(self.services, 'learning', None)
+        if storage is None:
+            return
+        from .view_history_view import HeaderHistoryHost, ViewHistoryView
+        self.view_history = ViewHistoryView(HeaderHistoryHost(self, storage), storage)
+        self.view_history.on_count = self.set_view_history_count
+
+    async def open_view_history(self):
+        # 表示中のタブを保ったまま、共通ヘッダーの履歴を開く。
+        if self.closed:
+            return
+        view = self.view_history
+        if view is None or view.storage is None:
+            notify_action('この起動設定では閲覧履歴の保存先が未接続のため利用できません。', type='warning')
+            return
+        await view.open()
+
+    def set_view_history_count(self, count):
+        if self.closed or self.view_history_button is None:
+            return
+        self.view_history_badge.set_text(str(count))
+        self.view_history_badge.set_visibility(count > 0)
+        self.view_history_tooltip.set_text(f'閲覧履歴 · {count}件')
+        history = self.view_history.storage
+        revision = getattr(history, 'view_history_revision', None)
+        if revision != getattr(self, '_view_history_revision', None):
+            self._view_history_revision = revision
+            if self.library is not None:
+                self.library.refresh_view_history()
+
+    def sync_borrow(self):
+        if self.closed or self.borrow_switch is None:return
+        if getattr(self.services,'external_vault',None) is None:return
+        gate=getattr(self.services,'premium_authorization',None)
+        status=gate.status() if gate is not None else self.services.external_vault.status()
+        self._syncing_borrow=True
+        try:self.borrow_switch.set_value(bool(status.get('enabled') if gate is not None else status.get('open')))
+        finally:self._syncing_borrow=False
+        if self.borrow_dialog is not None and status.get('error') == 'premium-recovery-failed':
+            from ..premium_read import BORROW_STATE_ERROR
+            self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
+        if self.personal_view is not None and self.personal_view.active:
+            self.personal_view.availability(gate_status=status if gate is not None else None,
+                                            update_notice=False)
+        library = self.library
+        if library is not None:
+            library = getattr(library, 'views', {}).get('illustration', library)
+            update = getattr(library, 'refresh_search_scope', None)
+            if callable(update):
+                update()
+    async def borrow_changed(self,event):
+        if self._syncing_borrow or self.closed:return
+        vault=self.services.external_vault
+        gate=getattr(self.services,'premium_authorization',None)
+        if gate is not None:
+            if bool(event.value)==gate.status()['enabled']:return
+            if event.value:
+                self.sync_borrow()
+                await self.borrow_dialog.request_enable()
+            else:
+                await self.borrow_dialog.request_disable()
+            self.sync_borrow();return
+        if bool(event.value)==bool(vault.status().get('open')):return
+        if event.value:
+            # ON always goes through the password/setup flow. No credentials
+            # are copied into the browser and the switch itself sends no HTTP.
+            with self.root: notify_action('\u501f\u7528\u30d7\u30ec\u30df\u30a2\u30e0\u306e\u8a8d\u8a3c\u3092\u5229\u7528\u3067\u304d\u307e\u305b\u3093\u3002',type='warning', important=True)
+        else:
+            import asyncio
+            try:await asyncio.to_thread(vault.lock_explicitly)
+            except Exception:notify_action('次回も OFF にする設定を保存できませんでした。',type='warning', important=True)
+        self.sync_borrow()
+    def open_premium_search(self,word):
+        self.show('personal')
+        if self.personal_view is not None and word.strip():
+            self.personal_view.open_with_tag(word.strip())
+    def apply_preferences(self,snapshot=None):
+        self.services.apply_preferences(snapshot)
+        from .pixiv_action_buttons import refresh_client_pixiv_actions
+        refresh_client_pixiv_actions(self.services)
+        if self.learning is not None:
+            self.learning.refresh_prefetch()
+            self.learning.watch_local_seeds()
+            self.learning._update_buttons()
+        refresh = getattr(self.job_views.get('download'), 'refresh_bookmark_layout', None)
+        if callable(refresh):refresh()
+
+    def _tagger_settings_changed(self):
+        if self.learning is not None:
+            self.learning.refresh_tagger_order()
+        for view in (self.gallery, self.personal_view):
+            changed=getattr(view, 'local_tags_changed', None)
+            if callable(changed):changed()
+
+    def _reflect_uid_once(self, dialog) -> None:
+        # プロセス起動時に1回だけ（シェルは画面を開くたびに作られる）。
+        if getattr(self.services, 'uid_file_reflected', False):
+            return
+        self.services.uid_file_reflected = True
+        dialog.reflect_uid_file_at_startup()
+
+    def _tab_available(self, tab: str) -> bool:
+        services = self.services
+        return (tab in AVAILABLE_TABS and
+                (tab != 'history' or getattr(services, 'save_exports', None) is not None
+                 or getattr(services, 'legacy_backup_history_available', False)) and
+                (tab != 'bookmarks' or services.managed_downloads is not None
+                 or (services.novel_jobs is None and services.ugoira is None)) and
+                (tab != 'metadata' or services.managed_downloads is not None) and
+                (tab != 'dedup' or services.duplicate_inspection is not None) and
+                (tab != 'recommend' or services.recommendations is not None) and
+                (tab != 'personal' or getattr(services, 'external_vault', None) is not None))
+
+    def _update_tabs(self) -> None:
+        self.nav_current.set_text(dict(NAVIGATION).get(self.active_tab, "直近のバックアップ"))
+        for key, button in self.buttons.items():
+            if key == self.active_tab:
+                button.classes(add="pv-tab-active")
+                button.props["aria-current"] = "page"
+            else:
+                button.classes(remove="pv-tab-active")
+                button.props.pop("aria-current", None)
+
+    def _legacy_failed_refreshed(self, legacy):
+        if self.closed or legacy is not self.failed_records:
+            return
+        legacy.root.set_visibility(self.active_tab == 'failed')
+        managed = self.job_views.get('failed')
+        if managed is not None:
+            managed.refresh()
+
+    def show(self, tab: str) -> None:
+        if self.closed or tab == self.active_tab or not self._tab_available(tab):
+            return
+        if tab in PROCESSES:
+            self.automation.open(tab)
+            return
+        previous = self.active_tab
+        if self.view_history is not None:
+            self.view_history.forget_resume()
+            self.view_history.viewer.close_viewer(restore_focus=False)  # 履歴から開いた作品は別タブへ持ち越さない
+        if previous == 'ranking':
+            self.gallery.set_viewer_active(False)
+        if previous == 'library' and self.library is not None:
+            self.library.set_active(False)
+        if previous == 'bookmarks' and self.bookmarks_host is not None:
+            self.bookmarks_host.set_active(False)
+        if previous == 'failed' and self.failed_records is not None:
+            self.failed_records.set_active(False)
+        if previous in self.job_views:
+            self.job_views[previous].set_active(False)
+        if tab == 'history' and self.backup_view is None:
+            from .viewer_backup_view import ViewerBackupView
+            with self.content:
+                self.backup_view=ViewerBackupView(self.services,card_size=self.card_size,on_size_change=self.change_card_size,
+                                                  on_open_preferences=self.open_preferences)
+        if tab == "learning":
+            self._ensure_learning_view()
+        if tab == "library" and self.library is None:
+            from .library_view import LibraryView
+            with self.content:
+                if self.multiple_media:
+                    from .media_views import MediaLibraryView
+                    self.library = MediaLibraryView(self.services, card_size=self.card_size,
+                                                   on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
+                                                   on_open_preferences=self.open_preferences)
+                elif self.services.ugoira is not None:
+                    from .ugoira_view import UgoiraLibraryView
+                    self.library = UgoiraLibraryView(self.services)
+                elif self.services.novel_jobs is not None:
+                    from .novel_save_view import NovelLibraryView
+                    self.library = NovelLibraryView(self.services)
+                else:
+                    self.library = LibraryView(self.services, card_size=self.card_size,
+                                           on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
+                                           on_open_preferences=self.open_preferences)
+        if tab == 'bookmarks' and self.bookmarks_host is None:
+            from .library_view import LibraryView
+            with self.content:
+                self.bookmarks_host = LibraryView(
+                    self.services, card_size=self.card_size, on_size_change=self.change_card_size,
+                    navigation_view='bookmarks', opening_bookmarks=True)
+        if tab == 'recommend' and self.recommend_view is None:
+            from .recommend_view import RecommendView
+            with self.content:
+                self.recommend_view = RecommendView(self.services, card_size=self.card_size, on_size_change=self.change_card_size, on_open=self.open_recommended,
+                    on_navigate_to_learning=lambda: self.show('learning'),
+                    on_search_tag=self.open_premium_search,
+                    on_enqueue=self.services.save_explicit_work if self.services.managed_downloads else None)
+        if tab == 'personal' and self.personal_view is None:
+            from .personal_ranking_view import PersonalRankingView
+            with self.content:
+                self.personal_view = PersonalRankingView(self.services, card_size=self.card_size,
+                                                        on_size_change=self.change_card_size, initially_active=True)
+        elif self.personal_view is not None:
+            self.personal_view.root.set_visibility(tab == 'personal')
+            self.personal_view.set_active(tab == 'personal')
+        if tab == 'dedup' and self.duplicate_view is None:
+            from .duplicate_view import DuplicateView
+            with self.content:
+                self.duplicate_view = DuplicateView(self.services.duplicate_inspection,
+                    event_services=self.services,
+                    open_trash=(getattr(self.services,'open_duplicate_quarantine',None)
+                        if getattr(self.services,'desktop',None) is not None else None))
+        if tab == "failed" and self.failed_records is None and self.services.failed_records_available:
+            from .failed_records_view import FailedRecordsView
+            with self.content:
+                self.failed_records = FailedRecordsView(self.services, on_refreshed=self._legacy_failed_refreshed)
+        if (tab in {"download", "queue"} or
+                (tab == "failed" and self.services.jobs is not None)) and tab not in self.job_views:
+            from .job_views import DownloadView, QueueView
+            has_settings = (getattr(self.services, "preferences", None) is not None
+                            or getattr(self.services, "native_profile", None) is not None)
+            open_settings = self.open_preferences if has_settings else None
+            with self.content:
+                if tab == "download" and self.services.managed_downloads is not None:
+                    # 元の統合ダウンロード画面。作品単位の確認・小説・うごイラは「詳細」の中の従来画面に残す。
+                    from .unified_download_view import UnifiedDownloadView
+                    if self.multiple_media:
+                        from .media_views import MediaDownloadView
+                        legacy = lambda: MediaDownloadView(
+                            self.services, navigate=self.show, on_open_preferences=open_settings)
+                    else:
+                        legacy = None
+                    self.job_views[tab] = UnifiedDownloadView(self.services, navigate=self.show,
+                                                              legacy_factory=legacy,
+                                                              on_open_preferences=open_settings)
+                elif tab == "download" and self.multiple_media:
+                    from .media_views import MediaDownloadView
+                    self.job_views[tab] = MediaDownloadView(
+                        self.services, navigate=self.show, on_open_preferences=open_settings)
+                elif tab == "download" and self.services.ugoira is not None:
+                    from .ugoira_view import UgoiraDownloadView
+                    self.job_views[tab] = UgoiraDownloadView(self.services, navigate=self.show)
+                elif tab == "download" and self.services.novel_jobs is not None:
+                    from .novel_save_view import NovelDownloadView
+                    self.job_views[tab] = NovelDownloadView(self.services, navigate=self.show)
+                elif tab == "download":
+                    self.job_views[tab] = DownloadView(self.services, on_open_preferences=open_settings)
+                else:
+                    alongside_legacy = tab == "failed" and self.failed_records is not None
+                    self.job_views[tab] = QueueView(
+                        self.services, failed_only=tab == "failed", alongside_legacy=alongside_legacy,
+                        on_failed_count=self.failed_records.set_managed_failure_count if alongside_legacy else None,
+                    )
+        if self.backup_view is not None:
+            self.backup_view.root.set_visibility(tab=='history')
+            self.backup_view.set_active(tab=='history')
+        self.active_tab = tab
+        self.gallery.root.set_visibility(tab == "ranking")
+        if tab == "ranking":
+            self.gallery.set_viewer_active(True)
+        if self.library is not None:
+            self.library.root.set_visibility(tab == "library")
+            if tab == "library":
+                self.library.set_active(True)
+        if self.bookmarks_host is not None:
+            self.bookmarks_host.root.set_visibility(tab == "bookmarks")
+            if tab == "bookmarks":
+                self.bookmarks_host.set_active(True)
+        if self.learning is not None:
+            self.learning.root.set_visibility(tab == "learning")
+            self.learning.set_active(tab == "learning")
+        if self.failed_records is not None:
+            legacy = self.failed_records
+            self.failed_records.root.set_visibility(tab == "failed")
+            if tab == "failed":
+                self.failed_records.set_active(True)
+        if self.duplicate_view is not None:
+            self.duplicate_view.root.set_visibility(tab == 'dedup')
+            self.duplicate_view.set_active(tab == 'dedup')
+        if self.recommend_view is not None:
+            self.recommend_view.root.set_visibility(tab == 'recommend')
+            self.recommend_view.set_active(tab == 'recommend')
+        for key, view in self.job_views.items():
+            view.root.set_visibility(tab == key)
+            if tab == key:
+                view.set_active(True)
+        self._update_tabs()
+        if tab == "ranking" and self.client.has_socket_connection:
+            self.client.run_javascript(f"""requestAnimationFrame(() => {{
+                const node = document.getElementById('{self.buttons[tab].html_id}');
+                if (!matchMedia('(max-width:640px)').matches && node?.isConnected && node.getAttribute('aria-current') === 'page' &&
+                    node.getClientRects().length)
+                    node.focus({{preventScroll:true}});
+            }})""")
+
+    def open_recommended(self, work_id):
+        self.show('library')
+        if self.library is None or not self.library.open_saved_work(work_id):
+            notify_action('この作品の保存画像はありません。元のおすすめを再取得したとは扱いません。', type='warning')
+
+    def toggle_theme(self) -> None:
+        if self.closed:
+            return
+        self.dark_mode.toggle()
+        dark = self.dark_mode.value
+        label = 'ライトモードへ切り替え' if dark else 'ダークモードへ切り替え'
+        self.theme_button.icon = 'light_mode' if dark else 'dark_mode'
+        self.theme_button.props(f'aria-label={label}')
+        self.theme_tooltip.set_text(label)
+
+    def _ensure_learning_view(self, *, mount=True):
+        if self.learning is None:
+            from .learning_view import LearningView
+            from .deferred_slot import DeferredSlot
+
+            with self.content, DeferredSlot() as self._learning_slot:
+                self.learning = LearningView(self.services, on_open_preferences=self.open_preferences,
+                                             on_history_count=self.set_view_history_count)
+        if mount:
+            self._learning_slot.mount()
+        return self.learning
+
+    def change_card_size(self, size: str) -> None:
+        if size not in MAX_COLUMNS:
+            raise ValueError("invalid card size")
+        if self.closed:
+            return
+        store = getattr(self.services, "preferences", None)
+        if store is not None:
+            try:
+                current = store.snapshot()
+                if current.values["grid_card_size_mode"] != size:
+                    store.update({"grid_card_size_mode": size}, expected_revision=current.revision)
+            except Exception:
+                notify_action("カードサイズを保存できません。再度お試しください。", type="warning", important=True)
+                return
+        self.card_size = size
+        if self.backup_view is not None:self.backup_view.apply_card_size(size)
+        self.gallery.apply_card_size(size)
+        if self.library is not None:
+            self.library.apply_card_size(size)
+        if self.bookmarks_host is not None:
+            self.bookmarks_host.apply_card_size(size)
+        if self.recommend_view is not None:
+            self.recommend_view.apply_card_size(size)
+        if getattr(self, 'personal_view', None) is not None:
+            self.personal_view.apply_card_size(size)
+
+    def _notify_ugoira_fallback(self):
+        owner = getattr(self.services, 'ugoira', None)
+        if self.closed or owner is None:
+            return
+        for job in owner.jobs.snapshot():
+            key = (job.job_id, job.attempt)
+            if job.state not in ('done', 'stopped', 'error') or key in self._ugoira_notified:
+                continue
+            self._ugoira_notified.add(key)
+            message = owner.fallback_message(job)
+            if message:
+                with self.client:
+                    notify_action(message, type='warning')
+
+    def close(self) -> None:
+        if self._auth_unsubscribe is not None:
+            self._auth_unsubscribe()
+            self._auth_unsubscribe = None
+        if self._followup_unsubscribe is not None:
+            self._followup_unsubscribe()
+            self._followup_unsubscribe = None
+        if self.closed:
+            return
+        self.closed = True
+        if getattr(self, '_auth_gate_timer', None) is not None:
+            self._auth_gate_timer.cancel()
+        if self._visual_timer is not None:
+            self._visual_timer.cancel()
+        if self._borrow_timer is not None:self._borrow_timer.deactivate()
+        if self._ugoira_timer is not None:self._ugoira_timer.deactivate()
+        if self.borrow_dialog is not None:self.borrow_dialog.close()
+        self.saved_folder_button.close()
+        if self.get_recovery_view is not None:self.get_recovery_view.close()
+        if self.request_status_view is not None:self.request_status_view.close()
+        self.gallery.close()
+        if self.view_history is not None:self.view_history.close()
+        if self.backup_view is not None:self.backup_view.close()
+        if self.library is not None:
+            self.library.close()
+        if self.bookmarks_host is not None:
+            self.bookmarks_host.close()
+        if self.learning is not None:
+            self.learning.close()
+        if self.failed_records is not None:
+            self.failed_records.close()
+        self.automation.close()
+        if self.duplicate_view is not None:
+            self.duplicate_view.close()
+        if self.recommend_view is not None:
+            self.recommend_view.close()
+        for view in (self.personal_view, self.preferences_view, self.profile_view, self.following_view):
+            if view is not None:
+                view.close()
+        for view in self.job_views.values():
+            view.close()
+        # A native client can outlive this shell. Retire its actions hub and
+        # remove only callbacks for views that this shell has just closed.
+        if self._view_delete_handlers is not None:
+            from .pixiv_action_buttons import close_client_pixiv_actions
+
+            close_client_pixiv_actions(self.services, self.client)
+            handlers = self.client.delete_handlers
+            handlers[:] = [handler for handler in handlers if handler not in self._view_delete_handlers]
+            self._view_delete_handlers.clear()
+            self.client.pixivvault_view_delete_handlers = None
+        # サービスはアプリが所有する。画面が閉じても共有キャッシュを終了しない。
+
+
+def build_demo_page(*, track_client=True) -> None:
+    ui.context.client.pixivvault_shell = DemoShell(get_services(app), track_client=track_client)

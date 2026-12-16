@@ -1,0 +1,585 @@
+"""ウィンドウ全面で表示する、一度だけ構築する画集ビューア。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from nicegui import ui
+
+from .management_dialog import dismiss_focus_js, install_focus_recovery
+
+from ..models import Artwork
+from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
+from .artwork_page import (
+    ArtworkPage, PageButton, PageColumn, PageImage, PageLabel, PageLink, PageMenuItem, PageRow, PageTags,
+)
+
+
+class ArtworkViewer:
+    def __init__(
+        self,
+        on_previous: Callable[[], None],
+        on_next: Callable[[], None],
+        on_close: Callable[[], None],
+        on_details: Callable[[], None],
+        on_retry: Callable[[], None],
+        *,
+        on_previous_work: Callable[[], None] | None = None,
+        on_next_work: Callable[[], None] | None = None,
+        test_id: str = "gallery-viewer",
+        image_test_id: str = "viewer-image",
+        context_hide: bool = True,
+    ) -> None:
+        self.dialog = self  # GalleryView's existing dialog.open()/close() call sites.
+        self.client = ui.context.client
+        install_focus_recovery(self.client)
+        self._is_open = False
+        self.has_opened = False
+        self._zoom_generation = 0
+        with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").style("position:fixed;inset:0").props(
+            "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=true aria-hidden=true "
+            "data-pv-focus-region "
+            f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false data-viewer-pending=false"
+        ) as self.root:
+                with ui.row().classes("pv-viewer-header w-full items-center"):
+                    ui.label("画集ビューア").classes("pv-viewer-heading")
+                    self.previous_work = PageButton(
+                        "前の作品", icon="skip_previous",
+                        on_click=on_previous_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=前の作品 data-testid=viewer-prev-work")
+                    self.previous_work.tooltip("前の作品（PageUp）")
+                    self.previous_work.set_visibility(False)
+                    self.previous_work.set_enabled(False)
+                    self.next_work = PageButton(
+                        "次の作品", icon="skip_next",
+                        on_click=on_next_work or (lambda: None), color=None,
+                    ).classes("pv-hit28 pv-viewer-header-action").props(
+                        "flat dense no-caps aria-label=次の作品 data-testid=viewer-next-work")
+                    self.next_work.tooltip("次の作品（PageDown）")
+                    self.next_work.set_visibility(False)
+                    self.next_work.set_enabled(False)
+                    ui.space()
+                    self.counter = PageLabel().classes("pv-counter")
+                    self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
+                        'flat dense no-caps data-testid=viewer-quality-toggle '
+                        'aria-label=現在のページを原寸で表示')
+                    self.quality_button.tooltip("高画質（原寸）に切り替え")
+                    self.quality_button.set_enabled(False)
+                    self.download_button = self._unavailable_action("download", "個別DL", "個別ダウンロード")
+                    self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
+                    self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
+                    with ui.button(icon='more_vert', color=None).classes('pv-hit28').props('flat round aria-label=作品メニュー'):
+                        with ui.menu():
+                            self.pixiv_link = PageLink('Pixivで作品を開く…', new_tab=True).classes('p-3 pv-focus-ring').props(
+                                'data-testid=viewer-pixiv-link')
+                            self.pixiv_link.props['rel'] = 'noopener noreferrer'
+                    self.close_button = ui.button(
+                        icon="close", color=None
+                    ).classes("pv-hit28").props("flat round aria-label=閉じる data-testid=viewer-close")
+                    self.close_button.on("click", on_close,
+                                         js_handler=dismiss_focus_js(self.root, hide_immediately=True))
+                with ui.element("div").classes("pv-viewer-stage") as self.stage:
+                    self._build_context_menu(context_hide)
+                    self.previous_page = PageButton(
+                        icon="chevron_left", on_click=on_previous, color=None
+                    ).props("flat round aria-label=前のページ").classes("pv-viewer-page-prev pv-hit28")
+                    self.previous_page.tooltip("前のページ（←）")
+                    with ui.element("div").classes("pv-viewer-viewport").props(
+                        "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
+                    ) as self.viewport:
+                        with ui.element("div").classes("pv-viewer-zoom-plane") as self.zoom_plane:
+                            self.image = PageImage(alt="作品画像", retain_previous=True, auto_reveal=True).props(
+                                f"data-testid={image_test_id}"
+                            ).classes("pv-view-art")
+                            self.image.on("click", lambda _: self._close_details_on_image_click(on_details))
+                    self.next_page = PageButton(
+                        icon="chevron_right", on_click=on_next, color=None
+                    ).props("flat round aria-label=次のページ").classes("pv-viewer-page-next pv-hit28")
+                    self.next_page.tooltip("次のページ（→）")
+                    with ui.row().classes("pv-viewer-zoom-tools items-center").props(
+                        "role=group aria-label=画像の拡大縮小"
+                    ) as self.zoom_tools:
+                        self.zoom_out = PageButton("−", color=None).classes('pv-hit28').props(
+                            "flat dense aria-label=縮小 data-testid=viewer-zoom-out")
+                        self.zoom_value = ui.label("100%").classes("pv-viewer-zoom-value").props(
+                            "role=status aria-live=polite aria-atomic=true data-testid=viewer-zoom-value")
+                        self.zoom_in = PageButton("+", color=None).classes('pv-hit28').props(
+                            "flat dense aria-label=拡大 data-testid=viewer-zoom-in")
+                        self.zoom_reset = PageButton("元に戻す", color=None).classes('pv-hit28').props(
+                            "flat dense aria-label=倍率と位置をリセット data-testid=viewer-zoom-reset")
+                        self.zoom_help = ui.label("ホイールまたは＋／−で拡大縮小、0でリセット。拡大中はドラッグで移動").classes(
+                            "pv-viewer-zoom-help")
+                        ui.tooltip("ホイール・＋／−で拡大縮小、0でリセット。拡大中はドラッグで移動")
+                    self.zoom_tools.props(f"aria-describedby={self.zoom_help.html_id}")
+                    self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
+                    self.retry_button = PageButton(
+                        "画像を再読込", on_click=on_retry, color=None
+                    ).props("flat").classes("pv-viewer-retry pv-hit28")
+                    with PageColumn().classes("pv-description pv-viewer-details gap-2").props(
+                        'data-testid=viewer-detail-panel aria-busy=false'
+                    ) as self.details_panel:
+                        with PageColumn().classes('pv-detail-skeleton-lines').props(
+                            'aria-hidden=true data-testid=viewer-detail-description-skeleton'
+                        ) as self.description_skeleton:
+                            for _ in range(3):
+                                ui.element('div').classes('pv-detail-skeleton-bar').props(
+                                    'data-testid=viewer-detail-skeleton-bar')
+                        self.description = PageLabel().classes("whitespace-pre-wrap")
+                        with PageRow().classes('pv-detail-skeleton-tags').props(
+                            'aria-hidden=true data-testid=viewer-detail-tags-skeleton'
+                        ) as self.tags_skeleton:
+                            for _ in range(3):
+                                ui.element('div').classes('pv-detail-skeleton-chip').props(
+                                    'data-testid=viewer-detail-skeleton-chip')
+                        self.tags = PageTags().classes("gap-1 flex-wrap").props('data-testid=viewer-detail-tags')
+                        self.numbers = PageLabel().props('data-testid=viewer-detail-numbers')
+                        self.detail_status = PageLabel().props('role=status data-testid=viewer-detail-status')
+                with ui.column().classes("pv-viewer-bottom w-full"):
+                    with ui.row().classes("pv-viewer-info w-full items-center"):
+                        self.title = PageLabel().classes("pv-view-title")
+                        ui.element("span").classes("pv-viewer-info-separator").style("width:1px;height:14px")
+                        self.author = PageButton(color=None).classes('pv-subtitle pv-hit28').props(
+                            'flat dense no-caps data-testid=viewer-author-open')
+                        self.author_button = self.author
+                        self.author_button.tooltip('作者の作品を表示')
+                        ui.space()
+                        self.details_button = PageButton(
+                            "詳細", on_click=on_details, color=None
+                        ).classes('pv-hit28').props('flat aria-expanded=false')
+                        self.details_button.props['aria-keyshortcuts'] = 'Tab I'
+                        keyboard_help = ui.label(
+                            'Tab または I で詳細を開閉。Shift+Tab で前へ、Shift+右矢印で次の操作へ移動。'
+                        ).classes('pv-viewer-zoom-help')
+                        self.root.props['aria-describedby'] = keyboard_help.html_id
+                        self.details_button.tooltip('Tab / I：詳細、Shift+Tab：前の操作、Shift+→：次の操作')
+                    self.action_status = PageLabel().classes('pv-subtitle')
+                    self.action_status.set_visibility(False)
+        self._detail_tags = ()
+        self._details_open = False
+        self._detail_numbers = dict(date=None, bookmarks=None, views=None, width=None, height=None, saved=None)
+        self._detail_loading = False
+        self.set_zoom_ready(False)
+        self.set_details_open(False)
+        self.set_status("")
+
+    def bind_transport(self) -> None:
+        """Start ordered updates once the controller has wired the initial elements."""
+        self.page.bind(
+            self.root, self.counter, self.quality_button, self.download_button,
+            self.bookmark_button, self.follow_button, self.image, self.image_status,
+            self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
+            self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
+            self.description_skeleton, self.description, self.tags_skeleton, self.tags,
+            self.numbers, self.detail_status, self.details_button, self.title, self.author,
+            self.pixiv_link, *self.context_items.values(),
+        )
+
+    def _build_context_menu(self, with_hide: bool) -> None:
+        """元 artbook_viewer.py:849-870 の右クリック 4 項目。"""
+        entries = [
+            MenuEntry('pixiv', 'Pixivで作品ページを開く…', href='', enabled=False,
+                      testid='viewer-context-pixiv'),
+            MenuEntry('author', '作者ページを開く…', href='', enabled=False,
+                      testid='viewer-context-author'),
+        ]
+        if with_hide:
+            entries.append(MenuEntry('hide', '出さない',
+                                     enabled=False,
+                                     testid='viewer-context-hide'))
+        entries.append(MenuEntry('folder', '保存フォルダを開く…',
+                                 enabled=False,
+                                 testid='viewer-context-folder'))
+        self.context_menu, self.context_items = build_context_menu(entries, testid='viewer-context-menu', item_type=PageMenuItem)
+        open_from_keyboard(self.root, self.context_menu)
+
+    def set_context_target(self, artwork: Artwork, *, hide_ok: bool, folder_ok: bool) -> None:
+        """作品を開くたびに、右クリック項目の遷移先と有効・無効を現在の作品へ合わせる。"""
+        from ..viewer_metadata import pixiv_url
+        for key, url in (('pixiv', pixiv_url(artwork.work_id)),
+                         ('author', pixiv_url(artwork.author_id, author=True) if artwork.author_id else None)):
+            item = self.context_items[key]
+            if item.props.get('href') != (url or ''):
+                item.props['href'] = url or ''
+            item.set_enabled(url is not None)
+        if 'hide' in self.context_items:
+            self.context_items['hide'].set_enabled(bool(hide_ok))
+        self.context_items['folder'].set_enabled(bool(folder_ok))
+
+    @staticmethod
+    def _unavailable_action(icon: str, label: str, purpose: str):
+        button = PageButton(label, icon=icon, color=None).props("flat no-caps").classes("pv-viewer-header-action pv-hit28")
+        button.props(f"aria-label={purpose}")
+        button.set_enabled(False)
+        button.tooltip("表示中の1ページを専用保存先へ保存します" if purpose == "個別ダウンロード" else
+                       "Cookie接続後、表示中の作品・作者への変更を明示操作で送信します")
+        return button
+
+    def set_zoom_ready(self, ready: bool) -> None:
+        """Only a decoded, current image may be enlarged or dragged."""
+        self.root.props["data-zoom-ready"] = "true" if ready else "false"
+        for button in (self.zoom_in, self.zoom_out, self.zoom_reset):
+            button.set_enabled(ready)
+        self.root.update()
+
+    def set_quality_mode(self, variant: str, *, supported: bool, ready: bool) -> None:
+        """Display actual source-quality state; never claim full-res on failure."""
+        if variant not in {'view','original'}:
+            raise ValueError('unsupported viewer quality')
+        self.root.props['data-viewer-quality'] = variant
+        self.quality_button.set_enabled(bool(supported and ready))
+        self.quality_button.set_text('通常画質に戻す' if variant == 'original' else '原寸を表示')
+        self.quality_button.props['aria-label'] = (
+            '通常画質に戻す' if variant == 'original' else '現在のページを原寸で表示')
+        self.quality_button.update()
+
+    def reset_zoom(self) -> None:
+        """Changing a request invalidates the previous page's client-side transform."""
+        self._zoom_generation += 1
+        self.root.props["data-zoom-generation"] = str(self._zoom_generation)
+        self.set_zoom_ready(False)
+
+    def _zoom_script(self) -> str:
+        # Installed once on the mounted viewer. Pointer movement stays in the
+        # browser; no image GET or Python round-trip is needed for each pixel.
+        return r"""
+        (() => {
+            const viewer = document.getElementById('__ROOT_ID__');
+            if (!viewer) return;
+            const viewport = viewer.querySelector('[data-testid="viewer-zoom-viewport"]');
+            const plane = viewport?.querySelector('.pv-viewer-zoom-plane');
+            const value = viewer.querySelector('[data-testid="viewer-zoom-value"]');
+            if (!viewport || !plane || !value) return;
+            if (viewport.__pvZoomController) {
+                viewport.__pvZoomController.reset();
+                return;
+            }
+
+            const maxScale = 4;
+            const step = 1.25;
+            let scale = 1, offsetX = 0, offsetY = 0, pointer = null;
+            let suppressClick = false;
+            let generation = viewer.dataset.zoomGeneration;
+            const currentImage = () => {
+                if (viewer.getAttribute('aria-hidden') !== 'false' ||
+                    viewer.dataset.zoomReady !== 'true') return null;
+                const image = plane.querySelector('img[data-pv-displayed="true"]');
+                return image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0
+                    ? image : null;
+            };
+            const bounds = () => {
+                const rect = viewport.getBoundingClientRect();
+                const image = currentImage();
+                if (!image || !rect.width || !rect.height) return {x: 0, y: 0};
+                const fit = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
+                return {
+                    x: Math.max(0, (image.naturalWidth * fit * scale - rect.width) / 2),
+                    y: Math.max(0, (image.naturalHeight * fit * scale - rect.height) / 2),
+                };
+            };
+            const paint = () => {
+                const limit = bounds();
+                offsetX = Math.max(-limit.x, Math.min(limit.x, offsetX));
+                offsetY = Math.max(-limit.y, Math.min(limit.y, offsetY));
+                plane.style.transform = `translate3d(${offsetX}px, ${offsetY}px, 0) scale(${scale})`;
+                viewport.dataset.zoomScale = String(scale);
+                viewport.dataset.zoomX = String(offsetX);
+                viewport.dataset.zoomY = String(offsetY);
+                viewport.dataset.zoomed = scale > 1 ? 'true' : 'false';
+                viewport.dataset.dragging = pointer ? 'true' : 'false';
+                value.textContent = Math.round(scale * 100) + '%';
+            };
+            const reset = () => {
+                scale = 1; offsetX = 0; offsetY = 0; pointer = null; suppressClick = false;
+                paint();
+            };
+            const zoom = (factor, clientX, clientY) => {
+                if (!currentImage() || pointer) return;
+                const next = Math.max(1, Math.min(maxScale, Math.round(scale * factor * 10000) / 10000));
+                if (next === scale) return;
+                const rect = viewport.getBoundingClientRect();
+                const anchorX = clientX - rect.left - rect.width / 2;
+                const anchorY = clientY - rect.top - rect.height / 2;
+                offsetX = anchorX - (anchorX - offsetX) * next / scale;
+                offsetY = anchorY - (anchorY - offsetY) * next / scale;
+                scale = next;
+                if (scale === 1) { offsetX = 0; offsetY = 0; }
+                paint();
+            };
+            const centerZoom = factor => {
+                const rect = viewport.getBoundingClientRect();
+                zoom(factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
+            };
+
+            viewport.addEventListener('wheel', event => {
+                if (!currentImage() || event.target.closest('.pv-viewer-details')) return;
+                event.preventDefault();
+                const factor = event.deltaY < 0 ? step : 1 / step;
+                centerZoomAtPointer(factor, event);
+            }, {passive: false});
+            const centerZoomAtPointer = (factor, event) => zoom(factor, event.clientX, event.clientY);
+            viewport.addEventListener('pointerdown', event => {
+                if (event.button !== 0 || scale <= 1 || !currentImage() ||
+                    event.target.closest('button, .pv-viewer-details')) return;
+                suppressClick = false;
+                pointer = {id: event.pointerId, x: event.clientX, y: event.clientY,
+                           startX: event.clientX, startY: event.clientY, moved: false};
+            });
+            viewport.addEventListener('pointermove', event => {
+                if (!pointer || pointer.id !== event.pointerId) return;
+                if (!pointer.moved &&
+                    Math.hypot(event.clientX - pointer.startX, event.clientY - pointer.startY) > 3) {
+                    pointer.moved = true;
+                    viewport.setPointerCapture(event.pointerId);
+                }
+                if (!pointer.moved) return;
+                offsetX += event.clientX - pointer.x;
+                offsetY += event.clientY - pointer.y;
+                pointer.x = event.clientX; pointer.y = event.clientY;
+                paint();
+                event.preventDefault();
+            });
+            const endDrag = event => {
+                if (!pointer || pointer.id !== event.pointerId) return;
+                suppressClick = pointer.moved;
+                pointer = null;
+                if (viewport.hasPointerCapture(event.pointerId))
+                    viewport.releasePointerCapture(event.pointerId);
+                paint();
+            };
+            // A browser image drag cancels the pointer stream while panning.
+            viewport.addEventListener('dragstart', event => {
+                if (pointer) event.preventDefault();
+            });
+            viewport.addEventListener('pointerup', endDrag);
+            viewport.addEventListener('pointercancel', endDrag);
+            viewport.addEventListener('lostpointercapture', endDrag);
+            viewport.addEventListener('click', event => {
+                if (!suppressClick) return;
+                suppressClick = false;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+            }, true);
+
+            const unavailable = node => node?.matches(':disabled, .disabled, [aria-disabled="true"]');
+            const pageArrows = '.pv-viewer-page-prev, .pv-viewer-page-next';
+            viewer.pvFocusReplacement = focused => {
+                const arrow = focused.matches(pageArrows) &&
+                    [...viewer.querySelectorAll(pageArrows)].find(button => !unavailable(button));
+                return arrow || viewer.querySelector('[data-testid=viewer-close]') || viewer;
+            };
+            viewer.addEventListener('keydown', event => {
+                const tag = event.target?.tagName?.toLowerCase();
+                if (event.isComposing || event.ctrlKey || event.altKey ||
+                    event.metaKey || ['input', 'textarea', 'select'].includes(tag) ||
+                    event.target?.isContentEditable) return;
+                // Plain Tab still reaches the shared viewer's detail shortcut.
+                if (event.key === 'Tab') event.preventDefault();
+                if (event.shiftKey && ['Tab', 'ArrowRight'].includes(event.key)) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const direction = event.key === 'Tab' ? -1 : 1;
+                    const controls = [...viewer.querySelectorAll('button, a[href], [tabindex]')].filter(
+                        node => node.tabIndex >= 0 && !unavailable(node) &&
+                            !node.closest('[inert], [aria-hidden="true"]') && node.getClientRects().length);
+                    const current = controls.indexOf(event.target);
+                    const next = current < 0 ? (direction < 0 ? controls.at(-1) : controls[0]) :
+                        controls[(current + direction + controls.length) % controls.length];
+                    next?.focus();
+                    return;
+                }
+                if (event.repeat || !currentImage()) return;
+                if (event.key === '+' || event.key === '=') centerZoom(step);
+                else if (event.key === '-' || event.key === '_') centerZoom(1 / step);
+                else if (event.key === '0') reset();
+                else return;
+                event.preventDefault();
+                event.stopPropagation();
+            }, true);
+
+            viewer.querySelector('[data-testid="viewer-zoom-in"]').addEventListener(
+                'click', () => centerZoom(step));
+            viewer.querySelector('[data-testid="viewer-zoom-out"]').addEventListener(
+                'click', () => centerZoom(1 / step));
+            viewer.querySelector('[data-testid="viewer-zoom-reset"]').addEventListener(
+                'click', reset);
+            const observer = new MutationObserver(() => {
+                const next = viewer.dataset.zoomGeneration;
+                if (next !== generation || viewer.getAttribute('aria-hidden') !== 'false') {
+                    generation = next;
+                    reset();
+                }
+            });
+            observer.observe(viewer, {attributes:true, subtree:true,
+                attributeFilter:['data-zoom-generation', 'aria-hidden', 'disabled', 'aria-disabled']});
+            const resize = new ResizeObserver(paint);
+            resize.observe(viewport);
+            viewport.__pvZoomController = {reset, dispose() { observer.disconnect(); resize.disconnect(); }};
+            reset();
+        })();
+        """.replace("__ROOT_ID__", self.root.html_id)
+
+    @property
+    def is_open(self) -> bool:
+        return self._is_open
+
+    def open(self) -> None:
+        if self._is_open:
+            return
+        self._is_open = True
+        self.has_opened = True
+        self.root.classes(remove="hidden")
+        self.root.props("aria-hidden=false data-viewer-pending=false")
+        self.page.after_state(f"""(() => {{
+            const node = document.getElementById('{self.root.html_id}');
+            if (!node) return;
+            delete node.dataset.pvAutoRevealed;
+            const generation = (node.__pvFocusGeneration || 0) + 1;
+            node.__pvFocusGeneration = generation;
+            node.pvFocusOrigin ??= document.activeElement;
+            requestAnimationFrame(() => {{
+                if (node.__pvFocusGeneration === generation && node.isConnected &&
+                    node.getClientRects().length &&
+                    !node.closest('[inert], [aria-hidden="true"]'))
+                    (node.querySelector('[data-testid=viewer-close]') || node).focus({{preventScroll:true}});
+            }});
+        }})()""")
+        self.page.after_state(self._zoom_script())
+
+    def close(self, *, restore_focus: bool = True) -> None:
+        # A tab departure also invalidates a queued focus restoration from a prior close.
+        pending = self.root.props.get("data-viewer-pending") == "true"
+        if not self.has_opened and not pending:
+            return
+        was_open = self._is_open
+        self._is_open = False
+        self.reset_zoom()
+        self.root.props("aria-hidden=true data-viewer-pending=false")
+        self.root.classes(add="hidden")
+        if was_open or pending or self.client._response_built:
+            self.page.after_state(f"""(() => {{
+                const node = document.getElementById('{self.root.html_id}');
+                if (!node) return;
+                delete node.dataset.pvAutoRevealed;
+                const generation = (node.__pvFocusGeneration || 0) + 1;
+                node.__pvFocusGeneration = generation;
+                const previous = node.pvFocusOrigin;
+                node.pvFocusOrigin = null;
+                const atViewport = window.pvFocus.viewportVersion();
+                if ({str(restore_focus and (was_open or pending)).lower()}) requestAnimationFrame(() => {{
+                    if (node.__pvFocusGeneration === generation &&
+                        node.getAttribute('aria-hidden') === 'true' && previous)
+                        window.pvFocus.restore({{origin: previous, excluded: node, replaceFallback: node, atViewport}});
+                }});
+            }})()""")
+
+    def focus_after_close(self, target, *, opener=None) -> None:
+        """Focus a replacement opener after its containing view redraws."""
+        lookup = opener or 'null'
+        self.page.after_state(f"""(() => {{
+            const viewer = document.getElementById('{self.root.html_id}');
+            if (!viewer) return;
+            const generation = viewer.__pvFocusGeneration;
+            const atViewport = window.pvFocus.viewportVersion();
+            requestAnimationFrame(() => {{
+                const opener = {lookup};
+                const fallback = document.getElementById('{target.html_id}');
+                if (viewer.isConnected && viewer.__pvFocusGeneration === generation &&
+                    viewer.getAttribute('aria-hidden') === 'true')
+                    window.pvFocus.restore({{origin: opener, excluded: viewer, alternatives: [fallback],
+                                            replaceFallback: viewer, atViewport}});
+            }});
+        }})()""")
+
+    def set_metadata(self, artwork: Artwork, page_no: int) -> None:
+        if not 0 <= page_no < artwork.page_count:
+            raise ValueError("page_no out of range")
+        self.title.set_text(artwork.title)
+        self.title.props['title'] = artwork.title
+        self.author.set_text(artwork.author)
+        self.author.props['title'] = artwork.author
+        self.author.props['aria-label'] = f'作者を開く：{artwork.author}…'
+        self.description.set_text(artwork.description)
+        self.set_detail_values(artwork.description,artwork.tags,artwork.create_date,artwork.bookmark_count)
+        # A new work/page starts with its own allocation. Once a lazy read starts,
+        # retain that bounded viewport through success, empty data, and failure.
+        self.details_panel.classes(remove='pv-viewer-details-reserved')
+        from ..viewer_metadata import pixiv_url
+        url = pixiv_url(artwork.work_id)
+        self.pixiv_link.set_visibility(url is not None)
+        if self.pixiv_link.props.get('href') != (url or ''):
+            self.pixiv_link.props['href'] = url or ''
+        self.counter.set_text(f"{page_no + 1}/{artwork.page_count}")
+        self.counter._props["aria-label"] = f"ページ {page_no + 1} / {artwork.page_count}"
+        self.counter.update()
+        self.previous_page.set_visibility(artwork.page_count > 1)
+        self.next_page.set_visibility(artwork.page_count > 1)
+        self.previous_page.set_enabled(page_no > 0)
+        self.next_page.set_enabled(page_no + 1 < artwork.page_count)
+
+    def set_work_navigation(self, *, visible: bool, has_previous: bool, has_next: bool) -> None:
+        self.previous_work.set_visibility(visible)
+        self.next_work.set_visibility(visible)
+        self.previous_work.set_enabled(visible and has_previous)
+        self.next_work.set_enabled(visible and has_next)
+
+    def _render_detail_numbers(self) -> None:
+        info = self._detail_numbers
+        def known(value): return str(value) if value is not None else '不明'
+        resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
+        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        if info['saved'] is True:
+            text += ' · 保存済み'
+        elif info['saved'] is False:
+            text += ' · 未保存'
+        self.numbers.set_text(text)
+
+    def set_saved_status(self, saved: bool | None) -> None:
+        self._detail_numbers['saved'] = saved
+        self._render_detail_numbers()
+
+    def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None, saved=None):
+        self.description.set_text(description)
+        tags = tuple(tags)
+        if tags != self._detail_tags:
+            self._detail_tags = tags
+            self.tags.props['tags'] = list(tags)
+        self._detail_numbers.update(
+            date=date, bookmarks=bookmarks, views=views, width=width, height=height,
+            saved=self._detail_numbers['saved'] if saved is None else saved,
+        )
+        self._render_detail_numbers()
+        self.detail_status.set_text('')
+        self.set_detail_loading(False)
+
+    def set_detail_loading(self, loading: bool) -> None:
+        self._detail_loading = bool(loading)
+        self.details_panel.props(f"aria-busy={'true' if loading else 'false'}")
+        if loading:
+            self.details_panel.classes(add='pv-viewer-details-reserved')
+        self._sync_detail_visibility()
+
+    def _sync_detail_visibility(self) -> None:
+        loading = self._details_open and self._detail_loading
+        content = self._details_open and not self._detail_loading
+        self.description_skeleton.set_visibility(loading)
+        self.tags_skeleton.set_visibility(loading)
+        self.description.set_visibility(content)
+        self.tags.set_visibility(content)
+
+    def set_details_open(self, opened: bool) -> None:
+        self._details_open = bool(opened)
+        self.details_panel.set_visibility(self._details_open)
+        self._sync_detail_visibility()
+        self.details_button.props(f"aria-expanded={'true' if self._details_open else 'false'}")
+
+    def _close_details_on_image_click(self, on_details: Callable[[], None]) -> None:
+        if self._details_open:
+            on_details()
+
+    def set_status(self, status: str, error: bool = False) -> None:
+        self.image_status.set_text(status)
+        self.image_status.set_visibility(bool(status))
+        self.image_status.classes(add="pv-viewer-error" if error else "pv-subtitle",
+                                  remove="pv-subtitle" if error else "pv-viewer-error")
+        self.retry_button.set_visibility(error)
