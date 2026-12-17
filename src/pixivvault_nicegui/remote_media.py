@@ -91,7 +91,7 @@ class RemoteBookmarkImages:
         self._flights = {}
 
     def append_author_records(self, records):
-        """Extend one unpublished author catalog with a validated suffix."""
+        """Extend an author catalog without replacing its existing records."""
         with self._lock:
             author = next(iter(self.works.values())).author_id
             additions = {record.work_id: record for record in records}
@@ -101,6 +101,12 @@ class RemoteBookmarkImages:
                            for record in records)):
                 raise ValueError('author image snapshot changed')
             self.works.update(additions)
+
+    def listing_thumbnail_identity(self, work_id):
+        record = self.works.get(work_id)
+        if record is not None and record.thumbnail and not getattr(record, 'unavailable', False):
+            return id(self.client), record.visibility, record.thumbnail
+        return None
 
     def configure_cache(self, shared_cache):
         """Bind one application-owned aggregate cache before publication."""

@@ -7,6 +7,7 @@ from ..viewer_metadata import BorrowedAuthorRead, author_browse_available, pixiv
 from ..premium_read import (BorrowedReadUnavailable, VaultError, borrow_enabled,
                             own_read_scope, unavailable_message)
 from ..request_policy import request_scope
+from ..library_media_registry import PinnedLibraryImages
 from ..state import GalleryState
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
@@ -393,7 +394,6 @@ class AuthorBrowseView:
             previews = tuple(record for record in batch[:self.gallery.state.page_size] if record.thumbnail)
             if not previews:
                 return
-            from ..library_media_registry import PinnedLibraryImages
             try:
                 pin = self.services.acquire_ranking_images(batch[:self.gallery.state.page_size])
             except (ValueError, RuntimeError):
@@ -423,6 +423,8 @@ class AuthorBrowseView:
                 if records[:len(early_prefix)] != early_prefix:
                     raise ValueError('author media prefix changed')
                 candidate.append_author_records(records[len(early_prefix):])
+            if isinstance(candidate, PinnedLibraryImages):
+                candidate.reuse_list_thumbnails(previous)
             self.proxy.images = candidate
             self.missing_previews = {r.work_id for r in records if not r.thumbnail}
             self.unavailable_works = {r.work_id for r in records if getattr(r, 'unavailable', False)}
@@ -496,6 +498,8 @@ class AuthorBrowseView:
                              for record in self._rendered_records) + records
             if redactions:
                 replacement = self.services.acquire_ranking_images(combined)
+                if isinstance(replacement, PinnedLibraryImages):
+                    replacement.reuse_list_thumbnails(self.pin)
                 self.proxy.images = replacement
                 self.missing_previews = {record.work_id for record in combined if not record.thumbnail}
                 self.unavailable_works.update(redactions)
@@ -508,6 +512,8 @@ class AuthorBrowseView:
                     append(records)
                 else:
                     replacement = self.services.acquire_ranking_images(combined)
+                    if isinstance(replacement, PinnedLibraryImages):
+                        replacement.reuse_list_thumbnails(self.pin)
                     self.proxy.images = replacement
                 self.missing_previews.update(r.work_id for r in records if not r.thumbnail)
                 self.unavailable_works.update(r.work_id for r in records if r.unavailable)

@@ -81,6 +81,9 @@ class RecommendationRemoteImages:
         thumbnail = self.works[work_id].thumbnail
         return id(self._remote.client), work_id, sha256(thumbnail.encode()).digest()
 
+    def listing_thumbnail_identity(self, work_id):
+        return self._remote.listing_thumbnail_identity(work_id)
+
     def has_verified_view_page(self, work_id, page_no):
         return self._checked(work_id, self._remote.has_verified_view_page, page_no)
 
@@ -205,7 +208,7 @@ def _local_snapshot(services):
 class RecommendationMediaSnapshot:
     """Two borrowed service catalogs at most; never own or close the reader."""
 
-    def __init__(self, services, works, *, view_observer=None):
+    def __init__(self, services, works, *, view_observer=None, previous=None):
         self.services = services
         self.closed = False
         self.works = {}
@@ -248,6 +251,9 @@ class RecommendationMediaSnapshot:
                     # A read-only/offline profile may have no remote image
                     # capability. It still displays saved metadata/local data.
                     self.remote_pin = None
+            for pin, label in ((self.local_pin, 'local_pin'), (self.remote_pin, 'remote_pin')):
+                if isinstance(pin, PinnedLibraryImages):
+                    pin.reuse_list_thumbnails(getattr(previous, label, None))
         except BaseException:
             self.close()
             raise

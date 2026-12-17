@@ -20,6 +20,7 @@ from ..bookmark_state import BookmarkState
 from ..bookmark_remote_adapter import positive_id
 from ..desktop_integration import ExternalViewerError
 from ..library_filters import LibraryFilters
+from ..library_media_registry import PinnedLibraryImages
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
 from ..library_state import LibraryState
 from ..services import ApplicationServices
@@ -94,6 +95,8 @@ class LibraryView(ViewerController):
             services._explicit_save_views.add(self)
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
+        if isinstance(self._image_provider, PinnedLibraryImages):
+            self._image_provider.reuse_list_thumbnails()
         self.active = True
         self.closed = False
         self.navigation_view = navigation_view
@@ -1280,6 +1283,10 @@ class LibraryView(ViewerController):
             self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
         self._sync_recovery_notice()
         previous = self._image_provider
+        if isinstance(local, PinnedLibraryImages):
+            local.reuse_list_thumbnails(previous.local if isinstance(previous, _SearchImages) else previous)
+        if isinstance(provider, _SearchImages) and isinstance(provider.remote, PinnedLibraryImages):
+            provider.remote.reuse_list_thumbnails(previous.remote if isinstance(previous, _SearchImages) else None)
         self._image_provider = provider
         self._rendered_source = self._reload_source(base_snapshot, local.token)
         # A history refresh can update counts while leaving every page action
@@ -1410,7 +1417,6 @@ class LibraryView(ViewerController):
         return next((item for item in works if item.work_id == card_rep), author.representative)
 
     def _saved_thumbnail(self, work_id: str) -> bool:
-        from ..library_media_registry import PinnedLibraryImages
 
         pin = self._image_provider
         if isinstance(pin, _SearchImages):
@@ -1477,7 +1483,6 @@ class LibraryView(ViewerController):
                     await self.open_author_saved(author, session, None)
 
     def _prefetch_bookmark_thumbnails(self, work_ids):
-        from ..library_media_registry import PinnedLibraryImages
 
         pin = self._image_provider
         if isinstance(pin, _SearchImages):

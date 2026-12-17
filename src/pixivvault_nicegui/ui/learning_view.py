@@ -26,6 +26,7 @@ from .action_controls import page_navigation
 
 from ..image_events import source_matches
 from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
+from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
 from ..viewer_metadata import pixiv_url
 from .learning_toast import LearningToast
@@ -1228,6 +1229,8 @@ class LearningView:
                     pin = self.services.acquire_ranking_images(records)
                     self._stop_prefetch(close=True)
                     old = self._discovery_pin
+                    if isinstance(pin, PinnedLibraryImages):
+                        pin.reuse_list_thumbnails(old)
                     self._discovery_pin = self._images = pin
                     if old is not None: old.close()
                 if not self.state.closed:
@@ -1848,7 +1851,6 @@ class LearningView:
 
     def _render_review(self, only=None):
         if not self._review_open:return
-        from ..library_media_registry import PinnedLibraryImages
 
         filters = ReviewFilter(str(self.review_text.value or ''),self.review_period.value,
                                bool(self.review_unsaved.value),bool(self.review_superlike.value),bool(self.review_hate.value))
@@ -2145,6 +2147,8 @@ class LearningView:
                 pin.close()
                 return
             old_pin = self._review_image_pin
+            if isinstance(pin, PinnedLibraryImages):
+                pin.reuse_list_thumbnails(old_pin)
             self._review_records = records
             self._review_image_pin = pin
             self._review_details = {key:(item.as_artwork(), pin) for key, item in records.items()}
@@ -2708,6 +2712,8 @@ class LearningView:
         old_current=self.state.current_artwork
         pin=self.services.acquire_ranking_images(records)
         old=self._discovery_pin
+        if isinstance(pin, PinnedLibraryImages):
+            pin.reuse_list_thumbnails(old)
         self._stop_prefetch(close=True)
         self._discovery_pin=self._images=pin
         if old is not None:self._refill_retired_pins.append((old,self.state.generation))

@@ -862,7 +862,7 @@ class RecommendView:
         try:
             visible=tuple(work for group in groups for work in group.works)
             if old_media is None or not old_media.matches(visible):
-                self._media=RecommendationMediaSnapshot(self.services,visible)
+                self._media=RecommendationMediaSnapshot(self.services,visible,previous=old_media)
         except Exception:
             # An unavailable catalog must not authorize remote fallback for an
             # identity whose saved/excluded state could not be inspected.
