@@ -86,7 +86,7 @@ class ManagedNetworkStopTransport(_GatedReadTransport):
     def __call__(self, request, timeout: float, limit: int, deadline: float) -> bytes:
         if (request.get_method() != "GET" or request.data is not None):
             raise ValueError("managed network transport accepts GET only")
-        from .request_policy import serial_get_checkpoint
+        from .request_policy import freeze_read_deadline, serial_get_checkpoint
         authority = self.resource_authority
         try:
             with self._admission_owner_checks(), _report_stop_authority(authority), self.gate.request():
@@ -94,7 +94,7 @@ class ManagedNetworkStopTransport(_GatedReadTransport):
                     self._require_generation(*(getattr(gate, '_observed_revision', None)
                                                for gate in self._notice_gates))
                     serial_get_checkpoint(deadline)
-                    return self.transport(request, timeout, limit, deadline)
+                    return self.transport(request, timeout, limit, freeze_read_deadline(deadline))
                 except HTTPError as error:
                     # Raw urllib transports may raise HTTPError before the
                     # caller can convert it. Persist fatal status inside the

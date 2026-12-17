@@ -15,8 +15,11 @@ import math
 import random
 from threading import Lock, RLock
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from weakref import WeakKeyDictionary
+
+if TYPE_CHECKING:
+    from .pixiv_read_client import _ReadBudget
 
 from .gate_refusal_state import (
     gate_file as _gate_file, gate_observation, gate_refusal_route,
@@ -37,6 +40,8 @@ _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
 # Control exits may use caller-specific exceptions. Compare by identity for
 # this call only; no exception or text goes into a published or durable record.
 _CHECKPOINT_EXIT = ContextVar('pixivvault_checkpoint_exit', default=None)
+_READ_REQUEST = ContextVar('pixivvault_read_request', default=None)
+_PAUSE_WAIT = ContextVar('pixivvault_request_pause_wait', default=None)
 _BOUNDED_GET_RETRY=ContextVar('pixivvault_bounded_get_retry',default=False)
 _FRESH_GET=ContextVar('pixivvault_fresh_get',default=False)
 _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
@@ -292,9 +297,119 @@ def _read_exit_code(error):
     return 'runner_failed'
 
 
+@dataclass
+class _ReadRequest:
+    budget: _ReadBudget
+    clock: Callable[[], float]
+    hard_deadline: float | None
+    gates: tuple
+    policy: RequestRetryPolicy | None
+    dispatched_until: float | None = None
+
+    def __call__(self):
+        if self.dispatched_until is not None:
+            return self.dispatched_until
+        until = self.budget.until
+        return until if self.hard_deadline is None else min(until, self.hard_deadline)
+
+    def check_pause(self):
+        from .acquisition_stop import is_gate_lock_contention
+        from .job_service import JobRequestPaused
+        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkStopped, _report_stop_authority
+        from .pixiv_read_client import HTTPStatusRejected
+
+        for _, probe in _SCOPE.get().checkpoints:
+            try:
+                probe()
+            except JobRequestPaused:
+                pass
+        active = _SEND_ATTEMPT.get()
+        if active is not None:
+            active.policy._require_rate_open(active.generation)
+        elif self.policy is not None and self.policy._rate_stopped:
+            stopped = HTTPStatusRejected(429)
+            stopped.process_rate_stopped = True
+            raise stopped
+        # The blocking checkpoint runs outside the GET intent and gate locks.
+        # Check the existing permission path without starting another GET.
+        for authority, gate in zip(('local', 'shared'), self.gates):
+            if gate is not None:
+                try:
+                    with _report_stop_authority(authority):
+                        gate.require_allowed()
+                except ManagedNetworkGateBusy as error:
+                    if not is_gate_lock_contention(error):
+                        raise
+                except ManagedNetworkStopped as stopped:
+                    if all(self.gates):
+                        from .managed_network_stop_shared_transport import _transfer_known_stop
+                        _transfer_known_stop(*self.gates, stopped)
+                    raise
+        if self.hard_deadline is not None:
+            _check_deadline(self.hard_deadline, self.clock)
+
+
+@contextmanager
+def read_request_scope(budget, *, clock, hard_deadline, gates, policy, account_pause):
+    read = _ReadRequest(budget, clock, hard_deadline, gates or (), policy)
+    token = _READ_REQUEST.set(read if account_pause else None)
+    try:
+        yield read
+    finally:
+        _READ_REQUEST.reset(token)
+
+
+def freeze_read_deadline(deadline):
+    until = _deadline_value(deadline)
+    if isinstance(deadline, _ReadRequest):
+        deadline.dispatched_until = until
+    return until
+
+
+def read_attempt_pending(deadline):
+    """Only a proven unsent preparation or an already authorized retry reopens the budget."""
+    read = _READ_REQUEST.get()
+    if read is not None and deadline is read:
+        read.dispatched_until = None
+
+
+def read_request_accounts_for_pause():
+    return _READ_REQUEST.get() is not None
+
+
+@dataclass
+class _PauseWait:
+    read: _ReadRequest
+    elapsed: float = 0.0
+
+
+def wait_on_request_pause(condition, is_paused, *, timeout=None):
+    """Wait for one tick while actually paused, without holding a control lock during STOP checks."""
+    pause = _PAUSE_WAIT.get()
+    with condition:
+        if not is_paused():
+            return False
+        if pause is None:
+            condition.wait(timeout)
+            return True
+        started = pause.read.clock()
+        condition.wait(0.1)
+        pause.elapsed += pause.read.clock() - started
+    pause.read.check_pause()
+    return True
+
+
 def request_checkpoint():
-    for checkpoint, _ in _SCOPE.get().checkpoints:
-        _run_checkpoint(checkpoint)
+    read = _READ_REQUEST.get()
+    pause = _PauseWait(read) if read is not None else None
+    token = _PAUSE_WAIT.set(pause)
+    try:
+        for checkpoint, _ in _SCOPE.get().checkpoints:
+            _run_checkpoint(checkpoint)
+    finally:
+        _PAUSE_WAIT.reset(token)
+    if pause is not None and pause.elapsed and read.dispatched_until is None:
+        read.budget.until += pause.elapsed
 
 
 def job_request_runner(runner):
@@ -348,7 +463,7 @@ class _SerialGetNotSent(Exception):
 
 @dataclass
 class _SerialGetAdmission:
-    deadline: float
+    deadline: float | Callable[[], float] | None
     ensure_open: Callable[[], None] | None
     waiting: bool = True
     save_wait_until: float | None = None
@@ -401,7 +516,11 @@ def known_stop_transfer():
 def serial_get_wait(deadline, ensure_open):
     if _EXPLICIT_GATE_WAIT.get():
         explicit_deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
-        deadline = explicit_deadline if deadline is None else min(deadline, explicit_deadline)
+        if deadline is not None:
+            read_deadline = deadline
+            deadline = lambda: min(_deadline_value(read_deadline), explicit_deadline)
+        else:
+            deadline = explicit_deadline
     admission = _SerialGetAdmission(deadline, ensure_open)
     token = _SERIAL_GET_WAIT.set(admission)
     try:
@@ -432,7 +551,7 @@ def dispatch_serial_get(operation, *, deadline, ensure_open):
                     raise
             # All gate locks and any GET intent from this refusal have unwound.
             serial_get_checkpoint()
-            remaining = min(admission.save_wait_until, admission.deadline) - time.monotonic()
+            remaining = min(admission.save_wait_until, _deadline_value(admission.deadline)) - time.monotonic()
             if remaining > 0:
                 time.sleep(min(_SAVE_GATE_POLL_SECONDS, remaining))
 
@@ -524,9 +643,12 @@ def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
         active.policy._latch_rate_stop(by_cleanup=cleanup_failed and active.attempt < active.limit)
 
 
+def _deadline_value(deadline):
+    return deadline() if callable(deadline) else deadline
+
+
 def _check_deadline(deadline,clock):
-    if callable(deadline):
-        deadline = deadline()
+    deadline = _deadline_value(deadline)
     if type(deadline) not in (int,float) or not math.isfinite(deadline) or clock()>=deadline:
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
@@ -537,7 +659,7 @@ def _wait(seconds,deadline,*,clock,sleep):
     request_checkpoint();_check_deadline(deadline,clock)
     if type(seconds) not in (int,float) or not math.isfinite(seconds) or seconds<0:raise ValueError('invalid wait')
     end=clock()+seconds
-    if end >= (deadline() if callable(deadline) else deadline):
+    if end >= _deadline_value(deadline):
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
     if not _SCOPE.get().checkpoints:
@@ -598,7 +720,7 @@ class RequestAdmission:
             if (not interactive and self._interactive_waiting and now-called<MAX_BACKGROUND_DEFER_SECONDS):
                 return None                                            # an interactive request queued meanwhile: keep yielding (original order)
             start=now if self._next is None else max(now,self._next)
-            if start>=deadline:
+            if start>=_deadline_value(deadline):
                 from .pixiv_read_client import ReadDeadlineExceeded
                 raise ReadDeadlineExceeded()                           # the slot cannot be used before the deadline: do not take it
             spacing = self._jitter_interval(seconds)
@@ -645,6 +767,7 @@ _DEFAULT_SAVED_IMAGE_ADMISSION = RequestAdmission(lambda: 0.6)
 
 def _recover_on_fresh_connection(operation, deadline, *, clock=time.monotonic):
     """Re-enter the complete read once, with fresh admission and connection."""
+    read_attempt_pending(deadline)
     request_checkpoint()
     _check_deadline(deadline, clock)
     request_send_checkpoint()
@@ -1250,6 +1373,7 @@ class RequestRetryPolicy:
                     else:
                         self._publish(token, 'stopped', attempt+1, count, status=status)
                     raise
+                read_attempt_pending(deadline)
                 request_checkpoint();_check_deadline(deadline,self.clock)
                 if status==429:delay=rate_wait
                 else:

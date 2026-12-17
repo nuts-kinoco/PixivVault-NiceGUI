@@ -376,9 +376,11 @@ class _ReadBudget:
     until: float
 
 
-def _check_time(deadline: float | _ReadBudget) -> None:
+def _check_time(deadline: float | _ReadBudget | Callable[[], float]) -> None:
     if isinstance(deadline, _ReadBudget):
         deadline = deadline.until
+    elif callable(deadline):
+        deadline = deadline()
     if time.monotonic() >= deadline:
         raise ReadDeadlineExceeded()
 
@@ -725,8 +727,8 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             raise ResponseRejected()
         effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         from .request_policy import (
-            _FRESH_GET, _SINGLE_WORK_403, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
-            serial_get_checkpoint, serial_get_is_managed,
+            _FRESH_GET, _SINGLE_WORK_403, read_request_accounts_for_pause, record_request_rate_stop,
+            request_checkpoint, request_send_checkpoint, serial_get_checkpoint, serial_get_is_managed,
         )
         api = parsed.netloc == "www.pixiv.net" and port == 443
         keep_alive = api and not _FRESH_GET.get()
@@ -747,7 +749,7 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                     record_request_rate_stop(status)
 
         def before_send():
-            if serial_get_is_managed():
+            if serial_get_is_managed() or read_request_accounts_for_pause():
                 serial_get_checkpoint(effective_deadline)
             else:
                 request_checkpoint()
@@ -1064,30 +1066,30 @@ class LivePixivReadClient:
             return None
 
     def _get(self, kind: str, url: str, *, deadline: float | _ReadBudget, capture_cookies=False, display_cdn=False):
-        from .request_policy import request_checkpoint
+        from .request_policy import read_attempt_pending, read_request_scope, request_checkpoint
 
         budget = deadline if isinstance(deadline, _ReadBudget) else _ReadBudget(deadline)
-        while True:
-            try:
-                return LivePixivReadClient._get_with_policy(
-                    self, kind, url, budget=budget, capture_cookies=capture_cookies, display_cdn=display_cdn)
-            except _ReadCookieAdvanced as error:
-                if (getattr(error, 'gate_cleanup_errors', ())
-                        or getattr(error, 'cleanup_failed', False)
-                        or getattr(error, 'stop_status_unverified', False)):
-                    raise
-                # Discard an unsent request and wait only after releasing the
-                # durable GET intent. Each preparation keeps the same deadline.
-                request_checkpoint()
+        gates = getattr(self._transport, '_notice_gates', None)
+        with read_request_scope(budget, clock=time.monotonic, hard_deadline=_READ_DEADLINE.get(),
+                                gates=gates, policy=self._retry_policy, account_pause=not display_cdn) as read:
+            while True:
+                try:
+                    return LivePixivReadClient._get_with_policy(
+                        self, kind, url, deadline=read, capture_cookies=capture_cookies, display_cdn=display_cdn)
+                except _ReadCookieAdvanced as error:
+                    if (getattr(error, 'gate_cleanup_errors', ())
+                            or getattr(error, 'cleanup_failed', False)
+                            or getattr(error, 'stop_status_unverified', False)):
+                        raise
+                    # Cookie preparation can be repeated once the unsent
+                    # request's durable intent has unwound.
+                    read_attempt_pending(read)
+                    request_checkpoint()
 
-    def _get_with_policy(self, kind, url, *, budget, capture_cookies, display_cdn):
+    def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
         from .gate_refusal_state import gate_request_route
         from .job_service import JobRequestPaused
-        from .request_policy import execute_single_get, request_checkpoint, request_scope
-        scoped_deadline = _READ_DEADLINE.get()
-
-        def deadline():
-            return budget.until if scoped_deadline is None else min(budget.until, scoped_deadline)
+        from .request_policy import execute_single_get, read_attempt_pending, request_checkpoint, request_scope
 
         coordinator = getattr(self, '_expiry_coordinator', None)
         cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
@@ -1104,7 +1106,7 @@ class LivePixivReadClient:
                         raise
             options = ({'display_cdn': True, 'display_transport': cdn}
                        if display_cdn and kind == 'image' else {})
-            return self._get_once(kind, url, deadline=deadline(), capture_cookies=capture_cookies, **options)
+            return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
 
         def attempt():
             while True:
@@ -1116,12 +1118,9 @@ class LivePixivReadClient:
                             or getattr(error, 'cleanup_failed', False)
                             or getattr(error, 'stop_status_unverified', False)):
                         raise
-                    # The gate and durable intent have unwound. Extend the
-                    # read budget only by time parked outside them. Keep the
-                    # hard scoped deadline and the policy's attempt counter.
-                    paused_at = time.monotonic()
+                    # Wait after unwinding gate locks and the durable intent.
+                    read_attempt_pending(deadline)
                     request_checkpoint()
-                    budget.until += time.monotonic() - paused_at
 
         with request_scope(checkpoint=self._ensure_open):
             policy = self._retry_policy
@@ -1132,7 +1131,7 @@ class LivePixivReadClient:
             return policy.execute(attempt, deadline=deadline, notice_gates=gates,
                                   checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
-    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
+    def _get_once(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
         from .job_service import JobCancelled, JobRequestPaused
         from .managed_network_stop_gate import (
@@ -1142,11 +1141,12 @@ class LivePixivReadClient:
         from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, _SingleWork403Breaker,
-            dispatch_serial_get, is_single_work_denial, request_checkpoint, request_scope,
-            request_send_checkpoint, single_work_403_scope,
+            _deadline_value, dispatch_serial_get, freeze_read_deadline, is_single_work_denial,
+            read_request_accounts_for_pause, request_checkpoint, request_scope, request_send_checkpoint,
+            serial_get_checkpoint, single_work_403_scope,
         )
         scoped_deadline = _READ_DEADLINE.get()
-        if scoped_deadline is not None:
+        if scoped_deadline is not None and not callable(deadline):
             deadline = min(deadline, scoped_deadline)
         request_checkpoint()
         self._ensure_open()
@@ -1207,8 +1207,7 @@ class LivePixivReadClient:
         # owned wire starts its per-request clock after the gate is acquired.
         notice_gates = getattr(transport, '_notice_gates', None)
         managed_serial = display_transport is None and notice_gates is not None
-        per_request_deadline = deadline if managed_serial else min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
-        timeout = max(0.001, min(MAX_REQUEST_SECONDS, per_request_deadline - time.monotonic()))
+        per_request_deadline = deadline
         from .ugoira_archive import MAX_ARCHIVE_BYTES
         limit = (MAX_ARCHIVE_BYTES if kind == "ugoira_zip" else IMAGE_LIMIT if kind == "image" else
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
@@ -1233,7 +1232,16 @@ class LivePixivReadClient:
                         self._single_work_403_breaker = _SingleWork403Breaker()
                     breaker = self._single_work_403_breaker
         fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
+
         def dispatch():
+            nonlocal per_request_deadline
+            if not managed_serial:
+                if read_request_accounts_for_pause():
+                    request_checkpoint()
+                    serial_get_checkpoint(deadline)
+                _check_time(deadline)
+                per_request_deadline = min(freeze_read_deadline(deadline), time.monotonic() + MAX_REQUEST_SECONDS)
+            timeout = max(0.001, min(MAX_REQUEST_SECONDS, _deadline_value(per_request_deadline) - time.monotonic()))
             return transport(request, timeout, limit, per_request_deadline)
 
         try:

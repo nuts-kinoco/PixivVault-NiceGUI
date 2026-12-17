@@ -25,7 +25,7 @@ from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_
 from .author_download import Difference
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
 from .acquisition_stop import is_gate_lock_contention, stop_code
-from .request_policy import SAVE_GATE_WAIT_SECONDS, check_read_gate, request_scope
+from .request_policy import SAVE_GATE_WAIT_SECONDS, check_read_gate, request_scope, wait_on_request_pause
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
@@ -407,16 +407,20 @@ class BatchRunEngine:
 
     def _check_state(self, *, inflight=None):
         """Wait for resume and hold this run's jobs if the user paused it."""
+        def is_paused():
+            if self._stop or self.port.closing:
+                raise RunStopped()
+            return self._paused
+
         jobs_held = False
         while True:
             with self._cond:
-                if self._stop or self.port.closing:
-                    raise RunStopped()
-                if not self._paused:
+                if not is_paused():
                     return jobs_held
-                if jobs_held or not inflight or self.pause_reason != 'user':
-                    self._cond.wait(0.5)
-                    continue
+                hold_jobs = not jobs_held and inflight and self.pause_reason == 'user'
+            if not hold_jobs:
+                wait_on_request_pause(self._cond, is_paused, timeout=0.5)
+                continue
             # Job controls use their own locks, so release the engine condition first.
             self._hold_jobs([ref for ref, _ in inflight.values()])
             jobs_held = True
