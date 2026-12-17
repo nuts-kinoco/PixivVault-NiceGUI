@@ -1,13 +1,14 @@
 """Reference-counted image snapshots: one client's reload cannot change another's images."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import RLock
 from uuid import uuid4
 import re
 
 from .author_shelf import shelf_identity
-from .local_media_adapter import LegacyRecoveryRequired
+from .local_media_adapter import LegacyRecoveryRequired, MediaMissing
 from .media import ImageBlob
 from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
@@ -183,6 +184,7 @@ class LibraryImageRegistry:
         self._lock = RLock()
         self._versions: dict[str, _Version] = {}
         self._thumbnail_owners: dict[str, dict[str, str]] = {}
+        self._missing_recommendation_thumbnails = OrderedDict()
         self._current: str | None = None
         self._closed = False
         self._max_versions = max_versions
@@ -671,6 +673,52 @@ class LibraryImageRegistry:
         finally:
             self.release(key)
 
+    @staticmethod
+    def _recommendation_thumbnail_key(provider, token, work_id):
+        identity = getattr(provider, 'recommendation_thumbnail_identity', None)
+        return identity(work_id) if identity is not None else (token, work_id)
+
+    def _remember_missing_recommendation_thumbnail(self, key):
+        with self._lock:
+            missing = self._missing_recommendation_thumbnails
+            if self._closed or key in missing:
+                return False
+            missing[key] = None
+            if len(missing) > 1024:
+                missing.popitem(last=False)
+            return True
+
+    def recommendation_thumbnail_url(self, token, work_id):
+        with self._lock:
+            provider = self._provider(self._version(token), work_id, 'thumb')
+            if provider is self.demo:
+                try:
+                    return self.demo.url(work_id, 0, 'thumb')
+                except ValueError:
+                    return None
+            key = self._recommendation_thumbnail_key(provider, token, work_id)
+            if key in self._missing_recommendation_thumbnails:
+                return None
+        url = self.url_for(token, work_id, 0, 'thumb')
+        return url + '&recommend_thumb=1' if url else None
+
+    def get_recommendation_thumbnail(self, token, work_id):
+        from .remote_media import RemoteImageNotFound
+
+        with self._lock:
+            provider = self._provider(self._version(token), work_id, 'thumb')
+            key = self._recommendation_thumbnail_key(provider, token, work_id)
+            if key in self._missing_recommendation_thumbnails:
+                return None
+        try:
+            return self.get_versioned(token, work_id, 0, 'thumb')
+        except (MediaMissing, RemoteImageNotFound):
+            # Only a confirmed missing source is remembered. Busy, STOP and
+            # an expired catalog are still handled by the normal media route.
+            if self._remember_missing_recommendation_thumbnail(key):
+                raise MediaMissing('recommendation thumbnail not found') from None
+            return None
+
     def prefetch_view_url_for(self, token, work_id, page_no, *, before_decode):
         with self._lock:
             key = token or self._current
@@ -811,6 +859,7 @@ class LibraryImageRegistry:
             return self.demo.get(work_id, page_no, variant)
         if not isinstance(token, str) or not re.fullmatch(r"[a-f0-9]{32}", token):
             raise ValueError("invalid image snapshot")
+        recommendation_key = None
         with self._lock:
             key = self._thumbnail_version(token, work_id, page_no, variant)
             version = self._version(key)
@@ -830,6 +879,11 @@ class LibraryImageRegistry:
                 eligible = getattr(provider, 'can_prefetch_thumbnail', None)
                 if not callable(eligible) or not eligible(work_id):
                     raise ValueError('no remote listing thumbnail')
+                identity = getattr(provider, 'recommendation_thumbnail_identity', None)
+                if identity is not None:
+                    recommendation_key = identity(work_id)
+                    if recommendation_key in self._missing_recommendation_thumbnails:
+                        raise ValueError('recommendation thumbnail not found')
             version.refs += 1  # Own the resource while a response is decoded.
         try:
             if verified_view:
@@ -849,7 +903,14 @@ class LibraryImageRegistry:
                     and callable(guard) and callable(covers) and covers(work_id))
             if guarded:
                 guard(work_id, page_no)
-            result = provider.get(work_id, page_no, actual_variant)
+            try:
+                result = provider.get(work_id, page_no, actual_variant)
+            except RuntimeError as error:
+                from .remote_media import RemoteImageNotFound
+
+                if recommendation_key is not None and isinstance(error, RemoteImageNotFound):
+                    self._remember_missing_recommendation_thumbnail(recommendation_key)
+                raise
             if guarded:
                 guard(work_id, page_no)
             return result
@@ -919,4 +980,5 @@ class LibraryImageRegistry:
                 version.close()
             self._versions.clear()
             self._thumbnail_owners.clear()
+            self._missing_recommendation_thumbnails.clear()
             self.demo.close()

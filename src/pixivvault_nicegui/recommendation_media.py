@@ -75,6 +75,12 @@ class RecommendationRemoteImages:
     def url(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.url, page_no, variant)
 
+    def recommendation_thumbnail_identity(self, work_id):
+        # Catalog tokens change on shelf publication. The listing reference
+        # stays the same until a new source is published for this reader.
+        thumbnail = self.works[work_id].thumbnail
+        return id(self._remote.client), work_id, sha256(thumbnail.encode()).digest()
+
     def has_verified_view_page(self, work_id, page_no):
         return self._checked(work_id, self._remote.has_verified_view_page, page_no)
 
@@ -280,10 +286,14 @@ class RecommendationMediaSnapshot:
         work = self._require(work_id)
         self.ensure_source(work_id)
         if work_id in self.reserved:
-            return self.local_pin.url(work_id, 0, 'thumb')
-        if self.remote_pin is None or not work.thumbnail_url:
+            pin = self.local_pin
+        elif self.remote_pin is not None and work.thumbnail_url:
+            pin = self.remote_pin
+        else:
             return None
-        return self.remote_pin.url(work_id, 0, 'thumb')
+        if isinstance(pin, PinnedLibraryImages):
+            return pin.registry.recommendation_thumbnail_url(pin.token, work_id)
+        return pin.url(work_id, 0, 'thumb')
 
     def capture_display(self, groups, *, lineage=True, view_lookup=None):
         """Retain existing PNG bytes for this draw without touching LRU recency."""

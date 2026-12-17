@@ -78,6 +78,12 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
                 if not hasattr(catalog, 'get_versioned'):
                     raise ValueError('verified view snapshot required')
                 blob = catalog.get_versioned(version, work_id, int(page_no), variant, verified_view=True)
+            elif (version is not None and page_no == '0' and variant == 'thumb'
+                  and request.query_params.get('recommend_thumb') == '1'
+                  and hasattr(catalog, 'get_recommendation_thumbnail')):
+                blob = catalog.get_recommendation_thumbnail(version, work_id)
+                if blob is None:
+                    return Response(status_code=204, headers=headers)
             elif hasattr(catalog, "get_versioned"):
                 blob = catalog.get_versioned(version, work_id, int(page_no), variant)
             elif version is not None:
