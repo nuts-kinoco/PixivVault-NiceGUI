@@ -1,5 +1,6 @@
 """One activation-password popup; ON is always kept for the next launch (original)."""
 import asyncio
+import math
 from pathlib import Path
 from nicegui import ui
 
@@ -35,24 +36,25 @@ def dialog_error_message(code):
 class PremiumGateDialog:
     def __init__(self,gate,*,on_change=None, default_uid_path=DEFAULT_UID_PATH):
         self.gate=gate;self.on_change=on_change;self.closed=False
+        self._wait_task=None
         self.default_uid_path=default_uid_path;self._uids=[];self._pick_epoch=0;self._uid_error=False
         with managed_dialog().props('persistent no-shake data-testid=premium-activation-dialog') as self.password_dialog:
             self.password_dialog.on('keydown.esc.stop', self.cancel_password_prompt)
+            self.password_dialog.on('hide', self._stop_wait_timer)
             with dialog_card(classes='pv-settings-modal'):
                 title = ui.label('借用プレミアムをONにする').classes('pv-dialog-title').props('role=heading aria-level=1')
                 self.password_dialog.props['aria-labelledby'] = title.html_id
-                with ui.column().classes('w-full') as self.password_slot:
-                    self.password=None
-                    self._reset_password()
-                # Wrong password and similar input errors stay here, under the
-                # field, so the dialog and the other inputs are kept (original).
-                self.dialog_error=ui.label('').classes('pv-alert-banner').props('role=alert data-testid=premium-dialog-error')
+                with ui.column().classes('w-full gap-1'):
+                    with ui.column().classes('w-full') as self.password_slot:
+                        self.password=None
+                        self._reset_password()
+                    self.dialog_error=ui.label('').classes('pv-alert-banner').props('role=alert data-testid=premium-dialog-error')
                 with ui.column().classes('w-full gap-2') as self.legacy_box:
                     ui.label('以前に設定したパスワードを入力してください。').classes('pv-subtitle')
                     with ui.column().classes('w-full') as self.legacy_slot:
                         self.legacy=None  # the input exists only while it is needed
                 self.legacy_box.set_visibility(False)
-                with ui.column().classes('w-full gap-2') as self.main_box:
+                with ui.column().classes('w-full gap-2 pv-premium-setup') as self.main_box:
                     self.setup_note = ui.label(SETUP_REQUIREMENTS).classes('pv-subtitle').props('data-testid=premium-setup-guidance')
                     self.setup_note.set_visibility(False)
                     with ui.column().classes('w-full') as self.secret_slot:
@@ -90,12 +92,25 @@ class PremiumGateDialog:
             self.notice.set_text(message)
             if self.on_change:self.on_change()
 
-    def _wait_message(self):
-        state=self.gate.status()
-        return f"しばらく待ってから、もう一度「有効にする」を押してください（あと{int(state['retry_after'])+1}秒）。"
-    def _wait_suffix(self):
-        state=self.gate.status()
-        return f" あと{int(state['retry_after'])+1}秒待ってください。" if state['retry_after']>0 else ''
+    def _stop_wait_timer(self, event=None):
+        if self._wait_task is not None:
+            self._wait_task.cancel()
+            self._wait_task=None
+    def _start_wait_timer(self, base):
+        self._stop_wait_timer()
+        async def update():
+            try:
+                while not self.closed:
+                    remaining=self.gate.status()['retry_after']
+                    if remaining<=0:
+                        self._set_dialog_error(base)
+                        return
+                    suffix=f' あと{math.ceil(remaining)}秒待ってください。'
+                    self._set_dialog_error(base+suffix if base else suffix.strip())
+                    await asyncio.sleep(min(1, remaining))
+            finally:
+                if self._wait_task is asyncio.current_task():self._wait_task=None
+        self._wait_task=asyncio.create_task(update())
     def _set_dialog_error(self,text):
         self.dialog_error.set_text(text)
     async def _wait_password(self):
@@ -111,9 +126,11 @@ class PremiumGateDialog:
         result=dialog._result;dialog._result=None
         return result is True and not self.closed
     def _close_password_dialog(self):
+        self._stop_wait_timer()
         if not self.closed:self.password_dialog.close()
     def cancel_password_prompt(self):
         if not self.closed and self.confirm_button.enabled:
+            self._stop_wait_timer()
             self.password_dialog.submit(False)
     def _reset_password(self):
         # QDialog unmount can restore QInput's last inputValue on the client
@@ -124,8 +141,8 @@ class PremiumGateDialog:
         self.password_slot.clear()
         with self.password_slot:
             self.password=outlined_input('パスワード',password=True).props(
-                'autofocus data-autofocus autocomplete=off input-class=pv-focus-ring '
-                'data-testid=premium-activation-password').classes('w-full')
+                'autofocus data-autofocus autocomplete=off '
+                'data-testid=premium-activation-password').classes('w-full pv-management-input')
             self.password.on('keydown.enter',lambda:self.password_dialog.submit(True))
     def _reset_secret(self, *, setup=False):
         # Same reason as _reset_password: a fresh element ID per popup so the
@@ -136,7 +153,7 @@ class PremiumGateDialog:
         with self.secret_slot:
             label = 'Shaft 署名キー（初期設定）' if setup else 'Shaft 署名キー（任意）'
             self.secret=outlined_input(label,password=True).props(
-                'autocomplete=off input-class=pv-focus-ring data-testid=premium-secret').classes('w-full')
+                'autocomplete=off data-testid=premium-secret').classes('w-full pv-management-input')
             if not setup:
                 ui.label('借用に使うキーです。変更しない場合は空欄にしてください。').classes('pv-field-hint').props(
                     'data-testid=premium-optional-hint')
@@ -148,7 +165,7 @@ class PremiumGateDialog:
         if not create:return
         with self.legacy_slot:
             self.legacy=outlined_input('以前のパスワード',password=True).props(
-                'autofocus autocomplete=off input-class=pv-focus-ring data-testid=premium-vault-password').classes('w-full')
+                'autofocus autocomplete=off data-testid=premium-vault-password').classes('w-full pv-management-input')
             self.legacy.on('keydown.enter',lambda:self.password_dialog.submit(True))
     def _show_legacy(self,visible):
         self._reset_legacy(create=visible)
@@ -221,7 +238,7 @@ class PremiumGateDialog:
         try:
             state=self.gate.status()
             if state['retry_after']>0:
-                self.notice.set_text(f"しばらく待ってから操作してください（あと{int(state['retry_after'])+1}秒）。")
+                self.notice.set_text(f"しばらく待ってから操作してください（あと{math.ceil(state['retry_after'])}秒）。")
                 return
             vault = getattr(self.gate, 'vault', None)
             vault_state = vault.status() if vault is not None else {}
@@ -234,7 +251,8 @@ class PremiumGateDialog:
                 self._set_uid_notice('UID一覧: 未読み込み（初期設定に必要です）')
             while True:
                 if not await self._wait_password():return
-                self._set_dialog_error('')
+                self._stop_wait_timer();self._set_dialog_error('')
+                # Activation passwords are exact strings, including whitespace.
                 password=str(self.password.value or '')
                 self.confirm_button.disable()
                 try:
@@ -243,10 +261,10 @@ class PremiumGateDialog:
                     if self.closed:return
                     if error.code=='premium-password-wait':
                         # Typed but not tried: keep it and let the user press again.
-                        self._set_dialog_error(self._wait_message());continue
+                        self._start_wait_timer('');continue
                     if error.code=='premium-password-rejected':
                         self._reset_password()
-                        self._set_dialog_error(dialog_error_message(error.code)+self._wait_suffix());continue
+                        self._start_wait_timer(dialog_error_message(error.code));continue
                     raise
                 finally:
                     password=''
@@ -300,7 +318,7 @@ class PremiumGateDialog:
             state=self.gate.status()
             message=vault_unlock_error_message(error.code if isinstance(error,VaultError) else None)
             self.notice.set_text((message or '借用プレミアムを ON にできませんでした。')+
-                (f" あと{int(state['retry_after'])+1}秒待ってください。" if state['retry_after']>0 else ''))
+                (f" あと{math.ceil(state['retry_after'])}秒待ってください。" if state['retry_after']>0 else ''))
         finally:
             password=legacy_password='';secret=uid_text=''
             if not self.closed:
@@ -310,6 +328,7 @@ class PremiumGateDialog:
             if self.on_change and not self.closed:self.on_change()
     def close(self):
         if self.closed:return
+        self._stop_wait_timer()
         self.closed=True;self.password.set_value('');self.secret.set_value('')
         if self.legacy is not None:self.legacy.set_value('')
         self._clear_uids()
