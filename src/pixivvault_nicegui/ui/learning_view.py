@@ -42,6 +42,19 @@ EMPTY_BODY = ("作品を「見送る」「合わない」「いいね」「Super
               "好みの傾向を学習し、次第に精度の高いおすすめが表示されるようになります。")
 
 
+def _format_review_timestamp(value) -> str:
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text.replace('T', ' ', 1).partition('.')[0]
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    return parsed.strftime('%Y-%m-%d %H:%M:%S')
+
+
 class _ReviewSection:
     """Present review as a tab mode while retaining the existing close contract."""
     def __init__(self, view, element):
@@ -1912,7 +1925,7 @@ class LearningView:
                             title_label.props['title'] = review_title
                             with title_label:
                                 ui.tooltip(review_title)
-                            ui.label(row.get('judged_at','')).classes('pv-subtitle').style('font-size:9.5px')
+                            ui.label(_format_review_timestamp(row.get('judged_at', ''))).classes('pv-subtitle').style('font-size:9.5px')
                             if wid in self._review_detail_failed and (detail is not None or wid in self._discovery_image_ids):
                                 ui.button('取得失敗（タップで再取得）',
                                           on_click=lambda _,w=wid:self._review_retry_detail(w)).props('flat no-caps')

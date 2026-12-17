@@ -55,3 +55,15 @@ def test_m4_queue_and_failed_filter_chips_share_selected_style():
         assert token in queue_rule
         assert token in failed_rule
     assert '.pv-job-chips [aria-pressed=true] .pv-failure-chip-count' in THEME_CSS
+
+
+def test_m5_learning_review_timestamp_matches_history_format():
+    from pathlib import Path
+    from pixivvault_nicegui.ui.learning_view import _format_review_timestamp
+
+    assert _format_review_timestamp('2026-12-18T01:31:08.555356') == '2026-12-18 01:31:08'
+    assert _format_review_timestamp('2026-12-18T01:31:08') == '2026-12-18 01:31:08'
+    assert _format_review_timestamp('') == ''
+    assert _format_review_timestamp(None) == ''
+    src = (Path(__file__).resolve().parents[1] / 'src/pixivvault_nicegui/ui/learning_view.py').read_text(encoding='utf-8')
+    assert "_format_review_timestamp(row.get('judged_at', ''))" in src
