@@ -316,7 +316,10 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-trend-layout[data-mode=fold] .pv-trend-viewport { position:fixed; top:auto; z-index:24; height:auto; overflow:auto; background:var(--pv-overlay); border:1px solid var(--pv-border); border-radius:8px; }
 .pv-trend-item { height:17px; min-width:0; gap:8px; }
 .pv-trend-name { font-size:11px; color:var(--pv-muted); }
-.pv-trend-tag { flex:0 1 auto; min-width:84px; max-width:calc(100% - 196px); }
+.pv-trend-tag { flex:0 0 min(45%,calc(100% - 196px)); min-width:84px; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-rows { display:grid; grid-template-columns:fit-content(calc(100% - 196px)) 24px minmax(52px,1fr) auto; grid-template-rows:none !important; gap:8px; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-rows > .pv-trend-item { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-tag { width:auto; min-width:84px; max-width:100%; }
 .pv-trend-cap { flex:0 0 24px; width:24px; font-size:8px; }
 .pv-trend-bar { flex:1 1 52px; min-width:52px; }
 .pv-trend-count { flex:0 0 auto; min-width:96px; font-size:10.5px; text-align:right; white-space:nowrap; }
@@ -439,7 +442,7 @@ body.body--light .pv-queue-log-info { color:#23578a; }
 .pv-queue-view .pv-job-description { flex:1 1 0; min-width:0; height:30px; gap:0; }
 .pv-queue-view .pv-job-head { height:26px; min-height:26px; min-width:0; gap:8px; flex-wrap:nowrap; overflow:hidden; }
 .pv-queue-view .pv-job-head .pv-job-title { flex:1 1 100px; min-width:64px; max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:500; }
-.pv-queue-view .pv-job-id-seat { width:192px; max-width:192px; min-width:64px; flex:0 1 192px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px !important; }
+.pv-queue-view .pv-job-id-seat { width:auto; max-width:none; min-width:64px; flex:0 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:11px !important; }
 .pv-queue-view .pv-job-state { flex:0 0 66px; min-width:66px; margin-right:auto; color:var(--pv-muted); font-size:11px; }
 .pv-queue-view .pv-job-progress-count { flex:0 0 96px; width:96px; min-width:96px; text-align:right; font-size:11px; }
 .pv-queue-view .pv-job-progress { width:100%; height:4px; flex:0 0 4px; overflow:hidden; }
