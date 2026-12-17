@@ -229,7 +229,7 @@ class DemoShell:
                                 button.tooltip(description)
                             self.buttons[key] = button
             with ViewHost().classes("pv-content w-full") as self.content:
-                if services.ranking_source is not None:
+                if services.ranking_source is not None or getattr(services, 'native_profile', None) is not None:
                     from .ranking_view import RankingView
                     self.gallery = RankingView(services, card_size=self.card_size, on_size_change=self.change_card_size)
                 else:

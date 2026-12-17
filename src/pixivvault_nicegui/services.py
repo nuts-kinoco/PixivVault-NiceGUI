@@ -575,7 +575,7 @@ class ApplicationServices:
         self.shared_log = QueueLog()
         self.static_jobs = None
         self.download_writer = None
-        self.artworks = generate_demo_artworks(count)
+        self.artworks = generate_demo_artworks(count) if profile_root is None else ()
         self.library = build_library_fixture(self.artworks)
         own_cdn = getattr(getattr(live_client, '_transport', None), 'cdn', None)
         # Reuse the already bound reader's capacity so in-flight exchanges
@@ -587,7 +587,7 @@ class ApplicationServices:
         self.library_repository = None
         self.live_client = live_client
         self._remote_records = ()
-        self._cached_remote_bookmarks = None if live_client is not None else self.artworks[:110]
+        self._cached_remote_bookmarks = None if live_client is not None or profile_root is not None else self.artworks[:110]
         self._cached_local_bookmarks = () if live_client is not None else self.artworks[:40]
         self.bookmark_cache_failed = False
         self.bookmark_cache_fetched_at = None

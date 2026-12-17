@@ -983,6 +983,9 @@ class LibraryView(ViewerController):
         """Keep demo refresh immediate; real DB/network work is off the UI loop."""
         if self.closed or not self.active or self.subview != "bookmarks" or self._bookmark_refreshing:
             return
+        if (self.services.live_client is None and self.services.library_repository is None
+                and self.services.bookmark_remote_snapshot() is None):
+            return
         epoch = self.bookmark_state.begin_fetch(silent=automatic and self.bookmark_state.has_remote_cache)
         if epoch is None:
             return
