@@ -363,11 +363,11 @@ class PreferencesView:
                     with settings_group('作品の好み・判定履歴', heading_testid='preferences-learning-heading'):
                         self.learning_reset = self.build_learning_reset(
                             lambda: self.opened and self._epoch == epoch)
+                ui.label(f'ver {__version__}').props('data-testid=preferences-version').style(
+                    'font-size:11px;color:var(--pv-muted);text-align:center;width:100%')
             with ui.column().classes('w-full pv-preferences-footer'):
                 self.status = ui.label(message).classes('pv-subtitle pv-compact-status').props(
                     'data-testid=preferences-status role=status')
-                ui.label(f'ver {__version__}').props('data-testid=preferences-version').style(
-                    'font-size:11px;color:var(--pv-muted);text-align:center;width:100%')
                 with dialog_actions():
                     self.reload_button = secondary_button(
                         '変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')

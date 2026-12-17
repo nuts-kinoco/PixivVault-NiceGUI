@@ -730,10 +730,13 @@ CSS += """
 [data-testid=premium-activation-dialog] .pv-dialog-actions { margin-top:4px; padding-top:12px; border-top:1px solid var(--pv-border); gap:8px; }
 [data-testid=premium-activation-dialog] .q-btn { min-height:36px; padding-inline:14px; }
 
-.q-card.pv-preferences-card { max-height:min(664px, calc(100dvh - 48px)); padding:0; gap:0; }
+.q-card.pv-preferences-card { max-height:min(664px, calc(100dvh - 48px)); padding:0; gap:0; overflow-y:scroll; scrollbar-width:auto; scrollbar-color:var(--pv-muted) var(--pv-raised); }
+.q-card.pv-preferences-card::-webkit-scrollbar { width:10px; }
+.q-card.pv-preferences-card::-webkit-scrollbar-track { background:var(--pv-raised); }
+.q-card.pv-preferences-card::-webkit-scrollbar-thumb { background:var(--pv-muted); border-radius:5px; border:2px solid var(--pv-raised); }
 .pv-preferences-top { position:sticky; top:0; z-index:2; background:var(--pv-surface);
   padding:12px 16px; border-bottom:1px solid var(--pv-border); }
-.pv-preferences-footer { position:sticky; bottom:0; z-index:2; gap:4px; padding:6px 16px 10px; background:var(--pv-surface); border-top:1px solid var(--pv-border); }
+.pv-preferences-footer { position:sticky; bottom:0; z-index:2; gap:4px; padding:8px 16px 10px; background:var(--pv-surface); border-top:1px solid var(--pv-border); box-shadow:0 -4px 12px rgba(0,0,0,.18); }
 .pv-preferences-card { scroll-padding-top:56px; scroll-padding-bottom:90px; }
 .pv-preferences-footer .pv-compact-status { width:100%; }
 .pv-preferences-content { padding:var(--pv-gap); gap:var(--pv-gap); }

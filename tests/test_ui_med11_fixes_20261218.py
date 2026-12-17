@@ -128,3 +128,27 @@ def test_m7_library_refresh_colors_and_toolbar_sizing_and_divider():
             assert nbtn.props.get('color') is None and 'text-primary' not in nbtn.classes
     finally:
         client.delete()
+
+
+def test_m8_preferences_version_moves_to_scroll_end_and_scrollbar_visible():
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.preferences import SPECS
+    from pixivvault_nicegui.ui.preferences_view import PreferencesView
+    from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
+
+    store = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={s.key: s.default for s in SPECS}, revision=1))
+    client = Client(ui.page('/_med11_m8'))
+    try:
+        with client:
+            view = PreferencesView(store)
+            view.open()
+            content = next(e for e in view.dialog.descendants() if 'pv-preferences-content' in getattr(e, 'classes', []))
+            footer = next(e for e in view.dialog.descendants() if 'pv-preferences-footer' in getattr(e, 'classes', []))
+            assert any(getattr(e, 'props', {}).get('data-testid') == 'preferences-version' for e in content.descendants())
+            assert not any(getattr(e, 'props', {}).get('data-testid') == 'preferences-version' for e in footer.descendants())
+            assert 'overflow-y:scroll' in THEME_CSS.split('.q-card.pv-preferences-card {', 1)[1].split('}', 1)[0]
+            assert '.q-card.pv-preferences-card::-webkit-scrollbar-thumb' in THEME_CSS
+            view.close()
+    finally:
+        client.delete()
