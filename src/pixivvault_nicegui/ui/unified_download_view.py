@@ -215,6 +215,10 @@ class UnifiedDownloadView:
         self._read_bookmark_layout()
         self._mirrored: set[str] = set()
         self._counts_at = float("-inf")
+        self._counts_revision = 0
+        self._counts_failed_revision = None
+        self._counts_lock = asyncio.Lock()
+        self._counts_task = None
         self._unsubscribe = None
         self._unsubscribe_following = None
         self._rows: dict[str, dict] = {}
@@ -680,8 +684,8 @@ class UnifiedDownloadView:
     async def reload(self, *, force_counts=False):
         """作者表をフォロー台帳（ローカル）から読み直す。通信はしない。
 
-        保存済み件数の集計は重いので、直近 30 秒以内に読んだ値があれば読み直さない
-        （実行が終わったときだけ force_counts で読み直す）。
+        保存済み件数の集計は、保存完了や一括実行終了の通知がなければ
+        直近 30 秒以内に読んだ値を使う。
         """
         if self.closed:
             return False
@@ -714,22 +718,48 @@ class UnifiedDownloadView:
                 pass  # Keep the history hidden until the reader is verified.
             if self.closed:
                 return False
-        counts = getattr(self.services, "saved_author_counts", None)
-        now = time.monotonic()
-        if callable(counts) and (force_counts or now - self._counts_at >= 30.0):
-            try:
-                self.work_counts = dict(await asyncio.to_thread(counts))
-                self._counts_at = time.monotonic()
-            except Exception:
-                self.work_counts = {}
-            if self.closed:
-                return False
+        await self._read_saved_counts(force=force_counts)
+        if self.closed:
+            return False
         self._loaded = True
         self.sync_engine()
         self.refresh_resumable()
         self.refresh_bookmark_layout()
         self.render_all()
         return True
+
+    def _settled_save_revision(self):
+        revision = getattr(self.services, 'settled_managed_save_revision', None)
+        return revision() if callable(revision) else None
+
+    async def _read_saved_counts(self, *, force=False, after_save=False):
+        counts = getattr(self.services, 'saved_author_counts', None)
+        async with self._counts_lock:
+            if self.closed or not callable(counts):
+                return False
+            revision = self._settled_save_revision()
+            changed = revision is not None and revision != self._counts_revision
+            if after_save and (not changed or revision == self._counts_failed_revision):
+                return False
+            if not (force or changed) and time.monotonic() - self._counts_at < 30.0:
+                return False
+            try:
+                work_counts = dict(await asyncio.to_thread(counts))
+            except Exception:
+                self._counts_failed_revision = revision
+                return False
+            if self.closed:
+                return False
+            self.work_counts = work_counts
+            self._counts_at = time.monotonic()
+            if revision is not None:
+                self._counts_revision = revision
+            self._counts_failed_revision = None
+            return True
+
+    async def _refresh_counts_after_save(self):
+        if await self._read_saved_counts(after_save=True) and self.active:
+            self.render_list()
 
     def apply_authors(self, rows):
         self._replace_authors(rows, None)
@@ -1262,6 +1292,10 @@ class UnifiedDownloadView:
         """0.4 秒ごと: エンジンの進捗イベントを取り込み、状態を画面へ写す。UI スレッドで呼ぶ。"""
         if self.closed or not self.active:
             return
+        if self._loaded and (self._counts_task is None or self._counts_task.done()):
+            revision = self._settled_save_revision()
+            if revision is not None and revision not in (self._counts_revision, self._counts_failed_revision):
+                self._counts_task = asyncio.create_task(self._refresh_counts_after_save())
         rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
         if rate_stopped != getattr(self, '_last_rate_stopped', False):
             self._last_rate_stopped = rate_stopped
@@ -1818,6 +1852,7 @@ class UnifiedDownloadView:
         active = bool(active)
         if active != self.active:
             self.epoch += 1
+            self._counts_failed_revision = None
         self.active = active
         self.root.props["data-active"] = str(active).lower()
         self.root.update()

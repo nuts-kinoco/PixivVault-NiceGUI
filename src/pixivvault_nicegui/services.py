@@ -558,6 +558,8 @@ class ApplicationServices:
         self._follow_account_by_owner = {}
         self._author_owned_pins: dict[str, frozenset[str]] = {}
         self._managed_receipts = ()
+        self._managed_save_revision = 0
+        self._managed_library_revision = 0
         self._managed_catalog_snapshot = None
         self._managed_unreadable_works = ()
         self._last_logged_unreadable_works = ()
@@ -752,7 +754,8 @@ class ApplicationServices:
                 self.static_jobs = JobService(
                     job_request_runner(self._run_managed_job), self.managed_downloads.storage_path,
                     dispatch_admission=(self._admit_managed_job
-                                        if self.managed_network_stop is not None else None))
+                                        if self.managed_network_stop is not None else None),
+                    terminal_callback=self._managed_job_finished)
                 self.jobs = self.static_jobs
                 self._managed_requests = ManagedDownloadRequests(self.managed_downloads.root)
                 for job in self.jobs.snapshot():
@@ -2874,6 +2877,27 @@ class ApplicationServices:
     def _admit_managed_job(self, job):
         return self.managed_network_stop.admit_job(job) and not self.process_rate_stopped
 
+    def _managed_job_finished(self, job):
+        # This callback runs on the single static queue worker after commit.
+        if job.state == 'done':
+            self._managed_save_revision += 1
+
+    def settled_managed_save_revision(self):
+        """Return a revision ready for local reads after queue/batch activity settles."""
+        jobs = self.static_jobs
+        if self.closing or jobs is None:
+            return None
+        revision = self._managed_save_revision
+        if getattr(self.batch_runs, 'state', None) in ('running', 'stopping'):
+            return None
+        if not jobs.faulted and any(job.state in ('queued', 'running', 'stopping') for job in jobs.snapshot()):
+            return None
+        return revision
+
+    @property
+    def managed_library_revision(self):
+        return self._managed_library_revision
+
     def _run_managed_job(self, job, context):
         # enqueue starts its worker before returning. Wait until the accepting
         # thread has the durable job ID, then bind the record to that ID only.
@@ -3131,38 +3155,60 @@ class ApplicationServices:
             self._validate_library_ids(result[0] if method == 'library_snapshot_with_previews' else result)
         return result
 
+    def _prepare_managed_library(self, snapshot, catalog, local, legacy_snapshot, legacy_local):
+        if legacy_snapshot is None:
+            return catalog, None
+        from .composite_library import compose_library, CompositeLocalCatalog
+        from .local_media_adapter import ReadonlyLocalMediaCatalog
+
+        legacy_catalog = None
+        try:
+            projected_legacy = legacy_snapshot
+            projected_local = legacy_local
+            if self.legacy_quarantine is not None:
+                projected_legacy, legacy_catalog = self.legacy_quarantine.project(legacy_snapshot)
+                by_id = {work.work_id: work.artwork for work in projected_legacy.works}
+                projected_local = tuple(by_id[item.work_id] for item in legacy_local if item.work_id in by_id)
+            else:
+                legacy_catalog = ReadonlyLocalMediaCatalog(self.library_image_root, legacy_snapshot)
+            composition = compose_library(
+                projected_legacy, snapshot, projected_local, local,
+                managed_source_pages=catalog.source_pages,
+                managed_original_page_counts={receipt['work_id']: receipt['page_count']
+                                              for _, receipt, _ in catalog.receipts})
+            provider = CompositeLocalCatalog(composition, legacy_catalog=legacy_catalog, managed_catalog=catalog)
+            return provider, composition
+        except BaseException:
+            if legacy_catalog is not None:
+                legacy_catalog.close()
+            raise
+
+    def _read_managed_library(self, legacy_snapshot, legacy_local):
+        from .managed_download_catalog import build_managed_library
+
+        snapshot, catalog, local = build_managed_library(self.managed_downloads)
+        try:
+            prepared = self._prepare_managed_library(snapshot, catalog, local, legacy_snapshot, legacy_local)
+        except BaseException:
+            catalog.close()
+            raise
+        return snapshot, catalog, local, prepared
+
     def _publish_managed_library(self, snapshot, catalog, local, *,
                                  legacy_snapshot, legacy_local, records,
-                                 reader=_CURRENT_IMAGE_READER, preview_urls=_CURRENT_IMAGE_READER):
+                                 reader=_CURRENT_IMAGE_READER, preview_urls=_CURRENT_IMAGE_READER,
+                                 prepared=None):
         """Publish one matching source selection, DTO snapshot and image owner."""
         provider = catalog
-        legacy_catalog = remote = preview = None
-        composition = None
+        remote = preview = None
         try:
+            if prepared is None:
+                prepared = self._prepare_managed_library(snapshot, catalog, local, legacy_snapshot, legacy_local)
+            provider, composition = prepared
             receipts = catalog.receipts
             managed_version = catalog.snapshot
-            visible_snapshot = snapshot
-            visible_local = tuple(local)
-            if legacy_snapshot is not None:
-                from .composite_library import compose_library, CompositeLocalCatalog
-                from .local_media_adapter import ReadonlyLocalMediaCatalog
-                projected_legacy=legacy_snapshot
-                projected_local=legacy_local
-                if self.legacy_quarantine is not None:
-                    projected_legacy,legacy_catalog=self.legacy_quarantine.project(legacy_snapshot)
-                    by_id={work.work_id:work.artwork for work in projected_legacy.works}
-                    projected_local=tuple(by_id[item.work_id] for item in legacy_local if item.work_id in by_id)
-                else:
-                    legacy_catalog = ReadonlyLocalMediaCatalog(self.library_image_root, legacy_snapshot)
-                composition = compose_library(
-                    projected_legacy, snapshot, projected_local, local,
-                    managed_source_pages=catalog.source_pages,
-                    managed_original_page_counts={receipt['work_id']: receipt['page_count']
-                                                  for _, receipt, _ in receipts})
-                provider = CompositeLocalCatalog(composition,
-                    legacy_catalog=legacy_catalog, managed_catalog=catalog)
-                visible_snapshot = composition.snapshot
-                visible_local = composition.local_bookmarks
+            visible_snapshot = composition.snapshot if composition is not None else snapshot
+            visible_local = composition.local_bookmarks if composition is not None else tuple(local)
             remote = self._remote_images(records, reader=reader)
             preview = self._legacy_preview_images(preview_urls, reader=reader)
             self.images.publish(provider, remote, preview)
@@ -3170,8 +3216,6 @@ class ApplicationServices:
             try:
                 provider.close()
             finally:
-                if legacy_catalog is not None and provider is catalog:
-                    legacy_catalog.close()
                 if remote is not None:
                     remote.close()
                 if preview is not None:
@@ -3605,26 +3649,35 @@ class ApplicationServices:
             return "pixiv-readonly"
         return "library-readonly" if self.library_repository is not None else "synthetic"
 
-    async def refresh_library_snapshot(self) -> LibrarySnapshot:
+    async def refresh_library_snapshot(self, *, pending_only=False) -> LibrarySnapshot:
         if not self.library_refresh_available:
             return self.library_snapshot()
         async with self._library_refresh_lock:
             if self.closing:
                 raise RuntimeError("application services are closed")
             if self.managed_downloads is not None:
-                from .managed_download_catalog import build_managed_library
+                if pending_only:
+                    revision = self.settled_managed_save_revision()
+                    if revision is None or revision == self._managed_library_revision:
+                        return self.library
+                else:
+                    revision = self._managed_save_revision
                 legacy_snapshot = self._legacy_library_snapshot
                 if self.library_repository is not None:
                     legacy_snapshot, preview_urls = await asyncio.to_thread(self._read_legacy_source, 'library_snapshot_with_previews')
                 else:
                     preview_urls = _CURRENT_IMAGE_READER
-                snapshot, catalog, local = await asyncio.to_thread(build_managed_library, self.managed_downloads)
+                legacy_local = self._legacy_local_bookmarks
+                snapshot, catalog, local, prepared = await asyncio.to_thread(
+                    self._read_managed_library, legacy_snapshot, legacy_local)
                 if self.closing:
-                    catalog.close()
+                    prepared[0].close()
                     raise RuntimeError("application services are closed")
                 self._publish_managed_library(snapshot, catalog, local,
-                    legacy_snapshot=legacy_snapshot, legacy_local=self._legacy_local_bookmarks,
-                    records=self._remote_records, preview_urls=preview_urls)
+                    legacy_snapshot=legacy_snapshot, legacy_local=legacy_local,
+                    records=self._remote_records, preview_urls=preview_urls, prepared=prepared)
+                # A completion during the disk read still needs a later refresh.
+                self._managed_library_revision = revision
                 return self.library
             snapshot, preview_urls = await asyncio.to_thread(self._read_legacy_source, 'library_snapshot_with_previews')
             if self.closing:
@@ -3986,6 +4039,7 @@ class ApplicationServices:
                 if self.managed_downloads is not None:
                     progress('catalog')
                     from .managed_download_catalog import build_managed_library
+                    managed_revision = self._managed_save_revision
                     prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
                     catalog = prepared[1]
                 check_current_read()
@@ -4007,6 +4061,7 @@ class ApplicationServices:
                             legacy_snapshot=self._legacy_library_snapshot,
                             legacy_local=local if self.library_repository is not None else (),
                             records=records or (), reader=reader)
+                        self._managed_library_revision = managed_revision
                         adopted = True
                         local = self._cached_local_bookmarks
                     else:
