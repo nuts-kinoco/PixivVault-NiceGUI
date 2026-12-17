@@ -66,7 +66,10 @@ async def test_ugoira_confirmation_pins_verified_author(
     client = Client(ui.page('/_fix_z_ugoira'))
     try:
         with client:
-            service = SimpleNamespace(ugoira=owner, enqueue_ugoira_selection=owner.enqueue_selection)
+            service = SimpleNamespace(ugoira=owner, live_client=reader, closing=False,
+                                      enqueue_ugoira_selection=owner.enqueue_selection)
+            for name in ('_save_read_scope', 'preview_ugoira_save'):
+                setattr(service, name, getattr(ApplicationServices, name).__get__(service))
             view = UgoiraDownloadView(service, navigate=lambda _: None)
             view.work.set_value('123')
             view.author.set_value(given_author)
