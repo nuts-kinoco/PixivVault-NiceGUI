@@ -246,14 +246,17 @@ class NovelDownloadView:
         work_id, output_format = self.work_id, self.output_format
         self._sync()
         try:
+            args = (work_id, output_format)
             if self.presentation.practical:
                 author = str(self.author_input.value or '').strip()
                 chapters = tuple(x.strip() for x in str(self.chapters_input.value or '').split(',') if x.strip())
                 title = str(self.series_input.value or '').strip() or None
                 self.presentation.select(work_id, author)
-                selection = await asyncio.to_thread(self.presentation.preview, work_id, output_format, chapters, title)
-            else:
-                selection = await asyncio.to_thread(self.presentation.preview, work_id, output_format)
+                args += (chapters, title)
+            async with self.services._save_read_scope(
+                    self.services.live_client,
+                    is_current=lambda: self._valid(captured[0]) and captured[1] == self.selection_revision):
+                selection = await asyncio.to_thread(self.presentation.preview, *args)
             if not self._valid(captured[0]) or captured[1] != self.selection_revision:
                 return False
             self.selection = selection

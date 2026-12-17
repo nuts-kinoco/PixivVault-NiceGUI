@@ -371,7 +371,14 @@ def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
         raise CookieSourceRejected() from None
 
 
-def _check_time(deadline: float) -> None:
+@dataclass
+class _ReadBudget:
+    until: float
+
+
+def _check_time(deadline: float | _ReadBudget) -> None:
+    if isinstance(deadline, _ReadBudget):
+        deadline = deadline.until
     if time.monotonic() >= deadline:
         raise ReadDeadlineExceeded()
 
@@ -1056,15 +1063,15 @@ class LivePixivReadClient:
                 return proof
             return None
 
-    def _get(self, kind: str, url: str, *, deadline: float, capture_cookies=False, display_cdn=False):
-        from .job_service import JobRequestPaused
+    def _get(self, kind: str, url: str, *, deadline: float | _ReadBudget, capture_cookies=False, display_cdn=False):
         from .request_policy import request_checkpoint
 
+        budget = deadline if isinstance(deadline, _ReadBudget) else _ReadBudget(deadline)
         while True:
             try:
                 return LivePixivReadClient._get_with_policy(
-                    self, kind, url, deadline=deadline, capture_cookies=capture_cookies, display_cdn=display_cdn)
-            except (JobRequestPaused, _ReadCookieAdvanced) as error:
+                    self, kind, url, budget=budget, capture_cookies=capture_cookies, display_cdn=display_cdn)
+            except _ReadCookieAdvanced as error:
                 if (getattr(error, 'gate_cleanup_errors', ())
                         or getattr(error, 'cleanup_failed', False)
                         or getattr(error, 'stop_status_unverified', False)):
@@ -1073,15 +1080,19 @@ class LivePixivReadClient:
                 # durable GET intent. Each preparation keeps the same deadline.
                 request_checkpoint()
 
-    def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
+    def _get_with_policy(self, kind, url, *, budget, capture_cookies, display_cdn):
         from .gate_refusal_state import gate_request_route
-        from .request_policy import execute_single_get, request_scope
+        from .job_service import JobRequestPaused
+        from .request_policy import execute_single_get, request_checkpoint, request_scope
         scoped_deadline = _READ_DEADLINE.get()
-        if scoped_deadline is not None:
-            deadline = min(deadline, scoped_deadline)
+
+        def deadline():
+            return budget.until if scoped_deadline is None else min(budget.until, scoped_deadline)
+
         coordinator = getattr(self, '_expiry_coordinator', None)
         cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
-        def attempt():
+
+        def prepare():
             if coordinator is not None:
                 with coordinator.lock:
                     epoch = getattr(self, '_auth_epoch', 0)
@@ -1093,7 +1104,24 @@ class LivePixivReadClient:
                         raise
             options = ({'display_cdn': True, 'display_transport': cdn}
                        if display_cdn and kind == 'image' else {})
-            return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
+            return self._get_once(kind, url, deadline=deadline(), capture_cookies=capture_cookies, **options)
+
+        def attempt():
+            while True:
+                try:
+                    return prepare()
+                except JobRequestPaused as error:
+                    if (not getattr(error, '_serial_get_unsent', False)
+                            or getattr(error, 'gate_cleanup_errors', ())
+                            or getattr(error, 'cleanup_failed', False)
+                            or getattr(error, 'stop_status_unverified', False)):
+                        raise
+                    # The gate and durable intent have unwound. Extend the
+                    # read budget only by time parked outside them. Keep the
+                    # hard scoped deadline and the policy's attempt counter.
+                    paused_at = time.monotonic()
+                    request_checkpoint()
+                    budget.until += time.monotonic() - paused_at
 
         with request_scope(checkpoint=self._ensure_open):
             policy = self._retry_policy
@@ -1397,7 +1425,7 @@ class LivePixivReadClient:
     def _probe_identity(self, identity, epoch, *, deadline=None):
         from .request_policy import request_checkpoint
 
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS if deadline is None else deadline
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS) if deadline is None else deadline
         homepage = self._get("home", API_ORIGIN + "/", deadline=deadline)
         actual = _identity_from_home(homepage)
         # A different principal given by the server revokes the old proof
@@ -1475,7 +1503,7 @@ class LivePixivReadClient:
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
         uid = self._assert_identity(my_user_id)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         category = "novels" if novel else "illusts"
         seen: set[str] = set()
         total = 0
@@ -1483,7 +1511,7 @@ class LivePixivReadClient:
         next_offset = start_offset
         for page_no in range(MAX_ROUTE_PAGES):
             if bookmark_page_is_monitored():
-                deadline = time.monotonic() + MAX_OPERATION_SECONDS
+                deadline.until = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             offset = page_no * BOOKMARK_PAGE_SIZE if max_results is None else next_offset
             if max_results is not None and offset >= MAX_BOOKMARKS_PER_ROUTE:
@@ -1615,14 +1643,14 @@ class LivePixivReadClient:
         if rest_type not in ('show', 'hide'):
             raise DestinationRejected()
         uid = self._assert_identity(my_user_id)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         found: list[dict] = []
         seen: set[str] = set()
         offset = 0
         page_size = FOLLOWING_PAGE_SIZE
         for page in range((MAX_FOLLOWED_AUTHORS // 24) + 3):
             if bookmark_page_is_monitored():
-                deadline = time.monotonic() + MAX_OPERATION_SECONDS
+                deadline.until = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             query = urlencode({'offset': offset,
                                'limit': page_size, 'rest': rest_type,
@@ -1724,7 +1752,7 @@ class LivePixivReadClient:
         expected_identity, _ = self._identity_snapshot()
         if expected_identity is None:
             expected_identity = self.verify_identity()
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         try:
             body = self._json('author_all',
                               f'{API_ORIGIN}/ajax/user/{uid}/profile/all', deadline=deadline)
@@ -2141,7 +2169,7 @@ class LivePixivReadClient:
             raise ValueError('invalid early exit checker')
         uid = _identifier(user_id)
         ids = sorted(self.get_author_novel_ids(uid), key=int, reverse=True)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         output = []
         for offset in range(0, len(ids), 48):
             _check_time(deadline)

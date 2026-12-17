@@ -714,7 +714,9 @@ class RankingView(RankingCardMenus):
             return (not self.closed and self.active and self.epoch == epoch
                     and self._ranking_stop_notice == previous)
 
-        while current():
+        for _ in range(20):
+            if not current():
+                return
             message, busy = await asyncio.to_thread(self._observe_ranking_stop, previous)
             if not current() or self._sync_process_stop():
                 return

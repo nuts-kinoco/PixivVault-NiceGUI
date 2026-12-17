@@ -25,7 +25,7 @@ from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_
 from .author_download import Difference
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
 from .acquisition_stop import is_gate_lock_contention, stop_code
-from .request_policy import SAVE_GATE_WAIT_SECONDS, request_scope
+from .request_policy import SAVE_GATE_WAIT_SECONDS, check_read_gate, request_scope
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
@@ -266,6 +266,7 @@ class BatchRunEngine:
         self._monotonic = monotonic
         self._cond = Condition(RLock())
         self._pause_generation = 0
+        self._download_state = None
         self._stop = False
         self._paused = False
         self._current = None
@@ -505,14 +506,21 @@ class BatchRunEngine:
     def _request_checkpoint(self):
         from .job_service import JobCancelled
         try:
-            self._check_state()
+            if self._download_state is None:
+                self._check_state()
+            else:
+                self._check_download_state(*self._download_state)
         except RunStopped:
             raise JobCancelled('batch stopped') from None
 
-    def _request_wait_checkpoint(self):
-        from .job_service import JobCancelled, JobRequestPaused
+    def _request_stop_checkpoint(self):
+        from .job_service import JobCancelled
         if self._stop or self.port.closing:
             raise JobCancelled('batch stopped')
+
+    def _request_wait_checkpoint(self):
+        from .job_service import JobRequestPaused
+        self._request_stop_checkpoint()
         if self._paused:
             raise JobRequestPaused()
 
@@ -666,15 +674,12 @@ class BatchRunEngine:
 
     def _wait_for_gate(self):
         # This local admission check can repeat without replaying author reads.
-        deadline = self._monotonic() + SAVE_GATE_WAIT_SECONDS
-        while True:
-            self._check_state()
-            if self._gate(defer_busy=True):
-                return
-            remaining = deadline - self._monotonic()
-            if remaining <= 0:
-                raise GateClosed('network_gate_busy')
-            self._sleep(min(self.poll_seconds, remaining))
+        self._check_state()
+        try:
+            check_read_gate(self.port.require_allowed, ensure_open=self._request_stop_checkpoint)
+        except Exception as error:
+            _propagate_stop(error)
+            raise
 
     def _target_for(self, author_id):
         # Original core.py:1185-1189: an author's own setting beats the run's toggle.
@@ -819,6 +824,13 @@ class BatchRunEngine:
         if hook is not None and refs:
             hook(refs)
 
+    def _check_download_state(self, inflight, scope):
+        jobs_held = self._check_state(inflight=inflight)
+        if scope is not None:
+            self.port.verify_author_scope(scope)
+        if jobs_held:
+            self._release_jobs([ref for ref, _ in inflight.values()])
+
     def _retire(self):
         """Ask the port to free finished jobs; True when done (or never going to be possible)."""
         if not self._settled or self._retire_disabled:
@@ -846,13 +858,11 @@ class BatchRunEngine:
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
         pending = list(queue)
         drain_since = pending_operation = gate_busy_since = None
+        generation = self._pause_generation
+        self._download_state = inflight, scope
         try:
             while pending or inflight:
-                jobs_held = self._check_state(inflight=inflight)
-                if scope is not None:
-                    self.port.verify_author_scope(scope)
-                if jobs_held:
-                    self._release_jobs([ref for ref, _ in inflight.values()])
+                self._check_download_state(inflight, scope)
                 progressed = False
                 draining = len(self._settled) >= self._next_drain_at and not self._retire_disabled
                 if draining and drain_since is None:
@@ -865,6 +875,9 @@ class BatchRunEngine:
                     drain_since, draining = None, False
                     self._next_drain_at = len(self._settled) + self.retire_every
                 while pending and not holding and len(inflight) < self.max_in_flight:
+                    if generation != self._pause_generation:
+                        generation = self._pause_generation
+                        gate_busy_since = None
                     # An accepted author's worker may be inside a guarded GET.
                     # Recheck admission before dispatch, while still polling it.
                     if not self._gate(defer_busy=True):
@@ -956,6 +969,8 @@ class BatchRunEngine:
             if inflight:
                 self.port.stop_jobs([ref for ref, _ in inflight.values()])
             raise
+        finally:
+            self._download_state = None
         if settle_author and unsettled:
             self.port.settle(author_id, scope=scope)
         self._retire()  # best effort at the author boundary; carried over when not yet safe
