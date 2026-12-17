@@ -165,6 +165,19 @@ def _record(work):
         page_count_known=work.page_count is not None or work.illust_type == 2)
 
 
+def read_remote_viewer_record(reader, work_id):
+    """Resolve the displayed work and its media type through the bound reader."""
+    read = getattr(reader, 'get_discovery_work', None)
+    if not callable(read):
+        raise RecommendationMediaUnavailable()
+    raw = read(work_id)
+    candidate = RecommendationWork.from_record(raw)
+    if candidate.work_id != work_id or candidate.illust_type is None or not candidate.author_id:
+        raise RecommendationMediaUnavailable()
+    return replace(_record(candidate), x_restrict=candidate.x_restrict,
+                   first_view_url=raw.get('first_view_url') if type(raw) is dict else None)
+
+
 def _local_snapshot(services):
     """Observe a local catalog inside one retained, immutable version."""
     acquire = getattr(services, 'acquire_library_images', None)
@@ -442,17 +455,10 @@ class RecommendationMediaSnapshot:
         self.ensure_source(work_id)
         reader = (getattr(self.services, 'live_client', None)
                   or getattr(getattr(self.services, 'ranking_source', None), 'reader', None))
-        read = getattr(reader, 'get_discovery_work', None)
-        if not callable(read):
+        record = read_remote_viewer_record(reader, work_id)
+        if work.author_id and record.author_id != work.author_id:
             raise RecommendationMediaUnavailable()
-        raw = read(work_id)
-        candidate = RecommendationWork.from_record(raw)
-        if (candidate.work_id != work_id or candidate.illust_type is None
-                or not candidate.author_id
-                or (work.author_id and candidate.author_id != work.author_id)):
-            raise RecommendationMediaUnavailable()
-        return replace(_record(candidate), x_restrict=candidate.x_restrict,
-                       first_view_url=raw.get('first_view_url') if type(raw) is dict else None)
+        return record
 
     @property
     def borrowed_view_observer(self):
