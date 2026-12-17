@@ -941,14 +941,19 @@ class LibraryView(ViewerController):
             if self._viewer_state.viewer_open and self.bookmarks is not None:
                 self.bookmarks.refresh()
 
-    def _refresh_bookmark_projection(self):
+    def _refresh_bookmark_projection(self, *, refresh_local=False):
+        if refresh_local:
+            self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
         if self._viewer_state.viewer_open:
             self._bookmark_projection_pending = True
             return
         # An unchanged library can skip the reload. Publish the bookmark list once either way.
+        if not refresh_local:
+            self._sync_managed_bookmarks()
         self.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
         if self.bookmarks is not None:
             self.bookmarks.refresh()
+        self._acknowledge_managed_save()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
         self._bookmark_open_epoch += 1
@@ -1192,6 +1197,10 @@ class LibraryView(ViewerController):
                 self._sync_recovery_notice()
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
+                if refresh_bookmark_view:
+                    if self._sync_managed_bookmarks() and self.bookmarks is not None:
+                        self.bookmarks.refresh(reset_controls=not after_viewer)
+                    self._acknowledge_managed_save()
                 return
         self._reload_after_viewer = False
         self._history_only_after_viewer = False
@@ -1279,8 +1288,10 @@ class LibraryView(ViewerController):
                 or previous.token != local.token):
             self._clear_pages()
         previous.close()
-        if self.bookmarks is not None and refresh_bookmark_view:
-            self.bookmarks.refresh(reset_controls=not after_viewer)
+        if refresh_bookmark_view:
+            self._sync_managed_bookmarks()
+            if self.bookmarks is not None:
+                self.bookmarks.refresh(reset_controls=not after_viewer)
         # The dedicated bookmark tab constructs its viewer state on open.
         if self.navigation_view != 'bookmarks':
             self._build_viewer_state()
@@ -1294,12 +1305,31 @@ class LibraryView(ViewerController):
         self._schedule_legacy_capacity_restore()
         if preserve:
             self._restore_scroll(self.pages_scroll if state.selected_author is not None else self.authors_scroll)
+        if refresh_bookmark_view:
+            self._acknowledge_managed_save()
+
+    def _sync_managed_bookmarks(self):
+        if self.bookmark_state is None or self._managed_save_seen == self.services.managed_library_revision:
+            return False
+        self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
+        return True
+
+    def _acknowledge_managed_save(self):
+        if not (self.load_error or self.refresh_error):
+            self._managed_save_seen = self.services.managed_library_revision
+            if self._managed_save_failed is not None and self._managed_save_failed <= self._managed_save_seen:
+                self._managed_save_failed = None
 
     async def _refresh_after_managed_save(self):
         if self.closed or not self.active or self._refreshing:
             return
         revision = self.services.settled_managed_save_revision()
         if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
+            deferred = self._bookmark_projection_pending or (
+                self._reload_after_viewer and not self._history_only_after_viewer)
+            if (self._viewer_state.viewer_open and deferred
+                    and self.services.managed_library_revision >= revision):
+                return
             await self._refresh_from_disk(managed_revision=revision)
 
     async def refresh_from_disk(self) -> None:
@@ -1330,17 +1360,15 @@ class LibraryView(ViewerController):
                     epoch == self._refresh_epoch):
                 # Keep searches/selections made while disk I/O was in progress.
                 # A full reload or tab leave still invalidates state/epoch ownership.
-                if managed_revision is not None:
-                    published = self.services.managed_library_revision
-                    if published < managed_revision:
-                        return
-                    self._managed_save_seen = published
-                self._managed_save_failed = None
+                published = self.services.managed_library_revision
+                if managed_revision is not None and published < managed_revision:
+                    return
                 if self.bookmark_state is not None:
-                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                    self._refresh_bookmark_projection()
+                    self._refresh_bookmark_projection(refresh_local=True)
                 else:
                     self.reload(preserve=True, after_viewer=True)
+                if not self._viewer_state.viewer_open and (self.load_error or self.refresh_error):
+                    self._managed_save_failed = published
         finally:
             if epoch == self._refresh_epoch:
                 self._refreshing = False
@@ -2236,8 +2264,9 @@ class LibraryView(ViewerController):
         if not self.closed and self.active:
             with self.client:
                 if self.bookmark_state is not None:
-                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                self.reload(preserve=True, after_viewer=True)
+                    self._refresh_bookmark_projection(refresh_local=True)
+                else:
+                    self.reload(preserve=True, after_viewer=True)
 
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
@@ -2259,7 +2288,8 @@ class LibraryView(ViewerController):
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         self._sync_card_grids_active()
         if active:
-            if changed and self.services.library_snapshot() is not self.state.snapshot:
+            if changed and (self.services.library_snapshot() is not self.state.snapshot
+                            or self.services.managed_library_revision != self._managed_save_seen):
                 self.reload(preserve=True, after_viewer=True)
             self.refresh_search_scope()
             if self._reload_after_viewer:

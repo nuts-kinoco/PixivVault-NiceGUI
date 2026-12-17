@@ -50,7 +50,8 @@ class UgoiraDownloadView:
         captured=self.epoch,self.revision
         wid,aid,fmt=str(self.work.value or '').strip(),str(self.author.value or '').strip(),self.format.value
         try:
-            selection=await asyncio.to_thread(self.services.ugoira.preview,wid,aid,fmt)
+            selection = await self.services.preview_ugoira_save(
+                wid, aid, fmt, is_current=lambda: self.valid(captured[0]) and self.revision == captured[1])
             if not self.valid(captured[0]) or self.revision!=captured[1]: return
             self.selection,self.operation=selection,uuid4().hex
             spec=selection.spec

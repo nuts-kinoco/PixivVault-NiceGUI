@@ -349,7 +349,7 @@ class _SerialGetNotSent(Exception):
 @dataclass
 class _SerialGetAdmission:
     deadline: float
-    ensure_open: Callable[[], None]
+    ensure_open: Callable[[], None] | None
     waiting: bool = True
     save_wait_until: float | None = None
 
@@ -400,7 +400,8 @@ def known_stop_transfer():
 @contextmanager
 def serial_get_wait(deadline, ensure_open):
     if _EXPLICIT_GATE_WAIT.get():
-        deadline = min(deadline, time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS)
+        explicit_deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
+        deadline = explicit_deadline if deadline is None else min(deadline, explicit_deadline)
     admission = _SerialGetAdmission(deadline, ensure_open)
     token = _SERIAL_GET_WAIT.set(admission)
     try:
@@ -418,7 +419,10 @@ def dispatch_serial_get(operation, *, deadline, ensure_open):
             return operation()
 
         admission.save_wait_until = time.monotonic() + SAVE_GATE_WAIT_SECONDS
+        if admission.deadline is None:
+            admission.deadline = admission.save_wait_until
         while True:
+            serial_get_checkpoint()
             try:
                 return operation()
             except ManagedNetworkGateBusy as error:
@@ -431,7 +435,30 @@ def dispatch_serial_get(operation, *, deadline, ensure_open):
             remaining = min(admission.save_wait_until, admission.deadline) - time.monotonic()
             if remaining > 0:
                 time.sleep(min(_SAVE_GATE_POLL_SECONDS, remaining))
-            serial_get_checkpoint()
+
+
+def check_read_gate(operation, *, ensure_open=None, explicit=False):
+    """Check permission before a save or an explicit list read. No wire is entered."""
+    from .job_service import JobRequestPaused
+    from .managed_network_stop_gate import _carry_gate_cleanup
+
+    if not (_SCOPE.get().wait_for_save_gate or explicit):
+        return operation()
+    while True:
+        try:
+            if _SCOPE.get().wait_for_save_gate:
+                return dispatch_serial_get(operation, deadline=None, ensure_open=ensure_open)
+            deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
+            with serial_get_wait(deadline, ensure_open):
+                return operation()
+        except _SerialGetNotSent as refusal:
+            error = _carry_gate_cleanup(refusal, refusal.error)
+            if (not _SCOPE.get().wait_for_save_gate or not isinstance(error, JobRequestPaused)
+                    or getattr(error, 'gate_cleanup_errors', ())
+                    or getattr(error, 'cleanup_failed', False)
+                    or getattr(error, 'stop_status_unverified', False)):
+                raise error from None
+            request_checkpoint()
 
 
 def serial_get_is_waiting():
@@ -456,14 +483,25 @@ def serial_get_checkpoint(deadline=None):
     if deadline is None and (admission is None or not admission.waiting):
         return
     try:
-        if admission is not None:
-            _check_deadline(admission.deadline, time.monotonic)
         for _, wait_checkpoint in _SCOPE.get().checkpoints:
             wait_checkpoint()
         if deadline is not None:
             request_send_checkpoint()
-        if admission is not None:
+        if admission is not None and admission.ensure_open is not None:
             admission.ensure_open()
+    except Exception as error:
+        from .managed_network_stop_gate import _carry_gate_cleanup
+        raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
+    if (admission is not None and admission.waiting and admission.save_wait_until is not None
+            and time.monotonic() >= admission.save_wait_until):
+        from .managed_network_stop_gate import ManagedNetworkGateBusy
+        busy = ManagedNetworkGateBusy('managed save gate wait expired')
+        if deadline is not None:
+            raise _SerialGetNotSent(busy)
+        raise busy
+    try:
+        if admission is not None:
+            _check_deadline(admission.deadline, time.monotonic)
         _check_deadline(admission.deadline if deadline is None else deadline, time.monotonic)
         if deadline is not None and admission is not None:
             # Response handling and STOP publication must finish independently.
@@ -471,10 +509,6 @@ def serial_get_checkpoint(deadline=None):
     except Exception as error:
         from .managed_network_stop_gate import _carry_gate_cleanup
         raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
-    if (deadline is None and admission.save_wait_until is not None
-            and time.monotonic() >= admission.save_wait_until):
-        from .managed_network_stop_gate import ManagedNetworkGateBusy
-        raise ManagedNetworkGateBusy('managed save gate wait expired')
 
 
 def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
@@ -491,6 +525,8 @@ def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
 
 
 def _check_deadline(deadline,clock):
+    if callable(deadline):
+        deadline = deadline()
     if type(deadline) not in (int,float) or not math.isfinite(deadline) or clock()>=deadline:
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
@@ -501,7 +537,7 @@ def _wait(seconds,deadline,*,clock,sleep):
     request_checkpoint();_check_deadline(deadline,clock)
     if type(seconds) not in (int,float) or not math.isfinite(seconds) or seconds<0:raise ValueError('invalid wait')
     end=clock()+seconds
-    if end>=deadline:
+    if end >= (deadline() if callable(deadline) else deadline):
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
     if not _SCOPE.get().checkpoints:

@@ -17,10 +17,10 @@ from .media import DemoImageCatalog
 from .library_fixtures import build_library_fixture
 from .library_models import LibrarySnapshot
 from .library_media_registry import LibraryImageRegistry
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from .account_scope import AccountMismatch, AccountScope, require_current_account, require_same_account
-from .request_policy import job_request_runner, request_scope
+from .request_policy import check_read_gate, job_request_runner, request_scope
 
 _CURRENT_IMAGE_READER = object()
 _FAILED_LEGACY_COPY_OWNERS = []
@@ -1942,6 +1942,25 @@ class ApplicationServices:
             from .pixiv_read_client import ClientClosed
             raise ClientClosed()
 
+    @asynccontextmanager
+    async def _save_read_scope(self, reader, *, is_current=None, allow_retry=True):
+        from .job_service import JobCancelled
+
+        cancelled = Event()
+
+        def checkpoint():
+            ApplicationServices._save_read_checkpoint(self)
+            if (cancelled.is_set() or self.live_client is not reader
+                    or (is_current is not None and not is_current())):
+                raise JobCancelled('save selection changed')
+
+        with request_scope(checkpoint=checkpoint, allow_retry=allow_retry, wait_for_save_gate=True):
+            try:
+                yield
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
     async def save_viewer_page(self, work_id, page_no, page_count, author_id=None, *, is_current=None,
                                source_identity=None):
         """Explicit current-page save; never enqueue a complete-work job.
@@ -2190,7 +2209,7 @@ class ApplicationServices:
         if existing is not None:return existing
         if not current():return None
         if self.ugoira is not None:
-            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+            async with self._save_read_scope(reader, is_current=current):
                 info = await asyncio.to_thread(reader.get_discovery_work,wid)
             if not current():return None
             if str(info.get('id')) != wid:raise ValueError('work identity changed')
@@ -2199,8 +2218,8 @@ class ApplicationServices:
             if kind == 2:
                 output=self.preferences.get_setting('ugoira_save_format','gif') if self.preferences else 'gif'
                 output='frames' if output=='folder' else output
-                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
-                    selection=await asyncio.to_thread(self.ugoira.preview,wid,_identifier(info.get('user_id')),output)
+                selection = await self.preview_ugoira_save(
+                    wid, _identifier(info.get('user_id')), output, is_current=current)
                 if not current():return None
                 accepted=asyncio.create_task(asyncio.to_thread(enqueue,self.enqueue_ugoira_selection,selection,operation))
                 try:return await asyncio.shield(accepted)
@@ -2209,7 +2228,7 @@ class ApplicationServices:
                     raise
         owner = uuid4().hex
         try:
-            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+            async with self._save_read_scope(reader, is_current=current):
                 record = await self.lookup_managed_work_id(wid, owner=owner, publish=False)
             if not current():return None
             # Pin the explicit selection for this operation, as for an author
@@ -2225,6 +2244,10 @@ class ApplicationServices:
                 raise
         finally:
             self.release_managed_owner(owner)
+
+    async def preview_ugoira_save(self, work_id, author_id, output, *, is_current=None):
+        async with self._save_read_scope(self.live_client, is_current=is_current):
+            return await asyncio.to_thread(self.ugoira.preview, work_id, author_id, output)
 
     async def wait_for_explicit_save(self, accepted):
         """A successful queue receipt is published after files and ledger commit."""
@@ -2640,18 +2663,20 @@ class ApplicationServices:
         if self.closing or self.managed_downloads is None or self.live_client is None:
             raise RuntimeError("managed downloads unavailable")
         include_ugoira = include_ugoira and not publish
+        reader = self.live_client
 
         def fetch():
-            require = getattr(self.live_client, "require_identity", None)
+            require = getattr(reader, "require_identity", None)
             if callable(require):
                 require()
             else:
-                self.live_client.verify_identity()
+                reader.verify_identity()
             options = ({'include_ugoira': True} if include_ugoira and
-                       isinstance(self.live_client, LivePixivReadClient) else {})
-            return self.live_client.get_artwork_download_record(wid, **options)
+                       isinstance(reader, LivePixivReadClient) else {})
+            return reader.get_artwork_download_record(wid, **options)
 
-        record = await asyncio.to_thread(fetch)
+        async with self._save_read_scope(reader):
+            record = await asyncio.to_thread(fetch)
         if self.closing or self.managed_downloads is None:
             raise RuntimeError("managed downloads unavailable")
         from .bookmark_remote_adapter import RemoteBookmark
@@ -2763,7 +2788,8 @@ class ApplicationServices:
                                difference))
             return tuple(output), legacy_scan, complete, account
 
-        items, scan, complete, account = await asyncio.to_thread(fetch)
+        async with ApplicationServices._save_read_scope(self, reader):
+            items, scan, complete, account = await asyncio.to_thread(fetch)
         require_current_account(self, reader, account)
         if self.closing:
             raise RuntimeError('managed downloads unavailable')
@@ -3566,7 +3592,6 @@ class ApplicationServices:
         self._direct_owner(owner)
         await asyncio.to_thread(self._assert_legacy_retry_row, failure)
         from .legacy_retry_errors import LegacyRetryRowUnavailable
-        from .request_policy import request_scope
         if failure.work_type == 'novel':
             author_id = self._legacy_retry_author_pin(failure)
             if author_id is None:
@@ -3575,16 +3600,15 @@ class ApplicationServices:
                 def resolve():
                     self.live_client.require_identity()
                     return self.live_client.resolve_novel_author(failure.work_id)
-                with request_scope(checkpoint=self._save_read_checkpoint, allow_retry=False, wait_for_save_gate=True):
+                async with self._save_read_scope(self.live_client, allow_retry=False):
                     author_id = await asyncio.to_thread(resolve)
                 if not self._legacy_retry_author_matches(failure, author_id):
                     raise LegacyRetryRowUnavailable('legacy novel author unavailable')
             return self._legacy_novel_retry_intent(failure, author_id=author_id)
         from .pixiv_read_client import ArtworkUnavailable
         try:
-            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
-                record = await self.lookup_managed_work_id(
-                    failure.work_id, owner=owner, publish=False, include_ugoira=True)
+            record = await self.lookup_managed_work_id(
+                failure.work_id, owner=owner, publish=False, include_ugoira=True)
         except ArtworkUnavailable:
             raise LegacyRetryRowUnavailable('artwork cannot be saved') from None
         except ValueError as error:
@@ -3598,7 +3622,7 @@ class ApplicationServices:
                 raise LegacyRetryRowUnavailable('ugoira download unavailable')
             output = (self.preferences.snapshot().get_setting('ugoira_save_format', 'gif')
                       if self.preferences is not None else 'gif')
-            with request_scope(checkpoint=self._save_read_checkpoint, allow_retry=False, wait_for_save_gate=True):
+            async with self._save_read_scope(self.live_client, allow_retry=False):
                 return await asyncio.to_thread(self.ugoira.preview, record.work_id, record.author_id,
                                                'frames' if output == 'folder' else output)
         return record
@@ -3968,7 +3992,7 @@ class ApplicationServices:
                 page_progress = getattr(_checkpoint, 'page_progress', None)
                 with (request_scope(checkpoint=refresh_checkpoint),
                       read_deadline_scope(deadline) if deadline is not None else nullcontext(),
-                      explicit_gate_wait() if _checkpoint is not None else nullcontext(),
+                      explicit_gate_wait() if _checkpoint is not None and not return_batch_input else nullcontext(),
                       bookmark_page_scope(page_progress) if page_progress is not None else nullcontext()):
                     refresh_checkpoint()
                     return read_bookmarks(refresh_checkpoint)
@@ -3976,17 +4000,8 @@ class ApplicationServices:
             def read_bookmarks(refresh_checkpoint):
                 progress('identity')
                 if self.managed_network_stop is not None:
-                    if _checkpoint is None:
-                        self.managed_network_stop.require_allowed()
-                    else:
-                        import time
-                        from .request_policy import serial_get_wait, _SerialGetNotSent, EXPLICIT_GATE_WAIT_SECONDS
-                        from .managed_network_stop_gate import _carry_gate_cleanup
-                        try:
-                            with serial_get_wait(time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS, refresh_checkpoint):
-                                self.managed_network_stop.require_allowed()
-                        except _SerialGetNotSent as refusal:
-                            raise _carry_gate_cleanup(refusal, refusal.error) from None
+                    check_read_gate(self.managed_network_stop.require_allowed, ensure_open=refresh_checkpoint,
+                                    explicit=_checkpoint is not None)
                 identity = verified_account or reader.verify_identity()
                 if expected_account is not None:
                     require_same_account(expected_account, identity, error=mismatch)
@@ -4749,10 +4764,11 @@ class ApplicationServices:
             raise AccountMismatch()
         scope = AccountScope(handle.account_id, reader)
         def verify():
-            engine.port.require_allowed()
+            check_read_gate(engine.port.require_allowed, ensure_open=self._save_read_checkpoint)
             return reader.verify_identity()
 
-        require_same_account(scope.account_id, await asyncio.to_thread(verify))
+        async with self._save_read_scope(reader):
+            require_same_account(scope.account_id, await asyncio.to_thread(verify))
         scope.verify_current(self)
         if self.closing:
             raise AccountMismatch()
@@ -4765,13 +4781,13 @@ class ApplicationServices:
             from .job_service import JobCancelled
 
             refresh = self.refresh_bookmark_cache(expected_account=scope.account_id, return_batch_input=True,
-                                                  _verified_scope=scope, _checkpoint=engine._request_checkpoint)
+                                                  _verified_scope=scope, _checkpoint=engine._request_stop_checkpoint)
             future = asyncio.run_coroutine_threadsafe(refresh, loop)
             # All publications on the loop call the same stop fence. Cancelling
             # the Future ends the wait even if an already-sent GET is draining.
             try:
                 while True:
-                    engine._request_checkpoint()
+                    engine._request_stop_checkpoint()
                     try:
                         return future.result(timeout=0.05)
                     except TimeoutError:
@@ -4813,14 +4829,20 @@ class ApplicationServices:
                 authors = source(ledger=ledger, **display)
                 ledger._sync_favourites(authors)
         ownership = {} if displayed_owner is None else {'displayed_owner': displayed_owner}
-        if self.batch_runs is not None:
-            from .managed_scheduler import _dispatch_account, run_author_check
-            account = _dispatch_account(ledger)
-            return run_author_check(self, authors, cancellation=cancellation,
-                                    ledger=ledger, slot=slot, wait=wait, account_id=account, **ownership)
-        from .managed_scheduler import submit_author_batch
-        return submit_author_batch(self, authors, cancellation=cancellation,
-                                   ledger=ledger, slot=slot, **ownership)
+        def checkpoint():
+            from .job_service import JobCancelled
+            if self.closing or cancellation.is_set():
+                raise JobCancelled('scheduled save stopped')
+
+        with request_scope(checkpoint=checkpoint, wait_for_save_gate=True):
+            if self.batch_runs is not None:
+                from .managed_scheduler import _dispatch_account, run_author_check
+                account = _dispatch_account(ledger)
+                return run_author_check(self, authors, cancellation=cancellation,
+                                        ledger=ledger, slot=slot, wait=wait, account_id=account, **ownership)
+            from .managed_scheduler import submit_author_batch
+            return submit_author_batch(self, authors, cancellation=cancellation,
+                                       ledger=ledger, slot=slot, **ownership)
 
     def start_batch_run(self, author_ids, *, account_id: str | None, kind='authors',
                         origin='manual', target_type=None, on_finish=None, dispatch=None):
@@ -4841,9 +4863,10 @@ class ApplicationServices:
                 raise AccountMismatch()
             owner = getattr(reader, '_verified_identity', None)
             if owner is None:
-                engine.port.require_allowed()
                 require_identity = getattr(reader, 'require_identity', None) or reader.verify_identity
-                owner = require_identity()
+                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                    check_read_gate(engine.port.require_allowed, ensure_open=self._save_read_checkpoint)
+                    owner = require_identity()
             scope = AccountScope(owner, reader)
             if account_id is not None:
                 require_same_account(scope.account_id, account_id)
@@ -4874,7 +4897,7 @@ class ApplicationServices:
             raise RuntimeError('a batch run is already active')
         if self.live_client is None:
             raise AccountMismatch()
-        with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+        async with self._save_read_scope(self.live_client):
             bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
         scope = bookmarks.scope
         if scope is None:
