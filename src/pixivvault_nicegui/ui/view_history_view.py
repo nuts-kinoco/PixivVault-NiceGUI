@@ -104,7 +104,7 @@ class ViewHistoryView:
             with dialog_actions().classes('justify-end'):
                 self.export_button = secondary_button('CSV出力', self.export, icon='file_download',
                                                       outline=True, testid='view-history-export')
-                secondary_button('閉じる', self.dialog.close, testid='view-history-close').props('autofocus')
+                secondary_button('閉じる', self.dialog.close, outline=True, testid='view-history-close').props('autofocus')
         self.dialog.on('hide', self.hide)
         from .recommendation_viewer import RecommendationViewer
         self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,

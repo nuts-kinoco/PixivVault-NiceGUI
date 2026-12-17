@@ -373,7 +373,7 @@ class PreferencesView:
                         '変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')
                     self.reload_button.set_visibility(False)
                     close = self.finish_from_ui if self.native_profile is not None else self.close_dialog
-                    primary_button('閉じる', close, testid='preferences-close-top')
+                    secondary_button('閉じる', close, outline=True, testid='preferences-close-top')
             if self.native_profile is not None:
                 self.native_profile.on_conflict = lambda: self.reload_button.set_visibility(True)
         self.dialog.open()

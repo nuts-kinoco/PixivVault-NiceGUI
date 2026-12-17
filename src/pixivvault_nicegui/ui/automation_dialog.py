@@ -6,7 +6,7 @@ import sqlite3
 
 from nicegui import ui
 
-from .action_controls import control_tooltip, notify_action, secondary_button
+from .action_controls import control_tooltip, dialog_actions, notify_action, secondary_button
 from .management_dialog import managed_dialog
 from .metadata_view import MetadataView
 from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
@@ -272,7 +272,6 @@ class AutomationDialog:
                 title = ui.label('自動処理').classes('pv-dialog-title').props('role=heading aria-level=2')
                 self.dialog.props['aria-labelledby'] = title.html_id
                 self.dialog.props['aria-modal'] = 'true'
-                self.close_button = secondary_button('閉じる', self.dialog.close, testid='automation-close')
             for key in PROCESSES:
                 with ui.row().classes('w-full items-center gap-1'):
                     self.labels[key] = ui.label('').classes('pv-subtitle')
@@ -308,6 +307,8 @@ class AutomationDialog:
                 self.log = SharedLogView(self.services.shared_log, following=self.services.following_sync,
                                          entry_filter=_automation_log_entry)
                 self.log.show_tab('download')
+            with dialog_actions():
+                self.close_button = secondary_button('閉じる', self.dialog.close, outline=True, testid='automation-close')
         self.dialog.on('keydown', js_handler='''event => {
             if (event.key === 'Escape' && (event.isComposing || event.keyCode === 229))
                 event.stopPropagation();
