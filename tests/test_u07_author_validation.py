@@ -22,6 +22,8 @@ def make_view(monkeypatch, lookup):
     view.looking_up = view.refreshing = view.busy = False
     view.author_input = SimpleNamespace(value='99999999999')
     view.author_targets, view.author_revision = (), 0
+    view._author_records, view._available_author_intents, view._owner = {}, {}, 'test-view'
+    view._render_author_differences = view._render_remote_absent = lambda: None
     view.author_status_label, view.author_add_button = Label(), Label()
     view.direct_button = Label()
     view._render_author_targets = lambda: None
