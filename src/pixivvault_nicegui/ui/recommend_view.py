@@ -67,6 +67,7 @@ class RecommendView:
         self.controller=getattr(services,'recommendations',None)
         self.on_open=on_open;self.on_enqueue=on_enqueue
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
+        self._acquisition_refused=False
         # Each shelf initially displays two rows at the selected card size.
         self.data=None;self.undo=None;self.visible={}
         self._certain_buttons={}
@@ -203,6 +204,7 @@ class RecommendView:
         active=bool(active) and not self.closed
         if active==self.active:return
         self.active=active;self.epoch+=1
+        if active:self._acquisition_refused=False
         self._recommend_viewer.set_viewer_active(active)
         if not active:
             self._management_menu.close()
@@ -275,14 +277,19 @@ class RecommendView:
             return False
         except Exception as error:
             if current():
+                from .network_stop_message import refusal_kind, refusal_message
+                kind = refusal_kind(error)
+                if kind in ('stopped', 'unknown'):
+                    self._acquisition_refused=True
                 try:
                     data, preparation = await self._read_publication(self.controller.snapshot)
                     if current():
                         self._publish(data,epoch,preparation)
-                except Exception:pass
+                except Exception:
+                    if kind in ('stopped', 'unknown') and self.data is not None and current():
+                        self._publish(self.data,epoch,None)
                 if self.active and not self.closed and self.epoch==epoch:
-                    from .network_stop_message import is_network_stop, network_stop_message
-                    self.notice.set_text(network_stop_message(error) if is_network_stop(error) else
+                    self.notice.set_text(refusal_message(error) if kind else
                         '取得または保存に失敗しました。前の結果とページを保持しています。画面を開き直して再試行できます。')
             return False
         finally:
@@ -532,6 +539,8 @@ class RecommendView:
     def _publish(self,data,epoch,prepared,*,preserve_viewer=False,shelves=None,undo_predecessor=None):
         if self.closed or not self.active or self.epoch != epoch:
             return False
+        if getattr(self, '_acquisition_refused', False):
+            data = dict(data, can_acquire=False)
         visual=self._visual_binding()
         media=self._media
         if (shelves is None and visual is None and self._visual_display is None and data == self.data
@@ -886,7 +895,7 @@ class RecommendView:
         connection = ''
         if not data['writable']:
             connection = 'おすすめの登録設定は閲覧のみです。専用設定の保存先が未指定です。'
-        elif not data.get('can_acquire'):
+        elif data.get('acquisition_connected') is False:
             connection = '取得元が未接続です。保存済み結果と登録設定を操作できます。'
         with self.body:
             if not has_material:

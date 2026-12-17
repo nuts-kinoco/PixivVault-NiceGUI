@@ -10,7 +10,7 @@ import json
 from threading import RLock
 from .recommendation_state import (RecommendationError, RecommendationGroup,
     RecommendationWork, identifier, text, MAX_RECORDS)
-from .managed_network_stop_gate import ManagedNetworkStopped
+from .acquisition_stop import stop_code
 
 
 def work(row):
@@ -57,6 +57,14 @@ class RecommendationAcquisition:
         self.errors={}
         self._mutex=RLock()
         self.visible_limit=12  # Two large-card rows, the original default.
+
+    def _raise_refusal(self, error):
+        code = stop_code(error)
+        if code is not None:
+            if code != 'network_gate_busy':
+                self.errors = {key: value for key, value in self.errors.items()
+                               if value not in ('fetch_failed', 'fetch_failed_retry_same_page')}
+            raise error
 
     def _rows_limit(self, visible_limit):
         if visible_limit is None:
@@ -196,10 +204,8 @@ class RecommendationAcquisition:
                     try:
                         group=self.search(tag,display,1,state)
                         if group.works:picked.append(encode(group))
-                    except ManagedNetworkStopped:
-                        raise
                     except Exception as error:
-                        if getattr(error, 'process_rate_stopped', False): raise
+                        self._raise_refusal(error)
                         self.errors[kind+':'+tag]='fetch_failed'
                         if tag in prior:picked.append(encode(prior[tag]))
                 if picked:env['cache'][kind]=picked
@@ -212,10 +218,8 @@ class RecommendationAcquisition:
                     rows=self.source.author(aid,limit,excluded)
                     values=self.filtered(rows,state)[:limit]
                     if values:boosted.append(encode(RecommendationGroup(aid,name,values)))
-                except ManagedNetworkStopped:
-                    raise
                 except Exception as error:
-                    if getattr(error, 'process_rate_stopped', False): raise
+                    self._raise_refusal(error)
                     self.errors['boosted:'+aid]='fetch_failed'
                     if aid in prior_boosted:boosted.append(encode(prior_boosted[aid]))
             if boosted:env['cache']['boosted']=boosted
@@ -240,10 +244,8 @@ class RecommendationAcquisition:
                             fresh=work(row)
                             if fresh.work_id!=old.work_id:raise RecommendationError()
                             if not fresh.thumbnail_url:fresh=replace(prior,unavailable=True)
-                    except ManagedNetworkStopped:
-                        raise
                     except Exception as error:
-                        if getattr(error, 'process_rate_stopped', False): raise
+                        self._raise_refusal(error)
                         self.errors['superlike:'+old.work_id]='fetch_failed'
                         fresh=replace(prior,deleted=False,unavailable=not bool(prior.thumbnail_url))
                     values.append(fresh)
@@ -281,7 +283,8 @@ class RecommendationAcquisition:
             if old is None or old.exhausted:return state
             try:
                 group=self.search(tag,old.title,old.page+1,state,tuple(w.work_id for w in old.works))
-            except Exception:
+            except Exception as error:
+                self._raise_refusal(error)
                 self.errors[kind+':'+tag]='fetch_failed_retry_same_page'
                 raise
             combined=RecommendationGroup(tag,old.title,old.works+group.works,
@@ -309,7 +312,8 @@ class RecommendationAcquisition:
                 state=c.snapshot();revision=state['revision']
                 try:
                     values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)
-                except Exception:
+                except Exception as error:
+                    self._raise_refusal(error)
                     self.errors['boosted:'+author_id]='fetch_failed'
                 else:
                     if values:
@@ -327,7 +331,11 @@ class RecommendationAcquisition:
             state,env=self.begin(revision)
             name=dict(state['boosted']).get(author_id)
             if name is None or author_id in state['hidden_authors']:return state
-            values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)[:limit]
+            try:
+                values=self.filtered(self.source.author(author_id,limit,self.excluded(state)),state)[:limit]
+            except Exception as error:
+                self._raise_refusal(error)
+                raise
             if values:
                 rows=env['cache'].get('boosted',[encode(g) for g in state['sections'].get('boosted',())])
                 env['cache']['boosted']=[r for r in rows if r['key']!=author_id]+[encode(RecommendationGroup(author_id,name,values))]

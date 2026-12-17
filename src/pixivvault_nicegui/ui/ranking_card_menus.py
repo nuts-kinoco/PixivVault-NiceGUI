@@ -275,7 +275,13 @@ class RankingCardMenus:
                 return False
             if not state.get('writable'):
                 raise HideUnavailable()
-            recommendations.boost(author_id, author_name, True, state['revision'])
+            try:
+                recommendations.boost(author_id, author_name, True, state['revision'])
+            except Exception as error:
+                from .network_stop_message import refusal_kind, refusal_message
+                if refusal_kind(error):
+                    return refusal_message(error)
+                raise
             return True
 
         try:
@@ -290,6 +296,9 @@ class RankingCardMenus:
             return False
         if not ok or not current():
             return False
+        if isinstance(ok, str):
+            self._say_action('もっと見るの登録は保存済みです。' + ok)
+            return True
         self._say_action(f'「{author_name or author_id}」をもっと見るに追加しました。')
         return True
 
