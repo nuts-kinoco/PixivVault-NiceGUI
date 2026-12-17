@@ -261,6 +261,9 @@ async def test_sort_menu_has_the_five_original_choices_and_each_one_orders_the_t
                     'last_downloaded': ['12', '11', '13'], 'favorite': ['12', '11', '13']}
         for key, order in expected.items():
             assert view.set_sort(key)
+            if key == 'work_count':
+                assert list(view._rows) == order[::-1]
+                view.set_sort_dir(False)
             assert [a['user_id'] for a in view.shown_authors()] == order, key
             assert list(view._rows) == order, key
             assert view.sort_label.text == U.SORT_LABELS[key]

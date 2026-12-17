@@ -869,6 +869,9 @@ class UnifiedDownloadView:
         if key not in U.SORT_LABELS:
             return False
         self.sort_key = key
+        if key in ("work_count", "favorite"):
+            self.sort_reverse = key == "work_count"
+            self._render_sort_dir()
         self.page = 0
         self.sort_label.set_text(U.SORT_LABELS[key])
         self.render_list()
@@ -980,6 +983,7 @@ class UnifiedDownloadView:
         self.type_button.props["data-dim"] = "true"
         self.type_button.update()
         self.render_controls()
+        self._render_band()
         with self.root:
             ui.timer(0.12, self._type_restore, once=True)
 
