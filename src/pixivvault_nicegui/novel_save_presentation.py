@@ -127,7 +127,15 @@ class NovelSavePresentation:
     def enqueue(self, selection, operation_id):
         if type(selection) is not NovelSelection or selection.saved is not None:
             raise NovelPresentationError()
-        document, author = self._document(selection.intent.work_id)
+        from .request_policy import request_scope
+
+        def checkpoint():
+            if self.services.closing:
+                from .pixiv_read_client import ClientClosed
+                raise ClientClosed()
+
+        with request_scope(checkpoint=checkpoint, wait_for_save_gate=True):
+            document, author = self._document(selection.intent.work_id)
         if _fingerprint(document, author) != selection.fingerprint:
             raise NovelPresentationError()
         # Do not rebase a stale preview onto a new generation. M3 owns the

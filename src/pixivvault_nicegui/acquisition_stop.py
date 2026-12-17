@@ -14,6 +14,14 @@ def is_transient_gate_busy(error):
             and not getattr(error, 'cleanup_failed', False))
 
 
+def is_gate_lock_contention(error):
+    """Identify an actual lock refusal, before considering the send boundary."""
+    return (is_transient_gate_busy(error) and error._lock_contended
+            and error.observed_http_stop is None
+            and not getattr(error, 'gate_cleanup_failure', False)
+            and not getattr(error, 'stop_status_unverified', False))
+
+
 def stop_code(error):
     """Only explicit stop types and the policy-stamped 429 are terminal.
 

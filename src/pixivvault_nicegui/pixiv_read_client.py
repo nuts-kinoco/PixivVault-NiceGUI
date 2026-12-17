@@ -1114,8 +1114,8 @@ class LivePixivReadClient:
         from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, _SingleWork403Breaker,
-            is_single_work_denial, request_checkpoint, request_scope,
-            request_send_checkpoint, serial_get_wait, single_work_403_scope,
+            dispatch_serial_get, is_single_work_denial, request_checkpoint, request_scope,
+            request_send_checkpoint, single_work_403_scope,
         )
         scoped_deadline = _READ_DEADLINE.get()
         if scoped_deadline is not None:
@@ -1205,12 +1205,14 @@ class LivePixivReadClient:
                         self._single_work_403_breaker = _SingleWork403Breaker()
                     breaker = self._single_work_403_breaker
         fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
-        wait = serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext()
+        def dispatch():
+            return transport(request, timeout, limit, per_request_deadline)
+
         try:
-            with fence, wait:
+            with fence, single_work_403_scope(breaker):
                 request_send_checkpoint()
-                with single_work_403_scope(breaker):
-                    response = transport(request, timeout, limit, per_request_deadline)
+                response = (dispatch_serial_get(dispatch, deadline=deadline, ensure_open=self._ensure_open)
+                            if managed_serial else dispatch())
         except (JobCancelled, JobRequestPaused):
             raise
         except _SerialGetNotSent as refusal:

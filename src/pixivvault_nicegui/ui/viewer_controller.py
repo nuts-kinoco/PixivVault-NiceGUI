@@ -706,12 +706,14 @@ class ViewerController:
                     self.viewer.retry_button.set_visibility(False)
         except Exception as error:
             if current():
+                from ..job_failure import job_failure_text
                 from ..managed_downloads import ManagedPageSelectionChanged
                 changed = (isinstance(error, ManagedPageSelectionChanged)
                            or isinstance(error.__cause__, ManagedPageSelectionChanged))
                 self.viewer.download_button.set_text("個別DL")
                 self.viewer.set_status(
                     DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                    job_failure_text('network_gate_busy') if getattr(error, 'reason_code', None) == 'network_gate_busy' else
                     "保存元が変更されたか隔離されています。ライブラリを再読込して、このページを開き直してください。"
                     if changed else "保存できませんでした。画面に取得停止の表示がないか、作品と保存先の状態を確認してください。",error=True)
                 self.viewer.retry_button.set_visibility(False)  # Retry this save with 個別DL.

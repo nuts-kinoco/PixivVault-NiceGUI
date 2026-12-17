@@ -31,6 +31,7 @@ class _Scope:
     checkpoints: tuple=()
     allow_retry: bool=True
     sends: tuple=()
+    wait_for_save_gate: bool=False
 
 _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
 # Control exits may use caller-specific exceptions. Compare by identity for
@@ -46,6 +47,10 @@ _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
 _KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
 _SINGLE_WORK_403 = ContextVar('pixivvault_single_work_403', default=None)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
+# Give a save several turns through the ordinary 0.5 s lock bound, including
+# time for an in-flight request (10 s wire limit) and brief screen activity.
+SAVE_GATE_WAIT_SECONDS = 15.0
+_SAVE_GATE_POLL_SECONDS = 0.05
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
 MAX_BACKGROUND_DEFER_SECONDS=2.0
@@ -241,7 +246,8 @@ def durable_stop_status(status, *, error=None):
 
 
 @contextmanager
-def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None):
+def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None,
+                  wait_for_save_gate=False):
     """Compose pause/stop guards; a nested scope cannot override no-retry."""
     if checkpoint is not None and not callable(checkpoint):raise TypeError('checkpoint must be callable')
     if before_send is not None and not callable(before_send):raise TypeError('before_send must be callable')
@@ -253,7 +259,8 @@ def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_check
     if checkpoint is not None:
         checkpoints += ((checkpoint, checkpoint if wait_checkpoint is None else wait_checkpoint),)
     sends=parent.sends+((before_send,) if before_send is not None else ())
-    token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends))
+    token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends,
+                            parent.wait_for_save_gate or wait_for_save_gate))
     try:yield
     finally:_SCOPE.reset(token)
 
@@ -291,11 +298,12 @@ def request_checkpoint():
 
 
 def job_request_runner(runner):
-    """Keep HTTP retries inside the existing job/attempt and receipt CAS fences."""
+    """Keep request waits and retries inside the job/attempt and receipt CAS fences."""
     if not callable(runner):raise TypeError('runner must be callable')
     @wraps(runner)
     def run(job,context):
-        with request_scope(checkpoint=context.checkpoint, wait_checkpoint=context.request_wait_checkpoint):
+        with request_scope(checkpoint=context.checkpoint, wait_checkpoint=context.request_wait_checkpoint,
+                           wait_for_save_gate=True):
             return runner(job,context)
     return run
 
@@ -343,6 +351,7 @@ class _SerialGetAdmission:
     deadline: float
     ensure_open: Callable[[], None]
     waiting: bool = True
+    save_wait_until: float | None = None
 
 
 @contextmanager
@@ -392,16 +401,47 @@ def known_stop_transfer():
 def serial_get_wait(deadline, ensure_open):
     if _EXPLICIT_GATE_WAIT.get():
         deadline = min(deadline, time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS)
-    token = _SERIAL_GET_WAIT.set(_SerialGetAdmission(deadline, ensure_open))
+    admission = _SerialGetAdmission(deadline, ensure_open)
+    token = _SERIAL_GET_WAIT.set(admission)
     try:
-        yield
+        yield admission
     finally:
         _SERIAL_GET_WAIT.reset(token)
+
+
+def dispatch_serial_get(operation, *, deadline, ensure_open):
+    from .acquisition_stop import is_gate_lock_contention
+    from .managed_network_stop_gate import ManagedNetworkGateBusy
+
+    with serial_get_wait(deadline, ensure_open) as admission:
+        if not _SCOPE.get().wait_for_save_gate:
+            return operation()
+
+        admission.save_wait_until = time.monotonic() + SAVE_GATE_WAIT_SECONDS
+        while True:
+            try:
+                return operation()
+            except ManagedNetworkGateBusy as error:
+                # The transport flips waiting at dispatch. A plain busy from
+                # any other source, including cleanup, provides no retry proof.
+                if not (admission.waiting and is_gate_lock_contention(error)):
+                    raise
+            # All gate locks and any GET intent from this refusal have unwound.
+            serial_get_checkpoint()
+            remaining = min(admission.save_wait_until, admission.deadline) - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(_SAVE_GATE_POLL_SECONDS, remaining))
+            serial_get_checkpoint()
 
 
 def serial_get_is_waiting():
     admission = _SERIAL_GET_WAIT.get()
     return admission is not None and admission.waiting
+
+
+def save_gate_is_waiting():
+    admission = _SERIAL_GET_WAIT.get()
+    return admission is not None and admission.waiting and admission.save_wait_until is not None
 
 
 def serial_get_is_managed():
@@ -431,6 +471,10 @@ def serial_get_checkpoint(deadline=None):
     except Exception as error:
         from .managed_network_stop_gate import _carry_gate_cleanup
         raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
+    if (deadline is None and admission.save_wait_until is not None
+            and time.monotonic() >= admission.save_wait_until):
+        from .managed_network_stop_gate import ManagedNetworkGateBusy
+        raise ManagedNetworkGateBusy('managed save gate wait expired')
 
 
 def record_request_rate_stop(status, *, cleanup_failed=False, error=None):

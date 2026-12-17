@@ -1131,8 +1131,8 @@ class ManagedPixivDownloads:
             return save_page(self, work_id, page_no, page_count, author_id, load_record)
         except (ManagedDownloadError, ArtworkDetailUnconfirmed):
             raise
-        except Exception:
-            raise ManagedDownloadError('viewer page save failed') from None
+        except Exception as error:
+            raise ManagedDownloadError('viewer page save failed', reason_code=job_failure_code(error)) from None
 
     def run(self, job, context, *, intent=None) -> str:
         return self._run_locked(job, context, intent=intent)
