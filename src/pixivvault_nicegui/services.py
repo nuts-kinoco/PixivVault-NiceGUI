@@ -3935,6 +3935,9 @@ class ApplicationServices:
                 if not result.ok:
                     for failure in result.failures:
                         _LOG.warning('bookmark refresh stage=network type=%s', failure.error_type)
+                    if any(failure.process_rate_stopped for failure in result.failures):
+                        from .acquisition_stop import RemoteRateStopped
+                        raise RemoteRateStopped('bookmark acquisition stopped')
                     raise RuntimeError("bookmark routes incomplete")
                 return result.records, read_scope, frozenset(ids) if ids is not None else None
 

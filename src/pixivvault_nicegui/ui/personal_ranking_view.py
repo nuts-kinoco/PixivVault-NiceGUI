@@ -98,6 +98,7 @@ class PersonalRankingView(RankingView):
         self._borrow_wait_until = None
         self._search_failure_notice = None
         self._network_stop_notice = None
+        self._stop_observation_task = None
         # This subclass bypasses RankingView.__init__ but inherits its lifetime cleanup.
         self._condition_task=None;self._condition_pending=False
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
@@ -438,25 +439,48 @@ class PersonalRankingView(RankingView):
         # DemoShell uses the service gate, or vault.open when no gate is installed.
         return getattr(self.services, 'premium_authorization', getattr(self.vault, 'premium_authorization', None))
 
-    def _sync_network_stop(self, status):
-        inspect = getattr(getattr(self.vault, 'transport', None), 'inspect_network_stop', None)
+    def _schedule_network_stop(self, status):
+        if self.closed or not self.active or self.busy:
+            return None
+        transport = getattr(self.vault, 'transport', None)
+        inspect = getattr(transport, 'inspect_network_stop', None)
         # A clear shared STOP alone cannot resolve an uncertain vault outcome.
-        if (self._network_stop_notice == unavailable_message('pixiv-outcome-uncertain')
+        previous = self._network_stop_notice
+        if (previous == unavailable_message('pixiv-outcome-uncertain')
                 and status.get('oauth_review_required') is not False):
-            return
-        if callable(inspect):
-            try:
-                state = inspect()['state']
-            except Exception:
-                state = 'unavailable'
-            if state == 'clear':
-                if self._network_stop_notice and self._search_failure_notice == self._network_stop_notice:
-                    self._search_failure_notice = None
-                self._network_stop_notice = None
-            elif state == 'stopped':
-                self._network_stop_notice = unavailable_message('pixiv-network-stopped')
-            else:
-                self._network_stop_notice = unavailable_message('borrow-stop-unverified')
+            return None
+        if not callable(inspect):
+            return None
+        task = self._stop_observation_task
+        if task is not None and not task.done():
+            return task
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        # The shell's one-second sync must keep running while a display holds the gate.
+        self._stop_observation_task = loop.create_task(
+            self._observe_network_stop(inspect, transport, self.epoch, previous))
+        return self._stop_observation_task
+
+    async def _observe_network_stop(self, inspect, transport, epoch, previous):
+        try:
+            state = (await asyncio.to_thread(inspect))['state']
+        except Exception:
+            state = 'unavailable'
+        if (self.closed or not self.active or self.epoch != epoch
+                or self.vault.transport is not transport or self._network_stop_notice != previous):
+            return False
+        if state == 'clear':
+            if previous and self._search_failure_notice == previous:
+                self._search_failure_notice = None
+            self._network_stop_notice = None
+        elif state == 'stopped':
+            self._network_stop_notice = unavailable_message('pixiv-network-stopped')
+        else:
+            self._network_stop_notice = unavailable_message('borrow-stop-unverified')
+        self.availability(update_notice=False, observe_stop=False)
+        return True
 
     def _wait_guidance(self):
         # The regular shell sync can only update the UI. Never initiate a retry here.
@@ -477,7 +501,7 @@ class PersonalRankingView(RankingView):
             self._borrow_wait_until = now + remaining
         return f'借用アカウントでの再試行まであと {math.ceil(self._borrow_wait_until - now)} 秒。自動で再送しません。'
 
-    def availability(self, *, update_notice=True, gate_status=None):
+    def availability(self, *, update_notice=True, gate_status=None, observe_stop=True):
         try:status=self.vault.status() if self.vault else {}
         except Exception:status={}
         if self._failed_vault_epoch is not None and status.get('auto_unlock_epoch')!=self._failed_vault_epoch:
@@ -485,7 +509,7 @@ class PersonalRankingView(RankingView):
         if gate_status is None:
             gate = self._header_gate()
             gate_status = gate.status() if gate is not None else {}
-        self._sync_network_stop(status)
+        observation = self._schedule_network_stop(status) if observe_stop else None
         borrowing = gate_status.get('enabled', status.get('open'))
         ready = bool(borrowing and status.get('open') and status.get('mode') == 'nana7mi'
                      and status.get('transport_available') and self._failed_vault_epoch is None)
@@ -541,6 +565,7 @@ class PersonalRankingView(RankingView):
         self.notice.props.set_bool('data-error', self._search_failure_notice is not None or (
             self.page is not None and bool(self.page.remote_error) and self._current_page()))
         self._update_exclusion_controls()
+        return observation
 
     def _update_exclusion_controls(self):
         if self.exclusions:
@@ -624,12 +649,20 @@ class PersonalRankingView(RankingView):
 
     async def load(self,*,append=False,retry_thumbnails=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy or self.source is None:return
-        self.availability(update_notice=False)
+        epoch = self.epoch
+        observation = self.availability(update_notice=False)
+        while observation is not None:
+            applied = await asyncio.shield(observation)
+            if self.closed or not self.active or self.busy or self.epoch != epoch:
+                return
+            if applied:
+                break
+            observation = self.availability(update_notice=False)
         if self._stop_guidance() or (not own_once and self._borrow_wait_until is not None):
             return
         if append and (not self._current_page() or self.page.exhausted
                 or (self._search_failure_notice is not None and not borrow_only)):return
-        epoch=self.epoch;tags=self.selected_tags();filters=self.current_filters()
+        tags=self.selected_tags();filters=self.current_filters()
         if not tags:self.notice.set_text('タグを選択してください。');return
         if not (own_once or borrow_only or self._can_request_search()):
             self.availability()

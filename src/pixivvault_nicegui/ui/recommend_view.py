@@ -67,7 +67,7 @@ class RecommendView:
         self.controller=getattr(services,'recommendations',None)
         self.on_open=on_open;self.on_enqueue=on_enqueue
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
-        self._acquisition_refused=False
+        self._acquisition_refusal=None
         # Each shelf initially displays two rows at the selected card size.
         self.data=None;self.undo=None;self.visible={}
         self._certain_buttons={}
@@ -81,7 +81,7 @@ class RecommendView:
         self._visual_display=None;self._visual_shadow=None
         self._author_browser=None
         self.client=ui.context.client
-        self._card_actions=CardActions(services,lambda text:self.notice.set_text(text),lambda:self.active and not self.closed)
+        self._card_actions=CardActions(services,self._set_notice,lambda:self.active and not self.closed)
         with ui.column().classes('pv-metadata-view pv-tone-recommend w-full').props('data-testid=recommend-view data-busy=false') as self.root:
             with ui.row().classes('pv-nav-fixed-tools pv-tone-toolbar w-full'):
                 ui.label('おすすめ').classes('pv-library-heading pv-serif-heading')
@@ -127,12 +127,18 @@ class RecommendView:
         register_view_cleanup(self.client, self.close)
         self.update_button.disable()
         self.reset_button.disable()
-        if self.controller is None:self.notice.set_text('おすすめの保存結果が未接続です。')
+        if self.controller is None:self._set_notice('おすすめの保存結果が未接続です。')
 
     def _toggle_settings(self):
         opened = not self.settings_panel.visible
         self.settings_panel.set_visibility(opened)
         self.settings_toggle.props['aria-expanded'] = str(opened).lower()
+
+    def _set_notice(self, text):
+        refusal = self._acquisition_refusal
+        if refusal and text != refusal:
+            text = f'{refusal} {text}' if text else refusal
+        self.notice.set_text(text)
 
     def _render_order_controls(self, data, has_material):
         self.order_rows.clear()
@@ -176,7 +182,8 @@ class RecommendView:
             for button,enabled in self._busy_buttons:button.set_enabled(enabled)
             self._busy_buttons=[]
             self.undo_button.set_enabled(self.undo is not None)
-            self.update_button.set_enabled(bool(self.data and self.data.get('can_acquire',False)))
+            self.update_button.set_enabled(bool(not self._acquisition_refusal
+                                                and self.data and self.data.get('can_acquire',False)))
             self.reset_button.set_enabled(bool(self.data and self.data.get('writable')
                                                and tuple(self.data['order'])!=ORDER))
         for bindings in self._action_bindings.values():
@@ -204,7 +211,9 @@ class RecommendView:
         active=bool(active) and not self.closed
         if active==self.active:return
         self.active=active;self.epoch+=1
-        if active:self._acquisition_refused=False
+        if active and self._acquisition_refusal:
+            self._acquisition_refusal = None
+            self._set_notice('')
         self._recommend_viewer.set_viewer_active(active)
         if not active:
             self._management_menu.close()
@@ -235,9 +244,9 @@ class RecommendView:
                         message = '更新用の取得元が未接続です。' + message + '。接続設定を確認してください。'
                 else:
                     message = '保存済み結果を読み込みました。'
-                self.notice.set_text(message)
+                self._set_notice(message)
         except Exception:
-            if self.active and self.epoch==epoch:self.notice.set_text('保存済み結果を確認できません。前の一覧を保持しました。')
+            if self.active and self.epoch==epoch:self._set_notice('保存済み結果を確認できません。前の一覧を保持しました。')
         finally:
             self._finish_operation()
     async def _change(self,callback, *, busy_text='処理中…', show_count=False, is_current=None, reveal=None,
@@ -272,15 +281,16 @@ class RecommendView:
                 if show_count:
                     groups = [group for rows in data['sections'].values() for group in rows]
                     message += f" {'保持中' if data.get('errors') else '表示中'}: {len(groups)}群・{sum(len(group.works) for group in groups)}件。"
-                self.notice.set_text(message)
+                self._set_notice(message)
                 return True
             return False
         except Exception as error:
             if current():
                 from .network_stop_message import refusal_kind, refusal_message
                 kind = refusal_kind(error)
+                message = refusal_message(error) if kind else None
                 if kind in ('stopped', 'unknown'):
-                    self._acquisition_refused=True
+                    self._acquisition_refusal = message
                 try:
                     data, preparation = await self._read_publication(self.controller.snapshot)
                     if current():
@@ -289,7 +299,7 @@ class RecommendView:
                     if kind in ('stopped', 'unknown') and self.data is not None and current():
                         self._publish(self.data,epoch,None)
                 if self.active and not self.closed and self.epoch==epoch:
-                    self.notice.set_text(refusal_message(error) if kind else
+                    self._set_notice(message or
                         '取得または保存に失敗しました。前の結果とページを保持しています。画面を開き直して再試行できます。')
             return False
         finally:
@@ -301,7 +311,7 @@ class RecommendView:
         revision=self.data['revision']
         if await self._change(lambda:self.controller.dismiss_superlike(work_id,revision),
                 busy_text='SuperLikeのおすすめから取り下げています…'):
-            self.notice.set_text('おすすめから取り下げました。作品の判定は変更していません。')
+            self._set_notice('おすすめから取り下げました。作品の判定は変更していません。')
             if self.data is not None and self.data['revision']!=revision:
                 self._offer_superlike_undo(work_id, self.data['revision'])
 
@@ -321,8 +331,8 @@ class RecommendView:
             works=sum(len(g.works) for rows in data['sections'].values() for g in rows)
             count=f'（{sections}節・{works}作品）。' if works else f'（{sections}節・0作品）。表示できる作品はありません。'
             if data.get('errors'):
-                self.notice.set_text(f'おすすめを更新しました{count}一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。')
-            else:self.notice.set_text(f'おすすめを更新しました{count}専用設定に保存しました。')
+                self._set_notice(f'おすすめを更新しました{count}一部を取得できませんでした。保存済み結果を保持しています。再操作で再試行できます。')
+            else:self._set_notice(f'おすすめを更新しました{count}専用設定に保存しました。')
     async def toggle_trend(self,tag,display):
         if self.data is None:return
         revision=self.data['revision']
@@ -378,7 +388,7 @@ class RecommendView:
             self.undo_button.set_visibility(True)
             self.undo_button.set_enabled(True)
         else:
-            self.notice.set_text('出さないを取り消しました。')
+            self._set_notice('出さないを取り消しました。')
 
     async def _restore_hidden_row(self, kind, target, revision):
         def current():
@@ -412,7 +422,7 @@ class RecommendView:
         kind,target,revision=self.undo
         accepted=await self._change(lambda:self.controller.hide(kind,target,False,revision))
         if accepted and kind != 'superlike' and self.data is not None and self.data['revision'] != revision:
-            self.notice.set_text('元に戻しました。')
+            self._set_notice('元に戻しました。')
     async def collapse(self,kind):
         if self.data is None:return
         values=set(self.data['collapsed'])
@@ -539,7 +549,7 @@ class RecommendView:
     def _publish(self,data,epoch,prepared,*,preserve_viewer=False,shelves=None,undo_predecessor=None):
         if self.closed or not self.active or self.epoch != epoch:
             return False
-        if getattr(self, '_acquisition_refused', False):
+        if self._acquisition_refusal:
             data = dict(data, can_acquire=False)
         visual=self._visual_binding()
         media=self._media
@@ -668,7 +678,7 @@ class RecommendView:
         from ..viewer_metadata import author_browse_available
         reader=self._recommend_viewer._viewer_reader()
         if not author_browse_available(self.services, reader, author_id):
-            self.notice.set_text('作者ページには読取接続の設定が必要です。');return
+            self._set_notice('作者ページには読取接続の設定が必要です。');return
         if self._author_browser is not None and self._author_browser.reader is not reader:
             self._author_browser.close();self._author_browser=None
         if self._author_browser is None:
@@ -728,14 +738,14 @@ class RecommendView:
                 if cached_reader is not reader:
                     resolved = None
                 if resolved is None:
-                    self.notice.set_text('作品のページ情報を確認しています…')
+                    self._set_notice('作品のページ情報を確認しています…')
                     resolved=await asyncio.to_thread(media.read_detail,work_id)   # original recommend_tab.py:1025: default (background) lane
                     if not current():return
                     self._resolved_details[work_id] = (reader, resolved)
             if selection is None:
                 selection=media.select(work_id,resolved)
             if selection.images is not None and selection.images.needs_metadata(work_id):
-                self.notice.set_text('作品のページ情報を確認しています…')
+                self._set_notice('作品のページ情報を確認しています…')
                 artwork=await asyncio.to_thread(selection.images.prepare_artwork,work_id)
                 if not current():return
                 if artwork is None or artwork.work_id!=work_id:
@@ -756,10 +766,10 @@ class RecommendView:
                     and old_media not in self._shelf_media.values()):
                 old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
-            self.notice.set_text('')
+            self._set_notice('')
         except Exception:
             if current():
-                self.notice.set_text('作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。')
+                self._set_notice('作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。')
         finally:
             if selection is not None:selection.close()
             if self._opening==opening and request==self._open_generation:self._opening=None
@@ -1150,7 +1160,7 @@ class RecommendView:
                     b=ui.button('もっと見る',on_click=lambda e,a=group.key,n=next_limit:self.more_author(a,n)).props('outline')
                     b.set_enabled(data.get('can_acquire',False))
                 elif kind in ('certain','trend_added') and not group.exhausted:
-                    failed=(not self._acquisition_refused and
+                    failed=(not self._acquisition_refusal and
                             data.get('errors',{}).get(kind+':'+group.key)=='fetch_failed_retry_same_page')
                     b=ui.button('取得に失敗しました。再試行' if failed else 'もっと見る',on_click=lambda e,k=kind,t=group.key:self.next_page(k,t)).props('outline')
                     b.set_enabled(data.get('can_acquire',False))
@@ -1286,7 +1296,7 @@ class RecommendView:
             data = await asyncio.to_thread(self.controller.dismiss_superlike, work_id, None)
         except Exception:
             if self.active and not self.closed:
-                self.notice.set_text('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
+                self._set_notice('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
         else:
             if not self.closed:
                 self._offer_superlike_undo(work_id, data['revision'])
@@ -1316,25 +1326,25 @@ class RecommendView:
             job=await self.on_enqueue(work_id,operation,is_current=current)
             if job is None:
                 if current():
-                    self.notice.set_text('キューへ積めませんでした。')
+                    self._set_notice('キューへ積めませんでした。')
                 return False
             if not wait_for_save:
                 if current():
-                    self.notice.set_text('ダウンロードキューへ積みました。')
+                    self._set_notice('ダウンロードキューへ積みました。')
                 return True
             if current():
-                self.notice.set_text('作品を保存しています…')
+                self._set_notice('作品を保存しています…')
             saved = await self.services.wait_for_explicit_save(job)
             if saved:
                 self._save_operations.pop(work_id, None)
             if self.active and not self.closed:
-                self.notice.set_text((f'作品を保存しました。保存先: {saved}' if isinstance(saved, str) else '作品を保存しました。') if saved else '作品を保存できませんでした。')
+                self._set_notice((f'作品を保存しました。保存先: {saved}' if isinstance(saved, str) else '作品を保存しました。') if saved else '作品を保存できませんでした。')
                 if getattr(saved, 'refresh_failed', False):
-                    self.notice.set_text('\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' + (f'\u3002\u4fdd\u5b58\u5148: {saved}' if saved and str(saved) else ''))
+                    self._set_notice('\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' + (f'\u3002\u4fdd\u5b58\u5148: {saved}' if saved and str(saved) else ''))
             return bool(saved)
         except Exception:
             if current():
-                self.notice.set_text('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
+                self._set_notice('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
         finally:self._saving.discard(work_id)
         return False
     def change_card_size(self,size):

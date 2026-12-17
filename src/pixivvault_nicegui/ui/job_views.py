@@ -16,6 +16,7 @@ from uuid import uuid4
 from nicegui import ui
 
 from ..job_service import UNFINISHED
+from ..media_jobs import MediaJobs
 from ..job_failure import job_failure_text
 from ..failed_records_state import CATEGORIES, classify_reason, _csv_safe
 from .action_controls import danger_button, dialog_actions, dialog_card, primary_button, secondary_button
@@ -951,7 +952,12 @@ class QueueView:
         if not self.failed_only:
             self._refresh_log()
         service = self.services.jobs
-        jobs = () if service is None else service.snapshot()
+        if isinstance(service, MediaJobs):
+            groups = service.snapshot_groups()
+            jobs = tuple(job for group in groups for job in group)
+        else:
+            jobs = () if service is None else service.snapshot()
+            groups = (jobs,)
         self._latest = jobs
         author_names = getattr(self.services, "managed_job_author_names", None)
         try:
@@ -1021,9 +1027,13 @@ class QueueView:
                         "現在のジョブはありません" if not jobs else "該当するジョブはありません")).classes("pv-empty")
                     if self.query and not self.failed_only:
                         secondary_button('検索をクリア', self._clear_search)
-        queued_ids = tuple(job.job_id for job in reversed(jobs) if job.state == "queued")
-        first_queued = queued_ids[0] if queued_ids else None
-        last_queued = queued_ids[-1] if queued_ids else None
+        first_queued, last_queued = set(), set()
+        if not self.failed_only:
+            for group in groups:
+                queued_ids = [job.job_id for job in reversed(group) if job.state == "queued"]
+                if queued_ids:
+                    first_queued.add(queued_ids[0])
+                    last_queued.add(queued_ids[-1])
         for job in visible:
             row = self.rows[job.job_id]
             display_title, display_target = _novel_identity(job)
@@ -1036,8 +1046,8 @@ class QueueView:
                     f"作者 {author_id} · 作品 {job.target_id}" if author_id
                     else f"作品 {job.target_id}"
                 )
-            is_first_queued = job.state == "queued" and job.job_id == first_queued
-            is_last_queued = job.state == "queued" and job.job_id == last_queued
+            is_first_queued = job.job_id in first_queued
+            is_last_queued = job.job_id in last_queued
             rendering = (job.revision, job.job_id in self.busy, service.faulted,
                          self.selection_mode, job.job_id in self.selected,
                          display_title, display_target, is_first_queued, is_last_queued)

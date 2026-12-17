@@ -99,7 +99,8 @@ class ViewHistoryView:
                     self.confirm.on_value_change(lambda _: self.sync())
             manual_toolbar(card, 'view-history', (danger,), title='履歴の削除')
             with dialog_actions().classes('justify-end'):
-                secondary_button('CSV出力', self.export, icon='file_download', outline=True, testid='view-history-export')
+                self.export_button = secondary_button('CSV出力', self.export, icon='file_download',
+                                                      outline=True, testid='view-history-export')
                 secondary_button('閉じる', self.dialog.close, testid='view-history-close').props('autofocus')
         self.dialog.on('hide', self.hide)
         from .recommendation_viewer import RecommendationViewer
@@ -214,8 +215,12 @@ class ViewHistoryView:
         self.grid.set_active(False)
 
     def sync(self):
-        self.delete_summary.set_text(f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
-        self.clear_button.set_enabled(not self.busy and bool(self.rows) and self.confirm.value == str(len(self.rows)))
+        self.delete_summary.set_text('最新の履歴を読めません。' if self._read_failed else
+                                     f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
+        readable = not self.busy and not self._read_failed
+        self.confirm.set_enabled(readable)
+        self.clear_button.set_enabled(readable and bool(self.rows) and self.confirm.value == str(len(self.rows)))
+        self.export_button.set_enabled(readable)
         self.more.set_visibility(self.shown < len(self.rows))
 
     def _show_notice(self, text, *, error=False):
@@ -240,6 +245,7 @@ class ViewHistoryView:
     async def refresh(self):
         if self.closed or self.busy or self.storage is None:return
         self.busy = True
+        self.sync()
         epoch = self.generation
         revision = getattr(self.storage, 'view_history_revision', None)
         try:
@@ -256,10 +262,11 @@ class ViewHistoryView:
                 self.render()
             self._show_notice(self.error or f'{len(rows)}件', error=bool(self.error))
         except Exception:
-            if not self.closed:
+            if not self.closed and epoch == self.generation:
                 self._read_failed = True
+                self.confirm.set_value('')
                 self.empty.set_visibility(False)
-                self._show_notice('閲覧履歴を読み込めません。保存先を確認して再度開いてください。', error=True)
+                self._show_notice('最新の履歴を読めません。保存先を確認して再度開いてください。', error=True)
         finally:
             self.busy = False
             if not self.closed:self.sync()
@@ -352,6 +359,7 @@ class ViewHistoryView:
         self.render()
 
     def export(self):
+        if self.closed or self.busy or self._read_failed:return
         output = StringIO(newline='')
         writer = csv.writer(output)
         fields = ('work_id','title','open_count','first_opened_at','last_opened_at')
@@ -360,7 +368,8 @@ class ViewHistoryView:
         ui.download.content(output.getvalue().encode('utf-8-sig'),'discovery_view_history_export.csv')
 
     async def clear(self):
-        if self.busy or not self.rows or self.confirm.value != str(len(self.rows)):return
+        if (self.closed or self.busy or self._read_failed or not self.rows
+                or self.confirm.value != str(len(self.rows))):return
         self.busy = True
         self.sync()
         failed = False
@@ -373,8 +382,6 @@ class ViewHistoryView:
             self.confirm.set_value('')
         self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。' if failed else ''
         await self.refresh()
-        if self.error:
-            self._show_notice(self.error, error=True)
 
     async def record_open(self, wid, *, is_current=None):
         work_generation = self.parent.state.generation

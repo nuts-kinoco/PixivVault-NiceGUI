@@ -221,7 +221,14 @@ class BookmarkView:
             "no_match": "条件に合うブックマークがありません",
         }
         if status == "fetch_failed":
-            if visible:
+            if self.state.fetch_refusal_notice:
+                message = self.state.fetch_refusal_notice
+                if visible:
+                    message += " 現在のブックマーク一覧を表示しています。"
+                elif self.state.items and not matches:
+                    message += " 条件に合うブックマークがありません。"
+                messages["fetch_failed"] = message
+            elif visible:
                 if persistence_unconfirmed:
                     messages["fetch_failed"] = "取得に失敗しました。現在の一覧を表示しています。再読込できます"
                 else:

@@ -2756,6 +2756,10 @@ class LearningView:
             notice='候補を取得できませんでした。再試行できます。' if self.state.current_artwork is not None else ''
         finally:
             self._storage_busy=False
+            if self.active and not self.state.closed:
+                # The fetch owns this busy flag until it returns. A tab change
+                # invalidates its result, but the current controls still need to recover.
+                self._update_buttons()
         if self._refill_current(epoch):
             self.reload_storage(notice=self._stop_notice or notice)
 

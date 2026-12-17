@@ -49,6 +49,7 @@ class BookmarkState:
         self.query = ""
         self.filters = LibraryFilters()
         self.fetch_failed = False
+        self.fetch_refusal_notice: str | None = None
         self.loaded_at: str | None = None
         self.loading = False
         self.silent_fetch = False
@@ -177,9 +178,11 @@ class BookmarkState:
         self.loading = True
         self.silent_fetch = silent
         self.fetch_failed = False
+        self.fetch_refusal_notice = None
         return self.epoch
 
-    def complete_fetch(self, epoch: int, remote: Iterable[Artwork], *, ok: bool) -> bool:
+    def complete_fetch(self, epoch: int, remote: Iterable[Artwork], *, ok: bool,
+                       refusal_notice: str | None = None) -> bool:
         """Return False for an obsolete/cancelled response without reading its payload."""
         if (self.closed or not self.active or not self.loading
                 or type(epoch) is not int or epoch != self._pending):
@@ -191,6 +194,7 @@ class BookmarkState:
         self.silent_fetch = False
         self._pending = None
         self.fetch_failed = not ok
+        self.fetch_refusal_notice = None if ok else refusal_notice
         if ok:
             self._remote = new_remote
             self.shown_count = self.page_size
@@ -218,6 +222,7 @@ class BookmarkState:
         self._local = self._unique(local)
         self.loaded_at = loaded_at
         self.fetch_failed = False
+        self.fetch_refusal_notice = None
         self.selected_ids.intersection_update(card.work_id for card in self.items)
 
     def replace_known(self, known_artworks: Iterable[Artwork]) -> bool:

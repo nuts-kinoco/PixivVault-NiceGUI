@@ -1013,8 +1013,10 @@ class LibraryView(ViewerController):
                 remote, local = await self.services.refresh_bookmark_cache(automatic=True)
             else:
                 remote, local = await self.services.refresh_bookmark_cache()
-        except Exception:
-            accepted = self.bookmark_state.complete_fetch(epoch, (), ok=False)
+        except Exception as error:
+            from .network_stop_message import refusal_kind, refusal_message
+            notice = refusal_message(error) if refusal_kind(error) else None
+            accepted = self.bookmark_state.complete_fetch(epoch, (), ok=False, refusal_notice=notice)
         else:
             if remote is None:
                 accepted = self.bookmark_state.cancel_fetch(epoch)
