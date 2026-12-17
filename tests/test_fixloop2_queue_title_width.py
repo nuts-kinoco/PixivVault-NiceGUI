@@ -1,5 +1,7 @@
 """The queue must reserve visible space for a known author name."""
-from playwright.sync_api import sync_playwright
+import pytest
+
+sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
 from pixivvault_nicegui.ui.theme import CSS
 
 

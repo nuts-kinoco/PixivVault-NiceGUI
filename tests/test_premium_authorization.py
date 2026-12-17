@@ -9,7 +9,18 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pixivvault_nicegui.external_vault import ExternalVaultService,VaultError
 from pixivvault_nicegui.premium_gate import PremiumAuthorization,PremiumGateError
+import json
+import secrets
 from test_external_vault import FixtureCrypto,FixtureTransport
+
+@pytest.fixture(autouse=True)
+def _synthetic_local_constants(tmp_path, monkeypatch):
+    """合成値を生成し、設定済みの経路を検査する。"""
+    path = tmp_path / 'synthetic-local-constants.json'
+    path.write_text(json.dumps({'premium_salt_hex': secrets.token_hex(16), 'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40), 'oauth_ios_client_id': secrets.token_hex(16),
+        'oauth_ios_client_secret': secrets.token_hex(16), 'oauth_ios_salt': secrets.token_hex(16)}), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(path))
 
 TEST_PASSWORD='generated-activation-passphrase'
 SALT=b'generated-salt-for-test-only-32!!'

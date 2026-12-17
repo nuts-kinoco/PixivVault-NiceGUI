@@ -27,7 +27,7 @@ if __package__ in (None, ""):
 
 from tools import ui_smoke_browser as S
 
-ORIGINAL_DIR = Path("S:/Projects/PV-DEV-20261117/verify/original_20261117_225445")
+ORIGINAL_DIR = Path(os.environ.get("PV_ORIGINAL_SHOTS", "verify/original"))
 SIZES = ((1280, 800), (1920, 1080))
 THEMES = ("dark", "light")
 # 元の実測（1280 幅。仕様書 3 章・画像）。
@@ -80,7 +80,7 @@ MEASURE_JS = r"""() => {
 }"""
 
 NONPROD_BANNER_JS = """() => { const b = document.querySelector('[data-testid="db-status-banner"]');
-  b.textContent = 'DB: S:\\\\Projects\\\\PV-DEV-20261117\\\\original_copy\\\\data\\\\pv_iso.db';
+  b.textContent = 'DB: original_copy\\\\data\\\\pv_iso.db';
   b.style.cssText = 'font-size:11px;color:#9e9e9e;padding:2px 0 0 8px'; }"""
 
 

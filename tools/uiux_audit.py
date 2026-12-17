@@ -30,8 +30,8 @@ from tools.uiux_report import proven, write_report
 from tools.uiux_rules import contrast, finding, inspect
 
 
-QUIET = Path('S:/Work/_tmp/PV/sup/D6_QUIET.flag')
-SCRATCH_ROOT = Path('S:/Work/_tmp/PV')
+SCRATCH_ROOT = Path(os.environ.get('PV_SCRATCH_ROOT', 'verify/_tmp'))
+QUIET = SCRATCH_ROOT / 'sup' / 'D6_QUIET.flag'
 TEMP = SCRATCH_ROOT / 'codex-ui-audit/r2'
 OUTPUT = ROOT / 'verify/uiux-audit-20261122/r2'
 AREA_TEMP = SCRATCH_ROOT / 'codex-ui-img'
@@ -960,7 +960,7 @@ def main():
                                       for t in ('light','dark')))
     parser.add_argument('--batch')
     parser.add_argument('--out', type=Path, help='evidence directory under this checkout’s verify')
-    parser.add_argument('--scratch', type=Path, help='assigned temporary directory under S:/Work/_tmp/PV')
+    parser.add_argument('--scratch', type=Path, help='assigned temporary directory under PV_SCRATCH_ROOT')
     parser.add_argument('--pilot', action='store_true')
     parser.add_argument('--rerun', action='store_true')
     parser.add_argument('--prime-zoom', action='store_true')
