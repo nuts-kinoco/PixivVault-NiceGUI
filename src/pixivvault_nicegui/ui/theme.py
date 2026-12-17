@@ -331,6 +331,8 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-card-size .q-icon { font-size:16px; }
 .pv-library { flex:1 1 0; min-width:0; min-height:0; overflow:hidden; display:flex; flex-direction:column; gap:6px; }
 .pv-library-toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; width:100%; flex:0 0 auto; }
+.pv-library-toolbar > .q-btn, .pv-library-summary > .q-btn { min-height:34px; padding-inline:10px; border-radius:8px; }
+.pv-library-toolbar-div { width:1px; height:20px; background:var(--pv-border); flex:0 0 1px; }
 .pv-library-heading { font-size:15px; font-weight:700; }
 .pv-serif-heading { font-family:var(--pv-heading-font, "Yu Mincho", "YuMincho", serif); }
 .pv-library-subviews { gap:2px; flex-wrap:nowrap; }
@@ -352,7 +354,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-library[data-active=true][data-pv-author-return] .pv-library-detail {
   position:absolute; opacity:0; pointer-events:none;
 }
-.pv-library-summary { align-items:center; gap:4px; flex:0 0 auto; }
+.pv-library-summary { align-items:center; gap:8px; flex:0 0 auto; }
 .pv-library-detail-header { align-items:center; flex-wrap:nowrap; gap:6px; flex:0 0 auto; }
 .pv-library-detail-title { font-size:12.5px; line-height:1.3; flex:1 1 0; min-width:0; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
 .pv-library-unknown { color:#ffb300; font-size:10.5px; flex-shrink:0; }

@@ -216,6 +216,7 @@ class LibraryView(ViewerController):
                         color=None, on_click=self.refresh_from_disk).classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-db-refresh")
                     self.db_refresh_button.tooltip('専用保存先と接続済みの旧ライブラリを再読込します。' if services.managed_downloads is not None else '接続済みの旧ライブラリを読み直します。')
+                ui.element('div').classes('pv-library-toolbar-div').props('aria-hidden=true data-testid=library-toolbar-divider')
                 self.sort_buttons = {}
                 for key in ("view_count", "last_backup", "capacity"):
                     self.sort_buttons[key] = ui.button(

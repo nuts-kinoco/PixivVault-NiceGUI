@@ -97,3 +97,34 @@ def test_m6_personal_candidates_order_and_empty_suppression(tmp_path):
         client.delete()
         vault.close()
         services.close()
+
+
+def test_m7_library_refresh_colors_and_toolbar_sizing_and_divider():
+    from pathlib import Path
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
+    from pixivvault_nicegui.ui.ugoira_view import UgoiraLibraryView
+    from pixivvault_nicegui.ui.novel_save_view import NovelLibraryView
+    from types import SimpleNamespace
+
+    novel_src = (Path(__file__).resolve().parents[1] / 'src/pixivvault_nicegui/ui/novel_save_view.py').read_text(encoding='utf-8')
+    ugoira_src = (Path(__file__).resolve().parents[1] / 'src/pixivvault_nicegui/ui/ugoira_view.py').read_text(encoding='utf-8')
+    library_src = (Path(__file__).resolve().parents[1] / 'src/pixivvault_nicegui/ui/library_view.py').read_text(encoding='utf-8')
+
+    assert 'ui.button("保存結果を確認", color=None)' in novel_src
+    assert "ui.button('保存結果を確認',color=None," in ugoira_src
+    assert 'data-testid=library-toolbar-divider' in library_src
+    assert '.pv-library-toolbar > .q-btn, .pv-library-summary > .q-btn { min-height:34px;' in THEME_CSS
+
+    from pixivvault_nicegui.novel_save_presentation import FixtureNovelSource
+    client = Client(ui.page('/_med11_m7'))
+    try:
+        with client:
+            uview = UgoiraLibraryView(SimpleNamespace(ugoira=None))
+            ubtn = next(e for e in uview.root.descendants() if getattr(e, 'props', {}).get('data-testid') == 'ugoira-library-refresh')
+            assert ubtn.props.get('color') is None and 'text-primary' not in ubtn.classes
+            nview = NovelLibraryView(SimpleNamespace(novel_jobs=object(), novel_fixture_source=FixtureNovelSource({})))
+            nbtn = next(e for e in nview.root.descendants() if getattr(e, 'props', {}).get('data-testid') == 'novel-library-refresh')
+            assert nbtn.props.get('color') is None and 'text-primary' not in nbtn.classes
+    finally:
+        client.delete()

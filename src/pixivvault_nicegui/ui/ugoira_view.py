@@ -95,7 +95,7 @@ class UgoiraLibraryView:
                 'data-testid=ugoira-library data-active=false data-playback-generation=0') as self.root:
             with ui.row().classes('pv-toolbar'):
                 ui.label('うごイラライブラリ').classes('pv-library-heading')
-                ui.button('保存結果を確認',on_click=self.refresh).props('flat data-testid=ugoira-library-refresh')
+                ui.button('保存結果を確認',color=None,on_click=self.refresh).props('flat data-testid=ugoira-library-refresh')
             self.notice=ui.label().props('role=status data-testid=ugoira-library-notice')
             self.rows=ui.column().classes('pv-jobs-scroll w-full')
         with managed_dialog().props('no-refocus data-testid=ugoira-player') as self.dialog,ui.card().classes('w-full').style('max-width:900px;background:var(--pv-surface)'):
