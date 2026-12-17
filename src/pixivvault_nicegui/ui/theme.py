@@ -708,6 +708,8 @@ CSS += """
   border:0; border-left:2px solid var(--pv-error-text); border-radius:4px;
 }
 [data-testid=premium-activation-dialog] .pv-premium-setup { border-top:1px solid var(--pv-border); padding-top:12px; }
+[data-testid=premium-activation-dialog] .pv-premium-setup > [data-testid=premium-setup-guidance] { font-size:12px; line-height:1.45; color:var(--pv-muted); }
+[data-testid=premium-activation-dialog] .pv-compact-upload + .pv-compact-status { margin-top:-4px; }
 [data-testid=premium-activation-dialog] .pv-compact-upload.q-uploader {
   background:transparent; border:1px solid var(--pv-border); box-shadow:none;
 }
@@ -719,6 +721,7 @@ CSS += """
 [data-testid=premium-activation-dialog] .pv-compact-upload:has(:focus-visible) { outline:var(--pv-focus-ring-outline); outline-offset:2px; }
 [data-testid=premium-activation-dialog] .pv-dialog-card { padding:20px 24px; gap:14px; }
 [data-testid=premium-activation-dialog] .pv-dialog-actions { margin-top:4px; padding-top:12px; border-top:1px solid var(--pv-border); gap:8px; }
+[data-testid=premium-activation-dialog] .q-btn { min-height:36px; padding-inline:14px; }
 
 .q-card.pv-preferences-card { max-height:min(664px, calc(100dvh - 48px)); padding:0; gap:0; }
 .pv-preferences-top { position:sticky; top:0; z-index:2; background:var(--pv-surface);

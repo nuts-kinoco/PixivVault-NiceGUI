@@ -107,7 +107,7 @@ class PremiumGateDialog:
                         return
                     suffix=f' あと{math.ceil(remaining)}秒待ってください。'
                     self._set_dialog_error(base+suffix if base else suffix.strip())
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(min(1, remaining))
             finally:
                 if self._wait_task is asyncio.current_task():self._wait_task=None
         self._wait_task=asyncio.create_task(update())
