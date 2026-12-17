@@ -668,9 +668,7 @@ class UnifiedDownloadView:
             have = {a.user_id for a in kept}
             added = tuple(target(uid, t["name"], t["origin"]) for uid, t in desired.items() if uid not in have)
             merged = kept + added
-            if merged != existing:
-                managed.author_targets = merged
-                managed.author_revision += 1
+            managed._set_author_targets(merged)
             self._mirrored = set(desired)
             if not managed.follow_authors and self.authors:
                 managed.follow_authors = tuple(target(str(a["user_id"]), a.get("name"), "follow")
