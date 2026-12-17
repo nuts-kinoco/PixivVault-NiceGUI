@@ -23,7 +23,7 @@ _CURRENT_GENERATION = object()
 
 
 class RemoteImageNotFound(RuntimeError):
-    """An individual work is missing both its page list and its listing image."""
+    """The requested listing image returned HTTP 404."""
 
 
 def _propagate_image_stop(error):
@@ -542,7 +542,8 @@ class RemoteBookmarkImages:
             _propagate_image_stop(error)
             if detail_view and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
                 return self._get_uncached(work_id, page_no, variant, generation, allow_first_view=False)
-            if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+            if ((use_listing_thumbnail or variant == 'thumb') and isinstance(error, HTTPStatusRejected)
+                    and error.status_code == 404 and not getattr(error, 'gate_cleanup_errors', ())):
                 raise RemoteImageNotFound("remote image unavailable") from None
             raise RuntimeError("remote image unavailable") from None
         with self._lock:

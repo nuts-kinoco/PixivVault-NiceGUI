@@ -9,7 +9,7 @@ from .view_lifetime import register_view_cleanup
 
 from nicegui import background_tasks, core, ui
 
-from .image_failure import loading_image
+from .image_failure import image_failure_slot, loading_image
 from .management_dialog import focus_region, managed_dialog
 from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
@@ -291,6 +291,8 @@ class RecommendView:
                 message = refusal_message(error) if kind else None
                 if kind in ('stopped', 'unknown'):
                     self._acquisition_refusal = message
+                self._set_notice(message or
+                    '取得または保存に失敗しました。前の結果とページを保持しています。画面を開き直して再試行できます。')
                 try:
                     data, preparation = await self._read_publication(self.controller.snapshot)
                     if current():
@@ -298,9 +300,6 @@ class RecommendView:
                 except Exception:
                     if kind in ('stopped', 'unknown') and self.data is not None and current():
                         self._publish(self.data,epoch,None)
-                if self.active and not self.closed and self.epoch==epoch:
-                    self._set_notice(message or
-                        '取得または保存に失敗しました。前の結果とページを保持しています。画面を開き直して再試行できます。')
             return False
         finally:
             self._finish_operation()
@@ -337,7 +336,11 @@ class RecommendView:
         if self.data is None:return
         revision=self.data['revision']
         exists=any(r['tag']==tag for r in self.data['added_tags'])
-        await self._change(lambda:self.controller.remove_trend(tag,revision) if exists else self.controller.add_trend(tag,display,revision), show_count=not exists)
+        if exists:
+            await self._change(lambda: self.controller.remove_trend(tag, revision))
+        elif await self._change(lambda: self.controller.add_trend(tag, display, revision), show_count=True):
+            if not any(row['tag'] == tag for row in self.data['added_tags']):
+                self._set_notice('追加できる作品はありませんでした。')
     async def next_page(self,kind,tag):
         if self.data is None:return
         revision=self.data['revision']
@@ -796,7 +799,7 @@ class RecommendView:
         previous = self.data
         if previous is None or self._media is None or not self._media.projection_source_current():
             return None
-        shell = ('order', 'collapsed', 'writable', 'can_acquire', 'hidden_works', 'hidden_authors')
+        shell = ('order', 'writable', 'can_acquire', 'hidden_works', 'hidden_authors')
         if (any(previous.get(field) != data.get(field) for field in shell)
                 or not self._has_material(previous) or not self._has_material(data)):
             return None
@@ -809,6 +812,7 @@ class RecommendView:
             before = {k: v for k, v in previous.get('errors', {}).items() if k.startswith(kind + ':')}
             after = {k: v for k, v in data.get('errors', {}).items() if k.startswith(kind + ':')}
             if (previous['sections'].get(kind) != data['sections'].get(kind)
+                    or (kind in previous['collapsed']) != (kind in data['collapsed'])
                     or (kind in previous['unavailable']) != (kind in data['unavailable'])
                     or any(previous.get(field) != data.get(field) for field in extras)
                     or before != after):
@@ -1125,6 +1129,7 @@ class RecommendView:
                                     image_factory = loading_image if work == base else ui.image
                                     image=image_factory(thumbnail).props(
                                         f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
+                                    image_failure_slot(image)
                                     if work!=base:
                                         # Keep the original lazy URL in its original box so
                                         # image demand and shared LRU recency stay equivalent.
