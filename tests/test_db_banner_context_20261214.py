@@ -63,7 +63,8 @@ async def test_launch_context_not_save_path_decides_the_visible_label(tmp_path, 
         if managed:
             assert 'downloads' in text
         else:
-            assert '保存しません' in text
+            prefix = "隔離試験 · DB" if isolated else "DB"
+            assert text == f"{prefix}: なし（まだ保存していません）"
         for node in (banner, *banner.descendants()):
             assert node.props.get('role') != 'alert'
             assert node.props.get('aria-live') != 'assertive'
