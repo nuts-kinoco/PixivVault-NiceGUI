@@ -32,6 +32,9 @@ def catalog_failure_reason(error):
 
 
 class NovelDownloadView:
+    _CATALOG_LOADING = '一覧を取得しています…'
+    _PREVIEW_PROMPT = 'IDと保存形式を確認してプレビューしてください'
+
     def __init__(self, services, *, navigate):
         self.services = services
         self.presentation = NovelSavePresentation(services)
@@ -112,6 +115,7 @@ class NovelDownloadView:
             self.catalog_next_button.set_visibility(False)
         self.busy = True
         epoch, revision = self.epoch, self.selection_revision
+        self.notice.set_text(self._CATALOG_LOADING)
         self._sync()
         try:
             author = (str(self.author_input.value or '').strip() if mode == 'author' else None) if offset == 0 else author
@@ -146,6 +150,7 @@ class NovelDownloadView:
         finally:
             self.busy = False
             if not self.closed:
+                self._reset_catalog_loading_notice()
                 self._sync()
 
     def choose_catalog(self, work_id, author_id, epoch, revision):
@@ -178,6 +183,7 @@ class NovelDownloadView:
                                                 selection_revision=self.selection_revision)
 
     def _invalidate(self):
+        self._reset_catalog_loading_notice()
         self._catalog_next = None
         if hasattr(self, 'catalog_next_button'):
             self.catalog_next_button.set_visibility(False)
@@ -191,6 +197,10 @@ class NovelDownloadView:
         self.root.update()
         self.preview_root.set_visibility(False)
 
+    def _reset_catalog_loading_notice(self):
+        if self.notice.text == self._CATALOG_LOADING:
+            self.notice.set_text(self._PREVIEW_PROMPT)
+
     def _input_event(self, event):
         if self._valid() and _browser_event(event, epoch=self.epoch):
             self.change_work_id(event.args.get("value"))
@@ -200,7 +210,7 @@ class NovelDownloadView:
             return
         self.work_id = value.strip()
         self._invalidate()
-        self.notice.set_text("IDと保存形式を確認してプレビューしてください")
+        self.notice.set_text(self._PREVIEW_PROMPT)
         self._sync()
 
     def _format_event(self, event):
@@ -330,6 +340,7 @@ class NovelDownloadView:
     def close(self):
         if self.closed:
             return
+        self._reset_catalog_loading_notice()
         self.closed = True
         self.active = False
         self.epoch += 1

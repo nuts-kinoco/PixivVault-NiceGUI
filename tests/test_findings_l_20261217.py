@@ -7,15 +7,19 @@ from types import SimpleNamespace
 import pytest
 from nicegui import Client, core, ui
 
+from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
 from pixivvault_nicegui.external_vault_transport import ShaftTransport
 from pixivvault_nicegui.job_service import JobAdmissionDeferred, JobService
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, _display_stop_turn
+from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
 from pixivvault_nicegui.media_jobs import MediaJobs
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
 from pixivvault_nicegui.premium_read import unavailable_message
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.job_views import QueueView
 from pixivvault_nicegui.ui.library_view import LibraryView
 from pixivvault_nicegui.ui.network_stop_message import refusal_message
+from pixivvault_nicegui.ui.novel_save_view import NovelDownloadView
 from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
 from pixivvault_nicegui.ui.recommend_view import RecommendView
 from pixivvault_nicegui.ui.shell import DemoShell
@@ -51,7 +55,7 @@ async def test_personal_header_observes_stop_off_loop(tmp_path, monkeypatch, reo
     services = ApplicationServices(1)
     services.external_vault = vault
     client = Client(ui.page(f'/_findings_personal_{reopen}'))
-    view, observation = None, None
+    view, observation, load = None, None, None
     display = asyncio.create_task(asyncio.to_thread(hold_display))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
@@ -73,6 +77,10 @@ async def test_personal_header_observes_stop_off_loop(tmp_path, monkeypatch, reo
             if reopen:
                 view.set_active(False)
                 view.set_active(True)
+            else:
+                load = asyncio.create_task(view.load())
+                await asyncio.sleep(0)
+                assert not load.done() and not view.busy
             release.set()
             await asyncio.wait_for(observation, 3)
             stopped = unavailable_message('pixiv-network-stopped')
@@ -82,6 +90,9 @@ async def test_personal_header_observes_stop_off_loop(tmp_path, monkeypatch, reo
                 await asyncio.wait_for(view._stop_observation_task, 3)
             assert view.access_notice.text == stopped
             assert not view.fetch_button.enabled
+            if load is not None:
+                await asyncio.wait_for(load, 3)
+                assert not view.busy and view.page is None
 
             transport._pixiv_shared_stop.gate = ManagedNetworkStopGate(tmp_path / 'clear-stop.sqlite')
             DemoShell.sync_borrow(shell)
@@ -90,10 +101,62 @@ async def test_personal_header_observes_stop_off_loop(tmp_path, monkeypatch, reo
     finally:
         release.set()
         await display
+        if load is not None:
+            await asyncio.gather(load, return_exceptions=True)
         if view is not None:
             view.close()
             if view._stop_observation_task is not None:
                 await asyncio.gather(view._stop_observation_task, return_exceptions=True)
+        client.delete()
+        services.external_vault = None
+        services.close()
+
+
+@pytest.mark.parametrize('close_during_inspect', [False, True])
+async def test_personal_stop_inspect_failure_and_close(monkeypatch, close_during_inspect):
+    entered, release = Event(), Event()
+
+    def inspect():
+        entered.set()
+        assert release.wait(4)
+        if close_during_inspect:
+            return {'state': 'stopped'}
+        raise OSError('fixture inspection failure')
+
+    transport = SimpleNamespace(inspect_network_stop=inspect)
+    status = dict(open=True, mode='nana7mi', transport_available=True)
+    vault = SimpleNamespace(transport=None, status=lambda: status, ranking_preferences=dict)
+    services = ApplicationServices(1)
+    services.external_vault = vault
+    client = Client(ui.page(f'/_findings_personal_inspect_{close_during_inspect}'))
+    view, observation = None, None
+    try:
+        with client:
+            view = PersonalRankingView(services)
+            monkeypatch.setattr(view, '_start_context_refresh', lambda: None)
+            view.set_active(True)
+            view.add_tag('cat')
+            vault.transport = transport
+            observation = view.availability()
+            assert await asyncio.to_thread(entered.wait, 2)
+            if close_during_inspect:
+                view.close()
+                previous = view._network_stop_notice, view.access_notice.text
+                monkeypatch.setattr(view, 'availability', lambda **_: pytest.fail('closed view was updated'))
+            release.set()
+            applied = await asyncio.wait_for(observation, 3)
+            assert applied == (not close_during_inspect)
+            if close_during_inspect:
+                assert (view._network_stop_notice, view.access_notice.text) == previous
+            else:
+                assert view.access_notice.text == unavailable_message('borrow-stop-unverified')
+                assert not view.fetch_button.enabled
+    finally:
+        release.set()
+        if observation is not None:
+            await asyncio.gather(observation, return_exceptions=True)
+        if view is not None:
+            view.close()
         client.delete()
         services.external_vault = None
         services.close()
@@ -129,6 +192,50 @@ async def test_learning_stale_manual_fetch_restores_reopened_controls(tmp_path, 
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+        await cleanup()
+
+
+@pytest.mark.parametrize('mode', ['initial', 'refill'])
+async def test_learning_restarts_pending_acquisition_after_stale_fetch(tmp_path, monkeypatch, mode):
+    view, _, discovery, cleanup = await open_discovery_view(tmp_path, monkeypatch, route=f'/_findings_resume_{mode}')
+    entered, release, restarted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def fetch_candidates(*, is_current, **kwargs):
+        calls.append('refill' if kwargs else 'manual')
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+            assert not is_current()
+            return None
+        assert is_current()
+        restarted.set()
+        await asyncio.Future()  # Cleanup cancels the resumed task.
+
+    async def initialize_once(_refresh_context, *, is_current):
+        assert is_current()
+        calls.append('initial')
+        restarted.set()
+        await asyncio.Future()
+
+    view._initial_done = mode == 'refill'
+    monkeypatch.setattr(discovery, 'initialize_once', initialize_once)
+    monkeypatch.setattr(discovery, 'fetch_candidates', fetch_candidates)
+    manual = asyncio.create_task(view.fetch_discovery())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        view.set_active(False)
+        view.set_active(True)
+        assert view._initial_task is None and view._refill_task is None
+        release.set()
+        await asyncio.wait_for(manual, 3)
+        await asyncio.wait_for(restarted.wait(), 3)
+        assert calls == ['manual', mode]
+        assert (view._initial_task is not None) == (mode == 'initial')
+        assert (view._refill_task is not None) == (mode == 'refill')
+    finally:
+        release.set()
+        await asyncio.gather(manual, return_exceptions=True)
         await cleanup()
 
 
@@ -214,6 +321,123 @@ async def test_history_read_failure_blocks_old_export_and_clear(monkeypatch, reo
             client.delete()
 
 
+@pytest.mark.parametrize('outcome', ['same', 'changed', 'failure'])
+async def test_history_poll_keeps_controls_enabled_and_rechecks_queued_clear(monkeypatch, outcome):
+    saved = [dict(work_id='101', title='old snapshot', open_count=1)]
+    updated = [dict(work_id='202', title='new snapshot', open_count=1)]
+    rows = saved
+    reads, downloads, cleared = [], [], []
+    reading, release_read = asyncio.Event(), asyncio.Event()
+    clearing, release_clear = asyncio.Event(), asyncio.Event()
+
+    async def history():
+        reads.append(None)
+        if len(reads) == 2:
+            reading.set()
+            await release_read.wait()
+            if outcome == 'failure':
+                raise OSError('fixture read failure')
+            if outcome == 'changed':
+                return updated
+        return rows
+
+    async def clear(expected):
+        nonlocal rows
+        cleared.append(expected)
+        clearing.set()
+        await release_clear.wait()
+        rows = []
+
+    monkeypatch.setattr(ui.download, 'content', lambda data, name: downloads.append(data))
+    client = Client(ui.page(f'/_findings_history_poll_{outcome}'))
+    with client:
+        parent = SimpleNamespace(services=SimpleNamespace(), root=ui.column(), active=True)
+        view = ViewHistoryView(parent, SimpleNamespace(view_history=history, clear_view_history=clear))
+        poll = deletion = None
+        try:
+            await view.open()
+            view.confirm.set_value('1')
+            poll = asyncio.create_task(view.poll())
+            await asyncio.wait_for(reading.wait(), 3)
+            assert view.confirm.enabled and view.clear_button.enabled and view.export_button.enabled
+            assert view.confirm.value == '1'
+            view.export()
+            assert b'old snapshot' in downloads[0]
+            deletion = asyncio.create_task(view.clear())
+            await asyncio.sleep(0)
+            assert not deletion.done() and not cleared
+            assert not view.confirm.enabled and not view.clear_button.enabled and not view.export_button.enabled
+            release_read.set()
+            await asyncio.wait_for(poll, 3)
+            if outcome == 'same':
+                await asyncio.wait_for(clearing.wait(), 3)
+                assert cleared == [saved]
+                assert not view.confirm.enabled and not view.clear_button.enabled and not view.export_button.enabled
+                release_clear.set()
+            await asyncio.wait_for(deletion, 3)
+            if outcome != 'same':
+                assert not cleared
+            assert not view.clear_button.enabled and view.confirm.value == ''
+            assert view.export_button.enabled == (outcome != 'failure')
+            if outcome == 'changed':
+                assert view.rows == updated
+            elif outcome == 'same':
+                assert view.rows == []
+        finally:
+            release_read.set()
+            release_clear.set()
+            await asyncio.gather(*(task for task in (poll, deletion) if task is not None), return_exceptions=True)
+            view.close()
+            client.delete()
+
+
+@pytest.mark.parametrize('outcome', ['success', 'failure', 'input', 'tab', 'close'])
+async def test_novel_catalog_loading_notice_is_replaced(outcome):
+    entered, release = Event(), Event()
+
+    def catalog(author, visibility, *, offset):
+        assert (author, visibility, offset) == (None, 'show', 0)
+        entered.set()
+        assert release.wait(4)
+        if outcome == 'failure':
+            raise OSError('fixture catalog failure')
+        return [('123', '456', 'fixture novel')], False
+
+    services = SimpleNamespace(novel_jobs=object(), novel_fixture_source=PinnedNovelSource(None, {}),
+                               closing=False, novel_catalog_page=catalog)
+    client = Client(ui.page(f'/_findings_novel_{outcome}'))
+    with client:
+        view = NovelDownloadView(services, navigate=lambda _: None)
+        task = asyncio.create_task(view.load_catalog('show'))
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            assert view.notice.text == '一覧を取得しています…'
+            if outcome == 'input':
+                view.author_input.set_value('456')
+            elif outcome == 'tab':
+                view.set_active(False)
+                view.set_active(True)
+            elif outcome == 'close':
+                view.close()
+            if outcome in ('input', 'tab', 'close'):
+                assert view.notice.text == 'IDと保存形式を確認してプレビューしてください'
+            release.set()
+            await asyncio.wait_for(task, 3)
+            if outcome == 'success':
+                assert view.notice.text == '小説 1 件。作品を選んで確認してください。'
+                assert len(view.catalog_rows.default_slot.children) == 1
+            elif outcome == 'failure':
+                assert view.notice.text == '一覧を取得できません。通信または作者の指定を確認してください。'
+            else:
+                assert view.notice.text == 'IDと保存形式を確認してプレビューしてください'
+                assert not view.catalog_rows.default_slot.children
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            view.close()
+            client.delete()
+
+
 @pytest.mark.parametrize('kind', ['403', 'unknown'])
 async def test_recommend_keeps_refusal_after_refresh_and_local_save(kind, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -244,7 +468,7 @@ async def test_recommend_keeps_refusal_after_refresh_and_local_save(kind, monkey
         services.close()
 
 
-@pytest.mark.parametrize('kind', ['403', '429', 'unknown', 'busy', 'ordinary'])
+@pytest.mark.parametrize('kind', ['403', '429', 'remote-rate-stop', 'unknown', 'busy', 'ordinary', 'retryable-429'])
 async def test_bookmark_manual_refresh_shows_refusal_and_keeps_cache(kind, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     reader = FakeSource()
@@ -259,11 +483,23 @@ async def test_bookmark_manual_refresh_shows_refusal_and_keeps_cache(kind, monke
         assert cache
         attempts = []
 
-        def fail(*args, **kwargs):
-            attempts.append(True)
-            raise refusal(kind)
+        if kind == 'remote-rate-stop':
+            error = RemoteRateStopped()
+        elif kind == 'retryable-429':
+            error = HTTPStatusRejected(429)
+        else:
+            error = refusal(kind)
 
-        monkeypatch.setattr(reader, 'get_bookmarked_works', fail)
+        def fail_works(_user, *, rest_type):
+            attempts.append((rest_type, 'illustration'))
+            raise error
+
+        def fail_novels(_user, *, rest_type):
+            attempts.append((rest_type, 'novel'))
+            raise error
+
+        monkeypatch.setattr(reader, 'get_bookmarked_works', fail_works)
+        monkeypatch.setattr(reader, 'get_bookmarked_novels', fail_novels)
         with client:
             view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
             assert view.bookmarks.cards
@@ -272,11 +508,14 @@ async def test_bookmark_manual_refresh_shows_refusal_and_keeps_cache(kind, monke
                 while view._bookmark_refreshing:
                     await asyncio.sleep(.01)
             message = view.bookmarks.message.text
-            assert attempts and view.bookmark_state.remote_cache == cache and view.bookmarks.cards
-            if kind == 'ordinary':
+            assert view.bookmark_state.remote_cache == cache and view.bookmarks.cards
+            if kind in ('ordinary', 'retryable-429'):
+                assert attempts == [(visibility, route) for visibility in ('show', 'hide')
+                                    for route in ('illustration', 'novel')]
                 assert '再読込できます' in message
             else:
-                assert refusal_message(refusal(kind)) in message
+                assert attempts == [('show', 'illustration')]
+                assert refusal_message(error) in message
                 assert '再読込できます' not in message
     finally:
         if view is not None:
