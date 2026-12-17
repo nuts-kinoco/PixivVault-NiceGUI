@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from .manual_toolbar import manual_toolbar
 from .card_grid import CardGrid
 from .grid_layout import MAX_COLUMNS
-from ..bookmark_remote_adapter import thumbnail_url
-from ..viewer_metadata import pixiv_url
+from ..bookmark_remote_adapter import positive_id, thumbnail_url
+from ..models import Artwork
+from ..viewer_metadata import pixiv_url, viewer_borrow_enabled
 
 from nicegui import ui
 
@@ -431,6 +432,7 @@ class ViewHistoryView:
         services = self.parent.services
         source = self.parent.discovery
         reader = getattr(services, 'live_client', None) or getattr(services, '_vault_images', None)
+        borrowed = None
 
         def origin_current():
             return (not self.closed and self.parent.active and not getattr(services, 'closing', False)
@@ -441,11 +443,22 @@ class ViewHistoryView:
 
         def current():
             return (origin_current() and (work_ids is not None or epoch == self.generation)
-                    and open_serial == self._open_serial)
+                    and open_serial == self._open_serial
+                    and (borrowed is None or borrowed == viewer_borrow_enabled(services, wid)))
 
         if not current():
             return
-        from ..recommendation_media import RecommendationSelection
+        from ..recommendation_media import RecommendationSelection, read_remote_viewer_record
+        from ..request_policy import request_scope
+
+        def check():
+            if not current():
+                raise RuntimeError('history selection changed')
+
+        def read_current(read, *args):
+            with request_scope(checkpoint=check):
+                check()
+                return read(*args)
 
         if work_ids is None:
             history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
@@ -455,6 +468,7 @@ class ViewHistoryView:
             nav_ids = work_ids
         selection = None
         try:
+            display_record = None
             local_url = getattr(getattr(services, 'images', None), 'local_url', None)
             library = getattr(services, 'library_snapshot', None)
             local_artwork = None
@@ -465,13 +479,30 @@ class ViewHistoryView:
                 selected_record = local_artwork
                 pin = services.acquire_library_images()
                 selection = RecommendationSelection(local_artwork, pin, owns_pin=True)
+            elif not record and (reader is not None or viewer_borrow_enabled(services, wid)):
+                borrowed = viewer_borrow_enabled(services, wid)
+                selected_record = (reader, wid, borrowed)
+                if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
+                    if borrowed:
+                        row = next((r for r in self.rows if r['work_id'] == wid), {})
+                        try:
+                            preview = thumbnail_url(row.get('thumbnail_url'))
+                        except ValueError:
+                            preview = None
+                        artwork = Artwork(wid, row.get('title') or '', row.get('author_name') or '',
+                                          author_id=positive_id(row.get('author_id')), thumbnail_url=preview)
+                        selection = RecommendationSelection(artwork, None)
+                    else:
+                        # Bookmarks and other viewers can write history without creating a discovery candidate.
+                        display_record = await asyncio.to_thread(read_current, read_remote_viewer_record, reader, wid)
+                        if not current():
+                            return
             elif source is not None:
                 resolved = None
                 cached = getattr(source, '_candidates', {}).get(wid)
                 if cached is not None:
                     candidate = source._record_for(cached)
                 else:
-                    from ..viewer_metadata import viewer_borrow_enabled
                     candidate = None
                     if not viewer_borrow_enabled(services, wid):
                         resolved = await source.resolve_history_candidate(wid, is_current=current)
@@ -486,27 +517,26 @@ class ViewHistoryView:
                 selected_record = (reader, candidate)
                 if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
                     if candidate is None:
-                        from ..models import Artwork
                         row = next((r for r in self.rows if r['work_id'] == wid), {})
                         artwork = Artwork(wid, row.get('title') or '', row.get('author_name') or '',
                                           author_id=row.get('author_id'), thumbnail_url=row.get('thumbnail_url'))
                         selection = RecommendationSelection(artwork, None)
                     else:
                         display_record = resolved or candidate
-                        artwork = display_record.as_artwork()
-                        pin = self.parent.services.acquire_ranking_images((display_record,))
-                        selection = RecommendationSelection(artwork, pin, owns_pin=True,
-                            deferred_view_pages=bool(resolved and resolved.first_view_url and artwork.page_count > 1))
-                        from ..viewer_metadata import viewer_borrow_enabled
-                        needs = getattr(pin, 'needs_metadata', None)
-                        if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):
-                            selection.artwork = await asyncio.to_thread(pin.prepare_artwork, wid)
-                            if not current():
-                                return
             else:
                 selected_record = None
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
                 selection = RecommendationSelection(artwork, self.parent.services.images)
+            if display_record is not None:
+                artwork = display_record.as_artwork()
+                pin = services.acquire_ranking_images((display_record,))
+                selection = RecommendationSelection(artwork, pin, owns_pin=True,
+                    deferred_view_pages=bool(display_record.first_view_url and artwork.page_count > 1))
+                needs = getattr(pin, 'needs_metadata', None)
+                if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):
+                    selection.artwork = await asyncio.to_thread(read_current, pin.prepare_artwork, wid)
+                    if not current():
+                        return
             resume = None
             if selection is not None and work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 scroll = await self._capture_scroll()
@@ -524,9 +554,22 @@ class ViewHistoryView:
             if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 self._resume = resume
                 self.dialog.close()
-        except Exception:
+        except Exception as error:
             if current():
-                self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
+                from ..pixiv_read_client import ArtworkUnavailable, HTTPStatusRejected, PixivReadError
+                from .artwork_status import DETAIL_UNCONFIRMED
+                from .network_stop_message import refusal_kind, refusal_message
+                if refusal_kind(error):
+                    message = refusal_message(error)
+                elif isinstance(error, ArtworkUnavailable):
+                    message = '非公開または削除済みの作品'
+                elif isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+                    message = DETAIL_UNCONFIRMED
+                elif isinstance(error, PixivReadError):
+                    message = '作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。'
+                else:
+                    message = '作品を表示できません。取得状態を確認してください。'
+                self.parent.status.set_text(message)
         finally:
             if selection is not None:
                 selection.close()

@@ -2119,6 +2119,10 @@ class LivePixivReadClient:
         wid=_identifier(work_id)
         self.require_identity()
         body=self._json('artwork',f'{API_ORIGIN}/ajax/illust/{wid}',deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        if (type(body) is dict and (body.get('isMasked') is True or body.get('isDeleted') is True
+                                   or body.get('visible') is False)
+                and _identifier(body.get('id')) == wid):
+            raise ArtworkUnavailable()
         record=_discovery_record(body)
         if record['id']!=wid:raise InvalidPayload()
         urls = body.get('urls')
