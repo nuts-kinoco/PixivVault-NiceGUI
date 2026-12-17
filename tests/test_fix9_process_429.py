@@ -145,6 +145,7 @@ def test_open_manual_page_refreshes_when_rate_stop_changes():
     view = UnifiedDownloadView.__new__(UnifiedDownloadView)
     view.services = SimpleNamespace(_request_retry=stopped_policy())
     view.closed, view.active, view.band_open = False, True, False
+    view._loaded = False
     view._last_rate_stopped = False
     view._events = Queue()
     view.sync_engine = lambda: False
