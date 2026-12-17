@@ -20,4 +20,4 @@ def db_status(services):
         path = getattr(services, name, None)
         if path is not None:
             return False, f"{prefix}: {os.path.abspath(path)}"
-    return False, f"{prefix}: なし（サンプル作品・保存しません）"
+    return False, f"{prefix}: なし（まだ保存していません）"

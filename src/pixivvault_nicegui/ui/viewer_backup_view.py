@@ -170,7 +170,7 @@ class ViewerBackupView:
         changed=self.active!=bool(active);self.active=bool(active)
         if changed:
             self.epoch += 1
-            self._tiles_revision += 1
+            self._publish_tiles(())
         if not self.active:
             self.external_viewer_settings_button.set_visibility(False)
         if not self.active and self._images is not None:

@@ -161,12 +161,9 @@ class NovelDownloadView:
         self.series_input.set_value('')
         self.work_input.set_value(work_id)
         self.change_work_id(work_id)
-        self.catalog_rows.clear()
 
     def _practical_changed(self):
         if self._valid():
-            self._catalog_next = None
-            self.catalog_next_button.set_visibility(False)
             self._invalidate()
             self._sync()
 
@@ -187,6 +184,9 @@ class NovelDownloadView:
         self._catalog_next = None
         if hasattr(self, 'catalog_next_button'):
             self.catalog_next_button.set_visibility(False)
+            if self.catalog_rows.default_slot.children:
+                self.catalog_rows.clear()
+                self.notice.set_text(self._PREVIEW_PROMPT)
         self.selection_revision += 1
         self.selection = None
         if self.pixiv_actions is not None:

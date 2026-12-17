@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from nicegui import Client, ui
+from nicegui import Client, core, ui
 
 from pixivvault_nicegui.preferences import PreferencesStore, SPEC_BY_KEY
 from pixivvault_nicegui.ui.preferences_view import PreferencesView
@@ -28,6 +28,49 @@ async def test_backup_loading_and_empty_are_distinct():
             gate.set()
             await task
             assert view.status.text == 'まだバックアップ済みの作者がありません。'
+            view.close()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_backup_drops_stale_tiles_if_refresh_on_return_fails(monkeypatch):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    rows = [{'author_id': '91', 'author_name': 'Artist', 'thumbnail': '', 'manifest': 'receipt'}]
+    opened = []
+
+    async def load():
+        if not rows:
+            raise OSError('fixture read failure')
+        return tuple(rows), ()
+
+    async def open_backup(manifest):
+        opened.append(manifest)
+
+    client = Client(ui.page('/_backup_return_failure'))
+    try:
+        with client:
+            view = ViewerBackupView(SimpleNamespace(recent_viewer_backups=load, desktop=object(),
+                                                    open_viewer_backup=open_backup))
+            listener = next(item.handler for item in view.grid._event_listeners.values())
+
+            def tile_event():
+                return SimpleNamespace(args={'author_id': '91', 'revision': view.grid.props['revision']})
+
+            view.active = True
+            await view.refresh()
+            stale_event = tile_event()
+            await listener(stale_event)
+            assert opened == ['receipt']
+            rows.clear()
+            view.set_active(False)
+            view.set_active(True)
+            async with asyncio.timeout(2):
+                while view.status.text != '直近バックアップ履歴を確認できません。':
+                    await asyncio.sleep(0.01)
+            await listener(stale_event)
+            assert opened == ['receipt']
+            assert not view.grid.props['tiles']
             view.close()
     finally:
         client.delete()

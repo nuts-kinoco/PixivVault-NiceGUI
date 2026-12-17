@@ -438,6 +438,38 @@ async def test_novel_catalog_loading_notice_is_replaced(outcome):
             client.delete()
 
 
+async def test_novel_catalog_discards_old_buttons_on_return():
+    services = SimpleNamespace(novel_jobs=object(), novel_fixture_source=PinnedNovelSource(None, {}),
+                               closing=False, novel_catalog_page=lambda *_, **__: (
+                                   [('123', '456', 'fixture novel')], False))
+    client = Client(ui.page('/_novel_catalog_return'))
+    with client:
+        view = NovelDownloadView(services, navigate=lambda _: None)
+
+        def catalog_click():
+            (button,) = view.catalog_rows.default_slot.children
+            (listener,) = (entry for entry in button._event_listeners.values() if entry.type == 'click')
+            return listener.handler
+
+        try:
+            await view.load_catalog('show')
+            old_click = catalog_click()
+            view.set_active(False)
+            view.set_active(True)
+            old_click(None)
+            assert not view.work_id
+            assert not view.catalog_rows.default_slot.children
+            assert view.notice.text == view._PREVIEW_PROMPT
+
+            await view.load_catalog('show')
+            catalog_click()(None)
+            assert view.work_id == '123'
+            assert view.author_input.value == '456'
+        finally:
+            view.close()
+            client.delete()
+
+
 @pytest.mark.parametrize('kind', ['403', 'unknown'])
 async def test_recommend_keeps_refusal_after_refresh_and_local_save(kind, monkeypatch):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())

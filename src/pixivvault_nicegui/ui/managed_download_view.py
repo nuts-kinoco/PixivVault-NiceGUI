@@ -299,6 +299,10 @@ class ManagedDownloadView:
             self.root.props['data-epoch'] = str(self.epoch)
             self.target_mode = mode
             self._sync_target_mode()
+            # These controls capture the epoch when their rows are rendered.
+            self._render_author_targets()
+            self._render_author_differences()
+            self._render_follow_list()
         return True
 
     def _sync_target_mode(self):

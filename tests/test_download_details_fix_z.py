@@ -206,3 +206,105 @@ async def test_deselected_author_never_reaches_download_execution(tmp_path, monk
     finally:
         client.delete()
         services.close()
+
+
+async def test_author_mode_round_trip_replaces_targets_and_queue_admission(tmp_path, monkeypatch):
+    authors = (AuthorTarget('91', 'Artist A', 'follow'),
+               AuthorTarget('92', 'Artist B', 'follow', is_favorite=False))
+    author_works = {'91': tuple(map(str, range(101, 166))), '92': ('201',)}
+    records = {work_id: RemoteBookmark(work_id, 'illustration', 'show', work_id, author_id,
+                                       'Artist', (), '', '', 1, 0, 0)
+               for author_id, work_ids in author_works.items() for work_id in work_ids}
+
+    async def lookup_author(author_id, **_):
+        return tuple(({'id': work_id}, Difference.NEW) for work_id in author_works[author_id])
+
+    async def lookup_artwork(work_id, **_):
+        return records[work_id]
+
+    async def save_favorite(author_id, *, expected, favorite, **_):
+        return (author_id, expected, favorite) == ('92', False, True)
+
+    services = ApplicationServices(live_client=SimpleNamespace(close=lambda: None),
+                                   pixiv_download_root=tmp_path / 'downloads')
+    monkeypatch.setattr(services, 'lookup_managed_author', lookup_author)
+    monkeypatch.setattr(services, 'lookup_managed_work_id', lookup_artwork)
+    monkeypatch.setattr(services, 'snapshot_author_saved_works', None)
+    monkeypatch.setattr(services, 'set_followed_author_favorite', save_favorite)
+    monkeypatch.setattr(services.static_jobs, '_runner', lambda job, context: 'tested')
+    client = Client(ui.page('/_dd_author_mode_round_trip'))
+
+    def element(test_id, text=None):
+        (match,) = (item for item in client.elements.values()
+                    if item.props.get('data-testid') == f'managed-download-{test_id}'
+                    and (text is None or item.text == text))
+        return match
+
+    def handler(element, event_type='click', *, script_contains=''):
+        (listener,) = (entry for entry in element._event_listeners.values()
+                       if entry.type == event_type and script_contains in (entry.js_handler or ''))
+        return listener.handler
+
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.follow_authors = authors
+            view._render_follow_list()
+
+            def browser_event(**payload):
+                return SimpleNamespace(args={'epoch': view.root.props['data-epoch'], **payload})
+
+            async def fetch_differences():
+                await handler(element('author-fetch'))(browser_event(
+                    authorRevision=view.root.props['data-author-revision']))
+
+            handler(element('follow-select', 'Artist A · 91'))(None)
+            await fetch_differences()
+            assert set(view.selected) == set(author_works['91'])
+            old_remove = handler(element('author-remove'))
+            old_more = handler(element('author-difference-more'))
+
+            handler(element('mode-bookmark'))(browser_event())
+            assert view.bookmark_panel.visible
+            choice = view._choices['101']
+            change = handler(choice, 'update:modelValue', script_contains='eventSerial')
+            for serial, checked, count in [(1, False, 64), (2, True, 65)]:
+                change(browser_event(value=checked, eventSerial=str(serial),
+                                     rowGeneration=choice.props['data-row-generation'],
+                                     selectionRevision=view.root.props['data-selection-revision']))
+                assert view.selection_count.text == f'対象 {count} 件'
+                assert choice.value is checked
+
+            handler(element('mode-author'))(browser_event())
+            assert view.author_panel.visible
+            old_remove(None)
+            assert view.author_targets == authors[:1]
+            old_more(None)
+            assert len(view.author_diff_list.default_slot.children) == 51  # 50 rows and the button
+            handler(element('author-difference-more'))(None)
+            shown_differences = len(view.author_diff_list.default_slot.children)
+            handler(element('author-remove'))(None)
+            after_remove = view.selection_count.text
+            handler(element('follow-select', 'Artist B · 92'))(None)
+            await fetch_differences()
+            targets = {row.default_slot.children[0].text for row in view.targets.default_slot.children}
+            remaining_candidates = set(author_works['91']).intersection(
+                record.work_id for record in services.download_candidates(owner=view._owner))
+
+            await handler(element('submit'))(browser_event(
+                selectionRevision=view.root.props['data-selection-revision']))
+            admitted = {job.target_id for job in services.static_jobs.snapshot()}
+            assert (after_remove, targets, admitted, remaining_candidates) == (
+                '対象 0 件', {'201'}, {'201'}, set())
+            assert shown_differences == 65
+
+            old_star = handler(element('follow-star'))
+            handler(element('mode-bookmark'))(browser_event())
+            handler(element('mode-author'))(browser_event())
+            await old_star(None)
+            assert element('follow-star').props['aria-pressed'] == 'false'
+            await handler(element('follow-star'))(None)
+            assert element('follow-star').props['aria-pressed'] == 'true'
+    finally:
+        client.delete()
+        services.close()
