@@ -174,7 +174,7 @@ class LearningView:
         register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-learning pv-tone-learning pv-focus-ring w-full") as self.root:
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label("学習（デモ）").classes("pv-library-heading pv-serif-heading")
             description = (
                 "判定はデモ専用フォルダーに保存します。Undoはこの画面での直前の判定だけが対象です。"
@@ -183,13 +183,14 @@ class LearningView:
             )
             if self.discovery is not None:
                 description = "発掘の判定は専用保存先に記録します。設定された取得元から初回候補を自動で読み込み、この画面を開いている間に候補を補充します。作品保存は明示操作で実行します。"
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label(description).classes("pv-subtitle")
             stage_start = len(self.root.default_slot.children)
-            if self.discovery is not None:
+            if self.discovery is not None or self._offline_profile():
                 with ui.column().classes('pv-learning-intro w-full gap-1'):
                     ui.label('学習').classes('pv-library-heading pv-serif-heading')
-                    ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
+                    if self.discovery is not None:
+                        ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
             with ui.element('div').classes('pv-learning-candidate-heading w-full relative') as self.candidate_header:
                 with ui.row().classes('pv-learning-title-row w-full items-center no-wrap gap-2'):
                     self.title = ui.label().classes("pv-library-heading pv-serif-heading pv-learning-work-title")
@@ -1562,6 +1563,10 @@ class LearningView:
         self.candidate_status_retry.set_visibility(not rate_stop and (failed or stopped))
         self.candidate_status_retry.set_enabled(self.fetch_button.enabled and not policy.running)
 
+    def _offline_profile(self) -> bool:
+        return (getattr(self.services, 'native_profile', None) is not None
+                and self.services.live_client is None and self.discovery is None)
+
     def refresh(self) -> None:
         item = self.state.current_artwork
         self._summary_sync()
@@ -1593,6 +1598,12 @@ class LearningView:
             self.request_image()
         self._update_buttons()
         self._kick_candidate_refill()
+        if self._offline_profile():
+            self.empty_card.set_visibility(True)
+            self.candidate_header.set_visibility(False)
+            self.progress.set_visibility(False)
+            self.judgment_controls.set_visibility(False)
+            self.status.set_text('')
 
     def _stop_prefetch(self,*,close=False):
         if self._prefetch is not None:

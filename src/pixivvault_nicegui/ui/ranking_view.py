@@ -520,6 +520,8 @@ class RankingView(RankingCardMenus):
 
     async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy:return
+        if self.services.ranking_source is None:
+            return
         if self._sync_ranking_stop():
             return
         epoch=self.epoch
