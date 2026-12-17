@@ -1768,9 +1768,14 @@ class UnifiedDownloadView:
             now_value = f"{progress.done}/{progress.total}人"
         if failed > 0:
             now_value += f" ・失敗{failed}"
-        start_text = U.format_hms(start)
-        eta_display = eta_text or "算出中…"
-        elapsed_display = elapsed_text if start is not None else ""
+        if start is None:
+            start_text = "—"
+            eta_display = "—"
+            elapsed_display = "—"
+        else:
+            start_text = U.format_hms(start)
+            eta_display = eta_text or ("算出中…" if self.band_state in ("running", "paused", "stopping") else "—")
+            elapsed_display = elapsed_text
         self.box_values["start"].set_text(start_text)
         self.box_values["start"].props["title"] = start_text
         self.box_values["now"].set_text(now_value)
