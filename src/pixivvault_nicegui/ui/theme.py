@@ -316,7 +316,10 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-trend-layout[data-mode=fold] .pv-trend-viewport { position:fixed; top:auto; z-index:24; height:auto; overflow:auto; background:var(--pv-overlay); border:1px solid var(--pv-border); border-radius:8px; }
 .pv-trend-item { height:17px; min-width:0; gap:8px; }
 .pv-trend-name { font-size:11px; color:var(--pv-muted); }
-.pv-trend-tag { flex:0 0 84px; min-width:0; width:84px; }
+.pv-trend-tag { flex:0 0 min(45%,calc(100% - 196px)); min-width:84px; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-rows { display:grid; grid-template-columns:fit-content(calc(100% - 196px)) 24px minmax(52px,1fr) auto; grid-template-rows:none !important; gap:8px; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-rows > .pv-trend-item { display:grid; grid-column:1 / -1; grid-template-columns:subgrid; }
+.pv-trend-layout:not([data-mode=band]) .pv-trend-tag { width:auto; min-width:84px; max-width:100%; }
 .pv-trend-cap { flex:0 0 24px; width:24px; font-size:8px; }
 .pv-trend-bar { flex:1 1 52px; min-width:52px; }
 .pv-trend-count { flex:0 0 auto; min-width:96px; font-size:10.5px; text-align:right; white-space:nowrap; }

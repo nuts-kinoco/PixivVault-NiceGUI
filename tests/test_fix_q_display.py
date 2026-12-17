@@ -59,8 +59,8 @@ def test_queue_and_trend_real_styles_in_headless_browser(layout):
                 <span class="pv-job-state">完了</span><span class="pv-job-progress-count">0/1</span>
                 <span class="pv-job-id-seat">913225cc6c06576868d5385c46264abcd123456789012345678901234567890</span>
                 <span class="pv-job-actions">操作</span></div></div></div>
-                <div style="width:440px"><div class="row pv-trend-item w-full no-wrap"><span class="pv-trend-tag pv-trend-name truncate" title="短い">短い</span><span class="pv-trend-cap"></span><span class="pv-trend-bar"></span><span class="pv-trend-count">いいね1・表示2</span></div>
-                <div class="row pv-trend-item w-full no-wrap"><span class="pv-trend-tag pv-trend-name truncate" title="ピューキーゴッデスショットトリック">ピューキーゴッデスショットトリック</span><span class="pv-trend-cap"></span><span class="pv-trend-bar"></span><span class="pv-trend-count">いいね1・表示2</span></div></div>''')
+                <div class="pv-trend-layout" data-mode="rail" style="display:block;width:440px"><div class="pv-trend-rows w-full"><div class="row pv-trend-item w-full no-wrap"><span class="pv-trend-tag pv-trend-name truncate" title="短い">短い</span><span class="pv-trend-cap"></span><span class="pv-trend-bar"></span><span class="pv-trend-count">いいね1・表示2</span></div>
+                <div class="row pv-trend-item w-full no-wrap"><span class="pv-trend-tag pv-trend-name truncate" title="ピューキーゴッデスショットトリック">ピューキーゴッデスショットトリック</span><span class="pv-trend-cap"></span><span class="pv-trend-bar"></span><span class="pv-trend-count">いいね1・表示2</span></div></div></div>''')
             if layout == 'queue':
                 target = page.locator('.pv-job-id-seat')
                 assert target.evaluate('(e) => e.clientWidth >= e.scrollWidth')
@@ -70,6 +70,11 @@ def test_queue_and_trend_real_styles_in_headless_browser(layout):
             else:
                 bars = page.locator('.pv-trend-bar')
                 assert abs(bars.nth(0).bounding_box()['x'] - bars.nth(1).bounding_box()['x']) < 1
+                assert page.locator('.pv-trend-tag').nth(1).evaluate('(e) => e.clientWidth >= e.scrollWidth')
+                heights = [page.locator('.pv-trend-item').nth(i).bounding_box()['height'] for i in (0, 1)]
+                assert heights == [17, 17]
+                page.locator('.pv-trend-layout').evaluate('(e) => e.dataset.mode = "band"')
+                assert abs(bars.nth(0).bounding_box()['width'] - bars.nth(1).bounding_box()['width']) < 1
                 assert page.locator('.pv-trend-tag').nth(1).get_attribute('title') == 'ピューキーゴッデスショットトリック'
         finally:
             browser.close()
