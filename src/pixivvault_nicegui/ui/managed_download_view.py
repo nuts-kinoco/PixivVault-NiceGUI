@@ -267,6 +267,18 @@ class ManagedDownloadView:
         return (self.active and not self.closed
                 and (epoch is None or str(epoch) == str(self.epoch)))
 
+    def _lookup_busy(self):
+        return self.looking_up or self.refreshing or self.busy or self.author_loading
+
+    def _sync_direct_button(self):
+        if not self.closed:
+            self.direct_button.set_enabled(self.active and not self._lookup_busy()
+                                           and self.services.managed_downloads is not None)
+
+    def _set_author_loading(self, loading):
+        self.author_loading = loading
+        self._sync_direct_button()
+
     def open_unfollowed(self):
         if not self._valid():return
         if self.unfollowed_view is None:
@@ -484,6 +496,7 @@ class ManagedDownloadView:
         self._render_targets()
 
     def _render_targets(self):
+        self._sync_direct_button()
         self.selection_count.set_text(f"対象 {len(self.selected)} 件")
         self.targets.clear()
         with self.targets:
@@ -679,7 +692,7 @@ class ManagedDownloadView:
             self.author_status_label.set_text(f'作者 {raw} を確認できません。接続設定を確認してください')
             return
         issued_epoch, issued_revision = self.epoch, self.author_revision
-        self.author_loading = True
+        self._set_author_loading(True)
         self.author_add_button.set_enabled(False)
         self.author_status_label.set_text(f'作者 {raw} を確認しています')
         try:
@@ -690,7 +703,7 @@ class ManagedDownloadView:
                     f'作者 {raw} を確認できません。IDと接続状態を確認してください')
             return
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.author_add_button.set_enabled(self.active)
         if not self._valid(issued_epoch) or issued_revision != self.author_revision:
@@ -906,7 +919,7 @@ class ManagedDownloadView:
         author = next((item for item in self.follow_authors if item.user_id == uid), None)
         if author is None or author.is_favorite is None:
             return
-        self.author_loading = True
+        self._set_author_loading(True)
         self._render_follow_list()
         try:
             changed = await self.services.set_followed_author_favorite(
@@ -921,7 +934,7 @@ class ManagedDownloadView:
             if self._valid(epoch):
                 self.author_status_label.set_text('☆の保存に失敗しました。作者一覧を更新してください')
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self._render_follow_list()
 
@@ -985,7 +998,7 @@ class ManagedDownloadView:
         if (not self._valid(epoch) or self.author_loading or self.busy or
                 self.refreshing or self.looking_up):
             return False
-        self.author_loading = True
+        self._set_author_loading(True)
         issued_epoch = self.epoch
         self.follow_refresh_button.set_enabled(False)
         try:
@@ -1004,7 +1017,7 @@ class ManagedDownloadView:
                 self.author_status_label.set_text('作者一覧を更新できませんでした。以前の選択は保持しています')
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.follow_refresh_button.set_enabled(self.active)
                 if self.active:
@@ -1032,7 +1045,7 @@ class ManagedDownloadView:
         uid = self.author_targets[0].user_id
         issued_epoch, issued_revision = self.epoch, self.author_revision
         scan_id = self._legacy_scan_operations.setdefault(uid, uuid4().hex)
-        self.author_loading = True
+        self._set_author_loading(True)
         if self.author_scan_button is not None:
             self.author_scan_button.set_enabled(False)
         try:
@@ -1061,7 +1074,7 @@ class ManagedDownloadView:
                     '作者全件の確認が成立しませんでした。再実行できます')
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self._render_author_targets()
 
@@ -1071,7 +1084,7 @@ class ManagedDownloadView:
                 or self.refreshing
                 or self.services.managed_downloads is None or not self.author_targets):
             return False
-        self.author_loading = True
+        self._set_author_loading(True)
         issued_epoch = self.epoch
         issued_author_revision = self.author_revision
         self.author_fetch_button.set_enabled(False)
@@ -1219,7 +1232,7 @@ class ManagedDownloadView:
                     '作者差分の取得に失敗しました。保存済みデータは変更していません'))
             return False
         finally:
-            self.author_loading = False
+            self._set_author_loading(False)
             if not self.closed:
                 self.author_add_button.set_enabled(self.active)
                 self.author_fetch_button.set_enabled(self.active and bool(self.author_targets))
@@ -1228,9 +1241,13 @@ class ManagedDownloadView:
 
     async def lookup_work_id(self, epoch=None):
         """GET metadata off-loop; never let late responses replace another view."""
-        if (not self._valid(epoch) or self.looking_up or self.refreshing or self.busy
-                or self.author_loading
-                or self.services.managed_downloads is None):
+        if not self._valid(epoch):
+            return False
+        if self._lookup_busy():
+            self.notice.set_text("処理中です。完了してから作品IDを確認してください。")
+            return False
+        if self.services.managed_downloads is None:
+            self.notice.set_text("管理ダウンロードは未設定です。専用保存先を指定してください。")
             return False
         raw = self.direct_input.value
         work_id = str(raw) if type(raw) is str else ""
@@ -1239,7 +1256,7 @@ class ManagedDownloadView:
             return False
         self.looking_up = True
         issued_epoch, original_query = self.epoch, self.query
-        self.direct_button.set_enabled(False)
+        self._sync_direct_button()
         try:
             record = await self.services.lookup_managed_work_id(
                 work_id, owner=self._owner, publish=False)
@@ -1271,8 +1288,7 @@ class ManagedDownloadView:
             return False
         finally:
             self.looking_up = False
-            if not self.closed:
-                self.direct_button.set_enabled(self.active)
+            self._sync_direct_button()
 
     async def _submit_event(self, event):
         if (self._valid() and _browser_event(event, epoch=self.epoch,
@@ -1375,7 +1391,6 @@ class ManagedDownloadView:
             self.render()
         self._render_targets()
         self.refresh_button.set_enabled(self.active and not self.busy and not self.author_loading and not self._refresh_stopping)
-        self.direct_button.set_enabled(self.active and not self.looking_up)
         self.author_add_button.set_enabled(self.active and not self.author_loading)
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets) and not self.author_loading)
         self.follow_refresh_button.set_enabled(self.active and not self.author_loading)

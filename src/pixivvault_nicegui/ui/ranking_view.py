@@ -421,15 +421,15 @@ class RankingView(RankingCardMenus):
                 else:
                     unreadable = True
         if 403 in statuses:
-            return stop_message('network_stopped', 403)
+            return stop_message('network_stopped', 403), False
         if 429 in statuses:
-            return stop_message('network_stopped', 429)
+            return stop_message('network_stopped', 429), False
         if unreadable:
-            return stop_message('network_gate_unavailable')
+            return stop_message('network_gate_unavailable'), False
         # Contention, an unrelated stop, and missing observations never prove recovery.
         if not observed or busy or statuses:
-            return previous
-        return None
+            return previous, busy
+        return None, False
 
     def _remember_ranking_stop(self, message):
         self._ranking_stop_notice = message
@@ -710,10 +710,18 @@ class RankingView(RankingCardMenus):
         if not current():return
         self.gallery.open_resolved_artwork(artwork)
     async def _refresh_ranking_stop(self, epoch, previous):
-        message = await asyncio.to_thread(self._observe_ranking_stop, previous)
-        if self.closed or not self.active or self.epoch != epoch or self._ranking_stop_notice != previous:
-            return
-        if self._sync_process_stop():
+        def current():
+            return (not self.closed and self.active and self.epoch == epoch
+                    and self._ranking_stop_notice == previous)
+
+        while current():
+            message, busy = await asyncio.to_thread(self._observe_ranking_stop, previous)
+            if not current() or self._sync_process_stop():
+                return
+            if not (previous and busy):
+                break
+            await asyncio.sleep(0.25)
+        else:
             return
         self._remember_ranking_stop(message)
         if previous and not message:

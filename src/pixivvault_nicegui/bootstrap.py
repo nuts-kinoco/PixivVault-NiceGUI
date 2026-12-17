@@ -933,7 +933,13 @@ def _launch_config(argv: Sequence[str] | None) -> RunConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    config = _launch_config(argv)
+    from .native_startup import NativeProfileLocationError, show_profile_location_error
+
+    try:
+        config = _launch_config(argv)
+    except NativeProfileLocationError as error:
+        show_profile_location_error(error)
+        return 2
     from .test_owner_runtime import validate_config
     validate_config(config)
     if config.check_only:

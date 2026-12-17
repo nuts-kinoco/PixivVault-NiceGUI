@@ -8,12 +8,17 @@ from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
 from .action_controls import dialog_actions, dialog_card, outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, VAULT_INTEGRITY_ERRORS
+from ..premium_gate import ATTEMPT_STATE_UNAVAILABLE, PremiumDisableUnconfirmed
 from ..premium_uid_file import DEFAULT_UID_PATH, read_uid_file, uid_text_errors, apply_uid_file
 from ..premium_read import BORROW_STATE_ERROR, borrow_wait_message, unavailable_message
 
 SETUP_REQUIREMENTS = '初期設定には、Shaft 署名キーと UID 一覧の両方が必要です。'
+OFF_SAVE_UNCONFIRMED = '次回も OFF にする設定を保存できませんでした。'
+DISCONNECT_UNCONFIRMED = '借用接続の終了を確認できませんでした。'
 
 def vault_unlock_error_message(code):
+    if code == ATTEMPT_STATE_UNAVAILABLE:
+        return '借用の試行記録を確認できません。保存先を読み取れる状態にしてから、もう一度操作してください。'
     if code in ('premium-verifier-unconfigured','vault-key-unconfigured','oauth-profile-unconfigured'):
         return unavailable_message(code)
     if code == 'premium-vault-password-rejected':
@@ -39,6 +44,7 @@ class PremiumGateDialog:
     def __init__(self,gate,*,on_change=None, default_uid_path=DEFAULT_UID_PATH):
         self.gate=gate;self.on_change=on_change;self.closed=False
         self._wait_task=None;self._notice_wait_task=None
+        self._setup_mode=False
         self.default_uid_path=default_uid_path;self._uids=[];self._pick_epoch=0;self._uid_error=False
         with managed_dialog().props('persistent no-shake data-testid=premium-activation-dialog') as self.password_dialog:
             self.password_dialog.on('keydown.esc.stop', self.cancel_password_prompt)
@@ -87,8 +93,12 @@ class PremiumGateDialog:
         self._stop_notice_wait_timer()
         try:
             await asyncio.to_thread(self.gate.disable)
+        except PremiumDisableUnconfirmed as error:
+            message = DISCONNECT_UNCONFIRMED
+            if not error.settings_saved:
+                message = OFF_SAVE_UNCONFIRMED + message
         except Exception:
-            message = '次回も OFF にする設定を保存できませんでした。'
+            message = OFF_SAVE_UNCONFIRMED
         else:
             message = ''
         if not self.closed:
@@ -104,7 +114,11 @@ class PremiumGateDialog:
         async def update():
             try:
                 while not self.closed:
-                    remaining=self.gate.status()['retry_after']
+                    state=self.gate.status()
+                    if state.get('error') == ATTEMPT_STATE_UNAVAILABLE:
+                        self._set_dialog_error(vault_unlock_error_message(ATTEMPT_STATE_UNAVAILABLE))
+                        return
+                    remaining=state['retry_after']
                     if remaining<=0:
                         self._set_dialog_error(base)
                         return
@@ -116,6 +130,7 @@ class PremiumGateDialog:
         self._wait_task=asyncio.create_task(update())
     def _set_dialog_error(self,text):
         self.dialog_error.set_text(text)
+        self.setup_note.set_visibility(self._setup_mode and text != SETUP_REQUIREMENTS)
     def _stop_notice_wait_timer(self):
         if self._notice_wait_task is not None:
             self._notice_wait_task.cancel()
@@ -125,7 +140,11 @@ class PremiumGateDialog:
         async def update():
             try:
                 while not self.closed:
-                    remaining=self.gate.status()['retry_after']
+                    state=self.gate.status()
+                    if state.get('error') == ATTEMPT_STATE_UNAVAILABLE:
+                        self.notice.set_text(vault_unlock_error_message(ATTEMPT_STATE_UNAVAILABLE))
+                        return
+                    remaining=state['retry_after']
                     if remaining<=0:
                         self.notice.set_text(base)
                         return
@@ -262,6 +281,9 @@ class PremiumGateDialog:
         password='';legacy_password=''
         try:
             state=self.gate.status()
+            if state.get('error') == ATTEMPT_STATE_UNAVAILABLE:
+                self.notice.set_text(vault_unlock_error_message(ATTEMPT_STATE_UNAVAILABLE))
+                return
             if state['retry_after']>0:
                 self._start_notice_wait_timer('しばらく待ってから操作してください', initial=True)
                 return
@@ -271,8 +293,8 @@ class PremiumGateDialog:
                 self.notice.set_text(vault_unlock_error_message(state['error']))
                 return
             setup = not vault_state.get('initialized', True) and not vault_state.get('inspection_error')
+            self._setup_mode = setup
             self._show_legacy(False);self._reset_password();self._reset_secret(setup=setup);self._set_dialog_error('')
-            self.setup_note.set_visibility(setup)
             # The fixed UID file is read every time the popup opens (original).
             self._load_default_uids()
             if setup and not self._uids and not self._uid_error:

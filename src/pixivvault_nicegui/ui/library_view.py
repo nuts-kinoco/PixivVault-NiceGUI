@@ -1169,9 +1169,6 @@ class LibraryView(ViewerController):
                 return
         self._reload_after_viewer = False
         self._history_only_after_viewer = False
-        if self.similarity is not None:self.similarity.invalidate()
-        self.filter_panel.invalidate()
-        self._invalidate_capacity(clear_values=True)
         previous_state = self.state
         saved_query = previous_state.query
         saved_sort = previous_state.sort_key
@@ -1179,14 +1176,6 @@ class LibraryView(ViewerController):
         saved_author = previous_state.selected_author_id
         saved_author_limit = previous_state.shown_author_count
         saved_page_limit = previous_state.shown_page_count
-        if self._viewer_state.viewer_open or self.viewer.is_open:
-            self.close_viewer(restore_focus=False, apply_deferred=False)
-        self.state.close()
-        self._viewer_state.close()
-        self._bookmark_open_epoch += 1
-        self._resolved_bookmark_artwork.clear()
-        self.state = LibraryState(LibrarySnapshot(()))
-        self._viewer_state = GalleryState(())
         try:
             base_snapshot = snapshot = self.services.library_snapshot()
             if self.search_scope == 'pixiv' and self._pixiv_works:
@@ -1194,8 +1183,6 @@ class LibraryView(ViewerController):
                 snapshot = LibrarySnapshot(snapshot.works + tuple(
                     work for work in self._pixiv_works if work.work_id not in existing),
                     author_capacities=snapshot.author_capacities, author_names=snapshot.author_names)
-            if self.bookmark_state is not None:
-                self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
             state = LibraryState(snapshot)
             state.set_filters(self.filters)
             if preserve:
@@ -1212,6 +1199,41 @@ class LibraryView(ViewerController):
                             else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
+            load_failed = True
+            state = LibraryState(LibrarySnapshot(()))
+            viewer_state = GalleryState(())
+        else:
+            load_failed = False
+            local = None
+            try:
+                local = self.services.acquire_library_images()
+                provider = local
+                if self.search_scope == 'pixiv' and self._pixiv_records:
+                    local_ids = {w.work_id for w in base_snapshot.works} | self._excluded_search_ids()
+                    remote_ids = {r.work_id for r in self._pixiv_records} - local_ids
+                    remote = self.services.acquire_recommendation_images(self._pixiv_records)
+                    provider = _SearchImages(local, remote, remote_ids)
+            except Exception:
+                if local is not None:
+                    local.close()
+                self.load_error = self._rendered_source is None
+                self.refresh_error = not self.load_error
+                self._sync_panels()
+                return
+
+        if self.similarity is not None:self.similarity.invalidate()
+        self.filter_panel.invalidate()
+        self._invalidate_capacity(clear_values=True)
+        if self._viewer_state.viewer_open or self.viewer.is_open:
+            self.close_viewer(restore_focus=False, apply_deferred=False)
+        previous_state.close()
+        self._viewer_state.close()
+        self._bookmark_open_epoch += 1
+        self._resolved_bookmark_artwork.clear()
+        self.state = state
+        self._viewer_state = viewer_state
+        self._viewer_state_key = None
+        if load_failed:
             self._clear_pages()
             if self.author_grid.publish([]):
                 self._author_session = object()
@@ -1219,23 +1241,11 @@ class LibraryView(ViewerController):
             self.load_error = True
             self._sync_panels()
             return
+        if self.bookmark_state is not None:
+            self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
         self._sync_recovery_notice()
-        self.state = state
-        self._viewer_state = viewer_state
-        self._viewer_state_key = None
         previous = self._image_provider
-        local = self.services.acquire_library_images()
-        if self.search_scope == 'pixiv' and self._pixiv_records:
-            local_ids = {w.work_id for w in self.services.library_snapshot().works} | self._excluded_search_ids()
-            remote_ids = {r.work_id for r in self._pixiv_records} - local_ids
-            try:
-                remote = self.services.acquire_recommendation_images(self._pixiv_records)
-            except Exception:
-                local.close()
-                raise
-            self._image_provider = _SearchImages(local, remote, remote_ids)
-        else:
-            self._image_provider = local
+        self._image_provider = provider
         self._rendered_source = self._reload_source(base_snapshot, local.token)
         # A history refresh can update counts while leaving every page action
         # unchanged. Let CardGrid compare the new cards before retiring clicks.

@@ -194,7 +194,7 @@ class UnifiedDownloadView:
         self.target_type = "both"
         self.progress = U.RunProgress(())
         self.run_state = "idle"          # idle|running|paused|stopping（エンジンの state を写す）
-        self.band_state = "idle"         # 帯の見出し: idle|running|paused|stopping|done|stopped|failed
+        self.band_state = "idle"
         self.band_error = ""
         self.run_target_ids: list[str] = []
         self.run_started = None
@@ -1323,9 +1323,13 @@ class UnifiedDownloadView:
             self.progress = U.RunProgress(())
             self.run_target_ids = []
             self.band_state, self.band_error = "idle", ""
-        elif before[0] != "idle" and self.band_state in ("running", "paused", "stopping"):
-            self.band_state = self._ledger_outcome() or "done"
-            self._after_run_end()
+        elif self.band_state == "unconfirmed" or (
+                before[0] != "idle" and self.band_state in ("running", "paused", "stopping")):
+            if self.run_ended is None:
+                self.run_ended = datetime.now()
+            self.band_state = self._ledger_outcome() or "unconfirmed"
+            if self.band_state != "unconfirmed" or before[0] != "idle":
+                self._after_run_end()
         if (self.run_state, self.band_state) != before:
             self._render_band()
             return True

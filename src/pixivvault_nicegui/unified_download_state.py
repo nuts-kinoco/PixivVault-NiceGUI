@@ -376,6 +376,8 @@ def status_text(state, *, pause_reason="", index=0, total=0, outcome_code=""):
     """進捗帯の見出し 1 行。停止は元の文言（UD:1070）を維持し、終わったら「停止しました。」。"""
     if state == "idle":
         return "待機中"
+    if state == "unconfirmed":
+        return "ダウンロードの結果を確認できていません。"
     if state == "running":
         return f"{index} / {total} 人目…" if total else "実行中…"
     if state == "paused":

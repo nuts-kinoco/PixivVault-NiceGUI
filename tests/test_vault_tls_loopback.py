@@ -154,6 +154,32 @@ def test_real_tls_validates_localhost_and_uses_owned_connection(session_factory,
     evidence(record_property,session,'verified-localhost')
 
 
+@pytest.mark.parametrize('status', [200, 403])
+def test_partial_status_observation_keeps_the_fence_clean(session_factory, monkeypatch, status):
+    session = session_factory(status=status)
+    monkeypatch.setattr(transport_module, 'APP_READ_ROUTES', (session.destination,))
+    sendall = ssl.SSLSocket.sendall
+
+    def send_partial_status(sock, data, *args, **kwargs):
+        if sock.server_side and data.startswith(b'HTTP/1.1 '):
+            data = data.split(b'\r\n', 1)[0]
+        return sendall(sock, data, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLSocket, 'sendall', send_partial_status)
+    observations = []
+    fence = session.transport._socket_fence
+    with pytest.raises(VaultError, match='transport-failed'):
+        session.transport.request.fenced_request(
+            'GET', session.destination, headers={}, body=None, timeout=3,
+            fence=fence, epoch=fence.snapshot(), validate=lambda: None,
+            observe_status=lambda observed, *, complete: observations.append((observed, complete)),
+        )
+    expected = [(403, False)] if status == 403 else []
+    assert observations == expected + [(None, False)]
+    assert len(session.server.requests) == 1
+    assert not session.registered and not fence.revocation_unverified
+
+
 def test_wrong_hostname_rejected_with_verification_enabled(session_factory,record_property):
     session=session_factory(host='wrong-host.invalid');session.start();assert session.done.wait(6)
     assert session.result is None and session.error=='transport-failed'

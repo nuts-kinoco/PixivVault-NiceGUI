@@ -872,6 +872,7 @@ class UrlopenVaultRequest:
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
                        observe_status=None,observe_send=None,account_429=False):
         import socket, ssl
+        from .managed_network_stop_gate import STOP_STATUSES
         from .owned_https import ObservedHTTPSConnection, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
