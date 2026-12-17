@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from nicegui import Client, ui
-from playwright.sync_api import sync_playwright
+sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
 
 from pixivvault_nicegui.ui.failed_records_view import CSS as FAILED_CSS
 from pixivvault_nicegui.ui.request_status_view import RequestStatusView

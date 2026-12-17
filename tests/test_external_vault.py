@@ -4,12 +4,22 @@ from contextlib import contextmanager
 import hashlib
 import errno
 import json
+import secrets
 import threading
 import pytest
 from pixivvault_nicegui.external_vault import (ExternalVaultService,LegacyVaultCrypto,VaultError,CryptoUnavailable,
     parse_uid_text,normalize_data,keeper_plan,proactive_wait)
 from pixivvault_nicegui.external_vault_transport import (ShaftTransport,VaultResponse,OAuthProfile,ACCOUNT,OAUTH,INVALID,ONLINE,SEARCH,
     search_params,canonical,build_online_payload,default_transport,RateLimited)
+
+@pytest.fixture(autouse=True)
+def _synthetic_local_constants(tmp_path, monkeypatch):
+    """合成値を生成し、設定済みの経路を検査する。"""
+    path = tmp_path / 'synthetic-local-constants.json'
+    path.write_text(json.dumps({'premium_salt_hex': secrets.token_hex(16), 'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40), 'oauth_ios_client_id': secrets.token_hex(16),
+        'oauth_ios_client_secret': secrets.token_hex(16), 'oauth_ios_salt': secrets.token_hex(16)}), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(path))
 
 class FixtureCrypto:
     """Test-only serialization, never a production fallback or AES claim."""
