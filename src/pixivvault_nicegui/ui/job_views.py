@@ -981,7 +981,6 @@ class QueueView:
             with self.retained_list:
                 if offers:
                     ui.label(f'保存保護のため保留中の更新（{len(offers)}件）').classes('pv-section-heading')
-                    ui.label('以前保存したファイルを保護するため、同一作品の更新を保留しています').classes('pv-subtitle')
                 for entry in offers:
                     with ui.row().classes('w-full justify-between items-center'):
                         with ui.column().classes('gap-0'):

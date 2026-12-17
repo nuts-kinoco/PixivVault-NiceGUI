@@ -392,7 +392,7 @@ class RankingView(RankingCardMenus):
             self.notice.set_text(self._retained_notice(PROCESS_RATE_STOP_MESSAGE))
         return True
 
-    def _observe_ranking_stop(self):
+    def _observe_ranking_stop(self, previous):
         # See the exact Native/CLI owners already bound to the reader. This is
         # observation only; never run admission, clear a stop, or make a GET.
         scopes = tuple(getattr(self.services, '_pixiv_actions_stop_scopes', ()) or ())
@@ -428,7 +428,7 @@ class RankingView(RankingCardMenus):
             return stop_message('network_gate_unavailable')
         # Contention, an unrelated stop, and missing observations never prove recovery.
         if not observed or busy or statuses:
-            return self._ranking_stop_notice
+            return previous
         return None
 
     def _remember_ranking_stop(self, message):
@@ -709,6 +709,23 @@ class RankingView(RankingCardMenus):
             return
         if not current():return
         self.gallery.open_resolved_artwork(artwork)
+    async def _refresh_ranking_stop(self, epoch, previous):
+        message = await asyncio.to_thread(self._observe_ranking_stop, previous)
+        if self.closed or not self.active or self.epoch != epoch or self._ranking_stop_notice != previous:
+            return
+        if self._sync_process_stop():
+            return
+        self._remember_ranking_stop(message)
+        if previous and not message:
+            self.notice.set_text('取得停止は確認されませんでした。必要なら「取得・更新」で検索してください。')
+            if self.page is None:
+                self.gallery.empty.set_text('ランキングは未取得です。')
+            self.fetch_button.set_enabled(not self.busy)
+            self._sync_result_controls()
+        else:
+            self._sync_ranking_stop()
+        self._schedule_first_load()
+
     def set_viewer_active(self,active):self.set_active(active)
     def set_active(self,active):
         reopening = bool(active) and not self.active and not self.closed
@@ -719,15 +736,13 @@ class RankingView(RankingCardMenus):
             self._restore_date_after_failure()
         else:
             if reopening and hasattr(self, '_ranking_stop_notice') and not self._sync_process_stop():
-                previous = self._ranking_stop_notice
-                self._remember_ranking_stop(self._observe_ranking_stop())
-                if previous and not self._ranking_stop_notice:
-                    self.notice.set_text('取得停止は確認されませんでした。必要なら「取得・更新」で検索してください。')
-                    if self.page is None:
-                        self.gallery.empty.set_text('ランキングは未取得です。')
-                    self.fetch_button.set_enabled(not self.busy)
-                    self._sync_result_controls()
-            self._schedule_first_load()
+                try:
+                    self._stop_observation_task = asyncio.get_running_loop().create_task(
+                        self._refresh_ranking_stop(self.epoch, self._ranking_stop_notice))
+                except RuntimeError:
+                    pass
+            else:
+                self._schedule_first_load()
             self._schedule_hidden_refresh()
     def _schedule_hidden_refresh(self):
         # おすすめ側の「出さない」変更を、タブを開いたときに取り込む（保存済みの読み込みだけ）。

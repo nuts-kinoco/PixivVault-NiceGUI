@@ -23,6 +23,7 @@ def test_retained_rows_show_reason_without_failed_empty_notice():
             rows = [item for item in view.retained_list.default_slot.children if isinstance(item, ui.row)]
             assert len(rows) == 4
             assert any('（4件）' in getattr(item, 'text', '') for item in view.retained_list.descendants())
+            assert sum(getattr(item, 'text', '') == reason for item in view.retained_list.descendants()) == len(offers)
             for entry, row in zip(offers, rows):
                 texts = [getattr(item, 'text', '') for item in row.descendants()]
                 assert entry.title + ' · ' + entry.job_id in texts

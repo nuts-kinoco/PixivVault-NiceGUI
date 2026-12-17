@@ -56,6 +56,7 @@ async def test_durable_refusal_latches_until_tab_reopens(monkeypatch, kind, alre
             view.page = previous
             view._auto_loaded = not already_stopped
             view.set_active(True)
+            await view._stop_observation_task
             if not already_stopped:
                 assert view.fetch_button.enabled
                 await view.refresh()
@@ -79,6 +80,7 @@ async def test_durable_refusal_latches_until_tab_reopens(monkeypatch, kind, alre
 
             view.set_active(False)
             view.set_active(True)
+            await view._stop_observation_task
             assert len(reads) == read_count + 1
             assert view.fetch_button.enabled and len(calls) == call_count
             assert view.gallery.more_button.enabled is retain_previous
