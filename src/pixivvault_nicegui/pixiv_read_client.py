@@ -2073,15 +2073,17 @@ class LivePixivReadClient:
             works.append(work)
         return {'works':works}
 
-    def search_recommendation_illusts(self, word, *, page=1, mode='all', order='date_d'):
+    def search_recommendation_illusts(self, word, *, page=1, mode='all', order='date_d', lane=None):
         """One explicit original recommendation page; no retry or auto-pagination."""
         if type(word) is not str or type(page) is not int or page < 1:
             raise DestinationRejected()
         params=dict(word=word,order=order,mode=mode,p=page,s_mode='s_tag',type='all',lang='ja')
         url=API_ORIGIN+'/ajax/search/artworks/'+quote(word,safe='')+'?'+urlencode(params)
         _validate_destination(url,'recommendation_search')
-        self.require_identity()
-        body=self._json('recommendation_search',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        from .request_policy import lane_scope
+        with lane_scope(lane):
+            self.require_identity()
+            body=self._json('recommendation_search',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
         if type(body) is not dict or type(body.get('illustManga')) is not dict:
             raise InvalidPayload()
         result=body['illustManga'];raw=result.get('data');total=result.get('total')

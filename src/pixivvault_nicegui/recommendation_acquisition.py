@@ -34,7 +34,7 @@ class PixivRecommendationAdapter:
     def __init__(self,reader):
         self.reader=reader
     def search(self,tag,page,mode):
-        return self.reader.search_recommendation_illusts(tag,page=page,mode=mode)
+        return self.reader.search_recommendation_illusts(tag,page=page,mode=mode,lane='interactive')
     def author(self,author_id,limit,excluded_ids):
         count=0
         def stop(row):
