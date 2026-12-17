@@ -292,9 +292,10 @@ class JobContext:
         return job.state
 
     def checkpoint(self) -> None:
-        with self._service._condition:
-            while self._state() == "paused":
-                self._service._condition.wait()
+        from .request_policy import wait_on_request_pause
+
+        while wait_on_request_pause(self._service._condition, lambda: self._state() == "paused"):
+            pass
 
     def cancel_checkpoint(self) -> None:
         """Reject stop/close at a local storage checkpoint without waiting for resume."""

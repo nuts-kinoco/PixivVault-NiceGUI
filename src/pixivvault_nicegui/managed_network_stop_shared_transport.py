@@ -30,7 +30,9 @@ from .managed_network_stop_profile_scope import (
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport, _GatedReadTransport
 from .pixiv_read_client import HTTPStatusRejected
-from .request_policy import durable_stop_status, serial_get_checkpoint, single_work_403_was_allowed
+from .request_policy import (
+    durable_stop_status, freeze_read_deadline, serial_get_checkpoint, single_work_403_was_allowed,
+)
 
 
 def _dispatch_dual_stop(local_gate, shared_gate, transport,
@@ -48,7 +50,7 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         if before_send is not None:
                             before_send(local_gate._observed_revision, shared_gate._observed_revision)
                         serial_get_checkpoint(deadline)
-                        return transport(request, timeout, limit, deadline)
+                        return transport(request, timeout, limit, freeze_read_deadline(deadline))
                     except HTTPError as error:
                         rejected = _http_gate_rejection(error)
                         if isinstance(rejected, HTTPStatusRejected):
