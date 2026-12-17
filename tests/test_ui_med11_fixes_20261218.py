@@ -43,3 +43,15 @@ def test_m2_idle_band_boxes_show_dashes_and_running_shows_calculating():
             view.close()
     finally:
         client.delete()
+
+
+def test_m4_queue_and_failed_filter_chips_share_selected_style():
+    from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
+    from pixivvault_nicegui.ui.failed_records_view import CSS as FAILED_CSS
+
+    queue_rule = next(b for b in THEME_CSS.split('}') if '.pv-job-chips [aria-pressed=true] {' in b)
+    failed_rule = next(b for b in FAILED_CSS.split('}') if '.pv-failure-chip[aria-pressed=true] {' in b)
+    for token in ('background:var(--pv-fill)', 'color:var(--pv-action-text)', 'border-color:var(--pv-fill)'):
+        assert token in queue_rule
+        assert token in failed_rule
+    assert '.pv-job-chips [aria-pressed=true] .pv-failure-chip-count' in THEME_CSS

@@ -48,7 +48,7 @@ CSS = """
 .pv-failure-chip-text {width:100%;text-align:left;white-space:nowrap;}
 .pv-failure-chip-count {display:inline-block;margin-left:6px;border-radius:4px;min-width:26px;padding:1px 4px;text-align:center;background:var(--pv-raised);color:var(--pv-text);}
 .pv-failure-chip[aria-pressed=true] .pv-failure-chip-count {background:var(--pv-surface);color:var(--pv-text);}
-.pv-failure-chip[aria-pressed=true] {background:var(--pv-fill) !important;color:var(--pv-action-text) !important;}
+.pv-failure-chip[aria-pressed=true] {background:var(--pv-fill) !important;color:var(--pv-action-text) !important;border-color:var(--pv-fill) !important;}
 .pv-failure-rows {width:100%;gap:0;}
 .pv-failure-row {width:100%;padding:2px 14px;border-bottom:1px solid var(--pv-border);gap:0;min-width:0;}
 .pv-failure-row-top {width:100%;gap:8px;align-items:center;flex-wrap:wrap;}

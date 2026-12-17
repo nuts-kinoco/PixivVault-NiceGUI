@@ -466,7 +466,8 @@ body.body--light .pv-queue-log-info { color:#23578a; }
 .pv-queue-view .pv-job-description:has(.pv-job-result:not(:empty)) { height:auto; }
 .pv-job-chips { gap:4px; }
 .pv-job-chips .q-btn { font-size:11px; border:1px solid var(--pv-border); border-radius:8px; }
-.pv-job-chips [aria-pressed=true] { background:var(--pv-raised) !important; border-color:#0096FA; }
+.pv-job-chips [aria-pressed=true] { background:var(--pv-fill) !important; color:var(--pv-action-text) !important; border-color:var(--pv-fill) !important; }
+.pv-job-chips [aria-pressed=true] .pv-failure-chip-count { background:var(--pv-surface); color:var(--pv-text); }
 @media(max-width:1280px) { .pv-shell { padding:10px; gap:10px; } .pv-toolbar { padding:12px; } .pv-view-art { max-height:48dvh; } }
 @media(max-width:1280px) { .pv-viewer .pv-view-art, .pv-viewer .pv-view-art img { max-height:none; } }
 @media(max-width:600px) { .pv-shell { padding:10px; } .pv-title { font-size:24px; } .pv-toolbar { padding:12px; } }
