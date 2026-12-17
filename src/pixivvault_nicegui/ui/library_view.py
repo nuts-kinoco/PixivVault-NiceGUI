@@ -131,6 +131,8 @@ class LibraryView(ViewerController):
         self.refresh_error = False
         self._refresh_epoch = 0
         self._refreshing = False
+        self._managed_save_seen = 0
+        self._managed_save_failed = None
         self._capacity_busy = False
         self._legacy_capacity_busy = False
         self._legacy_lease = None
@@ -397,6 +399,8 @@ class LibraryView(ViewerController):
             self._sync_panels()
         else:
             self.reload()
+        self._managed_refresh_timer = (ui.timer(1.0, self._refresh_after_managed_save)
+                                       if services.managed_downloads is not None else None)
 
     @staticmethod
     def _unavailable(label: str, reason: str):
@@ -462,7 +466,7 @@ class LibraryView(ViewerController):
         self.zip_export_button.set_enabled(enabled)
         self.zip_export_status.set_visibility(
             bool(getattr(self.services, 'legacy_zip_export_available', False)))
-        self.error_row.set_visibility(downloaded and (self.load_error or self.refresh_error))
+        self.error_row.set_visibility(self.refresh_error or (downloaded and self.load_error))
         self.filter_panel.set_subview(self.subview)
         self.search_input.set_visibility(downloaded)
         from ..premium_read import borrowed_ready
@@ -1259,7 +1263,17 @@ class LibraryView(ViewerController):
         if preserve:
             self._restore_scroll(self.pages_scroll if state.selected_author is not None else self.authors_scroll)
 
+    async def _refresh_after_managed_save(self):
+        if self.closed or not self.active or self._refreshing:
+            return
+        revision = self.services.settled_managed_save_revision()
+        if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
+            await self._refresh_from_disk(managed_revision=revision)
+
     async def refresh_from_disk(self) -> None:
+        await self._refresh_from_disk()
+
+    async def _refresh_from_disk(self, *, managed_revision=None) -> None:
         if (self.closed or not self.active or self._refreshing or
                 not self.services.library_refresh_available):
             return
@@ -1270,9 +1284,13 @@ class LibraryView(ViewerController):
         if self.db_refresh_button is not None:
             self.db_refresh_button.disable()
         try:
-            await self.services.refresh_library_snapshot()
+            if managed_revision is None:
+                await self.services.refresh_library_snapshot()
+            else:
+                await self.services.refresh_library_snapshot(pending_only=True)
         except Exception:
             if not self.closed and self.active and self.state is state and epoch == self._refresh_epoch:
+                self._managed_save_failed = managed_revision
                 self.refresh_error = True
                 self._sync_panels()
         else:
@@ -1280,10 +1298,17 @@ class LibraryView(ViewerController):
                     epoch == self._refresh_epoch):
                 # Keep searches/selections made while disk I/O was in progress.
                 # A full reload or tab leave still invalidates state/epoch ownership.
+                if managed_revision is not None:
+                    published = self.services.managed_library_revision
+                    if published < managed_revision:
+                        return
+                    self._managed_save_seen = published
+                self._managed_save_failed = None
                 if self.bookmark_state is not None:
                     self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                    self.bookmarks.refresh()
-                self.reload(preserve=True, after_viewer=True)
+                    self._refresh_bookmark_projection()
+                else:
+                    self.reload(preserve=True, after_viewer=True)
         finally:
             if epoch == self._refresh_epoch:
                 self._refreshing = False
@@ -2185,6 +2210,7 @@ class LibraryView(ViewerController):
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
         if changed:
+            self._managed_save_failed = None
             if not active:
                 self._clear_external_viewer_notice()
             self._pixiv_epoch += 1
@@ -2238,6 +2264,8 @@ class LibraryView(ViewerController):
             return
         self._invalidate_capacity()
         self.closed = True
+        if self._managed_refresh_timer is not None:
+            self._managed_refresh_timer.cancel()
         self._pixiv_epoch += 1
         self.filter_panel.retire()
         if self.similarity is not None:self.similarity.close()
