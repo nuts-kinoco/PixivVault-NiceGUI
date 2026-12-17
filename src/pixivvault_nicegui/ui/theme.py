@@ -111,8 +111,7 @@ body {
    同じ見た目の box-shadow 輪も重ねる（<a> は outline が効く）。 */
 .pv-tab:focus-visible, .pv-hbtn:focus-visible { outline:2px solid var(--pv-primary); outline-offset:2px; box-shadow:0 0 0 2px var(--pv-page), 0 0 0 4px var(--pv-primary); }
 /* Use the same ring on opt-in controls and the shell's link and switch. */
-:is(.pv-pill, .pv-hit28, .pv-focus-ring, .pv-conn-row .q-toggle):focus-visible,
-.pv-management-input:has(input:focus-visible) .q-field__control {
+:is(.pv-pill, .pv-hit28, .pv-focus-ring, .pv-conn-row .q-toggle):focus-visible {
   outline:var(--pv-focus-ring-outline);
   outline-offset:2px;
   box-shadow:var(--pv-focus-ring-shadow);
@@ -698,11 +697,11 @@ CSS += """
 .pv-compact-upload .q-uploader__header { background:var(--pv-accent-tint); color:var(--pv-text); }
 .pv-compact-upload .q-uploader__list { min-height:0; padding:0; }
 .pv-compact-upload .q-uploader__subtitle { display:none; }
-[data-testid=premium-activation-dialog] .pv-management-input .q-field__control { border-radius:var(--pv-radius-control); }
-[data-testid=premium-activation-dialog] .pv-management-input:has(input:focus-visible) .q-field__control {
+.pv-management-input .q-field__control { border-radius:var(--pv-radius-control); }
+.pv-management-input:has(input:focus-visible) .q-field__control {
   outline:var(--pv-focus-ring-outline); outline-offset:0; box-shadow:none;
 }
-[data-testid=premium-activation-dialog] .pv-management-input:has(input:focus-visible) .q-field__control::after { border-color:transparent; }
+.pv-management-input:has(input:focus-visible) .q-field__control::after { border-color:transparent; }
 [data-testid=premium-activation-dialog] .pv-alert-banner {
   width:100%; font-size:12px; line-height:1.4; padding:4px 8px;
   border:0; border-left:2px solid var(--pv-error-text); border-radius:4px;

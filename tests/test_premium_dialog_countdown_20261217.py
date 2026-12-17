@@ -151,3 +151,36 @@ async def test_countdown_updates_and_clears_with_dialog_lifecycle(monkeypatch):
     finally:
         dialog.close()
         client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['initial', 'exception'])
+async def test_notice_countdown_survives_dialog_cleanup_and_stops(monkeypatch, path):
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    gate = MemoryGate()
+    gate.deadline = time.monotonic() + 2.4
+    if path == 'exception':
+        gate.deadline = 0
+        def fail():
+            gate.deadline = time.monotonic() + 2.4
+            raise VaultError('premium-password-rejected')
+        gate.vault.status = fail
+    client = Client(ui.page('/_premium_notice_' + path))
+    with client:
+        dialog = PremiumGateDialog(gate, default_uid_path=None)
+    try:
+        await dialog.request_enable()
+        await until(lambda: 'あと3秒' in dialog.notice.text)
+        await until(lambda: 'あと2秒' in dialog.notice.text, timeout=1.5)
+        await until(lambda: dialog._notice_wait_task is None, timeout=2.5)
+        assert 'あと' not in dialog.notice.text
+        gate.deadline = time.monotonic() + 5
+        dialog._start_notice_wait_timer('wait')
+        timer = dialog._notice_wait_task
+        await asyncio.sleep(0)
+        dialog.close()
+        await asyncio.sleep(0)
+        assert timer.cancelled() and dialog._notice_wait_task is None
+    finally:
+        dialog.close()
+        client.delete()

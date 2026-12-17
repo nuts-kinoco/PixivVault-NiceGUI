@@ -38,7 +38,7 @@ def dialog_error_message(code):
 class PremiumGateDialog:
     def __init__(self,gate,*,on_change=None, default_uid_path=DEFAULT_UID_PATH):
         self.gate=gate;self.on_change=on_change;self.closed=False
-        self._wait_task=None
+        self._wait_task=None;self._notice_wait_task=None
         self.default_uid_path=default_uid_path;self._uids=[];self._pick_epoch=0;self._uid_error=False
         with managed_dialog().props('persistent no-shake data-testid=premium-activation-dialog') as self.password_dialog:
             self.password_dialog.on('keydown.esc.stop', self.cancel_password_prompt)
@@ -84,6 +84,7 @@ class PremiumGateDialog:
 
     async def request_disable(self):
         if self.closed:return
+        self._stop_notice_wait_timer()
         try:
             await asyncio.to_thread(self.gate.disable)
         except Exception:
@@ -115,6 +116,27 @@ class PremiumGateDialog:
         self._wait_task=asyncio.create_task(update())
     def _set_dialog_error(self,text):
         self.dialog_error.set_text(text)
+    def _stop_notice_wait_timer(self):
+        if self._notice_wait_task is not None:
+            self._notice_wait_task.cancel()
+            self._notice_wait_task=None
+    def _start_notice_wait_timer(self, base, *, initial=False):
+        self._stop_notice_wait_timer()
+        async def update():
+            try:
+                while not self.closed:
+                    remaining=self.gate.status()['retry_after']
+                    if remaining<=0:
+                        self.notice.set_text(base)
+                        return
+                    seconds=math.ceil(remaining)
+                    text=(f'{base}（あと{seconds}秒）。' if initial
+                          else f'{base} あと{seconds}秒待ってください。')
+                    self.notice.set_text(text)
+                    await asyncio.sleep(min(1, remaining))
+            finally:
+                if self._notice_wait_task is asyncio.current_task():self._notice_wait_task=None
+        self._notice_wait_task=asyncio.create_task(update())
     async def _wait_password(self):
         """Wait for submit() WITHOUT closing the dialog (awaiting it would close it).
 
@@ -235,12 +257,13 @@ class PremiumGateDialog:
             return
         epoch=self.gate.begin_prompt()
         if epoch is None:return
+        self._stop_notice_wait_timer()
         self.notice.set_text('')
         password='';legacy_password=''
         try:
             state=self.gate.status()
             if state['retry_after']>0:
-                self.notice.set_text(f"しばらく待ってから操作してください（あと{math.ceil(state['retry_after'])}秒）。")
+                self._start_notice_wait_timer('しばらく待ってから操作してください', initial=True)
                 return
             vault = getattr(self.gate, 'vault', None)
             vault_state = vault.status() if vault is not None else {}
@@ -322,8 +345,9 @@ class PremiumGateDialog:
         except Exception as error:
             state=self.gate.status()
             message=vault_unlock_error_message(error.code if isinstance(error,VaultError) else None)
-            self.notice.set_text((message or '借用プレミアムを ON にできませんでした。')+
-                (f" あと{math.ceil(state['retry_after'])}秒待ってください。" if state['retry_after']>0 else ''))
+            message=message or '借用プレミアムを ON にできませんでした。'
+            if state['retry_after']>0:self._start_notice_wait_timer(message)
+            else:self.notice.set_text(message)
         finally:
             password=legacy_password='';secret=uid_text=''
             if not self.closed:
@@ -334,6 +358,7 @@ class PremiumGateDialog:
     def close(self):
         if self.closed:return
         self._stop_wait_timer()
+        self._stop_notice_wait_timer()
         self.closed=True;self.password.set_value('');self.secret.set_value('')
         if self.legacy is not None:self.legacy.set_value('')
         self._clear_uids()

@@ -424,7 +424,7 @@ class PreferencesView:
             with self.backup_folder_details:
                 self.backup_destination_input = outlined_input(
                     'バックアップ保存先フォルダ', value=self.backup_destination
-                ).classes('w-full').props('data-testid=preferences-backup-destination input-class=pv-focus-ring')
+                ).classes('w-full pv-management-input').props('data-testid=preferences-backup-destination')
                 self.backup_destination_input.props['title'] = self.backup_destination or ''
                 def _update_backup_dest(event):
                     self.backup_destination = event.value or ''
@@ -529,7 +529,7 @@ class PreferencesView:
             ui.label('アプリ全体で表示した作品・作者のサムネイル画像キャッシュを削除します。保存した作品は削除しません。').classes('pv-field-hint')
         if self.tagger is not None:
             with settings_group('ローカルタグ補完モデル（任意）', collapsible=True, default_open=False) as self.tagger_group:
-                self.tagger_path=outlined_input('モデルフォルダ', value=self.snapshot.values['local_tagger_path']).classes('w-full').props('data-testid=tagger-path input-class=pv-focus-ring')
+                self.tagger_path=outlined_input('モデルフォルダ', value=self.snapshot.values['local_tagger_path']).classes('w-full pv-management-input').props('data-testid=tagger-path')
                 self.tagger_path.props['title'] = self.tagger_path.value or ''
                 self.tagger_path.on_value_change(lambda event: event.sender.props.update(title=event.value or ''))
                 self.tagger_enabled=ui.switch('タグ補完を自動で使う', value=self.snapshot.values['local_tagger_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=tagger-enabled')
@@ -576,8 +576,7 @@ class PreferencesView:
                         elif not spec.choices:
                             placeholder = ('空欄＝従来どおり自動探索（例: Z:/Backup-Example'
                                            if spec.key == 'external_viewer_path' else None)
-                            control = outlined_input(spec.label, value=value, placeholder=placeholder).classes('w-full').props(
-                                'input-class=pv-focus-ring')
+                            control = outlined_input(spec.label, value=value, placeholder=placeholder).classes('w-full pv-management-input')
                             control.props['title'] = value or ''
                         else:
                             labels = KEY_CHOICE_LABELS.get(spec.key, {})

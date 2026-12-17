@@ -55,7 +55,7 @@ class StopMigrationView:
                              '旧ライブラリの画像そのものやCookieを指定する必要はありません。').classes('pv-subtitle')
                     with ui.element('div').classes('pv-settings-fields'):
                         self.kind = outlined_select(KINDS, value='images', label='保存元の種類').props('data-testid=migration-kind')
-                        self.path = outlined_input('保存元フォルダの絶対パス').props('data-testid=migration-path input-class=pv-focus-ring')
+                        self.path = outlined_input('保存元フォルダの絶対パス').classes('pv-management-input').props('data-testid=migration-path')
                     self.source_error = ui.label().classes('pv-alert-banner').props(
                         'role=alert data-testid=migration-source-error')
                     self.source_error.set_visibility(False)
