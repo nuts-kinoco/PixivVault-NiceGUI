@@ -30,28 +30,28 @@ logger = logging.getLogger(__name__)
 
 _MOCK_POOL = [
     {
-        "work_id": '<DEMO33>', "title": "無題の連作 第3話", "author_name": '<DEMO33>',
-        "author_id": '<DEMO34>', "thumbnail_url": None,
+        "work_id": "990000000000000001", "title": "無題の連作 第3話", "author_name": "架空の作者A",
+        "author_id": "990000000000000101", "thumbnail_url": None,
         "tags": ["オリジナル", "和風", "連作"], "bookmark_count": 812,
     },
     {
-        "work_id": '<DEMO38>', "title": "夜行バスと君の話", "author_name": '<DEMO38>',
-        "author_id": '<DEMO39>', "thumbnail_url": None,
+        "work_id": "990000000000000002", "title": "夜行バスと君の話", "author_name": "架空の作者B",
+        "author_id": "990000000000000102", "thumbnail_url": None,
         "tags": ["オリジナル", "エッセイ漫画", "旅"], "bookmark_count": 231,
     },
     {
-        "work_id": '<DEMO43>', "title": "百鬼夜行スケッチ", "author_name": '<DEMO43>',
-        "author_id": '<DEMO44>', "thumbnail_url": None,
+        "work_id": "990000000000000003", "title": "百鬼夜行スケッチ", "author_name": "架空の作者C",
+        "author_id": "990000000000000103", "thumbnail_url": None,
         "tags": ["妖怪", "線画", "モノクロ"], "bookmark_count": 1502,
     },
     {
-        "work_id": '<DEMO48>', "title": "喫茶ノスタルジア", "author_name": '<DEMO48>',
-        "author_id": '<DEMO49>', "thumbnail_url": None,
+        "work_id": "990000000000000004", "title": "喫茶ノスタルジア", "author_name": "架空の作者D",
+        "author_id": "990000000000000104", "thumbnail_url": None,
         "tags": ["オリジナル", "喫茶店", "背景"], "bookmark_count": 640,
     },
     {
-        "work_id": '<DEMO53>', "title": "たそがれ通信 #12", "author_name": '<DEMO53>',
-        "author_id": '<DEMO54>', "thumbnail_url": None,
+        "work_id": "990000000000000005", "title": "たそがれ通信 #12", "author_name": "架空の作者E",
+        "author_id": "990000000000000105", "thumbnail_url": None,
         "tags": ["連作", "水彩", "空"], "bookmark_count": 98,
     },
 ]

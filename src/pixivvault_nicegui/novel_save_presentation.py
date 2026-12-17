@@ -21,7 +21,7 @@ from .novel_storage import SavedNovel
 FORMATS = {"EPUB": "EPUBのみ (推奨)", "TXT": "TXTのみ", "BOTH": "EPUBとTXT両方"}
 # Explicit synthetic identity pins; never infer accepted authorship from an
 # arbitrary response's userId. These are fixture IDs, not real Pixiv lookups.
-FIXTURE_AUTHORS = {"123": "91", "124": "92"}
+FIXTURE_AUTHORS = {"123": "990000000000000201", "124": "990000000000000202"}
 _MAX_OUTPUT = 32 * 1024 * 1024
 _MAX_CHAPTER = 16 * 1024 * 1024
 
@@ -33,10 +33,10 @@ class NovelPresentationError(ValueError):
 
 def build_novel_ui_fixture() -> FixtureNovelSource:
     return FixtureNovelSource({
-        "123": {"id": "123", "userId": '<DEMO36>', "userName": '<DEMO36>',
+        "123": {"id": "123", "userId": FIXTURE_AUTHORS["123"], "userName": "架空の小説作者A",
                 "title": "架空小説：青い栞", "content": "これは小説保存の合成データです。\n次の行も本文です。\n<script> と & は文字として表示します。",
                 "seriesNavData": None, "textEmbeddedImages": None},
-        "124": {"id": "124", "userId": '<DEMO39>', "userName": '<DEMO39>',
+        "124": {"id": "124", "userId": FIXTURE_AUTHORS["124"], "userName": "架空の小説作者B",
                 "title": "架空小説：窓辺の一日", "content": "窓を開けると、風がページをめくりました。\n" + "これは合成の長文です。\n" * 900,
                 "seriesNavData": None, "textEmbeddedImages": {}},
     })

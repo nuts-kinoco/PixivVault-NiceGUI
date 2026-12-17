@@ -8,7 +8,7 @@ def build_failed_records_fixture() -> tuple[FailureRecord, ...]:
                "403: 合成の権限エラー", "No space: 合成の保存先エラー",
                "ページ不足: 合成の品質検査", "分類されていない合成エラー")
     return tuple(FailureRecord(
-        work_id=f"failure-{index + 1:04d}", user_id='<DEMO>',
+        work_id=f"failure-{index + 1:04d}", user_id=str(990000000000001000 + index),
         title=f"架空の失敗作品 {index + 1:03d}" if index != 16 else "=SUM(1,2)",
         work_type="novel" if index % 4 == 0 else "illust",
         error_reason=reasons[index % len(reasons)] + (

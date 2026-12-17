@@ -90,7 +90,7 @@ class ExternalVaultView:
     def _signature(status):
         if status is None:return None
         return tuple(status.get(key) for key in (
-            'socket_shutdown_unverified','initialized','crypto_available',
+            'socket_shutdown_unverified','initialized','crypto_available','configuration_error','oauth_configuration_error',
             'transport_available','open','auto_unlock','auto_unlock_state','auto_unlock_inherited','auto_unlock_epoch','mode','busy','oauth_review_required','auto_unlock_save_failed')) + tuple(
                 (s['failures'],int(s['retry_after'])) for s in status.get('slots',[]))
     def _observe_status(self):
@@ -120,6 +120,7 @@ class ExternalVaultView:
         if self.closed or self.busy or self.vault is None:return False
         status=self.vault.status()
         return bool(status['crypto_available'] and not status.get('has_artifact',status['initialized'])
+                    and not status.get('configuration_error')
                     and not status.get('socket_shutdown_unverified') and not status['busy'])
     async def pick_legacy_file(self,event):
         if not self._can_import():return
@@ -252,7 +253,8 @@ class ExternalVaultView:
             self._clear_picked()
             self._clear_legacy()
             if self._status_timer is not None:self._status_timer.active=False
-        available=bool(status and status['crypto_available'] and not poisoned and not status.get('inspection_error'))
+        available=bool(status and status['crypto_available'] and not poisoned
+                       and not status.get('inspection_error') and not status.get('configuration_error'))
         opened=bool(status and status['open'] and not poisoned);initialized=bool(status and status['initialized'])
         if opened:self._unlock_error=None
         permission_error=self.gate.status().get('error') if self.gate is not None else None
@@ -267,10 +269,12 @@ class ExternalVaultView:
         message=('専用保管庫が未設定です。起動時に専用保存先を指定してください。' if status is None else
             '通信の遮断を確認できません。安全のためアプリを終了し、再起動してください。' if poisoned else
             ('保管庫を確認できません（'+status['inspection_error']+'）。ファイルを保持してください。') if status.get('inspection_error') else
+            vault_unlock_error_message(status['configuration_error']) if status.get('configuration_error') else
             '暗号化依存 cryptography が製品環境にありません。保管庫操作は利用できません。' if not available else
             unlock_message if unlock_message else
             'アカウント更新の結果を確認できないため、更新と設定変更を停止しています。保存済み状態を再確認できます。保存済みも未確認なら停止を維持します。' if unresolved else
             '通信の停止状態を確認しました。下の確認結果に従ってください。' if self._recovery_blocked else
+            vault_unlock_error_message(status['oauth_configuration_error']) if opened and status.get('oauth_configuration_error') else
             '借用ON・検索時にトークンの有効期限を確認します。' if opened and status['mode']=='nana7mi' else
             'ロック解除済み・トークン更新が必要です。' if opened else 'ロック中' if initialized else '専用保管庫を作成してください。')
         self.notice.set_text(message)
@@ -279,7 +283,8 @@ class ExternalVaultView:
         self.legacy_auto_choice.set_visibility(inherited)
         self.legacy_auto_choice.set_enabled(available and initialized and not opened and not self.busy)
         self.enable_auto_button.set_enabled(opened and not self.busy and not unresolved)
-        self.disable_auto_button.set_enabled(initialized and not self.busy and not poisoned)
+        self.disable_auto_button.set_enabled(initialized and not self.busy and not poisoned
+                                            and not status.get('configuration_error'))
         self.inspect_button.set_enabled(self.vault is not None and not self.busy)
         auto_state=status.get('auto_unlock_state','off') if status else 'off'
         auto_message=('次回自動解錠: 状態を確認できません。ON/OFFの完了とは扱いません。' if auto_state=='unknown' else

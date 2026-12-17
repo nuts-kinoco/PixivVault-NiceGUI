@@ -44,6 +44,9 @@ def unavailable_message(code, *, reason=None):
             'しばらくしてから再試行してください。'),
         'premium-budget-unavailable':'借用の利用回数を確認できませんでした。',
         'vault-state-unavailable':'借用プレミアムの状態を確認できませんでした。',
+        'premium-verifier-unconfigured':'検証値が未設定です。利用者環境の設定を確認してください。',
+        'vault-key-unconfigured':'保管庫の鍵導出設定が未設定です。利用者環境の設定を確認してください。',
+        'oauth-profile-unconfigured':'借用アカウントの認証設定が未設定です。利用者環境の設定を確認してください。',
         'premium-recovery-failed': BORROW_STATE_ERROR,
         'socket-shutdown-unverified':'前の借用通信が終了したか確認できないため、通信を止めました。',
         'borrow-stop-unverified':'取得停止や前回の通信結果を確認できないため、通信を止めました。取得の状態を確認してください。',
@@ -69,7 +72,7 @@ def borrowed_ready(vault):
     status=vault.status()
     gate=getattr(vault,'premium_authorization',None)
     return bool((gate is None or gate.status()['enabled']) and status.get('open') and status.get('mode')=='nana7mi'
-                and status.get('transport_available',True))
+                and status.get('transport_available',True) and not status.get('oauth_configuration_error'))
 
 
 def borrow_enabled(vault):
@@ -142,6 +145,8 @@ def own_read_scope(vault, *, explicit):
 def _require_known_vault(status):
     if status.get('oauth_review_required'):
         raise VaultError('pixiv-outcome-uncertain')
+    if status.get('configuration_error'):
+        raise VaultError(status['configuration_error'])
     if (status.get('inspection_error') or status.get('socket_shutdown_unverified')
             or status.get('auto_unlock_state') == 'unknown' or status.get('auto_unlock_save_failed')):
         raise VaultError('vault-state-unavailable')
@@ -154,6 +159,8 @@ def require_borrow_ready(vault):
         prepare()
         status = vault.status()
     _require_known_vault(status)
+    if status.get('oauth_configuration_error'):
+        raise VaultError(status['oauth_configuration_error'])
     if not status.get('open'):
         raise VaultError('locked')
     if not status.get('transport_available', True):
