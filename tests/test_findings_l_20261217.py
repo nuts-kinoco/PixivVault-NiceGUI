@@ -166,13 +166,17 @@ async def test_queue_arrow_boundaries_match_media_owner(tmp_path, monkeypatch):
         novels.close()
 
 
-async def test_history_read_failure_blocks_old_export_and_clear(monkeypatch):
+@pytest.mark.parametrize('reopen', [False, True])
+async def test_history_read_failure_blocks_old_export_and_clear(monkeypatch, reopen):
     saved = [dict(work_id='101', title='old snapshot', open_count=1)]
     fetched = saved
     downloads, cleared = [], []
 
     async def history():
         if fetched is None:
+            if reopen:
+                view.hide()
+                await view.open()
             raise OSError('fixture read failure')
         return fetched
 
@@ -180,7 +184,7 @@ async def test_history_read_failure_blocks_old_export_and_clear(monkeypatch):
         cleared.append(rows)
 
     monkeypatch.setattr(ui.download, 'content', lambda data, name: downloads.append(data))
-    client = Client(ui.page('/_findings_history'))
+    client = Client(ui.page(f'/_findings_history_{reopen}'))
     with client:
         parent = SimpleNamespace(services=SimpleNamespace(), root=ui.column(), active=True)
         view = ViewHistoryView(parent, SimpleNamespace(view_history=history, clear_view_history=clear))

@@ -262,7 +262,9 @@ class ViewHistoryView:
                 self.render()
             self._show_notice(self.error or f'{len(rows)}件', error=bool(self.error))
         except Exception:
-            if not self.closed and epoch == self.generation:
+            # Reads are serialized. A reopen during a pending read still has
+            # no newer snapshot when this read fails.
+            if not self.closed:
                 self._read_failed = True
                 self.confirm.set_value('')
                 self.empty.set_visibility(False)
