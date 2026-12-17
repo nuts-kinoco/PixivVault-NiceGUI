@@ -259,6 +259,8 @@ class DemoShell:
     def _build_db_banner(self):
         production, text = db_status(self.services)
         isolated = test_owner_runtime.owner_root() is not None
+        if production and not isolated:
+            return
         if not production and getattr(self.services, 'pixiv_download_root', None) is None:
             tone = 'pv-db-isolated' if isolated else 'pv-db-passive'
             self.db_banner = ui.label(text).classes(f'pv-db-banner {tone}').props(

@@ -68,12 +68,6 @@ def _header_stress_html(records) -> str:
       {THEME_CSS}
     </style></head><body class="body--light">
     <div class="pv-shell">
-      <div class="pv-db-banner pv-db-production" data-testid="db-status-banner">
-        <div class="pv-db-compact">
-          <div role="status">本番DBを使用中：S:\\…\\synthetic.sqlite</div>
-          <button class="q-btn pv-hit28" data-testid="db-warning-details">詳細</button>
-        </div>
-      </div>
       <div class="pv-shell-chrome">
         <div class="pv-header">
           <div class="pv-header-main">

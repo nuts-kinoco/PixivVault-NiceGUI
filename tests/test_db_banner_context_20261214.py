@@ -50,11 +50,15 @@ def _summary(banner):
 @pytest.mark.parametrize('isolated', [False, True], ids=['ordinary', 'test-owner'])
 async def test_launch_context_not_save_path_decides_the_visible_label(tmp_path, isolated, managed):
     with _shell(tmp_path, isolated=isolated, managed=managed) as shell:
+        if managed and not isolated:
+            assert not any(n.props.get('data-testid') == 'db-status-banner'
+                           for n in shell.root.descendants())
+            return
         banner = shell.db_banner
         text = _summary(banner)
         assert ('隔離試験' in text) is isolated
-        assert ('本番DB' in text) is (managed and not isolated)
-        tone = 'pv-db-isolated' if isolated else ('pv-db-production' if managed else 'pv-db-passive')
+        assert '本番DB' not in text
+        tone = 'pv-db-isolated' if isolated else 'pv-db-passive'
         assert set(banner.classes) & {'pv-db-production', 'pv-db-isolated', 'pv-db-passive'} == {tone}
         if managed:
             assert 'downloads' in text
@@ -102,8 +106,11 @@ async def test_isolation_is_named_in_the_accessible_detail_and_full_path(tmp_pat
 @pytest.mark.parametrize('isolated', [False, True], ids=['ordinary', 'test-owner'])
 async def test_managed_label_and_real_policy_stop_remain_distinct(tmp_path, isolated):
     with _shell(tmp_path, isolated=isolated, managed=True) as shell:
-        banner = shell.db_banner
-        before = _summary(banner)
+        banner = shell.db_banner if isolated else None
+        before = _summary(banner) if banner else None
+        if not isolated:
+            assert not any(n.props.get('data-testid') == 'db-status-banner'
+                           for n in shell.root.descendants())
         view = shell.request_status_view
         policy = view.policy
         calls = []
@@ -124,7 +131,11 @@ async def test_managed_label_and_real_policy_stop_remain_distinct(tmp_path, isol
         assert '取得停止中（HTTP 429・1/1）' in view.stop_reason.text
         assert view.stop_details.visible and view.restart_guidance.visible
         assert '再起動' in view.restart_guidance.text and '手動' in view.restart_guidance.text
-        assert banner.visible and _summary(banner) == before
+        if isolated:
+            assert banner.visible and _summary(banner) == before
+        else:
+            assert not any(n.props.get('data-testid') == 'db-status-banner'
+                           for n in shell.root.descendants())
         with pytest.raises(HTTPStatusRejected) as stopped:
             policy.execute(reject, deadline=policy.clock() + 30)
         assert stopped.value.status_code == 429 and calls == [429]
