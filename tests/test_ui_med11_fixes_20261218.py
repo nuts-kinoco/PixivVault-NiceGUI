@@ -67,3 +67,33 @@ def test_m5_learning_review_timestamp_matches_history_format():
     assert _format_review_timestamp(None) == ''
     src = (Path(__file__).resolve().parents[1] / 'src/pixivvault_nicegui/ui/learning_view.py').read_text(encoding='utf-8')
     assert "_format_review_timestamp(row.get('judged_at', ''))" in src
+
+
+def test_m6_personal_candidates_order_and_empty_suppression(tmp_path):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
+    from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
+    from test_external_vault_ui import setup
+
+    services, vault, _, _ = setup(tmp_path)
+    client = Client(ui.page('/_med11_m6'))
+    try:
+        with client:
+            view = PersonalRankingView(services)
+            children = view.candidates_row.default_slot.children
+            assert [c.props.get('data-testid') for c in children] == [
+                'personal-candidates-label',
+                'personal-candidates-box',
+                'personal-candidates-toggle',
+            ]
+            assert view.candidates_row.props['data-has-candidates'] == 'false'
+            view._render_candidate_tags({'trend_rows': [{'tag': 'sky', 'display': '空'}]})
+            assert view.candidates_row.props['data-has-candidates'] == 'true'
+            view._render_candidate_tags({'trend_rows': []})
+            assert view.candidates_row.props['data-has-candidates'] == 'false'
+            assert '.pv-personal-candidates[data-has-candidates="false"]' in THEME_CSS
+            view.close()
+    finally:
+        client.delete()
+        vault.close()
+        services.close()

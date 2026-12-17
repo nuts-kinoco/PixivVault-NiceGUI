@@ -144,9 +144,7 @@ class PersonalRankingView(RankingView):
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
                 self._build_hide_manager()
             self._candidate_tags = ()
-            with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row'):
-                self.candidates_toggle = secondary_button('', self.toggle_candidates, testid='personal-candidates-toggle')
-                self.candidates_toggle.style('flex:none')
+            with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row data-has-candidates=false') as self.candidates_row:
                 self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
                 with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
                     self.trend_row = ui.row().classes('pv-candidate-row no-wrap items-center gap-1')
@@ -156,6 +154,8 @@ class PersonalRankingView(RankingView):
                     self.candidates_menu = ui.column().classes('pv-candidate-menu').props(
                         'hidden popover=manual role=group aria-label=ほかのよく効くタグ data-testid=personal-candidates-menu')
                     self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
+                self.candidates_toggle = secondary_button('', self.toggle_candidates, testid='personal-candidates-toggle')
+                self.candidates_toggle.style('flex:none;margin-left:auto')
                 self.candidates_toggle.props['aria-controls'] = self.candidates_box.html_id
             self._apply_candidates_open()
             # 有効条件(NOW)チップ行（元 ranking_tab.py:2315-2356・filter_panel.py:350-379）。
@@ -238,6 +238,9 @@ class PersonalRankingView(RankingView):
             self._start_context_refresh()
     def _apply_candidates_open(self):
         opened=self._candidates_open
+        has_candidates = bool(self._candidate_tags)
+        self.candidates_row.props['data-has-candidates'] = 'true' if has_candidates else 'false'
+        self.candidates_row.update()
         self.candidates_label.set_visibility(opened);self.candidates_box.set_visibility(opened)
         self.candidates_toggle.set_text('よく効くタグを隠す' if opened else 'よく効くタグを表示')
         self.candidates_toggle.props['aria-expanded'] = str(opened).lower()
