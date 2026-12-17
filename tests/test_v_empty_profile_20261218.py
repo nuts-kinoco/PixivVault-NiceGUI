@@ -87,3 +87,75 @@ def test_profileless_demo_keeps_existing_fixtures():
         assert len(service.bookmark_local_snapshot()) == 40
     finally:
         service.close()
+
+
+@pytest.mark.parametrize('startup', ['sign-in-after-launch', 'already-signed-in'])
+def test_profile_shows_only_reader_data_after_sign_in(tmp_path, monkeypatch, startup):
+    from nicegui.app.app import State
+    from starlette.requests import Request
+
+    from pixivvault_nicegui import owned_https
+    from pixivvault_nicegui.managed_network_stop_storage_binding import bind_new_native_storage
+    from test_bookmark_native_startup_20261130 import ACCOUNT, WORK, Wire
+    from test_stage5_r1_native_storage_binding import _cookie, _profile
+
+    register = bootstrap.register_pages
+    _, recovered, _ = _stub_native(monkeypatch)
+    monkeypatch.setattr(bootstrap, 'register_pages', register)
+    monkeypatch.setattr(bootstrap, '_registered', False)
+    monkeypatch.setattr(app.state, _APP_KEY, None, raising=False)
+    monkeypatch.setattr(app, '_state', State.STOPPED)
+    monkeypatch.setattr(core, 'loop', None)
+    monkeypatch.setattr(services, 'generate_demo_artworks',
+                        lambda *_: pytest.fail('normal profile must not generate demo works'))
+    wire = Wire()
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda conn: wire.connect(conn))
+    cookie = _cookie(tmp_path)
+    root = tmp_path / 'profile'
+
+    async def exercise():
+        monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+        monkeypatch.setattr(app, '_state', State.STARTED)
+        first = getattr(app.state, _APP_KEY)
+        profile = first.native_profile
+        activation = profile.apply_profile_settings.__self__
+        assert first.artworks == ()
+        assert first.bookmark_remote_snapshot() is None
+        if startup == 'sign-in-after-launch':
+            assert first.live_client is None and not wire.requests
+            assert await activation.import_cookie(cookie, profile.store.snapshot(),
+                                                  on_saved=lambda _: None) == 'applied'
+            current = activation.current_services()
+            assert current is not first and first.closed
+        else:
+            current = first
+
+        client = Client(page('/v-signed-in'), request=Request(
+            {'type': 'http', 'path': '/v-signed-in', 'headers': [], 'query_string': b''}))
+        try:
+            with client:
+                await activation.build_page()
+                assert client.pixivvault_shell.services is current
+                assert current.live_client is not None and current.artworks == ()
+                assert profile.startup_auth_task is not None
+                await profile.startup_auth_task
+                assert profile.auth_status.status.ok
+                assert await asyncio.to_thread(current.live_client.verify_identity) == ACCOUNT
+                await current.refresh_bookmark_cache(expected_account=ACCOUNT)
+                assert [record.remote_id for record in current._remote_records] == [WORK]
+                assert len(current.bookmark_remote_snapshot()) == 1
+                assert current.bookmark_local_snapshot() == ()
+                assert current.library_snapshot().works == ()
+                assert all(method == 'GET' for method, *_ in wire.requests)
+        finally:
+            client.delete()
+
+    monkeypatch.setattr(ui, 'run', lambda **_: asyncio.run(exercise()))
+    with isolated_test_workspace(workspace(tmp_path)):
+        if startup == 'already-signed-in':
+            parent = tmp_path / 'save'
+            parent.mkdir()
+            scope, _ = _profile(tmp_path, root.name, cookie, parent, prepare=True)
+            bind_new_native_storage(scope, parent)
+        assert bootstrap.main(['--native', '--no-extension-bridge', '--profile-root', str(root)]) == 0
+    assert not recovered and getattr(app.state, _APP_KEY).closed

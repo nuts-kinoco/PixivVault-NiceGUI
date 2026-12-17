@@ -97,6 +97,9 @@ class ManagedDownloadView:
         self.query = ""
         self.shown = 50
         self.selected: dict[str, RemoteBookmark] = {}
+        self._independent_selection: dict[str, RemoteBookmark] = {}
+        self._ordinary_records: dict[str, RemoteBookmark] = {}
+        self._author_records: dict[str, RemoteBookmark] = {}
         self._available_author_intents: dict[str, ManagedAuthorIntent | None] = {}
         # Explicit-ID candidates belong to this client, not the shared
         # bookmark listing seen by another browser tab or client.
@@ -253,14 +256,10 @@ class ManagedDownloadView:
                           else self.services.download_candidates())
         except Exception:
             return False
-        self.records = {r.work_id: r for r in candidates if _supported(r)}
+        self._ordinary_records = {r.work_id: r for r in candidates if _supported(r)}
         for wid, record in self._direct_records.items():
-            # Author-origin v2 chooses the freshly verified artwork metadata;
-            # ordinary explicit-ID lookup still defers to current bookmarks.
-            if wid in self._available_author_intents:
-                self.records[wid] = record
-            else:
-                self.records.setdefault(wid, record)
+            self._ordinary_records.setdefault(wid, record)
+        self.records = self._ordinary_records | self._author_records
         return True
 
     def _valid(self, epoch=None):
@@ -348,8 +347,7 @@ class ManagedDownloadView:
             self.notice.set_text('一度にキューへ積める対象は128件までです。対象を減らしてください')
             return False
         for record in pending:
-            self._available_author_intents.pop(record.work_id, None)
-            self.selected[record.work_id] = record
+            self._select_record(record)
         if pending:
             self._bump_selection()
             self.render()
@@ -360,8 +358,10 @@ class ManagedDownloadView:
         if not self._valid() or self.busy or self.author_loading:
             return False
         changed = bool(self.selected)
-        author_work_ids = tuple(self._available_author_intents)
+        author_work_ids = tuple(self._author_records)
+        self._independent_selection.clear()
         if author_work_ids:
+            self._forget_author_works(author_work_ids)
             self._discard_author_works(author_work_ids)
         self.selected.clear()
         self._operations.clear()
@@ -379,6 +379,15 @@ class ManagedDownloadView:
             choice.props["data-row-generation"] = str(generation)
             choice.update()
 
+    def _select_record(self, record):
+        work_id = record.work_id
+        ordinary = self._ordinary_records.get(work_id)
+        if ordinary is not None or work_id not in self._author_records:
+            record = ordinary if ordinary is not None else record
+            self._independent_selection[work_id] = record
+            self._available_author_intents.pop(work_id, None)
+        self.selected[work_id] = record
+
     def select(self, work_id, checked, epoch=None, *, from_checkbox=False):
         if not self._valid(epoch) or self.busy or self.author_loading:
             return
@@ -388,14 +397,12 @@ class ManagedDownloadView:
                 return
             if work_id in self.selected:
                 return
-            # A new manual checkbox action cannot inherit an earlier author
-            # generation CAS intent merely because the artwork ID is equal.
-            self._available_author_intents.pop(work_id, None)
-            self.selected[work_id] = record
+            self._select_record(record)
         else:
             if work_id not in self.selected:
                 return
             del self.selected[work_id]
+            self._independent_selection.pop(work_id, None)
             self._operations.pop(work_id, None)
         if not from_checkbox:
             # Target-chip removal and other server-side updates invalidate
@@ -692,7 +699,11 @@ class ManagedDownloadView:
         self.author_add_button.set_enabled(False)
         self.author_status_label.set_text(f'作者 {raw} を確認しています')
         try:
-            await asyncio.to_thread(lookup, raw)
+            save_read = getattr(self.services, '_run_save_read', None)
+            if save_read is None:
+                await asyncio.to_thread(lookup, raw)
+            else:
+                await save_read(reader, lookup, raw)
         except Exception:
             if self._valid(issued_epoch):
                 self.author_status_label.set_text(
@@ -730,24 +741,33 @@ class ManagedDownloadView:
         return True
 
     def _prune_author_works(self):
-        author_ids = {author.user_id for author in self.author_targets}
-        dropped = tuple(wid for wid in self._available_author_intents
-                        if self._direct_records[wid].author_id not in author_ids)
+        author_ids = frozenset(author.user_id for author in self.author_targets)
+        retain = getattr(self.services, 'retain_managed_download_authors', None)
+        if callable(retain):
+            retain(self._owner, author_ids)
+        dropped = tuple(wid for wid, record in self._author_records.items()
+                        if record.author_id not in author_ids)
         if not dropped:
             return False
         self._discard_author_works(dropped)
         self._bump_selection()
         return True
 
-    def _discard_author_works(self, work_ids):
+    def _forget_author_works(self, work_ids):
         forget = getattr(self.services, 'forget_accepted_managed_author_batch', None)
         if callable(forget):
             forget(self._owner, work_ids)
+
+    def _discard_author_works(self, work_ids):
         for work_id in work_ids:
-            self.selected.pop(work_id, None)
+            independent = self._independent_selection.get(work_id)
+            if independent is None:
+                self.selected.pop(work_id, None)
+                self._operations.pop(work_id, None)
+            else:
+                self.selected[work_id] = independent
             self._available_author_intents.pop(work_id, None)
-            self._operations.pop(work_id, None)
-            self._direct_records.pop(work_id, None)
+            self._author_records.pop(work_id, None)
             self.records.pop(work_id, None)
         self._load_cached()
 
@@ -1220,7 +1240,7 @@ class ManagedDownloadView:
                 # The latter prevents a failed v1 intent being replayed as v2.
                 if self._available_author_intents.get(record.work_id) != next_intent:
                     self._operations.pop(record.work_id, None)
-                self._direct_records[record.work_id] = record
+                self._author_records[record.work_id] = record
                 self.selected[record.work_id] = record
                 self._available_author_intents[record.work_id] = next_intent
             if added or updated or restored or missing:
@@ -1370,15 +1390,16 @@ class ManagedDownloadView:
                 self._operations.pop(work_id, None)
         finally:
             accepted_author = tuple(work_id for work_id in accepted
-                                    if work_id in self._available_author_intents)
+                                    if work_id in self._author_records)
             for work_id in accepted:
                 self.selected.pop(work_id, None)
+                self._independent_selection.pop(work_id, None)
                 self._available_author_intents.pop(work_id, None)
+                self._author_records.pop(work_id, None)
                 self._direct_records.pop(work_id, None)
             if accepted_author:
-                forget = getattr(self.services, 'forget_accepted_managed_author_batch', None)
-                if callable(forget):
-                    forget(self._owner, accepted_author)
+                self._forget_author_works(accepted_author)
+                self._load_cached()
             if accepted:
                 self._bump_selection()
             self.busy = False

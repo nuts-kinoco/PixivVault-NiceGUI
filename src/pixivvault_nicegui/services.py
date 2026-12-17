@@ -555,8 +555,8 @@ class ApplicationServices:
         # listing after a newer scan and invent a fresh deletion streak.
         self._legacy_inventory_lock = Lock()
         self._direct_download_candidates: dict[str, OrderedDict] = {}
+        self._author_download_candidates: dict[str, dict] = {}
         self._follow_account_by_owner = {}
-        self._author_owned_pins: dict[str, frozenset[str]] = {}
         self._managed_receipts = ()
         self._managed_save_revision = 0
         self._managed_library_revision = 0
@@ -1961,6 +1961,12 @@ class ApplicationServices:
                 cancelled.set()
                 raise
 
+    async def _run_save_read(self, reader, read, /, *args, is_current=None, allow_retry=True, **kwargs):
+        """Set save admission at the loop-to-reader boundary."""
+        async with ApplicationServices._save_read_scope(
+                self, reader, is_current=is_current, allow_retry=allow_retry):
+            return await asyncio.to_thread(read, *args, **kwargs)
+
     async def save_viewer_page(self, work_id, page_no, page_count, author_id=None, *, is_current=None,
                                source_identity=None):
         """Explicit current-page save; never enqueue a complete-work job.
@@ -1991,13 +1997,12 @@ class ApplicationServices:
                     return None
                 def record():
                     return reader.get_artwork_download_record(work_id)
-                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
-                    saved=(owner.save_pinned_page(source_identity)
-                           if source_identity is not None else
-                           owner.save_viewer_page(
-                               work_id, page_no, page_count, author_id, record))
-                    return self._export_viewer_saved(saved)
-        accepted = asyncio.create_task(asyncio.to_thread(save))
+                saved=(owner.save_pinned_page(source_identity)
+                       if source_identity is not None else
+                       owner.save_viewer_page(
+                           work_id, page_no, page_count, author_id, record))
+                return self._export_viewer_saved(saved)
+        accepted = asyncio.create_task(self._run_save_read(reader, save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
             await accepted
@@ -2034,9 +2039,8 @@ class ApplicationServices:
                 if (self.live_client is not reader or self.managed_downloads is not owner
                         or (is_current is not None and not is_current())):
                     return None
-                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
-                    return self._export_viewer_saved(save_gif(owner,display))
-        accepted=asyncio.create_task(asyncio.to_thread(save))
+                return self._export_viewer_saved(save_gif(owner,display))
+        accepted=asyncio.create_task(self._run_save_read(reader, save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
             await accepted
@@ -2209,8 +2213,7 @@ class ApplicationServices:
         if existing is not None:return existing
         if not current():return None
         if self.ugoira is not None:
-            async with self._save_read_scope(reader, is_current=current):
-                info = await asyncio.to_thread(reader.get_discovery_work,wid)
+            info = await self._run_save_read(reader, reader.get_discovery_work, wid, is_current=current)
             if not current():return None
             if str(info.get('id')) != wid:raise ValueError('work identity changed')
             kind=info.get('illust_type')
@@ -2246,8 +2249,9 @@ class ApplicationServices:
             self.release_managed_owner(owner)
 
     async def preview_ugoira_save(self, work_id, author_id, output, *, is_current=None):
-        async with self._save_read_scope(self.live_client, is_current=is_current):
-            return await asyncio.to_thread(self.ugoira.preview, work_id, author_id, output)
+        return await ApplicationServices._run_save_read(
+            self, self.live_client, self.ugoira.preview, work_id, author_id, output,
+            is_current=is_current)
 
     async def wait_for_explicit_save(self, accepted):
         """A successful queue receipt is published after files and ledger commit."""
@@ -2534,13 +2538,15 @@ class ApplicationServices:
             candidates = {record.work_id: record for record in self.bookmark_download_candidates()}
             if owner is not None:
                 token = self._direct_owner(owner)
-                author_pins = self._author_owned_pins.get(token, frozenset())
                 for wid, record in self._direct_download_candidates.get(token, {}).items():
-                    if wid in author_pins:
-                        candidates[wid] = record  # Immutable selected author candidate.
-                    else:
-                        candidates.setdefault(wid, record)
+                    candidates.setdefault(wid, record)
+                candidates.update(self._author_download_candidates.get(token, {}))
             return tuple(candidates.values())
+
+    def _check_download_owner_capacity(self, token):
+        owners = self._direct_download_candidates.keys() | self._author_download_candidates.keys()
+        if token not in owners and len(owners) >= 256:
+            raise RuntimeError('too many managed download views')
 
     def remember_managed_work_id(self, owner, record):
         """Register the looked-up DTO only after its owning UI accepts it."""
@@ -2553,24 +2559,13 @@ class ApplicationServices:
         with self._managed_target_lock:
             if self.closing or self.managed_downloads is None:
                 raise RuntimeError("managed downloads unavailable")
-            records = self._direct_download_candidates.get(token)
-            if records is None:
-                if len(self._direct_download_candidates) >= 256:
-                    raise RuntimeError("too many managed download views")
-                records = OrderedDict()
-                self._direct_download_candidates[token] = records
-            pinned = self._author_owned_pins.get(token, frozenset())
-            if record.work_id in pinned:
-                if records[record.work_id] != record:
-                    raise ValueError('author selection already pinned')
-                return
+            self._check_download_owner_capacity(token)
+            records = self._direct_download_candidates.setdefault(token, OrderedDict())
+            author_works = self._author_download_candidates.get(token, {})
             records[record.work_id] = record
             records.move_to_end(record.work_id)
-            while len(records) > 128:
-                removable = next((wid for wid in records if wid not in pinned), None)
-                if removable is None:
-                    raise ValueError('download candidate capacity reached')
-                del records[removable]
+            if len(records.keys() | author_works.keys()) > 128:
+                del records[next(wid for wid in records if wid not in author_works)]
 
     def remember_managed_author_batch(self, owner, records):
         """Atomically authorize a bounded preview batch for this client.
@@ -2585,9 +2580,7 @@ class ApplicationServices:
         with self._managed_target_lock:
             if self.closing or self.managed_downloads is None:
                 raise RuntimeError('managed downloads unavailable')
-            original = self._direct_download_candidates.get(token, OrderedDict())
-            proposed = OrderedDict(original)
-            pinned = set(self._author_owned_pins.get(token, frozenset()))
+            proposed = dict(self._author_download_candidates.get(token, {}))
             selected = []
             for record in records:
                 if (not isinstance(record, RemoteBookmark) or record.kind != 'illustration'
@@ -2600,47 +2593,49 @@ class ApplicationServices:
                 # preserving it would write stale title/tags into the new
                 # generation even when original bytes are current.
                 proposed[record.work_id] = record
-                pinned.add(record.work_id)
                 selected.append(record)
-            if len(proposed) > 128:
+            direct = self._direct_download_candidates.get(token, {})
+            if len(proposed.keys() | direct.keys()) > 128:
                 raise ValueError('author selections exceed client capacity')
-            if selected and token not in self._direct_download_candidates:
-                if len(self._direct_download_candidates) >= 256:
-                    raise RuntimeError('too many managed download views')
-            if proposed:
-                self._direct_download_candidates[token] = proposed
-                self._author_owned_pins[token] = frozenset(pinned)
+            if selected:
+                self._check_download_owner_capacity(token)
+                self._author_download_candidates[token] = proposed
             return tuple(selected)
+
+    def retain_managed_download_authors(self, owner, author_ids):
+        """Revoke preview candidates for authors removed from this view."""
+        token = self._direct_owner(owner)
+        with self._managed_target_lock:
+            records = self._author_download_candidates.get(token, {})
+            dropped = tuple(wid for wid, record in records.items() if record.author_id not in author_ids)
+            self._forget_managed_author_works(token, dropped)
 
     def release_managed_owner(self, owner):
         token = self._direct_owner(owner)
         with self._managed_target_lock:
             self._direct_download_candidates.pop(token, None)
-            self._author_owned_pins.pop(token, None)
+            self._author_download_candidates.pop(token, None)
             self._follow_account_by_owner.pop(token, None)
 
     def forget_accepted_managed_author_batch(self, owner, work_ids):
-        """Unpin accepted author items so a single view can stage the next 128.
+        """Release staged author records after acceptance or deselection.
 
-        Only the already accepted IDs are released. Frozen job intents remain
-        durable in managed SQLite and no other client's authorization changes.
+        Frozen job intents and independent lookup records retain their ownership.
         """
         token = self._direct_owner(owner)
         if type(work_ids) not in (tuple, list):
             raise ValueError('invalid accepted author batch')
         with self._managed_target_lock:
-            records = self._direct_download_candidates.get(token)
-            pins = set(self._author_owned_pins.get(token, frozenset()))
-            if records is None:
-                return
-            for work_id in work_ids:
-                if work_id in pins:
-                    records.pop(work_id, None)
-                    pins.discard(work_id)
-            if pins:
-                self._author_owned_pins[token] = frozenset(pins)
-            else:
-                self._author_owned_pins.pop(token, None)
+            self._forget_managed_author_works(token, work_ids)
+
+    def _forget_managed_author_works(self, token, work_ids):
+        records = self._author_download_candidates.get(token)
+        if records is None:
+            return
+        for work_id in work_ids:
+            records.pop(work_id, None)
+        if not records:
+            self._author_download_candidates.pop(token, None)
 
     async def lookup_managed_work_id(self, work_id: str, *, owner: str, publish=True,
                                      include_ugoira=False):
@@ -2675,8 +2670,7 @@ class ApplicationServices:
                        isinstance(reader, LivePixivReadClient) else {})
             return reader.get_artwork_download_record(wid, **options)
 
-        async with self._save_read_scope(reader):
-            record = await asyncio.to_thread(fetch)
+        record = await self._run_save_read(reader, fetch)
         if self.closing or self.managed_downloads is None:
             raise RuntimeError("managed downloads unavailable")
         from .bookmark_remote_adapter import RemoteBookmark
@@ -2788,8 +2782,7 @@ class ApplicationServices:
                                difference))
             return tuple(output), legacy_scan, complete, account
 
-        async with ApplicationServices._save_read_scope(self, reader):
-            items, scan, complete, account = await asyncio.to_thread(fetch)
+        items, scan, complete, account = await ApplicationServices._run_save_read(self, reader, fetch)
         require_current_account(self, reader, account)
         if self.closing:
             raise RuntimeError('managed downloads unavailable')
@@ -3062,7 +3055,12 @@ class ApplicationServices:
                     self.legacy_author_bridge.assert_source_unchanged()
             with self._managed_target_lock:
                 with _managed_admission_stage('candidate'):
-                    if selection not in self.download_candidates(owner=owner):
+                    token = self._direct_owner(owner) if owner is not None else None
+                    author = self._author_download_candidates.get(token, {}).get(selection.work_id)
+                    direct = self._direct_download_candidates.get(token, {}).get(selection.work_id)
+                    authorized = (selection == author if isinstance(record, ManagedAuthorIntent) else
+                                  selection in (author, direct) or selection in self.bookmark_download_candidates())
+                    if not authorized:
                         raise ValueError("download selection changed; refresh the candidates")
                 existing = next((job for job in self.static_jobs.snapshot()
                                  if job.kind == "pixiv-illust" and job.target_id == selection.work_id
@@ -3600,8 +3598,7 @@ class ApplicationServices:
                 def resolve():
                     self.live_client.require_identity()
                     return self.live_client.resolve_novel_author(failure.work_id)
-                async with self._save_read_scope(self.live_client, allow_retry=False):
-                    author_id = await asyncio.to_thread(resolve)
+                author_id = await self._run_save_read(self.live_client, resolve, allow_retry=False)
                 if not self._legacy_retry_author_matches(failure, author_id):
                     raise LegacyRetryRowUnavailable('legacy novel author unavailable')
             return self._legacy_novel_retry_intent(failure, author_id=author_id)
@@ -3622,9 +3619,9 @@ class ApplicationServices:
                 raise LegacyRetryRowUnavailable('ugoira download unavailable')
             output = (self.preferences.snapshot().get_setting('ugoira_save_format', 'gif')
                       if self.preferences is not None else 'gif')
-            async with self._save_read_scope(self.live_client, allow_retry=False):
-                return await asyncio.to_thread(self.ugoira.preview, record.work_id, record.author_id,
-                                               'frames' if output == 'folder' else output)
+            return await self._run_save_read(self.live_client, self.ugoira.preview,
+                                             record.work_id, record.author_id,
+                                             'frames' if output == 'folder' else output, allow_retry=False)
         return record
 
     def enqueue_legacy_failed_original(self, failure, record, operation_id, *, owner):
@@ -4019,7 +4016,12 @@ class ApplicationServices:
                 return result.records, read_scope, frozenset(ids) if ids is not None else None
 
             self._viewer_bookmark_sync = None
-            records, read_scope, bookmark_ids = await asyncio.to_thread(read_all)
+            # Initial and resumed saves both arrive here, including loop
+            # handoffs whose submitting thread has no request context.
+            if return_batch_input:
+                records, read_scope, bookmark_ids = await self._run_save_read(reader, read_all)
+            else:
+                records, read_scope, bookmark_ids = await asyncio.to_thread(read_all)
             account = read_scope.account_id
             check_current_read()
             remote = tuple(record.as_artwork() for record in records)
@@ -4767,8 +4769,7 @@ class ApplicationServices:
             check_read_gate(engine.port.require_allowed, ensure_open=self._save_read_checkpoint)
             return reader.verify_identity()
 
-        async with self._save_read_scope(reader):
-            require_same_account(scope.account_id, await asyncio.to_thread(verify))
+        require_same_account(scope.account_id, await self._run_save_read(reader, verify))
         scope.verify_current(self)
         if self.closing:
             raise AccountMismatch()
@@ -4897,8 +4898,7 @@ class ApplicationServices:
             raise RuntimeError('a batch run is already active')
         if self.live_client is None:
             raise AccountMismatch()
-        async with self._save_read_scope(self.live_client):
-            bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
+        bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
         scope = bookmarks.scope
         if scope is None:
             raise AccountMismatch()

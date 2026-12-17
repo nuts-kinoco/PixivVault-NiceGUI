@@ -223,12 +223,18 @@ class AuthorMediaView:
         try:
             rows=[]
             setting_source=getattr(getattr(self.services,'author_media',None),'author_target',None)
+            preview = self.services.author_media_preview
+            save_read = getattr(self.services, '_run_save_read', None)
+            reader = getattr(self.services, 'live_client', None)
             for author in snapshot[1]:
                 setting_before=(await asyncio.to_thread(setting_source,author.user_id)
                                 if snapshot[2]=='author' and callable(setting_source) else None)
-                found=await asyncio.to_thread(self.services.author_media_preview,author.user_id,
-                    target_type=None if snapshot[2]=='author' else snapshot[2],
-                    novel_format=snapshot[3],ugoira_format=snapshot[4])
+                options = dict(target_type=None if snapshot[2] == 'author' else snapshot[2],
+                               novel_format=snapshot[3], ugoira_format=snapshot[4])
+                if save_read is None:
+                    found = await asyncio.to_thread(preview, author.user_id, **options)
+                else:
+                    found = await save_read(reader, preview, author.user_id, **options)
                 if not self._valid() or self.generation!=generation or self._snapshot()!=snapshot:
                     return False
                 if setting_before is not None:
