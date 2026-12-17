@@ -24,7 +24,8 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", reject)
 
 
-def interrupted_result(tmp_path, monkeypatch, rejected=False, slot_count=2, other_pending_false=False):
+def interrupted_result(tmp_path, monkeypatch, rejected=False, slot_count=2,
+                       other_pending_false=False, *, before_refresh=None):
     import pixivvault_nicegui.external_vault as module
     response = (VaultResponse(400, {"error": "invalid_grant"}) if rejected else
                 VaultResponse(200, {"access_token": "generated-recovered-access",
@@ -36,6 +37,8 @@ def interrupted_result(tmp_path, monkeypatch, rejected=False, slot_count=2, othe
         epoch, data = v._snapshot()
         for uid in data['shaft_uids'][1:]:data['slots'][str(uid)]['oauth_send_pending'] = False
         v._publish(epoch, data)
+    if before_refresh is not None:
+        before_refresh(v)
     replace, count = module.os.replace, 0
     def fail_before_current(source, target):
         nonlocal count

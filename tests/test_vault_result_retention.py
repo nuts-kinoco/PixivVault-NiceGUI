@@ -11,9 +11,6 @@ from pixivvault_nicegui.external_vault_result_retention import (
 )
 import pixivvault_nicegui.external_vault_result_retention as retention_module
 
-pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
-
-
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
     def reject(*args, **kwargs):

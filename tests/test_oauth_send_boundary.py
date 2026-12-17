@@ -234,9 +234,9 @@ def test_known_valid_oauth_result_clears_pending_for_restart(tmp_path):
 
 @pytest.mark.parametrize('phase', ('dns', 'tls', 'sent'))
 def test_actual_http_path_places_durable_marker_after_tls_before_send(tmp_path, monkeypatch, phase):
-    import http.client
     import socket
     import ssl
+    from pixivvault_nicegui import owned_https
     from test_vault_socket_fence import State, FakeSocket
     v, wire, scope = make_vault(tmp_path, [payout()])
     original = wire.fenced_request
@@ -277,7 +277,7 @@ def test_actual_http_path_places_durable_marker_after_tls_before_send(tmp_path, 
     monkeypatch.setattr(socket, 'getaddrinfo', dns)
     monkeypatch.setattr(socket, 'socket', lambda *a, **k: FakeSocket(state))
     monkeypatch.setattr(ssl, 'create_default_context', lambda: TLS())
-    monkeypatch.setattr(http.client, 'HTTPSConnection', Connection)
+    monkeypatch.setattr(owned_https, 'ObservedHTTPSConnection', Connection)
     try:
         with pytest.raises(VaultError):
             v.refresh(1)
