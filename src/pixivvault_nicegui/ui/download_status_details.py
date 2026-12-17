@@ -21,6 +21,8 @@ MIN_DETAIL_HEIGHT = 540
 class DownloadStatusDetails:
     """One owner/client. A tab roundtrip never recreates or hides the panel."""
 
+    REFRESH_INTERVAL_SECONDS = 1.0
+
     def __init__(self, owner, *, managed: bool):
         self.owner = owner
         self.managed = bool(managed)
@@ -45,6 +47,7 @@ class DownloadStatusDetails:
                 self.refresh_button = ui.button('状態を更新', icon='refresh',
                     on_click=self.refresh).props('flat dense data-testid=download-detail-refresh')
             self.panel.set_visibility(False)
+            self.timer = ui.timer(self.REFRESH_INTERVAL_SECONDS, self.refresh, immediate=False)
         self.root.props['data-expanded'] = 'false'
         self.button.props(f'aria-controls={self.panel.html_id}')
         payload = (f"{{epoch:document.getElementById('{self.owner.root.html_id}').dataset.epoch,"
@@ -87,8 +90,6 @@ class DownloadStatusDetails:
     def refresh(self):
         if self.owner.closed:
             return
-        selected = getattr(self.owner, 'selected', ())
-        count = len(selected)
         jobs = getattr(self.owner.services, 'jobs', None)
         snapshot = getattr(jobs, 'snapshot', None) if jobs is not None else None
         if not callable(snapshot):
@@ -112,7 +113,12 @@ class DownloadStatusDetails:
     def set_active(self, active):
         # Root visibility is owned by DemoShell. State is preserved, never
         # toggled/auto-collapsed while switching tabs.
-        self.button.set_enabled(bool(active) and not self.owner.closed)
-        self.refresh_button.set_enabled(bool(active) and not self.owner.closed)
+        active = bool(active) and not self.owner.closed
+        self.timer.active = active
+        self.button.set_enabled(active)
+        self.refresh_button.set_enabled(active)
         if active:
             self.refresh()
+
+    def close(self):
+        self.timer.cancel()

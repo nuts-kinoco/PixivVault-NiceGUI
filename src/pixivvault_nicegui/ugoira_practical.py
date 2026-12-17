@@ -32,9 +32,15 @@ def digest(data): return hashlib.sha256(data).hexdigest()
 class PinnedUgoiraSource:
     def __init__(self, reader): self.reader=reader
     def describe(self,wid,aid):
-        identifier(wid); identifier(aid)
+        identifier(wid)
+        if aid != '':
+            identifier(aid)
         self.reader.require_identity()
-        body=self.reader.get_artwork_metadata_raw(wid,aid)
+        if aid == '':
+            body = self.reader.get_artwork_metadata_by_id(wid)
+            aid = identifier(str(body.get('userId')))
+        else:
+            body = self.reader.get_artwork_metadata_raw(wid,aid)
         if (str(body.get('id'))!=wid or str(body.get('userId'))!=aid or type(body.get('illustType')) is not int or body['illustType']!=2):
             raise ManagedUgoiraError()
         title=body.get('title'); author=body.get('userName')

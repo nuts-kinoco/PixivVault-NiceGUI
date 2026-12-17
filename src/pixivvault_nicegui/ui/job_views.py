@@ -311,6 +311,7 @@ class DownloadView:
             self.closed = True
             self.active = False
             self.epoch += 1
+            self.details.close()
 
 
 class QueueView:

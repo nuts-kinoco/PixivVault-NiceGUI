@@ -1926,8 +1926,19 @@ class LivePixivReadClient:
         """
         self._ensure_open()
         try:
-            wid = _identifier(work_id)
             author_id = _identifier(expected_author_id)
+        except InvalidPayload:
+            raise DestinationRejected() from None
+        return self._get_artwork_metadata(work_id, author_id)
+
+    def get_artwork_metadata_by_id(self, work_id: str) -> dict:
+        """Resolve the author from a verified read of this work's detail."""
+        self._ensure_open()
+        return self._get_artwork_metadata(work_id, None)
+
+    def _get_artwork_metadata(self, work_id: str, author_id: str | None) -> dict:
+        try:
+            wid = _identifier(work_id)
         except InvalidPayload:
             raise DestinationRejected() from None
         with self._verified_read():
@@ -1940,7 +1951,8 @@ class LivePixivReadClient:
         try:
             if _identifier(body.get("id")) != wid:
                 raise InvalidPayload()
-            if _identifier(body.get("userId")) != author_id:
+            actual_author = _identifier(body.get("userId"))
+            if author_id is not None and actual_author != author_id:
                 raise InvalidPayload()
         except InvalidPayload:
             raise InvalidPayload() from None
