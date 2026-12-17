@@ -1,5 +1,6 @@
 """Synthetic wire/route acceptance; no credentials, cookies or external I/O."""
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 import hashlib
 import hmac
@@ -162,22 +163,23 @@ async def test_header_toggle_and_library_search_entry_are_local_until_fetch(tmp_
     import asyncio
     from nicegui import Client,ui,core
     from types import SimpleNamespace
-    from pixivvault_nicegui.ui.shell import DemoShell
+    from pixivvault_nicegui.ui.shell import AVAILABLE_TABS, NAVIGATION, DemoShell
     from test_external_vault_ui import setup
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
     services,v,t,_=setup(tmp_path)
     v.lock();monkeypatch.setattr(v,'start_keeper',lambda **kw:None)
+    monkeypatch.setattr(v, '_write_auto', lambda enabled: None)
     client=Client(ui.page('/_borrow_navigation'));shell=None
     try:
         with client:shell=DemoShell(services)
         assert shell.borrow_switch is not None and not shell.borrow_switch.value
         await shell.borrow_changed(SimpleNamespace(value=True))
-        assert shell.active_tab=='external' and not v.status()['open']
-        shell.external_view.password.set_value('fixture-password')
-        await shell.external_view.action('unlock');shell.sync_borrow()
+        assert 'external' not in dict(NAVIGATION) and 'external' not in AVAILABLE_TABS
+        assert not v.status()['open']
+        v.unlock('fixture-password');shell.sync_borrow()
         assert shell.borrow_switch.value and t.calls==[]
         shell.open_premium_search('sample')
-        assert shell.active_tab=='personal' and shell.personal_view.tags.value=='sample' and t.calls==[]
+        assert shell.active_tab=='personal' and shell.personal_view.selected_tags()==('sample',) and t.calls==[]
         await shell.borrow_changed(SimpleNamespace(value=False))
         assert not v.status()['open'] and not shell.borrow_switch.value
     finally:
@@ -224,6 +226,18 @@ class Premium:
         if self.error:raise VaultError(self.error)
         return {'illusts':[row()], 'next_url':None}
 
+
+class ConfiguredPremium(Premium):
+    def __init__(self, error=None, **state):
+        super().__init__(error)
+        self.enabled = True
+        self.state = {**super().status(), **state}
+        self.premium_authorization = SimpleNamespace(status=lambda: {"enabled": self.enabled})
+
+    def status(self):
+        return self.state
+
+
 def test_date_ranking_uses_premium_and_keeps_own_session_separate():
     own=OwnReader();premium=Premium()
     page=RankingSource(own,premium).fetch(RankingQuery(date='20200102'))
@@ -237,7 +251,17 @@ def test_tag_ranking_retains_next_page():
 
 @pytest.mark.parametrize('error',['rate-limited','backoff','payout-failed'])
 def test_borrow_unavailable_falls_back_to_own_with_honest_order(error):
-    own=OwnReader();page=RankingSource(own,Premium(error)).fetch(RankingQuery(tag='sample'))
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
+
+    own = OwnReader()
+    source = RankingSource(own, Premium(error))
+    query = RankingQuery(tag='sample')
+    with pytest.raises(BorrowedReadUnavailable, match=error) as unavailable:
+        source.fetch(query)
+    assert unavailable.value.may_use_own and not own.calls
+
+    page = source.fetch(query, own_once=True)
+    assert page.route == 'own-once'
     assert own.calls and '新着' in page.order_label and '人気順' in page.order_label
 
 @pytest.mark.parametrize('error',['pixiv-network-stopped','pixiv-outcome-uncertain','socket-shutdown-unverified'])
