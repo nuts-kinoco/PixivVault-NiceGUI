@@ -105,7 +105,6 @@ class RouteFailure:
     kind: str
     visibility: str
     error_type: str
-    process_rate_stopped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,11 +225,12 @@ def fetch_all_bookmarks(
                     CookieSourceRejected, ClientClosed, JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
                 raise
             except Exception as exc:
+                if stop_code(exc) == 'process_rate_stopped':
+                    raise
                 request_checkpoint()
                 # Error classes, never exception strings: messages can contain
                 # account identifiers, response bodies, or cookies.
-                failures.append(RouteFailure(kind, visibility, type(exc).__name__,
-                                             process_rate_stopped=stop_code(exc) == 'process_rate_stopped'))
+                failures.append(RouteFailure(kind, visibility, type(exc).__name__))
     if failures:
         return BookmarkFetch(False, (), tuple(failures))
     unique: dict[str, RemoteBookmark] = {}

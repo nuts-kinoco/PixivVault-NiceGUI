@@ -2564,7 +2564,7 @@ class LearningView:
 
     def _kick_candidate_refill(self):
         self._refill_wake.set()
-        if (self.discovery is None or not self._refill.armed or not self.active or self.state.closed
+        if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active or self.state.closed
                 or self.services.closing or self._storage_busy or not self._storage_ready):return
         self._render_refill_status()
         if self._remaining_candidates()>0 and not self._topup_has_room():return
@@ -2760,6 +2760,10 @@ class LearningView:
                 # The fetch owns this busy flag until it returns. A tab change
                 # invalidates its result, but the current controls still need to recover.
                 self._update_buttons()
+                if epoch != self._refill_epoch:
+                    self._start_initial_load()
+                    self._kick_candidate_refill()
+                    self._render_refill_status()
         if self._refill_current(epoch):
             self.reload_storage(notice=self._stop_notice or notice)
 

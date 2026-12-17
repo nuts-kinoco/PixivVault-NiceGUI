@@ -56,7 +56,8 @@ class HeaderHistoryHost:
 class ViewHistoryView:
     def __init__(self, parent, storage):
         self.parent, self.storage = parent, storage
-        self.closed = self.busy = self.opened = False
+        self.closed = self.opened = self._clearing = False
+        self._read_lock = asyncio.Lock()
         self.error = ''
         self._read_failed = False
         self.rows = []
@@ -217,7 +218,7 @@ class ViewHistoryView:
     def sync(self):
         self.delete_summary.set_text('最新の履歴を読めません。' if self._read_failed else
                                      f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
-        readable = not self.busy and not self._read_failed
+        readable = not self._clearing and not self._read_failed
         self.confirm.set_enabled(readable)
         self.clear_button.set_enabled(readable and bool(self.rows) and self.confirm.value == str(len(self.rows)))
         self.export_button.set_enabled(readable)
@@ -239,13 +240,16 @@ class ViewHistoryView:
 
     async def poll(self):
         updated = getattr(self.storage, 'view_history_revision', None) != self._revision
-        if (self.opened or updated) and self.parent.active and not self.closed and not self.busy:
+        if (self.opened or updated) and self.parent.active:
             await self.refresh()
 
     async def refresh(self):
-        if self.closed or self.busy or self.storage is None:return
-        self.busy = True
-        self.sync()
+        if self.closed or self._clearing or self.storage is None or self._read_lock.locked():
+            return
+        async with self._read_lock:
+            await self._read_history()
+
+    async def _read_history(self):
         epoch = self.generation
         revision = getattr(self.storage, 'view_history_revision', None)
         try:
@@ -270,7 +274,6 @@ class ViewHistoryView:
                 self.empty.set_visibility(False)
                 self._show_notice('最新の履歴を読めません。保存先を確認して再度開いてください。', error=True)
         finally:
-            self.busy = False
             if not self.closed:self.sync()
 
     def _thumbnail_sources(self, visible):
@@ -361,7 +364,7 @@ class ViewHistoryView:
         self.render()
 
     def export(self):
-        if self.closed or self.busy or self._read_failed:return
+        if self.closed or self._clearing or self._read_failed:return
         output = StringIO(newline='')
         writer = csv.writer(output)
         fields = ('work_id','title','open_count','first_opened_at','last_opened_at')
@@ -370,20 +373,29 @@ class ViewHistoryView:
         ui.download.content(output.getvalue().encode('utf-8-sig'),'discovery_view_history_export.csv')
 
     async def clear(self):
-        if (self.closed or self.busy or self._read_failed or not self.rows
+        if (self.closed or self._clearing or self._read_failed or not self.rows
                 or self.confirm.value != str(len(self.rows))):return
-        self.busy = True
+        rows, epoch = self.rows, self.generation
+        self._clearing = True
         self.sync()
-        failed = False
         try:
-            await self.storage.clear_view_history(self.rows)
-        except Exception:
-            failed = True
+            # A click during polling can proceed only if the read confirms the
+            # same snapshot. The storage layer checks it again before deleting.
+            async with self._read_lock:
+                if self.closed or epoch != self.generation or self._read_failed or self.rows is not rows:
+                    return
+                self.confirm.set_value('')
+                try:
+                    await self.storage.clear_view_history(rows)
+                except Exception:
+                    self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。'
+                else:
+                    self.error = ''
+                if not self.closed:
+                    await self._read_history()
         finally:
-            self.busy = False
-            self.confirm.set_value('')
-        self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。' if failed else ''
-        await self.refresh()
+            self._clearing = False
+            if not self.closed:self.sync()
 
     async def record_open(self, wid, *, is_current=None):
         work_generation = self.parent.state.generation
