@@ -1216,7 +1216,7 @@ class LibraryView(ViewerController):
             except Exception:
                 if local is not None:
                     local.close()
-                self.load_error = self._rendered_source is None
+                self.load_error = self.load_error or self._rendered_source is None
                 self.refresh_error = not self.load_error
                 self._sync_panels()
                 return

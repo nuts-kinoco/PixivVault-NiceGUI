@@ -324,6 +324,26 @@ async def test_library_provider_failure_keeps_previous_cards_state_and_viewer(li
         assert not view.error_row.visible and view.state is not old[0]
 
 
+@pytest.mark.asyncio
+async def test_library_provider_failure_does_not_clear_an_existing_load_error(library, monkeypatch):
+    view, services, client = library
+
+    def fail():
+        raise OSError('fixture read failed')
+
+    with client:
+        with monkeypatch.context() as patch:
+            patch.setattr(services, 'library_snapshot', fail)
+            view.reload()
+        assert view.load_error and not view.author_cards
+        with monkeypatch.context() as patch:
+            patch.setattr(services, 'acquire_library_images', fail)
+            view.reload()
+        assert view.load_error and view.error_row.visible and not view.authors_panel.visible
+        view.reload()
+        assert not view.load_error and view.authors_panel.visible and view.author_cards
+
+
 @pytest.mark.parametrize('profile', ['relative-fixture-profile', None])
 def test_invalid_implicit_exe_profile_uses_fixed_native_message(monkeypatch, profile):
     messages = []
