@@ -9,11 +9,13 @@ from .management_dialog import managed_dialog
 from .action_controls import dialog_actions, dialog_card, outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, VAULT_INTEGRITY_ERRORS
 from ..premium_uid_file import DEFAULT_UID_PATH, read_uid_file, uid_text_errors, apply_uid_file
-from ..premium_read import BORROW_STATE_ERROR, borrow_wait_message
+from ..premium_read import BORROW_STATE_ERROR, borrow_wait_message, unavailable_message
 
 SETUP_REQUIREMENTS = '初期設定には、Shaft 署名キーと UID 一覧の両方が必要です。'
 
 def vault_unlock_error_message(code):
+    if code in ('premium-verifier-unconfigured','vault-key-unconfigured','oauth-profile-unconfigured'):
+        return unavailable_message(code)
     if code == 'premium-vault-password-rejected':
         return '以前のパスワードが違います。'
     if code == 'premium-legacy-unlock-required':
@@ -242,6 +244,9 @@ class PremiumGateDialog:
                 return
             vault = getattr(self.gate, 'vault', None)
             vault_state = vault.status() if vault is not None else {}
+            if state.get('error') in ('premium-verifier-unconfigured','vault-key-unconfigured'):
+                self.notice.set_text(vault_unlock_error_message(state['error']))
+                return
             setup = not vault_state.get('initialized', True) and not vault_state.get('inspection_error')
             self._show_legacy(False);self._reset_password();self._reset_secret(setup=setup);self._set_dialog_error('')
             self.setup_note.set_visibility(setup)

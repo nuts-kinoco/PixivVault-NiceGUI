@@ -177,7 +177,7 @@ class ApplicationServices:
                  following_sync_root=None, pixiv_actions_mode='readonly',
                  managed_network_stop_scope=None, shared_network_stop_scope=None, legacy_copy_root=None,
                  scheduler_wait_for_auth=False, startup_stop_deadline=None,
-                 _previous_services=None, _auth_retry_policy=None) -> None:
+                 profile_root=None, _previous_services=None, _auth_retry_policy=None) -> None:
         failed_queue_source_db = failed_queue_readonly_db
         if (type(pixiv_actions_mode) is not str or
                 pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -963,16 +963,18 @@ class ApplicationServices:
             if external_vault_root is not None:
                 from .external_vault import ExternalVaultService
                 from .external_vault_transport import default_transport
+                from .local_constants import LocalConstants
                 from .personal_ranking import LEGACY_RANKING_KEYS, legacy_ranking_preferences
+                local_constants = LocalConstants(profile_root)
                 ranking_settings = self._legacy_preference_values(LEGACY_RANKING_KEYS)
                 self.external_vault = ExternalVaultService(external_vault_root,
-                    transport=external_vault_transport if external_vault_transport is not None else default_transport(),
-                    crypto=external_vault_crypto,
+                    transport=external_vault_transport if external_vault_transport is not None else default_transport(local_constants),
+                    crypto=external_vault_crypto, local_constants=local_constants,
                     ranking_defaults=legacy_ranking_preferences(ranking_settings))
                 bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
                 if callable(bind_stop):bind_stop(shared_network_stop_scope)
                 from .premium_gate import PremiumAuthorization
-                self.premium_authorization=PremiumAuthorization(self.external_vault)
+                self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
                 self.external_vault.premium_authorization=self.premium_authorization
                 bind_permission=getattr(self.external_vault.transport,'bind_premium_authorization',None)
                 if callable(bind_permission):bind_permission(self.premium_authorization.require_enabled)
@@ -5382,7 +5384,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                  following_sync_root=None, pixiv_actions_mode=None,
                  managed_network_stop_scope=None, shared_network_stop_scope=None,
                  legacy_copy_root=None, scheduler_wait_for_auth=False,
-                 startup_stop_deadline=None, _previous_services=None,
+                 startup_stop_deadline=None, profile_root=None, _previous_services=None,
                  _auth_retry_policy=None) -> ApplicationServices:
     """Return resources scoped to the ASGI app; no-argument access is legacy."""
     global _services
@@ -5409,7 +5411,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     managed_network_stop_scope=managed_network_stop_scope,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
-                    startup_stop_deadline=startup_stop_deadline,
+                    startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
                     _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
             services = _services
         else:
@@ -5435,7 +5437,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     managed_network_stop_scope=managed_network_stop_scope,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
-                    startup_stop_deadline=startup_stop_deadline,
+                    startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
                     _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
                 setattr(app.state, _APP_KEY, services)
         if services.closing:

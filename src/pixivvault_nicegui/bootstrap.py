@@ -755,6 +755,7 @@ def register_pages(learning_sandbox: Path | None = None,
             managed_network_stop_scope=managed_network_stop_scope,
             shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
             startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
+            profile_root=getattr(getattr(native_profile, 'store', None), 'root', None),
             _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
             scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
