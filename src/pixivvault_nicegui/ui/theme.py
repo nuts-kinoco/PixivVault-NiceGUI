@@ -698,6 +698,28 @@ CSS += """
 .pv-compact-upload .q-uploader__header { background:var(--pv-accent-tint); color:var(--pv-text); }
 .pv-compact-upload .q-uploader__list { min-height:0; padding:0; }
 .pv-compact-upload .q-uploader__subtitle { display:none; }
+[data-testid=premium-activation-dialog] .pv-management-input .q-field__control { border-radius:var(--pv-radius-control); }
+[data-testid=premium-activation-dialog] .pv-management-input:has(input:focus-visible) .q-field__control {
+  outline:var(--pv-focus-ring-outline); outline-offset:0; box-shadow:none;
+}
+[data-testid=premium-activation-dialog] .pv-management-input:has(input:focus-visible) .q-field__control::after { border-color:transparent; }
+[data-testid=premium-activation-dialog] .pv-alert-banner {
+  width:100%; font-size:12px; line-height:1.4; padding:4px 8px;
+  border:0; border-left:2px solid var(--pv-error-text); border-radius:4px;
+}
+[data-testid=premium-activation-dialog] .pv-premium-setup { border-top:1px solid var(--pv-border); padding-top:12px; }
+[data-testid=premium-activation-dialog] .pv-compact-upload.q-uploader {
+  background:transparent; border:1px solid var(--pv-border); box-shadow:none;
+}
+[data-testid=premium-activation-dialog] .pv-compact-upload .q-uploader__header {
+  background:transparent; color:var(--pv-text); min-height:40px; padding:0 12px;
+}
+[data-testid=premium-activation-dialog] .pv-compact-upload .q-uploader__header-content { padding:0; }
+[data-testid=premium-activation-dialog] .pv-compact-upload .q-uploader__title { font-size:14px; font-weight:400; color:var(--pv-muted); }
+[data-testid=premium-activation-dialog] .pv-compact-upload:has(:focus-visible) { outline:var(--pv-focus-ring-outline); outline-offset:2px; }
+[data-testid=premium-activation-dialog] .pv-dialog-card { padding:20px 24px; gap:14px; }
+[data-testid=premium-activation-dialog] .pv-dialog-actions { margin-top:4px; padding-top:12px; border-top:1px solid var(--pv-border); gap:8px; }
+
 .q-card.pv-preferences-card { max-height:min(664px, calc(100dvh - 48px)); padding:0; gap:0; }
 .pv-preferences-top { position:sticky; top:0; z-index:2; background:var(--pv-surface);
   padding:12px 16px; border-bottom:1px solid var(--pv-border); }
