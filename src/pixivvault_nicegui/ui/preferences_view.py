@@ -370,7 +370,7 @@ class PreferencesView:
                     'data-testid=preferences-status role=status')
                 with dialog_actions():
                     self.reload_button = secondary_button(
-                        '変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')
+                        '変更を破棄して再読込', self.open, icon='refresh', outline=True, testid='preferences-reload')
                     self.reload_button.set_visibility(False)
                     close = self.finish_from_ui if self.native_profile is not None else self.close_dialog
                     secondary_button('閉じる', close, outline=True, testid='preferences-close-top')
@@ -433,7 +433,7 @@ class PreferencesView:
                 self.backup_destination_input.on_value_change(_update_backup_dest)
                 self.backup_pick_button = secondary_button(
                     '保存先フォルダを選ぶ', self.choose_backup_folder, icon='folder_open',
-                    testid='preferences-backup-pick-folder')
+                    outline=True, testid='preferences-backup-pick-folder')
                 self.backup_pick_button.set_visibility(self.pick_backup_folder is not None)
             with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                 self.backup_button = primary_button(
@@ -441,7 +441,7 @@ class PreferencesView:
                     testid='preferences-backup-create')
                 self.backup_retry_folder_button = secondary_button(
                     '保存先を選び直す', self.reselect_backup_folder, icon='folder_open',
-                    testid='preferences-backup-reselect-folder')
+                    outline=True, testid='preferences-backup-reselect-folder')
             if self.create_backup is None:
                 ui.label('この起動では、バックアップできる設定や記録がありません。').classes('pv-field-hint')
             with ui.column().classes('w-full gap-0 pv-hide-empty'):
@@ -481,7 +481,7 @@ class PreferencesView:
                 if export_section is not None:
                     export_section.props['data-testid'] = 'preferences-export-details'
                 self.export_metadata_button = secondary_button(
-                    'DBを書き出す', self.run_metadata_export, icon='archive', testid='preferences-export-metadata')
+                    'DBを書き出す', self.run_metadata_export, icon='archive', outline=True, testid='preferences-export-metadata')
                 self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
                 ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
                 self.export_images = ui.expansion('画像付きエクスポート').props(
@@ -490,7 +490,7 @@ class PreferencesView:
                     ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
                     ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
                     self.export_button = secondary_button(
-                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', testid='preferences-export-db')
+                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', outline=True, testid='preferences-export-db')
                     self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
                     if self.export_legacy is None:
                         ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
@@ -514,7 +514,7 @@ class PreferencesView:
                         labels={'framing':'形式不正','invalid_cookie':'Cookie形式不正','invalid_command':'コマンド不正','status_unavailable':'状態取得不可','queue_unavailable':'キュー利用不可','cookie_unavailable':'Cookie受付未確認','cookie_received':'Cookie受付','accepted':'正常応答','unknown':'理由不明'}
                         ui.label('内訳: ' + (' / '.join(f'{status} {labels.get(reason, "理由不明")} {count}' for (status,reason),count in sorted(reasons.items())) or '応答なし')).props('data-testid=extension-reasons')
             if protocol_available:
-                secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, testid='preferences-uri')
+                secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, outline=True, testid='preferences-uri')
 
         self._build_preference_group('キャッシュ', groups.pop('キャッシュ', ()))
         for title, specs in groups.items():
@@ -525,7 +525,7 @@ class PreferencesView:
             if details:
                 self._build_preference_group('通信の詳細設定（通常は変更不要）', details, network=True)
         with settings_group('画像キャッシュ'):
-            secondary_button('画像キャッシュを削除', lambda:self._clear_cache(epoch), icon='delete_outline', testid='preferences-clear-cache').set_enabled(self.clear_cache is not None)
+            secondary_button('画像キャッシュを削除', lambda:self._clear_cache(epoch), icon='delete_outline', outline=True, testid='preferences-clear-cache').set_enabled(self.clear_cache is not None)
             ui.label('アプリ全体で表示した作品・作者のサムネイル画像キャッシュを削除します。保存した作品は削除しません。').classes('pv-field-hint')
         if self.tagger is not None:
             with settings_group('ローカルタグ補完モデル（任意）', collapsible=True, default_open=False) as self.tagger_group:
@@ -599,7 +599,7 @@ class PreferencesView:
                                 if self.pick_external_viewer is not None:
                                     self.external_viewer_pick_button = secondary_button(
                                         '実行ファイルを選択', self.choose_external_viewer,
-                                        icon='folder_open', testid='preference-external_viewer_path-pick')
+                                        icon='folder_open', outline=True, testid='preference-external_viewer_path-pick')
                                     self.external_viewer_pick_button.set_enabled(spec.key in self.enabled_keys)
                                 self.external_viewer_clear_button = secondary_button(
                                     '自動探索に戻す', self.clear_external_viewer,
@@ -612,7 +612,7 @@ class PreferencesView:
                                 f'data-testid=preference-description-{spec.key}')
                         if spec.key == 'embed_auto_on_download' and self.similarity_status is not None:
                             self.similarity_status_label=ui.label('').props('role=status data-testid=preferences-similarity-status')
-                            self.similarity_resume_button=secondary_button('いま推論する', self._resume_similarity, testid='preferences-similarity-resume')
+                            self.similarity_resume_button=secondary_button('いま推論する', self._resume_similarity, outline=True, testid='preferences-similarity-resume')
                             self._refresh_similarity_status()
                             self._similarity_timer=ui.timer(1.0, self._refresh_similarity_status)
                         if spec.key == 'visual_preference_thumb_prefetch':
@@ -647,9 +647,9 @@ class PreferencesView:
             self.visual_start = primary_button('いま解析する', self._start_visual,
                                                testid='preferences-visual-start')
             self.visual_pause = secondary_button('解析を停止', self._pause_visual,
-                                                 testid='preferences-visual-pause')
+                                                 outline=True, testid='preferences-visual-pause')
             self.visual_clear = secondary_button('画像の解析データだけを削除…', self._confirm_visual_clear,
-                                                 testid='preferences-visual-clear').props('aria-haspopup=dialog')
+                                                 outline=True, testid='preferences-visual-clear').props('aria-haspopup=dialog')
         for button in (self.visual_start, self.visual_pause, self.visual_clear):
             button.set_enabled(False)
 

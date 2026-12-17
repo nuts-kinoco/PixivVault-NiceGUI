@@ -182,3 +182,47 @@ def test_m9_three_dialogs_unify_close_button_position_and_outline_style():
             pview.close()
     finally:
         client.delete()
+
+
+def test_m10_preferences_action_buttons_consistently_use_outline(tmp_path):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.native_profile import NativeProfileStore
+    from pixivvault_nicegui.preferences import SPECS
+    from pixivvault_nicegui.ui.native_profile_view import NativeProfileView
+    from pixivvault_nicegui.ui.preferences_view import PreferencesView
+
+    pstore = NativeProfileStore(tmp_path / 'profile')
+    store = SimpleNamespace(snapshot=lambda: SimpleNamespace(values={s.key: s.default for s in SPECS}, revision=1))
+    client = Client(ui.page('/_med11_m10'))
+    try:
+        with client:
+            npview = NativeProfileView(pstore, pick_file=lambda: None, pick_folder=lambda: None)
+            view = PreferencesView(
+                store,
+                enabled_keys={'external_viewer_path'},
+                native_profile=npview,
+                pick_external_viewer=lambda: None,
+                clear_cache=lambda: 0,
+            )
+            view.open()
+            by_testid = {
+                e.props['data-testid']: e
+                for e in view.dialog.descendants()
+                if isinstance(getattr(e, 'props', None), dict) and 'data-testid' in e.props
+            }
+            for tid in (
+                'native-profile-pick-cookie',
+                'native-profile-clear-cookie',
+                'native-profile-pick-folder',
+                'native-profile-clear-folder',
+                'preference-external_viewer_path-pick',
+                'preference-external_viewer_path-clear',
+                'preferences-clear-cache',
+            ):
+                assert tid in by_testid, tid
+                assert by_testid[tid].props.get('outline'), tid
+            view.close()
+    finally:
+        client.delete()
+        pstore.close()

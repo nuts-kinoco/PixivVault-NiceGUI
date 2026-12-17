@@ -503,7 +503,7 @@ class DemoShell:
                     await self._open_automation_from_settings(key)
 
                 button = ui.button(f'{label}の詳細を開く…', color=None, on_click=open_details)
-                button.classes('pv-hit28').props(f'flat no-caps data-testid=preferences-automation-{key}')
+                button.classes('pv-btn-secondary pv-hit28').props(f'outline dense no-caps data-testid=preferences-automation-{key}')
                 available = self._tab_available(key)
                 button.set_enabled(available)
                 if not available:

@@ -186,10 +186,10 @@ class NativeProfileView:
                     self._sync_values()
                     with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                         self.cookie_button = secondary_button('Cookieファイルを選択', choose_cookie, icon='upload_file',
-                            testid='native-profile-pick-cookie')
+                            outline=True, testid='native-profile-pick-cookie')
                         self.cookie_button.set_enabled(self.pick_file is not None and self.snapshot is not None)
                         secondary_button('選択解除', lambda:self.clear_cookie() if self._epoch == epoch else None,
-                            testid='native-profile-clear-cookie').set_enabled(self.snapshot is not None)
+                            outline=True, testid='native-profile-clear-cookie').set_enabled(self.snapshot is not None)
                 if after_cookie is not None:
                     after_cookie()
                 with ui.column().classes('pv-settings-field'):
@@ -213,23 +213,23 @@ class NativeProfileView:
                         self._sync_values()
                         with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                             self.folder_button = secondary_button('保存先を選択', choose_folder, icon='folder_open',
-                                testid='native-profile-pick-folder')
+                                outline=True, testid='native-profile-pick-folder')
                             self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
                             async def clear_folder():
                                 if self._epoch == epoch:
                                     await self.clear_folder()
                             secondary_button('選択解除', clear_folder,
-                                testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                                outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
                 if after_folder is not None:
                     after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(
                     'w-full pv-settings-expansion').props('dense header-class=pv-focus-ring data-testid=native-gpu-section'):
                 self.model_value = ui.label().classes('pv-field-hint').props('data-testid=native-gpu-model')
                 with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                    self.model_button = secondary_button('EgaraNetモデルを選択', choose_model, testid='native-gpu-pick-model')
+                    self.model_button = secondary_button('EgaraNetモデルを選択', choose_model, outline=True, testid='native-gpu-pick-model')
                     self.model_button.set_enabled(self.pick_model is not None and self.snapshot is not None)
                     secondary_button('解析モデルの選択解除',
-                        lambda:self.clear_model() if self._epoch == epoch else None, testid='native-gpu-clear-model')
+                        lambda:self.clear_model() if self._epoch == epoch else None, outline=True, testid='native-gpu-clear-model')
                 self.provider_select = outlined_select({'auto':'自動（GPU優先・利用不可ならCPU）', 'cuda':'GPU（CUDA必須）', 'cpu':'CPU'},
                     label='解析の実行先', value=self.snapshot.similarity_provider if self.snapshot else 'auto').classes('w-full').props('data-testid=native-gpu-provider')
                 ui.label('絵柄・構図の推論に使う egara_bb.onnx と実行先を選びます。').classes('pv-field-hint')
@@ -254,7 +254,7 @@ class NativeProfileView:
                         actions.set_visibility(False)
                     if (self.import_cookie is None or self.recovery_available is not None) and (self.verify_auth is not None or self.reserve_auth_button):
                         self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
-                            testid='native-profile-auth-check')
+                            outline=True, testid='native-profile-auth-check')
                         self.auth_button.set_visibility(self.verify_auth is not None and self.recovery_available is None)
                     if not embedded:
                         reload_profile = self.open if standalone else self.reload_inline

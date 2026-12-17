@@ -105,7 +105,8 @@ async def test_settings_common_actions_have_pale_icon_buttons(tmp_path):
             for key, icon in [('preferences-clear-cache', 'delete_outline'),
                               ('preferences-export-metadata', 'archive'),
                               ('preferences-export-db', 'archive')]:
-                assert controls[key].props.get('flat') is True
+                assert controls[key].props.get('outline') is True
+                assert 'pv-btn-secondary' in controls[key].classes
                 assert controls[key].props.get('icon') == icon
             primary = controls['preferences-export-metadata']
             assert primary.text == 'DBを書き出す'
