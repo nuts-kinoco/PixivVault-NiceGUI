@@ -73,7 +73,8 @@ def _acquire_file_lock(path, *, wait_for_cdn=False):
             return _FileLock(path, wait_for_cdn=wait_for_cdn)
         except _FileLockBusy as error:
             record_gate_refusal()
-            raise _carry_gate_cleanup(error, ManagedNetworkGateBusy('startup STOP lock is busy')) from None
+            raise _carry_gate_cleanup(error, ManagedNetworkGateBusy(
+                'startup STOP lock is busy', lock_contended=True)) from None
         except (OSError, MigrationRejected) as error:
             record_gate_refusal()
             raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError('startup STOP lock unavailable')) from None

@@ -1937,6 +1937,11 @@ class ApplicationServices:
 
         return await asyncio.to_thread(open_target)
 
+    def _save_read_checkpoint(self):
+        if self.closing:
+            from .pixiv_read_client import ClientClosed
+            raise ClientClosed()
+
     async def save_viewer_page(self, work_id, page_no, page_count, author_id=None, *, is_current=None,
                                source_identity=None):
         """Explicit current-page save; never enqueue a complete-work job.
@@ -1967,11 +1972,12 @@ class ApplicationServices:
                     return None
                 def record():
                     return reader.get_artwork_download_record(work_id)
-                saved=(owner.save_pinned_page(source_identity)
-                       if source_identity is not None else
-                       owner.save_viewer_page(
-                           work_id, page_no, page_count, author_id, record))
-                return self._export_viewer_saved(saved)
+                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                    saved=(owner.save_pinned_page(source_identity)
+                           if source_identity is not None else
+                           owner.save_viewer_page(
+                               work_id, page_no, page_count, author_id, record))
+                    return self._export_viewer_saved(saved)
         accepted = asyncio.create_task(asyncio.to_thread(save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
@@ -2009,7 +2015,8 @@ class ApplicationServices:
                 if (self.live_client is not reader or self.managed_downloads is not owner
                         or (is_current is not None and not is_current())):
                     return None
-                return self._export_viewer_saved(save_gif(owner,display))
+                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                    return self._export_viewer_saved(save_gif(owner,display))
         accepted=asyncio.create_task(asyncio.to_thread(save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
@@ -2183,7 +2190,8 @@ class ApplicationServices:
         if existing is not None:return existing
         if not current():return None
         if self.ugoira is not None:
-            info = await asyncio.to_thread(self.live_client.get_discovery_work,wid)
+            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                info = await asyncio.to_thread(reader.get_discovery_work,wid)
             if not current():return None
             if str(info.get('id')) != wid:raise ValueError('work identity changed')
             kind=info.get('illust_type')
@@ -2191,7 +2199,8 @@ class ApplicationServices:
             if kind == 2:
                 output=self.preferences.get_setting('ugoira_save_format','gif') if self.preferences else 'gif'
                 output='frames' if output=='folder' else output
-                selection=await asyncio.to_thread(self.ugoira.preview,wid,_identifier(info.get('user_id')),output)
+                with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                    selection=await asyncio.to_thread(self.ugoira.preview,wid,_identifier(info.get('user_id')),output)
                 if not current():return None
                 accepted=asyncio.create_task(asyncio.to_thread(enqueue,self.enqueue_ugoira_selection,selection,operation))
                 try:return await asyncio.shield(accepted)
@@ -2200,7 +2209,8 @@ class ApplicationServices:
                     raise
         owner = uuid4().hex
         try:
-            record = await self.lookup_managed_work_id(wid, owner=owner, publish=False)
+            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                record = await self.lookup_managed_work_id(wid, owner=owner, publish=False)
             if not current():return None
             # Pin the explicit selection for this operation, as for an author
             # batch. A shared bookmark DTO for the same ID may have different
@@ -2274,7 +2284,8 @@ class ApplicationServices:
     def enqueue_author_media(self, candidate, operation_id, *, origin='follow', max_items=50):
         if self.closing or self.author_media is None:
             raise RuntimeError('all-media author download unavailable')
-        return self.author_media.enqueue(candidate, operation_id, origin=origin, max_items=max_items)
+        with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+            return self.author_media.enqueue(candidate, operation_id, origin=origin, max_items=max_items)
 
     def retire_settled_author_jobs(self, refs, *, settle_timeout=10.0):
         """Free the capped job/intent ledgers after a bulk author run (JobService caps at 10,000).
@@ -3564,15 +3575,16 @@ class ApplicationServices:
                 def resolve():
                     self.live_client.require_identity()
                     return self.live_client.resolve_novel_author(failure.work_id)
-                with request_scope(allow_retry=False):
+                with request_scope(checkpoint=self._save_read_checkpoint, allow_retry=False, wait_for_save_gate=True):
                     author_id = await asyncio.to_thread(resolve)
                 if not self._legacy_retry_author_matches(failure, author_id):
                     raise LegacyRetryRowUnavailable('legacy novel author unavailable')
             return self._legacy_novel_retry_intent(failure, author_id=author_id)
         from .pixiv_read_client import ArtworkUnavailable
         try:
-            record = await self.lookup_managed_work_id(
-                failure.work_id, owner=owner, publish=False, include_ugoira=True)
+            with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+                record = await self.lookup_managed_work_id(
+                    failure.work_id, owner=owner, publish=False, include_ugoira=True)
         except ArtworkUnavailable:
             raise LegacyRetryRowUnavailable('artwork cannot be saved') from None
         except ValueError as error:
@@ -3586,7 +3598,7 @@ class ApplicationServices:
                 raise LegacyRetryRowUnavailable('ugoira download unavailable')
             output = (self.preferences.snapshot().get_setting('ugoira_save_format', 'gif')
                       if self.preferences is not None else 'gif')
-            with request_scope(allow_retry=False):
+            with request_scope(checkpoint=self._save_read_checkpoint, allow_retry=False, wait_for_save_gate=True):
                 return await asyncio.to_thread(self.ugoira.preview, record.work_id, record.author_id,
                                                'frames' if output == 'folder' else output)
         return record
@@ -4862,7 +4874,8 @@ class ApplicationServices:
             raise RuntimeError('a batch run is already active')
         if self.live_client is None:
             raise AccountMismatch()
-        bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
+        with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
+            bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
         scope = bookmarks.scope
         if scope is None:
             raise AccountMismatch()

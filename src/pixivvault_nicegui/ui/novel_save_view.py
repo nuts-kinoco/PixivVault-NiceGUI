@@ -304,10 +304,13 @@ class NovelDownloadView:
                 self.submitted = True
                 self.notice.set_text("キューに追加しました。保存結果はキュー・失敗リスト・ライブラリで確認できます。")
             return True
-        except Exception:
+        except Exception as error:
             if self._valid(captured[0]) and captured[1] == self.selection_revision:
                 # Keep the same operation ID across an uncertain response.
-                self.notice.set_text("キューへの追加を確認できませんでした。キューの状態と、取得停止の表示や通信状態を確認してください。")
+                from ..job_failure import job_failure_text
+                self.notice.set_text(job_failure_text('network_gate_busy')
+                    if getattr(error, 'reason_code', None) == 'network_gate_busy' else
+                    "キューへの追加を確認できませんでした。キューの状態と、取得停止の表示や通信状態を確認してください。")
             return False
         finally:
             self.busy = False

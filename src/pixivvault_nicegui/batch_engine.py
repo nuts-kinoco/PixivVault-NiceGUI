@@ -24,7 +24,8 @@ from uuid import uuid4
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
-from .acquisition_stop import is_transient_gate_busy, stop_code
+from .acquisition_stop import is_gate_lock_contention, stop_code
+from .request_policy import SAVE_GATE_WAIT_SECONDS, request_scope
 
 BETWEEN_AUTHORS = (4.0, 6.0)          # original core.py:2269 random.uniform(4.0, 6.0)
 MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps queued
@@ -503,12 +504,21 @@ class BatchRunEngine:
     # -- the run -----------------------------------------------------------
     def _request_checkpoint(self):
         from .job_service import JobCancelled
+        try:
+            self._check_state()
+        except RunStopped:
+            raise JobCancelled('batch stopped') from None
+
+    def _request_wait_checkpoint(self):
+        from .job_service import JobCancelled, JobRequestPaused
         if self._stop or self.port.closing:
             raise JobCancelled('batch stopped')
+        if self._paused:
+            raise JobRequestPaused()
 
     def _execute(self, handle, authors, preflight=None, on_finish=None, bookmarks=None):
-        from .request_policy import request_scope
-        with request_scope(checkpoint=self._request_checkpoint):
+        with request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
+                           wait_for_save_gate=True):
             self._execute_run(handle, authors, preflight, on_finish, bookmarks)
 
     def _execute_run(self, handle, authors, preflight, on_finish, bookmarks):
@@ -523,7 +533,7 @@ class BatchRunEngine:
                 while True:
                     self._check_state()
                     try:
-                        self._gate()
+                        self._wait_for_gate()
                         try:
                             bookmarks = preflight()
                         except Exception as error:
@@ -546,17 +556,12 @@ class BatchRunEngine:
                             self._process_bookmarks(handle, index, total, author_id, bookmarks)
                         else:
                             if author_account is None:
-                                while True:
-                                    self._author_gate_wait()
-                                    try:
-                                        author_account = self.port.verified_author_account()
-                                        break
-                                    except Exception as error:
-                                        if is_transient_gate_busy(error):
-                                            self._sleep(self.poll_seconds)
-                                            continue
-                                        self._check_stop(error)
-                                        raise
+                                self._wait_for_gate()
+                                try:
+                                    author_account = self.port.verified_author_account()
+                                except Exception as error:
+                                    self._check_stop(error)
+                                    raise
                             self._process_author(handle, index, total, author_id, author_account)
                         break
                     except GateClosed as closed:
@@ -643,6 +648,9 @@ class BatchRunEngine:
     def _check_stop(self, error):
         # Ports can sanitize a remote error. Check the actual gate before
         # interpreting a generic error as a failed individual item.
+        from .job_service import JobCancelled
+        if isinstance(error, (JobCancelled, RunStopped)):
+            raise error
         _propagate_stop(error)
         self._gate()
 
@@ -650,20 +658,23 @@ class BatchRunEngine:
         try:
             self.port.require_allowed()
         except Exception as error:
-            if defer_busy and is_transient_gate_busy(error):
+            if defer_busy and is_gate_lock_contention(error):
                 return False
             _propagate_stop(error)
             raise
         return True
 
-    def _author_gate_wait(self):
-        # Busy alone is transient. Recheck the real gate without sending requests;
-        # a durable stop or cleanup failure still takes the normal pause path.
+    def _wait_for_gate(self):
+        # This local admission check can repeat without replaying author reads.
+        deadline = self._monotonic() + SAVE_GATE_WAIT_SECONDS
         while True:
             self._check_state()
             if self._gate(defer_busy=True):
                 return
-            self._sleep(self.poll_seconds)
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                raise GateClosed('network_gate_busy')
+            self._sleep(min(self.poll_seconds, remaining))
 
     def _target_for(self, author_id):
         # Original core.py:1185-1189: an author's own setting beats the run's toggle.
@@ -672,21 +683,15 @@ class BatchRunEngine:
 
     def _process_author(self, handle, index, total, author_id, expected_account):
         run_id = handle.run_id
-        self._author_gate_wait()
+        self._wait_for_gate()
         self.ledger.update_author(run_id, author_id, state='listing', account_id=handle.account_id)
         self._emit(handle, 'author_start', index=index, total=total, author_id=author_id)
         target = self._target_for(author_id)
-        while True:
-            self._author_gate_wait()
-            try:
-                listing = self.port.list_author(author_id, target, expected_account=expected_account)
-                break
-            except Exception as error:
-                if is_transient_gate_busy(error):
-                    self._sleep(self.poll_seconds)
-                    continue
-                self._check_stop(error)
-                raise
+        try:
+            listing = self.port.list_author(author_id, target, expected_account=expected_account)
+        except Exception as error:
+            self._check_stop(error)
+            raise
         self._check_state()
         if type(listing) is not OwnedListing or listing.author_id != author_id:
             raise AccountMismatch()
@@ -715,7 +720,7 @@ class BatchRunEngine:
         while True:
             with self._cond:
                 generation = self._pause_generation
-            self._author_gate_wait()
+            self._wait_for_gate()
             with self._cond:
                 if self._paused or generation != self._pause_generation:
                     continue
@@ -730,7 +735,7 @@ class BatchRunEngine:
     def _process_bookmarks(self, handle, index, total, row_id, bookmarks):
         """One visibility of the bookmark run: list, save what is new, done. Never stamps."""
         from .bookmark_run import ROW_VISIBILITY
-        self._gate()
+        self._wait_for_gate()
         run_id = handle.run_id
         scope = bookmarks.scope if bookmarks is not None else None
         if bookmarks is not None:
@@ -762,7 +767,7 @@ class BatchRunEngine:
         self._check_state()
         if scope is not None:
             self.port.verify_author_scope(scope)
-        self._gate()
+        self._wait_for_gate()
         self.ledger.complete_bookmark_row(run_id, row_id, counters, account_id=handle.account_id)
         for name in COUNTERS:
             self._totals[name] += counters[name]
@@ -840,7 +845,7 @@ class BatchRunEngine:
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
         pending = list(queue)
-        drain_since = pending_operation = None
+        drain_since = pending_operation = gate_busy_since = None
         try:
             while pending or inflight:
                 jobs_held = self._check_state(inflight=inflight)
@@ -862,8 +867,14 @@ class BatchRunEngine:
                 while pending and not holding and len(inflight) < self.max_in_flight:
                     # An accepted author's worker may be inside a guarded GET.
                     # Recheck admission before dispatch, while still polling it.
-                    if not self._gate(defer_busy=self.kind == 'authors'):
+                    if not self._gate(defer_busy=True):
+                        now = self._monotonic()
+                        if gate_busy_since is None:
+                            gate_busy_since = now
+                        elif now - gate_busy_since >= SAVE_GATE_WAIT_SECONDS:
+                            raise GateClosed('network_gate_busy')
                         break
+                    gate_busy_since = None
                     if scope is not None:
                         self.port.verify_author_scope(scope)
                     candidate = pending[0]
@@ -877,8 +888,6 @@ class BatchRunEngine:
                     except (AccountMismatch, JobCancelled):
                         raise
                     except Exception as error:
-                        if self.kind == 'authors' and is_transient_gate_busy(error):
-                            break
                         self._check_stop(error)
                         code = capacity_code(error)
                         if code is not None:
