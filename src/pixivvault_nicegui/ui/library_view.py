@@ -17,6 +17,7 @@ from .action_controls import notify_action, retry_button, secondary_button
 from .management_dialog import focus_region
 
 from ..bookmark_state import BookmarkState
+from ..bookmark_remote_adapter import positive_id
 from ..desktop_integration import ExternalViewerError
 from ..library_filters import LibraryFilters
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
@@ -67,6 +68,24 @@ def format_capacity(value: int | None) -> str:
 
 
 class LibraryView(ViewerController):
+    def update_viewer(self, *, use_preload: bool = False) -> None:
+        super().update_viewer(use_preload=use_preload)
+        if self.subview == 'downloaded' and self._viewer_state.viewer_open:
+            self.viewer.author_button.set_enabled(True)
+
+    async def _open_author(self, event=None):
+        if self.subview != 'downloaded':
+            await super()._open_author(event)
+            return
+        art = self._viewer_state.selected_artwork
+        if art is None or not self._viewer_active or not self._viewer_state.viewer_open:
+            return
+        if not positive_id(art.author_id):
+            self._viewer_say('作者IDが不明なため操作できません。')
+            return
+        saved_first = not author_browse_available(self.services, self._viewer_reader(), art.author_id)
+        await self._open_author_art(art, saved_first=saved_first)
+
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
                  on_size_change=None, on_premium_search=None, navigation_view=None,
                  opening_bookmarks=False, on_open_preferences=None) -> None:
