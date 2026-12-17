@@ -7,6 +7,7 @@ from pixivvault_nicegui.external_vault_transport import VaultResponse
 from pixivvault_nicegui.ui.external_vault_view import ExternalVaultView
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('known_success', (False, True))
 def test_local_reopen_uses_saved_generation_without_resend_or_token_inference(tmp_path, monkeypatch, known_success):
     pytest.importorskip('cryptography')

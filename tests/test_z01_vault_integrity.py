@@ -11,6 +11,8 @@ from pixivvault_nicegui.premium_gate import PremiumAuthorization
 from test_external_vault import FixtureTransport
 from test_premium_authorization import Protection
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 def prepared(tmp_path, *, remember=False):
     password=os.urandom(24).hex()

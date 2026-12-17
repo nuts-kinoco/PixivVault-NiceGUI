@@ -81,6 +81,7 @@ def test_legacy_pending_requires_a_fresh_payout_without_oauth(tmp_path):
         vault.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_automatic_resolution_prefers_verified_result_and_keeps_records(tmp_path, monkeypatch):
     from test_vault_known_result_recovery import interrupted_result
     vault, wire, _ = interrupted_result(tmp_path, monkeypatch)

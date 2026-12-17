@@ -183,6 +183,7 @@ def test_failed_pending_commit_prevents_send_and_profile_retry(tmp_path, monkeyp
     finally:
         v.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('scenario', ('account429', 'unknown-send'))
 def test_real_aesgcm_restart_boundary(tmp_path, scenario):
     pytest.importorskip('cryptography')

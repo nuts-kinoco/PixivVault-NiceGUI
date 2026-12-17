@@ -10,6 +10,8 @@ from test_external_vault import Request,profile
 from test_premium_authorization import Protection,CHECK,TEST_PASSWORD
 from pixivvault_nicegui.premium_gate import PremiumAuthorization
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 def payout(uid):
     return VaultResponse(200,dict(uid=1,account=dict(access_token='generated-'+str(uid),
         user=dict(id=uid,is_premium=True)),expiresAt=9000000))

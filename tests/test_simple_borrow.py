@@ -43,6 +43,7 @@ async def test_on_prompt_resolves_pending_without_replaying(tmp_path, monkeypatc
         h.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_automatic_open_recovers_a_verified_result_without_communication(tmp_path, monkeypatch):
     from test_vault_known_result_recovery import interrupted_result
 

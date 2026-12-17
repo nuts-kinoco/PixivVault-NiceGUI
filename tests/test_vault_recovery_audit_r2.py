@@ -96,6 +96,7 @@ def test_m1_archive_must_retain_exact_base_head(tmp_path, monkeypatch, change):
     finally:v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('field,value', [('secret_key','generated-changed'), ('shaft_uids',[2,1])])
 def test_m1_configuration_binding(tmp_path, monkeypatch, field, value):
     v, wire, _ = interrupted_result(tmp_path, monkeypatch)
@@ -125,6 +126,7 @@ def test_m1_normal_result_preserves_persisted_failures_and_archive(tmp_path, mon
     finally:v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('fault', ['result-before','result-partial','result-after',
     'proof-before','proof-partial','proof-after','mkdir','directory-sync','parent-sync'])
 @pytest.mark.parametrize('rejected', [False, True])

@@ -7,6 +7,8 @@ from test_oauth_send_boundary import make_vault, payout, reopened
 from pixivvault_nicegui.external_vault import LegacyVaultCrypto, VaultError
 from pixivvault_nicegui.external_vault_transport import VaultResponse, OAUTH
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):

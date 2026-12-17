@@ -5,6 +5,7 @@ from pixivvault_nicegui.external_vault import VaultError, LegacyVaultCrypto
 from pixivvault_nicegui.external_vault_transport import VaultResponse, ACCOUNT, OAUTH, INVALID
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('real_crypto', (False, True))
 def test_invalid_grant_then_account429_preserves_wait_and_allows_restart(tmp_path, real_crypto):
     crypto = None
