@@ -10,6 +10,7 @@ from .manual_toolbar import manual_toolbar
 from .card_grid import CardGrid
 from .grid_layout import MAX_COLUMNS
 from ..bookmark_remote_adapter import positive_id, thumbnail_url
+from ..library_media_registry import PinnedLibraryImages
 from ..models import Artwork
 from ..viewer_metadata import pixiv_url, viewer_borrow_enabled
 
@@ -300,6 +301,8 @@ class ViewHistoryView:
         key = tuple((row['work_id'], row['thumbnail_url']) for row in remote)
         if key != self._thumb_rows:
             pin = acquire(remote) if remote else None
+            if isinstance(pin, PinnedLibraryImages):
+                pin.reuse_list_thumbnails(self._thumb_pin)
             if self._thumb_pin is not None:
                 self._thumb_pin.close()
             self._thumb_pin, self._thumb_rows = pin, key if pin is not None else ()
