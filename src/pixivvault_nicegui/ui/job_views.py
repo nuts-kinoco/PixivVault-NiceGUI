@@ -984,7 +984,9 @@ class QueueView:
                     ui.label('以前保存したファイルを保護するため、同一作品の更新を保留しています').classes('pv-subtitle')
                 for entry in offers:
                     with ui.row().classes('w-full justify-between items-center'):
-                        ui.label(entry.title+' · '+entry.job_id).classes('pv-subtitle')
+                        with ui.column().classes('gap-0'):
+                            ui.label(entry.title+' · '+entry.job_id).classes('pv-subtitle')
+                            ui.label('以前保存したファイルを保護するため、同一作品の更新を保留しています').classes('pv-subtitle')
                         button=secondary_button('再試行', outline=True, testid='retained-export-retry').props(f'data-job-id={entry.job_id}')
                         button.on('click',lambda event,jid=entry.job_id:self._retained_event(event,jid),
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
