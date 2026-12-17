@@ -55,6 +55,7 @@ body {
 .pv-automation-scroll { overflow:auto; min-height:0; flex:1 1 auto; }
 /* The hosted detail sizes to its content. The dialog owns the scroll area. */
 .pv-automation-scroll [data-testid=metadata-view], .pv-automation-scroll .pv-scheduler-view { flex:none; overflow:visible; }
+.pv-automation-scroll :is(.pv-scheduler-view, .pv-metadata-view) .pv-toolbar { padding:0; background:transparent; border-radius:0; gap:8px; }
 .pv-automation-dialog [role="tab"][aria-selected="true"] { background:var(--pv-tab-selected); color:var(--pv-primary); }
 .pv-automation-status [data-testid="automation-status"] {
   position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);

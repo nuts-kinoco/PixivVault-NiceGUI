@@ -54,7 +54,8 @@ class MetadataView:
         self._status_busy = False
         self.revision = None
         with ui.column().classes('pv-metadata-view w-full gap-2').props('data-testid=metadata-view') as self.root:
-            ui.label('メタデータ補完').classes('pv-library-heading pv-serif-heading')
+            if not hosted:
+                ui.label('メタデータ補完').classes('pv-library-heading pv-serif-heading')
             ui.label('作品ごとにブックマーク数などを取得して専用管理フォルダーに保存し、元DB・既存画像は変更しません。'
                      '自動実行は設定の「作品メタデータ」で切り替えられます（既定ON、ダウンロード中・取得停止中は待機し、停止要求時は通信完了待ち）。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar'):

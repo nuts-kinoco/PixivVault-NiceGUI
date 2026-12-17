@@ -88,6 +88,7 @@ class SchedulerView:
             if hosted:
                 self.automation_status = ui.label('').classes('pv-subtitle').props(
                     'data-testid=scheduler-automation-status')
+                self.automation_status.set_visibility(False)
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=scheduler-action-notice role=status')
             with ui.expansion('定期チェックの設定', icon='settings').props(
@@ -136,10 +137,15 @@ class SchedulerView:
         else:
             self._timer.deactivate()
 
-    def update_automation_controls(self, state, running):
-        self.automation_status.set_text(state)
+    def update_automation_controls(self, state, running, *, next_display=None):
+        show_live = bool(running)
+        self.automation_status.set_text(state if show_live else '')
+        self.automation_status.set_visibility(show_live)
         runner = getattr(self.services, 'managed_schedule_runner', None)
         self.stop_button.set_enabled(bool(running and state == '実行中' and runner is not None))
+        if self.hosted and self.status.text.startswith('定期状態:') and ' / 次回: ' in self.status.text:
+            prefix = self.status.text.split(' / 次回: ', 1)[0]
+            self.status.set_text(f'{prefix} / 次回: {next_display or "—"}')
 
     def request_dispatch_stop(self):
         runner = getattr(self.services, 'managed_schedule_runner', None)
@@ -268,7 +274,12 @@ class SchedulerView:
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(status, '状態不明')
-        self._show_status(f'定期状態: {status_label} / 次回: {format_next_due(state.next_due_utc)}',
+        if self.hosted:
+            from .automation_dialog import summaries
+            next_text = summaries(self.services)['scheduler'].next or '—'
+        else:
+            next_text = format_next_due(state.next_due_utc)
+        self._show_status(f'定期状態: {status_label} / 次回: {next_text}',
                           error=status in FAILED_STATUSES)
 
     def _show_acknowledgement(self, visible):

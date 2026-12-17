@@ -226,3 +226,67 @@ def test_m10_preferences_action_buttons_consistently_use_outline(tmp_path):
     finally:
         client.delete()
         pstore.close()
+
+
+def test_m11_automation_dialog_aligns_next_time_removes_duplicates_and_aligns_toolbars():
+    from threading import Event, Lock
+    from types import SimpleNamespace as NS
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.automation_dialog import summaries
+    from pixivvault_nicegui.ui.metadata_view import MetadataView
+    from pixivvault_nicegui.ui.scheduler_view import SchedulerView, format_next_due
+    from pixivvault_nicegui.ui.theme import CSS as THEME_CSS
+
+    state = NS(
+        revision=1, interval_hours=24, startup_check=False, last_status='never',
+        last_due_utc=None, next_due_utc='2026-12-18T04:29:00+00:00',
+    )
+    ledger = NS(_account_guard=False, snapshot=lambda: state, favourites=lambda _a: (), favourite_account=lambda: None)
+    # Waiting for auth -> summary next is None ("次回 —"), body must also show "次回: —"
+    services = NS(
+        managed_scheduler=ledger,
+        managed_schedule_runner=NS(display_state=None, display_phase='idle', display_failure=None),
+        managed_downloads=object(),
+        following_sync=None,
+        _scheduler_waiting_for_auth=True,
+        _metadata_auto_seen=False,
+        _metadata_run_lock=Lock(),
+        _metadata_cancel_event=Event(),
+        _metadata_auto=None,
+        live_client=None,
+    )
+    assert summaries(services)['scheduler'].next is None
+    assert '次回 —' in summaries(services)['scheduler'].line('scheduler')
+
+    client = Client(ui.page('/_med11_m11'))
+    try:
+        with client:
+            sview = SchedulerView(services, hosted=True)
+            sview._load(ledger)
+            assert sview.status.text == '定期状態: 未実行 / 次回: —'
+            sview.update_automation_controls('認証・フォロー情報の確認待ち', False, next_display=None)
+            assert not sview.automation_status.visible and sview.automation_status.text == ''
+
+            # Once confirmed, both summary and body share the same formatted next time
+            services._scheduler_waiting_for_auth = False
+            services.managed_schedule_runner.display_state = (state, None)
+            expected_next = format_next_due(state.next_due_utc)
+            assert summaries(services)['scheduler'].next == expected_next
+            sview._load(ledger)
+            assert sview.status.text == f'定期状態: 未実行 / 次回: {expected_next}'
+
+            # Hosted MetadataView omits duplicate heading; standalone keeps it
+            m_hosted = MetadataView(services, hosted=True)
+            m_standalone = MetadataView(services, hosted=False)
+            hosted_headings = [e.text for e in m_hosted.root.descendants() if 'pv-library-heading' in getattr(e, 'classes', [])]
+            standalone_headings = [e.text for e in m_standalone.root.descendants() if 'pv-library-heading' in getattr(e, 'classes', [])]
+            assert 'メタデータ補完' not in hosted_headings
+            assert 'メタデータ補完' in standalone_headings
+
+            sview.close()
+            m_hosted.close()
+            m_standalone.close()
+    finally:
+        client.delete()
+
+    assert '.pv-automation-scroll :is(.pv-scheduler-view, .pv-metadata-view) .pv-toolbar { padding:0;' in THEME_CSS

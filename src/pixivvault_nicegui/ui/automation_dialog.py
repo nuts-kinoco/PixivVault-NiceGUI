@@ -10,7 +10,7 @@ from .action_controls import control_tooltip, dialog_actions, notify_action, sec
 from .management_dialog import managed_dialog
 from .metadata_view import MetadataView
 from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
-from .scheduler_view import SchedulerView
+from .scheduler_view import SchedulerView, format_next_due
 from .shared_log_view import SharedLogView
 
 PROCESSES = {'scheduler': '定期チェック', 'metadata': 'メタデータ補完'}
@@ -67,7 +67,9 @@ def summaries(services):
                   PROCESS_RATE_STOP_MESSAGE if rate_stopped else
                   '取得停止中' if blocked else '停止しました' if phase == 'stopped' else
                   '要確認' if failure else '予定待ち')
-        periodic = Summary(status, state.last_due_utc, None if status == '停止（設定 OFF）' else state.next_due_utc, failure,
+        next_display = (None if status == '停止（設定 OFF）' or not state.next_due_utc
+                        else format_next_due(state.next_due_utc))
+        periodic = Summary(status, state.last_due_utc, next_display, failure,
                            blocked and enabled, phase in {'running', 'stopping'})
     if services.managed_downloads is None:
         metadata = Summary('利用不可')
@@ -216,7 +218,7 @@ class AutomationDialog:
                 self.ack_buttons[key].set_visibility(bool(item.failure) and key not in self.acknowledged)
                 self.confirmed[key].set_visibility(bool(item.failure) and key in self.acknowledged)
                 if key == 'scheduler' and key in self.views:
-                    self.views[key].update_automation_controls(item.state, item.running)
+                    self.views[key].update_automation_controls(item.state, item.running, next_display=item.next)
             label = self.preference_labels.get(key)
             if label is not None and not label.is_deleted:
                 label.set_text(item.line(key))
@@ -340,7 +342,7 @@ class AutomationDialog:
                 self.views[key] = factory(self.services, hosted=True)
                 if key == 'scheduler':
                     summary = self.current[key]
-                    self.views[key].update_automation_controls(summary.state, summary.running)
+                    self.views[key].update_automation_controls(summary.state, summary.running, next_display=summary.next)
         for name, panel in self.panels.items():
             active = key == name
             panel.set_visibility(active)
