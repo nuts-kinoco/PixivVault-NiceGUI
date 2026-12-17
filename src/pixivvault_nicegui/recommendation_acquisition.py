@@ -193,7 +193,7 @@ class RecommendationAcquisition:
         with self._mutex:
             self.controller.refresh()
             state,env=self.begin(revision)
-            self.errors={}
+            errors={}
             # Each shelf may fail independently; successful shelves publish together
             # with CAS. Empty/failing searches do not erase previous good carryover.
             for kind,tags in (('certain',state['trends'][:5]),('trend_added',env['added'])):
@@ -206,7 +206,7 @@ class RecommendationAcquisition:
                         if group.works:picked.append(encode(group))
                     except Exception as error:
                         self._raise_refusal(error)
-                        self.errors[kind+':'+tag]='fetch_failed'
+                        errors[kind+':'+tag]='fetch_failed'
                         if tag in prior:picked.append(encode(prior[tag]))
                 if picked:env['cache'][kind]=picked
             boosted=[]
@@ -220,7 +220,7 @@ class RecommendationAcquisition:
                     if values:boosted.append(encode(RecommendationGroup(aid,name,values)))
                 except Exception as error:
                     self._raise_refusal(error)
-                    self.errors['boosted:'+aid]='fetch_failed'
+                    errors['boosted:'+aid]='fetch_failed'
                     if aid in prior_boosted:boosted.append(encode(prior_boosted[aid]))
             if boosted:env['cache']['boosted']=boosted
             previous=dict(self.controller._snapshot.sections).get('superlike',())
@@ -246,13 +246,19 @@ class RecommendationAcquisition:
                             if not fresh.thumbnail_url:fresh=replace(prior,unavailable=True)
                     except Exception as error:
                         self._raise_refusal(error)
-                        self.errors['superlike:'+old.work_id]='fetch_failed'
+                        errors['superlike:'+old.work_id]='fetch_failed'
                         fresh=replace(prior,deleted=False,unavailable=not bool(prior.thumbnail_url))
                     values.append(fresh)
                     if not fresh.unavailable and fresh.author_id not in state['hidden_authors']:shown+=1
                 chunks=[values[i:i+MAX_RECORDS] for i in range(0,len(values),MAX_RECORDS)] or [[]]
                 env['cache']['superlike']=[encode(RecommendationGroup('superlike',previous[0].title,tuple(chunk))) for chunk in chunks]
-            return self.store(env,revision)
+            previous_errors = self.errors
+            self.errors = errors
+            try:
+                return self.store(env,revision)
+            except Exception:
+                self.errors = previous_errors
+                raise
 
     def add_trend(self,tag,display,revision):
         tag=text(tag);display=text(display)
@@ -261,7 +267,11 @@ class RecommendationAcquisition:
             state,env=self.begin(revision)
             if any(r['tag']==tag for r in env['added']):return state
             # Failure commits neither registration nor page; retry is the same GET.
-            group=self.search(tag,display or tag,1,state)
+            try:
+                group=self.search(tag,display or tag,1,state)
+            except Exception as error:
+                self._raise_refusal(error)
+                raise
             if not group.works:return state
             env['added'].append(dict(tag=tag,display=display or tag))
             env['cache'].setdefault('trend_added',[]).append(encode(group))

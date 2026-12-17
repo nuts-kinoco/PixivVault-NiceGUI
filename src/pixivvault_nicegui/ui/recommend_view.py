@@ -1150,7 +1150,8 @@ class RecommendView:
                     b=ui.button('もっと見る',on_click=lambda e,a=group.key,n=next_limit:self.more_author(a,n)).props('outline')
                     b.set_enabled(data.get('can_acquire',False))
                 elif kind in ('certain','trend_added') and not group.exhausted:
-                    failed=data.get('errors',{}).get(kind+':'+group.key)=='fetch_failed_retry_same_page'
+                    failed=(not self._acquisition_refused and
+                            data.get('errors',{}).get(kind+':'+group.key)=='fetch_failed_retry_same_page')
                     b=ui.button('取得に失敗しました。再試行' if failed else 'もっと見る',on_click=lambda e,k=kind,t=group.key:self.next_page(k,t)).props('outline')
                     b.set_enabled(data.get('can_acquire',False))
 
