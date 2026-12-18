@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from nicegui import Client, core, ui
 
-from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog
+from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog, WAIT_READY
 from pixivvault_nicegui.external_vault import VaultError
 
 
@@ -77,7 +77,7 @@ async def test_request_enable_exact_input_reset_wait_and_retry(monkeypatch, even
         assert gate.failures == 1
         assert dialog.password.value == password
         # A subsecond remaining wait must not be rounded up to a full sleep.
-        await until(lambda: dialog.dialog_error.text == '' and dialog._wait_task is None, timeout=.9)
+        await until(lambda: dialog.dialog_error.text == WAIT_READY and dialog._wait_task is None, timeout=.9)
         assert gate.status()['retry_after'] == 0
         fire(client, dialog.password if event_type == 'keydown.enter' else dialog.confirm_button, event_type)
         await asyncio.wait_for(task, 2)
