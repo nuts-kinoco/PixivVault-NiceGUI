@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from .manual_toolbar import manual_toolbar
 from .card_grid import CardGrid
 from .grid_layout import MAX_COLUMNS
+from .display_time import format_local_time
 from ..bookmark_remote_adapter import positive_id, thumbnail_url
 from ..library_media_registry import PinnedLibraryImages
 from ..models import Artwork
@@ -312,7 +313,7 @@ class ViewHistoryView:
 
     @staticmethod
     def _facts(row):
-        opened_at = str(row.get('last_opened_at') or '—').replace('T', ' ', 1).partition('.')[0]
+        opened_at = format_local_time(row.get('last_opened_at'), missing='—')
         return f'開いた回数: {row["open_count"]}　最終: {opened_at}'
 
     def render(self):
