@@ -5,6 +5,7 @@ import json
 import logging
 import math
 from io import StringIO
+from itertools import islice
 from types import SimpleNamespace
 from .manual_toolbar import manual_toolbar
 from .card_grid import CardGrid
@@ -64,6 +65,9 @@ class ViewHistoryView:
         self.error = ''
         self._read_failed = False
         self.rows = []
+        self._history_return_order = ()
+        self._list_shape = ()
+        self._list_labels = {}
         self.shown = 50
         self.generation = 0
         self._open_serial = 0
@@ -149,6 +153,7 @@ class ViewHistoryView:
                 notify_action('表示方法を保存できませんでした。', type='warning')
                 return
         self.mode = mode
+        self._history_return_order = ()
         self._sync_layout_button()
         self.render()
 
@@ -214,6 +219,7 @@ class ViewHistoryView:
             return
         tops = self._valid_scroll(request['scroll'])
         work_id = json.dumps(request['work_id'])
+        preserve_scroll = json.dumps(bool(tops and request.get('return_order')))
         # Quasar has finished applying its autofocus; the refresh may have
         # recreated or reordered the rows. Resolve the opener in this dialog,
         # not from the old DOM node or from the new first row.
@@ -231,8 +237,8 @@ class ViewHistoryView:
             const row = Array.from(body.querySelectorAll('[data-testid=view-history-row]'))
                 .find(node => node.dataset.workId === {work_id});
             const opener = row?.matches('[role=button][tabindex="0"]')
-                ? row : row?.querySelector('.pv-tone-b-history-title');
-            if (opener) window.pvFocus.focusVisible(opener, {{scope: dialog}});
+                ? row : row?.querySelector('[data-testid=view-history-row-open]');
+            if (opener) window.pvFocus.focusVisible(opener, {{scope: dialog, preserveScroll: {preserve_scroll}}});
         }})()""")
 
     async def _resume_history(self, resume):
@@ -277,6 +283,7 @@ class ViewHistoryView:
 
     async def open(self, *, shown=50, resume_focus=None):
         self._resume_focus = resume_focus
+        self._history_return_order = resume_focus.get('return_order', ()) if resume_focus else ()
         self.error = ''
         self.opened = True
         self.shown = shown
@@ -369,15 +376,28 @@ class ViewHistoryView:
         opened_at = format_local_time(row.get('last_opened_at'), missing='—')
         return f'開いた回数: {row["open_count"]}　最終: {opened_at}'
 
+    def _visible_rows(self):
+        if not self._history_return_order:
+            return self.rows[:self.shown]
+        # A view makes the stored MRU row jump to the head. Continue the same
+        # history visit in place, with fresh row values and no stale IDs.
+        # A separately opened visit starts with the canonical MRU order.
+        by_id = {row['work_id']: row for row in self.rows}
+        retained = [by_id.pop(wid) for wid in self._history_return_order[:self.shown] if wid in by_id]
+        retained.extend(islice(by_id.values(), self.shown - len(retained)))
+        return retained
+
     def render(self):
-        visible = self.rows[:self.shown] if self.opened else ()
+        visible = self._visible_rows() if self.opened else ()
         sources = self._thumbnail_sources(visible) if visible else {}
         size = self._setting('grid_card_size_mode', 'large')
         self.grid.style(f'--pv-max-cols:{MAX_COLUMNS.get(size, MAX_COLUMNS["large"])}')
         self.empty.set_visibility(not self.rows and not self._read_failed)
-        self.list_body.clear()
         self.grid.set_visibility(self.mode != 'list' and bool(visible))
         if self.mode != 'list':
+            self.list_body.clear()
+            self._list_shape = ()
+            self._list_labels.clear()
             self.grid.publish([
                 dict(work_id=row['work_id'], src=sources.get(row['work_id']), title=row['title'],
                      author=row.get('author_name') or '', facts=self._facts(row),
@@ -388,6 +408,18 @@ class ViewHistoryView:
             self.sync()
             return
         self.grid.publish([])
+        shape = tuple((row['work_id'], sources.get(row['work_id'])) for row in visible)
+        if self._history_return_order and shape == self._list_shape:
+            # A delayed history write can update the facts after focus has
+            # returned. Do not retire its button just to update row values.
+            for row in visible:
+                title, author, facts, badge = self._list_labels[row['work_id']]
+                self._update_list_labels(row, title, author, facts, badge)
+            self.sync()
+            return
+        self._list_shape = shape
+        self._list_labels.clear()
+        self.list_body.clear()
         for row in visible:
             wid = row['work_id']
             with self.list_body, ui.row().classes('pv-tone-b-history-row').props(
@@ -402,20 +434,30 @@ class ViewHistoryView:
                 else:
                     ui.icon('image_not_supported').classes('pv-tone-b-thumb pv-tone-b-history-placeholder').props(
                         'role=img aria-label=画像なし')
-                with secondary_button('', lambda _, w=wid: self.open_work(w)).props('align=left').classes('pv-tone-b-history-title'):
+                with secondary_button('', lambda _, w=wid: self.open_work(w),
+                                      testid='view-history-row-open').props('align=left').classes('pv-tone-b-history-title') as opener:
+                    opener.props['data-work-id'] = wid
                     with ui.column().classes('gap-0 min-w-0'):
-                        title = ui.label(row['title']).classes('pv-tone-b-history-title-text')
-                        title.props['title'] = row['title']
-                        if row.get('author_name'):
-                            ui.label(row['author_name']).classes('pv-tone-b-history-title-text pv-subtitle')
-                ui.label(self._facts(row)).classes('pv-subtitle pv-tone-b-history-facts')
-                ui.label(LABELS.get(row.get('discovery_verdict'), '')).props('data-testid=view-history-badge').classes(
-                    'pv-subtitle pv-tone-b-history-badge')
+                        title = ui.label().classes('pv-tone-b-history-title-text')
+                        author = ui.label().classes('pv-tone-b-history-title-text pv-subtitle')
+                facts = ui.label().classes('pv-subtitle pv-tone-b-history-facts')
+                badge = ui.label().props('data-testid=view-history-badge').classes('pv-subtitle pv-tone-b-history-badge')
+                self._list_labels[wid] = (title, author, facts, badge)
+                self._update_list_labels(row, title, author, facts, badge)
                 target = pixiv_url(wid)
                 if target:
                     ui.button('Pixivで開く…', color=None, on_click=lambda _, url=target: ui.navigate.to(url, new_tab=True)).props(
                         'flat dense no-caps').classes('pv-tone-b-history-external pv-hit28')
         self.sync()
+
+    def _update_list_labels(self, row, title, author, facts, badge):
+        title.set_text(row['title'])
+        title.props['title'] = row['title']
+        author_name = row.get('author_name') or ''
+        author.set_text(author_name)
+        author.set_visibility(bool(author_name))
+        facts.set_text(self._facts(row))
+        badge.set_text(LABELS.get(row.get('discovery_verdict'), ''))
 
     def load_more(self):
         self.shown += 50
@@ -518,7 +560,7 @@ class ViewHistoryView:
                 return read(*args)
 
         if work_ids is None:
-            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self._visible_rows()
                                               if row.get('work_id'))) if not record else ()
             nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
         else:
@@ -599,7 +641,8 @@ class ViewHistoryView:
                 scroll = await self._capture_scroll()
                 if not current():
                     return
-                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll, work_id=wid)
+                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll, work_id=wid,
+                              return_order=history_ids)
             if selection is not None:
                 self.viewer.show(
                     selection, card_size='large',

@@ -308,7 +308,10 @@ def test_history_resume_waits_for_refresh_and_respects_new_focus(browser_app, mo
             expect(page.locator(f'[data-testid=view-history-row][data-work-id="{requested}"]')).to_have_count(0)
             expect(history_close).to_be_focused()
         else:
-            row = page.get_by_test_id('view-history-row').first
+            # Reopening from the viewer continues the same history visit.
+            # The backend has reordered, but the user must land on the same
+            # visible row; only a separate new visit applies the MRU order.
+            row = page.get_by_test_id('view-history-row').nth(1)
             expect(row).to_have_attribute('data-work-id', requested)
             if change == 'keep-user-focus':
                 expect(layout).to_be_focused()
