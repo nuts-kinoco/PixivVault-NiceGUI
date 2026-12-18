@@ -161,8 +161,7 @@ body {
 [data-testid=recommend-view] .pv-grid .pv-card-title { display:block; white-space:nowrap; text-overflow:ellipsis; }
 .pv-grid .pv-card-author { font-size:10px; line-height:1.2; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-candidates-box { flex:1 1 0; min-width:0; position:relative; display:flex; gap:4px; }
-.pv-personal-candidates[data-has-candidates="false"] [data-testid="personal-candidates-label"],
-.pv-personal-candidates[data-has-candidates="false"] [data-testid="personal-candidates-box"] { display:none !important; }
+.pv-personal-candidates[data-has-candidates="false"] { display:none !important; }
 .pv-candidate-row { flex:1 1 auto; min-width:0; overflow:hidden; padding-block:2px; }
 .pv-candidate-row > .q-btn { flex:none; max-width:none; }
 .pv-candidate-row .q-btn__content { white-space:nowrap; }

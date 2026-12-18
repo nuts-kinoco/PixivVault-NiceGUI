@@ -240,6 +240,7 @@ class PersonalRankingView(RankingView):
         opened=self._candidates_open
         has_candidates = bool(self._candidate_tags)
         self.candidates_row.props['data-has-candidates'] = 'true' if has_candidates else 'false'
+        self.candidates_row.set_visibility(has_candidates)
         self.candidates_row.update()
         self.candidates_label.set_visibility(opened);self.candidates_box.set_visibility(opened)
         self.candidates_toggle.set_text('よく効くタグを隠す' if opened else 'よく効くタグを表示')
