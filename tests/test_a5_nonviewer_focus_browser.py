@@ -276,6 +276,7 @@ def test_managed_failure_clear_does_not_reclaim_focus_after_user_moves(widget_pa
     expect(search).to_be_focused()
 
 
+@pytest.mark.parametrize('close_method', ['button', 'escape'])
 @pytest.mark.parametrize('origin, surface, close_target', [
     ('settings-opener', 'preferences-dialog', 'preferences-close-top'),
     ('history-opener', 'view-history-dialog', 'view-history-close'),
@@ -283,7 +284,7 @@ def test_managed_failure_clear_does_not_reclaim_focus_after_user_moves(widget_pa
     ('premium-opener', 'premium-activation-dialog', 'cancel'),
     ('novel-read-1-txt', 'novel-reader', 'novel-reader-close'),
 ])
-def test_dialog_close_returns_to_its_opener(widget_page, origin, surface, close_target):
+def test_dialog_close_returns_to_its_opener(widget_page, origin, surface, close_target, close_method):
     page, expect = widget_page
     page.goto(ORIGIN + '/overlays')
     page.wait_for_function('window.did_handshake === true')
@@ -293,24 +294,57 @@ def test_dialog_close_returns_to_its_opener(widget_page, origin, surface, close_
     expect(dialog).to_be_visible()
     button = (dialog.get_by_role('button', name='キャンセル', exact=True) if close_target == 'cancel'
               else page.get_by_test_id(close_target))
-    button.click()
+    if close_method == 'escape':
+        # Visibility can precede Quasar's initial focus during the enter transition.
+        page.wait_for_function("""id => document.querySelector('[data-testid="' + id + '"]')
+                                      ?.contains(document.activeElement)""", arg=surface)
+        page.keyboard.press('Escape')
+    else:
+        button.click()
     expect(dialog).to_be_hidden()
     expect(opener).to_be_focused(timeout=1500)
 
 
-@pytest.mark.parametrize('opener_id, key', [('test-card', 'Shift+F10'), ('test-card-menu-open', 'Enter')])
+@pytest.mark.parametrize('opener_id, key', [
+    ('test-card', 'Shift+F10'), ('test-card-menu-open', 'Enter'), ('test-card-menu-open', None),
+])
 def test_card_context_menu_escape_returns_to_the_actual_opener(widget_page, opener_id, key):
     page, expect = widget_page
     page.goto(ORIGIN + '/overlays')
     page.wait_for_function('window.did_handshake === true')
     opener = page.get_by_test_id(opener_id)
-    opener.press(key)
+    if key is None:
+        opener.click()
+    else:
+        opener.press(key)
     menu = page.get_by_test_id('test-card-menu')
     expect(menu).to_be_visible()
     page.get_by_test_id('test-card-menu-close-item').focus()
     page.keyboard.press('Escape')
     expect(menu).to_be_hidden()
     expect(opener).to_be_focused(timeout=1500)
+
+
+def test_cancelled_mouse_press_does_not_poison_keyboard_menu_origin(widget_page):
+    page, expect = widget_page
+    page.goto(ORIGIN + '/overlays')
+    page.wait_for_function('window.did_handshake === true')
+    more = page.get_by_test_id('test-card-menu-open')
+    more.hover()
+    page.mouse.down()
+    # Release elsewhere; no click on the More button occurred.
+    page.mouse.move(850, 560)
+    page.mouse.up()
+    menu = page.get_by_test_id('test-card-menu')
+    expect(menu).to_be_hidden()
+    card = page.get_by_test_id('test-card')
+    card.press('Shift+F10')
+    expect(menu).to_be_visible()
+    page.get_by_test_id('test-card-menu-close-item').focus()
+    page.keyboard.press('Escape')
+    expect(menu).to_be_hidden()
+    expect(card).to_be_focused(timeout=1500)
+    assert page.evaluate('document.activeElement.dataset.testid') == 'test-card'
 
 
 def test_ranking_menu_dialog_returns_to_management_button(widget_page):
@@ -336,6 +370,7 @@ def test_player_close_returns_to_same_work_across_library_refresh(widget_page, r
     opener.press('Enter')
     close = page.get_by_test_id('ugoira-player-close')
     expect(close).to_be_visible()
+    close.focus()
     if refresh != 'none':
         changed = page.get_by_test_id('ugoira-read-2-gif')
         old_id = changed.get_attribute('id')
@@ -345,6 +380,7 @@ def test_player_close_returns_to_same_work_across_library_refresh(widget_page, r
         expect(changed).not_to_have_attribute('id', old_id)
         if refresh == 'remove':
             expect(opener).to_have_count(0)
+    expect(close).to_be_focused()
     close.click()
     expect(close).to_be_hidden()
     target = page.get_by_test_id('ugoira-library-refresh') if refresh == 'remove' else opener

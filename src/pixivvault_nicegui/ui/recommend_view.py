@@ -1176,12 +1176,18 @@ class RecommendView:
     def _card_menu(self,kind,work,generation,card,data):
         with ui.element('div').classes('pv-recommend-menu-anchor').style(
                 'position:absolute;top:4px;right:4px;z-index:1'):
-            button = ui.button(icon='more_vert', color=None, on_click=lambda: menu.open()).classes(
+            button = ui.button(icon='more_vert', color=None).classes(
                 'pv-hit28 pv-focus-ring pv-recommend-menu-trigger').props(
                     'flat dense round aria-haspopup=menu aria-expanded=false')
         testid, entries = self._card_menu_entries(kind,work,generation,data)
         button.props['data-testid'] = f'{testid}-open'
-        button.on('pointerdown', js_handler=f"() => {{ document.getElementById('{button.html_id}').pvPointerOpen = true; }}")
+        # A pointerdown may be cancelled without opening a menu. Record only
+        # activation so a later card-context key cannot inherit a stale opener.
+        button.on('click', lambda: menu.open(), js_handler=f'''() => {{
+            const opener = document.getElementById('{button.html_id}');
+            if (opener) opener.pvButtonOpen = true;
+            emit();
+        }}''')
         entries = [replace(entry, on_click=None, disabled_reason=None)
                    if entry.key in ('bookmark', 'follow', 'hide-reason') else entry for entry in entries]
         menu, items = build_context_menu(entries, testid=testid, item_type=_CardActionMenuItem)
@@ -1198,9 +1204,9 @@ class RecommendView:
         menu.on('before-show', js_handler=f"""() => {{
             getElement({tooltip.id})?.hide?.();
             const opener = document.getElementById('{button.html_id}');
-            opener.pvMenuOrigin = opener.pvPointerOpen || document.activeElement === opener ? opener :
+            opener.pvMenuOrigin = opener.pvButtonOpen || document.activeElement === opener ? opener :
                 document.getElementById('{card.html_id}');
-            opener.pvPointerOpen = false;
+            opener.pvButtonOpen = false;
         }}""")
         menu.on('show', js_handler=f"() => document.getElementById('{button.html_id}')?.setAttribute('aria-expanded', 'true')")
         menu.on('hide', js_handler=f"""() => {{
