@@ -69,6 +69,9 @@ class ViewHistoryView:
         self._open_serial = 0
         self._close_serial = 0
         self._resume = None
+        self._resume_focus = None
+        self._dialog_hidden = asyncio.Event()
+        self._dialog_hidden.set()
         self._selected_record = None
         self._revision = None
         self._thumb_rows = ()
@@ -107,6 +110,15 @@ class ViewHistoryView:
                                                       outline=True, testid='view-history-export')
                 secondary_button('閉じる', self.dialog.close, outline=True, testid='view-history-close').props('autofocus')
         self.dialog.on('hide', self.hide)
+        self.dialog.on('show', self._history_shown)
+        dialog_id = json.dumps(self.dialog.html_id)
+        self.dialog.on('before-show', js_handler=f"""() => {{
+            window.pvHistoryFocusClaims?.delete({dialog_id});
+        }}""")
+        for event in ('pointerdown.capture', 'keydown.capture', 'wheel.capture'):
+            self.dialog.on(event, js_handler=f"""event => {{
+                if (event.isTrusted) (window.pvHistoryFocusClaims ??= new Set()).add({dialog_id});
+            }}""")
         from .recommendation_viewer import RecommendationViewer
         self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,
                                            test_id='view-history-viewer')
@@ -185,38 +197,70 @@ class ViewHistoryView:
             logging.getLogger(__name__).warning('history scroll stage=capture type=%s', type(error).__name__)
             return []
 
-    def _restore_scroll(self, tops):
-        tops = self._valid_scroll(tops)
-        if not tops:
+    def _history_shown(self):
+        if self._resume_focus is not None:
+            self._resume_focus['visible'] = True
+            self._finish_history_resume()
+
+    def _finish_history_resume(self):
+        request = self._resume_focus
+        if (request is None or not request['visible'] or not request['refreshed']
+                or self.closed or not self.opened or not self.dialog.value
+                or request['close_serial'] != self._close_serial):
             return
-        try:
-            client = self.dialog.client
-            if not client.has_socket_connection:
-                return
-            client.run_javascript(
-                f"(()=>{{const tops={json.dumps(tops, allow_nan=False)};const start=performance.now();"
-                f"const apply=()=>{{{self._scroll_chain_js()}"
-                "if(n && n.isConnected && n.clientHeight>0){n.scrollTop=tops[0];"
-                "if(Math.abs(n.scrollTop-tops[0])<1 && performance.now()-start>=400)return;}"
-                "if(performance.now()-start<2000)setTimeout(apply,50);};requestAnimationFrame(apply);})()")
-        except Exception as error:
-            logging.getLogger(__name__).warning('history scroll stage=restore type=%s', type(error).__name__)
+        self._resume_focus = None
+        client = self.dialog.client
+        if not client.has_socket_connection:
+            return
+        tops = self._valid_scroll(request['scroll'])
+        work_id = json.dumps(request['work_id'])
+        # Quasar has finished applying its autofocus; the refresh may have
+        # recreated or reordered the rows. Resolve the opener in this dialog,
+        # not from the old DOM node or from the new first row.
+        client.run_javascript(f"""(() => {{
+            const body = document.getElementById({json.dumps(self.body.html_id)});
+            const dialog = body?.closest('.q-dialog__inner');
+            if (!dialog || !body.isConnected || !body.getClientRects().length) return;
+            const active = document.activeElement;
+            // Quasar may focus either the footer or another in-dialog
+            // fallback. Only trusted input makes that focus the user's choice.
+            if (window.pvHistoryFocusClaims?.has({json.dumps(self.dialog.html_id)}) ||
+                (active !== document.body && !dialog.contains(active))) return;
+            const scrollTop = {json.dumps(tops, allow_nan=False)}[0];
+            if (scrollTop !== undefined) body.scrollTop = scrollTop;
+            const row = Array.from(body.querySelectorAll('[data-testid=view-history-row]'))
+                .find(node => node.dataset.workId === {work_id});
+            const opener = row?.matches('[role=button][tabindex="0"]')
+                ? row : row?.querySelector('.pv-tone-b-history-title');
+            if (opener) window.pvFocus.focusVisible(opener, {{scope: dialog}});
+        }})()""")
 
     async def _resume_history(self, resume):
-        if self.closed or self.dialog.value:
+        close_serial = self._close_serial
+        # A quick Escape can close the viewer before Quasar finishes the old
+        # history dialog's hide animation. Its delayed hide must not retire
+        # (or refocus over) the new dialog.
+        try:
+            await asyncio.wait_for(self._dialog_hidden.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            return
+        if self.closed or not self.parent.active or self.dialog.value or close_serial != self._close_serial:
             return
         mode = resume.get('mode')
         if mode in ('grid', 'list') and mode != self.mode:
             self.mode = mode
             self._sync_layout_button()
-        await self.open(shown=resume['shown'])
-        if not self.closed and self.opened:
-            self._restore_scroll(resume['scroll'])
+        request = dict(resume, close_serial=close_serial, visible=False, refreshed=False)
+        await self.open(shown=resume['shown'], resume_focus=request)
+        if self._resume_focus is request:
+            request['refreshed'] = True
+            self._finish_history_resume()
 
     def hide(self):
         self.opened = False
         self.generation += 1
         self.grid.set_active(False)
+        self._dialog_hidden.set()
 
     def sync(self):
         self.delete_summary.set_text('最新の履歴を読めません。' if self._read_failed else
@@ -231,7 +275,8 @@ class ViewHistoryView:
         self.notice.set_text(text)
         self.notice.classes(add='pv-tone-b-error' if error else None, remove=None if error else 'pv-tone-b-error')
 
-    async def open(self, *, shown=50):
+    async def open(self, *, shown=50, resume_focus=None):
+        self._resume_focus = resume_focus
         self.error = ''
         self.opened = True
         self.shown = shown
@@ -239,7 +284,15 @@ class ViewHistoryView:
         self.grid.retry_failed_images()
         self.render()
         self.dialog.open()
-        await self.refresh()
+        if resume_focus is None:
+            await self.refresh()
+        else:
+            # Unlike polling, restoration needs the fresh rows even when a
+            # read started before re-opening is still holding the lock.
+            async with self._read_lock:
+                if (self._resume_focus is resume_focus and self.opened and not self.closed
+                        and not self._clearing and self.storage is not None):
+                    await self._read_history()
 
     async def poll(self):
         updated = getattr(self.storage, 'view_history_revision', None) != self._revision
@@ -546,7 +599,7 @@ class ViewHistoryView:
                 scroll = await self._capture_scroll()
                 if not current():
                     return
-                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll)
+                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll, work_id=wid)
             if selection is not None:
                 self.viewer.show(
                     selection, card_size='large',
@@ -557,6 +610,7 @@ class ViewHistoryView:
                 selection = None  # The viewer owns the pin.
             if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 self._resume = resume
+                self._dialog_hidden.clear()
                 self.dialog.close()
         except Exception as error:
             if current():
