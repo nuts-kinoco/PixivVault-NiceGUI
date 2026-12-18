@@ -37,13 +37,13 @@ def serve():
 
 
 @contextmanager
-def harness(tmp, runnable):
+def harness(tmp, runnable, entry_file=__file__):
     src = Path(os.environ.get('PV_F25_SRC', str(Path(__file__).resolve().parents[1] / 'src')))
     env = dict(os.environ, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE='1',
                NICEGUI_STORAGE_PATH=str(tmp / 'storage'), NICEGUI_SCREEN_TEST_PORT=str(PORT), HOME=str(tmp), TEMP=str(tmp), TMP=str(tmp),
                APPDATA=str(tmp / 'roaming'), LOCALAPPDATA=str(tmp / 'local'))
     with (tmp / 'server.log').open('w+', encoding='utf8') as log:
-        server = subprocess.Popen([sys.executable, '-B', __file__], cwd=tmp, env=env,
+        server = subprocess.Popen([sys.executable, '-B', entry_file], cwd=tmp, env=env,
                                   stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 15

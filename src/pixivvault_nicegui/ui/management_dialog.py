@@ -72,6 +72,14 @@ def managed_dialog(*, cancel=None, return_focus=None, focus_after_update=False):
                             focus_after_update=focus_after_update)
 
 
+def bind_menu_open_focus(menu):
+    """Enter an explicit application menu without waiting for its animation."""
+    install_focus_recovery(menu.client)
+    menu_id = json.dumps(menu.html_id)
+    menu.on('before-show', js_handler=f'''() => window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}))''')
+    return menu
+
+
 def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediately=False):
     """Use the same recovery order for explicit closes and DOM updates."""
     focus_region(surface, return_focus)

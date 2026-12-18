@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from nicegui import ui
 
-from .management_dialog import managed_dialog
+from .management_dialog import bind_menu_open_focus, managed_dialog
 
 from ..hidden_works import HideUnavailable, read_hidden, set_hidden
 from ..viewer_metadata import pixiv_url
@@ -62,7 +62,7 @@ class RankingCardMenus:
         with self.manage_button:
             self.manage_badge = ui.badge('0').props('floating data-testid=ranking-hide-badge')
             self.manage_badge.set_visibility(False)
-            with ui.menu().props('data-testid=ranking-hide-manage-menu') as menu:
+            with bind_menu_open_focus(ui.menu()).props('data-testid=ranking-hide-manage-menu') as menu:
                 menu.on('before-show', js_handler=f'() => getElement({tooltip.id})?.hide?.()')
                 self.manage_item = ui.menu_item(on_click=self.open_hidden_overlay).props(
                     'data-testid=ranking-hide-manage-open')

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .management_dialog import bind_menu_open_focus
 from .view_lifetime import register_view_cleanup
 from .action_controls import control_tooltip, notify_action
 
@@ -25,7 +26,7 @@ class SavedFolderButton:
             'flat data-testid=saved-folder-open aria-label=保存フォルダを開く')
         self.tooltip = control_tooltip(self.button, '保存フォルダを開く')
         with self.button:
-            self.menu = ui.menu().props('no-parent-event data-testid=saved-folder-menu')
+            self.menu = bind_menu_open_focus(ui.menu()).props('no-parent-event data-testid=saved-folder-menu')
         self.button.on('click', self._clicked, js_handler=(
             f'() => emit({{token: document.getElementById("c{self.button.id}")?.dataset.folderToken}})'))
         register_view_cleanup(self.client, self.close)

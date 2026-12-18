@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from nicegui import ui
 
-from .management_dialog import dismiss_focus_js, install_focus_recovery
+from .management_dialog import bind_menu_open_focus, dismiss_focus_js, install_focus_recovery
 from .display_time import format_local_date_or_time
 
 from ..models import Artwork
@@ -71,7 +71,7 @@ class ArtworkViewer:
                     self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
                     self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
                     with ui.button(icon='more_vert', color=None).classes('pv-hit28').props('flat round aria-label=作品メニュー'):
-                        with ui.menu():
+                        with bind_menu_open_focus(ui.menu()):
                             self.pixiv_link = PageLink('Pixivで作品を開く…', new_tab=True).classes('p-3 pv-focus-ring').props(
                                 'data-testid=viewer-pixiv-link')
                             self.pixiv_link.props['rel'] = 'noopener noreferrer'
@@ -192,6 +192,7 @@ class ArtworkViewer:
                                  enabled=False,
                                  testid='viewer-context-folder'))
         self.context_menu, self.context_items = build_context_menu(entries, testid='viewer-context-menu', item_type=PageMenuItem)
+        bind_menu_open_focus(self.context_menu)
         open_from_keyboard(self.root, self.context_menu)
 
     def set_context_target(self, artwork: Artwork, *, hide_ok: bool, folder_ok: bool) -> None:

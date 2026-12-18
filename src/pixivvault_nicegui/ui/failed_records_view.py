@@ -27,7 +27,7 @@ from ..managed_network_stop_gate import ManagedNetworkStopped
 from .network_stop_message import is_network_stop, network_stop_message
 from .job_views import _accepted_call
 from .action_controls import danger_button, retry_button, page_navigation
-from .management_dialog import focus_after_dialog, managed_dialog
+from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
 
 
 CSS = """
@@ -145,7 +145,7 @@ class FailedRecordsView:
                 self.cancel_retry_button.set_visibility(False)
                 with ui.button(icon="more_vert", color=None).props(
                         "flat dense aria-label=その他の操作 data-testid=failed-menu"):
-                    with ui.menu():
+                    with bind_menu_open_focus(ui.menu()):
                         self.export_item = ui.menu_item(auto_close=False).props(
                             "role=menuitem data-testid=failed-export")
                         with self.export_item:

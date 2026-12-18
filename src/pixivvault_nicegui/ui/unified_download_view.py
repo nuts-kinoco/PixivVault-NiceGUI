@@ -25,7 +25,7 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
-from .management_dialog import focus_after_dialog, managed_dialog
+from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
 from .action_controls import secondary_button
 
 PAGE_SIZE = 50
@@ -453,7 +453,7 @@ class UnifiedDownloadView:
             with self.sort_button:
                 self.sort_label = ui.label(U.SORT_LABELS[self.sort_key])
                 ui.icon("arrow_drop_down")
-                with ui.menu().props("data-testid=unified-sort-menu") as self.sort_menu:
+                with bind_menu_open_focus(ui.menu()).props("data-testid=unified-sort-menu") as self.sort_menu:
                     self.sort_items = {}
                     for key, label in U.SORT_LABELS.items():
                         item = ui.menu_item(label, on_click=lambda _e=None, key=key: self.set_sort(key)).props(

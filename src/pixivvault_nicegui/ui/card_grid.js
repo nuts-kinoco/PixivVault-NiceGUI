@@ -251,7 +251,8 @@ export default {
       <span v-for="session in menuSession ? [menuSession] : []" :key="session.sequence"
             class="pv-card-menu-anchor" :style="{left: session.x + 'px', top: session.y + 'px'}">
         <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu" class="pv-card-context-menu"
-                :data-testid="session.card.menu_id" @hide="onMenuHide(session)">
+                :id="session.focusId" :data-testid="session.card.menu_id"
+                @before-show="onMenuBeforeShow(session)" @hide="onMenuHide(session)">
           <q-item v-for="entry in session.card.menu" :key="entry.key" clickable
                   :data-testid="entry.testid" :disable="!entry.enabled || !grid_active" role="menuitem"
                   :title="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
@@ -468,11 +469,19 @@ export default {
       opener?.focus({preventScroll: true});
       const sequence = ++this.menuSequence;
       const epoch = this.render_epoch;
-      this.menuSession = {sequence, epoch, card, opener, x, y};
+      const focusId = this.$el.id + '-card-menu-' + sequence;
+      this.menuSession = {sequence, epoch, card, opener, x, y, focusId};
       await this.$nextTick();
       if (this.menuSession?.sequence === sequence && epoch === this.render_epoch && this.grid_active) {
         this.$refs.menu?.[0]?.show();
       }
+    },
+    onMenuBeforeShow(session) {
+      window.pvFocus.focusOnOpen(() => {
+        if (this.menuSession?.sequence !== session.sequence || !this.grid_active ||
+            session.epoch !== this.render_epoch) return null;
+        return document.getElementById(session.focusId);
+      });
     },
     hideMenu() {
       const menu = this.$refs.menu?.[0];
