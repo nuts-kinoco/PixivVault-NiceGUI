@@ -1,4 +1,4 @@
-﻿from types import SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,7 +22,8 @@ class Gate:
 
 
 class Dialog:
-    def __init__(self, gate): self.gate = gate; self.cancelled = False
+    def __init__(self, gate): self.gate = gate; self.cancelled = False; self.status_updates = []
+    def sync_success_notice(self, status): self.status_updates.append(status)
     def cancel_password_prompt(self): self.cancelled = True
     async def request_disable(self):
         self.gate.state.update(enabled=False, pending=False)
@@ -55,6 +56,7 @@ def test_seven_header_states(enabled, pending, error, expected):
     shell = make_shell(gate)
     shell.sync_borrow()
     assert shell.borrow_switch.value is expected
+    assert shell.borrow_dialog.status_updates == [gate.status()]
     if pending:
         with pytest.raises(RuntimeError): gate.require_enabled()
         assert gate.network_calls == 0

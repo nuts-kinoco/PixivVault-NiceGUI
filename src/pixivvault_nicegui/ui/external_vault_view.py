@@ -313,6 +313,7 @@ class ExternalVaultView:
         except Exception:self.request_budget_status.set_text('利用回数の保管状態を確認できません。通信を止め、保管庫を確認してください。')
         if self.gate is not None:
             permission=self.gate.status();enabled=permission['enabled']
+            self.gate_dialog.sync_success_notice(permission)
             self._permission_signature=(enabled,permission['remembered'],permission['error'])
             self.permission_status.set_text('借用プレミアム ON'+('（次回も維持）' if permission['remembered'] else '（このセッション限り）') if enabled else '借用プレミアム OFF・借用通信は行いません。')
             self.enable_borrow_button.set_visibility(not enabled)

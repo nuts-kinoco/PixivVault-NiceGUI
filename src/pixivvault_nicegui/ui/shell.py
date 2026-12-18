@@ -565,9 +565,11 @@ class DemoShell:
         self._syncing_borrow=True
         try:self.borrow_switch.set_value(bool((status.get('enabled') or status.get('pending')) if gate is not None else status.get('open')))
         finally:self._syncing_borrow=False
-        if self.borrow_dialog is not None and status.get('error') == 'premium-recovery-failed':
-            from ..premium_read import BORROW_STATE_ERROR
-            self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
+        if self.borrow_dialog is not None:
+            self.borrow_dialog.sync_success_notice(status)
+            if status.get('error') == 'premium-recovery-failed':
+                from ..premium_read import BORROW_STATE_ERROR
+                self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
         if self.personal_view is not None and self.personal_view.active:
             self.personal_view.availability(gate_status=status if gate is not None else None,
                                             update_notice=False)

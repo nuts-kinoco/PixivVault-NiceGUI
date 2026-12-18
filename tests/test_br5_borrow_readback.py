@@ -263,3 +263,52 @@ async def test_expired_retry_before_first_poll_still_reports_manual_retry(widget
     finally:
         d.close()
         await asyncio.wait_for(task,2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('observed,expected',[
+    (True, '借用プレミアムを ON にしました。'),
+    (False, '借用プレミアムの現在の設定は OFF です。'),
+    (None, '借用プレミアムの現在の設定を確認できませんでした。'),
+    ('unreadable', '借用プレミアムの現在の設定を確認できませんでした。'),
+])
+async def test_completion_requires_confirmed_current_setting(widget, observed, expected):
+    client,g,d=widget('final-state')
+    read_status = g.status
+    keeper = g.vault.start_keeper
+
+    def start_keeper():
+        keeper()
+        def read_after_keeper():
+            if observed == 'unreadable':
+                raise OSError('synthetic unreadable final state')
+            return {**read_status(), 'enabled': observed}
+        g.status = read_after_keeper
+
+    g.vault.start_keeper = start_keeper
+    task=asyncio.create_task(d.request_enable())
+    await until(lambda:d.password_dialog.value)
+    fill_and_submit(client,g,d,'click')
+    await asyncio.wait_for(task,2)
+    assert d.notice.text == expected
+    assert g.calls == ['begin','authenticate','confirm','restore','registered','update','keeper','end']
+    assert g.enabled and not d.password_dialog.value
+    assert_no_secrets(g,d)
+
+
+@pytest.mark.asyncio
+async def test_view_refresh_retires_stale_success_only(widget):
+    from pixivvault_nicegui.ui.premium_gate_view import (
+        CURRENTLY_OFF, CURRENT_SETTING_UNCONFIRMED, ON_CONFIRMED,
+        ON_CONNECTION_UNCONFIRMED, NOTICE_WAIT_READY,
+    )
+    _,g,d=widget('refresh-final-state')
+    for state,message in ((True, ON_CONFIRMED), (False, CURRENTLY_OFF), (None, CURRENT_SETTING_UNCONFIRMED)):
+        d.notice.set_text(ON_CONFIRMED)
+        d.sync_success_notice({'enabled':state})
+        assert d.notice.text == message
+    for original in (NOTICE_WAIT_READY, ON_CONNECTION_UNCONFIRMED):
+        d.notice.set_text(original)
+        d.sync_success_notice({'enabled':False})
+        assert d.notice.text == original
+    assert g.calls == [] and not g.enabled

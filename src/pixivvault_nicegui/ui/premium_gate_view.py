@@ -16,6 +16,8 @@ SETUP_REQUIREMENTS = '初期設定には、Shaft 署名キーと UID 一覧の�
 OFF_SAVE_UNCONFIRMED = '次回も OFF にする設定を保存できませんでした。'
 DISCONNECT_UNCONFIRMED = '借用接続の終了を確認できませんでした。'
 ON_CONFIRMED = '借用プレミアムを ON にしました。'
+CURRENTLY_OFF = '借用プレミアムの現在の設定は OFF です。'
+CURRENT_SETTING_UNCONFIRMED = '借用プレミアムの現在の設定を確認できませんでした。'
 ON_CONNECTION_UNCONFIRMED = '借用プレミアムの設定は ON ですが、借用接続の準備を確認できませんでした。'
 WAIT_READY = '待機時間が終わりました。もう一度「有効にする」を押してください。'
 NOTICE_WAIT_READY = '待機時間が終わりました。もう一度「API切り替え」を操作してください。'
@@ -97,6 +99,14 @@ class PremiumGateDialog:
         message = vault_unlock_error_message(gate.status().get('error'))
         self.notice=ui.label(message or '').props('role=status data-testid=premium-permission-status')
         register_view_cleanup(ui.context.client, self.close)
+
+    def sync_success_notice(self, status):
+        """Retire just the previous success notice when the observed state changes."""
+        if self.closed or self.notice.text != ON_CONFIRMED:
+            return
+        enabled = status.get('enabled')
+        if enabled is not True:
+            self.notice.set_text(CURRENTLY_OFF if enabled is False else CURRENT_SETTING_UNCONFIRMED)
 
     async def request_disable(self):
         if self.closed:return
@@ -408,7 +418,14 @@ class PremiumGateDialog:
             self.notice.set_text('借用接続を準備しています。')
             keeper_step=True
             self.gate.vault.start_keeper()
-            if not self.closed:self.notice.set_text(ON_CONFIRMED)
+            if not self.closed:
+                try:
+                    enabled = self.gate.status().get('enabled')
+                except Exception:
+                    enabled = None
+                if not self.closed:
+                    self.notice.set_text(ON_CONFIRMED if enabled is True else
+                                         CURRENTLY_OFF if enabled is False else CURRENT_SETTING_UNCONFIRMED)
         except Exception as error:
             if self.closed:return
             code=getattr(error,'code',None) if isinstance(error,VaultError) else None
