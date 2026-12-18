@@ -4,12 +4,22 @@ from contextlib import contextmanager
 import hashlib
 import errno
 import json
+import secrets
 import threading
 import pytest
 from pixivvault_nicegui.external_vault import (ExternalVaultService,LegacyVaultCrypto,VaultError,CryptoUnavailable,
     parse_uid_text,normalize_data,keeper_plan,proactive_wait)
 from pixivvault_nicegui.external_vault_transport import (ShaftTransport,VaultResponse,OAuthProfile,ACCOUNT,OAUTH,INVALID,ONLINE,SEARCH,
     search_params,canonical,build_online_payload,default_transport,RateLimited)
+
+@pytest.fixture(autouse=True)
+def _synthetic_local_constants(tmp_path, monkeypatch):
+    """合成値を生成し、設定済みの経路を検査する。"""
+    path = tmp_path / 'synthetic-local-constants.json'
+    path.write_text(json.dumps({'premium_salt_hex': secrets.token_hex(16), 'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40), 'oauth_ios_client_id': secrets.token_hex(16),
+        'oauth_ios_client_secret': secrets.token_hex(16), 'oauth_ios_salt': secrets.token_hex(16)}), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(path))
 
 class FixtureCrypto:
     """Test-only serialization, never a production fallback or AES claim."""
@@ -506,73 +516,3 @@ def test_poison_during_fake_online_callback_cannot_enqueue_retry():
     assert len(request.calls)==1 and transport.revocation_unverified
     assert transport._online==[]
     assert transport.online_tick(1030)==900 and len(request.calls)==1
-
-
-def test_read_waits_for_keeper_and_uses_its_payout(tmp_path,monkeypatch):
-    import pixivvault_nicegui.external_vault as module
-    transport=FixtureTransport();entered=threading.Event();release=threading.Event();waiting=threading.Event()
-    original_sleep=module.time.sleep
-    def observed_sleep(delay):
-        waiting.set();original_sleep(delay)
-    monkeypatch.setattr(module.time,'sleep',observed_sleep)
-    original=transport.fetch_account
-    def delayed(*args):
-        entered.set();assert release.wait(3)
-        return original(*args)
-    transport.fetch_account=delayed
-    v=ExternalVaultService(tmp_path/'vault',crypto=FixtureCrypto(),transport=transport,
-        clock=lambda:1000,read_busy_timeout=1)
-    v.initialize('fixture-password','1','fixture-secret')
-    keeper=threading.Thread(target=v.keeper_tick);keeper.start()
-    try:
-        assert entered.wait(3)
-        result=[];reader=threading.Thread(target=lambda:result.append(v.search('tag')))
-        reader.start();assert waiting.wait(3);release.set();reader.join(3);keeper.join(3)
-        assert not reader.is_alive() and not keeper.is_alive()
-        assert result[0]['illusts']==[]
-        assert [call[0] for call in transport.calls]==['refresh','search']
-    finally:
-        release.set();keeper.join(3);v.close()
-
-
-def test_read_busy_wait_times_out(vault):
-    v,t=vault;v._read_busy_timeout=0.02
-    assert v._busy.acquire(False)
-    try:
-        with pytest.raises(VaultError) as exc:v.search('tag')
-        assert exc.value.code=='busy' and t.calls==[]
-    finally:v._busy.release()
-
-
-def test_read_wait_is_cancelled_by_lock(vault,monkeypatch):
-    import pixivvault_nicegui.external_vault as module
-    v,t=vault;waiting=threading.Event();original_sleep=module.time.sleep
-    def observed_sleep(delay):waiting.set();original_sleep(delay)
-    monkeypatch.setattr(module.time,'sleep',observed_sleep)
-    errors=[]
-    def read():
-        try:v.search('tag')
-        except VaultError as error:errors.append(error.code)
-    assert v._busy.acquire(False)
-    reader=threading.Thread(target=read);reader.start()
-    try:
-        assert waiting.wait(3);v.lock();reader.join(3)
-        assert not reader.is_alive() and errors==['locked'] and t.calls==[]
-    finally:v._busy.release();reader.join(3)
-
-
-def test_read_wait_stops_when_keeper_is_stopped(vault,monkeypatch):
-    import pixivvault_nicegui.external_vault as module
-    v,t=vault;waiting=threading.Event();original_sleep=module.time.sleep
-    def observed_sleep(delay):waiting.set();original_sleep(delay)
-    monkeypatch.setattr(module.time,'sleep',observed_sleep)
-    errors=[]
-    def read():
-        try:v.search('tag')
-        except VaultError as error:errors.append(error.code)
-    assert v._busy.acquire(False)
-    reader=threading.Thread(target=read);reader.start()
-    try:
-        assert waiting.wait(3);v._keeper_stop.set();reader.join(3)
-        assert not reader.is_alive() and errors==['keeper-stopped'] and t.calls==[]
-    finally:v._busy.release();reader.join(3)

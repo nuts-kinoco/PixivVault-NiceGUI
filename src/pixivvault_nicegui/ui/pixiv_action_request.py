@@ -5,8 +5,8 @@ from ..pixiv_actions import ActionCancelled
 _FAILURE_MESSAGES = {
     'cookie_authentication_failed': 'Pixivのログインを確認できません。Cookieの期限を確認し、設定でログイン済みのCookieを選び直してください。',
     'api_rejected': 'Pixivが操作を拒否しました。Pixivで対象を開き、ログイン状態と操作できるかを確認してください。',
-    'network_stopped': 'Pixivへの通信が停止中です。取得・更新と同じ通信停止の画面で理由を確認し、再開してください。',
-    'rate_limited': 'Pixivの利用制限（429）で通信を停止しました。時間をおき、通信停止の画面で再開してください。',
+    'network_stopped': 'Pixivへの通信が停止中です。「取得停止の確認・回復」が使える場合は、状態を確認してください。',
+    'rate_limited': 'Pixivの利用制限（HTTP 429）で操作を完了できませんでした。「取得停止の確認・回復」が使える場合は、状態を確認してください。',
     'stop_state_unavailable': '通信停止の状態を確認できません。設定の通信停止の案内に従ってください。',
     'csrf_format_changed': 'Pixivのページ形式から送信に必要な情報を取得できませんでした。Pixivで直接操作するか、アプリの更新を確認してください。',
     'response_format_changed': 'Pixivの応答形式を読み取れませんでした。Pixivで対象の状態を確認し、アプリの更新を確認してください。',

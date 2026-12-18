@@ -755,6 +755,7 @@ def register_pages(learning_sandbox: Path | None = None,
             managed_network_stop_scope=managed_network_stop_scope,
             shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
             startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
+            profile_root=getattr(getattr(native_profile, 'store', None), 'root', None),
             _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
             scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
@@ -899,10 +900,22 @@ def register_pages(learning_sandbox: Path | None = None,
         raise
 
 
+# UC-166/B-5: logical (DPI-independent) minimum of the native window. pywebview scales it
+# once by the display DPI, so 1024x640 stays reachable at 175% scaling. The UI is laid out
+# responsively down to this size (own vertical scrolling in .pv-shell); see theme.py.
+NATIVE_MIN_WIDTH = 1024
+NATIVE_MIN_HEIGHT = 640
+
+
+def native_min_size(layout):
+    """Minimum logical size; never larger than the (already fitted) startup window."""
+    return (min(NATIVE_MIN_WIDTH, layout.width), min(NATIVE_MIN_HEIGHT, layout.height))
+
+
 def native_window_options(layout):
     return {
         'x': layout.x, 'y': layout.y, 'confirm_close': True,
-        'min_size': (min(1280, layout.width), min(720, layout.height)),
+        'min_size': native_min_size(layout),
         'localization': {
             'global.quitConfirmation': 'PixivVaultを終了しますか？',
             'global.quit': '終了',
@@ -920,7 +933,13 @@ def _launch_config(argv: Sequence[str] | None) -> RunConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    config = _launch_config(argv)
+    from .native_startup import NativeProfileLocationError, show_profile_location_error
+
+    try:
+        config = _launch_config(argv)
+    except NativeProfileLocationError as error:
+        show_profile_location_error(error)
+        return 2
     from .test_owner_runtime import validate_config
     validate_config(config)
     if config.check_only:
@@ -958,6 +977,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             print('URI 起動用のプロファイルと取得停止の保存先を確認してください。', file=sys.stderr)
             return 2
 
+    from contextlib import ExitStack
+    from .native_startup_progress import StartupProgress
+
+    progress = StartupProgress()
+    failed = False
+    # Keep the exact native owner through any error display and child reaping.
+    with ExitStack() as owner_cleanup:
+        try:
+            result = _run(config, argv, progress, owner_cleanup)
+            failed = result != 0
+            return result
+        except SystemExit as error:
+            failed = error.code not in (None, 0)
+            raise
+        except Exception:
+            failed = True
+            raise
+        finally:
+            progress.finish(failed)
+
+
+def _run(config, argv, progress, owner_cleanup):
     multiprocessing.freeze_support()
     from nicegui import ui
 
@@ -975,6 +1016,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         # newly created Windows app only, retain its owned SaveFileDialog so
         # the user chooses the destination (and confirms any replacement).
         app.native.settings["ALLOW_DOWNLOADS"] = True
+        if config.profile_root is None:
+            # Profile-less diagnostic launches have no existing owner check.
+            progress.start(layout, app.native)
 
     registration = {}
     if config.enable_pixiv_actions:
@@ -982,7 +1026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif config.profile_root is not None:
         registration['pixiv_actions_mode'] = 'preferences'
     native_profile = None
-    native_instance = None
+    entered_ui_run = False
     cookie_rejected_for_recovery = False
     stop_recovery_required = False
     stop_gate_busy = False
@@ -1048,6 +1092,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     # second server for a warm URI/plain native invocation.
                     store.close()
                     return 0
+
+                def close_native_owner():
+                    try:
+                        native_instance.close()
+                    except (ValueError, OSError):
+                        if entered_ui_run and getattr(sys, 'frozen', False):
+                            from .native_instance import NativeAppRuntimeError
+                            raise NativeAppRuntimeError() from None
+                        raise
+
+                owner_cleanup.callback(close_native_owner)
+                progress.start(layout, app.native)
             preferred_parent = (native_default_save_parent(store.root)
                                 if config.implicit_profile and snapshot.save_parent is None else None)
             native_profile = NativeProfileBinding(store, launch_snapshot=snapshot,
@@ -1161,58 +1217,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             if stop_gate_busy:
                 native_profile.recheck_startup_stop = startup_stop_recheck
         except BaseException:
-            try:
-                if native_instance is not None:
-                    native_instance.close()
-            finally:
-                store.close()
+            store.close()
             raise
-    # Normal first use establishes the durable shared owner. Existing owner
-    # loss, STOP and uncertain outcomes retain their original repair boundary.
-    if (not cookie_rejected_for_recovery and not stop_recovery_required and
-            (config.pixiv_cookie_file is not None or config.external_vault_root is not None or
-             (config.profile_root is not None and
-              registration.get('managed_network_stop_scope') is not None))):
-        if config.profile_root is None and config.pixiv_cookie_file is not None:
-            # Preserve the CLI's existing invalid-Cookie diagnostic before
-            # attempting any network-stop ownership migration. This is only
-            # the bounded local Cookie-file parser: no GET or POST is issued.
-            from .pixiv_read_client import _read_cookies, CookieSourceRejected
-            try:
-                _read_cookies(config.pixiv_cookie_file)
-            except CookieSourceRejected:
-                from .native_auth_result import NativeAuthResult
-                print(NativeAuthResult('cookie_unreadable').message, file=sys.stderr)
-                return 2
-        from .managed_network_stop_shared_scope import SharedStopOwnerAbsent
-        profile_stop_scope = registration.get('managed_network_stop_scope')
-        try:
-            if deadline is None:
-                deadline = startup_lock_deadline()
-            shared_network_stop_scope = open_shared_stop(profile_stop_scope, deadline=deadline)
-            registration['shared_network_stop_scope'] = shared_network_stop_scope
-            registration['startup_stop_deadline'] = deadline
-            if profile_stop_scope is not None:
-                profile_stop_scope.shared_owner = shared_network_stop_scope
-            if native_profile is not None:
-                native_profile.shared_network_stop_scope = shared_network_stop_scope
-        except ManagedNetworkGateStorageError as gate_error:
-            # Keep the offline settings page, with the bounded local cause.
-            from .native_auth_result import NativeAuthResult
-            from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
-            code = ('busy' if isinstance(gate_error, ManagedNetworkGateBusy) else
-                    'uncertain' if isinstance(gate_error, SharedGetOutcomeUncertain) else
-                    'owner_absent' if isinstance(gate_error, SharedStopOwnerAbsent) else
-                    'local_unavailable')
-            if config.profile_root is None:
-                print(NativeAuthResult(code).message, file=sys.stderr)
-                return 2
-            native_profile.auth_startup_result = NativeAuthResult(code)
-            if code == 'busy':
-                native_profile.recheck_startup_stop = startup_stop_recheck
-            stop_recovery_required = True
-            stop_gate_busy = isinstance(gate_error, ManagedNetworkGateBusy)
     try:
+        # Normal first use establishes the durable shared owner. Existing owner
+        # loss, STOP and uncertain outcomes retain their original repair boundary.
+        if (not cookie_rejected_for_recovery and not stop_recovery_required and
+                (config.pixiv_cookie_file is not None or config.external_vault_root is not None or
+                 (config.profile_root is not None and
+                  registration.get('managed_network_stop_scope') is not None))):
+            if config.profile_root is None and config.pixiv_cookie_file is not None:
+                # Preserve the CLI's existing invalid-Cookie diagnostic before
+                # attempting any network-stop ownership migration. This is only
+                # the bounded local Cookie-file parser: no GET or POST is issued.
+                from .pixiv_read_client import _read_cookies, CookieSourceRejected
+                try:
+                    _read_cookies(config.pixiv_cookie_file)
+                except CookieSourceRejected:
+                    from .native_auth_result import NativeAuthResult
+                    print(NativeAuthResult('cookie_unreadable').message, file=sys.stderr)
+                    return 2
+            from .managed_network_stop_shared_scope import SharedStopOwnerAbsent
+            profile_stop_scope = registration.get('managed_network_stop_scope')
+            try:
+                if deadline is None:
+                    deadline = startup_lock_deadline()
+                shared_network_stop_scope = open_shared_stop(profile_stop_scope, deadline=deadline)
+                registration['shared_network_stop_scope'] = shared_network_stop_scope
+                registration['startup_stop_deadline'] = deadline
+                if profile_stop_scope is not None:
+                    profile_stop_scope.shared_owner = shared_network_stop_scope
+                if native_profile is not None:
+                    native_profile.shared_network_stop_scope = shared_network_stop_scope
+            except ManagedNetworkGateStorageError as gate_error:
+                # Keep the offline settings page, with the bounded local cause.
+                from .native_auth_result import NativeAuthResult
+                from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+                code = ('busy' if isinstance(gate_error, ManagedNetworkGateBusy) else
+                        'uncertain' if isinstance(gate_error, SharedGetOutcomeUncertain) else
+                        'owner_absent' if isinstance(gate_error, SharedStopOwnerAbsent) else
+                        'local_unavailable')
+                if config.profile_root is None:
+                    print(NativeAuthResult(code).message, file=sys.stderr)
+                    return 2
+                native_profile.auth_startup_result = NativeAuthResult(code)
+                if code == 'busy':
+                    native_profile.recheck_startup_stop = startup_stop_recheck
+                stop_recovery_required = True
+                stop_gate_busy = isinstance(gate_error, ManagedNetworkGateBusy)
         # The native owner lock is already held. Every exception before the
         # UI's later shutdown-finally must release that exact original lock.
         if config.novel_download_root is not None:
@@ -1292,12 +1344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     script=None if getattr(sys, 'frozen', False) else str(launcher),
                     frozen=bool(getattr(sys, 'frozen', False)), startup_args=tuple(args_for_uri))
     except BaseException:
-        try:
-            if native_profile is not None:
-                native_profile.close()
-        finally:
-            if native_instance is not None:
-                native_instance.close()
+        if native_profile is not None:
+            native_profile.close()
         raise
     # Capture the ASGI service that THIS invocation creates; a previous
     # owner's app.state resource must never be closed by a second launch.
@@ -1308,7 +1356,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
     _prior_service = getattr(_owned_app.state, _SERVICE_KEY, None)
     _launched_service = None
-    entered_ui_run = False
     try:
         if (config.profile_reference_unavailable or cookie_rejected_for_recovery
                 or stop_recovery_required):
@@ -1368,6 +1415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     register_profile_recovery(native_profile, stop_get_uncertain=True)
                 else:
                     register_profile_recovery(native_profile, stop_migration_required=True)
+        progress.enter_window_loop()
         entered_ui_run = True
         ui.run(
             host=config.host,
@@ -1400,14 +1448,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         and not getattr(_launched_service, "closing", False)):
                     _launched_service.close()
             finally:
-                try:
-                    if (native_profile is not None
-                            and (_launched_service is None
-                                 or getattr(_launched_service, "closed", False))):
-                        native_profile.close()
-                finally:
-                    if native_instance is not None:
-                        native_instance.close()
+                if (native_profile is not None
+                        and (_launched_service is None
+                             or getattr(_launched_service, "closed", False))):
+                    native_profile.close()
         except (ValueError, OSError):
             if entered_ui_run and config.native and sys.platform == 'win32' and getattr(sys, 'frozen', False):
                 from .native_instance import NativeAppRuntimeError

@@ -48,6 +48,55 @@ CATEGORY_LABELS = {
     'jobs': 'ジョブ履歴',
 }
 
+# 復元の案内（画面表示用）。アプリに復元機能はないため、手作業の手順として事実だけを書く。
+# 範囲は collect_service_backup_targets の許可リスト、除外は _FORBIDDEN_EXTENSIONS と上記 docstring に対応する。
+_RESTORE_SCOPE_DETAILS = {
+    'storage': '管理保存領域の台帳・索引（JSON / SQLite）、世代の索引と journal、各作品の receipt.json、'
+               '隔離の記録（画像本体は除く）、フォロー同期の情報',
+    'learning': '発見・学習の履歴（learning.sqlite3 と付随の JSON）、おすすめの好みの設定',
+    'preferences': 'preferences.sqlite3（設定）',
+    'jobs': '取得・小説・うごイラ・一括実行・拡張機能のジョブ履歴、管理保存領域の requests 内の JSON',
+}
+RESTORE_GUIDE_TITLE = '復元のしかた（手作業の手順。アプリに復元機能はありません）'
+RESTORE_GUIDE_SECTIONS = (
+    ('scope', '1. 復元できる範囲（バックアップに入っているもの）', (
+        *(f'・{CATEGORY_LABELS[cat]}: {_RESTORE_SCOPE_DETAILS[cat]}' for cat in CATEGORY_ORDER),
+        'バックアップ内では data/ 以下に、区分ごとのフォルダ（storage / learning / preferences / jobs）で入っています。',
+        '起動時の接続状況により、存在する区分だけが入ります（作成完了の「保存した内容」で確認できます）。',
+    )),
+    ('excluded', '2. 対象外（バックアップに入らないもの）', (
+        '・画像本体（静止画・うごイラ・動画。隔離中の画像本体も含む）。画像の保存領域は別に保全してください。',
+        '・キャッシュ、Cookie・認証情報、保管庫（vault）、暗号化ファイル、書き出しの ZIP / EPUB。'
+        '復元後に必要なら再ログイン・再設定が要ります。',
+        '・旧ライブラリのデータベース（読み取り専用の参照元）。',
+    )),
+    ('manifest', '3. manifest の確認方法', (
+        '・バックアップ先の PixivVault_Backup_日時_英数8桁 フォルダの直下にある manifest.json を、テキストで開きます。',
+        f'・format が {BACKUP_FORMAT}、includes_images が false であることを確認します。',
+        '・files の各項目の path / bytes / sha256 が、フォルダ内の実ファイルのサイズと SHA-256 に一致することを照合します'
+        '（PowerShell: Get-FileHash -Algorithm SHA256 "ファイル"）。'
+        'summary の file_count が files の件数と同じで、manifest に無いファイルがフォルダ内に無いことも確かめます。',
+        '・entries_sha256 は files 全体の要約ハッシュで、アプリの検証が使います。手作業では項目ごとの照合で足ります。',
+        '・アプリ内の検証は、バックアップ作成直後に自動で行われます（完了表示の「作成したファイルを確認しました」）。'
+        '保存済みのバックアップを後から選んで検証する画面はありません。',
+    )),
+    ('steps', '4. 安全な復元手順（現行を上書きしない順序・手作業）', (
+        '1) アプリを終了します（動作中は台帳や DB が書き換えられるため）。',
+        '2) 復元したいバックアップのフォルダを、別のフォルダへコピーします。元のバックアップには触らず、'
+        'コピー側で上の manifest 照合をし、data/ 以下の中身を確認します。',
+        '3) 現行データを上書きしないために、まず現行の対象フォルダ・ファイルを別の場所へコピーして退避します（差し替えはその後）。'
+        '-wal / -shm / -journal の付随ファイルもまとめて退避します。',
+        '4) 戻す範囲を決めて差し替えます。台帳・世代の索引・receipt.json は食い違いを避けるため一組で戻します。'
+        '管理保存領域の復元先にある active-generations の台帳関連ファイル（.journal / .mark を含む）は先にまとめて退避し、復元先から取り除いてからバックアップ内の一式をコピーします。'
+        '差し替え先に古い .sqlite3-wal / .sqlite3-shm が残る場合は、退避したうえで取り除きます。',
+        '・戻し先: data/storage/managed は管理保存領域、data/storage/following はフォロー同期、'
+        'data/learning は学習・おすすめ、data/preferences は設定、data/jobs は各ジョブの保存先です。',
+        '・名前が違うもの: data/jobs の managed- / sandbox- / novel- / ugoira- / extension-jobs.sqlite3 は元では jobs.sqlite3、'
+        'extension-bindings.sqlite3 は bindings.sqlite3 です。',
+        '5) アプリを起動して内容を確認します。問題があれば退避したデータを元に戻します。',
+    )),
+)
+
 
 class LightweightBackupError(ValueError):
     """Typed user-safe backup failure with fixed diagnostic code."""

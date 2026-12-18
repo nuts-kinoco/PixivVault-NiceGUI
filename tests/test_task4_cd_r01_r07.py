@@ -27,7 +27,9 @@ def click(button):
     pending=set(background_tasks.running_tasks);callback(NS());return pending
 
 
-def find(view,text):return [b for b in view.body.descendants() if isinstance(b,ui.button) and b.text==text]
+def find_withdrawal(view):
+    return [item for item in view.body.descendants() if isinstance(item, ui.menu_item)
+            and item.props.get('data-testid') == 'recommend-ctx-dismiss-superlike-123']
 
 
 @pytest.mark.asyncio
@@ -39,7 +41,7 @@ async def test_c_withdraw_superlike_keeps_verdict_is_idempotent_and_undoable(tmp
     try:
         with client:
             view=RecommendView(NS(recommendations=controller));view.active=True;await view.refresh()
-            buttons=find(view,'SuperLikeを取り下げる')
+            buttons = find_withdrawal(view)
             assert len(buttons)==1
             first=click(buttons[0]);click(buttons[0])  # rapid double click
             await settle(first)

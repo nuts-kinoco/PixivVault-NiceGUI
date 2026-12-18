@@ -57,6 +57,7 @@ class ViewerBackupView:
         if self.closed or not self.active or self.busy:return
         self.external_viewer_settings_button.set_visibility(False)
         epoch=self.epoch;self.busy=True;self.refresh_button.disable()
+        self.status.set_text('バックアップ一覧を読み込んでいます…')
         incoming_images=None
         try:
             if self.legacy_mode:
@@ -72,7 +73,8 @@ class ViewerBackupView:
                     f'{len(rows)} 作者' + (f'・画像を確認できない作者 {errors} 件' if errors else '')
                     if rows or errors else 'バックアップ日時が登録された作者はいません。')
             else:
-                self.status.set_text(f'{len(rows)} 作者' + (f'・確認できない履歴 {len(errors)} 件' if errors else ''))
+                self.status.set_text((f'{len(rows)} 作者' + (f'・確認できない履歴 {len(errors)} 件' if errors else ''))
+                                     if rows or errors else 'まだバックアップ済みの作者がありません。')
             from ..shared_events import emit_shared
             suffix = ' 確認できない履歴があります。' if errors else ''
             emit_shared(self.services, f'直近のバックアップ: {len(rows)}件の履歴を表示しました。{suffix}',
@@ -168,7 +170,7 @@ class ViewerBackupView:
         changed=self.active!=bool(active);self.active=bool(active)
         if changed:
             self.epoch += 1
-            self._tiles_revision += 1
+            self._publish_tiles(())
         if not self.active:
             self.external_viewer_settings_button.set_visibility(False)
         if not self.active and self._images is not None:

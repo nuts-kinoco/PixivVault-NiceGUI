@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import json
 from copy import deepcopy
 from dataclasses import replace
+from .acquisition_stop import stop_code
 from .learning_prefetch import peek_learning_image
 from .learning_service import LearningService, notify_shadow, shadow_judgments
 from .legacy.database import normalize_tag
@@ -46,6 +47,7 @@ class _Reader:
         self.reader = reader
         self.is_current = is_current
         self.stopped = False
+        self.acquisition_stop = None
     def __getattr__(self, name):
         target = getattr(self.reader, "search_recommendation_illusts" if name == "search_illusts" and hasattr(self.reader, "search_recommendation_illusts") else name)
         def checkpoint():
@@ -63,6 +65,10 @@ class _Reader:
                 with lane_scope(lane), request_scope(checkpoint=checkpoint):
                     result = target(*args, **kwargs)
             except Exception as exc:
+                if stop_code(exc):
+                    # A failed source is skippable; a gate refusal is not.
+                    self.stopped = True
+                    self.acquisition_stop = exc
                 if self.stopped and not isinstance(exc, discovery_engine.DiscoveryAcquisitionStopped):
                     raise discovery_engine.DiscoveryAcquisitionStopped('discovery acquisition stopped') from exc
                 raise
@@ -399,6 +405,8 @@ class DiscoveryLearningService(LearningService):
         try:
             reader.require_identity()
         except discovery_engine.DiscoveryAcquisitionStopped:
+            if reader.acquisition_stop is not None:
+                raise reader.acquisition_stop from None
             return None
         following = self.following() if callable(self.following) else self.following
         saved = self.saved_ids() if callable(self.saved_ids) else self.saved_ids
@@ -414,6 +422,8 @@ class DiscoveryLearningService(LearningService):
         pending = [c for wid,c in self._candidates.items() if wid not in excluded and c.get('author_id') not in hidden_authors]
         result = discovery_engine.get_next_batch(n=30, sources=SOURCES,
                     exclude_ids=excluded | {c['work_id'] for c in pending}, db=facade, client=reader)
+        if reader.acquisition_stop is not None:
+            raise reader.acquisition_stop from None
         valid, rejected = [], False
         for candidate in result.items:
             if candidate.get('author_id') in hidden_authors: continue

@@ -200,15 +200,14 @@ def test_design_tokens_are_css_variables_with_original_dark_values():
     assert LIGHT['--pv-page'].lower() == '#f8f9ff'
 
 
-def test_title_and_tabs_use_sans_and_the_original_title_size():
+def test_shell_retains_original_title_size_and_uses_approved_fonts():
     title = re.search(r'\.pv-title\s*\{([^}]*)\}', CSS).group(1)
     assert 'font-size:32px' in title.replace(' ', '') and 'font-weight:700' in title.replace(' ', '')
-    assert 'Mincho' not in title
-    tab = re.search(r'\.pv-tab\s*\{([^}]*)\}', CSS).group(1)
-    assert 'Mincho' not in tab
     assert DARK['--pv-ui-font'].startswith('"Noto Sans JP"')
+    assert DARK['--pv-heading-font'].startswith('"Yu Mincho"')
     assert re.search(r'body\s*\{[^}]*font-family:var\(--pv-ui-font\)', CSS)
-    assert re.search(r'\.pv-dialog-title\s*\{[^}]*Yu Mincho', CSS)
+    assert re.search(r':is\(\.pv-dialog-title,[^{]*\.pv-nav \.pv-tab[^{]*'
+                     r'\{[^}]*font-family:var\(--pv-heading-font\)', CSS)
 
 
 def test_selected_tab_ground_is_the_measured_original_color_over_transparent_unselected():

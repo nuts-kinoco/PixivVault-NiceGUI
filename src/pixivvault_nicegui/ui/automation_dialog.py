@@ -6,13 +6,20 @@ import sqlite3
 
 from nicegui import ui
 
-from .action_controls import notify_action, secondary_button
+from .action_controls import control_tooltip, dialog_actions, notify_action, secondary_button
 from .management_dialog import managed_dialog
 from .metadata_view import MetadataView
-from .scheduler_view import SchedulerView
+from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
+from .scheduler_view import SchedulerView, format_next_due
 from .shared_log_view import SharedLogView
 
 PROCESSES = {'scheduler': '定期チェック', 'metadata': 'メタデータ補完'}
+
+
+def _automation_log_entry(entry):
+    # Existing shared records use fixed lead-ins from the scheduler and
+    # metadata workers, including their acquisition-stop messages.
+    return entry.message.startswith(('☆ お気に入り自動チェック', '定期チェックの', 'メタデータ自動処理'))
 
 
 @dataclass(frozen=True)
@@ -30,9 +37,11 @@ class Summary:
 
 
 def summaries(services):
+    from ..request_policy import is_rate_stop_notice
     policy = getattr(services, '_request_retry', None)
-    blocked = policy is not None and any(
-        record.get('stop_cause') in {'durable_gate', 'shared_limit', 'own_limit', 'gate_unverified'}
+    rate_stopped = bool(getattr(policy, '_rate_stopped', False))
+    blocked = rate_stopped or policy is not None and any(
+        record.get('stop_cause') in {'durable_gate', 'gate_unverified'} or is_rate_stop_notice(record)
         for record in policy.progress_snapshot() if record['phase'] == 'stopped')
     scheduler = services.managed_schedule_runner
     schedule = getattr(scheduler, 'display_state', None)
@@ -55,9 +64,13 @@ def summaries(services):
         failure = scheduler.display_failure
         status = ('停止要求中（通信完了待ち）' if phase == 'stopping' else
                   '実行中' if phase == 'running' else '停止（設定 OFF）' if not enabled else
+                  PROCESS_RATE_STOP_MESSAGE if rate_stopped else
                   '取得停止中' if blocked else '停止しました' if phase == 'stopped' else
                   '要確認' if failure else '予定待ち')
-        periodic = Summary(status, state.last_due_utc, None if status == '停止（設定 OFF）' else state.next_due_utc, failure,
+        next_display = (None if status == '停止（設定 OFF）' or not state.next_due_utc
+                        else format_next_due(state.next_due_utc))
+        last_display = format_next_due(state.last_due_utc) if state.last_due_utc else None
+        periodic = Summary(status, last_display, next_display, failure,
                            blocked and enabled, phase in {'running', 'stopping'})
     if services.managed_downloads is None:
         metadata = Summary('利用不可')
@@ -79,7 +92,7 @@ def summaries(services):
         elif enabled is None:
             state = '状態を確認できません'
         elif blocked:
-            state = '取得停止中'
+            state = PROCESS_RATE_STOP_MESSAGE if rate_stopped else '取得停止中'
         elif stopped == 'cancelled':
             state = '停止しました'
         else:
@@ -108,7 +121,7 @@ class AutomationDialog:
         with button:
             self.badge = ui.badge('').props('floating color=negative aria-hidden=true')
             self.badge.set_visibility(False)
-            self.tooltip = ui.tooltip('自動処理')
+        self.tooltip = control_tooltip(button, '自動処理')
         self.timer = ui.timer(1, self.tick, immediate=False)
 
     def build_status(self):
@@ -133,12 +146,14 @@ class AutomationDialog:
         except Exception:
             return
         notify_action('定期チェックとメタデータ補完は「自動処理」に移りました',
-                      important=True, return_focus=self.button)
+                      timeout=6, close_button=True, return_focus=self.button)
 
     def refresh_summary(self):
         current = summaries(self.services)
         previous = self.current
         if current == previous:
+            if self.dialog is not None and self.dialog.value:
+                self.render_recovery_actions()
             return
         self.current = current
         events = []
@@ -203,12 +218,29 @@ class AutomationDialog:
                 self.labels[key].set_text(item.line(key))
                 self.ack_buttons[key].set_visibility(bool(item.failure) and key not in self.acknowledged)
                 self.confirmed[key].set_visibility(bool(item.failure) and key in self.acknowledged)
-                self.recover_buttons[key].set_visibility(item.stopped)
                 if key == 'scheduler' and key in self.views:
-                    self.views[key].update_automation_controls(item.state, item.running)
+                    self.views[key].update_automation_controls(item.state, item.running, next_display=item.next)
             label = self.preference_labels.get(key)
             if label is not None and not label.is_deleted:
                 label.set_text(item.line(key))
+        if self.dialog is not None:
+            self.render_recovery_actions()
+
+    def render_recovery_actions(self):
+        shared = self.shell.get_recovery_view
+        status = self.shell.request_status_view
+        can_confirm = status is not None and status.confirm_button.visible and status.confirm_button.enabled
+        available = shared.entry.enabled if shared is not None else can_confirm
+        if shared is not None:
+            reason = shared.busy_reason.text
+        else:
+            reason = 'この画面で再確認できる通信記録がありません。画面上部の停止の詳細を確認してください。'
+        for key, button in self.recover_buttons.items():
+            stopped = self.current[key].stopped
+            button.set_visibility(stopped)
+            button.set_enabled(available)
+            self.recovery_reasons[key].set_text(reason if stopped and not available else '')
+            self.recovery_reasons[key].set_visibility(stopped and not available)
 
     def acknowledge(self, key):
         if self.current[key].failure:
@@ -236,14 +268,13 @@ class AutomationDialog:
         self.focus_tab()
 
     def build(self):
-        self.labels, self.ack_buttons, self.confirmed, self.recover_buttons = {}, {}, {}, {}
+        self.labels, self.ack_buttons, self.confirmed, self.recover_buttons, self.recovery_reasons = {}, {}, {}, {}, {}
         self.dialog = managed_dialog().props('no-refocus data-testid=automation-dialog')
         with self.dialog, ui.card().classes('pv-automation-dialog'):
             with ui.row().classes('w-full items-center justify-between gap-1'):
                 title = ui.label('自動処理').classes('pv-dialog-title').props('role=heading aria-level=2')
                 self.dialog.props['aria-labelledby'] = title.html_id
                 self.dialog.props['aria-modal'] = 'true'
-                self.close_button = secondary_button('閉じる', self.dialog.close, testid='automation-close')
             for key in PROCESSES:
                 with ui.row().classes('w-full items-center gap-1'):
                     self.labels[key] = ui.label('').classes('pv-subtitle')
@@ -252,6 +283,8 @@ class AutomationDialog:
                     self.confirmed[key] = ui.label('確認済み').classes('pv-subtitle')
                     self.recover_buttons[key] = secondary_button('取得停止の確認・回復', self.open_recovery,
                                                                  testid=f'automation-recover-{key}')
+                    self.recovery_reasons[key] = ui.label().classes('pv-subtitle').props('role=status')
+                    self.recover_buttons[key].props['aria-describedby'] = self.recovery_reasons[key].html_id
             with ui.row().classes('w-full gap-1').props('role=tablist aria-label=自動処理の詳細') as tablist:
                 for key, label in PROCESSES.items():
                     self.tabs[key] = secondary_button(label, lambda _, key=key: self.select(key),
@@ -274,8 +307,11 @@ class AutomationDialog:
                     panel.props['aria-labelledby'] = self.tabs[key].html_id
                     self.tabs[key].props['aria-controls'] = panel.html_id
                     self.tabs[key].set_enabled(self.available(key))
-                self.log = SharedLogView(self.services.shared_log, following=self.services.following_sync)
+                self.log = SharedLogView(self.services.shared_log, following=self.services.following_sync,
+                                         entry_filter=_automation_log_entry)
                 self.log.show_tab('download')
+            with dialog_actions():
+                self.close_button = secondary_button('閉じる', self.dialog.close, outline=True, testid='automation-close')
         self.dialog.on('keydown', js_handler='''event => {
             if (event.key === 'Escape' && (event.isComposing || event.keyCode === 229))
                 event.stopPropagation();
@@ -286,10 +322,14 @@ class AutomationDialog:
     async def open_recovery(self):
         if self.shell.get_recovery_view is not None:
             await self.shell.get_recovery_view.open()
-        elif self.shell.request_status_view is not None:
-            self.dialog.close()
+        else:
             view = self.shell.request_status_view
-            await view.confirm_gate()
+            if view is not None and view.confirm_button.visible and view.confirm_button.enabled:
+                self.dialog.close()
+                if self.client.has_socket_connection:
+                    self.client.run_javascript(
+                        f"document.getElementById('{view.stop_details.html_id}').open = true")
+                await view.confirm_gate()
 
     def select(self, key):
         if not self.available(key) and any(self.available(k) for k in PROCESSES):
@@ -303,7 +343,7 @@ class AutomationDialog:
                 self.views[key] = factory(self.services, hosted=True)
                 if key == 'scheduler':
                     summary = self.current[key]
-                    self.views[key].update_automation_controls(summary.state, summary.running)
+                    self.views[key].update_automation_controls(summary.state, summary.running, next_display=summary.next)
         for name, panel in self.panels.items():
             active = key == name
             panel.set_visibility(active)

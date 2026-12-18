@@ -16,15 +16,16 @@ from uuid import uuid4
 from nicegui import ui
 
 from ..job_service import UNFINISHED
+from ..media_jobs import MediaJobs
 from ..job_failure import job_failure_text
 from ..failed_records_state import CATEGORIES, classify_reason, _csv_safe
-from .action_controls import danger_button
+from .action_controls import danger_button, dialog_actions, dialog_card, primary_button, secondary_button
 from .download_status_details import DownloadStatusDetails
 from .management_dialog import focus_after_dialog, managed_dialog
 
 
 LABELS = {"queued": "待機中", "running": "実行中", "paused": "一時停止",
-          "stopping": "停止中", "done": "完了", "error": "エラー", "stopped": "停止"}
+          "stopping": "停止処理中", "done": "完了", "error": "エラー", "stopped": "停止"}
 JOB_ICONS = {
     "queued": "schedule", "running": "autorenew", "paused": "pause",
     "stopping": "pause", "error": "warning", "stopped": "o_stop_circle",
@@ -50,10 +51,12 @@ def _failure_category(job):
     category = {
         'http_not_found': 'not_found', 'http_forbidden': 'permission_age',
         'operation_timeout': 'communication',
+        'read_deadline': 'communication', 'read_response_rejected': 'communication',
         'permission_denied': 'save_dest', 'disk_full': 'save_dest',
         'storage_capacity': 'save_dest', 'novel_storage_io': 'save_dest',
+        'target_exists_conflict': 'save_dest',
         'image_format_invalid': 'format', 'image_size_limit': 'format',
-        'ugoira_mp4_failed': 'format', 'response_too_large': 'format',
+        'ugoira_mp4_failed': 'format', 'response_too_large': 'format', 'ugoira_response_too_large': 'format',
     }.get(job.error_code)
     return category or classify_reason(job_failure_text(job.error_code))
 
@@ -115,7 +118,7 @@ async def _accepted_call(function, *args, **kwargs):
 
 
 class DownloadView:
-    def __init__(self, services):
+    def __init__(self, services, *, on_open_preferences=None):
         self.services = services
         self.client = ui.context.client
         self.active, self.closed, self.busy = True, False, False
@@ -136,16 +139,21 @@ class DownloadView:
                 self.search_input.on("update:model-value", self._search_event,
                     js_handler=f"value => emit({{value, epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props("data-testid=download-count")
-            ui.label("移植検証用：架空画像の全ページを専用フォルダーへ保存します").classes("pv-subtitle")
-            self.notice = ui.label().props("data-testid=download-notice role=status")
+            ui.label("架空画像の全ページを専用フォルダーへ保存します").classes("pv-subtitle")
+            with ui.row().classes("w-full items-center gap-2"):
+                self.notice = ui.label().props("data-testid=download-notice role=status")
+                self.settings_button = secondary_button(
+                    "設定を開く", on_open_preferences, outline=True,
+                    testid="download-open-settings")
+                self.settings_button.set_visibility(
+                    on_open_preferences is not None and services.jobs is None)
             self.details = DownloadStatusDetails(self, managed=False)
             with ui.row().classes("pv-download-body w-full"):
                 self.list = ui.column().classes("pv-jobs-scroll pv-download-candidates").props("data-testid=download-candidates")
                 with ui.column().classes("pv-download-targets"):
                     self.selection_count = ui.label().props("data-testid=download-selection")
                     self.targets = ui.column().classes("w-full gap-1")
-                    self.submit_button = ui.button("キューへ追加", color=None).props(
-                        "flat no-caps data-testid=download-submit")
+                    self.submit_button = primary_button("キューへ追加", testid="download-submit")
                     self.submit_button.on("click", self._submit_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision}})}}")
                     ui.label("保存先のファイルはキューの削除では消えません").classes("pv-subtitle")
@@ -303,6 +311,7 @@ class DownloadView:
             self.closed = True
             self.active = False
             self.epoch += 1
+            self.details.close()
 
 
 class QueueView:
@@ -361,6 +370,7 @@ class QueueView:
                     self.queue_heading.on('dblclick', self.toggle_log)
                     self.queue_heading.on('keydown', self.toggle_log,
                         js_handler="e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); emit(); } }")
+                    self.log_toggle = secondary_button('ログを隠す', self.toggle_log, testid='queue-log-toggle')
                 self.search_input = ui.input(placeholder="タイトル・IDで検索" if failed_only else "作者名・作品IDで絞り込む").props(
                     f"outlined dense clearable debounce=200 data-testid={self.prefix}-search").classes("pv-search")
                 self.search_input.on("update:model-value", self._search_event,
@@ -396,7 +406,7 @@ class QueueView:
             if not failed_only:
                 with ui.row().classes("pv-job-chips"):
                     for state, label in {"all": "すべて", **LABELS}.items():
-                        button = ui.button(color=None).props(f"flat dense no-caps data-testid=queue-filter-{state}").classes('pv-failure-chip')
+                        button = ui.button(color=None).props(f"flat dense no-caps data-testid=queue-filter-{state}").classes('pv-queue-state-chip')
                         with button, ui.element('div').classes('pv-failure-chip-text'):
                             ui.label(label).classes('inline')
                             self.chip_counts[state] = ui.label().classes('pv-failure-chip-count')
@@ -409,10 +419,6 @@ class QueueView:
                     with self.select_mode_button:
                         ui.tooltip("選ぶ")
                     self.select_all_button = ui.button("この絞り込みの全件を選ぶ", color=None).props("flat data-testid=queue-select-all")
-                    self.select_clear_button = ui.button(icon="close", color=None).classes("pv-hit28").props("flat dense round data-testid=queue-select-clear")
-                    self.select_clear_button.props["aria-label"] = "選択モードを終了"
-                    with self.select_clear_button:
-                        ui.tooltip("選択モードを終了")
                     self.bulk_delete_button = ui.button("まとめて削除", icon="delete_outline", color=None).props("flat data-testid=queue-bulk-delete")
                     self.bulk_delete_button.on("click", self._bulk_delete_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision,viewGeneration:d.viewGeneration}})}}")
@@ -424,6 +430,10 @@ class QueueView:
                         button.on("click", lambda e, action=action: self._bulk_event(e, action),
                             js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision,viewGeneration:d.viewGeneration}})}}")
                         self.bulk_buttons[action] = button
+                    self.select_clear_button = ui.button(icon="close", color=None).classes("pv-hit28 ml-auto").props("flat dense round data-testid=queue-select-clear")
+                    self.select_clear_button.props["aria-label"] = "選択モードを終了"
+                    with self.select_clear_button:
+                        ui.tooltip("選択モードを終了")
                     for button, callback in ((self.select_mode_button, self.enter_selection),
                                              (self.select_all_button, self.select_all_filtered),
                                              (self.select_clear_button, self.exit_selection)):
@@ -437,7 +447,7 @@ class QueueView:
             if not failed_only:
                 self.list.on('dblclick', self.toggle_log,
                     js_handler="e => { if (!e.target.closest('button, input, [role=checkbox], a')) emit(); }")
-            with ui.row().classes("w-full items-center justify-end"):
+            with ui.row().classes("w-full items-center justify-end") as self.pager:
                 self.previous = ui.button(icon="chevron_left", color=None).classes("pv-hit28").props(f"flat dense data-testid={self.prefix}-previous")
                 self.previous.props["aria-label"] = "前のページ"
                 with self.previous:
@@ -472,6 +482,7 @@ class QueueView:
             self._log_expanded = not self._log_expanded
             self.log_heading.set_visibility(not self._log_expanded)
             self.log_container.set_visibility(not self._log_expanded)
+            self.log_toggle.set_text('ログを表示' if self._log_expanded else 'ログを隠す')
             if not self._log_expanded:
                 self._scroll_log_to_end()
 
@@ -500,6 +511,11 @@ class QueueView:
             self.query = str(text or "").strip().casefold()
             self.page = 0
             self.refresh()
+
+    def _clear_search(self):
+        if self._valid():
+            self.search_input.set_value('')
+            self.search('')
 
     def _filter_event(self, event, state):
         if self._valid() and _browser_event(event, epoch=self.epoch):
@@ -693,6 +709,11 @@ class QueueView:
                 dialog.delete()
         if confirmed and self._valid(epoch) and generation == self.view_generation:
             await self.apply_failure_action('delete', targets)
+        if self._valid(epoch) and generation == self.view_generation:
+            # The opener was disabled while confirming. If clearing removed
+            # the final error, return to the still-available refresh control.
+            focus_after_dialog(self.client, f'#{self.failure_clear.html_id}',
+                               f'#{self.refresh_button.html_id}')
 
     async def apply_failure_action(self, action, targets):
         service = self.services.jobs
@@ -745,8 +766,8 @@ class QueueView:
         service = self.services.jobs
         if service is None or service.faulted or self.bulk_busy or not self.selection_mode:
             return
-        frozen = tuple((job.job_id, job.control_revision) for job in service.snapshot()
-                       if job.job_id in self.selected)
+        selected_jobs = tuple(job for job in service.snapshot() if job.job_id in self.selected)
+        frozen = tuple((job.job_id, job.control_revision) for job in selected_jobs)
         selection_revision = self.selection_revision
         if not frozen:
             return
@@ -756,13 +777,18 @@ class QueueView:
         with self.root:
             host = ui.element("div").classes("pv-job-dialog-anchor").style("display:none")
         with host:
-            with managed_dialog(focus_after_update=True).props("transition-duration=150") as dialog, ui.card() as card:
-                heading = ui.label(f"選択した {len(frozen)} 件のジョブ履歴を削除しますか？")
+            with managed_dialog(focus_after_update=True).props("transition-duration=150") as dialog, dialog_card():
+                heading = ui.label(f"選択した {len(frozen)} 件のジョブ履歴を削除しますか？").classes('pv-dialog-title')
                 dialog.props["aria-labelledby"] = heading.html_id
-                ui.label("この履歴削除は取り消せません。実行中のジョブは停止します。")
+                names = [job.title or job.target_id for job in selected_jobs[:3]]
+                if len(selected_jobs) > len(names):
+                    names.append(f'ほか {len(selected_jobs) - len(names)} 件')
+                ui.label('、'.join(names)).classes('break-words')
+                if any(job.state in UNFINISHED for job in selected_jobs):
+                    ui.label("未完了の処理を停止します。")
                 ui.label("保存済みファイルは削除しません")
-                with ui.row():
-                    ui.button("キャンセル", on_click=lambda: dialog.submit(False)).classes('pv-focus-ring').props("flat autofocus")
+                with dialog_actions():
+                    secondary_button("キャンセル", lambda: dialog.submit(False)).props("autofocus")
                     danger_button("削除する", lambda: dialog.submit(True), testid='queue-bulk-delete-confirm')
 
         try:
@@ -932,7 +958,12 @@ class QueueView:
         if not self.failed_only:
             self._refresh_log()
         service = self.services.jobs
-        jobs = () if service is None else service.snapshot()
+        if isinstance(service, MediaJobs):
+            groups = service.snapshot_groups()
+            jobs = tuple(job for group in groups for job in group)
+        else:
+            jobs = () if service is None else service.snapshot()
+            groups = (jobs,)
         self._latest = jobs
         author_names = getattr(self.services, "managed_job_author_names", None)
         try:
@@ -960,19 +991,22 @@ class QueueView:
         if signature!=self._retained_signature:
             self._retained_signature=signature;self.retained_list.clear()
             with self.retained_list:
+                if offers:
+                    ui.label(f'保存保護のため保留中の更新（{len(offers)}件）').classes('pv-section-heading')
                 for entry in offers:
-                    with ui.row().classes('items-center'):
-                        ui.label(entry.title+' · '+entry.job_id).classes('pv-subtitle')
-                        button=ui.button('退避履歴を再試行',color=None).props(
-                            f'flat data-testid=retained-export-retry data-job-id={entry.job_id}')
+                    with ui.row().classes('w-full justify-between items-center'):
+                        with ui.column().classes('gap-0'):
+                            ui.label(entry.title+' · '+entry.job_id).classes('pv-subtitle')
+                            ui.label('以前保存したファイルを保護するため、同一作品の更新を保留しています').classes('pv-subtitle')
+                        button=secondary_button('再試行', outline=True, testid='retained-export-retry').props(f'data-job-id={entry.job_id}')
                         button.on('click',lambda event,jid=entry.job_id:self._retained_event(event,jid),
                             js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
         self.retained_list.set_visibility(bool(offers))
         error_count = sum(job.state == "error" for job in jobs)
         if self._on_failed_count is not None:
-            self._on_failed_count(error_count)
+            self._on_failed_count(error_count, has_retained_exports=bool(offers))
         if self.alongside_legacy:
-            self._has_failed_content = bool(offers or messages or error_count)
+            self._has_failed_content = bool(offers or messages or error_count or (service and service.faulted))
             self.root.set_visibility(self._has_failed_content)
         before = len(self.selected)
         self.selected.intersection_update(job.job_id for job in jobs)
@@ -984,20 +1018,28 @@ class QueueView:
         visible = matching[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
         # A new filter/page can produce the same IDs. Its handlers must still
         # belong to the new rendered generation, while progress keeps rows intact.
-        signature = (self.view_generation, bool(jobs), tuple(job.job_id for job in visible))
+        signature = (self.view_generation, bool(jobs), bool(offers), error_count, self.query, tuple(job.job_id for job in visible))
         if signature != self._rows_signature:
             self.list.clear()
             self.rows = {}
             self._rows_signature = signature
             for job in visible:
                 self.rows[job.job_id] = self._make_row(job)
-            if not visible:
+            if not visible and not (self.failed_only and offers and not error_count):
                 with self.list:
-                    ui.label("失敗したジョブはありません" if self.failed_only else (
+                    ui.label(("一致する失敗したジョブはありません" if error_count else
+                              "失敗したジョブはありません") if self.failed_only else (
+                        f"検索結果 0件（全{len(jobs)}件中）" if self.query else
                         "現在のジョブはありません" if not jobs else "該当するジョブはありません")).classes("pv-empty")
-        queued_ids = tuple(job.job_id for job in reversed(jobs) if job.state == "queued")
-        first_queued = queued_ids[0] if queued_ids else None
-        last_queued = queued_ids[-1] if queued_ids else None
+                    if self.query and not self.failed_only:
+                        secondary_button('検索をクリア', self._clear_search)
+        first_queued, last_queued = set(), set()
+        if not self.failed_only:
+            for group in groups:
+                queued_ids = [job.job_id for job in reversed(group) if job.state == "queued"]
+                if queued_ids:
+                    first_queued.add(queued_ids[0])
+                    last_queued.add(queued_ids[-1])
         for job in visible:
             row = self.rows[job.job_id]
             display_title, display_target = _novel_identity(job)
@@ -1010,8 +1052,8 @@ class QueueView:
                     f"作者 {author_id} · 作品 {job.target_id}" if author_id
                     else f"作品 {job.target_id}"
                 )
-            is_first_queued = job.state == "queued" and job.job_id == first_queued
-            is_last_queued = job.state == "queued" and job.job_id == last_queued
+            is_first_queued = job.job_id in first_queued
+            is_last_queued = job.job_id in last_queued
             rendering = (job.revision, job.job_id in self.busy, service.faulted,
                          self.selection_mode, job.job_id in self.selected,
                          display_title, display_target, is_first_queued, is_last_queued)
@@ -1091,7 +1133,7 @@ class QueueView:
             for action, button in row["buttons"].items():
                 button.props["data-revision"] = str(job.revision)
                 button.props["data-control-revision"] = str(job.control_revision)
-                button.set_visibility(not self.selection_mode)
+                button.set_visibility(not self.selection_mode and (action not in ('pause', 'resume', 'stop') or job.state not in ('done', 'stopped', 'error')))
                 button.set_enabled(job.state in ACTION_STATES[action] and job.job_id not in self.busy
                                    and not service.faulted)
                 button.update()
@@ -1109,6 +1151,7 @@ class QueueView:
             self.failure_retry_all.set_enabled(bool(matching) and not self.bulk_busy and not self._failure_confirming and service is not None and not service.faulted)
             self.failure_export.set_enabled(bool(matching))
             self.failure_clear.set_enabled(any(job.state == 'error' for job in jobs) and not self.bulk_busy and not self._failure_confirming and service is not None and not service.faulted)
+        self.pager.set_visibility(not self.failed_only or bool(matching))
         self.page_label.set_text(f"{self.page + 1} / {page_count}")
         self.previous.set_enabled(self.page > 0)
         self.next.set_enabled(self.page + 1 < page_count)
@@ -1153,15 +1196,20 @@ class QueueView:
             return
         action, job_id = data.get("action"), data.get("id")
         if action == "delete":
+            job = next((item for item in self.services.jobs.snapshot() if item.job_id == job_id), None) if self.services.jobs else None
+            if job is None:
+                return
             with self.root:
                 host = ui.element("div").classes("pv-job-dialog-anchor").style("display:none")
             with host:
-                with managed_dialog(focus_after_update=True).props("transition-duration=150") as dialog, ui.card() as card:
-                    heading = ui.label("ジョブを削除して未完了の処理を停止しますか？")
+                with managed_dialog(focus_after_update=True).props("transition-duration=150") as dialog, dialog_card():
+                    heading = ui.label(f"この履歴を一覧から削除しますか？ {job.title or job.target_id}").classes('pv-dialog-title')
                     dialog.props["aria-labelledby"] = heading.html_id
+                    if job.state in UNFINISHED:
+                        ui.label("未完了の処理を停止します。")
                     ui.label("保存済みファイルは削除しません").classes("pv-subtitle")
-                    with ui.row():
-                        ui.button("キャンセル", color=None, on_click=lambda: dialog.submit(False)).classes('pv-focus-ring').props("flat autofocus")
+                    with dialog_actions():
+                        secondary_button("キャンセル", lambda: dialog.submit(False)).props("autofocus")
                         danger_button("削除する", lambda: dialog.submit(True), testid='job-delete-confirm')
 
             try:

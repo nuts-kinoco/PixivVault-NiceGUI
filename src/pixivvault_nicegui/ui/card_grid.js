@@ -2,7 +2,7 @@ const CardThumbnail = {
   template: `
     <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
          :aria-busy="loading ? 'true' : undefined">
-      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="src" alt="" :loading="eager ? 'eager' : 'lazy'"
+      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="saved ? admitted : src" alt="" :loading="eager ? 'eager' : 'lazy'"
            :fetchpriority="first ? 'high' : undefined" decoding="async" />
       <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
            data-testid="thumbnail-loading">
@@ -22,10 +22,10 @@ const CardThumbnail = {
       </div>
     </div>
   `,
-  props: {src: String, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean},
+  props: {src: String, saved: Boolean, active: Boolean, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean},
   inject: ['observeThumbnail'],
   data() {
-    return {failed: false, loading: false, attempt: 0};
+    return {failed: false, loading: false, attempt: 0, admitted: undefined};
   },
   mounted() {
     if (this.src === null || this.missing) return;
@@ -33,17 +33,21 @@ const CardThumbnail = {
       this.near = near;
       this.updateLoading();
     }, visible => {
-      this.loading = visible && Boolean(this.$refs.image && !this.$refs.image.complete);
+      this.loading = visible && Boolean(this.$refs.image && (!this.$refs.image.complete || (this.saved && !this.admitted)));
     }, this.settle);
+    if (this.saved) this.updateLoading();
   },
   beforeUnmount() {
+    if (this.saved) libraryThumbs.release(this);
     this.tracking?.dispose();
   },
   watch: {
     src: {flush: 'post', handler() { this.updateLoading(); }},
+    active() { if (this.saved) this.updateLoading(); },
     retry() {
       if (this.failed) {
         this.failed = false;
+        this.admitted = undefined;
         this.attempt += 1;
         this.tracking?.update(null);
         this.$nextTick(this.updateLoading);
@@ -52,6 +56,9 @@ const CardThumbnail = {
   },
   methods: {
     updateLoading() {
+      if (this.saved && !this.admitted) {
+        libraryThumbs.request(this, this.active && this.src && !this.failed);
+      }
       if (!this.near || this.failed) return;
       const image = this.$refs.image;
       if (!this.src || !image) {
@@ -85,7 +92,7 @@ const ThumbnailProgress = {
         <div :style="{transform: 'scaleX(' + done / total + ')'}"></div>
       </div>
       <div v-if="failed" class="pv-image-progress-failed" aria-live="off">
-        {{ failed }} 件失敗。画面を開き直して再試行できます。
+        {{ failed }} 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。
       </div>
     </div>
   `,
@@ -116,29 +123,29 @@ export default {
       <template v-if="layout === 'library-author'">
         <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card pv-library-author-card"
              :data-author-id="card.work_id" :data-representative-id="card.representative_id"
-             @contextmenu="contextMenu($event, card)">
-          <div class="pv-library-thumb-wrap">
-            <div class="pv-library-author-open" role="button" :tabindex="grid_active ? 0 : -1"
-                 :aria-label="card.title" aria-haspopup="menu" data-testid="library-author-open"
-                 :aria-disabled="!grid_active || undefined"
-                 @click="openCard(card)" @keydown="onKey($event, card)">
+             @click="openCard(card)" @contextmenu="contextMenu($event, card)">
+          <div class="pv-library-author-open" role="button" :tabindex="grid_active ? 0 : -1"
+               :aria-label="card.title" aria-haspopup="menu" data-testid="library-author-open"
+               :aria-disabled="!grid_active || undefined"
+               @keydown="onKey($event, card)">
+            <div class="pv-library-thumb-wrap">
               <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
-                                 :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                                 :saved="card.saved_thumb" :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
             </div>
-            <q-btn icon="open_in_new" flat dense round class="pv-library-profile"
-                   :href="grid_active ? card.profile : undefined" :target="card.profile ? '_blank' : undefined"
-                   :rel="card.profile ? 'noopener noreferrer' : undefined" :disable="!grid_active || !card.profile"
-                   aria-label="pixivの作者ページ" data-testid="library-author-profile">
-              <q-tooltip>{{ card.profile ? 'pixivの作者ページを開く' : 'Pixivの作者IDを確認できません' }}</q-tooltip>
-            </q-btn>
+            <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
+            <div class="row pv-library-card-info" :title="card.work_count + '点 閲覧 ' + card.view_count + '回 ' + card.capacity">
+              <div>{{ card.work_count }}点</div><div>閲覧 {{ card.view_count }}回</div><div>{{ card.capacity }}</div>
+            </div>
+            <div v-if="card.managed" class="pv-library-card-info" :title="card.managed" data-testid="library-managed-capacity">
+              {{ card.managed }}
+            </div>
           </div>
-          <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
-          <div class="row pv-library-card-info" :title="card.work_count + '点 閲覧 ' + card.view_count + '回 ' + card.capacity">
-            <div>{{ card.work_count }}点</div><div>閲覧 {{ card.view_count }}回</div><div>{{ card.capacity }}</div>
-          </div>
-          <div v-if="card.managed" class="pv-library-card-info" :title="card.managed" data-testid="library-managed-capacity">
-            {{ card.managed }}
-          </div>
+          <q-btn icon="open_in_new" flat dense round class="pv-library-profile"
+                 :href="grid_active ? card.profile : undefined" :target="card.profile ? '_blank' : undefined"
+                 :rel="card.profile ? 'noopener noreferrer' : undefined" :disable="!grid_active || !card.profile"
+                 aria-label="Pixivの作者ページを開く" data-testid="library-author-profile" @click.stop>
+            <q-tooltip>{{ card.profile ? 'Pixivの作者ページを開く' : 'Pixivの作者IDを確認できません' }}</q-tooltip>
+          </q-btn>
         </div>
       </template>
       <template v-else-if="layout === 'library-page'">
@@ -150,7 +157,7 @@ export default {
              :data-page-no="card.page_no" @click="openCard(card)" @keydown="onKey($event, card)"
              @contextmenu="contextMenu($event, card)">
           <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
-                             :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                             :saved="card.saved_thumb" :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
           <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-library-card-info" :title="card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }} ／ {{ card.downloaded ? '保存済み' : '未保存' }}</div>
           <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="library-page-bookmark-count">
@@ -243,8 +250,9 @@ export default {
       <div class="pv-more-anchor" style="display:contents"></div>
       <span v-for="session in menuSession ? [menuSession] : []" :key="session.sequence"
             class="pv-card-menu-anchor" :style="{left: session.x + 'px', top: session.y + 'px'}">
-        <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu"
-                :data-testid="session.card.menu_id" @hide="onMenuHide(session)">
+        <q-menu ref="menu" no-parent-event no-refocus anchor="top left" self="top left" role="menu" class="pv-card-context-menu"
+                :id="session.focusId" :data-testid="session.card.menu_id"
+                @before-show="onMenuBeforeShow(session)" @hide="onMenuHide(session)">
           <q-item v-for="entry in session.card.menu" :key="entry.key" clickable
                   :data-testid="entry.testid" :disable="!entry.enabled || !grid_active" role="menuitem"
                   :title="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
@@ -252,11 +260,12 @@ export default {
                   :href="entry.enabled && grid_active && session.epoch === render_epoch ? entry.href : undefined"
                   :target="entry.href ? '_blank' : undefined" :rel="entry.href ? 'noopener noreferrer' : undefined"
                   @click="menuAction($event, entry, session)">
+            <q-icon v-if="entry.icon" :name="entry.icon" class="pv-menu-icon" aria-hidden="true" />
+            <span v-else class="pv-menu-icon" aria-hidden="true"></span>
             <q-item-section>
               <q-item-label>{{ entry.label }}</q-item-label>
               <q-item-label v-if="!entry.enabled && entry.disabled_reason" caption>{{ entry.disabled_reason }}</q-item-label>
             </q-item-section>
-            <q-icon v-if="entry.icon" :name="entry.icon" class="pv-menu-icon" />
           </q-item>
         </q-menu>
       </span>
@@ -293,9 +302,15 @@ export default {
         if (this.cards === cards) this.deferredSiblingIds = null;
       });
     },
-    render_epoch() { this.menuSession = null; },
+    render_epoch() {
+      this.menuSession = null;
+      libraryThumbs.leave(this);
+    },
     grid_active(active) {
-      if (!active) this.menuSession = null;
+      if (!active) {
+        this.menuSession = null;
+        libraryThumbs.leave(this);
+      }
       this.queueImageFeedback();
     },
   },
@@ -310,6 +325,7 @@ export default {
   },
   beforeUnmount() {
     this.stopping = true;
+    libraryThumbs.leave(this);
     this.resizeObserver.disconnect();
     this.thumbnailObserver?.disconnect();
     cancelAnimationFrame(this.feedbackFrame);
@@ -422,7 +438,10 @@ export default {
       if (this.grid_active) this.$emit('card-action', {work_id: card?.work_id ?? null, action, epoch, value});
     },
     openCard(card) {
-      if (!card.disabled && (card.src || card.open_without_image || this.layout === 'bookmark')) this.send(card, 'open');
+      if (!card.disabled && (card.src || card.open_without_image || this.layout === 'bookmark')) {
+        if (this.grid_active && this.layout === 'library-page') libraryThumbs.opening(this);
+        this.send(card, 'open');
+      }
     },
     onKey(event, card) {
       if (event.repeat || event.isComposing) return;
@@ -450,11 +469,19 @@ export default {
       opener?.focus({preventScroll: true});
       const sequence = ++this.menuSequence;
       const epoch = this.render_epoch;
-      this.menuSession = {sequence, epoch, card, opener, x, y};
+      const focusId = this.$el.id + '-card-menu-' + sequence;
+      this.menuSession = {sequence, epoch, card, opener, x, y, focusId};
       await this.$nextTick();
       if (this.menuSession?.sequence === sequence && epoch === this.render_epoch && this.grid_active) {
         this.$refs.menu?.[0]?.show();
       }
+    },
+    onMenuBeforeShow(session) {
+      window.pvFocus.focusOnOpen(() => {
+        if (this.menuSession?.sequence !== session.sequence || !this.grid_active ||
+            session.epoch !== this.render_epoch) return null;
+        return document.getElementById(session.focusId);
+      });
     },
     hideMenu() {
       const menu = this.$refs.menu?.[0];
@@ -480,3 +507,73 @@ export default {
     },
   },
 };
+
+// Keep native eager/lazy loading and browser concurrency. Only withhold new
+// library stills during foreground requests, never abort or reissue an image.
+const libraryThumbs = (() => {
+  const waiting = new Set();
+  let opening = null;
+  let timer = 0;
+  const viewer = new MutationObserver(schedule);
+  let draining = false;
+
+  function drain() {
+    draining = false;
+    viewer.disconnect();
+    if (!opening && !waiting.size) return;
+    const nodes = document.querySelectorAll('[data-testid="library-viewer"],[data-testid="library-viewer-image"]');
+    const busy = Array.from(nodes).some(node =>
+      node.dataset.viewerPending === 'true' || node.getAttribute('aria-busy') === 'true');
+    if (busy) clearOpening();
+    if (busy || opening) {
+      // An error, Escape, or detaching the viewer must all free held work.
+      viewer.observe(document.documentElement, {
+        childList: true, subtree: true, attributeFilter: ['data-viewer-pending', 'aria-busy'],
+      });
+      return;
+    }
+    for (const job of waiting) {
+      if (job.active && job.src && !job.admitted && !job.failed) job.admitted = job.src;
+    }
+    waiting.clear();
+  }
+
+  function schedule() {
+    // Vue can retire several nodes in one patch. Never admit a stale sibling.
+    if (!draining) {
+      draining = true;
+      queueMicrotask(drain);
+    }
+  }
+
+  function clearOpening() {
+    opening = null;
+    clearTimeout(timer);
+  }
+
+  return {
+    request(job, eligible) {
+      if (eligible) waiting.add(job);
+      else waiting.delete(job);
+      schedule();
+    },
+    release(job) {
+      waiting.delete(job);
+      if (!waiting.size) schedule();
+    },
+    opening(grid) {
+      // Bridge the click until the viewer reports its own activity. A stale
+      // or rejected click never creates a viewer, so bound this bridge only.
+      clearOpening();
+      opening = grid;
+      timer = setTimeout(() => { clearOpening(); schedule(); }, 1500);
+      schedule();
+    },
+    leave(grid) {
+      if (opening === grid) {
+        clearOpening();
+        schedule();
+      }
+    },
+  };
+})();

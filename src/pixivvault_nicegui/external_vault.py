@@ -15,6 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from .ugoira_storage import _owner_lock
 from .external_vault_rejections import (RejectedRefreshArchive, RejectionHistoryError,
     ARCHIVE_FIELD, SEND_RESERVE, WRITE_RESERVE, valid_pointer, payload_size)
 from .external_vault_result_retention import KnownResultRetention, MAX_NORMAL_RESULTS
+from .local_constants import LocalConstants
 
 LIMIT = 2 * 1024 * 1024
 VAULT_HTTP_TIMEOUT = 10.0
@@ -79,6 +81,17 @@ class CryptoUnavailable(VaultError):
 
 class LegacyVaultCrypto:
     """Original PBKDF2 + HKDF + AES-GCM format; imports remain optional."""
+    def __init__(self, local_constants=None):
+        self._constants = local_constants if local_constants is not None else LocalConstants()
+
+    @property
+    def _device_suffix(self):
+        return self._constants.hex_bytes('vault_device_suffix_hex', min_length=40, max_length=40)
+
+    @property
+    def configuration_error(self):
+        return 'vault-key-unconfigured' if self._device_suffix is None else None
+
     @property
     def available(self):return importlib.util.find_spec('cryptography') is not None
     def derive(self,password,salt):
@@ -87,14 +100,18 @@ class LegacyVaultCrypto:
         prk=hmac.new(salt,stretched,hashlib.sha256).digest()
         return tuple(hmac.new(prk,info+b'\x01',hashlib.sha256).digest() for info in (VERIFY,ENCRYPT))
     def _device_key(self,binding=None):
-        material=(str(uuid.getnode()).encode() if binding is None else binding)+b'PixivVault-nana7mi-autounlock-2026-08-22'
+        suffix = self._device_suffix
+        if suffix is None:
+            raise VaultError('vault-key-unconfigured')
+        material=(str(uuid.getnode()).encode() if binding is None else binding)+suffix
         prk=hmac.new(bytes(32),material,hashlib.sha256).digest()
         return hmac.new(prk,b'nana7mi-vault-autounlock-v1'+b'\x01',hashlib.sha256).digest()
     def wrap_key(self,key,*,binding=None):
         nonce=os.urandom(12);return nonce+self._aes(self._device_key(binding)).encrypt(nonce,key,None)
     def unwrap_key(self,wrapped,*,binding=None):
+        device_key = self._device_key(binding)
         if len(wrapped)!=60:raise VaultError('autounlock-failed')
-        try:key=self._aes(self._device_key(binding)).decrypt(wrapped[:12],wrapped[12:],None)
+        try:key=self._aes(device_key).decrypt(wrapped[:12],wrapped[12:],None)
         except Exception:raise VaultError('autounlock-failed') from None
         if len(key)!=32:raise VaultError('autounlock-failed')
         return key
@@ -126,6 +143,15 @@ def parse_uid_text(text):
         if uid not in values:values.append(uid)
     if not values or len(values)>10:raise VaultError('uid-count')
     return values
+
+
+def validate_token_fields(slot):
+    for key in ('access_token','refresh_token','token_type'):
+        if key in slot and type(slot[key]) is not str:raise VaultError('invalid-vault')
+    expiry=slot.get('expires_in')
+    if expiry is not None and (type(expiry) not in (int,float)
+            or not 0 <= expiry <= sys.float_info.max):
+        raise VaultError('invalid-vault')
 
 
 def normalize_data(data):
@@ -161,9 +187,9 @@ def normalize_data(data):
         if (type(rejected) is not list or any(type(value) is not str or len(value)!=64
                 or any(c not in '0123456789abcdef' for c in value) for value in rejected)):
             raise VaultError('invalid-vault')
-        for key in ('access_token','refresh_token','token_type','reported_refresh_hash'):
-            if key in slot and type(slot[key]) is not str:raise VaultError('invalid-vault')
-        for key in ('expires_in','backoff_until','payout_not_before','last_fetch_at','last_refresh_attempt_at','consecutive_failures','account_uid','token_expires_at_ms','token_fetched_at'):
+        validate_token_fields(slot)
+        if 'reported_refresh_hash' in slot and type(slot['reported_refresh_hash']) is not str:raise VaultError('invalid-vault')
+        for key in ('backoff_until','payout_not_before','last_fetch_at','last_refresh_attempt_at','consecutive_failures','account_uid','token_expires_at_ms','token_fetched_at'):
             if key in slot and slot[key] is not None and (type(slot[key]) not in (int,float) or not math.isfinite(slot[key]) or slot[key]<0):raise VaultError('invalid-vault')
         slot.setdefault('consecutive_failures',0)
         output['slots'][str(uid)]=slot
@@ -243,8 +269,8 @@ class ExternalVaultService:
     supports_page_sessions=True
 
     def __init__(self,root,*,transport=None,crypto=None,clock=time.time,maintenance=None,read_busy_timeout=20,
-                 ranking_defaults=None):
-        self.root=Path(root).absolute();self.transport=transport;self.crypto=crypto or LegacyVaultCrypto();self.clock=clock
+                 ranking_defaults=None,local_constants=None):
+        self.root=Path(root).absolute();self.transport=transport;self.crypto=crypto or LegacyVaultCrypto(local_constants);self.clock=clock
         self._ranking_defaults=ranking_defaults or {}
         self._rejections=RejectedRefreshArchive(self.root)
         self._known_result_retention=KnownResultRetention(self.root)
@@ -274,7 +300,7 @@ class ExternalVaultService:
             self._inspection_error='vault-io-error'
         except ManagedDownloadError:
             self._inspection_error='vault-path-rejected'
-        if self._revision is not None and self._inspection_error is None:
+        if self._revision is not None and self._inspection_error is None and self.configuration_error is None:
             owner=_owner_lock(self.root,create=False)
             owner.__enter__()
             try:
@@ -285,6 +311,15 @@ class ExternalVaultService:
                 owner.__exit__(None,None,None)
                 raise
             self._owner=owner
+
+    @property
+    def configuration_error(self):
+        return getattr(self.crypto, 'configuration_error', None)
+
+    def _require_configured(self):
+        error = self.configuration_error
+        if error:
+            raise VaultError(error)
 
     def _inspect_root(self):
         _safe_path(self.root)
@@ -315,6 +350,7 @@ class ExternalVaultService:
                 pass
 
     def _ensure_writable(self, expected):
+        self._require_configured()
         if self._inspection_error is not None:raise VaultError(self._inspection_error)
         if self._owner is not None and self._owner_writable:
             if self._pointer()!=expected:raise VaultError('generation-conflict')
@@ -375,6 +411,7 @@ class ExternalVaultService:
         if len(value)!=32 or any(c not in '0123456789abcdef' for c in value):raise VaultError('invalid-generation')
         return value
     def _load(self):
+        self._require_configured()
         revision=self._pointer()
         if revision is None:raise VaultError('not-initialized')
         directory=self.root/'generations'/revision;_safe_path(directory)
@@ -452,6 +489,7 @@ class ExternalVaultService:
             raise VaultError(error.code) from None
     def initialize(self,password,uid_text,secret_key):
         with self._mutex:
+            self._require_configured()
             if self._inspection_error is not None:raise VaultError(self._inspection_error)
             if self._closed:raise VaultError('closed')
             self._require_transport_healthy()
@@ -465,6 +503,7 @@ class ExternalVaultService:
         """Initialize using authenticated, DPAPI-custodied derived key material."""
         self._require_premium()
         with self._mutex:
+            self._require_configured()
             if self._inspection_error is not None:raise VaultError(self._inspection_error)
             if self._closed or self._pointer() is not None:raise VaultError('already-initialized')
             if not self.crypto.available:raise CryptoUnavailable()
@@ -531,6 +570,7 @@ class ExternalVaultService:
     def import_legacy(self,password,*,salt,verify,ciphertext,activate=True):
         """Explicit bytes only: never discovers or changes the original vault."""
         with self._mutex:
+            self._require_configured()
             if self._inspection_error is not None:raise VaultError(self._inspection_error)
             if type(activate) is not bool:raise VaultError('invalid-option')
             if self._closed or self._pointer() is not None:raise VaultError('already-initialized')
@@ -547,6 +587,7 @@ class ExternalVaultService:
     def _invalidate_unlock_requests(self):
         with self._unlock_intent_lock:self._unlock_intent_epoch+=1
     def _auto_meta(self):
+        self._require_configured()
         revision=self._pointer()
         if revision is None:raise VaultError('not-initialized')
         directory=self.root/'generations'/revision;_safe_path(directory)
@@ -609,6 +650,7 @@ class ExternalVaultService:
         finally:self._busy.release()
     def configure_auto_unlock(self,enabled,*,binding=None,expected_epoch=None):
         if type(enabled) is not bool:raise VaultError('invalid-option')
+        self._require_configured()
         if not enabled:self._invalidate_unlock_requests()
         epoch=self.unlock_request_epoch() if expected_epoch is None else expected_epoch
         with self._mutex:
@@ -854,7 +896,7 @@ class ExternalVaultService:
         # Explicit app startup call. Migration must be confirmed before use.
         epoch=self.unlock_request_epoch()
         with self._mutex:
-            if self._closed or not self.crypto.available or self._revision is None:return False
+            if self._closed or not self.crypto.available or self._revision is None or self.configuration_error:return False
             if self._transport_unverified():self._keeper_stop.set();return False
             try:
                 revision,meta,salt,verify,encrypted=self._load()
@@ -876,6 +918,7 @@ class ExternalVaultService:
                 self._auto_unlock_save_failed=True
                 return False
     def lock_explicitly(self):
+        self._require_configured()
         self._invalidate_unlock_requests()
         with self._mutex:
             if self._closed:raise VaultError('closed')
@@ -907,6 +950,8 @@ class ExternalVaultService:
         """Check known local state without opening the vault or changing its generation."""
         with self._mutex:
             self._require_transport_healthy()
+            if self._revision is not None:
+                self._require_configured()
             try:
                 if (self._closed or self._inspection_error is not None or self._auto_unlock_save_failed
                         or self._pointer()!=self._revision
@@ -934,7 +979,9 @@ class ExternalVaultService:
             except Exception:auto={'enabled':None,'inherited':False,'state':'unknown'}
             slots=() if self._data is None else tuple(self._data['slots'][str(uid)] for uid in self._data['shaft_uids'])
             active=any(s.get('consecutive_failures',0)<3 for s in slots)
-            return {'inspection_error':self._inspection_error, 'has_artifact':self._inspection_error is not None or self._revision is not None, 'initialized':self._revision is not None,'crypto_available':bool(self.crypto.available),
+            return {'inspection_error':self._inspection_error, 'configuration_error':self.configuration_error,
+                'oauth_configuration_error':getattr(self.transport,'configuration_error',None),
+                'has_artifact':self._inspection_error is not None or self._revision is not None, 'initialized':self._revision is not None,'crypto_available':bool(self.crypto.available),
                 'transport_available':self.transport is not None and not poisoned,
                 'oauth_review_required':any(s.get('oauth_send_pending',False) for s in slots),
                 'socket_shutdown_unverified':poisoned,
@@ -951,6 +998,7 @@ class ExternalVaultService:
     def _snapshot(self):
         with self._mutex:
             self._require_transport_healthy()
+            self._require_configured()
             if self._closed or self._data is None:raise VaultError('locked')
             return self._epoch,copy.deepcopy(self._data)
     def inspect_recovery(self):
@@ -992,6 +1040,8 @@ class ExternalVaultService:
     def _refresh_account(self,epoch,data,uid,proactive):
         self._require_premium()
         if self.transport is None:raise VaultError('transport-unavailable')
+        configuration_error=getattr(self.transport,'configuration_error',None)
+        if configuration_error:raise VaultError(configuration_error)
         now=self.clock()
         self._collect_completed_records()
         if uid is None:uid=keeper_plan(data,now)[0]

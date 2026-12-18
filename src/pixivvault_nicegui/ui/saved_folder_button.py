@@ -5,8 +5,9 @@ from uuid import uuid4
 
 from nicegui import ui
 
+from .management_dialog import bind_menu_open_focus
 from .view_lifetime import register_view_cleanup
-from .action_controls import notify_action
+from .action_controls import control_tooltip, notify_action
 
 from ..desktop_integration import DesktopActionRejected, DesktopUnavailable
 
@@ -23,9 +24,9 @@ class SavedFolderButton:
         self.menu_token = None
         self.button = ui.button(icon='folder_open', color=None).props(
             'flat data-testid=saved-folder-open aria-label=保存フォルダを開く')
+        self.tooltip = control_tooltip(self.button, '保存フォルダを開く')
         with self.button:
-            self.tooltip = ui.tooltip('保存フォルダを開く')
-            self.menu = ui.menu().props('no-parent-event data-testid=saved-folder-menu')
+            self.menu = bind_menu_open_focus(ui.menu()).props('no-parent-event data-testid=saved-folder-menu')
         self.button.on('click', self._clicked, js_handler=(
             f'() => emit({{token: document.getElementById("c{self.button.id}")?.dataset.folderToken}})'))
         register_view_cleanup(self.client, self.close)
@@ -86,6 +87,8 @@ class SavedFolderButton:
                 button.on('click', selected, js_handler=(
                     f'() => emit({{token: document.getElementById("c{button.id}")?.dataset.folderToken}})'))
         self.menu.open()
+        if self.client.has_socket_connection:
+            self.client.run_javascript(f'getElement({self.tooltip.id})?.hide?.()')
 
     async def _launch(self, choice):
         self._rotate()

@@ -5,7 +5,6 @@ import hashlib
 import json
 import csv
 from contextlib import nullcontext
-import io
 import importlib.util
 import ntpath
 import os
@@ -13,9 +12,11 @@ from pathlib import Path
 from threading import RLock
 from datetime import datetime, timezone
 
+from .image_budget import MAX_PARALLEL_PIXELS, open_bounded_image
 from .gpu_arbiter import cuda_memory_pressure, DEFAULT_GPU_ARBITER, GpuInferenceStopped, check_gpu_stop, cuda_available
 
-DEFAULT_MODEL = r'S:\EMAKINOCO-Models\tagger\wd-swinv2-tagger-v3'
+DEFAULT_MODEL = ''
+MODEL_PATH_UNCONFIGURED = 'モデルフォルダが未設定です。'
 FILES = ('model.onnx', 'selected_tags.csv')
 CUDA_PROVIDER = 'CUDAExecutionProvider'
 CPU_PROVIDER = 'CPUExecutionProvider'
@@ -30,6 +31,8 @@ def _drive_type(root):
 
 
 def _path_key(folder):
+    if folder is None:
+        return None
     text = os.fspath(folder)
     if not text:
         return None
@@ -78,7 +81,7 @@ def verify_model(folder, receipt=None, *, on_identity_change=None):
     if not _local_folder(folder):
         if on_identity_change is not None:
             on_identity_change()
-        return '利用不可（ローカルのフォルダを指定）', None
+        return (MODEL_PATH_UNCONFIGURED if not folder else '利用不可（ローカルのフォルダを指定）'), None
     root = Path(folder)
     manifest = root / 'MODEL_SOURCE.json'
     try:
@@ -110,7 +113,11 @@ def verify_model(folder, receipt=None, *, on_identity_change=None):
 def prepare_image(data):
     """Produce a BGR PIL image; tensor construction is deferred to the runtime."""
     from PIL import Image
-    with Image.open(io.BytesIO(data)) as source:
+    with open_bounded_image(data) as source:
+        # A tall original can fit the pixel limit but not a long-side square.
+        # Reduce before padding, retaining twice the model resolution per side.
+        if max(source.size) ** 2 > MAX_PARALLEL_PIXELS:
+            source.thumbnail((896, 896), Image.Resampling.BICUBIC)
         image = source.convert('RGBA')
         background = Image.new('RGBA', image.size, 'white')
         background.alpha_composite(image)
@@ -140,7 +147,7 @@ class LocalTagger:
                  gpu_mem_limit_bytes: int = DEFAULT_GPU_MEM_LIMIT_BYTES, gpu_arbiter=None):
         if type(gpu_mem_limit_bytes) is not int or gpu_mem_limit_bytes <= 0:
             raise ValueError('invalid CUDA arena limit')
-        self.folder = Path(folder)
+        self.folder = Path(folder) if folder else None
         self.session_factory = session_factory
         self.tensor_factory = tensor_factory
         self.providers = providers
@@ -604,7 +611,7 @@ class TaggerManager:
                     return fingerprint if same_publication() else None
             status = '検証中'
         except NonLocalModelPath:
-            status = '利用不可（ローカルのフォルダを指定）'
+            status = MODEL_PATH_UNCONFIGURED if not path else '利用不可（ローカルのフォルダを指定）'
         except FileNotFoundError:
             status = '未検出'
         except (OSError, ValueError, TypeError, RuntimeError):

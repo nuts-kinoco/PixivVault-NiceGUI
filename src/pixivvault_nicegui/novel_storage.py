@@ -10,6 +10,7 @@ import hashlib, json, os, re, stat
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4
+from .job_failure import job_failure_code
 from .job_service import JobCancelled
 from .managed_downloads import _read_bounded
 from .media_parity_policy import NovelDocument
@@ -72,6 +73,10 @@ class NovelStoragePublicationUncertain(NovelStorageIOError):
         super().__init__()
         self.relative_receipt = relative_receipt
         self.receipt_sha256 = receipt_sha256
+
+class NovelStorageDiskFull(NovelStorageIOError):
+    """The export ran out of space. Never retain paths or OS error text."""
+
 
 @dataclass(frozen=True, slots=True)
 class ReconciledNovel:
@@ -345,8 +350,8 @@ class NovelExportStore:
             if (generations + 1 > _MAX_GENERATIONS or files + need_files > _MAX_FILES
                     or size + need_bytes > _MAX_BYTES or final.exists() or stage.exists()):
                 raise NovelStorageError()
-            stage.mkdir()
             try:
+                stage.mkdir()
                 if any(name.startswith("images/") for name in payloads):
                     (stage / "images").mkdir()
                 for name, data in payloads.items():
@@ -381,8 +386,10 @@ class NovelExportStore:
                 raise
             except NovelStorageError:
                 raise
-            except OSError:
+            except OSError as error:
                 # Preserve failed stages; they remain counted against quotas.
+                if type(error) is OSError and job_failure_code(error) == "disk_full":
+                    raise NovelStorageDiskFull() from None
                 raise NovelStorageIOError() from None
             except Exception:
                 # Preserve failed stages; they remain counted against quotas.

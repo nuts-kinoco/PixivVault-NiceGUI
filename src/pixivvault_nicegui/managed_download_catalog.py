@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime
-from io import BytesIO
 from pathlib import Path
 from threading import BoundedSemaphore, RLock
 from types import MappingProxyType
@@ -13,18 +12,19 @@ import re
 
 from PIL import Image, UnidentifiedImageError
 
+from .image_budget import MAX_ORIGINAL_PIXELS as _MAX_PIXELS, dimensions_ok, open_bounded_image, thumbnail_png
 from .library_models import LibrarySnapshot, LibraryWork
 from .local_media_adapter import MediaMissing, MediaUnavailable
 from .media import ImageBlob
 from .models import Artwork
+from .pixiv_read_client import IMAGE_LIMIT
 
 _ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _PATH = re.compile(r"(?:outputs|generations)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json\Z")
 _DECODE = BoundedSemaphore(2)
 _CACHE_LIMIT = 32 * 1024 * 1024
-_MAX_SOURCE = 20 * 1024 * 1024
-_MAX_PIXELS = 28_000_000
+_MAX_SOURCE = IMAGE_LIMIT
 
 
 def _receipt(relative, receipt, digest):
@@ -84,7 +84,7 @@ def _receipt(relative, receipt, digest):
         total += entry["bytes"]
         if type(entry["sha256"]) is not str or not _SHA.fullmatch(entry["sha256"]):
             raise ValueError("invalid file checksum")
-        if any(type(entry[k]) is not int for k in ("width", "height")) or not 0 < entry["width"] * entry["height"] <= _MAX_PIXELS:
+        if not dimensions_ok(entry["width"], entry["height"], max_pixels=_MAX_PIXELS):
             raise ValueError("invalid image size")
     if total > 2 * 1024 * 1024 * 1024:
         raise ValueError("saved artwork too large")
@@ -268,9 +268,11 @@ class ManagedDownloadCatalog:
                         already_decoded = (isinstance(self._writer, ManagedPixivDownloads)
                                            and self._writer.has_decoded_receipt(relative, digest))
                         blob = verified_view_blob(raw, expected_size=expected_size,
-                                                  known_sha256=entry['sha256'], already_decoded=already_decoded)
+                                                  known_sha256=entry['sha256'], already_decoded=already_decoded,
+                                                  max_bytes=_MAX_SOURCE)
                 else:
-                    blob = verified_original_blob(raw, expected_size=expected_size, known_sha256=entry['sha256'])
+                    blob = verified_original_blob(raw, expected_size=expected_size,
+                                                  known_sha256=entry['sha256'], max_bytes=_MAX_SOURCE)
                 suffix = str(entry['format']).lower()
                 expected_mime = {'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
                                  'png': 'image/png', 'webp': 'image/webp', 'gif': 'image/gif'}.get(suffix)
@@ -292,20 +294,15 @@ class ManagedDownloadCatalog:
                 cached=cache.get(key,disk_key=disk_key,generation=generation)
                 if cached is not None:return cached
             try:
-                with Image.open(BytesIO(raw)) as img:
-                    if img.width != entry["width"] or img.height != entry["height"] or img.width * img.height > _MAX_PIXELS:
+                with open_bounded_image(raw, max_pixels=_MAX_PIXELS) as img:
+                    if img.width != entry["width"] or img.height != entry["height"]:
                         raise MediaUnavailable("saved image dimensions changed")
                     expected_format = "JPEG" if entry["format"].lower() in ("jpg", "jpeg") else entry["format"].upper()
                     if img.format != expected_format:
                         raise MediaUnavailable("saved image format changed")
-                    size = (192, 192)
-                    img.draft("RGB", size)
-                    img.thumbnail(size)
-                    out = BytesIO()
-                    img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info else "RGB").save(out, format="PNG")
+                    data = thumbnail_png(img)
             except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
                 raise MediaUnavailable("saved image decode failed") from exc
-            data = out.getvalue()
             blob=ImageBlob(data, "image/png", '"' + hashlib.sha256(data).hexdigest() + '"')
             if cache is not None and disk_key is not None:
                 cache.put(key,blob,disk_key=disk_key,generation=generation)

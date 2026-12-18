@@ -23,6 +23,7 @@ def legacy_seed(v, monkeypatch, *, count=129, large=False):
     return hashes
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('partial_marker', (False, True))
 def test_initial_marker_failure_can_retry_after_close_and_reopen(tmp_path, monkeypatch, partial_marker):
     pytest.importorskip('cryptography')
@@ -72,6 +73,7 @@ def test_unrecognized_canonical_archive_directory_is_not_adopted(tmp_path, monke
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_secret_shrink_and_uid_removal_use_final_capacity_and_keep_proofs(tmp_path, monkeypatch):
     pytest.importorskip('cryptography')
     old = payout()
@@ -155,6 +157,7 @@ def test_archive_publication_race_does_not_replace_foreign_directory(tmp_path, m
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('after_replace', (False, True))
 def test_current_publication_interruption_reopens_observed_generation(tmp_path, monkeypatch, after_replace):
     pytest.importorskip('cryptography')

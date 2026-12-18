@@ -25,7 +25,8 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
-from .management_dialog import focus_after_dialog, managed_dialog
+from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
+from .action_controls import secondary_button
 
 PAGE_SIZE = 50
 BODY_MIN_H = 240            # 元 BODY_MIN_H: 左右カラムがこれを下回ったら詳細を自動で閉じる
@@ -75,6 +76,7 @@ CSS = """
 .pv-ud-thead { display:flex; flex-direction:row; align-items:center; gap:8px; padding:4px 8px; border-bottom:1px solid var(--pv-border); flex:0 0 auto; font-size:11px; color:var(--pv-muted); }
 .pv-ud-list { flex:1 1 0; min-height:0; overflow-y:auto; display:flex; flex-direction:column; gap:4px; }
 .pv-ud-row { display:flex; flex-direction:row; align-items:center; gap:8px; height:34px; flex:0 0 34px; padding:0 8px; border-bottom:1px solid var(--pv-border); cursor:pointer; }
+.pv-ud-list .pv-ud-row.pv-focus-ring:focus-visible { outline:var(--pv-focus-ring-outline); outline-offset:-2px; box-shadow:none; }
 .pv-ud-check { position:relative; flex:0 0 16px; width:16px; height:16px; border-radius:4px; background:var(--pv-raised); border:1px solid var(--pv-muted); display:flex; align-items:center; justify-content:center; color:#0b0b10; }
 .pv-ud-check .q-icon { font-size:12px; }
 .pv-ud-check[data-state=all], .pv-ud-check[data-state=partial], .pv-ud-row[data-picked=true] .pv-ud-check { background:#0096FA; border-color:#0096FA; }
@@ -114,8 +116,9 @@ CSS = """
 .pv-ud-sq { flex:0 0 44px; width:44px; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:var(--pv-raised); color:var(--pv-text); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
 .pv-ud-sq .q-icon { font-size:18px; }
 .pv-ud-sq:disabled { cursor:default; }
-.pv-ud-type { background:#0096FA; border-color:#0096FA; color:#0b0b10; transition:background-color .12s; }
-.pv-ud-type[data-dim=true] { background:var(--pv-raised); color:var(--pv-text); }
+.pv-ud-type { background:var(--pv-raised); border-color:var(--pv-download-accent-text); color:var(--pv-download-accent-text); transition:background-color .12s, border-color .12s; }
+.pv-ud-type:hover { background:var(--pv-accent-tint); }
+.pv-ud-type[data-dim=true] { background:var(--pv-surface); border-color:var(--pv-border); color:var(--pv-text); }
 .pv-ud-run-wrap { flex:1 1 0; min-width:0; height:44px; }
 .pv-ud-run { width:100%; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:#0096FA; color:#0b0b10; font:inherit; font-size:14px; display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer; padding:0; }
 .pv-ud-run .q-icon { font-size:18px; }
@@ -169,10 +172,11 @@ def _is_author_id(value) -> bool:
 class UnifiedDownloadView:
     """元の統合ダウンロード画面。実行はエンジンへ、細かい確認は詳細ダイアログの既存画面へ。"""
 
-    def __init__(self, services, *, navigate=None, legacy_factory=None):
+    def __init__(self, services, *, navigate=None, legacy_factory=None, on_open_preferences=None):
         self.services = services
         self.navigate = navigate
         self.legacy_factory = legacy_factory
+        self.on_open_preferences = on_open_preferences
         self.client = ui.context.client
         self.active = True
         self.closed = False
@@ -192,7 +196,7 @@ class UnifiedDownloadView:
         self.target_type = "both"
         self.progress = U.RunProgress(())
         self.run_state = "idle"          # idle|running|paused|stopping（エンジンの state を写す）
-        self.band_state = "idle"         # 帯の見出し: idle|running|paused|stopping|done|stopped|failed
+        self.band_state = "idle"
         self.band_error = ""
         self.run_target_ids: list[str] = []
         self.run_started = None
@@ -213,6 +217,10 @@ class UnifiedDownloadView:
         self._read_bookmark_layout()
         self._mirrored: set[str] = set()
         self._counts_at = float("-inf")
+        self._counts_revision = 0
+        self._counts_failed_revision = None
+        self._counts_lock = asyncio.Lock()
+        self._counts_task = None
         self._unsubscribe = None
         self._unsubscribe_following = None
         self._rows: dict[str, dict] = {}
@@ -220,6 +228,7 @@ class UnifiedDownloadView:
         self._loaded = False
         self._author_load_error = False
         self._author_loading = False
+        self._last_rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
         self.engine_error = ""
         self._provision_engine()
         ui.add_css(CSS)
@@ -277,6 +286,8 @@ class UnifiedDownloadView:
         self.progress.kind = run.kind
         self.progress.state = run.state
         self.progress.done = sum(1 for row in rows if row.state in ("done", "failed", "skipped"))
+        self.progress.failed_authors = {row.author_id for row in rows if row.state == 'failed'}
+        self.progress.author_errors = {row.author_id: row.error_code for row in rows if row.state == 'failed'}
         self.progress.current = next((row.author_id for row in rows if row.state in ("listing", "downloading")), None)
 
     def refresh_resumable(self):
@@ -299,6 +310,8 @@ class UnifiedDownloadView:
                 ui.label("ダウンロード").classes("pv-ud-title")
                 ui.label("作者を選ぶか、IDを入れて実行します").classes("pv-ud-sub")
                 ui.element("div").classes("pv-ud-grow")
+                self.settings_button = secondary_button(
+                    "設定を開く", self.on_open_preferences, outline=True, testid="unified-open-settings")
                 self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
                     "type=button data-testid=unified-details-open")
                 self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"
@@ -440,7 +453,7 @@ class UnifiedDownloadView:
             with self.sort_button:
                 self.sort_label = ui.label(U.SORT_LABELS[self.sort_key])
                 ui.icon("arrow_drop_down")
-                with ui.menu().props("data-testid=unified-sort-menu") as self.sort_menu:
+                with bind_menu_open_focus(ui.menu()).props("data-testid=unified-sort-menu") as self.sort_menu:
                     self.sort_items = {}
                     for key, label in U.SORT_LABELS.items():
                         item = ui.menu_item(label, on_click=lambda _e=None, key=key: self.set_sort(key)).props(
@@ -587,7 +600,8 @@ class UnifiedDownloadView:
                     self.legacy = self.legacy_factory()
                 else:
                     from .managed_download_view import ManagedDownloadView
-                    self.legacy = ManagedDownloadView(self.services)
+                    self.legacy = ManagedDownloadView(
+                        self.services, on_open_preferences=self.on_open_preferences)
         return self.legacy
 
     @property
@@ -656,9 +670,7 @@ class UnifiedDownloadView:
             have = {a.user_id for a in kept}
             added = tuple(target(uid, t["name"], t["origin"]) for uid, t in desired.items() if uid not in have)
             merged = kept + added
-            if merged != existing:
-                managed.author_targets = merged
-                managed.author_revision += 1
+            managed._set_author_targets(merged)
             self._mirrored = set(desired)
             if not managed.follow_authors and self.authors:
                 managed.follow_authors = tuple(target(str(a["user_id"]), a.get("name"), "follow")
@@ -672,8 +684,8 @@ class UnifiedDownloadView:
     async def reload(self, *, force_counts=False):
         """作者表をフォロー台帳（ローカル）から読み直す。通信はしない。
 
-        保存済み件数の集計は重いので、直近 30 秒以内に読んだ値があれば読み直さない
-        （実行が終わったときだけ force_counts で読み直す）。
+        保存済み件数の集計は、保存完了や一括実行終了の通知がなければ
+        直近 30 秒以内に読んだ値を使う。
         """
         if self.closed:
             return False
@@ -706,22 +718,48 @@ class UnifiedDownloadView:
                 pass  # Keep the history hidden until the reader is verified.
             if self.closed:
                 return False
-        counts = getattr(self.services, "saved_author_counts", None)
-        now = time.monotonic()
-        if callable(counts) and (force_counts or now - self._counts_at >= 30.0):
-            try:
-                self.work_counts = dict(await asyncio.to_thread(counts))
-                self._counts_at = time.monotonic()
-            except Exception:
-                self.work_counts = {}
-            if self.closed:
-                return False
+        await self._read_saved_counts(force=force_counts)
+        if self.closed:
+            return False
         self._loaded = True
         self.sync_engine()
         self.refresh_resumable()
         self.refresh_bookmark_layout()
         self.render_all()
         return True
+
+    def _settled_save_revision(self):
+        revision = getattr(self.services, 'settled_managed_save_revision', None)
+        return revision() if callable(revision) else None
+
+    async def _read_saved_counts(self, *, force=False, after_save=False):
+        counts = getattr(self.services, 'saved_author_counts', None)
+        async with self._counts_lock:
+            if self.closed or not callable(counts):
+                return False
+            revision = self._settled_save_revision()
+            changed = revision is not None and revision != self._counts_revision
+            if after_save and (not changed or revision == self._counts_failed_revision):
+                return False
+            if not (force or changed) and time.monotonic() - self._counts_at < 30.0:
+                return False
+            try:
+                work_counts = dict(await asyncio.to_thread(counts))
+            except Exception:
+                self._counts_failed_revision = revision
+                return False
+            if self.closed:
+                return False
+            self.work_counts = work_counts
+            self._counts_at = time.monotonic()
+            if revision is not None:
+                self._counts_revision = revision
+            self._counts_failed_revision = None
+            return True
+
+    async def _refresh_counts_after_save(self):
+        if await self._read_saved_counts(after_save=True) and self.active:
+            self.render_list()
 
     def apply_authors(self, rows):
         self._replace_authors(rows, None)
@@ -776,6 +814,10 @@ class UnifiedDownloadView:
             return "実行中です"
         if self.starting:
             return "開始しています"
+        policy = getattr(self.services, '_request_retry', None)
+        if getattr(policy, '_rate_stopped', False):
+            from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
+            return PROCESS_RATE_STOP_MESSAGE
         if self.mode == "bookmark":
             if not (self.bm_show or self.bm_hide):
                 return "含めるブックマークを1つ選びます"
@@ -827,6 +869,9 @@ class UnifiedDownloadView:
         if key not in U.SORT_LABELS:
             return False
         self.sort_key = key
+        if key in ("work_count", "favorite"):
+            self.sort_reverse = key == "work_count"
+            self._render_sort_dir()
         self.page = 0
         self.sort_label.set_text(U.SORT_LABELS[key])
         self.render_list()
@@ -938,6 +983,7 @@ class UnifiedDownloadView:
         self.type_button.props["data-dim"] = "true"
         self.type_button.update()
         self.render_controls()
+        self._render_band()
         with self.root:
             ui.timer(0.12, self._type_restore, once=True)
 
@@ -1003,7 +1049,9 @@ class UnifiedDownloadView:
             self.set_notice("同期先アカウントを確認できません。ダウンロード画面を再読込してください。")
             return False
         except Exception as exc:
-            self.set_notice("開始できませんでした。設定を確認してください。"
+            from .network_stop_message import refusal_kind, refusal_message
+            self.set_notice(refusal_message(exc) if refusal_kind(exc) else
+                            "開始できませんでした。設定を確認してください。"
                             if not isinstance(exc, RuntimeError) else "いまダウンロードが走っています。終わってから実行してください。")
             return False
         finally:
@@ -1043,7 +1091,9 @@ class UnifiedDownloadView:
                 expected_account=self._run_view_account())
         except Exception as exc:
             self.starting = False
-            self.set_notice("いまダウンロードが走っています。終わってから実行してください。"
+            from .network_stop_message import refusal_kind, refusal_message
+            self.set_notice(refusal_message(exc) if refusal_kind(exc) else
+                            "いまダウンロードが走っています。終わってから実行してください。"
                             if isinstance(exc, RuntimeError) and "active" in str(exc)
                             else "開始できませんでした。設定を確認してください。")
             self.render_controls()
@@ -1246,6 +1296,15 @@ class UnifiedDownloadView:
         """0.4 秒ごと: エンジンの進捗イベントを取り込み、状態を画面へ写す。UI スレッドで呼ぶ。"""
         if self.closed or not self.active:
             return
+        if self._loaded and (self._counts_task is None or self._counts_task.done()):
+            revision = self._settled_save_revision()
+            if revision is not None and revision not in (self._counts_revision, self._counts_failed_revision):
+                self._counts_task = asyncio.create_task(self._refresh_counts_after_save())
+        rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
+        if rate_stopped != getattr(self, '_last_rate_stopped', False):
+            self._last_rate_stopped = rate_stopped
+            self.render_list()
+            self.render_controls()
         changed = False
         dirty_chips = set()
         while True:
@@ -1302,9 +1361,13 @@ class UnifiedDownloadView:
             self.progress = U.RunProgress(())
             self.run_target_ids = []
             self.band_state, self.band_error = "idle", ""
-        elif before[0] != "idle" and self.band_state in ("running", "paused", "stopping"):
-            self.band_state = self._ledger_outcome() or "done"
-            self._after_run_end()
+        elif self.band_state == "unconfirmed" or (
+                before[0] != "idle" and self.band_state in ("running", "paused", "stopping")):
+            if self.run_ended is None:
+                self.run_ended = datetime.now()
+            self.band_state = self._ledger_outcome() or "unconfirmed"
+            if self.band_state != "unconfirmed" or before[0] != "idle":
+                self._after_run_end()
         if (self.run_state, self.band_state) != before:
             self._render_band()
             return True
@@ -1404,6 +1467,10 @@ class UnifiedDownloadView:
             if not window and self._loaded and not self._author_loading and not self._author_load_error and (self.authors or self.author_snapshot_account is None):
                 message = ("フォロー中の作者がまだ取り込まれていません。設定の「フォロー中リストの同期」を実行してください。"
                            if not self.authors else "条件に合う作者はいません。")
+                policy = getattr(self.services, '_request_retry', None)
+                if not self.authors and getattr(policy, '_rate_stopped', False):
+                    from .network_stop_message import PROCESS_RATE_STOP_MESSAGE
+                    message = PROCESS_RATE_STOP_MESSAGE
                 if self._empty_author_row is None:
                     self._empty_author_row = ui.label(message).classes("pv-ud-empty").props("data-testid=unified-empty")
                 else:
@@ -1538,7 +1605,9 @@ class UnifiedDownloadView:
 
     def _chip_status(self, uid):
         if uid in self.progress.failed_authors:
-            return "failed", "失敗"
+            return ("failed", "作者が見つかりません（退会またはIDの誤りの可能性）"
+                    if self.progress.author_errors.get(uid) == 'author_not_found'
+                    else "取得失敗（通信・認証などを確認）")
         kind, index, total = self.progress.chip(uid)
         text = "完了" if kind == "done" else f"取得中 {index}/{total}" if kind == "in_progress" else "待機"
         return kind, text
@@ -1610,6 +1679,8 @@ class UnifiedDownloadView:
         self.run_button.props["aria-label"] = reason if reason else "実行"
         self.run_button.update()
         self.run_label.set_text("実行中" if self.running else "実行")
+        self.settings_button.set_visibility(
+            self.on_open_preferences is not None and self.engine is None)
         idle = not self.running
         paused = self.run_state == "paused"
         self._set_disabled(self.pause_button, idle or self.engine is None or self.run_state == "stopping")
@@ -1698,9 +1769,14 @@ class UnifiedDownloadView:
             now_value = f"{progress.done}/{progress.total}人"
         if failed > 0:
             now_value += f" ・失敗{failed}"
-        start_text = U.format_hms(start)
-        eta_display = eta_text or "算出中…"
-        elapsed_display = elapsed_text if start is not None else ""
+        if start is None:
+            start_text = "—"
+            eta_display = "—"
+            elapsed_display = "—"
+        else:
+            start_text = U.format_hms(start)
+            eta_display = eta_text or ("算出中…" if self.band_state in ("running", "paused", "stopping") else "—")
+            elapsed_display = elapsed_text
         self.box_values["start"].set_text(start_text)
         self.box_values["start"].props["title"] = start_text
         self.box_values["now"].set_text(now_value)
@@ -1731,6 +1807,8 @@ class UnifiedDownloadView:
             index = min(progress.done + (1 if progress.current else 0), progress.total) if progress.total else 0
             text = U.status_text(self.band_state, pause_reason=progress.pause_reason,
                                  index=index, total=progress.total, outcome_code=self.band_error)
+            if self.band_state == 'done' and progress.failed_authors:
+                text = f'取得できなかった作者が {len(progress.failed_authors)} 人います。'
             if progress.kind == "bookmarks" and self.band_state == "running":
                 text = self._bookmark_text() or text
         interrupted = self.resumable is not None and not self.running
@@ -1783,6 +1861,7 @@ class UnifiedDownloadView:
         active = bool(active)
         if active != self.active:
             self.epoch += 1
+            self._counts_failed_revision = None
         self.active = active
         self.root.props["data-active"] = str(active).lower()
         self.root.update()

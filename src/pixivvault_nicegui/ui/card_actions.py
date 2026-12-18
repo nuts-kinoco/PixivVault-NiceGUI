@@ -11,6 +11,8 @@ import re
 from collections.abc import Callable
 from uuid import uuid4
 
+from .artwork_status import DETAIL_UNCONFIRMED
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
 from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message
@@ -161,6 +163,8 @@ class CardActions:
                 if saved:
                     self._save_operations.pop(work_id, None)
                 return bool(saved)
+        except ArtworkDetailUnconfirmed:
+            notify(DETAIL_UNCONFIRMED)
         except Exception:
             notify('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
         finally:

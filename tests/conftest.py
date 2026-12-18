@@ -25,8 +25,10 @@ from __future__ import annotations
 from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
+import json
 import os
 from pathlib import Path
+import secrets
 import sys
 from threading import Lock
 from urllib.parse import unquote, urlsplit
@@ -249,6 +251,27 @@ def capture_real_local_app_data_sentinel():
 
 
 _install_audit_sentinel()
+
+
+@pytest.fixture
+def synthetic_vault_device_settings(tmp_path, monkeypatch):
+    """Supply a per-test installation key for real vault encryption and reopening."""
+    settings = tmp_path / "vault-device-settings.json"
+    settings.write_text(
+        json.dumps({"vault_device_suffix_hex": secrets.token_hex(40)}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIXIVVAULT_LOCAL_CONSTANTS", str(settings))
+
+
+@pytest.fixture(autouse=True)
+def suppress_native_progress_window(monkeypatch):
+    """Keep native bootstrap tests headless unless they supply a fake child."""
+    from pixivvault_nicegui import native_startup_progress
+
+    launch = native_startup_progress._launch
+    monkeypatch.setattr(native_startup_progress, '_launch', lambda _layout: None)
+    return launch
 
 
 @pytest.fixture(autouse=True)

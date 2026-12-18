@@ -1,16 +1,18 @@
 """Original personal ranking operations over the isolated vault search adapter."""
 import asyncio
+import math
+import time
 from pathlib import Path
 from .view_lifetime import register_view_cleanup
-from .manual_toolbar import manual_toolbar
 from .navigation_labels import PERSONAL_RANKING_LABEL
 
 from nicegui import ui
 from ..personal_ranking import (PersonalRankingSource,normalize_personal_filters,apply_personal_filters,
     active_filter_descriptors,_DATE_PRESETS,_SORT_PRESETS,_BOOKMARK_PRESETS)
 from ..external_vault import RANKING_CANDIDATES_OPEN_KEY
-from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready
-from .action_controls import refresh_button
+from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready, pool_retry_wait, unavailable_message
+from .network_stop_message import PROCESS_RATE_STOP_MESSAGE, is_network_stop, network_stop_message
+from .action_controls import control_tooltip, primary_button, refresh_button, secondary_button
 from .library_filter_panel import LibraryFilterPanel
 from .ranking_view import RankingView,_ViewServices,_RankingGallery
 
@@ -22,12 +24,14 @@ EXCLUSION_WARNING='　⚠️一部の除外条件を適用できませんでし�
 class PersonalRankingView(RankingView):
     def _build_borrow_choice(self):
         self._borrow_choice = None
+        self._borrow_retry_button = None
         self._borrow_controls = ui.column().classes('w-full gap-1').style('flex:none;min-width:0').props(
             'data-testid=borrow-read-choice')
         self._borrow_controls.set_visibility(False)
 
     def _clear_borrow_choice(self):
         self._borrow_choice = None
+        self._borrow_retry_button = None
         controls = getattr(self, '_borrow_controls', None)
         if controls is not None:
             controls.set_visibility(False)
@@ -38,13 +42,17 @@ class PersonalRankingView(RankingView):
         if controls is None:
             return
         self._borrow_choice = error
+        if error.retry_seconds:
+            self._borrow_wait_until = getattr(self.vault, 'clock', time.time)() + error.retry_seconds
+        retry = not error.retry_seconds and (error.reason or error.code) != 'oauth-failed'
         epoch, page = self.epoch, self.page
         restart = (error.code in ('locked','stale-page','restart-borrowed-read')
                    or (error.code == 'paging-account-unavailable' and error.retry_seconds is None))
 
         async def choose(own=False):
             if (self._borrow_choice is not error or self.epoch != epoch or self.page is not page
-                    or not self.active or self.closed or self.busy or (own and not error.may_use_own)):
+                    or not self.active or self.closed or self.busy or (own and not error.may_use_own)
+                    or (not own and not self._borrow_retry_button.enabled)):
                 return
             self._clear_borrow_choice()
             if own:
@@ -53,23 +61,26 @@ class PersonalRankingView(RankingView):
                 await self._retry_borrowed(append and not restart)
 
         with controls:
-            if wait := error.wait_message():
+            # Timed waits are shown once, live, in the access panel.
+            if not error.retry_seconds and (wait := error.wait_message()):
                 ui.label(wait).classes('pv-subtitle')
             note = error.own_note
-            if append and restart:
+            if append and restart and retry:
                 note = '借用で再試行すると先頭から開きます。 ' + note
             elif append and error.may_use_own:
                 note = '本人の経路を選ぶと、先頭から開きます。 ' + note
             if note:
                 ui.label(note).classes('pv-subtitle w-full').style('overflow-wrap:anywhere')
             with ui.row().classes('w-full items-center gap-2'):
-                ui.button('借用で再試行',on_click=choose).props('outline no-caps data-testid=borrow-read-retry')
+                if retry:
+                    self._borrow_retry_button = ui.button('借用で再試行', on_click=choose).props(
+                        'outline no-caps data-testid=borrow-read-retry')
                 if error.may_use_own:
                     async def choose_own():
                         await choose(own=True)
                     ui.button('今回だけ自分の Cookie で開く',on_click=choose_own).props(
                         'outline no-caps data-testid=borrow-read-own')
-        controls.set_visibility(True)
+        controls.set_visibility(bool(retry or error.may_use_own or error.own_note))
 
     async def _retry_borrowed(self,append):
         await self.load(append=append,borrow_only=True)
@@ -84,7 +95,10 @@ class PersonalRankingView(RankingView):
         self._image_records = {}
         self._image_reader = None
         self._failed_vault_epoch=None
+        self._borrow_wait_until = None
         self._search_failure_notice = None
+        self._network_stop_notice = None
+        self._stop_observation_task = None
         # This subclass bypasses RankingView.__init__ but inherits its lifetime cleanup.
         self._condition_task=None;self._condition_pending=False
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
@@ -113,12 +127,8 @@ class PersonalRankingView(RankingView):
                 self.fetch_button.set_text('取得・更新').props('no-caps')
                 self.fetch_button.props['aria-label'] = '取得・更新'
             self._candidates_open=saved.get(RANKING_CANDIDATES_OPEN_KEY,True) is not False
-            self.candidates_toolbar, self.candidates_toggle, panel = manual_toolbar(
-                self.root, 'personal', (), opened=self._candidates_open,
-                index=1, title='絞り込み')
-            panel.style('box-sizing:border-box')
-            with panel:
-                with ui.row().classes('pv-personal-tag-entry items-center no-wrap gap-1') as tag_entry:
+            with ui.row().classes('pv-tone-toolbar items-center w-full') as toolbar:
+                with ui.row().classes('pv-personal-tag-entry items-center no-wrap gap-1'):
                     self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
                     self.tags = ui.input('選択タグ', placeholder='タグを追加してEnter（AND 検索）').classes('pv-personal-tag-input').props(
                         'outlined dense data-testid=personal-tags aria-label="追加するタグ"')
@@ -127,27 +137,26 @@ class PersonalRankingView(RankingView):
                 self._render_selected_tags()
                 # 元 ranking_tab.py:2135: 既定 ON。借用検索が使えるときだけ操作できる（availability）。
                 # 元の借用検索は R-18 を API にも結果の絞り込みにも使わないので、切替で結果は変わらない。
-                self.r18=ui.switch('R-18',value=True).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-r18');self.r18.tooltip('R-18を含める')
+                self.r18=ui.switch('R-18',value=True).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-r18')
+                control_tooltip(self.r18, 'R-18を含める')
                 self.ai=ui.switch('AI を除外',value=False).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-ai')
                 self.filter_toggle=ui.button('絞り込み',icon='filter_list',on_click=self._toggle_filters).props(
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
                 self._build_hide_manager()
-                self._candidate_count = 0
-                self._candidate_tags = ()
-                with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row') as candidates:
-                    self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
-                    with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
-                        self.trend_row = ui.row().classes('pv-candidate-row no-wrap items-center gap-1')
-                        with ui.element('button').classes('pv-candidate-more pv-hit28 pv-focus-ring').props(
-                                'type=button hidden aria-expanded=false data-testid=personal-candidates-more') as self.candidates_more:
-                            ui.label('').classes('pv-candidate-count')
-                        self.candidates_menu = ui.column().classes('pv-candidate-menu').props(
-                            'hidden popover=manual role=group aria-label=ほかのよく効くタグ data-testid=personal-candidates-menu')
-                        self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
-            self.candidates_toggle.props['data-testid'] = 'personal-candidates-toggle'
-            self.candidates_closed_label, self.candidates_open_label = self.candidates_toggle.default_slot.children
-            self.candidates_toolbar.on('toggle', self._candidate_toolbar_changed,
-                                       js_handler='event => emit(event.target.open)')
+            self._candidate_tags = ()
+            with ui.row().classes('pv-personal-candidates items-center no-wrap w-full gap-2').props('data-testid=personal-candidates-row data-has-candidates=false') as self.candidates_row:
+                self.candidates_label=ui.label('よく効くタグ:').classes('pv-subtitle').props('data-testid=personal-candidates-label')
+                with ui.element('div').classes('pv-candidates-box').props('data-testid=personal-candidates-box') as self.candidates_box:
+                    self.trend_row = ui.row().classes('pv-candidate-row no-wrap items-center gap-1')
+                    with ui.element('button').classes('pv-candidate-more pv-hit28 pv-focus-ring').props(
+                            'type=button hidden aria-expanded=false data-testid=personal-candidates-more') as self.candidates_more:
+                        ui.label('').classes('pv-candidate-count')
+                    self.candidates_menu = ui.column().classes('pv-candidate-menu').props(
+                        'hidden popover=manual role=group aria-label=ほかのよく効くタグ data-testid=personal-candidates-menu')
+                    self.candidates_more.props['aria-controls'] = self.candidates_menu.html_id
+                self.candidates_toggle = secondary_button('', self.toggle_candidates, testid='personal-candidates-toggle')
+                self.candidates_toggle.style('flex:none;margin-left:auto')
+                self.candidates_toggle.props['aria-controls'] = self.candidates_box.html_id
             self._apply_candidates_open()
             # 有効条件(NOW)チップ行（元 ranking_tab.py:2315-2356・filter_panel.py:350-379）。
             self.chips_row=ui.row().classes('items-center gap-2 w-full').props('data-testid=personal-chips')
@@ -155,13 +164,16 @@ class PersonalRankingView(RankingView):
                 self.notice=ui.label('').classes('pv-subtitle').props('role=status data-testid=personal-notice')
                 self._build_hide_status()
             self._build_borrow_choice()
+            with ui.row().classes('w-full justify-center') as self.access_panel:
+                with ui.card().classes('items-center').style('max-width:100%;text-align:center'):
+                    self.access_notice = ui.label().props('role=status data-testid=personal-access-notice')
             with ui.row().classes('pv-library-body pv-personal-body w-full no-wrap'):
                 self.filter_panel = LibraryFilterPanel.container(
                     testid='personal-filter-panel', label=f'{PERSONAL_RANKING_LABEL}の絞り込み')
                 self.filter_panel.set_visibility(False)
                 self.filter_toggle.props['aria-controls'] = self.filter_panel.html_id
                 self.gallery = _RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
-                                               defer_empty_viewer=True, toolbar_host=panel, collapse_search=True)
+                                               defer_empty_viewer=True, toolbar_host=toolbar, collapse_search=True)
                 self.gallery.search_section.set_visibility(False)
                 self.tags.on_value_change(lambda e: self.gallery.search(e.value))
                 self.gallery.owner = self
@@ -195,9 +207,9 @@ class PersonalRankingView(RankingView):
             for key,label in (('exclude_downloaded','保存済みを除外'),('exclude_hidden_authors','非表示作者を除外'),('exclude_hidden_works','非表示作品を除外'),('exclude_hated','嫌いな作品を除外')):
                 testid = 'personal-' + key.replace('_', '-')
                 self.exclusions[key]=ui.checkbox(label,value=self.filters[key]).props(f'dense data-testid={testid}')
-            with ui.row().classes('gap-1'):
-                ui.button('この条件を保存',on_click=self.save).props('outline dense no-caps data-testid=personal-save-filters')
-                ui.button('条件をクリア',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-clear-filters')
+        with self.filter_panel, ui.row().classes('pv-filter-actions gap-1'):
+            self.save_button = primary_button('この条件を保存', self.save, testid='personal-save-filters')
+            secondary_button('条件をクリア', self.clear_filters, testid='personal-clear-filters')
         for control in (self.start_date,self.end_date):control.on_value_change(lambda _:self.changed())
         # 元 ranking_tab.py:1935-1947, 2012-2022, 2036-2038: サーバー側条件（ブクマ数下限・並び順・R-18）と条件クリアは再検索する。
         for control in (self.bookmarks,self.sort):control.on_value_change(lambda _:self.server_changed())
@@ -226,23 +238,16 @@ class PersonalRankingView(RankingView):
             self._start_context_refresh()
     def _apply_candidates_open(self):
         opened=self._candidates_open
+        has_candidates = bool(self._candidate_tags)
+        self.candidates_row.props['data-has-candidates'] = 'true' if has_candidates else 'false'
+        self.candidates_row.set_visibility(has_candidates)
+        self.candidates_row.update()
         self.candidates_label.set_visibility(opened);self.candidates_box.set_visibility(opened)
-        count = self._candidate_count
-        self.candidates_closed_label.set_text(f'よく効くタグ（{count}件）' if count else '絞り込みを開く')
-        if self.candidates_toolbar.props.get('open') != opened:
-            self.candidates_toolbar.props['open'] = opened
-        expanded = str(opened).lower()
-        if self.candidates_toggle.props.get('aria-expanded') != expanded:
-            self.candidates_toggle.props['aria-expanded'] = expanded
-
-    def _candidate_toolbar_changed(self, event):
-        if isinstance(event.args, bool) and event.args != self._candidates_open:
-            self.toggle_candidates()
+        self.candidates_toggle.set_text('よく効くタグを隠す' if opened else 'よく効くタグを表示')
+        self.candidates_toggle.props['aria-expanded'] = str(opened).lower()
 
     def toggle_candidates(self):
         self._candidates_open=not self._candidates_open
-        if not self._candidates_open and self.filter_panel.visible:
-            self._toggle_filters()
         # 保存は画面反映の前（元 ranking_tab.py:1861-1863）。保存に失敗しても、いまの画面は切り替える。
         save=getattr(self.vault,'save_ranking_candidates_open',None)
         if save is not None:
@@ -264,7 +269,6 @@ class PersonalRankingView(RankingView):
         self.trend_row.clear()
         self.candidates_menu.clear()
         self._candidate_tags = projection
-        self._candidate_count = len(tags)
         for host in (self.trend_row, self.candidates_menu):
             with host:
                 for index, (tag, label) in enumerate(tags):
@@ -272,8 +276,8 @@ class PersonalRankingView(RankingView):
                     button = ui.button(label_text, color=None, on_click=lambda _, tag=tag: self.add_tag(tag)).classes(
                         'pv-hit28 pv-focus-ring').props(f'flat dense no-caps data-candidate-index={index}')
                     button.props['title'] = f'{label_text} — クリックでタグへ追加'
-                    with button:
-                        ui.tooltip('クリックでタグへ追加')
+                    control_tooltip(button, 'クリックでタグへ追加')
+                    button.props['aria-label'] = f'{label_text} — タグへ追加'
         self._apply_candidates_open()
 
     def _submit_tag(self, event):
@@ -336,6 +340,8 @@ class PersonalRankingView(RankingView):
         return bool(status.get('open') and status.get('mode')=='nana7mi'
                     and status.get('transport_available'))
     def _can_request_search(self):
+        if self._stop_guidance() or self._borrow_wait_until is not None:
+            return False
         adapter = getattr(self.source,'vault',None)
         if isinstance(adapter,PremiumSearch) and adapter.requestable():
             return True
@@ -428,29 +434,134 @@ class PersonalRankingView(RankingView):
     @staticmethod
     def _missing_exclusions(filters,context):
         return any(filters.get(key) and context_key not in context for key,context_key in EXCLUSION_CONTEXT)
-    def availability(self,*,update_notice=True):
+    def _stop_guidance(self):
+        if getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False):
+            return PROCESS_RATE_STOP_MESSAGE
+        return self._network_stop_notice
+
+    def _header_gate(self):
+        # DemoShell uses the service gate, or vault.open when no gate is installed.
+        return getattr(self.services, 'premium_authorization', getattr(self.vault, 'premium_authorization', None))
+
+    def _schedule_network_stop(self, status):
+        if self.closed or not self.active or self.busy:
+            return None
+        transport = getattr(self.vault, 'transport', None)
+        inspect = getattr(transport, 'inspect_network_stop', None)
+        # A clear shared STOP alone cannot resolve an uncertain vault outcome.
+        previous = self._network_stop_notice
+        if (previous == unavailable_message('pixiv-outcome-uncertain')
+                and status.get('oauth_review_required') is not False):
+            return None
+        if not callable(inspect):
+            return None
+        task = self._stop_observation_task
+        if task is not None and not task.done():
+            return task
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        # The shell's one-second sync must keep running while a display holds the gate.
+        self._stop_observation_task = loop.create_task(
+            self._observe_network_stop(inspect, transport, self.epoch, previous))
+        return self._stop_observation_task
+
+    async def _observe_network_stop(self, inspect, transport, epoch, previous):
+        try:
+            state = (await asyncio.to_thread(inspect))['state']
+        except Exception:
+            state = 'unavailable'
+        if (self.closed or not self.active or self.epoch != epoch
+                or self.vault.transport is not transport or self._network_stop_notice != previous):
+            return False
+        if state == 'clear':
+            if previous and self._search_failure_notice == previous:
+                self._search_failure_notice = None
+            self._network_stop_notice = None
+        elif state == 'stopped':
+            self._network_stop_notice = unavailable_message('pixiv-network-stopped')
+        else:
+            self._network_stop_notice = unavailable_message('borrow-stop-unverified')
+        self.availability(update_notice=False, observe_stop=False)
+        return True
+
+    def _wait_guidance(self):
+        # The regular shell sync can only update the UI. Never initiate a retry here.
+        if self._borrow_wait_until is None:
+            return None
+        now = getattr(self.vault, 'clock', time.time)()
+        if now >= self._borrow_wait_until:
+            try:
+                remaining = pool_retry_wait(self.vault)
+            except Exception:
+                return '借用の待ち時間を確認できません。接続状態を確認してください。'
+            if remaining <= 0:
+                self._borrow_wait_until = None
+                if self._borrow_choice is not None:
+                    self._clear_borrow_choice()
+                    self._search_failure_notice = '待機時間が経過しました。必要なら「取得・更新」で再検索してください。'
+                return None
+            self._borrow_wait_until = now + remaining
+        return f'借用アカウントでの再試行まであと {math.ceil(self._borrow_wait_until - now)} 秒。自動で再送しません。'
+
+    def availability(self, *, update_notice=True, gate_status=None, observe_stop=True):
         try:status=self.vault.status() if self.vault else {}
         except Exception:status={}
         if self._failed_vault_epoch is not None and status.get('auto_unlock_epoch')!=self._failed_vault_epoch:
             self._failed_vault_epoch=None
-        enabled=bool(status.get('open') and status.get('mode')=='nana7mi'
+        if gate_status is None:
+            gate = self._header_gate()
+            gate_status = gate.status() if gate is not None else {}
+        observation = self._schedule_network_stop(status) if observe_stop else None
+        borrowing = gate_status.get('enabled', status.get('open'))
+        ready = bool(borrowing and status.get('open') and status.get('mode') == 'nana7mi'
                      and status.get('transport_available') and self._failed_vault_epoch is None)
+        guidance = self._stop_guidance()
+        if guidance and self._borrow_choice is not None:
+            self._clear_borrow_choice()
+        if not guidance and gate_status.get('pending'):
+            guidance = '借用アカウントの資格を確認中です。'
+        elif not guidance and gate_status.get('error'):
+            guidance = '借用アカウントの状態を確認できません。API切り替えの案内を確認してください。'
+        elif not guidance and not ready:
+            if (borrowing and status.get('open') and status.get('mode') == 'fallback'
+                    and status.get('transport_available')):
+                # No live account. A refresh must succeed; elapsed time alone is not evidence.
+                guidance = '借用アカウントが利用可能になったら「取得・更新」で再検索してください。'
+            elif borrowing:
+                guidance = '借用アカウントを利用できません。接続状態を確認してください。'
+            elif status.get('crypto_available'):
+                guidance = '借用アカウントはOFFです。ヘッダーの「API切り替え」をONにしてください。'
+            else:
+                guidance = '借用アカウント検索は未設定、または暗号化依存が利用できません。'
+        if not guidance:
+            guidance = self._wait_guidance()
+        requestable = ready and not guidance
+        # Reuse the shell's local snapshot; do not attempt a search to check recovery.
+        retry_button = self._borrow_retry_button
+        if retry_button is not None:
+            if requestable and not retry_button.enabled and self._borrow_choice.code == 'token-unavailable':
+                self._search_failure_notice = '前回の検索では借用アカウントを利用できませんでした。'
+            retry_button.set_enabled(requestable)
         self.tags.set_enabled(self._failed_vault_epoch is None)
-        self.r18.set_enabled(enabled)  # 元 ranking_tab.py:2062: 借用検索が使えるときだけ操作できる
-        has_tags=bool(self.selected_tags())
-        adapter = getattr(self.source,'vault',None)
-        requestable = enabled or (isinstance(adapter,PremiumSearch) and adapter.requestable())
+        self.r18.set_enabled(requestable)  # 元 ranking_tab.py:2062: 借用検索が使えるときだけ操作できる
+        has_tags = bool(self.selected_tags())
+        availability_changed = self.access_panel.visible != bool(guidance)
+        self.access_notice.set_text(guidance or '')
+        self.access_notice.set_visibility(bool(guidance))
+        self.access_panel.set_visibility(bool(guidance))
         usable=requestable and has_tags and self.active and not self.closed and not self.busy
         self.fetch_button.set_enabled(usable)
         # When exhausted the original gallery hides the entire more-cell.
         # Retain its existing enabled state for a future replacement page;
         # forged append is still rejected by load()'s exhausted guard.
         self.gallery.more_button.set_enabled(usable and self._current_page() and self._search_failure_notice is None)
-        if update_notice:
+        if update_notice or (availability_changed and not self.busy):
             if self._search_failure_notice is not None:
                 self._render_search_failure()
             elif not requestable:
-                self.notice.set_text('借用プレミアムをONにして、借用アカウントを更新してください。' if status.get('crypto_available') else '借用アカウント検索は未設定、または暗号化依存が利用できません。')
+                self.notice.set_text('')
             elif not has_tags:
                 self.notice.set_text('タグを選び、取得してください。')
             elif self.page is None:
@@ -458,6 +569,7 @@ class PersonalRankingView(RankingView):
         self.notice.props.set_bool('data-error', self._search_failure_notice is not None or (
             self.page is not None and bool(self.page.remote_error) and self._current_page()))
         self._update_exclusion_controls()
+        return observation
 
     def _update_exclusion_controls(self):
         if self.exclusions:
@@ -493,7 +605,7 @@ class PersonalRankingView(RankingView):
     def _refresh_chips(self):
         row=self.chips_row;row.clear()
         found=active_filter_descriptors(self.current_filters())
-        self.filter_toggle.set_text(f'絞り込み ({len(found)})' if found else '絞り込み')
+        self.filter_toggle.set_text(f'絞り込み（{len(found)}）' if found else '絞り込み')
         with row:
             for key,label in found:
                 with ui.element('div').classes('pv-chip pv-focus-ring').props('role=button tabindex=0') as chip:
@@ -541,9 +653,20 @@ class PersonalRankingView(RankingView):
 
     async def load(self,*,append=False,retry_thumbnails=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy or self.source is None:return
+        epoch = self.epoch
+        observation = self.availability(update_notice=False)
+        while observation is not None:
+            applied = await asyncio.shield(observation)
+            if self.closed or not self.active or self.busy or self.epoch != epoch:
+                return
+            if applied:
+                break
+            observation = self.availability(update_notice=False)
+        if self._stop_guidance() or (not own_once and self._borrow_wait_until is not None):
+            return
         if append and (not self._current_page() or self.page.exhausted
                 or (self._search_failure_notice is not None and not borrow_only)):return
-        epoch=self.epoch;tags=self.selected_tags();filters=self.current_filters()
+        tags=self.selected_tags();filters=self.current_filters()
         if not tags:self.notice.set_text('タグを選択してください。');return
         if not (own_once or borrow_only or self._can_request_search()):
             self.availability()
@@ -563,7 +686,7 @@ class PersonalRankingView(RankingView):
             context = await asyncio.shield(pending)
             if context is None or self.closed or not self.active or epoch != self.epoch:
                 return
-            if not (own_once or borrow_only or self._can_request_search()):
+            if self._stop_guidance() or not (own_once or borrow_only or self._can_request_search()):
                 self._show_search_failure('検索中に借用アカウント検索を利用できなくなりました。接続状態を確認してください。')
                 return
             candidate=await asyncio.to_thread(self.source.fetch,tags,filters,r18=r18,exclude_ai=exclude_ai,
@@ -572,8 +695,9 @@ class PersonalRankingView(RankingView):
             if self.closed or not self.active or epoch != self.epoch:
                 return
             available = self._search_available()
-            if candidate.remote_error and (not available or (old_page is not None and not old_page.remote_error)):
-                from ..premium_read import unavailable_message
+            if candidate.remote_error == 'pixiv-outcome-uncertain':
+                self._network_stop_notice = unavailable_message(candidate.remote_error)
+            if candidate.remote_error and (self._network_stop_notice or not available or (old_page is not None and not old_page.remote_error)):
                 message = unavailable_message(candidate.remote_error) or '通信障害のため検索を完了できませんでした。'
                 if candidate.source_warning:
                     message = unavailable_message(candidate.source_warning) + ' ' + message
@@ -596,12 +720,24 @@ class PersonalRankingView(RankingView):
             provider = None
             published = True
         except Exception as error:
-            from ..premium_read import unavailable_message
             if not self.closed and self.active and epoch==self.epoch:
                 code=getattr(error,'code',None)
+                gate = self._header_gate()
                 import logging
                 logging.getLogger(__name__).warning('personal search failed: %s',type(error).__name__)
-                if isinstance(error,BorrowedReadUnavailable):
+                if is_network_stop(error) or code in ('pixiv-network-stopped', 'borrow-stop-unverified',
+                                                       'shared-get-outcome-uncertain', 'pixiv-outcome-uncertain',
+                                                       'shared-stop-migration-required'):
+                    message = network_stop_message(error) if is_network_stop(error) else (
+                        unavailable_message(code) or network_stop_message())
+                    if not getattr(error, 'process_rate_stopped', False):
+                        self._network_stop_notice = message
+                    self.notice.set_text(message)
+                elif (code in ('locked', 'vault-unlock-required', 'premium-disabled')
+                      and gate is not None and gate.status().get('enabled')):
+                    # The header is already ON. Authorization must become usable before retrying.
+                    self.notice.set_text('借用アカウントを利用できません。接続状態を確認してください。')
+                elif isinstance(error,BorrowedReadUnavailable):
                     self.notice.set_text(error.message())
                     self._show_borrow_choice(error,append=append)
                 elif code in ('invalid-grant','token-unavailable') and self.vault is not None:
@@ -656,7 +792,6 @@ class PersonalRankingView(RankingView):
         self.gallery.more_cell.set_visibility(current and not self.page.exhausted)
         self.gallery.empty.set_text('条件に一致する作品は0件です。条件を変更してください。')
         self.notice.set_text(f'{self.page.order_label or "借用アカウント"}・{len(rows)}件表示 / {dropped}件を条件で除外'+('・これで全部' if self.page.exhausted else ''))
-        from ..premium_read import unavailable_message
         if self.page.remote_error:
             self.notice.set_text((unavailable_message(self.page.remote_error) or 'pixivの検索結果を取得できませんでした。')
                 +' pixiv側は0件として扱います。ローカルライブラリは引き続き利用できます。')

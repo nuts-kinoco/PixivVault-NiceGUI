@@ -15,8 +15,11 @@ import math
 import random
 from threading import Lock, RLock
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 from weakref import WeakKeyDictionary
+
+if TYPE_CHECKING:
+    from .pixiv_read_client import _ReadBudget
 
 from .gate_refusal_state import (
     gate_file as _gate_file, gate_observation, gate_refusal_route,
@@ -31,8 +34,14 @@ class _Scope:
     checkpoints: tuple=()
     allow_retry: bool=True
     sends: tuple=()
+    wait_for_save_gate: bool=False
 
 _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
+# Control exits may use caller-specific exceptions. Compare by identity for
+# this call only; no exception or text goes into a published or durable record.
+_CHECKPOINT_EXIT = ContextVar('pixivvault_checkpoint_exit', default=None)
+_READ_REQUEST = ContextVar('pixivvault_read_request', default=None)
+_PAUSE_WAIT = ContextVar('pixivvault_request_pause_wait', default=None)
 _BOUNDED_GET_RETRY=ContextVar('pixivvault_bounded_get_retry',default=False)
 _FRESH_GET=ContextVar('pixivvault_fresh_get',default=False)
 _SEND_ATTEMPT = ContextVar('pixivvault_send_attempt', default=None)
@@ -43,6 +52,10 @@ _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
 _KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
 _SINGLE_WORK_403 = ContextVar('pixivvault_single_work_403', default=None)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
+# Give a save several turns through the ordinary 0.5 s lock bound, including
+# time for an in-flight request (10 s wire limit) and brief screen activity.
+SAVE_GATE_WAIT_SECONDS = 15.0
+_SAVE_GATE_POLL_SECONDS = 0.05
 # Original rate_coordinator.py MAX_BACKGROUND_DEFER_SECONDS: background yields to a
 # waiting interactive request, but never starves for longer than this.
 MAX_BACKGROUND_DEFER_SECONDS=2.0
@@ -238,7 +251,8 @@ def durable_stop_status(status, *, error=None):
 
 
 @contextmanager
-def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None):
+def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None,
+                  wait_for_save_gate=False):
     """Compose pause/stop guards; a nested scope cannot override no-retry."""
     if checkpoint is not None and not callable(checkpoint):raise TypeError('checkpoint must be callable')
     if before_send is not None and not callable(before_send):raise TypeError('before_send must be callable')
@@ -250,22 +264,161 @@ def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_check
     if checkpoint is not None:
         checkpoints += ((checkpoint, checkpoint if wait_checkpoint is None else wait_checkpoint),)
     sends=parent.sends+((before_send,) if before_send is not None else ())
-    token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends))
+    token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends,
+                            parent.wait_for_save_gate or wait_for_save_gate))
     try:yield
     finally:_SCOPE.reset(token)
 
 
+def _run_checkpoint(callback):
+    try:
+        callback()
+    except Exception as error:
+        signal = _CHECKPOINT_EXIT.get()
+        if signal is not None:
+            signal[0] = error
+        raise
+
+
+def _read_exit_code(error):
+    """None means a control exit; other exits carry only a safe failure code."""
+    from concurrent.futures import CancelledError
+    from .job_failure import read_failure_code
+    from .job_service import JobCancelled, JobRequestPaused
+    from .pixiv_read_client import ClientClosed
+
+    code = read_failure_code(error)
+    if code:
+        return code
+    signal = _CHECKPOINT_EXIT.get()
+    if (not isinstance(error, Exception) or (signal is not None and signal[0] is error)
+            or isinstance(error, (CancelledError, JobCancelled, JobRequestPaused, ClientClosed))):
+        return None
+    return 'runner_failed'
+
+
+@dataclass
+class _ReadRequest:
+    budget: _ReadBudget
+    clock: Callable[[], float]
+    hard_deadline: float | None
+    gates: tuple
+    policy: RequestRetryPolicy | None
+    dispatched_until: float | None = None
+
+    def __call__(self):
+        if self.dispatched_until is not None:
+            return self.dispatched_until
+        until = self.budget.until
+        return until if self.hard_deadline is None else min(until, self.hard_deadline)
+
+    def check_pause(self):
+        from .acquisition_stop import is_gate_lock_contention
+        from .job_service import JobRequestPaused
+        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkStopped, _report_stop_authority
+        from .pixiv_read_client import HTTPStatusRejected
+
+        for _, probe in _SCOPE.get().checkpoints:
+            try:
+                probe()
+            except JobRequestPaused:
+                pass
+        active = _SEND_ATTEMPT.get()
+        if active is not None:
+            active.policy._require_rate_open(active.generation)
+        elif self.policy is not None and self.policy._rate_stopped:
+            stopped = HTTPStatusRejected(429)
+            stopped.process_rate_stopped = True
+            raise stopped
+        # The blocking checkpoint runs outside the GET intent and gate locks.
+        # Check the existing permission path without starting another GET.
+        for authority, gate in zip(('local', 'shared'), self.gates):
+            if gate is not None:
+                try:
+                    with _report_stop_authority(authority):
+                        gate.require_allowed()
+                except ManagedNetworkGateBusy as error:
+                    if not is_gate_lock_contention(error):
+                        raise
+                except ManagedNetworkStopped as stopped:
+                    if all(self.gates):
+                        from .managed_network_stop_shared_transport import _transfer_known_stop
+                        _transfer_known_stop(*self.gates, stopped)
+                    raise
+        if self.hard_deadline is not None:
+            _check_deadline(self.hard_deadline, self.clock)
+
+
+@contextmanager
+def read_request_scope(budget, *, clock, hard_deadline, gates, policy, account_pause):
+    read = _ReadRequest(budget, clock, hard_deadline, gates or (), policy)
+    token = _READ_REQUEST.set(read if account_pause else None)
+    try:
+        yield read
+    finally:
+        _READ_REQUEST.reset(token)
+
+
+def freeze_read_deadline(deadline):
+    until = _deadline_value(deadline)
+    if isinstance(deadline, _ReadRequest):
+        deadline.dispatched_until = until
+    return until
+
+
+def read_attempt_pending(deadline):
+    """Only a proven unsent preparation or an already authorized retry reopens the budget."""
+    read = _READ_REQUEST.get()
+    if read is not None and deadline is read:
+        read.dispatched_until = None
+
+
+def read_request_accounts_for_pause():
+    return _READ_REQUEST.get() is not None
+
+
+@dataclass
+class _PauseWait:
+    read: _ReadRequest
+    elapsed: float = 0.0
+
+
+def wait_on_request_pause(condition, is_paused, *, timeout=None):
+    """Wait for one tick while actually paused, without holding a control lock during STOP checks."""
+    pause = _PAUSE_WAIT.get()
+    with condition:
+        if not is_paused():
+            return False
+        if pause is None:
+            condition.wait(timeout)
+            return True
+        started = pause.read.clock()
+        condition.wait(0.1)
+        pause.elapsed += pause.read.clock() - started
+    pause.read.check_pause()
+    return True
+
+
 def request_checkpoint():
-    for checkpoint, _ in _SCOPE.get().checkpoints:
-        checkpoint()
+    read = _READ_REQUEST.get()
+    pause = _PauseWait(read) if read is not None else None
+    token = _PAUSE_WAIT.set(pause)
+    try:
+        for checkpoint, _ in _SCOPE.get().checkpoints:
+            _run_checkpoint(checkpoint)
+    finally:
+        _PAUSE_WAIT.reset(token)
+    if pause is not None and pause.elapsed and read.dispatched_until is None:
+        read.budget.until += pause.elapsed
 
 
 def job_request_runner(runner):
-    """Keep HTTP retries inside the existing job/attempt and receipt CAS fences."""
+    """Keep request waits and retries inside the job/attempt and receipt CAS fences."""
     if not callable(runner):raise TypeError('runner must be callable')
     @wraps(runner)
     def run(job,context):
-        with request_scope(checkpoint=context.checkpoint, wait_checkpoint=context.request_wait_checkpoint):
+        with request_scope(checkpoint=context.checkpoint, wait_checkpoint=context.request_wait_checkpoint,
+                           wait_for_save_gate=True):
             return runner(job,context)
     return run
 
@@ -296,7 +449,8 @@ def request_send_checkpoint():
     active = _SEND_ATTEMPT.get()
     if active is not None:
         active.policy._require_rate_open(active.generation)
-    for callback in _SCOPE.get().sends:callback()
+    for callback in _SCOPE.get().sends:
+        _run_checkpoint(callback)
 
 
 class _SerialGetNotSent(Exception):
@@ -309,9 +463,10 @@ class _SerialGetNotSent(Exception):
 
 @dataclass
 class _SerialGetAdmission:
-    deadline: float
-    ensure_open: Callable[[], None]
+    deadline: float | Callable[[], float] | None
+    ensure_open: Callable[[], None] | None
     waiting: bool = True
+    save_wait_until: float | None = None
 
 
 @contextmanager
@@ -360,17 +515,79 @@ def known_stop_transfer():
 @contextmanager
 def serial_get_wait(deadline, ensure_open):
     if _EXPLICIT_GATE_WAIT.get():
-        deadline = min(deadline, time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS)
-    token = _SERIAL_GET_WAIT.set(_SerialGetAdmission(deadline, ensure_open))
+        explicit_deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
+        if deadline is not None:
+            read_deadline = deadline
+            deadline = lambda: min(_deadline_value(read_deadline), explicit_deadline)
+        else:
+            deadline = explicit_deadline
+    admission = _SerialGetAdmission(deadline, ensure_open)
+    token = _SERIAL_GET_WAIT.set(admission)
     try:
-        yield
+        yield admission
     finally:
         _SERIAL_GET_WAIT.reset(token)
+
+
+def dispatch_serial_get(operation, *, deadline, ensure_open):
+    from .acquisition_stop import is_gate_lock_contention
+    from .managed_network_stop_gate import ManagedNetworkGateBusy
+
+    with serial_get_wait(deadline, ensure_open) as admission:
+        if not _SCOPE.get().wait_for_save_gate:
+            return operation()
+
+        admission.save_wait_until = time.monotonic() + SAVE_GATE_WAIT_SECONDS
+        if admission.deadline is None:
+            admission.deadline = admission.save_wait_until
+        while True:
+            serial_get_checkpoint()
+            try:
+                return operation()
+            except ManagedNetworkGateBusy as error:
+                # The transport flips waiting at dispatch. A plain busy from
+                # any other source, including cleanup, provides no retry proof.
+                if not (admission.waiting and is_gate_lock_contention(error)):
+                    raise
+            # All gate locks and any GET intent from this refusal have unwound.
+            serial_get_checkpoint()
+            remaining = min(admission.save_wait_until, _deadline_value(admission.deadline)) - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(_SAVE_GATE_POLL_SECONDS, remaining))
+
+
+def check_read_gate(operation, *, ensure_open=None, explicit=False):
+    """Check permission before a save or an explicit list read. No wire is entered."""
+    from .job_service import JobRequestPaused
+    from .managed_network_stop_gate import _carry_gate_cleanup
+
+    if not (_SCOPE.get().wait_for_save_gate or explicit):
+        return operation()
+    while True:
+        try:
+            if _SCOPE.get().wait_for_save_gate:
+                return dispatch_serial_get(operation, deadline=None, ensure_open=ensure_open)
+            deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
+            with serial_get_wait(deadline, ensure_open):
+                return operation()
+        except _SerialGetNotSent as refusal:
+            error = _carry_gate_cleanup(refusal, refusal.error)
+            if (not _SCOPE.get().wait_for_save_gate or not isinstance(error, JobRequestPaused)
+                    or getattr(error, 'gate_cleanup_errors', ())
+                    or getattr(error, 'cleanup_failed', False)
+                    or getattr(error, 'stop_status_unverified', False)):
+                raise error from None
+            request_checkpoint()
 
 
 def serial_get_is_waiting():
     admission = _SERIAL_GET_WAIT.get()
     return admission is not None and admission.waiting
+
+
+def save_gate_is_waiting():
+    admission = _SERIAL_GET_WAIT.get()
+    return admission is not None and admission.waiting and admission.save_wait_until is not None
 
 
 def serial_get_is_managed():
@@ -385,14 +602,25 @@ def serial_get_checkpoint(deadline=None):
     if deadline is None and (admission is None or not admission.waiting):
         return
     try:
-        if admission is not None:
-            _check_deadline(admission.deadline, time.monotonic)
         for _, wait_checkpoint in _SCOPE.get().checkpoints:
             wait_checkpoint()
         if deadline is not None:
             request_send_checkpoint()
-        if admission is not None:
+        if admission is not None and admission.ensure_open is not None:
             admission.ensure_open()
+    except Exception as error:
+        from .managed_network_stop_gate import _carry_gate_cleanup
+        raise _carry_gate_cleanup(error, _SerialGetNotSent(error)) from None
+    if (admission is not None and admission.waiting and admission.save_wait_until is not None
+            and time.monotonic() >= admission.save_wait_until):
+        from .managed_network_stop_gate import ManagedNetworkGateBusy
+        busy = ManagedNetworkGateBusy('managed save gate wait expired')
+        if deadline is not None:
+            raise _SerialGetNotSent(busy)
+        raise busy
+    try:
+        if admission is not None:
+            _check_deadline(admission.deadline, time.monotonic)
         _check_deadline(admission.deadline if deadline is None else deadline, time.monotonic)
         if deadline is not None and admission is not None:
             # Response handling and STOP publication must finish independently.
@@ -415,7 +643,12 @@ def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
         active.policy._latch_rate_stop(by_cleanup=cleanup_failed and active.attempt < active.limit)
 
 
+def _deadline_value(deadline):
+    return deadline() if callable(deadline) else deadline
+
+
 def _check_deadline(deadline,clock):
+    deadline = _deadline_value(deadline)
     if type(deadline) not in (int,float) or not math.isfinite(deadline) or clock()>=deadline:
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
@@ -426,7 +659,7 @@ def _wait(seconds,deadline,*,clock,sleep):
     request_checkpoint();_check_deadline(deadline,clock)
     if type(seconds) not in (int,float) or not math.isfinite(seconds) or seconds<0:raise ValueError('invalid wait')
     end=clock()+seconds
-    if end>=deadline:
+    if end >= _deadline_value(deadline):
         from .pixiv_read_client import ReadDeadlineExceeded
         raise ReadDeadlineExceeded()
     if not _SCOPE.get().checkpoints:
@@ -487,7 +720,7 @@ class RequestAdmission:
             if (not interactive and self._interactive_waiting and now-called<MAX_BACKGROUND_DEFER_SECONDS):
                 return None                                            # an interactive request queued meanwhile: keep yielding (original order)
             start=now if self._next is None else max(now,self._next)
-            if start>=deadline:
+            if start>=_deadline_value(deadline):
                 from .pixiv_read_client import ReadDeadlineExceeded
                 raise ReadDeadlineExceeded()                           # the slot cannot be used before the deadline: do not take it
             spacing = self._jitter_interval(seconds)
@@ -534,6 +767,7 @@ _DEFAULT_SAVED_IMAGE_ADMISSION = RequestAdmission(lambda: 0.6)
 
 def _recover_on_fresh_connection(operation, deadline, *, clock=time.monotonic):
     """Re-enter the complete read once, with fresh admission and connection."""
+    read_attempt_pending(deadline)
     request_checkpoint()
     _check_deadline(deadline, clock)
     request_send_checkpoint()
@@ -619,7 +853,9 @@ class RequestRetryPolicy:
 
         with self._status_lock:
             if self._rate_stopped:
-                raise HTTPStatusRejected(429)
+                error = HTTPStatusRejected(429)
+                error.process_rate_stopped = True
+                raise error
 
     def _replace_notice_route(self, old, new, *, completed=False):
         old_owners, new_owners = _route_owners(old), _route_owners(new)
@@ -887,12 +1123,14 @@ class RequestRetryPolicy:
 
     def _publish(self,token,phase,attempt,limit,*,status=None,delay=0,stop_cause=None,
                  gate_problem=None,gate_owners=(),cleanup_unrecheckable=False,
-                 notice_gates=None,checks_selection=False,notice_route=None):
+                 notice_gates=None,checks_selection=False,notice_route=None,failure_code=None):
         with self._status_lock:
             record = dict(phase=phase, attempt=attempt, limit=limit, status=status,
                           wait_seconds=delay, until=self.clock()+delay)
             if stop_cause is not None:
                 record['stop_cause'] = stop_cause
+            if failure_code is not None:
+                record['failure_code'] = failure_code
             if gate_problem is not None:
                 record['gate_problem'] = gate_problem
             if gate_owners:
@@ -1003,11 +1241,15 @@ class RequestRetryPolicy:
         return count,float(wait)
     def execute(self,operation,*,deadline,notice_gates=None,checks_selection=False):
         token=_BOUNDED_GET_RETRY.set(True)
+        signal = [None]
+        checkpoint_token = _CHECKPOINT_EXIT.set(signal)
         try:
             with gate_request_route(notice_gates):
                 return self._execute(operation, deadline=deadline, notice_gates=notice_gates,
                                      checks_selection=checks_selection)
         finally:
+            signal[0] = None
+            _CHECKPOINT_EXIT.reset(checkpoint_token)
             _BOUNDED_GET_RETRY.reset(token)
 
     def _execute(self,operation,*,deadline,notice_gates,checks_selection):
@@ -1017,7 +1259,10 @@ class RequestRetryPolicy:
         request_checkpoint();_check_deadline(deadline,self.clock)
         count,rate_wait=self._settings() if _SCOPE.get().allow_retry else (1,0)
         with self._status_lock:
-            if self._rate_stopped:raise HTTPStatusRejected(429)
+            if self._rate_stopped:
+                error = HTTPStatusRejected(429)
+                error.process_rate_stopped = True
+                raise error
             self._records={k:v for k,v in self._records.items() if v['phase'] != 'failed'}
             self._serial+=1;token=self._serial
         try:
@@ -1033,12 +1278,21 @@ class RequestRetryPolicy:
                 elif value and value['phase'] in ('requesting','waiting'):
                     if not self._publish_gate_failure(token, error, attempt, count,
                                                       notice_gates=notice_gates, checks_selection=checks_selection):
-                        self._publish(token, 'cancelled', attempt, count, status=value['status'])
+                        # Keep the existing transient notice lifetime, cap and
+                        # success-clearing rules. A failed GET is not a cancel;
+                        # an earlier wait status is not its HTTP response.
+                        code = _read_exit_code(error)
+                        self._publish(token, 'cancelled', attempt, count, failure_code=code,
+                                      status=None if code else value['status'])
                 for failure in getattr(error, 'gate_cleanup_errors', ()):
                     self._publish_cleanup_notice(failure, attempt, count,
                                                  notice_gates=notice_gates, checks_selection=checks_selection)
             if isinstance(error, _PeerRateStopped):
-                raise _carry_gate_cleanup(error, HTTPStatusRejected(429)) from None
+                stopped = HTTPStatusRejected(429)
+                stopped.process_rate_stopped = True
+                raise _carry_gate_cleanup(error, stopped) from None
+            if isinstance(error, HTTPStatusRejected) and error.status_code == 429 and self._rate_stopped:
+                error.process_rate_stopped = True
             raise
 
     def _stop_on_rate_limit(self, token, attempt, count):
@@ -1119,6 +1373,7 @@ class RequestRetryPolicy:
                     else:
                         self._publish(token, 'stopped', attempt+1, count, status=status)
                     raise
+                read_attempt_pending(deadline)
                 request_checkpoint();_check_deadline(deadline,self.clock)
                 if status==429:delay=rate_wait
                 else:

@@ -13,7 +13,7 @@ through the stop gate / stay offline).
 
 Run (from the work tree root):
   PYTHONPATH=src PYTHONUTF8=1 <venv>/python.exe -B tools/ui_smoke_browser.py
-      [--out S:/Projects/PV-DEV-20261117/verify/<timestamp>] [--port 22488]
+      [--out verify/<timestamp>] [--port 22488]
       [--only download queue ...] [--dump-testids]
 See tools/UI_SMOKE_README.md.
 """
@@ -38,7 +38,7 @@ if __package__ in (None, ""):
 from tools import ui_smoke_helpers as H
 
 HOST = "127.0.0.1"
-VERIFY_ROOT = Path("S:/Projects/PV-DEV-20261117/verify")
+VERIFY_ROOT = Path(os.environ.get("PV_VERIFY_ROOT", "verify"))
 SETTINGS_SCREEN = "settings"
 
 

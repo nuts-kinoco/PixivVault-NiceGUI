@@ -3,7 +3,6 @@ import json
 import hashlib
 import pytest
 from test_external_vault import FixtureCrypto, profile
-from pixivvault_nicegui import owned_https
 from pixivvault_nicegui.external_vault import ExternalVaultService, VaultError
 from pixivvault_nicegui.external_vault_transport import (
     ShaftTransport, UrlopenVaultRequest, VaultResponse, ACCOUNT, OAUTH, ONLINE,
@@ -184,6 +183,7 @@ def test_failed_pending_commit_prevents_send_and_profile_retry(tmp_path, monkeyp
     finally:
         v.close()
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('scenario', ('account429', 'unknown-send'))
 def test_real_aesgcm_restart_boundary(tmp_path, scenario):
     pytest.importorskip('cryptography')
@@ -236,6 +236,7 @@ def test_known_valid_oauth_result_clears_pending_for_restart(tmp_path):
 def test_actual_http_path_places_durable_marker_after_tls_before_send(tmp_path, monkeypatch, phase):
     import socket
     import ssl
+    from pixivvault_nicegui import owned_https
     from test_vault_socket_fence import State, FakeSocket
     v, wire, scope = make_vault(tmp_path, [payout()])
     original = wire.fenced_request

@@ -6,7 +6,9 @@ import sqlite3
 from datetime import datetime, timezone
 from threading import Event
 from uuid import uuid4
+from .artwork_status import DETAIL_UNCONFIRMED
 from .view_lifetime import register_view_cleanup
+from .network_stop_message import FORBIDDEN_SCOPE
 from ..account_scope import AccountMismatch, require_same_account
 from ..following_sync import subscribe_owner_on_loop
 from ..legacy_author_sync import LegacyAuthorSourceError
@@ -22,6 +24,7 @@ STATUS_LABELS = {
     'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断',
 }
 FAILED_STATUSES = {'failed', 'error', 'interrupted'}
+_UNSET = object()
 
 
 def format_next_due(value):
@@ -64,6 +67,9 @@ class SchedulerView:
         self._settings_dirty = False
         self._loading_settings = False
         self._refresh_pending = False
+        self._status_label = None
+        self._status_error = False
+        self._hosted_next = None
         with ui.column().classes('pv-scheduler-view w-full gap-2').props('data-testid=scheduler-view') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
@@ -76,7 +82,7 @@ class SchedulerView:
                 self.ack_button = secondary_button('中断状態を確認して解除', self.acknowledge, testid='scheduler-ack')
                 self._show_acknowledgement(False)
                 if hosted:
-                    self.stop_button = secondary_button('取得の停止を要求', self.request_dispatch_stop,
+                    self.stop_button = secondary_button('取得の停止を要求', self.request_dispatch_stop, outline=True,
                                                         testid='scheduler-stop')
                     self.stop_button.disable()
             with ui.row().classes('w-full items-baseline gap-x-4 gap-y-1'):
@@ -86,6 +92,7 @@ class SchedulerView:
             if hosted:
                 self.automation_status = ui.label('').classes('pv-subtitle').props(
                     'data-testid=scheduler-automation-status')
+                self.automation_status.set_visibility(False)
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=scheduler-action-notice role=status')
             with ui.expansion('定期チェックの設定', icon='settings').props(
@@ -134,10 +141,22 @@ class SchedulerView:
         else:
             self._timer.deactivate()
 
-    def update_automation_controls(self, state, running):
-        self.automation_status.set_text(state)
+    def update_automation_controls(self, state, running, *, next_display=_UNSET):
+        show_live = bool(running)
+        self.automation_status.set_text(state if show_live else '')
+        self.automation_status.set_visibility(show_live)
         runner = getattr(self.services, 'managed_schedule_runner', None)
         self.stop_button.set_enabled(bool(running and state == '実行中' and runner is not None))
+        if next_display is not _UNSET:
+            self._hosted_next = next_display
+        if self.hosted:
+            self._render_status()
+
+    def _render_status(self):
+        if self._status_label is None:
+            return
+        self._show_notice(self.status, f'定期状態: {self._status_label} / 次回: {self._hosted_next or "—"}',
+                          error=self._status_error)
 
     def request_dispatch_stop(self):
         runner = getattr(self.services, 'managed_schedule_runner', None)
@@ -154,6 +173,7 @@ class SchedulerView:
             self._show_notice(self.action_notice, '現在の定期チェックを確認できません', error=True)
 
     def _show_status(self, text, *, error=False):
+        self._status_label = None
         self._show_notice(self.status, text, error=error)
 
     @staticmethod
@@ -266,8 +286,11 @@ class SchedulerView:
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(status, '状態不明')
-        self._show_status(f'定期状態: {status_label} / 次回: {format_next_due(state.next_due_utc)}',
-                          error=status in FAILED_STATUSES)
+        self._status_label = status_label
+        self._status_error = status in FAILED_STATUSES
+        if not self.hosted:
+            self._hosted_next = format_next_due(state.next_due_utc)
+        self._render_status()
 
     def _show_acknowledgement(self, visible):
         self.ack_button.set_visibility(visible)
@@ -563,10 +586,13 @@ class SchedulerView:
                     notification_error = True
             if history:
                 latest = history[0]
-                status_label = STATUS_LABELS.get(latest['status'], '状態不明')
+                status_label = ('対象あり・実行中のため見送り'
+                                if latest.get('error_code') == 'run_active'
+                                else STATUS_LABELS.get(latest['status'], '状態不明'))
                 if latest['status'] in {'failed', 'error'}:
                     self._show_retry(latest['status'])
-                finished = latest['finished_utc'] or ('実行中' if latest['status'] == 'running' else '完了日時なし')
+                finished = (format_next_due(latest['finished_utc']) if latest['finished_utc']
+                            else ('実行中' if latest['status'] == 'running' else '完了日時なし'))
                 self._show_notice(self.history_label,
                     f'最終実行: {status_label} / 受付 {latest["accepted"]}件 / '
                     f'保留 {latest["deferred"]}件 / {finished}', error=latest['status'] in FAILED_STATUSES)
@@ -783,7 +809,7 @@ def check_failure_message(error):
     if isinstance(error, LegacyAuthorSourceError):
         return '参照用データベースまたは画像フォルダーを確認できません。参照先を確認してください'
     from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError
-    from ..pixiv_read_client import HTTPStatusRejected, AuthenticationMissing
+    from ..pixiv_read_client import HTTPStatusRejected, AuthenticationMissing, ArtworkDetailUnconfirmed
     if isinstance(error, ScheduleConfirmationUnavailable):
         return CONFIRMATION_STATUS.get(error.reason, '定期チェックの認証を確認できません。')
     if isinstance(error, (ScheduleAccountError, AccountMismatch)):
@@ -791,11 +817,17 @@ def check_failure_message(error):
             return '定期チェックの既存データの出所を確認できません。データを保持して停止しました。'
         return '定期チェックの同期先または台帳が別のアカウントです。既存データを保持して停止しました。画面を再読込してください。'
     if isinstance(error, ManagedNetworkStopped):
+        if error.status_code == 403:
+            return ('HTTP 403による取得停止が記録されています（アクセス拒否）。' + FORBIDDEN_SCOPE
+                    + 'この停止はアプリから解除できません。'
+                      '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
         return f'HTTP {error.status_code}による取得停止が記録されています。取得停止の確認・回復で状態を確認してください。'
     if isinstance(error, ManagedNetworkGateBusy):
         return '別の取得処理が通信記録を使用中です。完了を待って再確認してください。'
     if isinstance(error, ManagedNetworkGateStorageError):
         return '前の送信結果が不確か、または通信記録を確認できないため停止しました。「取得停止の確認・回復」を開いて確認してください。'
+    if isinstance(error, ArtworkDetailUnconfirmed):
+        return DETAIL_UNCONFIRMED
     if isinstance(error, AuthenticationMissing):
         return '認証情報を確認できません。Cookieの読込・認証状態を確認してください。'
     if isinstance(error, HTTPStatusRejected):

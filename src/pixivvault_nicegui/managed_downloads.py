@@ -5,9 +5,10 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 import hashlib
-import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,16 +22,19 @@ from uuid import uuid4
 from PIL import Image
 
 from .bookmark_remote_adapter import RemoteBookmark
-from .pixiv_read_client import HTTPStatusRejected, read_saved_image
+from .pixiv_read_client import ArtworkDetailUnconfirmed, HTTPStatusRejected, IMAGE_LIMIT, read_saved_image
 from .fs_paths import logical_path, native_io_path
+from .image_budget import (
+    MAX_ORIGINAL_PIXELS as MAX_PIXELS, MAX_PARALLEL_PIXELS,
+    DimensionLimit, dimensions_ok, open_bounded_image,
+)
 from .job_service import JobCancelled
 from .job_failure import JobFailure, job_failure_code
 
 
 MARKER = ".pixivvault-managed-pixiv-downloads.json"
 IDENTITY = {"application": "pixivvault-nicegui", "purpose": "managed-pixiv-originals", "version": 1}
-MAX_PAGE_BYTES = 20 * 1024 * 1024
-MAX_PIXELS = 28_000_000
+MAX_PAGE_BYTES = IMAGE_LIMIT
 MAX_TOTAL = 2 * 1024 * 1024 * 1024
 MAX_PAGES = 1000
 MAX_RECEIPT_BYTES = 512 * 1024
@@ -47,6 +51,81 @@ _FILE = re.compile(r"page-([1-9][0-9]{0,3})\.(png|jpg|webp)\Z")
 
 class ManagedDownloadError(JobFailure, ValueError):
     """Fixed public error text; never includes URLs or downloaded metadata."""
+
+
+class _SaveStage(Enum):
+    PREPARE = "prepare"
+    RECORD_LOOKUP = "record_lookup"
+    IDENTITY = "identity"
+    REVISION_LOOKUP = "revision_lookup"
+    PAGE_LOOKUP = "page_lookup"
+    STAGING = "staging"
+    ORIGINAL_REQUEST = "original_request"
+    RESPONSE_VALIDATION = "response_validation"
+    FIRST_WRITE = "first_write"
+    PAGE_WRITE = "page_write"
+    PROGRESS = "progress"
+    VERIFICATION = "verification"
+    PUBLICATION = "publication"
+
+
+def _warn_save_failure(stage: _SaveStage, error: Exception) -> None:
+    """One bounded terminal warning; no exception object, text, cause, payload or IDs."""
+    try:
+        from .job_service import JobRequestPaused, JobStorageError
+        if type(stage) is not _SaveStage or isinstance(error, (JobCancelled, JobRequestPaused)):
+            return
+        from . import pixiv_read_client as read
+        from .managed_network_stop_gate import (
+            ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+        )
+
+        # Exact identities only: a third-party subclass may expose arbitrary
+        # class names or a status property backed by untrusted response data.
+        status_types = (
+            (HTTPStatusRejected, "HTTPStatusRejected"),
+            (read.ArtworkNotFound, "ArtworkNotFound"),
+            (read.AuthorNotFound, "AuthorNotFound"),
+            (ManagedNetworkStopped, "ManagedNetworkStopped"),
+        )
+        allowed = (
+            *status_types,
+            (read.ReadDeadlineExceeded, "ReadDeadlineExceeded"),
+            (read.ResponseRejected, "ResponseRejected"),
+            (read.TransportFailed, "TransportFailed"),
+            (read._InterruptedRead, "_InterruptedRead"),
+            (read._PooledConnectionLost, "_PooledConnectionLost"),
+            (read.ResponseLimitExceeded, "ResponseLimitExceeded"),
+            (read.InvalidPayload, "InvalidPayload"),
+            (read.DestinationRejected, "DestinationRejected"),
+            (read.ApiRejected, "ApiRejected"),
+            (read.AuthenticationMissing, "AuthenticationMissing"),
+            (read.ClientClosed, "ClientClosed"),
+            (ManagedNetworkGateBusy, "ManagedNetworkGateBusy"),
+            (ManagedNetworkGateStorageError, "ManagedNetworkGateStorageError"),
+            (ManagedDownloadError, "ManagedDownloadError"),
+            (JobStorageError, "JobStorageError"),
+            (PermissionError, "PermissionError"),
+            (FileNotFoundError, "FileNotFoundError"),
+            (FileExistsError, "FileExistsError"),
+            (TimeoutError, "TimeoutError"),
+            (OSError, "OSError"),
+            (ValueError, "ValueError"),
+            (RuntimeError, "RuntimeError"),
+            (TypeError, "TypeError"),
+            (MemoryError, "MemoryError"),
+        )
+        kind = type(error)
+        name = next((label for cls, label in allowed if kind is cls), "Unknown")
+        # A STOP code can describe an existing gate, not a new wire response.
+        has_status = any(kind is cls for cls, _ in status_types)
+        status = getattr(error, "status_code", None) if has_status else None
+        suffix = f" status={status}" if type(status) is int and 100 <= status <= 599 else ""
+        logging.getLogger(__name__).warning("managed save failure stage=%s type=%s%s",
+                                            stage.value, name, suffix)
+    except Exception:
+        # Diagnostics (including broken log handlers) cannot replace the failure.
+        pass
 
 
 class LegacyV5Uncertain(ManagedDownloadError):
@@ -244,22 +323,28 @@ def _image(data: bytes) -> tuple[str, str, int, int]:
     if len(data) > MAX_PAGE_BYTES:
         raise ManagedDownloadError("image size rejected", reason_code="image_size_limit")
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        formats = ("PNG", "JPEG", "WEBP")
+        with open_bounded_image(data, formats=formats, max_pixels=MAX_PIXELS) as image:
             kind = image.format
             width, height = image.size
-            if kind not in {"PNG", "JPEG", "WEBP"} or getattr(image, "n_frames", 1) != 1:
+            if kind not in formats or getattr(image, "n_frames", 1) != 1:
                 raise ManagedDownloadError("image format rejected", reason_code="image_format_invalid")
-            if not 0 < width * height <= MAX_PIXELS:
-                raise ManagedDownloadError("image format rejected", reason_code="image_size_limit")
             image.verify()
-        with Image.open(io.BytesIO(data)) as image:
+        with open_bounded_image(data, formats=formats, max_pixels=MAX_PIXELS) as image:
+            if image.size != (width, height) or image.format != kind:
+                raise ManagedDownloadError("image format rejected", reason_code="image_format_invalid")
+            # Decode every scan, but avoid materializing a full-size JPEG just
+            # to validate it. The file and receipt retain original bytes/size.
+            if kind == "JPEG" and width * height > MAX_PARALLEL_PIXELS:
+                image.draft(None, (max(1, width // 8), max(1, height // 8)))
+            decode_size = image.size
             image.load()
-            if image.size != (width, height):
+            if image.size != decode_size:
                 raise ManagedDownloadError("image format rejected", reason_code="image_format_invalid")
     except ManagedDownloadError:
         # ValueError below also matches our error: preserve the explicit reason.
         raise
-    except Image.DecompressionBombError:
+    except (DimensionLimit, Image.DecompressionBombError, Image.DecompressionBombWarning):
         raise ManagedDownloadError("image format rejected", reason_code="image_size_limit") from None
     except (OSError, ValueError, SyntaxError, OverflowError):
         raise ManagedDownloadError("image format rejected", reason_code="image_format_invalid") from None
@@ -435,8 +520,7 @@ class ManagedPixivDownloads:
                         or type(entry['format']) is not str or entry["format"] not in ("png", "jpeg", "webp")
                         or match[2] != {"png": "png", "jpeg": "jpg", "webp": "webp"}[entry["format"]]
                         or type(entry["bytes"]) is not int or not 0 < entry["bytes"] <= MAX_PAGE_BYTES
-                        or type(entry["width"]) is not int or type(entry["height"]) is not int
-                        or not 0 < entry["width"] * entry["height"] <= MAX_PIXELS
+                        or not dimensions_ok(entry["width"], entry["height"], max_pixels=MAX_PIXELS)
                         or not isinstance(entry["sha256"], str) or not _SHA.fullmatch(entry["sha256"])):
                     raise ValueError()
                 item = folder / name
@@ -641,6 +725,24 @@ class ManagedPixivDownloads:
                            for proof in (relocated or {}).values())):
                 raise
             return receipt, digest, False
+
+    def _exclusion_repair_snapshot(self, record, previous, token):
+        """Only the non-excluded holes of this exact generation may be repaired."""
+        relative, receipt, digest = previous
+        state = self._generations.state_snapshot(recover=False)
+        wid = record.remote_id
+        if (self._generations._work_token(state, wid) != token
+                or receipt['author_id'] != record.author_id
+                or receipt['illustration_type'] != record.illustration_type
+                or receipt['page_count'] != record.page_count):
+            raise ManagedDownloadError('quarantine repair generation changed')
+        _, current, missing, _ = self._verify_receipt(
+            relative, allow_missing_pages=True, recover=False)
+        excluded = state['exclusions'][wid]
+        if (current != digest or not missing or any(str(n) in excluded for n in missing)):
+            raise ManagedDownloadError('quarantine repair receipt changed')
+        purged_moves = self.quarantine.verify_repair_exclusions(state, relative, receipt, digest)
+        return missing, purged_moves
 
     def saved_receipt_for_diff(self, work_id: str):
         """Verify an active receipt, allowing proven absent, non-excluded pages."""
@@ -1027,13 +1129,133 @@ class ManagedPixivDownloads:
         from .managed_viewer_page import save_page
         try:
             return save_page(self, work_id, page_no, page_count, author_id, load_record)
-        except ManagedDownloadError:
+        except (ManagedDownloadError, ArtworkDetailUnconfirmed):
             raise
-        except Exception:
-            raise ManagedDownloadError('viewer page save failed') from None
+        except Exception as error:
+            raise ManagedDownloadError('viewer page save failed', reason_code=job_failure_code(error)) from None
 
     def run(self, job, context, *, intent=None) -> str:
         return self._run_locked(job, context, intent=intent)
+
+    def _download_revision(self, record, *, optional):
+        from .pixiv_read_client import (
+            ApiRejected, InvalidPayload, ReadDeadlineExceeded, ResponseLimitExceeded,
+            ResponseRejected, TransportFailed,
+        )
+
+        lookup = getattr(self.client, 'get_artwork_update_revision', None)
+        if optional and not callable(lookup):
+            return ''
+        try:
+            current = lookup(record.remote_id, record.author_id)
+        except (ApiRejected, InvalidPayload, ReadDeadlineExceeded, ResponseLimitExceeded,
+                ResponseRejected, TransportFailed) as error:
+            # A rate stop is not a missing witness. Propagate it before a
+            # subsequent page request or publication of already staged pages.
+            if ((isinstance(error, HTTPStatusRejected) and error.status_code == 429)
+                    or getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ())):
+                raise
+            # A plain save can proceed without a witness. Gate and identity
+            # failures, cancellation, and accepted author revisions stay strict.
+            if optional:
+                return ''
+            raise
+        if (current['author_id'] != record.author_id
+                or current['page_count'] != record.page_count
+                or current['illustration_type'] != record.illustration_type):
+            raise ManagedDownloadError('author metadata changed during download')
+        revision = current['update_date']
+        if (type(revision) is not str or len(revision) > 128
+                or any(ord(char) < 32 or ord(char) == 127 for char in revision)):
+            raise ManagedDownloadError('author metadata changed during download')
+        return revision
+
+    def _recover_unindexed_author(self, record, intent, update_date, previous, account,
+                                  token, fingerprint, legacy_token, context, download_scope):
+        """Adopt only a generation bound to a durable pre-rename witness."""
+        from .managed_root_writer import writer_fence
+        from .job_service import JobRequestPaused
+
+        prefix = f'recovery-{record.remote_id}-'
+        root = native_io_path(self.incomplete)
+        _safe_path(root)
+        candidates = sorted(root.glob(prefix + '*.json'))
+        for path in candidates:
+            if not re.fullmatch(re.escape(prefix) + r'[0-9a-f]{32}\.json', path.name):
+                continue
+            context.checkpoint()
+            try:
+                proof_bytes = _read_bounded(path, 4096)
+                proof = json.loads(proof_bytes, object_pairs_hook=_json_unique)
+                if (type(proof) is not dict or set(proof) != {
+                        'version', 'account', 'work_id', 'author_id', 'page_count',
+                        'illustration_type', 'update_date', 'work_state_token',
+                        'relative_receipt', 'sha256'}
+                        or proof['version'] != 1 or type(proof['version']) is not int
+                        or proof['account'] != account or proof['work_id'] != record.remote_id
+                        or proof['author_id'] != record.author_id
+                        or proof['page_count'] != record.page_count
+                        or proof['illustration_type'] != record.illustration_type
+                        or not update_date or proof['update_date'] != update_date
+                        or proof['work_state_token'] != token
+                        or type(proof['relative_receipt']) is not str
+                        or not re.fullmatch(r'generations/work-' + re.escape(record.remote_id)
+                                            + r'-[0-9a-f]{32}/receipt\.json', proof['relative_receipt'])
+                        or type(proof['sha256']) is not str or not _SHA.fullmatch(proof['sha256'])):
+                    continue
+                relative = proof['relative_receipt']
+                # Force fresh full hashing even if this object has cached the receipt.
+                self.__dict__.setdefault('_receipt_cache', {}).pop(relative, None)
+                receipt, digest = self._receipt(relative)
+                if (digest != proof['sha256'] or receipt['work_id'] != record.remote_id
+                        or receipt['author_id'] != record.author_id
+                        or receipt['page_count'] != record.page_count
+                        or receipt['illustration_type'] != record.illustration_type
+                        or receipt['x_restrict'] != record.x_restrict
+                        or receipt['title'] != record.title
+                        or receipt['author_name'] != record.author_name
+                        or receipt['tags'] != list(record.tags)
+                        or receipt['created_at'] != record.created_at
+                        or _stand_in_pages(receipt)):
+                    continue
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                # Candidate-only read failures cannot veto a normal save.
+                continue
+            while True:
+                context.checkpoint()
+                try:
+                    with writer_fence(self.root), self.work_lock(record.remote_id):
+                        check = getattr(context, 'request_wait_checkpoint', None)
+                        if check is not None:
+                            check()
+                        if download_scope is not None:
+                            download_scope.verify_observed()
+                        if (self.legacy_quarantine is not None
+                                and self.legacy_quarantine.download_state(record)[1] != legacy_token):
+                            raise ManagedDownloadError('legacy quarantine changed during download')
+                        state = self._generations.state_snapshot()
+                        if (self._generations._work_token(state, record.remote_id) != token
+                                or state['exclusions'].get(record.remote_id)):
+                            raise ManagedDownloadError('generation compare-and-swap rejected')
+                        self._generations.publish(record.remote_id, relative, digest,
+                            intent.update_date if intent is not None else '',
+                            intent.expected_receipt_sha256 if intent is not None else (previous[2] if previous else None),
+                            intent.expected_relative_receipt if intent is not None else (previous[0] if previous else None), fingerprint,
+                            expected_work_state_token=token)
+                        self._remove_recovery_witness(path, proof_bytes)
+                    return relative
+                except JobRequestPaused:
+                    continue
+        return None
+
+    @staticmethod
+    def _remove_recovery_witness(path, expected):
+        # The index is already durable. A changed or unreadable witness stays put.
+        try:
+            if _read_bounded(path, 4096) == expected:
+                native_io_path(path).unlink()
+        except (OSError, ManagedDownloadError):
+            pass
 
     def _cleanup_job_partials(self, job_id, work_id):
         """Clean only flat staging folders durably associated with this job.
@@ -1067,10 +1289,13 @@ class ManagedPixivDownloads:
                 raise ManagedDownloadError("managed writer already active")
             self._writer_active = True
         try:
+            stage = _SaveStage.PREPARE
             if self.closed or job.kind != "pixiv-illust" or type(job.target_id) is not str or not _ID.fullmatch(job.target_id):
                 raise ManagedDownloadError("managed job rejected")
             context.checkpoint()
+            stage = _SaveStage.RECORD_LOOKUP
             record = _record(self.resolve_record(job.target_id), job.target_id)
+            stage = _SaveStage.PREPARE
             # Refuse a new work the store could not record, before it is downloaded (a save with no
             # intent lands in outputs/ and used to be refused only afterwards).
             self._generations.assert_room(record.remote_id, indexed=True)
@@ -1140,32 +1365,50 @@ class ManagedPixivDownloads:
                 context.checkpoint()
                 self._cleanup_job_partials(job_id, record.remote_id)
                 return reused
+            repair_snapshot = None
+            if previous is not None and not present and excluded_pages:
+                repair_snapshot = self._exclusion_repair_snapshot(record, previous, work_state_token)
+            stage = _SaveStage.IDENTITY
             account = self.client.verify_identity()
             from .account_scope import AccountScope
             download_scope = AccountScope(account, self.client) if hasattr(self.client, "_verified_identity") else None
             context.checkpoint()
-            if intent is not None:
-                current = self.client.get_artwork_update_revision(record.remote_id, record.author_id)
-                if (current['author_id'] != record.author_id
-                        or current['page_count'] != record.page_count
-                        or current['illustration_type'] != record.illustration_type
-                        or current['update_date'] != intent.update_date):
+            can_recover = (type(account) is str and _ID.fullmatch(account)
+                           and not legacy_pages and not excluded_pages)
+            recovery_date = ''
+            if intent is not None or can_recover:
+                stage = _SaveStage.REVISION_LOOKUP
+                recovery_date = self._download_revision(record, optional=intent is None)
+                if intent is not None and recovery_date != intent.update_date:
                     raise ManagedDownloadError('author metadata changed since selection')
                 context.checkpoint()
+                if recovery_date and can_recover:
+                    stage = _SaveStage.PREPARE
+                    recovered = self._recover_unindexed_author(
+                        record, intent, recovery_date, previous, account, work_state_token, fingerprint,
+                        legacy_token, context, download_scope)
+                    if recovered is not None:
+                        context.progress(record.page_count, record.page_count)
+                        self._cleanup_job_partials(job_id, record.remote_id)
+                        return recovered
+            stage = _SaveStage.PAGE_LOOKUP
             urls = self.client.get_artwork_original_pages(job.target_id)
             context.checkpoint()
             if (type(urls) not in (list, tuple) or len(urls) != record.page_count
                     or any(type(url) is not str or len(url) > 4096 for url in urls)
                     or len(set(urls)) != len(urls)):
                 raise ManagedDownloadError("original page list rejected")
+            stage = _SaveStage.STAGING
             folder = native_io_path(self.incomplete) / ("partial-" + uuid4().hex)
             folder.mkdir()
             _write(folder.with_name(folder.name+'.owner.json'),json.dumps(dict(
                 schema='pixivvault-partial-v1',job_id=job_id,work_id=record.remote_id)).encode())
             files = []
             total_bytes = 0
+            stage = _SaveStage.PROGRESS
             context.progress(0, len(urls))
             for index, url in enumerate(urls, 1):
+                stage = _SaveStage.PREPARE
                 context.checkpoint()
                 if (self.legacy_quarantine is not None
                         and self.legacy_quarantine.download_state(record)[1]!=legacy_token):
@@ -1178,27 +1421,45 @@ class ManagedPixivDownloads:
                 elif index - 1 in excluded_pages:
                     if previous is None or index > previous[1]['page_count']:
                         raise ManagedDownloadError('quarantine recovery proof unavailable')
-                    if self._page_is_purged(previous[0], index - 1, previous[1]['files'][index - 1]):
+                    if repair_snapshot is not None and index - 1 in repair_snapshot[1]:
+                        data = _purged_stand_in()
+                    elif repair_snapshot is not None:
+                        # Only the pinned local original. The ordinary read path
+                        # must continue to reject any incomplete generation.
+                        entry = previous[1]['files'][index - 1]
+                        path = (self.root / previous[0]).parent / entry['name']
+                        data = _read_bounded(path, MAX_PAGE_BYTES)
+                        if len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+                            raise ManagedDownloadError('quarantine repair page changed')
+                    elif self._page_is_purged(previous[0], index - 1, previous[1]['files'][index - 1]):
                         data = _purged_stand_in()
                     else:
                         data = self._read_saved_page_proof(previous[0], index - 1, previous[2])
                 else:
+                    stage = _SaveStage.ORIGINAL_REQUEST
                     try:
                         data = read_saved_image(self.client, url)
                     except Exception:
+                        stage = _SaveStage.PROGRESS
                         context.checkpoint()
+                        stage = _SaveStage.ORIGINAL_REQUEST
                         raise
+                stage = _SaveStage.PROGRESS
                 context.checkpoint()
+                stage = _SaveStage.RESPONSE_VALIDATION
                 ext, fmt, width, height = _image(data)
                 total_bytes += len(data)
                 if total_bytes > MAX_TOTAL:
                     raise ManagedDownloadError("managed download size exceeded",
                                                reason_code="download_size_limit")
                 name = f"page-{index}.{ext}"
+                stage = _SaveStage.FIRST_WRITE if index == 1 else _SaveStage.PAGE_WRITE
                 _write(folder / name, data)
+                stage = _SaveStage.PROGRESS
                 files.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                               "format": fmt, "width": width, "height": height})
                 context.progress(index, len(urls))
+            stage = _SaveStage.VERIFICATION
             receipt = {"version": 1, "source": "pixiv-original", "work_id": record.remote_id,
                        "author_id": record.author_id, "author_name": record.author_name,
                        "title": record.title, "tags": list(record.tags), "created_at": record.created_at,
@@ -1215,20 +1476,21 @@ class ManagedPixivDownloads:
                 if hashlib.sha256(staged).hexdigest() != entry['sha256']:
                     raise ManagedDownloadError('staged image verification failed')
             context.checkpoint()
-            if intent is not None:
+            if intent is not None or recovery_date:
                 # Pre-publish revision gate while bytes remain in incomplete/.
                 # A normal revision drift must not create an immutable orphan
                 # in generations/ and steadily exhaust capacity on retries.
-                current = self.client.get_artwork_update_revision(
-                    record.remote_id, record.author_id)
-                if (current['author_id'] != record.author_id
-                        or current['page_count'] != record.page_count
-                        or current['illustration_type'] != record.illustration_type
-                        or current['update_date'] != intent.update_date):
+                stage = _SaveStage.REVISION_LOOKUP
+                current_date = self._download_revision(record, optional=intent is None)
+                if intent is None and not current_date:
+                    recovery_date = ''  # Unconfirmed revision: publish without a recovery witness.
+                elif current_date != recovery_date:
                     raise ManagedDownloadError('author metadata changed during download')
                 context.checkpoint()
+            stage = _SaveStage.PUBLICATION
             from .managed_root_writer import writer_fence
             from .job_service import JobRequestPaused
+            proof_path = None
             while True:
                 context.checkpoint()
                 try:
@@ -1243,15 +1505,29 @@ class ManagedPixivDownloads:
                             raise ManagedDownloadError('legacy quarantine changed during download')
                         if self._generations.work_state_token(record.remote_id) != work_state_token:
                             raise ManagedDownloadError('generation compare-and-swap rejected')
+                        if repair_snapshot is not None and self._exclusion_repair_snapshot(
+                                record, previous, work_state_token) != repair_snapshot:
+                            raise ManagedDownloadError('quarantine repair targets changed')
                         # Another process may have filled the store since the initial admission check.
                         self._generations.assert_room(record.remote_id, indexed=True)
                         self._generations.prepare_for_publication()
                         receipt['generation'] = self._generations.committed_generation()
                         _write(folder / "receipt.json", json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8"))
                         _fsync_dir(folder)
+                        relative = f"generations/{final.name}/receipt.json"
+                        if recovery_date and can_recover:
+                            receipt_bytes = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
+                            proof = {'version': 1, 'account': account, 'work_id': record.remote_id,
+                                     'author_id': record.author_id, 'page_count': record.page_count,
+                                     'illustration_type': record.illustration_type,
+                                     'update_date': recovery_date, 'work_state_token': work_state_token,
+                                     'relative_receipt': relative, 'sha256': hashlib.sha256(receipt_bytes).hexdigest()}
+                            proof_path = native_io_path(self.incomplete) / f'recovery-{record.remote_id}-{uuid4().hex}.json'
+                            proof_bytes = json.dumps(proof, sort_keys=True).encode('utf-8')
+                            _write(proof_path, proof_bytes)
+                            _fsync_dir(self.incomplete)
                         folder.rename(final)
                         _fsync_dir(destination)
-                        relative = f"generations/{final.name}/receipt.json"
                         _, digest = self._receipt(relative)
                         expected_previous_sha256 = (
                             intent.expected_receipt_sha256 if intent is not None
@@ -1266,19 +1542,27 @@ class ManagedPixivDownloads:
                             expected_previous_sha256,
                             expected_previous_relative_receipt, fingerprint,
                             expected_work_state_token=work_state_token)
+                        if proof_path is not None:
+                            self._remove_recovery_witness(proof_path, proof_bytes)
                     break
                 except JobRequestPaused:
                     # The nonparking check runs before any publication write.
                     continue
             self._cleanup_job_partials(job_id,record.remote_id)
             return relative
-        except ManagedDownloadError:
+        except ManagedDownloadError as error:
+            _warn_save_failure(stage, error)
             raise
         except JobCancelled:
             raise
         except Exception as error:
-            code = ("http_not_found" if type(error) is HTTPStatusRejected and error.status_code == 404
-                    else job_failure_code(error))
+            _warn_save_failure(stage, error)
+            if (type(error) is HTTPStatusRejected and error.status_code == 404
+                    and not getattr(error, 'cleanup_failed', False)
+                    and not getattr(error, 'gate_cleanup_errors', ())):
+                code = 'http_not_found'
+            else:
+                code = job_failure_code(error)
             raise ManagedDownloadError("managed download failed", reason_code=code) from None
         finally:
             with self._writer:

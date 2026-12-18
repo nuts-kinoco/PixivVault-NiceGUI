@@ -8,10 +8,12 @@ from .management_dialog import managed_dialog
 from .action_controls import dialog_actions, dialog_card, primary_button, secondary_button
 from ..native_auth_result import NativeAuthResult
 
+_MIGRATION_ENTRY = '停止履歴の移行手順を開く…'
+
 STEPS = (
     '1. 保存先の設定を確認し、以前使った保存元も控えてください。元DB・Cookie・停止履歴を削除しないでください。',
     '2. 下の確認ボタンで、現在の設定にある停止履歴を読み取ります。認証不要・通信なしで使えます。確認はSTOP解除や移行の証明ではありません。',
-    '3. 保存元の正式移行が必要な場合は、「正式移行を実行する」で以前のすべての保存元を追加し、内容を確認してから明示的に開始してください。アプリがロック・コピー・照合を行います。正式移行は履歴と所有情報を引き継ぐ操作で、STOP解除ではありません。履歴や所有ファイルを自分で作り直さないでください。',
+    f'3. 保存元の正式移行が必要な場合は、「{_MIGRATION_ENTRY}」で以前のすべての保存元を追加し、内容を確認してから明示的に開始してください。アプリがロック・コピー・照合を行います。正式移行は履歴と所有情報を引き継ぐ操作で、STOP解除ではありません。履歴や所有ファイルを自分で作り直さないでください。',
     '4. 正式移行が完了したらアプリを終了し、起動し直してください。起動時の検証が通るまで認証・取得は無効のままです。記録済みのSTOPは移行・再起動後も維持されます。STOPが記録されている場合は、元データを保持して確認を依頼してください。',
 )
 
@@ -99,18 +101,22 @@ class StopRecoveryPanel:
                 title = ui.label('通信を再開する前の確認').classes('pv-dialog-title').props(
                     'role=heading aria-level=1 tabindex=-1 data-autofocus')
                 self.dialog.props['aria-labelledby'] = title.html_id
-                ui.label(RATE_LIMIT_GUIDANCE).classes('pv-warning-banner').props(
-                    'data-testid=stop-recovery-rate-limit-guidance')
-                with ui.column().classes('w-full gap-1'):
-                    for step in STEPS:
-                        ui.label(step).classes('pv-subtitle')
+                ui.label('まず今の保存先を確認してください。確認だけでは通信を再開しません。'
+                         '以前の停止記録は、移行や再起動でも残ります。').classes('pv-subtitle')
+                with ui.expansion('詳しい説明', value=False).classes('w-full pv-settings-expansion').props(
+                        'dense header-class=pv-focus-ring data-testid=stop-recovery-details'):
+                    with ui.column().classes('w-full gap-1'):
+                        for step in STEPS:
+                            ui.label(step).classes('pv-subtitle')
+                        ui.label(RATE_LIMIT_GUIDANCE).classes('pv-field-hint').props(
+                            'data-testid=stop-recovery-rate-limit-guidance')
                 self.result = ui.label('まだ確認していません。').classes('pv-subtitle whitespace-pre-line').props(
                     'role=status data-testid=stop-recovery-result')
                 with dialog_actions():
                     secondary_button('閉じる', self.dialog.close)
-                    secondary_button('正式移行を実行する', self.open_migration,
+                    secondary_button(_MIGRATION_ENTRY, self.open_migration,
                                      testid='stop-recovery-migration', outline=True)
-                    self.check_button = primary_button('選択済み保存元の停止履歴を確認する', self.check,
+                    self.check_button = primary_button('現在の保存先の停止記録を確認（通信なし）', self.check,
                                                        testid='stop-recovery-check')
     def open(self):
         if not self.closed:

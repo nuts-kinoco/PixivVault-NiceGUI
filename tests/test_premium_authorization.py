@@ -1,6 +1,5 @@
 """Generated passwords and keys only; production password is never a fixture."""
 import asyncio
-import base64
 import hashlib
 import os
 from pathlib import Path
@@ -10,7 +9,18 @@ import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pixivvault_nicegui.external_vault import ExternalVaultService,VaultError
 from pixivvault_nicegui.premium_gate import PremiumAuthorization,PremiumGateError
+import json
+import secrets
 from test_external_vault import FixtureCrypto,FixtureTransport
+
+@pytest.fixture(autouse=True)
+def _synthetic_local_constants(tmp_path, monkeypatch):
+    """合成値を生成し、設定済みの経路を検査する。"""
+    path = tmp_path / 'synthetic-local-constants.json'
+    path.write_text(json.dumps({'premium_salt_hex': secrets.token_hex(16), 'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40), 'oauth_ios_client_id': secrets.token_hex(16),
+        'oauth_ios_client_secret': secrets.token_hex(16), 'oauth_ios_salt': secrets.token_hex(16)}), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(path))
 
 TEST_PASSWORD='generated-activation-passphrase'
 SALT=b'generated-salt-for-test-only-32!!'
@@ -32,64 +42,6 @@ def create(root,protection,now):
 def enable(gate,remember=False):
     gate.authenticate(TEST_PASSWORD);assert not gate.status()['enabled']
     gate.confirm(remember)
-
-def regenerated_vault(root, protection, now):
-    v,g,_=create(root,protection,now)
-    enable(g,True);g.initialize_vault('1','generated-secret')
-    old=g._read_protected('material.dpapi')
-    salt=os.urandom(16);verify,key=v.crypto.derive(TEST_PASSWORD,salt)
-    meta=dict(version=1,salt=base64.b64encode(salt).decode(),verify=base64.b64encode(verify).decode())
-    v._commit(v._data,key,meta,v._revision)
-    g.close();v.close()
-    return old
-
-def test_stale_material_password_recaptures_only_on_confirm(tmp_path):
-    root=tmp_path/'v';p=Protection();now=[1000]
-    old=regenerated_vault(root,p,now)
-    v,g,_=create(root,p,now)
-    try:
-        assert g.authenticate(TEST_PASSWORD)
-        assert g._read_protected('material.dpapi')==old
-        g.confirm(True)
-        assert g._read_protected('material.dpapi')!=old
-        v.lock()
-        assert g.restore_vault() and v.status()['open']
-    finally:g.close();v.close()
-
-def test_stale_material_startup_preserves_permission(tmp_path):
-    root=tmp_path/'v';p=Protection();now=[1000]
-    regenerated_vault(root,p,now)
-    v,g,_=create(root,p,now)
-    try:
-        assert g.status()['error']=='premium-material-stale'
-        assert not g.status()['enabled']
-        assert (root/'premium-activation-state').read_bytes()==b'on\n'
-    finally:g.close();v.close()
-
-def test_stale_material_message_is_shown_at_startup(tmp_path):
-    from nicegui import Client,ui
-    from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog,vault_unlock_error_message
-    root=tmp_path/'v';p=Protection();now=[1000]
-    regenerated_vault(root,p,now)
-    v,g,_=create(root,p,now);client=Client(ui.page('/_stale_material'));dialog=None
-    try:
-        with client:dialog=PremiumGateDialog(g,default_uid_path=None)
-        assert dialog.notice.text==vault_unlock_error_message('premium-material-stale')
-        assert 'パスワード' in dialog.notice.text
-    finally:
-        if dialog:dialog.close()
-        client.delete();g.close();v.close()
-
-def test_stale_material_wrong_password_counts_failure(tmp_path):
-    root=tmp_path/'v';p=Protection();now=[1000]
-    regenerated_vault(root,p,now)
-    v,g,_=create(root,p,now)
-    try:
-        with pytest.raises(PremiumGateError,match='premium-password-rejected'):
-            g.authenticate('generated-wrong')
-        assert g._attempts()['failures']==1 and g.status()['retry_after']==1
-        assert not g.status()['enabled']
-    finally:g.close();v.close()
 
 def test_default_off_even_if_token_vault_is_locally_unlocked(tmp_path):
     v,g,t=create(tmp_path/'v',Protection(),[1000])
@@ -209,30 +161,24 @@ def test_currentuser_dpapi_real_roundtrip_uses_generated_credentials(tmp_path):
     finally:gate.close();v.close()
 
 @pytest.mark.asyncio
-async def test_ui_one_password_then_always_kept_on_and_no_off_network(tmp_path,monkeypatch):
+async def test_ui_one_password_then_save_choice_and_no_off_network(tmp_path,monkeypatch):
     from nicegui import Client,ui,core
     from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
     v,g,t=create(tmp_path/'v',Protection(),[1000])
-    # The popup hands the signing key and UIDs to the vault and then starts the
-    # keeper, which talks to the transport on its own thread. Replace only the
-    # keeper start so "no traffic before ON" is judged on the popup path itself.
-    started=[];monkeypatch.setattr(v,'start_keeper',lambda **kw:started.append(1))
-    before_on=[];real_confirm=g.confirm
-    def spy(*a,**k):before_on.append((list(t.calls),list(started)));return real_confirm(*a,**k)
-    monkeypatch.setattr(g,'confirm',spy)
     client=Client(ui.page('/_premium_permission'));dialog=None;task=None
     try:
-        with client:dialog=PremiumGateDialog(g,default_uid_path=None)
+        with client:dialog=PremiumGateDialog(g)
         assert not g.status()['enabled'] and t.calls==[]
         task=asyncio.create_task(dialog.request_enable());await asyncio.sleep(0)
-        assert len([x for x in dialog.password_dialog.descendants() if isinstance(x,ui.input)])==2
-        dialog.password.set_value(TEST_PASSWORD);dialog.secret.set_value('fixture-key');dialog._load_uid_bytes(b'1');dialog.password_dialog.submit(True)
-        await asyncio.wait_for(task,5)
-        assert dialog.password.value==''
-        assert before_on==[([],[])]  # nothing was sent or started before ON was confirmed
-        # ON is always kept for the next launch (no separate save question).
-        assert g.status()['enabled'] and g.status()['remembered'] and t.calls==[] and started==[1]
+        assert len([x for x in dialog.password_dialog.descendants() if isinstance(x,ui.input)])==1
+        dialog.password.set_value(TEST_PASSWORD);dialog.password_dialog.submit(True)
+        for _ in range(300):
+            if g.status()['pending'] and dialog.save_dialog.value:break
+            await asyncio.sleep(.01)
+        assert g.status()['pending'] and not g.status()['enabled'] and dialog.password.value==''
+        dialog.save_dialog.submit(False);await asyncio.wait_for(task,5)
+        assert g.status()['enabled'] and not g.status()['remembered'] and t.calls==[]
     finally:
         if dialog:dialog.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)

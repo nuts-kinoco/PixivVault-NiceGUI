@@ -23,6 +23,7 @@ from threading import RLock
 from uuid import uuid4
 
 from .fs_paths import logical_path, native_io_path
+from .image_budget import dimensions_ok
 from .managed_root_writer import bootstrap_fenced_init, fenced_writer, writer_fence
 from .managed_downloads import (IDENTITY, MARKER, MAX_RECEIPT_BYTES, MAX_PAGE_BYTES,
                                 MAX_PAGES, MAX_PIXELS, MAX_TOTAL, _image,
@@ -723,8 +724,7 @@ class ManagedGenerations:
                 if (ext is None or type(item.get('name')) is not str or item['name'] != name
                         or type(item.get('bytes')) is not int
                         or not 0 < item['bytes'] <= MAX_PAGE_BYTES
-                        or type(item.get('width')) is not int or type(item.get('height')) is not int
-                        or not 0 < item['width'] * item['height'] <= MAX_PIXELS
+                        or not dimensions_ok(item['width'], item['height'], max_pixels=MAX_PIXELS)
                         or type(item.get('sha256')) is not str
                         or not _SHA.fullmatch(item['sha256'])):
                     raise ValueError()
@@ -1685,6 +1685,8 @@ class ManagedGenerations:
                     or len(exclusions) > _MAX_ENTRIES or len(operations) > _MAX_ENTRIES):
                 raise ValueError()
             expected = {}
+            missing_restored = set()
+            current_moves = set()
             for operation_id, operation in operations.items():
                 moving = packet['version'] == 4 and type(operation) is dict and operation.get('mode') == 'move'
                 allowed_states = (('relocating', 'moved', 'restoring', 'restored', 'purged') if moving
@@ -1741,9 +1743,7 @@ class ManagedGenerations:
                     if (ext is None or item['file'] != f'{wid}-p{page + 1}.{ext}'
                             or type(item['bytes']) is not int
                             or not 0 < item['bytes'] <= MAX_PAGE_BYTES
-                            or type(item['width']) is not int or type(item['height']) is not int
-                            or item['width'] <= 0 or item['height'] <= 0
-                            or item['width'] * item['height'] > MAX_PIXELS):
+                            or not dimensions_ok(item['width'], item['height'], max_pixels=MAX_PIXELS)):
                         raise ValueError()
                     proof = self._receipt_entry(item['relative_receipt'], wid, update_date='')
                     if proof['sha256'] != item['receipt_sha256']:
@@ -1791,8 +1791,11 @@ class ManagedGenerations:
                             raise ValueError()
                         if operation['state'] in ('moved', 'purged') and native_io_path(source_path).exists():
                             raise ValueError()
+                        identity = (item['relative_receipt'], page)
                         if operation['state'] == 'restored' and not native_io_path(source_path).is_file():
-                            raise ValueError()
+                            missing_restored.add(identity)
+                        elif operation['state'] != 'restored':
+                            current_moves.add(identity)
                     if operation['state'] in ('committed', 'relocating', 'moved', 'restoring', 'purged'):
                         pages = expected.setdefault(wid, {})
                         if str(page) in pages:
@@ -1808,6 +1811,11 @@ class ManagedGenerations:
                     if (wid, int(number) - 1) in seen:
                         raise ValueError()
                     failed.add(key)
+            # A restored page may subsequently be quarantined again. Only a
+            # validated, currently excluded move of the exact same receipt and
+            # page can account for its absence; unrelated missing pages cannot.
+            if not missing_restored <= current_moves:
+                raise ValueError()
             for wid, pages in exclusions.items():
                 _id(wid)
                 if type(pages) is not dict or not 1 <= len(pages) <= MAX_PAGES:

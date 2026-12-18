@@ -5,12 +5,16 @@ import json
 import logging
 import math
 from io import StringIO
+from itertools import islice
 from types import SimpleNamespace
 from .manual_toolbar import manual_toolbar
 from .card_grid import CardGrid
 from .grid_layout import MAX_COLUMNS
-from ..bookmark_remote_adapter import thumbnail_url
-from ..viewer_metadata import pixiv_url
+from .display_time import format_local_time
+from ..bookmark_remote_adapter import positive_id, thumbnail_url
+from ..library_media_registry import PinnedLibraryImages
+from ..models import Artwork
+from ..viewer_metadata import pixiv_url, viewer_borrow_enabled
 
 from nicegui import ui
 
@@ -56,15 +60,22 @@ class HeaderHistoryHost:
 class ViewHistoryView:
     def __init__(self, parent, storage):
         self.parent, self.storage = parent, storage
-        self.closed = self.busy = self.opened = False
+        self.closed = self.opened = self._clearing = False
+        self._read_lock = asyncio.Lock()
         self.error = ''
         self._read_failed = False
         self.rows = []
+        self._history_return_order = ()
+        self._list_shape = ()
+        self._list_labels = {}
         self.shown = 50
         self.generation = 0
         self._open_serial = 0
         self._close_serial = 0
         self._resume = None
+        self._resume_focus = None
+        self._dialog_hidden = asyncio.Event()
+        self._dialog_hidden.set()
         self._selected_record = None
         self._revision = None
         self._thumb_rows = ()
@@ -99,9 +110,19 @@ class ViewHistoryView:
                     self.confirm.on_value_change(lambda _: self.sync())
             manual_toolbar(card, 'view-history', (danger,), title='履歴の削除')
             with dialog_actions().classes('justify-end'):
-                secondary_button('CSV出力', self.export, icon='file_download', outline=True, testid='view-history-export')
-                secondary_button('閉じる', self.dialog.close, testid='view-history-close').props('autofocus')
+                self.export_button = secondary_button('CSV出力', self.export, icon='file_download',
+                                                      outline=True, testid='view-history-export')
+                secondary_button('閉じる', self.dialog.close, outline=True, testid='view-history-close').props('autofocus')
         self.dialog.on('hide', self.hide)
+        self.dialog.on('show', self._history_shown)
+        dialog_id = json.dumps(self.dialog.html_id)
+        self.dialog.on('before-show', js_handler=f"""() => {{
+            window.pvHistoryFocusClaims?.delete({dialog_id});
+        }}""")
+        for event in ('pointerdown.capture', 'keydown.capture', 'wheel.capture'):
+            self.dialog.on(event, js_handler=f"""event => {{
+                if (event.isTrusted) (window.pvHistoryFocusClaims ??= new Set()).add({dialog_id});
+            }}""")
         from .recommendation_viewer import RecommendationViewer
         self.viewer = RecommendationViewer(parent.services, parent.root, on_close=self._viewer_closed,
                                            test_id='view-history-viewer')
@@ -132,6 +153,7 @@ class ViewHistoryView:
                 notify_action('表示方法を保存できませんでした。', type='warning')
                 return
         self.mode = mode
+        self._history_return_order = ()
         self._sync_layout_button()
         self.render()
 
@@ -180,49 +202,88 @@ class ViewHistoryView:
             logging.getLogger(__name__).warning('history scroll stage=capture type=%s', type(error).__name__)
             return []
 
-    def _restore_scroll(self, tops):
-        tops = self._valid_scroll(tops)
-        if not tops:
+    def _history_shown(self):
+        if self._resume_focus is not None:
+            self._resume_focus['visible'] = True
+            self._finish_history_resume()
+
+    def _finish_history_resume(self):
+        request = self._resume_focus
+        if (request is None or not request['visible'] or not request['refreshed']
+                or self.closed or not self.opened or not self.dialog.value
+                or request['close_serial'] != self._close_serial):
             return
-        try:
-            client = self.dialog.client
-            if not client.has_socket_connection:
-                return
-            client.run_javascript(
-                f"(()=>{{const tops={json.dumps(tops, allow_nan=False)};const start=performance.now();"
-                f"const apply=()=>{{{self._scroll_chain_js()}"
-                "if(n && n.isConnected && n.clientHeight>0){n.scrollTop=tops[0];"
-                "if(Math.abs(n.scrollTop-tops[0])<1 && performance.now()-start>=400)return;}"
-                "if(performance.now()-start<2000)setTimeout(apply,50);};requestAnimationFrame(apply);})()")
-        except Exception as error:
-            logging.getLogger(__name__).warning('history scroll stage=restore type=%s', type(error).__name__)
+        self._resume_focus = None
+        client = self.dialog.client
+        if not client.has_socket_connection:
+            return
+        tops = self._valid_scroll(request['scroll'])
+        work_id = json.dumps(request['work_id'])
+        preserve_scroll = json.dumps(bool(tops and request.get('return_order')))
+        # Quasar has finished applying its autofocus; the refresh may have
+        # recreated or reordered the rows. Resolve the opener in this dialog,
+        # not from the old DOM node or from the new first row.
+        client.run_javascript(f"""(() => {{
+            const body = document.getElementById({json.dumps(self.body.html_id)});
+            const dialog = body?.closest('.q-dialog__inner');
+            if (!dialog || !body.isConnected || !body.getClientRects().length) return;
+            const active = document.activeElement;
+            // Quasar may focus either the footer or another in-dialog
+            // fallback. Only trusted input makes that focus the user's choice.
+            if (window.pvHistoryFocusClaims?.has({json.dumps(self.dialog.html_id)}) ||
+                (active !== document.body && !dialog.contains(active))) return;
+            const scrollTop = {json.dumps(tops, allow_nan=False)}[0];
+            if (scrollTop !== undefined) body.scrollTop = scrollTop;
+            const row = Array.from(body.querySelectorAll('[data-testid=view-history-row]'))
+                .find(node => node.dataset.workId === {work_id});
+            const opener = row?.matches('[role=button][tabindex="0"]')
+                ? row : row?.querySelector('[data-testid=view-history-row-open]');
+            if (opener) window.pvFocus.focusVisible(opener, {{scope: dialog, preserveScroll: {preserve_scroll}}});
+        }})()""")
 
     async def _resume_history(self, resume):
-        if self.closed or self.dialog.value:
+        close_serial = self._close_serial
+        # A quick Escape can close the viewer before Quasar finishes the old
+        # history dialog's hide animation. Its delayed hide must not retire
+        # (or refocus over) the new dialog.
+        try:
+            await asyncio.wait_for(self._dialog_hidden.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            return
+        if self.closed or not self.parent.active or self.dialog.value or close_serial != self._close_serial:
             return
         mode = resume.get('mode')
         if mode in ('grid', 'list') and mode != self.mode:
             self.mode = mode
             self._sync_layout_button()
-        await self.open(shown=resume['shown'])
-        if not self.closed and self.opened:
-            self._restore_scroll(resume['scroll'])
+        request = dict(resume, close_serial=close_serial, visible=False, refreshed=False)
+        await self.open(shown=resume['shown'], resume_focus=request)
+        if self._resume_focus is request:
+            request['refreshed'] = True
+            self._finish_history_resume()
 
     def hide(self):
         self.opened = False
         self.generation += 1
         self.grid.set_active(False)
+        self._dialog_hidden.set()
 
     def sync(self):
-        self.delete_summary.set_text(f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
-        self.clear_button.set_enabled(not self.busy and bool(self.rows) and self.confirm.value == str(len(self.rows)))
+        self.delete_summary.set_text('最新の履歴を読めません。' if self._read_failed else
+                                     f'閲覧履歴{len(self.rows)}件が対象です。作品や判定は削除しません。')
+        readable = not self._clearing and not self._read_failed
+        self.confirm.set_enabled(readable)
+        self.clear_button.set_enabled(readable and bool(self.rows) and self.confirm.value == str(len(self.rows)))
+        self.export_button.set_enabled(readable)
         self.more.set_visibility(self.shown < len(self.rows))
 
     def _show_notice(self, text, *, error=False):
         self.notice.set_text(text)
         self.notice.classes(add='pv-tone-b-error' if error else None, remove=None if error else 'pv-tone-b-error')
 
-    async def open(self, *, shown=50):
+    async def open(self, *, shown=50, resume_focus=None):
+        self._resume_focus = resume_focus
+        self._history_return_order = resume_focus.get('return_order', ()) if resume_focus else ()
         self.error = ''
         self.opened = True
         self.shown = shown
@@ -230,16 +291,28 @@ class ViewHistoryView:
         self.grid.retry_failed_images()
         self.render()
         self.dialog.open()
-        await self.refresh()
+        if resume_focus is None:
+            await self.refresh()
+        else:
+            # Unlike polling, restoration needs the fresh rows even when a
+            # read started before re-opening is still holding the lock.
+            async with self._read_lock:
+                if (self._resume_focus is resume_focus and self.opened and not self.closed
+                        and not self._clearing and self.storage is not None):
+                    await self._read_history()
 
     async def poll(self):
         updated = getattr(self.storage, 'view_history_revision', None) != self._revision
-        if (self.opened or updated) and self.parent.active and not self.closed and not self.busy:
+        if (self.opened or updated) and self.parent.active:
             await self.refresh()
 
     async def refresh(self):
-        if self.closed or self.busy or self.storage is None:return
-        self.busy = True
+        if self.closed or self._clearing or self.storage is None or self._read_lock.locked():
+            return
+        async with self._read_lock:
+            await self._read_history()
+
+    async def _read_history(self):
         epoch = self.generation
         revision = getattr(self.storage, 'view_history_revision', None)
         try:
@@ -256,12 +329,14 @@ class ViewHistoryView:
                 self.render()
             self._show_notice(self.error or f'{len(rows)}件', error=bool(self.error))
         except Exception:
+            # Reads are serialized. A reopen during a pending read still has
+            # no newer snapshot when this read fails.
             if not self.closed:
                 self._read_failed = True
+                self.confirm.set_value('')
                 self.empty.set_visibility(False)
-                self._show_notice('閲覧履歴を読み込めません。保存先を確認して再度開いてください。', error=True)
+                self._show_notice('最新の履歴を読めません。保存先を確認して再度開いてください。', error=True)
         finally:
-            self.busy = False
             if not self.closed:self.sync()
 
     def _thumbnail_sources(self, visible):
@@ -287,6 +362,8 @@ class ViewHistoryView:
         key = tuple((row['work_id'], row['thumbnail_url']) for row in remote)
         if key != self._thumb_rows:
             pin = acquire(remote) if remote else None
+            if isinstance(pin, PinnedLibraryImages):
+                pin.reuse_list_thumbnails(self._thumb_pin)
             if self._thumb_pin is not None:
                 self._thumb_pin.close()
             self._thumb_pin, self._thumb_rows = pin, key if pin is not None else ()
@@ -296,18 +373,31 @@ class ViewHistoryView:
 
     @staticmethod
     def _facts(row):
-        opened_at = str(row.get('last_opened_at') or '—').replace('T', ' ', 1).partition('.')[0]
+        opened_at = format_local_time(row.get('last_opened_at'), missing='—')
         return f'開いた回数: {row["open_count"]}　最終: {opened_at}'
 
+    def _visible_rows(self):
+        if not self._history_return_order:
+            return self.rows[:self.shown]
+        # A view makes the stored MRU row jump to the head. Continue the same
+        # history visit in place, with fresh row values and no stale IDs.
+        # A separately opened visit starts with the canonical MRU order.
+        by_id = {row['work_id']: row for row in self.rows}
+        retained = [by_id.pop(wid) for wid in self._history_return_order[:self.shown] if wid in by_id]
+        retained.extend(islice(by_id.values(), self.shown - len(retained)))
+        return retained
+
     def render(self):
-        visible = self.rows[:self.shown] if self.opened else ()
+        visible = self._visible_rows() if self.opened else ()
         sources = self._thumbnail_sources(visible) if visible else {}
         size = self._setting('grid_card_size_mode', 'large')
         self.grid.style(f'--pv-max-cols:{MAX_COLUMNS.get(size, MAX_COLUMNS["large"])}')
         self.empty.set_visibility(not self.rows and not self._read_failed)
-        self.list_body.clear()
         self.grid.set_visibility(self.mode != 'list' and bool(visible))
         if self.mode != 'list':
+            self.list_body.clear()
+            self._list_shape = ()
+            self._list_labels.clear()
             self.grid.publish([
                 dict(work_id=row['work_id'], src=sources.get(row['work_id']), title=row['title'],
                      author=row.get('author_name') or '', facts=self._facts(row),
@@ -318,6 +408,18 @@ class ViewHistoryView:
             self.sync()
             return
         self.grid.publish([])
+        shape = tuple((row['work_id'], sources.get(row['work_id'])) for row in visible)
+        if self._history_return_order and shape == self._list_shape:
+            # A delayed history write can update the facts after focus has
+            # returned. Do not retire its button just to update row values.
+            for row in visible:
+                title, author, facts, badge = self._list_labels[row['work_id']]
+                self._update_list_labels(row, title, author, facts, badge)
+            self.sync()
+            return
+        self._list_shape = shape
+        self._list_labels.clear()
+        self.list_body.clear()
         for row in visible:
             wid = row['work_id']
             with self.list_body, ui.row().classes('pv-tone-b-history-row').props(
@@ -332,26 +434,37 @@ class ViewHistoryView:
                 else:
                     ui.icon('image_not_supported').classes('pv-tone-b-thumb pv-tone-b-history-placeholder').props(
                         'role=img aria-label=画像なし')
-                with secondary_button('', lambda _, w=wid: self.open_work(w)).props('align=left').classes('pv-tone-b-history-title'):
+                with secondary_button('', lambda _, w=wid: self.open_work(w),
+                                      testid='view-history-row-open').props('align=left').classes('pv-tone-b-history-title') as opener:
+                    opener.props['data-work-id'] = wid
                     with ui.column().classes('gap-0 min-w-0'):
-                        title = ui.label(row['title']).classes('pv-tone-b-history-title-text')
-                        title.props['title'] = row['title']
-                        if row.get('author_name'):
-                            ui.label(row['author_name']).classes('pv-tone-b-history-title-text pv-subtitle')
-                ui.label(self._facts(row)).classes('pv-subtitle pv-tone-b-history-facts')
-                ui.label(LABELS.get(row.get('discovery_verdict'), '')).props('data-testid=view-history-badge').classes(
-                    'pv-subtitle pv-tone-b-history-badge')
+                        title = ui.label().classes('pv-tone-b-history-title-text')
+                        author = ui.label().classes('pv-tone-b-history-title-text pv-subtitle')
+                facts = ui.label().classes('pv-subtitle pv-tone-b-history-facts')
+                badge = ui.label().props('data-testid=view-history-badge').classes('pv-subtitle pv-tone-b-history-badge')
+                self._list_labels[wid] = (title, author, facts, badge)
+                self._update_list_labels(row, title, author, facts, badge)
                 target = pixiv_url(wid)
                 if target:
                     ui.button('Pixivで開く…', color=None, on_click=lambda _, url=target: ui.navigate.to(url, new_tab=True)).props(
                         'flat dense no-caps').classes('pv-tone-b-history-external pv-hit28')
         self.sync()
 
+    def _update_list_labels(self, row, title, author, facts, badge):
+        title.set_text(row['title'])
+        title.props['title'] = row['title']
+        author_name = row.get('author_name') or ''
+        author.set_text(author_name)
+        author.set_visibility(bool(author_name))
+        facts.set_text(self._facts(row))
+        badge.set_text(LABELS.get(row.get('discovery_verdict'), ''))
+
     def load_more(self):
         self.shown += 50
         self.render()
 
     def export(self):
+        if self.closed or self._clearing or self._read_failed:return
         output = StringIO(newline='')
         writer = csv.writer(output)
         fields = ('work_id','title','open_count','first_opened_at','last_opened_at')
@@ -360,21 +473,29 @@ class ViewHistoryView:
         ui.download.content(output.getvalue().encode('utf-8-sig'),'discovery_view_history_export.csv')
 
     async def clear(self):
-        if self.busy or not self.rows or self.confirm.value != str(len(self.rows)):return
-        self.busy = True
+        if (self.closed or self._clearing or self._read_failed or not self.rows
+                or self.confirm.value != str(len(self.rows))):return
+        rows, epoch = self.rows, self.generation
+        self._clearing = True
         self.sync()
-        failed = False
         try:
-            await self.storage.clear_view_history(self.rows)
-        except Exception:
-            failed = True
+            # A click during polling can proceed only if the read confirms the
+            # same snapshot. The storage layer checks it again before deleting.
+            async with self._read_lock:
+                if self.closed or epoch != self.generation or self._read_failed or self.rows is not rows:
+                    return
+                self.confirm.set_value('')
+                try:
+                    await self.storage.clear_view_history(rows)
+                except Exception:
+                    self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。'
+                else:
+                    self.error = ''
+                if not self.closed:
+                    await self._read_history()
         finally:
-            self.busy = False
-            self.confirm.set_value('')
-        self.error = '閲覧履歴が変更されたか、削除できませんでした。再読込して件数を確認してください。' if failed else ''
-        await self.refresh()
-        if self.error:
-            self._show_notice(self.error, error=True)
+            self._clearing = False
+            if not self.closed:self.sync()
 
     async def record_open(self, wid, *, is_current=None):
         work_generation = self.parent.state.generation
@@ -410,6 +531,7 @@ class ViewHistoryView:
         services = self.parent.services
         source = self.parent.discovery
         reader = getattr(services, 'live_client', None) or getattr(services, '_vault_images', None)
+        borrowed = None
 
         def origin_current():
             return (not self.closed and self.parent.active and not getattr(services, 'closing', False)
@@ -420,20 +542,32 @@ class ViewHistoryView:
 
         def current():
             return (origin_current() and (work_ids is not None or epoch == self.generation)
-                    and open_serial == self._open_serial)
+                    and open_serial == self._open_serial
+                    and (borrowed is None or borrowed == viewer_borrow_enabled(services, wid)))
 
         if not current():
             return
-        from ..recommendation_media import RecommendationSelection
+        from ..recommendation_media import RecommendationSelection, read_remote_viewer_record
+        from ..request_policy import request_scope
+
+        def check():
+            if not current():
+                raise RuntimeError('history selection changed')
+
+        def read_current(read, *args):
+            with request_scope(checkpoint=check):
+                check()
+                return read(*args)
 
         if work_ids is None:
-            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self.rows[:self.shown]
+            history_ids = tuple(dict.fromkeys(row['work_id'] for row in self._visible_rows()
                                               if row.get('work_id'))) if not record else ()
             nav_ids = history_ids if wid in history_ids and len(history_ids) > 1 else ()
         else:
             nav_ids = work_ids
         selection = None
         try:
+            display_record = None
             local_url = getattr(getattr(services, 'images', None), 'local_url', None)
             library = getattr(services, 'library_snapshot', None)
             local_artwork = None
@@ -444,13 +578,30 @@ class ViewHistoryView:
                 selected_record = local_artwork
                 pin = services.acquire_library_images()
                 selection = RecommendationSelection(local_artwork, pin, owns_pin=True)
+            elif not record and (reader is not None or viewer_borrow_enabled(services, wid)):
+                borrowed = viewer_borrow_enabled(services, wid)
+                selected_record = (reader, wid, borrowed)
+                if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
+                    if borrowed:
+                        row = next((r for r in self.rows if r['work_id'] == wid), {})
+                        try:
+                            preview = thumbnail_url(row.get('thumbnail_url'))
+                        except ValueError:
+                            preview = None
+                        artwork = Artwork(wid, row.get('title') or '', row.get('author_name') or '',
+                                          author_id=positive_id(row.get('author_id')), thumbnail_url=preview)
+                        selection = RecommendationSelection(artwork, None)
+                    else:
+                        # Bookmarks and other viewers can write history without creating a discovery candidate.
+                        display_record = await asyncio.to_thread(read_current, read_remote_viewer_record, reader, wid)
+                        if not current():
+                            return
             elif source is not None:
                 resolved = None
                 cached = getattr(source, '_candidates', {}).get(wid)
                 if cached is not None:
                     candidate = source._record_for(cached)
                 else:
-                    from ..viewer_metadata import viewer_borrow_enabled
                     candidate = None
                     if not viewer_borrow_enabled(services, wid):
                         resolved = await source.resolve_history_candidate(wid, is_current=current)
@@ -465,33 +616,33 @@ class ViewHistoryView:
                 selected_record = (reader, candidate)
                 if self._selected_record != selected_record or not self.viewer.has_selection(wid, nav_ids):
                     if candidate is None:
-                        from ..models import Artwork
                         row = next((r for r in self.rows if r['work_id'] == wid), {})
                         artwork = Artwork(wid, row.get('title') or '', row.get('author_name') or '',
                                           author_id=row.get('author_id'), thumbnail_url=row.get('thumbnail_url'))
                         selection = RecommendationSelection(artwork, None)
                     else:
                         display_record = resolved or candidate
-                        artwork = display_record.as_artwork()
-                        pin = self.parent.services.acquire_ranking_images((display_record,))
-                        selection = RecommendationSelection(artwork, pin, owns_pin=True,
-                            deferred_view_pages=bool(resolved and resolved.first_view_url and artwork.page_count > 1))
-                        from ..viewer_metadata import viewer_borrow_enabled
-                        needs = getattr(pin, 'needs_metadata', None)
-                        if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):
-                            selection.artwork = await asyncio.to_thread(pin.prepare_artwork, wid)
-                            if not current():
-                                return
             else:
                 selected_record = None
                 artwork = next(a for a in self.parent.services.artworks if a.work_id == wid)
                 selection = RecommendationSelection(artwork, self.parent.services.images)
+            if display_record is not None:
+                artwork = display_record.as_artwork()
+                pin = services.acquire_ranking_images((display_record,))
+                selection = RecommendationSelection(artwork, pin, owns_pin=True,
+                    deferred_view_pages=bool(display_record.first_view_url and artwork.page_count > 1))
+                needs = getattr(pin, 'needs_metadata', None)
+                if (not viewer_borrow_enabled(services, wid) and callable(needs) and needs(wid)):
+                    selection.artwork = await asyncio.to_thread(read_current, pin.prepare_artwork, wid)
+                    if not current():
+                        return
             resume = None
             if selection is not None and work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 scroll = await self._capture_scroll()
                 if not current():
                     return
-                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll)
+                resume = dict(shown=self.shown, mode=self.mode, scroll=scroll, work_id=wid,
+                              return_order=history_ids)
             if selection is not None:
                 self.viewer.show(
                     selection, card_size='large',
@@ -502,10 +653,24 @@ class ViewHistoryView:
                 selection = None  # The viewer owns the pin.
             if work_ids is None and getattr(self.parent, 'close_dialog_on_open', False):
                 self._resume = resume
+                self._dialog_hidden.clear()
                 self.dialog.close()
-        except Exception:
+        except Exception as error:
             if current():
-                self.parent.status.set_text('作品を表示できません。取得状態を確認してください。')
+                from ..pixiv_read_client import ArtworkUnavailable, HTTPStatusRejected, PixivReadError
+                from .artwork_status import DETAIL_UNCONFIRMED
+                from .network_stop_message import refusal_kind, refusal_message
+                if refusal_kind(error):
+                    message = refusal_message(error)
+                elif isinstance(error, ArtworkUnavailable):
+                    message = '非公開または削除済みの作品'
+                elif isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+                    message = DETAIL_UNCONFIRMED
+                elif isinstance(error, PixivReadError):
+                    message = '作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。'
+                else:
+                    message = '作品を表示できません。取得状態を確認してください。'
+                self.parent.status.set_text(message)
         finally:
             if selection is not None:
                 selection.close()

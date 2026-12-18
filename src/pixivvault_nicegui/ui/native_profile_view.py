@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -19,11 +20,22 @@ from .action_controls import (
     dialog_actions, dialog_card, notify_action, outlined_select, primary_button, secondary_button,
 )
 
-from ..native_profile import NativeProfileConflict, NativeProfileError, default_save_parent
+from ..native_profile import NativeProfileConflict, NativeProfileError, ROOT_NAMES, STORAGE_FOLDER
 from ..native_storage_move import (
     MOVE_KEEP_ORIGINAL_NOTICE, StorageMoveError, copy_and_verify_storage,
     format_bytes, has_existing_storage_data, inspect_storage_move,
 )
+
+
+def _plain_storage_message(message: str) -> str:
+    for detail, label in (
+        ('ハッシュ検証', 'ファイル内容の照合'),
+        ('reparse point', '特殊なファイルやフォルダー'),
+        ('ハードリンク', '別の場所と共有されているファイル'),
+        ('所有バインディング', '保存先の管理記録'),
+    ):
+        message = message.replace(detail, label)
+    return message
 
 
 class NativeProfileView:
@@ -75,6 +87,8 @@ class NativeProfileView:
         self.draft_cookie = None
         self.draft_parent = None
         self.default_parent = None
+        self.active_save_parent = None
+        self.active_folder = self.pending_folder = None
         self.status = None
         self.cookie_value = None
         self.folder_value = None
@@ -116,6 +130,7 @@ class NativeProfileView:
         self._picker_revision += 1
         self._auth_revision += 1
         self._standalone = standalone
+        self.active_folder = self.pending_folder = None
         self._active = True
         self._busy = False
         self._picking = False
@@ -171,35 +186,50 @@ class NativeProfileView:
                     self._sync_values()
                     with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                         self.cookie_button = secondary_button('Cookieファイルを選択', choose_cookie, icon='upload_file',
-                            testid='native-profile-pick-cookie')
+                            outline=True, testid='native-profile-pick-cookie')
                         self.cookie_button.set_enabled(self.pick_file is not None and self.snapshot is not None)
                         secondary_button('選択解除', lambda:self.clear_cookie() if self._epoch == epoch else None,
-                            testid='native-profile-clear-cookie').set_enabled(self.snapshot is not None)
+                            outline=True, testid='native-profile-clear-cookie').set_enabled(self.snapshot is not None)
                 if after_cookie is not None:
                     after_cookie()
                 with ui.column().classes('pv-settings-field'):
-                    ui.label('作品の保存先（親フォルダ）').classes('pv-section-heading pv-serif-heading')
-                    self.folder_value = ui.label().classes('pv-field-hint').props('data-testid=native-profile-folder-value')
-                    self._sync_values()
-                    with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                        self.folder_button = secondary_button('保存先を選択', choose_folder, icon='folder_open',
-                            testid='native-profile-pick-folder')
-                        self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
-                        async def clear_folder():
-                            if self._epoch == epoch:
-                                await self.clear_folder()
-                        secondary_button('選択解除', clear_folder,
-                            testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                    ui.label('いまの保存先（原画）' if self.active_save_parent is not None else '作品の保存先').classes(
+                        'pv-section-heading pv-serif-heading')
+                    if self.active_save_parent is not None:
+                        self.active_folder = ui.label().classes('break-all').props(
+                            'data-testid=native-profile-active-folder')
+                        self.pending_folder = ui.label().classes('pv-field-hint break-all').props(
+                            'data-testid=native-profile-pending-folder role=status')
+                        chooser = ui.expansion(
+                            '保存先の設定', value=self.active_save_parent() is None
+                        ).classes('w-full pv-settings-expansion').props(
+                            'dense header-class=pv-focus-ring data-testid=native-profile-change-folder')
+                    else:
+                        chooser = nullcontext()
+                    with chooser:
+                        if self.active_save_parent is not None:
+                            ui.label('原画・小説・設定に使う親フォルダ').classes('pv-field-hint')
+                        self.folder_value = ui.label().classes('pv-field-hint break-all').props('data-testid=native-profile-folder-value')
+                        self._sync_values()
+                        with ui.row().classes('pv-toolbar pv-compact-toolbar'):
+                            self.folder_button = secondary_button('保存先を選択', choose_folder, icon='folder_open',
+                                outline=True, testid='native-profile-pick-folder')
+                            self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
+                            async def clear_folder():
+                                if self._epoch == epoch:
+                                    await self.clear_folder()
+                            secondary_button('選択解除', clear_folder,
+                                outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
                 if after_folder is not None:
                     after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(
                     'w-full pv-settings-expansion').props('dense header-class=pv-focus-ring data-testid=native-gpu-section'):
                 self.model_value = ui.label().classes('pv-field-hint').props('data-testid=native-gpu-model')
                 with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                    self.model_button = secondary_button('EgaraNetモデルを選択', choose_model, testid='native-gpu-pick-model')
+                    self.model_button = secondary_button('EgaraNetモデルを選択', choose_model, outline=True, testid='native-gpu-pick-model')
                     self.model_button.set_enabled(self.pick_model is not None and self.snapshot is not None)
                     secondary_button('解析モデルの選択解除',
-                        lambda:self.clear_model() if self._epoch == epoch else None, testid='native-gpu-clear-model')
+                        lambda:self.clear_model() if self._epoch == epoch else None, outline=True, testid='native-gpu-clear-model')
                 self.provider_select = outlined_select({'auto':'自動（GPU優先・利用不可ならCPU）', 'cuda':'GPU（CUDA必須）', 'cpu':'CPU'},
                     label='解析の実行先', value=self.snapshot.similarity_provider if self.snapshot else 'auto').classes('w-full').props('data-testid=native-gpu-provider')
                 ui.label('絵柄・構図の推論に使う egara_bb.onnx と実行先を選びます。').classes('pv-field-hint')
@@ -224,7 +254,7 @@ class NativeProfileView:
                         actions.set_visibility(False)
                     if (self.import_cookie is None or self.recovery_available is not None) and (self.verify_auth is not None or self.reserve_auth_button):
                         self.auth_button = secondary_button('選択したCookieの認証を確認', check_auth,
-                            testid='native-profile-auth-check')
+                            outline=True, testid='native-profile-auth-check')
                         self.auth_button.set_visibility(self.verify_auth is not None and self.recovery_available is None)
                     if not embedded:
                         reload_profile = self.open if standalone else self.reload_inline
@@ -275,9 +305,18 @@ class NativeProfileView:
             self.cookie_value.set_text(str(self.draft_cookie) if self.draft_cookie else '未設定')
         if self.folder_value is not None:
             parent = self.draft_parent
-            if parent is None and self.import_cookie is not None:
-                parent = self.default_parent or default_save_parent(self.store.root)
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')
+            if self.active_folder is not None:
+                # A saved choice can differ from the active instance until restart.
+                active = self.active_save_parent()
+                originals = Path(STORAGE_FOLDER) / ROOT_NAMES['pixiv_download_root']
+                self.active_folder.set_text(str(active / originals) if active is not None else '未設定')
+                pending = self.snapshot is not None and self.snapshot.save_parent != active
+                if pending:
+                    plan = self.snapshot.save_parent
+                    dest = str(plan / originals) if plan is not None else '未設定'
+                    self.pending_folder.set_text(f'原画の変更先（未反映）: {dest}')
+                self.pending_folder.set_visibility(pending)
         if self.model_value is not None:
             self.model_value.set_text(str(self.draft_model) if self.draft_model else '解析モデル未設定')
         if self.model_button is not None:
@@ -358,7 +397,7 @@ class NativeProfileView:
                         profile_root=self.store.root,
                     )
                 except StorageMoveError as exc:
-                    self.status.set_text(str(exc))
+                    self.status.set_text(_plain_storage_message(str(exc)))
                     return
                 if summary.has_data:
                     self._open_move_dialog(summary)
@@ -407,8 +446,8 @@ class NativeProfileView:
                     on_change=lambda _: self._sync_move_dialog(),
                 ).props('dense data-testid=native-storage-move-mode')
                 ui.label(
-                    '既存データを移す場合は、コピーと件数・サイズ・ハッシュ検証の完了後に設定を切り替えます。'
-                    '元の保存先は自動削除されません。'
+                    '既存データを移す場合は、新しいフォルダにコピーし、件数・容量・ファイルの中身を確認してから保存先を切り替えます。'
+                    '元のフォルダはそのまま残ります。'
                 ).classes('pv-field-hint')
                 self.move_dialog_status = ui.label('').classes('pv-subtitle pv-compact-status').props(
                     'data-testid=native-storage-move-status role=status')
@@ -494,12 +533,12 @@ class NativeProfileView:
         self._sync_values()
         self._sync_move_dialog()
         if self.move_dialog_status is not None:
-            self.move_dialog_status.set_text('既存データをコピー・検証しています…')
+            self.move_dialog_status.set_text('既存データをコピーし、中身を確認しています…')
 
         loop = asyncio.get_running_loop()
 
         def on_progress(phase: str, done: int, total: int, _done_bytes: int, _total_bytes: int) -> None:
-            label = 'コピー中' if phase == 'copy' else 'ハッシュ検証中'
+            label = 'コピー中' if phase == 'copy' else 'コピーした中身を確認中'
             text = f'{label}… ({done} / {total} 件)'
 
             def apply_progress() -> None:
@@ -564,9 +603,10 @@ class NativeProfileView:
             self.draft_parent = self.snapshot.save_parent
             self._sync_values()
             self._sync_move_dialog()
+            display_message = _plain_storage_message(message)
             if self.move_dialog_status is not None:
-                self.move_dialog_status.set_text(message)
-            self.status.set_text(message)
+                self.move_dialog_status.set_text(display_message)
+            self.status.set_text(display_message)
             if code == 'conflict':
                 self._show_conflict()
         return False
@@ -576,7 +616,9 @@ class NativeProfileView:
             return True
         persist = lambda: self._persist({'save_parent': self.draft_parent})
         if self.save_profile_settings is None:
-            return persist() is not None
+            saved = persist() is not None
+            self._sync_values()
+            return saved
         return await self._apply_settings(lambda: self.save_profile_settings(persist))
 
     async def choose_model(self) -> None:
@@ -659,7 +701,7 @@ class NativeProfileView:
             self._show_conflict()
             return None
         except NativeProfileError as exc:
-            self.status.set_text(str(exc))
+            self.status.set_text(_plain_storage_message(str(exc)))
             return None
         except Exception:
             self.status.set_text('設定を保存できません。入力を保持しています。')

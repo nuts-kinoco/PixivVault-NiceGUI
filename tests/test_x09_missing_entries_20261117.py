@@ -65,7 +65,7 @@ async def test_view_shows_unconfirmed_count_and_other_counts(two_ops):
             assert view._trash_state == 'ready'
             assert view.trash_excluded.text.endswith('3ページ')
             assert '2件' in view.trash_copy_count.text
-            assert '確認できない項目: 1件' in view.trash_status.text or '見つからない隔離コピー: 1件' in view.trash_status.text
+            assert '確認できない項目: 1件' in view.trash_status.text or 'ファイルが見つからない項目: 1件' in view.trash_status.text
     finally:
         if view: view.close()
         client.delete()

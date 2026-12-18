@@ -17,7 +17,7 @@ def test_queue_filters_have_separate_count_badges_and_keep_selection():
             view = QueueView(SimpleNamespace(jobs=service, artworks=()))
             try:
                 button = view.chips['queued']
-                assert 'pv-failure-chip' in button.classes
+                assert 'pv-queue-state-chip' in button.classes
                 assert view.chip_counts['queued'].text == '0'
                 assert 'pv-failure-chip-count' in view.chip_counts['queued'].classes
                 view.set_filter('queued')
@@ -44,8 +44,7 @@ async def test_empty_legacy_section_remains_visible_after_refresh_and_tab_return
                 while not legacy._loaded:
                     await asyncio.sleep(0.01)
             assert legacy.root.visible
-            assert '失敗はありません' in legacy.empty.text
-            assert '失敗した取得は0件です' in legacy.empty.text
+            assert legacy.empty.text == '失敗した取得はありません'
             assert any(getattr(e, 'text', '') == 'ダウンロード失敗キュー・保存品質異常リスト'
                        for e in legacy.root.descendants())
             shell.show('queue')

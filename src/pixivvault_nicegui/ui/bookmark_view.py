@@ -9,15 +9,14 @@ import inspect
 import json
 from uuid import uuid4
 
-from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
 
 from ..bookmark_state import BookmarkState, BookmarkCard
 from .grid_layout import MAX_COLUMNS
-from .card_size_control import size_buttons, update_size_buttons
+from .card_size_control import labeled_size_buttons, update_size_buttons
 from .card_grid import CardGrid, MoreCell
-from .action_controls import refresh_button
+from .action_controls import refresh_button, secondary_button
 
 
 def add_library_card_titles(grid, *, caption, action):
@@ -85,7 +84,7 @@ class BookmarkView:
             with ui.column().classes("pv-library-panel pv-bookmarks w-full gap-3").props(
                 "data-testid=bookmark-view"
             ) as self.root:
-                with ui.row().classes("pv-library-summary w-full items-center"):
+                with ui.row().classes("pv-library-summary w-full items-center") as self.summary:
                     if self.with_filter_toggle:
                         self.filter_toggle = ui.button("絞り込み ›").classes('pv-hit28').props(
                             "flat dense no-caps data-testid=bookmark-filter-toggle")
@@ -95,9 +94,8 @@ class BookmarkView:
                     self.counter = ui.label().classes("pv-counter").props("data-testid=bookmark-count")
                     self.selected_count = ui.label().classes("pv-counter").props(
                         "data-testid=bookmark-selection")
-                    self.download_button = ui.button("選択をダウンロード", color=None,
-                        on_click=self.download_selected).classes('pv-hit28').props(
-                        "outline dense data-testid=bookmark-download")
+                    self.download_button = secondary_button(
+                        '選択をダウンロード', self.download_selected, outline=True, testid='bookmark-download')
                     self.download_button.disable()
                     if self.on_enqueue is None:
                         self.download_button.tooltip("この起動では作品の保存先が未接続です")
@@ -108,15 +106,13 @@ class BookmarkView:
                     "outlined dense clearable debounce=200 data-testid=bookmark-search")
                 if self.standalone:
                     with ui.row().classes('pv-library-sizes items-center no-wrap') as sizes:
-                        self.size_buttons = size_buttons(self.on_size_change, prefix='bookmarks')
+                        self.size_buttons = labeled_size_buttons(self.on_size_change, prefix='bookmarks')
                         for button in self.size_buttons.values():
                             button.classes('pv-hit28')
                         update_size_buttons(self.size_buttons, self.card_size)
-                    controls = [self.search_input]
-                    if self.filter_toggle is not None:
-                        controls.append(self.filter_toggle)
-                    self.toolbar, _, _ = manual_toolbar(self.root, 'bookmarks', (*controls, sizes))
-                self.message = ui.label().classes("pv-empty").props("data-testid=bookmark-status role=status")
+                with ui.row().classes("pv-bookmark-empty w-full items-center") as self.empty_status:
+                    self.message = ui.label().classes("pv-empty text-center").props(
+                        "data-testid=bookmark-status role=status")
                 self.download_status = ui.label("").classes("pv-subtitle").props(
                     "role=status data-testid=bookmark-download-status")
                 self.persistence_status = ui.label("").classes("pv-subtitle").props(
@@ -216,24 +212,36 @@ class BookmarkView:
                                    and self.cache_persistence_unconfirmed())
         if self.cache_persistence_unconfirmed is not None and self.state.has_remote_cache:
             self.persistence_status.set_text(
-                'キャッシュの保存を確認できません。' if persistence_unconfirmed else '')
+                'ブックマーク一覧の保存を確認できません。' if persistence_unconfirmed else '')
         messages = {
             "loading": "ブックマークを読み込み中です",
             "fetch_failed": "ブックマークの取得に失敗しました。再読込できます",
             "empty": "ブックマークはありません",
-            "unloaded": "ブックマークを読み込んでいません",
+            "unloaded": "まだブックマーク一覧を取得していません",
             "no_match": "条件に合うブックマークがありません",
         }
         if status == "fetch_failed":
-            if visible:
+            if self.state.fetch_refusal_notice:
+                message = self.state.fetch_refusal_notice
+                if visible:
+                    message += " 現在のブックマーク一覧を表示しています。"
+                elif self.state.items and not matches:
+                    message += " 条件に合うブックマークがありません。"
+                messages["fetch_failed"] = message
+            elif visible:
                 if persistence_unconfirmed:
                     messages["fetch_failed"] = "取得に失敗しました。現在の一覧を表示しています。再読込できます"
                 else:
-                    messages["fetch_failed"] = "取得に失敗しました。保存済みのブックマークを表示しています。再読込できます"
+                    messages["fetch_failed"] = "取得に失敗しました。取得済みのブックマーク一覧を表示しています。再読込できます"
             elif self.state.items and not matches:
                 messages["fetch_failed"] = "取得に失敗しました。条件に合うブックマークがありません。再読込できます"
         self.message.set_text(messages.get(status, ""))
-        self.message.set_visibility(status != "ready")
+        self.empty_status.set_visibility(status != "ready")
+        self.empty_status.props.set_bool('data-has-results', bool(visible))
+        self.retry.set_text('更新' if status == 'unloaded' else '')
+        refresh_host = self.empty_status if status == "unloaded" else self.summary
+        if self.retry.parent_slot is not refresh_host.default_slot:
+            self.retry.move(refresh_host, target_index=1 if status == "unloaded" else -1)
         self.retry.set_visibility(status != "loading")
         matched, total = len(matches), len(self.state.items)
         count = (f"{matched} 件中 {len(visible)} 件を表示 / 全 {total} 件"

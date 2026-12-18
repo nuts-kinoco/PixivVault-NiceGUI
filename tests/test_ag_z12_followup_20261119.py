@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 from nicegui import ui
+from nicegui.elements.notification import Notification
 
 from pixivvault_nicegui.job_service import JobCancelled
 from pixivvault_nicegui.managed_ugoira import ManagedUgoiraError, ManagedUgoiraJobs
@@ -147,12 +148,15 @@ def test_opencv_failure_tries_imageio_before_gif(tmp_path, monkeypatch, imageio_
         reopened.close()
 
 
-def test_shell_warns_after_durable_fallback_once_and_not_after_restart(tmp_path, monkeypatch):
+def warning_notifications(client):
+    return [notice.props['options']['message'] for notice in client.elements.values()
+            if isinstance(notice, Notification) and notice.props['options'].get('type') == 'warning']
+
+
+def test_shell_warns_after_durable_fallback_once_and_not_after_restart(tmp_path):
     from nicegui import Client
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.ui.shell import DemoShell
-    calls = []
-    monkeypatch.setattr(ui, 'notify', lambda message, **kw: calls.append((message, kw)))
     owner = ManagedUgoiraJobs(tmp_path / 'owner')
     services = ApplicationServices(2)
     services.ugoira = owner
@@ -167,14 +171,14 @@ def test_shell_warns_after_durable_fallback_once_and_not_after_restart(tmp_path,
                 assert job.state == 'done'
                 shell._notify_ugoira_fallback()
                 shell._notify_ugoira_fallback()
-                assert len(calls) == 1 and calls[0][1]['type'] == 'warning'
-                assert all(word in calls[0][0] for word in ('MP4', 'GIF', 'OpenCV', 'imageio'))
+                message, = warning_notifications(client)
+                assert all(word in message for word in ('MP4', 'GIF', 'OpenCV', 'imageio'))
             finally:
                 shell.close()
             shell = DemoShell(services)
             try:
                 shell._notify_ugoira_fallback()
-                assert len(calls) == 1
+                assert warning_notifications(client) == [message]
             finally:
                 shell.close()
     finally:
@@ -187,8 +191,6 @@ def test_shell_does_not_warn_on_incomplete_fallback(tmp_path, monkeypatch, outco
     from nicegui import Client
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.ui.shell import DemoShell
-    calls = []
-    monkeypatch.setattr(ui, 'notify', lambda *args, **kwargs: calls.append(args))
     def convert(*args, **kwargs):
         if outcome == 'cancel':
             raise JobCancelled()
@@ -209,7 +211,7 @@ def test_shell_does_not_warn_on_incomplete_fallback(tmp_path, monkeypatch, outco
                 job = terminal(owner)
                 assert job.state == ('stopped' if outcome == 'cancel' else 'error')
                 shell._notify_ugoira_fallback()
-                assert not calls
+                assert not warning_notifications(client)
             finally:
                 shell.close()
     finally:
@@ -356,11 +358,9 @@ def test_backend_reasons_survive_receipt_restart_and_user_notifications(tmp_path
     from nicegui import Client
     from pixivvault_nicegui.ui.shell import DemoShell
     import json
-    calls = []
     def convert(*args, backend, **kwargs):
         raise UgoiraMp4Error(failure='unavailable' if backend == 'opencv' else 'failed')
     monkeypatch.setattr('pixivvault_nicegui.ugoira_mp4.render_mp4', convert)
-    monkeypatch.setattr(ui, 'notify', lambda message, **kw: calls.append(message))
     owner = ManagedUgoiraJobs(tmp_path / 'owner', codec_python=sys.executable)
     try:
         owner.enqueue('distinct-errors', *archive(), output='mp4')
@@ -379,9 +379,9 @@ def test_backend_reasons_survive_receipt_restart_and_user_notifications(tmp_path
                 shell.client = client
                 shell._ugoira_notified = set()
                 shell._notify_ugoira_fallback()
+                assert warning_notifications(client) == [message]
         finally:
             client.delete()
-        assert calls == [message]
     finally:
         owner.close()
     owner = ManagedUgoiraJobs(tmp_path / 'owner', codec_python=sys.executable)

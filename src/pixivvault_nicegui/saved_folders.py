@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .desktop_integration import DesktopActionRejected, DesktopUnavailable
+from .download_sandbox import DownloadSandbox
 from .fs_paths import logical_path
 
 
@@ -45,7 +46,8 @@ def _members(services):
     ):
         owner = getattr(services, attribute, None)
         if owner is not None:
-            result.append((key, label, owner, logical_path(owner.root), native_child))
+            destination = owner.outputs if isinstance(owner, DownloadSandbox) else owner.root
+            result.append((key, label, owner, logical_path(destination), native_child))
     repository = getattr(services, 'library_repository', None)
     root = getattr(services, 'library_image_root', None)
     if repository is not None and root is not None:
@@ -61,10 +63,11 @@ def saved_folder_choices(services):
     profile = getattr(services, 'native_profile', None)
     base, revision = profile.saved_folder_context() if profile is not None else (None, None)
     members = _members(services)
-    if base is None and not members:
+    if not members:
         return ()
     if desktop is None or desktop.launcher is None:
         raise DesktopUnavailable('保存フォルダはデスクトップ起動時に開けます。')
+    native_owners = ()
     if base is not None:
         for key, _, _, root, child in members:
             if key == 'readonly':
@@ -73,19 +76,23 @@ def saved_folder_choices(services):
                     raise DesktopActionRejected('起動時の保存先を確認できません。')
             elif child is None or root != base / child:
                 raise DesktopActionRejected('起動時の保存先を確認できません。')
-        owners = tuple((key, owner, root) for key, _, owner, root, _ in members)
-        result = (SavedFolderChoice('native', '保存フォルダ', base,
-                  services, desktop, profile, revision, owners),)
-    else:
-        by_root = {}
-        for key, label, owner, root, _ in members:
-            by_root.setdefault(root, []).append((key, label, owner, root))
-        result = tuple(
-            SavedFolderChoice(group[0][0], '・'.join(label for _, label, _, _ in group), root,
-                              services, desktop, profile, revision,
-                              tuple((key, owner, path) for key, _, owner, path in group))
-            for root, group in by_root.items()
-        )
+        native_owners = tuple((key, owner, root) for key, _, owner, root, _ in members)
+    by_root = {}
+    for key, label, owner, root, _ in members:
+        target = root
+        if base is not None and key != 'readonly' and not root.is_dir():
+            if key in ('legacy-zip', 'exports'):
+                continue
+            target = base
+        by_root.setdefault(target, []).append((key, label, owner, root))
+    if not by_root and base is not None:
+        by_root[base] = [('native', '保存フォルダ', None, base)]
+    result = tuple(
+        SavedFolderChoice(group[0][0], '・'.join(label for _, label, _, _ in group), root,
+                          services, desktop, profile, revision,
+                          native_owners or tuple((key, owner, path) for key, _, owner, path in group))
+        for root, group in by_root.items()
+    )
     if services.closing or services.closed or services.desktop is not desktop:
         raise DesktopActionRejected('保存先が変更されました。もう一度選択してください。')
     return result

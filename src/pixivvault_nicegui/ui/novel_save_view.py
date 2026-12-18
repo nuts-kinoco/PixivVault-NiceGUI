@@ -11,6 +11,7 @@ from nicegui import ui
 from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
+from .action_controls import primary_button, secondary_button, page_navigation
 
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
 from .job_views import _accepted_call, _browser_event
@@ -31,6 +32,9 @@ def catalog_failure_reason(error):
 
 
 class NovelDownloadView:
+    _CATALOG_LOADING = '一覧を取得しています…'
+    _PREVIEW_PROMPT = 'IDと保存形式を確認してプレビューしてください'
+
     def __init__(self, services, *, navigate):
         self.services = services
         self.presentation = NovelSavePresentation(services)
@@ -54,8 +58,7 @@ class NovelDownloadView:
                     "outlined dense data-testid=novel-work-id aria-label=小説ID").classes("pv-search")
                 self.work_input.on("update:model-value", self._input_event,
                     js_handler=self._js("value", "value"))
-                self.lookup_button = ui.button("IDから作品を確認", color=None).props(
-                    "flat no-caps data-testid=novel-preview-button")
+                self.lookup_button = secondary_button("IDから作品を確認", outline=True, testid="novel-preview-button")
                 self.lookup_button.on("click", self._preview_event, js_handler=self._js())
             if self.presentation.practical:
                 with ui.row().classes('pv-toolbar'):
@@ -80,8 +83,7 @@ class NovelDownloadView:
                     "outlined dense data-testid=novel-format").classes("pv-novel-format")
                 self.format_select.on("update:model-value", self._format_event,
                     js_handler=self._js("value", "value"))
-                self.submit_button = ui.button("キューへ追加", color=None).props(
-                    "flat no-caps data-testid=novel-submit")
+                self.submit_button = primary_button("キューへ追加", testid="novel-submit")
                 self.submit_button.on("click", self._submit_event, js_handler=self._js())
                 self.queue_button = ui.button("キューを開く", color=None).props(
                     "flat no-caps data-testid=novel-open-queue")
@@ -113,6 +115,7 @@ class NovelDownloadView:
             self.catalog_next_button.set_visibility(False)
         self.busy = True
         epoch, revision = self.epoch, self.selection_revision
+        self.notice.set_text(self._CATALOG_LOADING)
         self._sync()
         try:
             author = (str(self.author_input.value or '').strip() if mode == 'author' else None) if offset == 0 else author
@@ -147,6 +150,7 @@ class NovelDownloadView:
         finally:
             self.busy = False
             if not self.closed:
+                self._reset_catalog_loading_notice()
                 self._sync()
 
     def choose_catalog(self, work_id, author_id, epoch, revision):
@@ -157,12 +161,9 @@ class NovelDownloadView:
         self.series_input.set_value('')
         self.work_input.set_value(work_id)
         self.change_work_id(work_id)
-        self.catalog_rows.clear()
 
     def _practical_changed(self):
         if self._valid():
-            self._catalog_next = None
-            self.catalog_next_button.set_visibility(False)
             self._invalidate()
             self._sync()
 
@@ -179,9 +180,13 @@ class NovelDownloadView:
                                                 selection_revision=self.selection_revision)
 
     def _invalidate(self):
+        self._reset_catalog_loading_notice()
         self._catalog_next = None
         if hasattr(self, 'catalog_next_button'):
             self.catalog_next_button.set_visibility(False)
+            if self.catalog_rows.default_slot.children:
+                self.catalog_rows.clear()
+                self.notice.set_text(self._PREVIEW_PROMPT)
         self.selection_revision += 1
         self.selection = None
         if self.pixiv_actions is not None:
@@ -192,6 +197,10 @@ class NovelDownloadView:
         self.root.update()
         self.preview_root.set_visibility(False)
 
+    def _reset_catalog_loading_notice(self):
+        if self.notice.text == self._CATALOG_LOADING:
+            self.notice.set_text(self._PREVIEW_PROMPT)
+
     def _input_event(self, event):
         if self._valid() and _browser_event(event, epoch=self.epoch):
             self.change_work_id(event.args.get("value"))
@@ -201,7 +210,7 @@ class NovelDownloadView:
             return
         self.work_id = value.strip()
         self._invalidate()
-        self.notice.set_text("IDと保存形式を確認してプレビューしてください")
+        self.notice.set_text(self._PREVIEW_PROMPT)
         self._sync()
 
     def _format_event(self, event):
@@ -237,14 +246,16 @@ class NovelDownloadView:
         work_id, output_format = self.work_id, self.output_format
         self._sync()
         try:
+            args = (work_id, output_format)
             if self.presentation.practical:
                 author = str(self.author_input.value or '').strip()
                 chapters = tuple(x.strip() for x in str(self.chapters_input.value or '').split(',') if x.strip())
                 title = str(self.series_input.value or '').strip() or None
                 self.presentation.select(work_id, author)
-                selection = await asyncio.to_thread(self.presentation.preview, work_id, output_format, chapters, title)
-            else:
-                selection = await asyncio.to_thread(self.presentation.preview, work_id, output_format)
+                args += (chapters, title)
+            selection = await self.services._run_save_read(
+                self.services.live_client, self.presentation.preview, *args,
+                is_current=lambda: self._valid(captured[0]) and captured[1] == self.selection_revision)
             if not self._valid(captured[0]) or captured[1] != self.selection_revision:
                 return False
             self.selection = selection
@@ -268,7 +279,7 @@ class NovelDownloadView:
                     self.pixiv_actions.clear()
                 self.preview_root.set_visibility(False)
                 if self.presentation.practical:
-                    self.notice.set_text("作品を確認できません。小説ID・作者ID・形式と接続状態を確認して再度お試しください。")
+                    self.notice.set_text("作品を確認できませんでした。小説ID・作者ID・形式と、取得停止の表示や通信状態を確認してください。")
                 else:
                     self.notice.set_text("作品を確認できません。合成ID・形式・保存状態を確認して再度お試しください。")
             return False
@@ -295,10 +306,13 @@ class NovelDownloadView:
                 self.submitted = True
                 self.notice.set_text("キューに追加しました。保存結果はキュー・失敗リスト・ライブラリで確認できます。")
             return True
-        except Exception:
+        except Exception as error:
             if self._valid(captured[0]) and captured[1] == self.selection_revision:
                 # Keep the same operation ID across an uncertain response.
-                self.notice.set_text("キューへ追加できません。キューの状態を確認し、必要なら再度作品を確認してください。")
+                from ..job_failure import job_failure_text
+                self.notice.set_text(job_failure_text('network_gate_busy')
+                    if getattr(error, 'reason_code', None) == 'network_gate_busy' else
+                    "キューへの追加を確認できませんでした。キューの状態と、取得停止の表示や通信状態を確認してください。")
             return False
         finally:
             self.busy = False
@@ -331,6 +345,7 @@ class NovelDownloadView:
     def close(self):
         if self.closed:
             return
+        self._reset_catalog_loading_notice()
         self.closed = True
         self.active = False
         self.epoch += 1
@@ -373,10 +388,11 @@ class NovelLibraryView:
                 with ui.row().classes('items-center'):
                     self.pixiv_actions = PixivActionButtons(services, prefix='novel-reader-pixiv')
             with ui.row().classes("w-full items-center justify-end"):
-                self.reader_previous = ui.button("前へ", color=None, on_click=lambda: self.move_reader(-1)).props("flat data-testid=novel-reader-previous")
-                self.reader_count = ui.label().props("data-testid=novel-reader-page")
-                self.reader_next = ui.button("次へ", color=None, on_click=lambda: self.move_reader(1)).props("flat data-testid=novel-reader-next")
-                ui.button("閉じる", color=None, on_click=self.dialog.close).props("flat data-testid=novel-reader-close")
+                with ui.row().classes('items-center') as self.reader_navigation:
+                    self.reader_pager = page_navigation(
+                        1, 0, self._set_reader_page, testid='novel-reader-page', return_handle=True,
+                        previous_testid='novel-reader-previous', next_testid='novel-reader-next')
+                secondary_button("閉じる", self.dialog.close, outline=True, testid="novel-reader-close")
         # Restore keyboard focus only to a still-current row in the active tab.
         # QDialog's default refocus can target the previously focused input,
         # because opening the reader happens after an asynchronous disk read.
@@ -411,9 +427,7 @@ class NovelLibraryView:
         self.reader_images.clear()
         self.reader_title.set_text("")
         self.reader_body.set_text("")
-        self.reader_count.set_text("0 / 0")
-        self.reader_previous.set_enabled(False)
-        self.reader_next.set_enabled(False)
+        self.reader_pager.update(1, 0)
         self.root.props["data-reader-generation"] = "invalid"
         self.root.update()
         self.dialog.close()
@@ -446,7 +460,7 @@ class NovelLibraryView:
                             ui.label(f"{entry.author} · 小説 {entry.work_id} · {entry.output_format}").classes("pv-subtitle")
                             ui.label("整合性確認済み · " + " / ".join(entry.saved.output_names)).classes("pv-subtitle")
                         suffix = ("-series-" + entry.saved.receipt_sha256[:8]) if len((entry.saved.metadata or {}).get("chapters", [])) > 1 else ""
-                        button = ui.button("読む", color=None).props(f"flat data-testid=novel-read-{entry.work_id}-{entry.output_format}{suffix}")
+                        button = secondary_button("読む", outline=True, testid=f"novel-read-{entry.work_id}-{entry.output_format}{suffix}")
                         self.read_buttons[(entry.work_id, entry.output_format, entry.saved.relative_receipt)] = button
                         button.on("click", lambda e, accepted=entry, generation=self.generation:
                                   self._read_event(e, accepted, generation), js_handler=self._js())
@@ -518,14 +532,17 @@ class NovelLibraryView:
         self.reader_page = max(0, min(self.reader_page, pages - 1))
         start = self.reader_page * self.PAGE_CHARS
         self.reader_body.set_text(self.reader_text[start:start + self.PAGE_CHARS])
-        self.reader_count.set_text(f"{self.reader_page + 1} / {pages}")
-        self.reader_previous.set_enabled(self.reader_page > 0)
-        self.reader_next.set_enabled(self.reader_page + 1 < pages)
+        self.reader_pager.update(self.reader_page + 1, pages)
+
+    def _set_reader_page(self, page):
+        if self._valid() and self.reader_entry is not None and 1 <= page <= max(1, math.ceil(len(self.reader_text) / self.PAGE_CHARS)):
+            self.reader_page = page - 1
+            self._render_reader()
+            self.client.run_javascript(f"document.getElementById('{self.reader_body.html_id}')?.scrollTo(0, 0)")
 
     def move_reader(self, delta):
         if self._valid() and self.reader_entry is not None and delta in (-1, 1):
-            self.reader_page += delta
-            self._render_reader()
+            self._set_reader_page(self.reader_page + 1 + delta)
 
     def set_active(self, active):
         if self.closed or self.active == bool(active):

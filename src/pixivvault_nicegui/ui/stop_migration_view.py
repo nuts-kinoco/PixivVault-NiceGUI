@@ -47,7 +47,7 @@ class StopMigrationView:
                 title = ui.label('停止履歴を引き継ぐ').classes('pv-dialog-title').props(
                     'role=heading aria-level=1 tabindex=-1 data-autofocus')
                 self.dialog.props['aria-labelledby'] = title.html_id
-                ui.label('以前の保存元を確認し、停止履歴を共通の所有情報へ引き継ぎます。通信や認証は行いません。').classes('pv-subtitle')
+                ui.label('以前の保存先から停止記録を引き継ぎます。通信や認証は行いません。').classes('pv-subtitle')
                 self.step = ui.label('1 保存元 / 2 内容を確認 / 3 移行結果').classes('pv-field-hint')
                 with ui.column().classes('pv-migration-section'):
                     ui.label('1. 以前使った保存元をすべて追加').classes('pv-section-heading pv-serif-heading')
@@ -55,9 +55,12 @@ class StopMigrationView:
                              '旧ライブラリの画像そのものやCookieを指定する必要はありません。').classes('pv-subtitle')
                     with ui.element('div').classes('pv-settings-fields'):
                         self.kind = outlined_select(KINDS, value='images', label='保存元の種類').props('data-testid=migration-kind')
-                        self.path = outlined_input('保存元フォルダの絶対パス').props('data-testid=migration-path input-class=pv-focus-ring')
+                        self.path = outlined_input('保存元フォルダの絶対パス').classes('pv-management-input').props('data-testid=migration-path')
+                    self.source_error = ui.label().classes('pv-alert-banner').props(
+                        'role=alert data-testid=migration-source-error')
+                    self.source_error.set_visibility(False)
                     with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                        self.pick_button = secondary_button('フォルダを選ぶ', self.choose, testid='migration-pick')
+                        self.pick_button = secondary_button('フォルダを選ぶ', self.choose, testid='migration-pick', outline=True)
                         self.pick_button.set_enabled(pick_folder is not None)
                         self.add_button = secondary_button('一覧へ追加', self.add, testid='migration-add', outline=True)
                         self.preview_button = primary_button('内容を確認', self.preview, testid='migration-preview')
@@ -66,8 +69,11 @@ class StopMigrationView:
                     ui.label('2. 内容を確認して開始').classes('pv-section-heading pv-serif-heading')
                     self.details = ui.label('まだ確認していません。').classes(
                         'w-full whitespace-pre-wrap break-all pv-migration-scroll').props('data-testid=migration-details')
-                    ui.label('対象は停止履歴・所有情報と起動設定のコピーです。元のVault・鍵・Cookieファイルは変更しません。'
-                             '停止履歴があれば、移行後も停止を維持します。').classes('pv-subtitle')
+                    ui.label('元のファイルは変更しません。停止中の取得は移行後も再開しません。').classes('pv-subtitle')
+                    with ui.expansion('詳しい説明', value=False).classes('w-full pv-settings-expansion').props(
+                            'dense header-class=pv-focus-ring data-testid=migration-copy-details'):
+                        ui.label('コピー対象は停止履歴・所有情報と起動設定です。'
+                                 '元のVault・鍵・Cookieファイルは変更しません。').classes('pv-field-hint')
                     self.confirm = ui.checkbox(
                         '以前使ったすべての保存元を上の一覧に含め、対象と内容を確認しました。',
                         value=False, on_change=self.sync).props('dense data-testid=migration-confirm').classes('pv-hit28')
@@ -76,9 +82,11 @@ class StopMigrationView:
                 with ui.column().classes('pv-migration-section'):
                     ui.label('3. 移行結果').classes('pv-section-heading pv-serif-heading')
                     self.status = ui.label('移行はまだ始まっていません。').props('role=status aria-live=polite data-testid=migration-status')
-                    self.bar = ui.linear_progress(value=0, size='20px', show_value=False).classes('w-full').props('aria-label=移行の進捗')
-                    with self.bar:
-                        ui.label().classes('absolute-center pv-migration-progress-value').bind_text_from(self.bar, 'value')
+                    with ui.row().classes('w-full items-center no-wrap gap-2') as self.progress:
+                        self.bar = ui.linear_progress(value=0, show_value=False).classes('grow').props('aria-label=移行の進捗')
+                        ui.label().classes('shrink-0').props('aria-hidden=true data-testid=migration-percent').bind_text_from(
+                            self.bar, 'value', backward=lambda value: f'{value:.0%}')
+                    self.show_progress(False)
                     self.results = ui.column().classes('w-full gap-1 pv-migration-scroll pv-compact-status')
                 with dialog_actions():
                     self.recover_button = secondary_button('中断した移行を確認', self.recover, testid='migration-recover')
@@ -105,10 +113,21 @@ class StopMigrationView:
         self.cancel_button.set_enabled(self.busy and not self.cancel_event.is_set())
 
     def invalidate(self):
+        self.source_error.set_text('')
+        self.source_error.set_visibility(False)
         self.plan = None
         self.confirm.set_value(False)
         self.details.set_text('保存元を変更しました。「内容を確認」を押してください。')
         self.sync()
+
+    def show_source_error(self, message):
+        self.source_error.set_text(message)
+        self.source_error.set_visibility(True)
+        self.status.set_text(message)
+
+    def show_progress(self, visible):
+        self.progress.set_visibility(visible)
+        self.bar.set_visibility(visible)
 
     async def choose(self):
         if self.busy or self.closed or self.pick_folder is None: return
@@ -119,7 +138,8 @@ class StopMigrationView:
         if self.busy or self.closed: return
         value = Path((self.path.value or '').strip())
         if not value.is_absolute():
-            self.status.set_text('保存元フォルダの絶対パスを指定してください。');return
+            self.show_source_error('保存元フォルダの絶対パスを指定してください。')
+            return
         item = (self.kind.value, value)
         if item not in self.additional:
             self.additional.append(item)
@@ -155,7 +175,7 @@ class StopMigrationView:
             self.status.set_text('全保存元が含まれていることを確認してください。この確認だけでは通信は再開しません。')
         except Exception as e:
             if not self.closed:
-                self.status.set_text(REASONS.get(getattr(e,'reason','source_unverified'),REASONS['source_unverified']))
+                self.show_source_error(REASONS.get(getattr(e, 'reason', 'source_unverified'), REASONS['source_unverified']))
         finally:
             self.busy = False;self.sync()
 
@@ -179,11 +199,15 @@ class StopMigrationView:
         if self.busy or self.closed or self.plan is None or self.confirm.value is not True:return
         plan,self.plan = self.plan,None
         self.cancel_event = Event();self.busy = True;self.sync()
+        self.bar.set_value(0)
+        self.show_progress(True)
         try:
             result = await asyncio.to_thread(self.service.execute,plan,confirmed=True,cancel=self.cancel_event,
                                             progress=lambda *args:self.events.append(args))
             if not self.closed:self.show_result(result)
         finally:
+            if not self.closed:
+                self.show_progress(False)
             self.busy = False;self.sync()
 
     async def recover(self):

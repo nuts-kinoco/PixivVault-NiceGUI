@@ -11,7 +11,7 @@ from .legacy_zip_export import (LegacyZipExporter,author_zip_candidates,largest_
                                legacy_filename,_INVALID_FILENAME)
 from .managed_downloads import _safe_path,_write as _raw_write,_read_bounded as _raw_read,_json_unique,_fsync_dir
 from .job_service import JobService,UNFINISHED
-from .job_failure import job_failure_code, job_failure_text
+from .job_failure import job_failure_code, job_failure_text, TargetExistsConflict
 
 
 def _write(path,data):return _raw_write(native_io_path(path),data)
@@ -1312,8 +1312,13 @@ class SaveExports:
                 self._io_operation='projection_target_mkdir'
                 _safe_path(target.parent);target.parent.mkdir(parents=True,exist_ok=True)
                 if target.exists():
-                    self._owned_bytes(target,expected)
-                    if not os.path.samefile(body,target):raise ValueError('projection collision')
+                    try:self._owned_bytes(target,expected)
+                    except PermissionError:
+                        raise TargetExistsConflict('projection collision') from None
+                    except ValueError as error:
+                        if str(error)=='projection bytes changed':raise TargetExistsConflict('projection collision') from None
+                        raise
+                    if not os.path.samefile(body,target):raise TargetExistsConflict('projection collision')
                 else:
                     self._io_operation='projection_hardlink'
                     os.link(body,target)

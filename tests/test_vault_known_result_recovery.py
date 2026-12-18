@@ -7,6 +7,8 @@ from test_oauth_send_boundary import make_vault, payout, reopened
 from pixivvault_nicegui.external_vault import LegacyVaultCrypto, VaultError
 from pixivvault_nicegui.external_vault_transport import VaultResponse, OAUTH
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
@@ -22,7 +24,8 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", reject)
 
 
-def interrupted_result(tmp_path, monkeypatch, rejected=False, slot_count=2, other_pending_false=False, before_refresh=None):
+def interrupted_result(tmp_path, monkeypatch, rejected=False, slot_count=2,
+                       other_pending_false=False, *, before_refresh=None):
     import pixivvault_nicegui.external_vault as module
     response = (VaultResponse(400, {"error": "invalid_grant"}) if rejected else
                 VaultResponse(200, {"access_token": "generated-recovered-access",

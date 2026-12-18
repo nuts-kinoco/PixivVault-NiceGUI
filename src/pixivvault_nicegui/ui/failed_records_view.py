@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from nicegui import background_tasks, ui
 
+from .artwork_status import DETAIL_UNCONFIRMED
 from .view_lifetime import register_view_cleanup
 from ..failed_records_fixtures import build_failed_records_fixture
 from ..failed_records_state import CATEGORIES, MAX_RECORDS, PAGE_SIZE, FailedRecordsState, classify_reason, csv_bytes
@@ -19,16 +20,26 @@ from ..job_service import JobServiceError
 from ..managed_download_requests import ManagedRequestError
 from ..legacy_retry_errors import (DownloadQueueCapacityReached, LegacyRetryCancelled,
                                    LegacyRetryRowUnavailable)
-from ..pixiv_read_client import HTTPStatusRejected, PixivReadError
+from ..pixiv_read_client import ArtworkDetailUnconfirmed, HTTPStatusRejected, PixivReadError
 from ..request_policy import request_scope
 from ..legacy_retry_batch import retry_batch_scope, RETRY_CAPACITY_WAIT_SECONDS
+from ..managed_network_stop_gate import ManagedNetworkStopped
+from .network_stop_message import is_network_stop, network_stop_message
 from .job_views import _accepted_call
-from .action_controls import danger_button, retry_button
-from .management_dialog import focus_after_dialog, managed_dialog
+from .action_controls import danger_button, retry_button, page_navigation
+from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
 
 
 CSS = """
-.pv-failure-records {flex:1 1 0;min-height:0;min-width:0;width:100%;overflow:auto;gap:12px;}
+/* Let both failure sections share one scrollbar only while this tab is active. */
+.pv-failure-records {flex:1 1 0;min-height:0;min-width:0;width:100%;overflow:auto;gap:8px;}
+.pv-content:has(> .pv-failure-records[data-active=true]) {overflow-y:auto;}
+.pv-content:has(> .pv-failure-records[data-active=true]) > :is(.pv-failure-records,.pv-queue-view)[data-active=true],
+.pv-content:has(> .pv-failure-records[data-active=true]) > .pv-queue-view[data-active=true] .pv-jobs-scroll {
+    flex:0 0 auto;overflow:visible;
+}
+.pv-failure-summary {width:100%;gap:4px 12px;align-items:center;flex-wrap:wrap;}
+.pv-failure-summary .pv-failure-reason {flex:1 1 280px;min-width:0;width:auto;}
 .pv-failure-heading {font-family:'Yu Mincho',serif;font-size:15px;font-weight:700;}
 .pv-failure-toolbar {display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;width:100%;}
 .pv-failure-search {width:360px;max-width:100%;}
@@ -37,11 +48,14 @@ CSS = """
 .pv-failure-chip-text {width:100%;text-align:left;white-space:nowrap;}
 .pv-failure-chip-count {display:inline-block;margin-left:6px;border-radius:4px;min-width:26px;padding:1px 4px;text-align:center;background:var(--pv-raised);color:var(--pv-text);}
 .pv-failure-chip[aria-pressed=true] .pv-failure-chip-count {background:var(--pv-surface);color:var(--pv-text);}
-.pv-failure-chip[aria-pressed=true] {background:var(--pv-fill) !important;color:var(--pv-action-text) !important;}
+.pv-failure-chip[aria-pressed=true] {background:var(--pv-fill) !important;color:var(--pv-action-text) !important;border-color:var(--pv-fill) !important;}
 .pv-failure-rows {width:100%;gap:0;}
-.pv-failure-row {width:100%;padding:4px 14px;border-bottom:1px solid #15161c;gap:2px;min-width:0;}
+.pv-failure-row {width:100%;padding:2px 14px;border-bottom:1px solid var(--pv-border);gap:0;min-width:0;}
 .pv-failure-row-top {width:100%;gap:8px;align-items:center;flex-wrap:wrap;}
-.pv-failure-title {flex:1 1 240px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.pv-failure-row-top .pv-failure-reason {width:auto;max-width:100%;}
+.pv-failure-work {display:flex;flex:1 1 240px;min-width:0;align-items:baseline;}
+.pv-failure-title {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.pv-failure-work-id {flex:none;max-width:100%;overflow-wrap:anywhere;font-size:13px;}
 .pv-failure-reason {font-size:13px;color:var(--pv-muted);white-space:pre-wrap;overflow-wrap:anywhere;width:100%;}
 .pv-failure-meta {font-size:11px;color:var(--pv-text);}
 .pv-failure-empty {width:100%;padding:24px 14px 0;white-space:pre-wrap;text-align:center;}
@@ -72,6 +86,7 @@ class FailedRecordsView:
         self._retry_owner_released = False
         self._failure_snapshot = None
         self._managed_failure_count = None
+        self._has_retained_exports = False
         self._remove_busy = False
         self._remove_token = None
         self._remove_dialog = None
@@ -84,11 +99,6 @@ class FailedRecordsView:
         ui.add_css(CSS)
         with ui.column().classes("pv-failure-records").props(
                 "data-testid=failed-records-view data-active=true") as self.root:
-            with ui.row().classes("items-center w-full"):
-                ui.label("ダウンロード失敗キュー・保存品質異常リスト").classes("pv-failure-heading")
-                self.reload_button = ui.button(icon="refresh", color=None).props(
-                    "flat dense aria-label=リスト更新 data-testid=failed-reload")
-                self.reload_button.tooltip("リスト更新")
             if getattr(services, 'failed_record_removal_available', False):
                 subtitle = ('一覧の削除は専用台帳に保存します。元DB・画像・ZIPは変更しません。'
                             + (' 再試行は対応作品だけ管理キューへ明示再投入します。'
@@ -98,10 +108,19 @@ class FailedRecordsView:
                     ("静的DBコピーは読取専用。対応作品だけ管理キューへ明示再投入し、元の失敗記録は消しません"
                      if getattr(services, 'legacy_failed_retry_available', False) else
                      "読取専用 · 再試行・記録削除は未接続です"))
-            ui.label(subtitle).classes('pv-subtitle')
-            self.search_input = ui.input(placeholder="タイトル・IDで検索").props(
-                "outlined dense clearable maxlength=4096 data-testid=failed-search"
-            ).classes("pv-failure-search")
+            with ui.row().classes("pv-failure-summary"):
+                ui.label("ダウンロード失敗キュー・保存品質異常リスト").classes("pv-failure-heading")
+                self.reload_button = ui.button(icon="refresh", color=None).props(
+                    "flat dense aria-label=リスト更新 data-testid=failed-reload")
+                self.reload_button.tooltip("リスト更新")
+                ui.label(subtitle).classes('pv-subtitle')
+            with ui.row().classes("pv-failure-summary"):
+                self.search_input = ui.input(placeholder="タイトル・IDで検索").props(
+                    "outlined dense clearable maxlength=4096 data-testid=failed-search"
+                ).classes("pv-failure-search")
+                self.counter = ui.label().classes("pv-counter").props("data-testid=failed-count")
+                self.retry_exclusions = ui.label().classes('pv-failure-reason').props(
+                    'role=status data-testid=failed-retry-exclusions')
             with ui.element("div").classes("pv-failure-toolbar"):
                 with ui.row().classes("pv-failure-chips"):
                     self.category_buttons = {}
@@ -126,17 +145,17 @@ class FailedRecordsView:
                 self.cancel_retry_button.set_visibility(False)
                 with ui.button(icon="more_vert", color=None).props(
                         "flat dense aria-label=その他の操作 data-testid=failed-menu"):
-                    with ui.menu():
+                    with bind_menu_open_focus(ui.menu()):
                         self.export_item = ui.menu_item(auto_close=False).props(
                             "role=menuitem data-testid=failed-export")
                         with self.export_item:
                             self.export_label = ui.item_section("表示中の件数をCSV出力")
-                        self.clear_all_item = ui.menu_item("失敗リストを全件クリア", auto_close=False).props(
-                            "disable role=menuitem data-testid=failed-clear-all")
+                        ui.separator()
+                        self.clear_all_item = ui.menu_item(auto_close=False).props(
+                            "disable role=menuitem data-testid=failed-clear-all").classes('pv-warning-action')
+                        with self.clear_all_item:
+                            self.clear_all_label = ui.item_section()
                         self.clear_all_item.tooltip("一覧から除外します。元DB・作品ファイルは変更しません")
-            self.counter = ui.label().classes("pv-counter").props("data-testid=failed-count")
-            self.retry_exclusions = ui.label().classes('pv-failure-reason').props(
-                'role=status data-testid=failed-retry-exclusions')
             self.status = ui.label().classes("pv-subtitle").props("role=status data-testid=failed-status")
             self.retry_notice = ui.label().classes('pv-subtitle').props(
                 'role=status data-testid=failed-managed-retry-status')
@@ -150,16 +169,14 @@ class FailedRecordsView:
                 self.clear_category = ui.button("すべて", color=None).props("outline dense data-testid=failed-clear-category")
             self.rows = ui.column().classes("pv-failure-rows").props("data-testid=failed-rows")
             with ui.row().classes("pv-failure-pages"):
-                self.page_label = ui.label().classes("pv-counter").props("data-testid=failed-page")
-                self.previous = ui.button(icon="chevron_left", color=None).props(
-                    "flat dense aria-label=前のページ data-testid=failed-previous")
-                self.next = ui.button(icon="chevron_right", color=None).props(
-                    "flat dense aria-label=次のページ data-testid=failed-next")
+                self.pages = page_navigation(1, 0, None, return_handle=True, testid='failed-pager',
+                                             previous_testid='failed-previous', label_testid='failed-page',
+                                             next_testid='failed-next')
+        self._wire(self.pages.previous, 'click', lambda: self.change_page(-1))
+        self._wire(self.pages.next, 'click', lambda: self.change_page(1))
         self._wire(self.reload_button, "click", self.request_refresh)
         self._wire(self.retry_all, 'click', self.request_retry)
         self._wire(self.cancel_retry_button, 'click', self.cancel_retry)
-        self._wire(self.previous, "click", lambda: self.change_page(-1))
-        self._wire(self.next, "click", lambda: self.change_page(1))
         self._wire(self.clear_search, "click", lambda: self.search(""))
         self._wire(self.clear_category, "click", lambda: self.select_category("all"))
         self._wire(self.export_item, "click", self.export)
@@ -217,9 +234,10 @@ class FailedRecordsView:
         for element, event, callback, value in pending:
             self._wire(element, event, callback, value=value)
 
-    def set_managed_failure_count(self, count: int) -> None:
-        if self._managed_failure_count != count:
+    def set_managed_failure_count(self, count: int, *, has_retained_exports=False) -> None:
+        if (self._managed_failure_count, self._has_retained_exports) != (count, has_retained_exports):
             self._managed_failure_count = count
+            self._has_retained_exports = has_retained_exports
             self.render()
 
     def render(self) -> None:
@@ -234,9 +252,7 @@ class FailedRecordsView:
         if self._managed_failure_count is not None:
             count_text = f"旧失敗記録 {count_text} · 管理取得の失敗 {self._managed_failure_count} 件"
         self.counter.set_text(count_text)
-        self.page_label.set_text(f"{state.page_index + 1} / {pages}" if self._loaded else "— / —")
-        self.previous.set_enabled(self._loaded and state.page_index > 0)
-        self.next.set_enabled(self._loaded and state.page_index + 1 < pages)
+        self.pages.update(state.page_index + 1, pages if self._loaded and matched else 0)
         self.reload_button.set_enabled(available and not state.loading)
         self.search_input.set_enabled(self._loaded)
         self.search_input.set_value(state.query)
@@ -253,6 +269,7 @@ class FailedRecordsView:
                       and not state.loading and not state.error and not self._retry_busy
                       and not self._remove_busy and self._allowed())
         self.clear_all_item.set_enabled(can_remove and bool(state.records))
+        self.clear_all_label.set_text(f'失敗リストを全件クリア（全{len(state.records)}件）')
         excluded = {item: self._retry_exclusion_reason(item) for item in matched
                     if not self._retry_supported(item)}
         eligible_count = sum(item not in excluded for item in matched)
@@ -286,12 +303,14 @@ class FailedRecordsView:
             empty_text = "失敗記録を読み込んでいません"
         elif not state.records:
             empty_text = ("旧失敗記録は0件です" if self._managed_failure_count
-                          else "失敗はありません\n失敗した取得は0件です")
+                          else "失敗した取得はありません")
         else:
             empty_text = ("一致する旧失敗記録はありません" if self._managed_failure_count is not None
                           else "一致する失敗はありません")
         self.empty.set_text(empty_text)
-        self.empty.set_visibility(not visible and not state.loading)
+        retained_only = (available and self._loaded and not state.error and not state.records
+                         and not self._managed_failure_count and self._has_retained_exports)
+        self.empty.set_visibility(not visible and not state.loading and not retained_only)
         self.recovery.set_visibility(self._loaded and bool(state.records) and not matched)
         self.clear_search.set_visibility(bool(state.query))
         self.clear_category.set_visibility(state.category != "all")
@@ -309,9 +328,15 @@ class FailedRecordsView:
                 with ui.column().classes("pv-failure-row").props("data-testid=failed-record") as row:
                     row.props["data-work-id"] = record.work_id
                     with ui.row().classes("pv-failure-row-top"):
-                        full_title = f"{record.title or '無題'}（ID: {record.work_id}）"
-                        title_label = ui.label(full_title).classes("pv-failure-title")
-                        title_label.props["title"] = full_title
+                        with ui.element('div').classes('pv-failure-work'):
+                            title = record.title or '無題'
+                            work_id = f'（ID: {record.work_id}）'
+                            title_label = ui.label(title).classes('pv-failure-title')
+                            title_label.props['title'] = title + work_id
+                            ui.label(work_id).classes('pv-failure-work-id')
+                        if record in excluded:
+                            ui.label(f'再試行の対象外: {excluded[record]}').classes('pv-failure-reason').props(
+                                'data-testid=failed-row-retry-exclusion')
                         category = self._category_labels[classify_reason(record.error_reason)]
                         ui.label(f"{category} ・ リトライ回数: {record.retry_count}").classes("pv-failure-meta")
                         retry = retry_button(testid="failed-row-retry")
@@ -325,9 +350,6 @@ class FailedRecordsView:
                         else:
                             remove.disable()
                     ui.label(record.error_reason or "不明エラー").classes("pv-failure-reason").props("data-testid=failed-reason")
-                    if record in excluded:
-                        ui.label(f'再試行の対象外: {excluded[record]}').classes('pv-failure-reason').props(
-                            'data-testid=failed-row-retry-exclusion')
                     self._retry_state_labels[self._retry_key(record)] = ui.label().classes(
                         'pv-failure-meta').props('role=status data-testid=failed-row-retry-state')
 
@@ -372,7 +394,9 @@ class FailedRecordsView:
             jobs = {j.job_id: j for j in self.services.jobs.snapshot()}
         except Exception:
             jobs = {}
-        failed = batch['failed']; done = pending = stopped = 0
+        failed = batch['failed']; done = pending = 0
+        stopped = batch.get('blocked', 0)
+        admission_blocked = False
         for job_id in batch['jobs']:
             job = jobs.get(job_id) or self._retry_results.get(job_id)
             if job is not None:self._retry_results[job_id] = job
@@ -380,8 +404,11 @@ class FailedRecordsView:
             if state == 'error': failed += 1
             elif state == 'done': done += 1
             elif state == 'stopped': stopped += 1
+            elif state == 'paused' and getattr(job, 'error_code', None) == 'admission_blocked':
+                stopped += 1
+                admission_blocked = True
             else: pending += 1
-        unprocessed = batch['total'] - batch['failed'] - len(batch['jobs'])
+        unprocessed = batch['total'] - batch['failed'] - len(batch['jobs']) - batch.get('blocked', 0)
         # Original `_on_retry_filtered` aggregate notice; unprocessed only when a gate aborted.
         self.retry_notice.set_text(
             f"再試行: {failed}/{batch['total']}件が失敗しました"
@@ -390,7 +417,10 @@ class FailedRecordsView:
             + f" · 保存完了 {done} 件 · 保存結果未確定 {pending} 件 · 停止 {stopped} 件。"
             + f"{len(batch['jobs'])} 件を管理キューへ追加・照合しました。元失敗DBは変更していません"
             + (f"。未追加 {batch['total']-len(batch['jobs'])} 件" if len(batch['jobs']) != batch['total'] else '')
-            + ('。中断しました。接続・保存先・キュー状態を確認してください' if batch['interrupted'] else ''))
+            + ('。' + (batch.get('stop_reason') or network_stop_message())
+               if batch.get('stop_reason') or admission_blocked else
+               '。中断しました。接続・保存先・キュー状態を確認してください' if batch['interrupted'] else '')
+            + (' ' + DETAIL_UNCONFIRMED if batch.get('detail_unconfirmed') else ''))
 
     def _retry_supported(self, item) -> bool:
         supported = getattr(self.services, 'supports_legacy_failed_retry', None)
@@ -575,6 +605,9 @@ class FailedRecordsView:
         accepted_ids = []
         self._retry_batch_summary = None
         interrupted = False
+        blocked = 0
+        stop_reason = ''
+        detail_unconfirmed = False
         unobserved_accept = False
         bulk = total > 1
         def current():
@@ -599,6 +632,9 @@ class FailedRecordsView:
                 key, operation = None, None
                 capacity_deadline = asyncio.get_running_loop().time() + RETRY_CAPACITY_WAIT_SECONDS
                 try:
+                    policy = getattr(self.services, '_request_retry', None)
+                    if policy is not None:
+                        policy.require_rate_open()
                     if callable(wait_capacity):
                         await wait_capacity(row, is_current=current, deadline=capacity_deadline)
                     checkpoint()
@@ -608,6 +644,8 @@ class FailedRecordsView:
                     if not current():
                         interrupted = True
                         return False
+                    if policy is not None:
+                        policy.require_rate_open()
                     key = self._retry_key(row)
                     operation = self._retry_operation(key)
                     # A client's disconnect cannot cancel a committed intent.
@@ -649,10 +687,22 @@ class FailedRecordsView:
                 except LegacyRetryRowUnavailable:
                     failed += 1
                 except HTTPStatusRejected as exc:
+                    if is_network_stop(exc):
+                        blocked = total - index + 1
+                        stop_reason = network_stop_message(exc)
+                        interrupted = True
+                        break
                     failed += 1
+                    if isinstance(exc, ArtworkDetailUnconfirmed):
+                        detail_unconfirmed = True
                     if exc.status_code not in (404, 410):
                         interrupted = True
                         break
+                except ManagedNetworkStopped as exc:
+                    blocked = total - index + 1
+                    stop_reason = network_stop_message(exc)
+                    interrupted = True
+                    break
                 except PixivReadError:
                     failed += 1
                     interrupted = True
@@ -680,8 +730,15 @@ class FailedRecordsView:
         except asyncio.CancelledError:
             interrupted = True
             raise
-        except Exception:
+        except ManagedNetworkStopped as exc:
+            blocked = total - accepted - failed
+            stop_reason = network_stop_message(exc)
+            interrupted = True
+        except Exception as exc:
             # Source admission failed before the first GET or commit.
+            if is_network_stop(exc):
+                blocked = total - accepted - failed
+                stop_reason = network_stop_message(exc)
             interrupted = True
         finally:
             if scope_entered:
@@ -699,7 +756,9 @@ class FailedRecordsView:
             if not self.closed:
                 self.render()
                 if bulk or (self._allowed() and start_epoch == self._epoch):
-                    self._retry_batch_summary = dict(total=total, failed=failed, jobs=tuple(accepted_ids), interrupted=interrupted)
+                    self._retry_batch_summary = dict(total=total, failed=failed, jobs=tuple(accepted_ids), interrupted=interrupted,
+                                                     blocked=blocked, stop_reason=stop_reason,
+                                                     detail_unconfirmed=detail_unconfirmed)
                     self._update_retry_summary()
         return accepted == total
 

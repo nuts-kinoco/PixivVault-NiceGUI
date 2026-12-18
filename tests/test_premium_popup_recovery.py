@@ -1,6 +1,8 @@
 """Premium ON popup recovery: default UID file, uncertain send, legacy vault password."""
 import asyncio
 import pytest
+
+from pixivvault_nicegui.ui.premium_gate_view import ON_CONFIRMED
 from nicegui import Client, ui, core
 from pixivvault_nicegui.premium_gate import PremiumGateError
 from pixivvault_nicegui.ui.premium_gate_view import (
@@ -167,7 +169,7 @@ async def test_legacy_vault_password_second_field_enables(tmp_path, monkeypatch)
         assert h.gate.status()['enabled'] and h.vault.status()['open']
         assert h.vault._snapshot()[1]['secret_key'] == 'legacy-key'
         assert not d.legacy_box.visible and d.main_box.visible and d.legacy is None
-        assert not d.notice.text
+        assert d.notice.text == ON_CONFIRMED
         # OFF removes the derived material, so the earlier password is asked again
         h.gate.disable()
         await h.submit(TEST_PASSWORD, legacy=LEGACY_PASSWORD)

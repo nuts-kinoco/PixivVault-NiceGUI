@@ -91,8 +91,10 @@ def test_partial_relocation_failure_never_claims_moved_and_can_restore(owned, mo
         return original_relocate(item, operation_id)
 
     monkeypatch.setattr(writer.quarantine, "_relocate_verified_page", fails_second)
-    with pytest.raises((ManagedDownloadError, OSError)):
-        source.execute(plan, operation_id="c" * 32, mode="move", confirmed_move=True)
+    result = source.execute(plan, operation_id="c" * 32, mode="move", confirmed_move=True)
+    assert result.recovery_required
+    assert [(item.key, status) for item, status in result.relocation_results] == [
+        ('123:2', '移動済み'), ('223:1', '元ファイルあり・移動未完了')]
     assert calls == ["123:2", "223:1"]
     state = writer._generations.state_snapshot()
     assert state["operations"]["c" * 32]["state"] == "relocating"
@@ -122,9 +124,10 @@ def test_last_moment_source_swap_cannot_destroy_verified_backup(owned, monkeypat
         return discard(*args)
 
     monkeypatch.setattr(writer.quarantine, "_discard_verified_source", before_discard)
-    with pytest.raises(ManagedDownloadError):
-        source.execute(plan, operation_id=operation_id,
-                       mode="move", confirmed_move=True)
+    result = source.execute(plan, operation_id=operation_id,
+                            mode="move", confirmed_move=True)
+    assert result.recovery_required
+    assert result.relocation_results[0][1] == '移動状態を要確認'
     assert injected == [True]
     assert _copy(item, writer, operation_id).read_bytes() == original
     state = writer._generations.state_snapshot()

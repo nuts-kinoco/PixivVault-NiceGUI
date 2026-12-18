@@ -162,7 +162,11 @@ def test_selected_size_and_mode_buttons_have_visible_text_everywhere():
     assert 'color:var(--pv-on-fill-lib)!important' in lib and 'background:var(--pv-fill)' in lib
     assert DARK['--pv-on-fill-lib'].lower() == '#e8e8ef'
     assert contrast({**DARK, **LIGHT}['--pv-on-fill-lib'], {**DARK, **LIGHT}['--pv-fill']) >= 4.5
-    assert 'background:var(--pv-fill)' in rule('.pv-learning .q-btn.pv-judgment-like')
+    like = re.search(r'\.pv-learning \.q-btn\.pv-judgment-like:not\(:disabled, \.disabled\)\s*\{([^}]+)\}', CSS)
+    assert like is not None
+    assert 'background:var(--pv-pixiv-blue)' in like[1] and 'color:var(--pv-on-pixiv-blue)' in like[1]
+    for theme in (DARK, {**DARK, **LIGHT}):
+        assert contrast(theme['--pv-on-pixiv-blue'], theme['--pv-pixiv-blue']) >= 4.5
 
 
 def test_failed_list_colors_come_from_theme_tokens():

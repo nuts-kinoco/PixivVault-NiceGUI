@@ -18,7 +18,7 @@ from pathlib import Path
 import sqlite3
 import stat
 from threading import Condition, RLock, local
-from time import sleep
+from time import monotonic, sleep
 from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
@@ -251,6 +251,9 @@ class ManagedNetworkStopped(PixivReadError):
 
 
 class ManagedNetworkGateStorageError(PixivReadError):
+    # A rejected GET is evidence about this request, not a committed STOP.
+    observed_http_stop: int | None = None
+
     def __init__(self, message: str = "managed gate state unavailable", *, authority: str | None = None):
         record_gate_refusal(authority or _RESOURCE_AUTHORITY.get())
         self.authority = authority
@@ -263,6 +266,10 @@ class ManagedNetworkGateBusy(ManagedNetworkGateStorageError):
     """A local lock is contended; the durable STOP state is still unknown."""
 
     _known_stop: ManagedNetworkStopped | None = None
+
+    def __init__(self, message="managed gate state unavailable", *, authority=None, lock_contended=False):
+        super().__init__(message, authority=authority)
+        self._lock_contended = lock_contended
 
 
 @contextmanager
@@ -450,7 +457,9 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
     A fatal HTTP result remains serialized and durable before a later request
     can enter. Temporary contention never clears or changes the stored latch.
     """
-    from .request_policy import explicit_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting
+    from .request_policy import (
+        explicit_gate_is_waiting, save_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting,
+    )
 
     with _serial_stop_turn() if wait_for_cdn else nullcontext():
         with pending_refusal_check():
@@ -461,8 +470,14 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
             if (drained and serial_get_is_waiting()) or (wait_for_cdn and explicit_gate_is_waiting()):
                 while not _THREAD_LOCK.acquire(timeout=.05):
                     serial_get_checkpoint()
+            elif wait_for_cdn and save_gate_is_waiting():
+                end = monotonic() + timeout
+                while not _THREAD_LOCK.acquire(timeout=max(0, min(.05, end - monotonic()))):
+                    serial_get_checkpoint()
+                    if monotonic() >= end:
+                        raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
             elif not _THREAD_LOCK.acquire(timeout=timeout):
-                raise ManagedNetworkGateBusy("managed gate thread lock unavailable")
+                raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
         with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
             if wait_for_cdn and explicit_gate_is_waiting():
                 serial_get_checkpoint()
@@ -633,7 +648,7 @@ class ManagedNetworkStopGate:
                     record_gate_refusal()
                     if _lock_open_contended(error):
                         raise _carry_gate_cleanup(error, ManagedNetworkGateBusy(
-                            "managed gate lock shared by another process")) from None
+                            "managed gate lock shared by another process", lock_contended=True)) from None
                     raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError(
                         "managed gate lock unavailable")) from None
                 except ValueError as error:
@@ -655,7 +670,7 @@ class ManagedNetworkStopGate:
                         except OSError as error:
                             record_gate_refusal()
                             if _byte_lock_contended(error):
-                                raise ManagedNetworkGateBusy("managed gate lock busy") from None
+                                raise ManagedNetworkGateBusy("managed gate lock busy", lock_contended=True) from None
                             raise
                         cleanup.enter_context(_gate_cleanup(
                             lambda: _set_stop_byte_lock(lock_file, lock=False), 'managed gate unlock failed',
@@ -849,6 +864,7 @@ class ManagedNetworkStopGate:
                         if getattr(storage_error, 'completed_stop', None) is None:
                             # An uncommitted STOP remains a failure. The shared
                             # in-flight fence and outer local latch still apply.
+                            storage_error.observed_http_stop = error.status_code
                             _carry_gate_cleanup(error, storage_error)
                             raise
                         _attach_gate_cleanup(error, storage_error)

@@ -19,7 +19,7 @@ async def test_failed_refresh_explains_cached_cards():
             epoch = state.begin_fetch(); state.complete_fetch(epoch, (), ok=False)
             view.refresh()
             assert view.cards
-            assert '保存済み' in view.message.text
+            assert '取得済みのブックマーク一覧' in view.message.text
             assert '失敗' in view.message.text
             assert view.retry._props.get('icon') == 'refresh'
     finally:
@@ -105,7 +105,8 @@ async def test_settings_common_actions_have_pale_icon_buttons(tmp_path):
             for key, icon in [('preferences-clear-cache', 'delete_outline'),
                               ('preferences-export-metadata', 'archive'),
                               ('preferences-export-db', 'archive')]:
-                assert controls[key].props.get('flat') is True
+                assert controls[key].props.get('outline') is True
+                assert 'pv-btn-secondary' in controls[key].classes
                 assert controls[key].props.get('icon') == icon
             primary = controls['preferences-export-metadata']
             assert primary.text == 'DBを書き出す'

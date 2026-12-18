@@ -54,6 +54,69 @@ async def test_learning_bookmark_invalidated_during_verification(tmp_path, monke
         await cleanup()
 
 
+def _backup_sql_references(tree, relative):
+    # New backup code uses generic names (e.g. target); never exempt them by
+    # name alone. Recognize direct, literal calls in the binding block only.
+    owners = {
+        'learning_service.py': {'_backup_before_reset'},
+        'lightweight_backup.py': {'_backup_sqlite_readonly', 'verify_backup_contents'},
+    }
+    if relative not in owners:
+        return {}
+    references = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in owners[relative]:
+            continue
+        for block in ast.walk(fn):
+            bound = set()
+            if isinstance(block, ast.With) and len(block.items) == 1:
+                item = block.items[0]
+                ctx = item.context_expr
+                if (isinstance(item.optional_vars, ast.Name) and isinstance(ctx, ast.Call)
+                        and ast.unparse(ctx.func) == 'closing' and len(ctx.args) == 1
+                        and isinstance(ctx.args[0], ast.Call) and ast.unparse(ctx.args[0].func) == 'sqlite3.connect'):
+                    bound.add(item.optional_vars.id)
+            elif not isinstance(block, ast.Try):
+                continue
+            for stmt in block.body:
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    name = stmt.targets[0].id
+                    bound.discard(name)
+                    if isinstance(stmt.value, ast.Call) and ast.unparse(stmt.value.func) == 'sqlite3.connect':
+                        bound.add(name)
+                        continue
+                elif not isinstance(stmt, (ast.Expr, ast.If)):
+                    break
+                for call in ast.walk(stmt.test if isinstance(stmt, ast.If) else stmt):
+                    if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                            and call.func.attr == 'execute' and isinstance(call.func.value, ast.Name)
+                            and call.func.value.id in bound and not call.keywords and len(call.args) == 1
+                            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)):
+                        references[call.func] = (relative, fn.name, call.func.value.id, call.args[0].value)
+                if isinstance(stmt, ast.If):
+                    break
+    return references
+
+
+def test_backup_sql_does_not_exempt_unrelated_execute_references():
+    tree = ast.parse("""
+def _backup_sqlite_readonly():
+    try:
+        dst = sqlite3.connect(path)
+        dst.execute('PRAGMA integrity_check')
+        callback = dst.execute
+        dst.execute(dynamic)
+        dst = other
+        dst.execute('PRAGMA integrity_check')
+    finally:
+        pass
+""")
+    assert list(_backup_sql_references(tree, 'lightweight_backup.py').values()) == [
+        ('lightweight_backup.py', '_backup_sqlite_readonly', 'dst', 'PRAGMA integrity_check')
+    ]
+    assert not _backup_sql_references(tree, 'other.py')
+
+
 def test_only_shared_action_request_can_call_pixiv_execute():
     root = Path(__file__).resolve().parents[1] / 'src' / 'pixivvault_nicegui'
     # SQL receivers are allowed only in their current owners. Match the other
@@ -95,16 +158,36 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         },
         'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},
     }
+    backup_calls = []
     raw_calls = []
     for path in root.rglob('*.py'):
         relative = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_bytes(), filename=str(path))
+        backup_sql = _backup_sql_references(tree, relative)
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr in expected:
+                if node in backup_sql:
+                    backup_calls.append(backup_sql[node])
+                    continue
                 receiver = ast.unparse(node.value)
                 if node.attr == 'execute' and receiver in sql.get(relative, '').split():
                     continue
                 raw_calls.append((node.attr, relative, receiver))
+    reset = ('learning_service.py', '_backup_before_reset')
+    copy = ('lightweight_backup.py', '_backup_sqlite_readonly')
+    verify = ('lightweight_backup.py', 'verify_backup_contents')
+    assert sorted(backup_calls) == sorted([
+        (*reset, 'old', 'SELECT id, payload FROM learning_service_identity'),
+        (*reset, 'target', 'PRAGMA journal_mode=DELETE'),
+        (*reset, 'target', 'PRAGMA integrity_check'),
+        (*copy, 'src', 'PRAGMA query_only=ON'),
+        (*copy, 'src', 'PRAGMA busy_timeout=5000'),
+        (*copy, 'dst', 'PRAGMA busy_timeout=5000'),
+        (*copy, 'dst', 'PRAGMA journal_mode=DELETE'),
+        (*copy, 'dst', 'PRAGMA integrity_check'),
+        (*verify, 'conn', 'PRAGMA query_only=ON'),
+        (*verify, 'conn', 'PRAGMA integrity_check'),
+    ])
     assert sorted(raw_calls) == sorted((method, path, receiver)
         for method, owners in expected.items() for path, receivers in owners.items()
         for receiver in receivers.split())

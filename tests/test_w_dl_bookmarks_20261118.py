@@ -315,13 +315,15 @@ async def test_record_boxes_follow_the_run(tmp_path):
     try:
         await view.reload()
         view.toggle_band()
-        assert view.box_values['start'].text == '' and view.box_values['eta'].text == '算出中…'
+        assert (view.box_values['start'].text == '—'
+                and view.box_values['eta'].text == '—'
+                and view.box_values['elapsed'].text == '—')
         view.toggle_pick('41')
         view.toggle_pick('42')
         assert await view.run()
         assert services.batch_runs.join(10)
         view.tick()
-        assert view.box_values['start'].text != ''
+        assert view.box_values['start'].text not in ('', '—')
         assert view.box_values['now'].text.startswith('2/2人')
         assert view.box_values['elapsed'].text.endswith('秒 経過') or '分' in view.box_values['elapsed'].text
     finally:

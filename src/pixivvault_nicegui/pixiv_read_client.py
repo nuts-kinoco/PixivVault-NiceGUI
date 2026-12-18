@@ -38,11 +38,16 @@ from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, status_line_unverifi
 
 COOKIE_LIMIT = 1024 * 1024
 JSON_LIMIT = 2 * 1024 * 1024
-_SINGLE_WORK_KINDS = frozenset(("artwork", "pages", "novel", "ugoira_meta"))
+# Neither a verified session nor a well-formed JSON error proves a work-only
+# denial. Keep every route on the immediate STOP path; do not probe after 403.
+_SINGLE_WORK_KINDS = frozenset()
 HTML_LIMIT = 8 * 1024 * 1024
 MAX_IDENTITY_META = 1
 MAX_IDENTITY_SCRIPTS = 1
-IMAGE_LIMIT = 20 * 1024 * 1024
+# Flet imposed no image limit; 256 MiB comfortably covers observed 10+ MB images.
+# Downloads are serial; display allows up to 10 concurrent images: 10 x 256 MiB
+# = 2.5 GiB of encoded payload alone, plus copies and decoded pixels.
+IMAGE_LIMIT = 256 * 1024 * 1024
 MAX_HEADER_BYTES = 65536
 MAX_URL_LENGTH = 4096
 MAX_REQUEST_SECONDS = 10.0
@@ -141,8 +146,33 @@ class HTTPStatusRejected(ResponseRejected):
         super().__init__()
 
 
+class ArtworkNotFound(HTTPStatusRejected):
+    """A 404 from the explicit artwork lookup, not identity verification."""
+
+    def __init__(self):
+        super().__init__(404)
+
+
+class ArtworkDetailUnconfirmed(HTTPStatusRejected):
+    """A detail 404 alone proves neither work absence nor session expiry."""
+
+    def __init__(self):
+        super().__init__(404)
+
+
+class AuthorNotFound(HTTPStatusRejected):
+    """The requested author's profile endpoint returned 404."""
+
+    def __init__(self):
+        super().__init__(404)
+
+
 class ResponseLimitExceeded(PixivReadError):
     message = "Response limit exceeded"
+
+
+class UgoiraResponseLimitExceeded(ResponseLimitExceeded):
+    """The bounded ugoira archive response was too large."""
 
 
 class InvalidPayload(PixivReadError):
@@ -152,6 +182,10 @@ class InvalidPayload(PixivReadError):
 class ArtworkUnavailable(InvalidPayload):
     """A known per-artwork restriction/type, never a malformed API envelope."""
     message = "Pixiv artwork unavailable for this operation"
+
+
+class ArtworkUnsupported(ArtworkUnavailable):
+    """The artwork exists but is unsupported by this direct download."""
 
 
 class ApiRejected(PixivReadError):
@@ -337,7 +371,16 @@ def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
         raise CookieSourceRejected() from None
 
 
-def _check_time(deadline: float) -> None:
+@dataclass
+class _ReadBudget:
+    until: float
+
+
+def _check_time(deadline: float | _ReadBudget | Callable[[], float]) -> None:
+    if isinstance(deadline, _ReadBudget):
+        deadline = deadline.until
+    elif callable(deadline):
+        deadline = deadline()
     if time.monotonic() >= deadline:
         raise ReadDeadlineExceeded()
 
@@ -448,12 +491,13 @@ def _validate_destination(url: str, kind: str) -> None:
                     or any(k != 'ids[]' or not _ID.fullmatch(v) for k,v in parameters[1:])
                     or len({v for _,v in parameters[1:]}) != len(parameters)-1):
                 raise DestinationRejected()
-        elif kind == "author_details":
+        elif kind in ("author_details", "artwork_revision"):
             if not _AUTHOR_DETAILS_PATH.fullmatch(parsed.path):
                 raise DestinationRejected()
             # Internal construction: one bounded batch of unique IDs, in order.
             parameters = parse_qsl(parsed.query, keep_blank_values=True)
-            if (len(parameters) < 3 or len(parameters) > BOOKMARK_PAGE_SIZE + 2
+            if (not 3 <= len(parameters) <= BOOKMARK_PAGE_SIZE + 2
+                    or (kind == "artwork_revision" and len(parameters) != 3)
                     or parameters[:2] not in
                     ([('work_category', 'illustManga'), ('is_first_page', '1')],
                      [('work_category', 'illustManga'), ('is_first_page', '0')])
@@ -514,7 +558,8 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         read = getattr(getattr(response, "fp", None), "read1", None)
     if not callable(read):
         read = response.read  # Compatibility for explicitly injected test responses.
-    data = bytearray()
+    data = io.BytesIO()
+    decoded_bytes = 0
     wire_bytes = 0
     while True:
         _check_time(deadline)
@@ -530,10 +575,12 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         if wire_bytes > limit:
             raise ResponseLimitExceeded()
         if decoder is None:
-            data.extend(chunk)
+            data.write(chunk)
         else:
-            data.extend(decoder.decompress(chunk, limit + 1 - len(data)))
-            if len(data) > limit:
+            decoded = decoder.decompress(chunk, limit + 1 - decoded_bytes)
+            data.write(decoded)
+            decoded_bytes += len(decoded)
+            if decoded_bytes > limit:
                 raise ResponseLimitExceeded()
             if decoder.unused_data:
                 raise ResponseRejected()
@@ -543,7 +590,8 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         raise ResponseRejected()
     if getattr(response, "length", None) not in (None, 0):
         raise ResponseRejected()
-    return bytes(data)
+    # CPython shares the BytesIO buffer with the returned immutable bytes.
+    return data.getvalue()
 
 
 def _verify_single_work_403(response, headers, request, limit, deadline, owner):
@@ -679,8 +727,8 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             raise ResponseRejected()
         effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
         from .request_policy import (
-            _FRESH_GET, _SINGLE_WORK_403, record_request_rate_stop, request_checkpoint, request_send_checkpoint,
-            serial_get_checkpoint, serial_get_is_managed,
+            _FRESH_GET, _SINGLE_WORK_403, read_request_accounts_for_pause, record_request_rate_stop,
+            request_checkpoint, request_send_checkpoint, serial_get_checkpoint, serial_get_is_managed,
         )
         api = parsed.netloc == "www.pixiv.net" and port == 443
         keep_alive = api and not _FRESH_GET.get()
@@ -701,7 +749,7 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                     record_request_rate_stop(status)
 
         def before_send():
-            if serial_get_is_managed():
+            if serial_get_is_managed() or read_request_accounts_for_pause():
                 serial_get_checkpoint(effective_deadline)
             else:
                 request_checkpoint()
@@ -1017,32 +1065,36 @@ class LivePixivReadClient:
                 return proof
             return None
 
-    def _get(self, kind: str, url: str, *, deadline: float, capture_cookies=False, display_cdn=False):
-        from .job_service import JobRequestPaused
-        from .request_policy import request_checkpoint
+    def _get(self, kind: str, url: str, *, deadline: float | _ReadBudget, capture_cookies=False, display_cdn=False):
+        from .request_policy import read_attempt_pending, read_request_scope, request_checkpoint
 
-        while True:
-            try:
-                return LivePixivReadClient._get_with_policy(
-                    self, kind, url, deadline=deadline, capture_cookies=capture_cookies, display_cdn=display_cdn)
-            except (JobRequestPaused, _ReadCookieAdvanced) as error:
-                if (getattr(error, 'gate_cleanup_errors', ())
-                        or getattr(error, 'cleanup_failed', False)
-                        or getattr(error, 'stop_status_unverified', False)):
-                    raise
-                # Discard an unsent request and wait only after releasing the
-                # durable GET intent. Each preparation keeps the same deadline.
-                request_checkpoint()
+        budget = deadline if isinstance(deadline, _ReadBudget) else _ReadBudget(deadline)
+        gates = getattr(self._transport, '_notice_gates', None)
+        with read_request_scope(budget, clock=time.monotonic, hard_deadline=_READ_DEADLINE.get(),
+                                gates=gates, policy=self._retry_policy, account_pause=not display_cdn) as read:
+            while True:
+                try:
+                    return LivePixivReadClient._get_with_policy(
+                        self, kind, url, deadline=read, capture_cookies=capture_cookies, display_cdn=display_cdn)
+                except _ReadCookieAdvanced as error:
+                    if (getattr(error, 'gate_cleanup_errors', ())
+                            or getattr(error, 'cleanup_failed', False)
+                            or getattr(error, 'stop_status_unverified', False)):
+                        raise
+                    # Cookie preparation can be repeated once the unsent
+                    # request's durable intent has unwound.
+                    read_attempt_pending(read)
+                    request_checkpoint()
 
     def _get_with_policy(self, kind, url, *, deadline, capture_cookies, display_cdn):
         from .gate_refusal_state import gate_request_route
-        from .request_policy import execute_single_get, request_scope
-        scoped_deadline = _READ_DEADLINE.get()
-        if scoped_deadline is not None:
-            deadline = min(deadline, scoped_deadline)
+        from .job_service import JobRequestPaused
+        from .request_policy import execute_single_get, read_attempt_pending, request_checkpoint, request_scope
+
         coordinator = getattr(self, '_expiry_coordinator', None)
         cdn = getattr(self._transport, 'cdn', None) if display_cdn and kind == 'image' else None
-        def attempt():
+
+        def prepare():
             if coordinator is not None:
                 with coordinator.lock:
                     epoch = getattr(self, '_auth_epoch', 0)
@@ -1056,6 +1108,20 @@ class LivePixivReadClient:
                        if display_cdn and kind == 'image' else {})
             return self._get_once(kind, url, deadline=deadline, capture_cookies=capture_cookies, **options)
 
+        def attempt():
+            while True:
+                try:
+                    return prepare()
+                except JobRequestPaused as error:
+                    if (not getattr(error, '_serial_get_unsent', False)
+                            or getattr(error, 'gate_cleanup_errors', ())
+                            or getattr(error, 'cleanup_failed', False)
+                            or getattr(error, 'stop_status_unverified', False)):
+                        raise
+                    # Wait after unwinding gate locks and the durable intent.
+                    read_attempt_pending(deadline)
+                    request_checkpoint()
+
         with request_scope(checkpoint=self._ensure_open):
             policy = self._retry_policy
             gates = getattr(self._transport, '_notice_gates', None)
@@ -1065,7 +1131,7 @@ class LivePixivReadClient:
             return policy.execute(attempt, deadline=deadline, notice_gates=gates,
                                   checks_selection=getattr(self._transport, '_checks_notice_selection', False))
 
-    def _get_once(self, kind: str, url: str, *, deadline: float, capture_cookies=False,
+    def _get_once(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
         from .job_service import JobCancelled, JobRequestPaused
         from .managed_network_stop_gate import (
@@ -1075,11 +1141,12 @@ class LivePixivReadClient:
         from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
         from .request_policy import (
             _DEFAULT_SAVED_IMAGE_ADMISSION, _SerialGetNotSent, _SingleWork403Breaker,
-            is_single_work_denial, request_checkpoint, request_scope,
-            request_send_checkpoint, serial_get_wait, single_work_403_scope,
+            _deadline_value, dispatch_serial_get, freeze_read_deadline, is_single_work_denial,
+            read_request_accounts_for_pause, request_checkpoint, request_scope, request_send_checkpoint,
+            serial_get_checkpoint, single_work_403_scope,
         )
         scoped_deadline = _READ_DEADLINE.get()
-        if scoped_deadline is not None:
+        if scoped_deadline is not None and not callable(deadline):
             deadline = min(deadline, scoped_deadline)
         request_checkpoint()
         self._ensure_open()
@@ -1140,8 +1207,7 @@ class LivePixivReadClient:
         # owned wire starts its per-request clock after the gate is acquired.
         notice_gates = getattr(transport, '_notice_gates', None)
         managed_serial = display_transport is None and notice_gates is not None
-        per_request_deadline = deadline if managed_serial else min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
-        timeout = max(0.001, min(MAX_REQUEST_SECONDS, per_request_deadline - time.monotonic()))
+        per_request_deadline = deadline
         from .ugoira_archive import MAX_ARCHIVE_BYTES
         limit = (MAX_ARCHIVE_BYTES if kind == "ugoira_zip" else IMAGE_LIMIT if kind == "image" else
                  HTML_LIMIT if kind == "home" else JSON_LIMIT)
@@ -1166,12 +1232,23 @@ class LivePixivReadClient:
                         self._single_work_403_breaker = _SingleWork403Breaker()
                     breaker = self._single_work_403_breaker
         fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
-        wait = serial_get_wait(deadline, self._ensure_open) if managed_serial else nullcontext()
+
+        def dispatch():
+            nonlocal per_request_deadline
+            if not managed_serial:
+                if read_request_accounts_for_pause():
+                    request_checkpoint()
+                    serial_get_checkpoint(deadline)
+                _check_time(deadline)
+                per_request_deadline = min(freeze_read_deadline(deadline), time.monotonic() + MAX_REQUEST_SECONDS)
+            timeout = max(0.001, min(MAX_REQUEST_SECONDS, _deadline_value(per_request_deadline) - time.monotonic()))
+            return transport(request, timeout, limit, per_request_deadline)
+
         try:
-            with fence, wait:
+            with fence, single_work_403_scope(breaker):
                 request_send_checkpoint()
-                with single_work_403_scope(breaker):
-                    response = transport(request, timeout, limit, per_request_deadline)
+                response = (dispatch_serial_get(dispatch, deadline=deadline, ensure_open=self._ensure_open)
+                            if managed_serial else dispatch())
         except (JobCancelled, JobRequestPaused):
             raise
         except _SerialGetNotSent as refusal:
@@ -1221,8 +1298,9 @@ class LivePixivReadClient:
             if error.status_code in (401, 403) and epoch is not None and not settled_here:
                 self._invalidate_identity(epoch)
             raise
-        except ManagedNetworkGateStorageError:
-            if breaker is not None and breaker.escalated:
+        except ManagedNetworkGateStorageError as error:
+            if epoch is not None and (error.observed_http_stop in (401, 403)
+                                      or (breaker is not None and breaker.escalated)):
                 self._invalidate_identity(epoch)
             raise
         except PixivReadError:
@@ -1355,7 +1433,7 @@ class LivePixivReadClient:
     def _probe_identity(self, identity, epoch, *, deadline=None):
         from .request_policy import request_checkpoint
 
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS if deadline is None else deadline
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS) if deadline is None else deadline
         homepage = self._get("home", API_ORIGIN + "/", deadline=deadline)
         actual = _identity_from_home(homepage)
         # A different principal given by the server revokes the old proof
@@ -1433,7 +1511,7 @@ class LivePixivReadClient:
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
         uid = self._assert_identity(my_user_id)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         category = "novels" if novel else "illusts"
         seen: set[str] = set()
         total = 0
@@ -1441,7 +1519,7 @@ class LivePixivReadClient:
         next_offset = start_offset
         for page_no in range(MAX_ROUTE_PAGES):
             if bookmark_page_is_monitored():
-                deadline = time.monotonic() + MAX_OPERATION_SECONDS
+                deadline.until = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             offset = page_no * BOOKMARK_PAGE_SIZE if max_results is None else next_offset
             if max_results is not None and offset >= MAX_BOOKMARKS_PER_ROUTE:
@@ -1573,14 +1651,14 @@ class LivePixivReadClient:
         if rest_type not in ('show', 'hide'):
             raise DestinationRejected()
         uid = self._assert_identity(my_user_id)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         found: list[dict] = []
         seen: set[str] = set()
         offset = 0
         page_size = FOLLOWING_PAGE_SIZE
         for page in range((MAX_FOLLOWED_AUTHORS // 24) + 3):
             if bookmark_page_is_monitored():
-                deadline = time.monotonic() + MAX_OPERATION_SECONDS
+                deadline.until = time.monotonic() + MAX_OPERATION_SECONDS
             _check_time(deadline)
             query = urlencode({'offset': offset,
                                'limit': page_size, 'rest': rest_type,
@@ -1679,11 +1757,19 @@ class LivePixivReadClient:
             uid = _identifier(user_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        if self._verified_identity is None:
-            self.verify_identity()
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
-        body = self._json('author_all',
-                          f'{API_ORIGIN}/ajax/user/{uid}/profile/all', deadline=deadline)
+        expected_identity, _ = self._identity_snapshot()
+        if expected_identity is None:
+            expected_identity = self.verify_identity()
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
+        try:
+            body = self._json('author_all',
+                              f'{API_ORIGIN}/ajax/user/{uid}/profile/all', deadline=deadline)
+        except HTTPStatusRejected as error:
+            if error.status_code == 404:
+                if self._verify_identity(deadline=deadline) != expected_identity:
+                    raise AuthenticationMissing()
+                raise AuthorNotFound() from None
+            raise
         if type(body) is not dict:
             raise InvalidPayload()
         ids: set[str] = set()
@@ -1786,7 +1872,7 @@ class LivePixivReadClient:
             wid = _identifier(work_id)
         except InvalidPayload:
             raise DestinationRejected() from None
-        expected_identity, _ = self._identity_snapshot()
+        expected_identity, epoch = self._identity_snapshot()
         if expected_identity is None:
             raise AuthenticationMissing()
         deadline = time.monotonic() + MAX_OPERATION_SECONDS
@@ -1794,8 +1880,17 @@ class LivePixivReadClient:
             with self._verified_read():
                 body = self._json("artwork", f"{API_ORIGIN}/ajax/illust/{wid}", deadline=deadline)
         except (HTTPStatusRejected, ApiRejected) as error:
-            if isinstance(error, HTTPStatusRejected) and error.status_code != 403:
-                raise
+            if isinstance(error, HTTPStatusRejected):
+                if error.status_code == 404:
+                    from .managed_network_stop_gate import _carry_gate_cleanup
+                    # A raw detail 404 is item-local. Do not issue another GET
+                    # to re-prove the account. The failure path skips the
+                    # context manager's ordinary post-read identity check.
+                    if (expected_identity, epoch) != self._identity_snapshot():
+                        raise _carry_gate_cleanup(error, AuthenticationMissing()) from None
+                    raise _carry_gate_cleanup(error, ArtworkDetailUnconfirmed()) from None
+                if error.status_code != 403:
+                    raise
             # Preserve rejection as a work-level outcome only if the same
             # account can still be proved through the existing STOP gate.
             if self._verify_identity(deadline=deadline) != expected_identity:
@@ -1817,7 +1912,7 @@ class LivePixivReadClient:
         if type(art_type) is int and art_type == 2 and not include_ugoira:
             # Ugoira is an understood but unsupported direct-static target;
             # unknown types and malformed identities remain shared failures.
-            raise ArtworkUnavailable()
+            raise ArtworkUnsupported()
         if (type(art_type) is not int or art_type not in (0, 1, 2) or
                 type(count) not in (int, str) or not str(count).isascii() or
                 not str(count).isdecimal() or not 1 <= int(count) <= MAX_ARTWORK_PAGES or
@@ -1867,8 +1962,19 @@ class LivePixivReadClient:
         """
         self._ensure_open()
         try:
-            wid = _identifier(work_id)
             author_id = _identifier(expected_author_id)
+        except InvalidPayload:
+            raise DestinationRejected() from None
+        return self._get_artwork_metadata(work_id, author_id)
+
+    def get_artwork_metadata_by_id(self, work_id: str) -> dict:
+        """Resolve the author from a verified read of this work's detail."""
+        self._ensure_open()
+        return self._get_artwork_metadata(work_id, None)
+
+    def _get_artwork_metadata(self, work_id: str, author_id: str | None) -> dict:
+        try:
+            wid = _identifier(work_id)
         except InvalidPayload:
             raise DestinationRejected() from None
         with self._verified_read():
@@ -1881,7 +1987,8 @@ class LivePixivReadClient:
         try:
             if _identifier(body.get("id")) != wid:
                 raise InvalidPayload()
-            if _identifier(body.get("userId")) != author_id:
+            actual_author = _identifier(body.get("userId"))
+            if author_id is not None and actual_author != author_id:
                 raise InvalidPayload()
         except InvalidPayload:
             raise InvalidPayload() from None
@@ -1974,15 +2081,17 @@ class LivePixivReadClient:
             works.append(work)
         return {'works':works}
 
-    def search_recommendation_illusts(self, word, *, page=1, mode='all', order='date_d'):
+    def search_recommendation_illusts(self, word, *, page=1, mode='all', order='date_d', lane=None):
         """One explicit original recommendation page; no retry or auto-pagination."""
         if type(word) is not str or type(page) is not int or page < 1:
             raise DestinationRejected()
         params=dict(word=word,order=order,mode=mode,p=page,s_mode='s_tag',type='all',lang='ja')
         url=API_ORIGIN+'/ajax/search/artworks/'+quote(word,safe='')+'?'+urlencode(params)
         _validate_destination(url,'recommendation_search')
-        self.require_identity()
-        body=self._json('recommendation_search',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        from .request_policy import lane_scope
+        with lane_scope(lane):
+            self.require_identity()
+            body=self._json('recommendation_search',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
         if type(body) is not dict or type(body.get('illustManga')) is not dict:
             raise InvalidPayload()
         result=body['illustManga'];raw=result.get('data');total=result.get('total')
@@ -2020,6 +2129,10 @@ class LivePixivReadClient:
         wid=_identifier(work_id)
         self.require_identity()
         body=self._json('artwork',f'{API_ORIGIN}/ajax/illust/{wid}',deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        if (type(body) is dict and (body.get('isMasked') is True or body.get('isDeleted') is True
+                                   or body.get('visible') is False)
+                and _identifier(body.get('id')) == wid):
+            raise ArtworkUnavailable()
         record=_discovery_record(body)
         if record['id']!=wid:raise InvalidPayload()
         urls = body.get('urls')
@@ -2056,10 +2169,17 @@ class LivePixivReadClient:
 
     def get_author_novel_ids(self, author_id: str) -> tuple[str, ...]:
         """Reuse the adopted profile/all route, with no partial-list success."""
-        self.require_identity()
+        expected_identity = self.require_identity()
         uid = _identifier(author_id)
-        body = self._json('author_all', f'{API_ORIGIN}/ajax/user/{uid}/profile/all',
-                          deadline=time.monotonic() + MAX_OPERATION_SECONDS)
+        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        try:
+            body = self._json('author_all', f'{API_ORIGIN}/ajax/user/{uid}/profile/all', deadline=deadline)
+        except HTTPStatusRejected as error:
+            if error.status_code == 404:
+                if self._verify_identity(deadline=deadline) != expected_identity:
+                    raise AuthenticationMissing()
+                raise AuthorNotFound() from None
+            raise
         if type(body) is not dict or 'novels' not in body:
             raise InvalidPayload()
         novels = body['novels']
@@ -2075,7 +2195,7 @@ class LivePixivReadClient:
             raise ValueError('invalid early exit checker')
         uid = _identifier(user_id)
         ids = sorted(self.get_author_novel_ids(uid), key=int, reverse=True)
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         output = []
         for offset in range(0, len(ids), 48):
             _check_time(deadline)
@@ -2168,7 +2288,7 @@ class LivePixivReadClient:
                 ('work_category', 'illustManga'), ('is_first_page', '1'),
                 ('ids[]', wid),
             ])
-            body = self._json('author_details',
+            body = self._json('artwork_revision',
                               f'{API_ORIGIN}/ajax/user/{uid}/profile/illusts?{query}',
                               deadline=time.monotonic() + MAX_OPERATION_SECONDS)
         if (type(body) is not dict or type(body.get('works')) is not dict
@@ -2268,7 +2388,10 @@ class LivePixivReadClient:
         checked=parse_ugoira_manifest(dict(originalSrc=manifest.archive_url,frames=[dict(file=f.filename,delay=f.delay_ms) for f in manifest.frames]),work_id=manifest.work_id)
         if checked!=manifest: raise DestinationRejected()
         self.require_identity()
-        return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        try:
+            return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        except ResponseLimitExceeded:
+            raise UgoiraResponseLimitExceeded() from None
 
     def get_image_bytes(self, url: str) -> bytes:
         """Read one image for saving via the paced, serial transport."""
@@ -2314,7 +2437,10 @@ class PublicImageReadClient:
     set_display_image_concurrency=LivePixivReadClient.set_display_image_concurrency
     get_image_bytes=LivePixivReadClient.get_image_bytes
     def get_ugoira_archive(self, url):
-        return self._get('ugoira_zip',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        try:
+            return self._get('ugoira_zip',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+        except ResponseLimitExceeded:
+            raise UgoiraResponseLimitExceeded() from None
 
     def _get(self,kind,url,*,deadline,display_cdn=False):
         if kind not in ('image', 'ugoira_zip'):raise DestinationRejected()

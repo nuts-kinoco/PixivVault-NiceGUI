@@ -7,7 +7,9 @@ from io import StringIO
 from nicegui import ui
 
 from .management_dialog import managed_dialog
+from .action_controls import danger_button, secondary_button
 from ..legacy.database import DiscoveryResetConflict
+from ..learning_service import LearningResetBackupError
 
 DESCRIPTION_EMPTY = 'まだ判定がありません。'
 EXPORT_FIELDS = ('work_id', 'title', 'verdict', 'reason', 'tags', 'author_id', 'source',
@@ -37,15 +39,15 @@ class LearningResetView:
         with ui.column().classes('w-full gap-1').props('data-testid=learning-reset'):
             self.item_label = ui.label('学習状況のリセット').classes('pv-card-title')
             self.desc = ui.label(DESCRIPTION_EMPTY).classes('pv-subtitle').props('data-testid=learning-reset-desc')
-            self.button = ui.button('学習状況をリセット', icon='restart_alt', on_click=self.open).props(
-                'flat no-caps data-testid=learning-reset-open')
+            self.button = secondary_button('学習状況をリセット', icon='restart_alt', on_click=self.open,
+                                           outline=True, testid='learning-reset-open').classes('pv-warning-action')
             self.notice = ui.label().props('role=status data-testid=learning-reset-status')
         self.button.set_enabled(False)
         with managed_dialog(return_focus=self.button).props(
             'no-backdrop-dismiss transition-duration=150 data-testid=learning-reset-dialog '
             'aria-label=学習状況のリセット') as self.dialog, \
                 ui.card().classes('pv-dialog-card w-full').style('max-width:520px'):
-            self.title = ui.label().classes('pv-view-title')
+            self.title = ui.label().classes('pv-view-title pv-dialog-title')
             self.warning = ui.label(
                 '削除すると元に戻せません。件数を入力すると「学習状況をリセット」が押せます。').classes('pv-subtitle')
             self.readiness = ui.label('').props('role=status data-testid=learning-reset-readiness')
@@ -55,8 +57,7 @@ class LearningResetView:
                     'flat no-caps data-testid=learning-reset-export')
                 self.close_button = ui.button('閉じる', on_click=self.dialog.close).props(
                     'flat no-caps data-testid=learning-reset-close')
-                self.execute_button = ui.button('学習状況をリセット', on_click=self.execute, color='amber').props(
-                    'no-caps text-color=black data-testid=learning-reset-execute')
+                self.execute_button = danger_button('学習状況をリセット', self.execute, testid='learning-reset-execute')
         self.execute_button.set_enabled(False)
         self.confirm.on_value_change(lambda _: self.sync())
         self.dialog.on('hide', self.hide)
@@ -169,10 +170,13 @@ class LearningResetView:
         self.sync()
         failed = False
         changed = False
+        backup_failed = None
         try:
             await self.storage._wait(self.storage.submit_reset(expected_count=self.judged))
         except DiscoveryResetConflict:
             changed = True
+        except LearningResetBackupError as error:
+            backup_failed = error.phase
         except Exception:
             failed = True
         finally:
@@ -186,6 +190,12 @@ class LearningResetView:
                 parent.reset_superlike_count()
             self.notice.set_text('判定件数が変更されました。件数を確認して、もう一度お試しください。')
             parent.reload_storage()
+            parent._update_buttons()
+            await self.refresh()
+            return
+        if backup_failed:
+            reason = {'create': '作成', 'verify': '内容の検証', 'save': '保存'}.get(backup_failed, '作成')
+            self.notice.set_text(f'リセット前のバックアップの{reason}に失敗したため、判定履歴は消していません。学習データの保存先の空き容量・書き込み権限・バックアップ名の衝突を確認し、再試行してください。中断時に learning-reset-backup.pending.sqlite3 とその関連ファイルが残った場合は、安全な場所に退避してから再試行してください。')
             parent._update_buttons()
             await self.refresh()
             return

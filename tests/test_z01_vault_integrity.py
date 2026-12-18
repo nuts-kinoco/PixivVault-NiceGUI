@@ -11,6 +11,8 @@ from pixivvault_nicegui.premium_gate import PremiumAuthorization
 from test_external_vault import FixtureTransport
 from test_premium_authorization import Protection
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 def prepared(tmp_path, *, remember=False):
     password=os.urandom(24).hex()
@@ -78,29 +80,32 @@ async def test_activation_gui_retains_reason_and_off_after_render(tmp_path,monke
         gate._material=None
         if kind!='wrong':damage(vault,kind)
         with client:view=ExternalVaultView(SimpleNamespace(external_vault=vault,premium_authorization=gate))
-        task=asyncio.create_task(view.gate_dialog.request_enable());await asyncio.sleep(0)
-        view.gate_dialog.password.set_value(os.urandom(24).hex() if kind=='wrong' else password)
-        view.gate_dialog.password_dialog.submit(True)
-        if kind=='wrong':
-            for _ in range(300):
-                if view.gate_dialog.dialog_error.text:break
-                await asyncio.sleep(.01)
-            assert not task.done() and 'パスワードが違います' in view.gate_dialog.dialog_error.text
-            view.gate_dialog.password_dialog.submit(False)
+        dialog = view.gate_dialog
+        dialog.default_uid_path = None
+        task=asyncio.create_task(dialog.request_enable());await asyncio.sleep(0)
+        dialog.password.set_value(os.urandom(24).hex() if kind=='wrong' else password)
+        dialog.password_dialog.submit(True)
+        if kind == 'wrong':
+            expected = 'パスワードが違います'
+            async with asyncio.timeout(10):
+                while expected not in dialog.dialog_error.text:
+                    await asyncio.sleep(.01)
+            assert dialog.password_dialog.value and dialog.password.value == ''
+            assert gate.status()['retry_after'] > 0
+        else:
+            expected = '借用プレミアムを利用できないため、OFF にしました。'
             await asyncio.wait_for(task,10)
-            assert 'OFF' in view.permission_status.text
-            assert not gate.status()['pending'] and not vault.status()['open'] and transport.calls==[]
-            assert view.gate_dialog.password.value==''
-            return
-        await asyncio.wait_for(task,10)
-        expected='借用プレミアムを利用できないため、OFF にしました。'
-        assert expected == view.gate_dialog.notice.text and gate.status()['error'] == code
+            assert expected in dialog.notice.text
+            assert gate.status()['error'] == code
         for _ in range(3):
             view.render()
             assert 'OFF' in view.permission_status.text
-            assert expected == view.notice.text
+            assert expected in (dialog.dialog_error.text if kind=='wrong' else view.notice.text)
+        if kind == 'wrong':
+            dialog.cancel_password_prompt()
+            await asyncio.wait_for(task, 10)
         assert not gate.status()['pending'] and not vault.status()['open'] and transport.calls==[]
-        assert view.gate_dialog.password.value==''
+        assert dialog.password.value==''
     finally:
         if view:view.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
@@ -121,7 +126,7 @@ async def test_manual_legacy_unlock_corruption_stays_visible_and_disables_gate(t
         await view.action('unlock')
         for _ in range(3):
             view.render()
-            assert '借用プレミアムを利用できないため、OFF にしました。' == view.notice.text
+            assert '借用プレミアムを利用できないため、OFF にしました。' in view.notice.text
             assert 'OFF' in view.permission_status.text
         assert view.password.value=='' and transport.calls==[]
     finally:

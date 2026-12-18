@@ -10,12 +10,13 @@ from types import SimpleNamespace
 
 from nicegui import ui
 
-from .management_dialog import managed_dialog
+from .management_dialog import bind_menu_open_focus, managed_dialog
 
 from ..hidden_works import HideUnavailable, read_hidden, set_hidden
 from ..viewer_metadata import pixiv_url
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
+from .action_controls import control_tooltip
 
 HIDE_ERROR = '出さない設定を保存できませんでした。再読込してから再試行してください。'
 HIDE_UNAVAILABLE = '出さない設定の保存先が未指定のため、変更できません。'
@@ -56,12 +57,13 @@ class RankingCardMenus:
         """ツールバー右端の管理ボタン（元の PopupMenuButton＋バッジ）。ツールバーの `with` 内で呼ぶ。"""
         ui.space()
         self.manage_button = ui.button(icon='tune', color=None).props(
-            'flat round dense aria-label=出さない一覧の管理 data-testid=ranking-hide-manage')
+            'flat round dense aria-haspopup=menu data-testid=ranking-hide-manage')
+        tooltip = control_tooltip(self.manage_button, '出さない一覧の管理')
         with self.manage_button:
             self.manage_badge = ui.badge('0').props('floating data-testid=ranking-hide-badge')
             self.manage_badge.set_visibility(False)
-            ui.tooltip('出さない一覧の管理')
-            with ui.menu().props('data-testid=ranking-hide-manage-menu'):
+            with bind_menu_open_focus(ui.menu()).props('data-testid=ranking-hide-manage-menu') as menu:
+                menu.on('before-show', js_handler=f'() => getElement({tooltip.id})?.hide?.()')
                 self.manage_item = ui.menu_item(on_click=self.open_hidden_overlay).props(
                     'data-testid=ranking-hide-manage-open')
                 with self.manage_item:
@@ -81,7 +83,7 @@ class RankingCardMenus:
         with managed_dialog(return_focus=self.manage_button).props('data-testid=ranking-hidden-dialog') as self.hidden_dialog:
             with ui.card().classes('pv-hidden-card').style('min-width:min(520px,90vw)'):
                 with ui.row().classes('items-center w-full'):
-                    ui.label('出さない一覧').classes('pv-view-title')
+                    ui.label('出さない一覧').classes('pv-view-title pv-dialog-title')
                     ui.space()
                     ui.button(icon='close', on_click=self.hidden_dialog.close, color=None).props(
                         'flat round dense aria-label=閉じる data-testid=ranking-hidden-close')
@@ -273,7 +275,13 @@ class RankingCardMenus:
                 return False
             if not state.get('writable'):
                 raise HideUnavailable()
-            recommendations.boost(author_id, author_name, True, state['revision'])
+            try:
+                recommendations.boost(author_id, author_name, True, state['revision'])
+            except Exception as error:
+                from .network_stop_message import refusal_kind, refusal_message
+                if refusal_kind(error):
+                    return refusal_message(error)
+                raise
             return True
 
         try:
@@ -288,6 +296,9 @@ class RankingCardMenus:
             return False
         if not ok or not current():
             return False
+        if isinstance(ok, str):
+            self._say_action('もっと見るの登録は保存済みです。' + ok)
+            return True
         self._say_action(f'「{author_name or author_id}」をもっと見るに追加しました。')
         return True
 

@@ -6,6 +6,8 @@ import asyncio
 import sqlite3
 from logging import getLogger
 
+from .artwork_status import DETAIL_UNCONFIRMED
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..image_events import source_matches
 from ..services import ApplicationServices
 from ..state import GalleryState
@@ -190,6 +192,10 @@ class ViewerController:
             is_current=lambda: (self._viewer_active and self._viewer_state is state
                 and not state.closed and state.viewer_open
                 and state.selected_artwork == art and state.selected_page == page_no))
+        # Publish modal ownership before either the static source or the
+        # asynchronous animation placeholder can enter its loading state.
+        if not self.viewer.is_open:
+            self.viewer.root.props('data-viewer-pending=true aria-hidden=false')
         self.request_image(use_preload=use_preload)
 
     def _viewer_provider(self):
@@ -284,8 +290,12 @@ class ViewerController:
 
     def _show_stage2_failure(self, error, *, details_only=False):
         from ..premium_read import BorrowedReadUnavailable, unavailable_message
+        from .network_stop_message import refusal_kind, refusal_message
         choice = isinstance(error, BorrowedReadUnavailable)
-        message = (error.message() if choice else unavailable_message(getattr(error, 'code', None))
+        # A stop, a busy record or an unreadable one says so instead of a bare failure.
+        message = (error.message() if choice else
+                   refusal_message(error) if refusal_kind(error) else
+                   unavailable_message(getattr(error, 'code', None))
                    or '作品の情報を取得できませんでした。')
         if details_only:
             self.viewer.set_detail_loading(False)
@@ -613,7 +623,7 @@ class ViewerController:
                     self.viewer.set_status('原寸画像の再読込に失敗しました。直前の原寸画像を表示しています'
                                            if restored_original else
                                            '原寸画像を読み込めませんでした。通常画質で再表示できます'
-                                           if retained else '原寸画像を読み込めませんでした。画像を再読込してください',
+                                           if retained else '原寸画像を読み込めませんでした。取得停止の表示や通信状態を確認してください',
                                            error=True)
                 else:
                     if retained and self._decoded_quality == 'original':
@@ -692,17 +702,20 @@ class ViewerController:
                                        if saved is not None else '表示が変わりました。作品を確認してください')
                 if saved is not None and getattr(saved,'export_error',False):
                     self.viewer.download_button.set_text('個別DL')
-                    self.viewer.set_status('画像は保存済みですが、保存先への出力・履歴の記録に失敗しました。個別DLで再試行してください',error=True)
+                    self.viewer.set_status('画像は保存済みですが、保存先への出力・履歴の記録に失敗しました。取得停止の表示や保存先の状態を確認してください',error=True)
                     self.viewer.retry_button.set_visibility(False)
         except Exception as error:
             if current():
+                from ..job_failure import job_failure_text
                 from ..managed_downloads import ManagedPageSelectionChanged
                 changed = (isinstance(error, ManagedPageSelectionChanged)
                            or isinstance(error.__cause__, ManagedPageSelectionChanged))
                 self.viewer.download_button.set_text("個別DL")
                 self.viewer.set_status(
+                    DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                    job_failure_text('network_gate_busy') if getattr(error, 'reason_code', None) == 'network_gate_busy' else
                     "保存元が変更されたか隔離されています。ライブラリを再読込して、このページを開き直してください。"
-                    if changed else "保存に失敗しました。作品・保存先を確認して再試行してください",error=True)
+                    if changed else "保存できませんでした。画面に取得停止の表示がないか、作品と保存先の状態を確認してください。",error=True)
                 self.viewer.retry_button.set_visibility(False)  # Retry this save with 個別DL.
         finally:
             # Busy belongs to the in-flight save, not the old page. Re-enable a
@@ -778,7 +791,7 @@ class ViewerController:
         except Exception:
             if current():
                 self.viewer.set_detail_loading(False)
-                self.viewer.detail_status.set_text('詳細を取得できませんでした。詳細を開き直すと再試行します。')
+                self.viewer.detail_status.set_text('詳細を取得できませんでした。画面に取得停止の表示がないか、通信状態を確認してください。')
         finally:
             self._detail_pending.discard(request)
             if not completed and self._detail_cache.get(key) is asyncio.current_task():

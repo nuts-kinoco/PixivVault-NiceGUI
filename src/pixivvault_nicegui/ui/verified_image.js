@@ -71,8 +71,12 @@ export default {
                       :class="{'pv-image-loading-retained': displayVersion}" />
       <div v-if="state === 'failed'" role="status" class="pv-image-failed">画像を取得できませんでした</div>
       <Teleport v-if="floatingTarget && state === 'loading'" :to="floatingTarget">
-        <div class="pv-image-loading-float">
+        <div :id="viewerOverlay.id + '-loading'" ref="loadingDialog" class="pv-image-loading-float"
+             role="dialog" aria-modal="true" aria-label="画集ビューアの読み込み"
+             data-pv-focus-region data-pv-focus-after-update @pointerdown.self.prevent>
           <loading-status :elapsed="elapsed" />
+          <q-btn flat round dense icon="close" aria-label="閉じる" class="pv-image-loading-close pv-hit28"
+                 data-testid="viewer-loading-close" @click="cancelPendingViewer" />
         </div>
       </Teleport>
     </div>
@@ -109,6 +113,7 @@ export default {
   watch: {
     // Vue applies these props together for one source update. Verify that update once.
     verificationRequest() { this.verify(); },
+    state: { flush: 'post', handler() { this.focusPendingViewer(); } },
     preloadRequest: { flush: 'post', handler() { this.preload(); } },
   },
   mounted() {
@@ -129,6 +134,17 @@ export default {
     this.imageNodes.clear();
   },
   methods: {
+    focusPendingViewer() {
+      const overlay = this.viewerOverlay;
+      const dialog = this.$refs.loadingDialog;
+      if (!dialog?.getClientRects().length || overlay.dataset.viewerPending !== 'true' ||
+          !overlay.classList.contains('hidden')) return;
+      overlay.pvFocusOrigin ??= document.activeElement;
+      dialog.querySelector('button')?.focus({preventScroll:true});
+    },
+    cancelPendingViewer() {
+      this.viewerOverlay.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', cancelable:true}));
+    },
     startLoading() {
       this.state = 'loading';
       this.elapsed = 0;

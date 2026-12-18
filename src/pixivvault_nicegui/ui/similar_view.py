@@ -8,7 +8,8 @@ from nicegui import Client, ui
 from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
-from .action_controls import retry_button
+from .action_controls import retry_button, secondary_button
+from ..similar_saved import SimilaritySourceError
 
 class SimilarView:
     PHASE_LABELS = {'idle':'待機中', 'running':'実行中', 'paused':'一時停止中',
@@ -33,10 +34,11 @@ class SimilarView:
         'OSError': 'GPU関連ライブラリを利用できずCPUへ切替',
     }
 
-    def __init__(self,source,on_select,*,image_url=None,analyze=None,
+    def __init__(self,source,on_select,*,image_url=None,work_title=None,analyze=None,
                  analysis_status=None,start_analysis=None,pause_analysis=None,
                  resume_analysis=None,reset_analysis=None,rescan_analysis=None):
         self.source=source;self.on_select=on_select;self.image_url=image_url
+        self.work_title = work_title
         self.analyze=analyze
         self.analysis_status=analysis_status
         self._analysis_controls={'start':start_analysis,'pause':pause_analysis,
@@ -51,7 +53,12 @@ class SimilarView:
         self._bulk_started=False
         self.client=ui.context.client
         with managed_dialog() as self.dialog,ui.card().classes('w-full').style('width:900px;max-width:95vw'):
-            self.title=ui.label().classes('pv-library-heading')
+            with ui.row().classes('w-full items-center justify-between'):
+                self.title=ui.label().classes('pv-library-heading')
+                close_btn=ui.button(icon='close',color=None,on_click=self.invalidate).classes('pv-hit28').props('flat dense round data-testid=similar-close')
+                close_btn.props['aria-label']='閉じる'
+                with close_btn:
+                    ui.tooltip('閉じる')
             self.notice=ui.label().props('role=status data-testid=similar-status')
             self.results=ui.column().classes('w-full').props('data-testid=similar-results')
             with ui.row():
@@ -64,20 +71,17 @@ class SimilarView:
                           page:Number(button.dataset.analyzePage),
                           generation:Number(button.dataset.analyzeGeneration)});
                 }""")
-                close_btn=ui.button(icon='close',color=None,on_click=self.invalidate).classes('pv-hit28').props('flat dense round data-testid=similar-close')
-                close_btn.props['aria-label']='閉じる'
-                with close_btn:
-                    ui.tooltip('閉じる')
             ui.label('保存済み全ページの解析').classes('text-subtitle2')
             self.analysis_text=ui.label('未実行（解析ワーカー未接続）').props(
                 'role=status data-testid=similar-analysis-status')
-            with ui.row():
-                self.start_button=ui.button('全保存ページの解析').props('flat data-testid=similar-analysis-start')
-                self.pause_button=ui.button('一時停止').props('flat data-testid=similar-analysis-pause')
-                self.resume_button=ui.button('再開').props('flat data-testid=similar-analysis-resume')
-                # 元 gui.py の「諦めたぶんを対象へ戻す」「数え直す」。通信はしない。
-                self.reset_button=ui.button('諦めたぶんを対象へ戻す').props('flat data-testid=similar-analysis-reset')
-                self.rescan_button=ui.button('数え直す').props('flat data-testid=similar-analysis-rescan')
+            with ui.expansion('解析管理').classes('w-full').props('data-testid=similar-analysis-management'):
+                with ui.row():
+                    self.start_button=secondary_button('全保存ページの解析', outline=True, testid='similar-analysis-start')
+                    self.pause_button=secondary_button('一時停止', outline=True, testid='similar-analysis-pause')
+                    self.resume_button=secondary_button('再開', outline=True, testid='similar-analysis-resume')
+                    # 元 gui.py の「諦めたぶんを対象へ戻す」「数え直す」。通信はしない。
+                    self.reset_button=secondary_button('諦めたぶんを対象へ戻す', outline=True, testid='similar-analysis-reset')
+                    self.rescan_button=secondary_button('数え直す', outline=True, testid='similar-analysis-rescan')
             for action,button in (('start',self.start_button),('pause',self.pause_button),
                                   ('resume',self.resume_button),('reset',self.reset_button),
                                   ('rescan',self.rescan_button)):
@@ -285,7 +289,7 @@ class SimilarView:
         self.origin=(work_id,title,page);self._query_candidates=candidates;self._is_current=is_current
         self.generation+=1;generation=self.generation
         self.title.set_text(f'「{title or work_id}」に似た絵')
-        self.results.clear();self.notice.set_text('似た絵を探しています…');self.retry.set_visibility(False)
+        self.results.clear();self.notice.classes(remove='pv-alert-banner');self.notice.set_text('似た絵を探しています…');self.retry.set_visibility(False)
         self.analyze_button.set_visibility(False)
         self.dialog.open()
         await self.refresh_analysis_status()
@@ -314,9 +318,14 @@ class SimilarView:
                         if self.image_url is not None:
                             url=self.image_url(wid,pageno)
                             if url:loading_image(url).style('width:96px;height:96px;object-fit:contain')
-                        ui.button(f'{wid} · {pageno}ページ · {score:.2f}',on_click=lambda _,wid=wid,pageno=pageno,generation=generation:self.select(wid,pageno,generation)).props('flat data-testid=similar-result')
-        except Exception:
+                        title = self.work_title(wid) if self.work_title is not None else ''
+                        ui.button(f'{title or wid} p.{pageno}・類似度 {score:.2f}',
+                                  on_click=lambda _,wid=wid,pageno=pageno,generation=generation:self.select(wid,pageno,generation)
+                                  ).props('flat no-caps data-testid=similar-result')
+        except Exception as exc:
             if self._valid(generation):
+                if isinstance(exc, SimilaritySourceError):
+                    self.notice.classes(add='pv-alert-banner')
                 self.notice.set_text('保存済み解析データを確認できません。再試行してください。');self.retry.set_visibility(True)
     async def retry_search(self):
         if self.origin and self._valid():

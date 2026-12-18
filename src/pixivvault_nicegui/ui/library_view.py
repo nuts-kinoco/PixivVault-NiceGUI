@@ -10,7 +10,6 @@ from dataclasses import replace
 from logging import getLogger
 from uuid import uuid4
 from .view_lifetime import register_view_cleanup
-from .manual_toolbar import manual_toolbar
 
 from nicegui import ui
 
@@ -18,8 +17,10 @@ from .action_controls import notify_action, retry_button, secondary_button
 from .management_dialog import focus_region
 
 from ..bookmark_state import BookmarkState
+from ..bookmark_remote_adapter import positive_id
 from ..desktop_integration import ExternalViewerError
 from ..library_filters import LibraryFilters
+from ..library_media_registry import PinnedLibraryImages
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
 from ..library_state import LibraryState
 from ..services import ApplicationServices
@@ -27,8 +28,9 @@ from ..state import GalleryState
 from ..viewer_metadata import author_browse_available, pixiv_url
 from .bookmark_view import BookmarkView, add_library_card_titles
 from .card_grid import CardGrid, MoreCell
-from .card_size_control import size_buttons, update_size_buttons
+from .card_size_control import labeled_size_buttons, update_size_buttons
 from .grid_layout import MAX_COLUMNS
+from .display_time import format_local_date_or_time
 from .viewer_controller import ViewerController
 
 
@@ -68,6 +70,24 @@ def format_capacity(value: int | None) -> str:
 
 
 class LibraryView(ViewerController):
+    def update_viewer(self, *, use_preload: bool = False) -> None:
+        super().update_viewer(use_preload=use_preload)
+        if self.subview == 'downloaded' and self._viewer_state.viewer_open:
+            self.viewer.author_button.set_enabled(True)
+
+    async def _open_author(self, event=None):
+        if self.subview != 'downloaded':
+            await super()._open_author(event)
+            return
+        art = self._viewer_state.selected_artwork
+        if art is None or not self._viewer_active or not self._viewer_state.viewer_open:
+            return
+        if not positive_id(art.author_id):
+            self._viewer_say('作者IDが不明なため操作できません。')
+            return
+        saved_first = not author_browse_available(self.services, self._viewer_reader(), art.author_id)
+        await self._open_author_art(art, saved_first=saved_first)
+
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
                  on_size_change=None, on_premium_search=None, navigation_view=None,
                  opening_bookmarks=False, on_open_preferences=None) -> None:
@@ -76,6 +96,8 @@ class LibraryView(ViewerController):
             services._explicit_save_views.add(self)
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
+        if isinstance(self._image_provider, PinnedLibraryImages):
+            self._image_provider.reuse_list_thumbnails()
         self.active = True
         self.closed = False
         self.navigation_view = navigation_view
@@ -132,6 +154,8 @@ class LibraryView(ViewerController):
         self.refresh_error = False
         self._refresh_epoch = 0
         self._refreshing = False
+        self._managed_save_seen = 0
+        self._managed_save_failed = None
         self._capacity_busy = False
         self._legacy_capacity_busy = False
         self._legacy_lease = None
@@ -143,6 +167,7 @@ class LibraryView(ViewerController):
         self._legacy_auto_task = None
         self._search_capacity_delay = None
         self._managed_capacities = {}
+        self._managed_capacity_failed = set()
         self._bookmark_refreshing = False
         self._bookmark_projection_pending = False
         self._bookmark_open_epoch = 0
@@ -181,7 +206,7 @@ class LibraryView(ViewerController):
                     'flat dense no-caps data-testid=library-scope-local')
                 self.scope_pixiv = ui.button('pixiv本体も含む', color=None, on_click=lambda: self.set_search_scope('pixiv')).classes('pv-hit28').props(
                     'flat dense no-caps data-testid=library-scope-pixiv')
-                self.scope_pending = ui.label('準備中').classes('pv-subtitle').props('data-testid=library-scope-pending')
+                self.scope_pixiv.tooltip('pixiv本体も含む（未接続の場合は利用できません）')
                 if on_premium_search is not None:
                     ui.button('人気順で探す…',on_click=lambda:on_premium_search(str(self.search_input.value or ''))).classes('pv-hit28').props(
                         'flat dense data-testid=library-premium-search')
@@ -192,13 +217,14 @@ class LibraryView(ViewerController):
                         color=None, on_click=self.refresh_from_disk).classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-db-refresh")
                     self.db_refresh_button.tooltip('専用保存先と接続済みの旧ライブラリを再読込します。' if services.managed_downloads is not None else '接続済みの旧ライブラリを読み直します。')
+                ui.element('div').classes('pv-library-toolbar-div').props('aria-hidden=true data-testid=library-toolbar-divider')
                 self.sort_buttons = {}
                 for key in ("view_count", "last_backup", "capacity"):
                     self.sort_buttons[key] = ui.button(
                         "", color=None, on_click=lambda _, value=key: self.sort(value),
                     ).classes('pv-hit28 pv-library-sort').props(f"flat dense no-caps data-testid=library-sort-{key}")
                 with ui.row().classes("pv-library-sizes"):
-                    self.size_buttons = size_buttons(self.change_size, prefix="library")
+                    self.size_buttons = labeled_size_buttons(self.change_size, prefix="library")
                     for size_button in self.size_buttons.values():
                         size_button.classes('pv-hit28')
 
@@ -242,6 +268,8 @@ class LibraryView(ViewerController):
                     self.author_counter = ui.label().classes("pv-counter").props(
                         "data-testid=library-author-count")
                 self.empty = ui.label().classes("pv-empty").props("data-testid=library-empty")
+                self.empty_clear = ui.button("条件をクリア", color=None, on_click=self.clear_empty_conditions).classes("pv-hit28 self-center").props("flat dense no-caps data-testid=library-empty-clear")
+                self.empty_clear.set_visibility(False)
                 with ui.element("div").classes("pv-gallery-scroll").props(
                     "data-testid=library-authors-scroll"
                 ) as self.authors_scroll:
@@ -328,10 +356,6 @@ class LibraryView(ViewerController):
                     emit(generation);
                 }}""")
 
-            if navigation_view == 'downloaded':
-                controls = (self.search_input, self.scope_library, self.scope_pixiv, self.scope_pending, self.pixiv_submit, self.filter_toggle,
-                            *self.sort_buttons.values(), *self.size_buttons.values())
-                controls_toolbar, _, _ = manual_toolbar(self.root, 'library', controls, index=1)
             if navigation_view != 'bookmarks':
                 focus_region(self.authors_panel, self.detail_title)
                 focus_region(self.pages_panel)
@@ -358,7 +382,7 @@ class LibraryView(ViewerController):
                 self.bookmarks.set_active(opening_bookmarks)
                 self.bookmarks.render()
                 if services.bookmark_cache_persist_failed:
-                    self.bookmarks.persistence_status.set_text('キャッシュの保存先を確認できません。')
+                    self.bookmarks.persistence_status.set_text('ブックマーク一覧の保存を確認できません。')
                 self.bookmarks.root.set_visibility(opening_bookmarks)
 
             from .library_filter_panel import LibraryFilterPanel
@@ -374,10 +398,6 @@ class LibraryView(ViewerController):
             if self.bookmarks is not None:
                 self.bookmarks.root.move(self.filter_content)
                 self.filter_panel.register_toggle(self.bookmarks.filter_toggle)
-            if navigation_view is not None:
-                details = self.bookmarks.toolbar if navigation_view == 'bookmarks' else controls_toolbar
-                details.on('toggle', self.filter_panel.close_from_toolbar,
-                           js_handler='event => emit(event.target.open)')
 
         self._init_viewer(services, GalleryState(()), self.root,
                           test_id='bookmark-viewer' if navigation_view == 'bookmarks' else 'library-viewer',
@@ -387,6 +407,7 @@ class LibraryView(ViewerController):
             self.similarity=SimilarView(
                 services.similarity_source,self._open_similar,
                 image_url=self._similar_image_url,
+                work_title=self._similar_title,
                 analyze=(services.analyze_saved_for_similarity
                          if services.similarity_analysis_enabled else None),
                 analysis_status=services.similarity_analysis_status if services.similarity_analysis_enabled else None,
@@ -402,6 +423,8 @@ class LibraryView(ViewerController):
             self._sync_panels()
         else:
             self.reload()
+        self._managed_refresh_timer = (ui.timer(1.0, self._refresh_after_managed_save)
+                                       if services.managed_downloads is not None else None)
 
     @staticmethod
     def _unavailable(label: str, reason: str):
@@ -467,7 +490,7 @@ class LibraryView(ViewerController):
         self.zip_export_button.set_enabled(enabled)
         self.zip_export_status.set_visibility(
             bool(getattr(self.services, 'legacy_zip_export_available', False)))
-        self.error_row.set_visibility(downloaded and (self.load_error or self.refresh_error))
+        self.error_row.set_visibility(self.refresh_error or (downloaded and self.load_error))
         self.filter_panel.set_subview(self.subview)
         self.search_input.set_visibility(downloaded)
         from ..premium_read import borrowed_ready
@@ -479,7 +502,6 @@ class LibraryView(ViewerController):
         self.scope_pixiv.set_visibility(downloaded)
         self.scope_pixiv.set_enabled(ready)
         self._sync_pixiv_submit(ready)
-        self.scope_pending.set_visibility(downloaded and not ready)
         self.scope_library.props(f"aria-pressed={'true' if self.search_scope == 'library' else 'false'}")
         self.scope_pixiv.props(f"aria-pressed={'true' if self.search_scope == 'pixiv' else 'false'}")
         self.scope_library.classes(add='pv-library-subview-selected' if self.search_scope == 'library' else '',
@@ -575,7 +597,9 @@ class LibraryView(ViewerController):
         self.legacy_capacity_status.set_text('')
         self.legacy_auto_capacity_status.set_text('')
         if self._legacy_lease is not None:self._legacy_lease.cancel()
-        if clear_values:self._managed_capacities.clear()
+        if clear_values:
+            self._managed_capacities.clear()
+            self._managed_capacity_failed.clear()
 
     def _apply_legacy_capacities(self, state, values):
         capacities = dict(state.snapshot.author_capacities)
@@ -805,12 +829,19 @@ class LibraryView(ViewerController):
                 if not self.closed:self.capacity_status.set_text('')
                 return
             self._managed_capacities.update(values)
+            self._managed_capacity_failed.difference_update(targets)
+            self._managed_capacity_failed.update(failed)
             self.render_authors()
             self._sync_panels()
-            self.capacity_status.set_text(f'管理保存 {len(values)}作者を再計測。未計測 {len(targets)-len(values)}作者。')
+            message = f'管理保存 {len(values)}作者を再計測。未計測 {len(targets)-len(values)}作者。'
+            if failed:
+                message += ' 一部の保存ページを確認できません。使用中などの原因を解消して再計測してください。'
+            self.capacity_status.set_text(message)
         except Exception:
             if (not self.closed and self.active and self.subview=='downloaded' and self.state is state
                     and state.generation==generation and epoch==self._capacity_epoch):
+                self._managed_capacity_failed.update(set(targets) & self._managed_capacities.keys())
+                self.render_authors()
                 self.capacity_status.set_text('管理保存の容量を確認できません。以前の表示を保持します。')
             elif not self.closed:self.capacity_status.set_text('')
 
@@ -915,14 +946,19 @@ class LibraryView(ViewerController):
             if self._viewer_state.viewer_open and self.bookmarks is not None:
                 self.bookmarks.refresh()
 
-    def _refresh_bookmark_projection(self):
+    def _refresh_bookmark_projection(self, *, refresh_local=False):
+        if refresh_local:
+            self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
         if self._viewer_state.viewer_open:
             self._bookmark_projection_pending = True
             return
         # An unchanged library can skip the reload. Publish the bookmark list once either way.
+        if not refresh_local:
+            self._sync_managed_bookmarks()
         self.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
         if self.bookmarks is not None:
             self.bookmarks.refresh()
+        self._acknowledge_managed_save()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
         self._bookmark_open_epoch += 1
@@ -976,6 +1012,9 @@ class LibraryView(ViewerController):
         """Keep demo refresh immediate; real DB/network work is off the UI loop."""
         if self.closed or not self.active or self.subview != "bookmarks" or self._bookmark_refreshing:
             return
+        if (self.services.live_client is None and self.services.library_repository is None
+                and self.services.bookmark_remote_snapshot() is None):
+            return
         epoch = self.bookmark_state.begin_fetch(silent=automatic and self.bookmark_state.has_remote_cache)
         if epoch is None:
             return
@@ -1010,8 +1049,10 @@ class LibraryView(ViewerController):
                 remote, local = await self.services.refresh_bookmark_cache(automatic=True)
             else:
                 remote, local = await self.services.refresh_bookmark_cache()
-        except Exception:
-            accepted = self.bookmark_state.complete_fetch(epoch, (), ok=False)
+        except Exception as error:
+            from .network_stop_message import refusal_kind, refusal_message
+            notice = refusal_message(error) if refusal_kind(error) else None
+            accepted = self.bookmark_state.complete_fetch(epoch, (), ok=False, refusal_notice=notice)
         else:
             if remote is None:
                 accepted = self.bookmark_state.cancel_fetch(epoch)
@@ -1161,12 +1202,13 @@ class LibraryView(ViewerController):
                 self._sync_recovery_notice()
                 if self.search_scope == 'pixiv' and self.state.selected_author_id is None:
                     self.render_authors()
+                if refresh_bookmark_view:
+                    if self._sync_managed_bookmarks() and self.bookmarks is not None:
+                        self.bookmarks.refresh(reset_controls=not after_viewer)
+                    self._acknowledge_managed_save()
                 return
         self._reload_after_viewer = False
         self._history_only_after_viewer = False
-        if self.similarity is not None:self.similarity.invalidate()
-        self.filter_panel.invalidate()
-        self._invalidate_capacity(clear_values=True)
         previous_state = self.state
         saved_query = previous_state.query
         saved_sort = previous_state.sort_key
@@ -1174,14 +1216,6 @@ class LibraryView(ViewerController):
         saved_author = previous_state.selected_author_id
         saved_author_limit = previous_state.shown_author_count
         saved_page_limit = previous_state.shown_page_count
-        if self._viewer_state.viewer_open or self.viewer.is_open:
-            self.close_viewer(restore_focus=False, apply_deferred=False)
-        self.state.close()
-        self._viewer_state.close()
-        self._bookmark_open_epoch += 1
-        self._resolved_bookmark_artwork.clear()
-        self.state = LibraryState(LibrarySnapshot(()))
-        self._viewer_state = GalleryState(())
         try:
             base_snapshot = snapshot = self.services.library_snapshot()
             if self.search_scope == 'pixiv' and self._pixiv_works:
@@ -1189,8 +1223,6 @@ class LibraryView(ViewerController):
                 snapshot = LibrarySnapshot(snapshot.works + tuple(
                     work for work in self._pixiv_works if work.work_id not in existing),
                     author_capacities=snapshot.author_capacities, author_names=snapshot.author_names)
-            if self.bookmark_state is not None:
-                self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
             state = LibraryState(snapshot)
             state.set_filters(self.filters)
             if preserve:
@@ -1207,6 +1239,41 @@ class LibraryView(ViewerController):
                             else GalleryState(work.artwork for work in snapshot.works))
         except Exception:
             # 読取失敗を「保存済み0件」へ置き換えない。例外内容を画面へ出さない。
+            load_failed = True
+            state = LibraryState(LibrarySnapshot(()))
+            viewer_state = GalleryState(())
+        else:
+            load_failed = False
+            local = None
+            try:
+                local = self.services.acquire_library_images()
+                provider = local
+                if self.search_scope == 'pixiv' and self._pixiv_records:
+                    local_ids = {w.work_id for w in base_snapshot.works} | self._excluded_search_ids()
+                    remote_ids = {r.work_id for r in self._pixiv_records} - local_ids
+                    remote = self.services.acquire_recommendation_images(self._pixiv_records)
+                    provider = _SearchImages(local, remote, remote_ids)
+            except Exception:
+                if local is not None:
+                    local.close()
+                self.load_error = self.load_error or self._rendered_source is None
+                self.refresh_error = not self.load_error
+                self._sync_panels()
+                return
+
+        if self.similarity is not None:self.similarity.invalidate()
+        self.filter_panel.invalidate()
+        self._invalidate_capacity(clear_values=True)
+        if self._viewer_state.viewer_open or self.viewer.is_open:
+            self.close_viewer(restore_focus=False, apply_deferred=False)
+        previous_state.close()
+        self._viewer_state.close()
+        self._bookmark_open_epoch += 1
+        self._resolved_bookmark_artwork.clear()
+        self.state = state
+        self._viewer_state = viewer_state
+        self._viewer_state_key = None
+        if load_failed:
             self._clear_pages()
             if self.author_grid.publish([]):
                 self._author_session = object()
@@ -1214,23 +1281,15 @@ class LibraryView(ViewerController):
             self.load_error = True
             self._sync_panels()
             return
+        if self.bookmark_state is not None:
+            self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
         self._sync_recovery_notice()
-        self.state = state
-        self._viewer_state = viewer_state
-        self._viewer_state_key = None
         previous = self._image_provider
-        local = self.services.acquire_library_images()
-        if self.search_scope == 'pixiv' and self._pixiv_records:
-            local_ids = {w.work_id for w in self.services.library_snapshot().works} | self._excluded_search_ids()
-            remote_ids = {r.work_id for r in self._pixiv_records} - local_ids
-            try:
-                remote = self.services.acquire_recommendation_images(self._pixiv_records)
-            except Exception:
-                local.close()
-                raise
-            self._image_provider = _SearchImages(local, remote, remote_ids)
-        else:
-            self._image_provider = local
+        if isinstance(local, PinnedLibraryImages):
+            local.reuse_list_thumbnails(previous.local if isinstance(previous, _SearchImages) else previous)
+        if isinstance(provider, _SearchImages) and isinstance(provider.remote, PinnedLibraryImages):
+            provider.remote.reuse_list_thumbnails(previous.remote if isinstance(previous, _SearchImages) else None)
+        self._image_provider = provider
         self._rendered_source = self._reload_source(base_snapshot, local.token)
         # A history refresh can update counts while leaving every page action
         # unchanged. Let CardGrid compare the new cards before retiring clicks.
@@ -1238,8 +1297,10 @@ class LibraryView(ViewerController):
                 or previous.token != local.token):
             self._clear_pages()
         previous.close()
-        if self.bookmarks is not None and refresh_bookmark_view:
-            self.bookmarks.refresh(reset_controls=not after_viewer)
+        if refresh_bookmark_view:
+            self._sync_managed_bookmarks()
+            if self.bookmarks is not None:
+                self.bookmarks.refresh(reset_controls=not after_viewer)
         # The dedicated bookmark tab constructs its viewer state on open.
         if self.navigation_view != 'bookmarks':
             self._build_viewer_state()
@@ -1253,8 +1314,37 @@ class LibraryView(ViewerController):
         self._schedule_legacy_capacity_restore()
         if preserve:
             self._restore_scroll(self.pages_scroll if state.selected_author is not None else self.authors_scroll)
+        if refresh_bookmark_view:
+            self._acknowledge_managed_save()
+
+    def _sync_managed_bookmarks(self):
+        if self.bookmark_state is None or self._managed_save_seen == self.services.managed_library_revision:
+            return False
+        self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
+        return True
+
+    def _acknowledge_managed_save(self):
+        if not (self.load_error or self.refresh_error):
+            self._managed_save_seen = self.services.managed_library_revision
+            if self._managed_save_failed is not None and self._managed_save_failed <= self._managed_save_seen:
+                self._managed_save_failed = None
+
+    async def _refresh_after_managed_save(self):
+        if self.closed or not self.active or self._refreshing:
+            return
+        revision = self.services.settled_managed_save_revision()
+        if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
+            deferred = self._bookmark_projection_pending or (
+                self._reload_after_viewer and not self._history_only_after_viewer)
+            if (self._viewer_state.viewer_open and deferred
+                    and self.services.managed_library_revision >= revision):
+                return
+            await self._refresh_from_disk(managed_revision=revision)
 
     async def refresh_from_disk(self) -> None:
+        await self._refresh_from_disk()
+
+    async def _refresh_from_disk(self, *, managed_revision=None) -> None:
         if (self.closed or not self.active or self._refreshing or
                 not self.services.library_refresh_available):
             return
@@ -1265,9 +1355,13 @@ class LibraryView(ViewerController):
         if self.db_refresh_button is not None:
             self.db_refresh_button.disable()
         try:
-            await self.services.refresh_library_snapshot()
+            if managed_revision is None:
+                await self.services.refresh_library_snapshot()
+            else:
+                await self.services.refresh_library_snapshot(pending_only=True)
         except Exception:
             if not self.closed and self.active and self.state is state and epoch == self._refresh_epoch:
+                self._managed_save_failed = managed_revision
                 self.refresh_error = True
                 self._sync_panels()
         else:
@@ -1275,10 +1369,15 @@ class LibraryView(ViewerController):
                     epoch == self._refresh_epoch):
                 # Keep searches/selections made while disk I/O was in progress.
                 # A full reload or tab leave still invalidates state/epoch ownership.
+                published = self.services.managed_library_revision
+                if managed_revision is not None and published < managed_revision:
+                    return
                 if self.bookmark_state is not None:
-                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                    self.bookmarks.refresh()
-                self.reload(preserve=True, after_viewer=True)
+                    self._refresh_bookmark_projection(refresh_local=True)
+                else:
+                    self.reload(preserve=True, after_viewer=True)
+                if not self._viewer_state.viewer_open and (self.load_error or self.refresh_error):
+                    self._managed_save_failed = published
         finally:
             if epoch == self._refresh_epoch:
                 self._refreshing = False
@@ -1319,11 +1418,20 @@ class LibraryView(ViewerController):
         works = getattr(author, 'works', (author.representative,))
         return next((item for item in works if item.work_id == card_rep), author.representative)
 
+    def _saved_thumbnail(self, work_id: str) -> bool:
+
+        pin = self._image_provider
+        if isinstance(pin, _SearchImages):
+            if work_id in pin.remote_ids:
+                return False
+            pin = pin.local
+        return isinstance(pin, PinnedLibraryImages) and pin.is_saved_still_thumbnail(work_id)
+
     def _make_author_card(self, author: AuthorSummary) -> dict:
         author_id = author.author_id
         target, source = self._author_card_target(author)
         menu = [
-            dict(key='author', label='作者ページを開く',
+            dict(key='author', label='作者ページを開く', icon='person',
                  enabled=(author_browse_available(self.services, self._viewer_reader(), author_id)
                           or self._can_open_author_shelf(author)),
                  testid='library-author-open-remote'),
@@ -1332,15 +1440,18 @@ class LibraryView(ViewerController):
                  testid='library-author-open-saved'),
         ]
         if self.similarity is not None:
-            menu.insert(1, dict(key='similar', label='似た絵を探す', enabled=True,
+            menu.insert(1, dict(key='similar', label='似た絵を探す', icon='image_search', enabled=True,
                                 testid='library-author-similar-open'))
         return dict(work_id=author_id, representative_id=target.work_id, title=author.name,
                     src=source, open_without_image=True,
+                    saved_thumb=bool(source) and self._saved_thumbnail(target.work_id),
                     profile=pixiv_url(author_id, author=True),
                     work_count=author.work_count, view_count=author.view_count,
                     capacity=format_capacity(author.capacity_bytes),
-                    managed=('管理保存 ' + format_capacity(self._managed_capacities[author_id])
-                             if author_id in self._managed_capacities else None),
+                    managed=(('管理保存 ' + format_capacity(self._managed_capacities[author_id]) +
+                              ('（前回値）' if author_id in self._managed_capacity_failed else ''))
+                             if author_id in self._managed_capacities else
+                             ('管理保存 容量未計測' if author_id in self._managed_capacity_failed else None)),
                     menu_id='library-author-similar-context', menu=menu)
 
     def _card_urls(self):
@@ -1374,7 +1485,6 @@ class LibraryView(ViewerController):
                     await self.open_author_saved(author, session, None)
 
     def _prefetch_bookmark_thumbnails(self, work_ids):
-        from ..library_media_registry import PinnedLibraryImages
 
         pin = self._image_provider
         if isinstance(pin, _SearchImages):
@@ -1465,9 +1575,13 @@ class LibraryView(ViewerController):
                                     action_fields=('representative_id', 'src', 'profile', 'menu', 'open_without_image'),
                                     context=(self.state.query, self.state.filters, self.search_scope)):
             self._author_session = object()
-        self.author_counter.set_text(
-            f"{self.state.shown_author_count} / {self.state.matched_author_count} 作者表示"
-            f"（全{self.state.total_author_count}作者）")
+        total = self.state.total_author_count
+        matched = self.state.matched_author_count
+        filtered = bool(self.state.query) or self.filters != LibraryFilters()
+        count = f"該当{matched} / 全{total}作者" if filtered else f"全{total}作者"
+        if self.state.has_more_authors:
+            count += f"（{self.state.shown_author_count}作者表示）"
+        self.author_counter.set_text(count)
         if self.search_scope == 'pixiv' and self.pixiv_loading:
             self.empty.set_text('pixiv本体を検索中…')
         elif self.search_scope == 'pixiv' and self.pixiv_error:
@@ -1478,7 +1592,15 @@ class LibraryView(ViewerController):
                                 if not self.state.total_author_count
                                 else "条件に合う作者がいません")
         self.empty.set_visibility(not visible)
+        self.empty_clear.set_visibility(bool(not visible and self.state.total_author_count and not self.pixiv_loading and not self.pixiv_error))
         self.author_more_button.set_visibility(self.state.has_more_authors)
+
+    def clear_empty_conditions(self) -> None:
+        if not self._filters_editable():
+            return
+        self.filter_panel.clear()
+        self.search_input.set_value("")
+        self.search("")
 
     def more_authors(self) -> None:
         if (self.subview == "downloaded" and self.active and not self.closed
@@ -1498,7 +1620,9 @@ class LibraryView(ViewerController):
         cover = getattr(self._image_provider, 'supports_novel_cover', None)
         variant = ('cover' if work.work_type == 'novel' and callable(cover)
                    and cover(work.work_id) else 'thumb')
-        saved = work.last_backup[:10] if work.last_backup else '保存日 不明'
+        saved = format_local_date_or_time(work.last_backup)[:10] if work.last_backup else '保存日 不明'
+        if saved == '不明':
+            saved = '保存日 不明'
         count = work.artwork.bookmark_count
         source = self._image_provider.url(work.work_id, page.page_no, variant)
         can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
@@ -1518,6 +1642,7 @@ class LibraryView(ViewerController):
         return dict(work_id=f'{work.work_id}/{page.page_no}', artwork_id=work.work_id,
                     page_no=page.page_no, title=work.artwork.title,
                     src=source,
+                    saved_thumb=bool(source) and variant == 'thumb' and self._saved_thumbnail(work.work_id),
                     disabled=not source or not self._image_provider.can_open(work.work_id),
                     info=f'p.{page.page_no + 1} ／ {saved}',
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
@@ -1640,7 +1765,7 @@ class LibraryView(ViewerController):
             getLogger(__name__).warning('External viewing history write failed (%s)', type(error).__name__)
 
     def _similar_work(self,work_id,page):
-        work=next((w for w in self.state.snapshot.works if w.work_id==work_id),None)
+        work=self.state.snapshot.work_for_id(work_id)
         if (work is None or type(page) is not int or not 1<=page<=work.page_count
                 or not self._image_provider.can_open(work_id)):
             return None
@@ -1648,6 +1773,10 @@ class LibraryView(ViewerController):
 
     def _similar_image_url(self,work_id,page):
         return self._image_provider.url(work_id,page-1,'thumb') if self._similar_work(work_id,page) else None
+
+    def _similar_title(self, work_id):
+        work = self.state.snapshot.work_for_id(work_id)
+        return work.artwork.title if work is not None else ''
 
     async def search_similar_author(self,author_id,session,menu=None):
         state=self.state;provider=self._image_provider;epoch=self._bookmark_open_epoch
@@ -1824,7 +1953,6 @@ class LibraryView(ViewerController):
             ready = False
         if self.scope_pixiv.enabled != ready:
             self.scope_pixiv.set_enabled(ready)
-        self.scope_pending.set_visibility(self.subview == 'downloaded' and not ready)
         # A shell poll may change availability while the user is panning.
         # Retire the remote pin at once, keep a local image on screen, and
         # apply the scope change when the viewer closes.
@@ -2145,12 +2273,14 @@ class LibraryView(ViewerController):
         if not self.closed and self.active:
             with self.client:
                 if self.bookmark_state is not None:
-                    self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
-                self.reload(preserve=True, after_viewer=True)
+                    self._refresh_bookmark_projection(refresh_local=True)
+                else:
+                    self.reload(preserve=True, after_viewer=True)
 
     def set_active(self, active: bool) -> None:
         changed = self.active != bool(active)
         if changed:
+            self._managed_save_failed = None
             if not active:
                 self._clear_external_viewer_notice()
             self._pixiv_epoch += 1
@@ -2167,7 +2297,8 @@ class LibraryView(ViewerController):
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         self._sync_card_grids_active()
         if active:
-            if changed and self.services.library_snapshot() is not self.state.snapshot:
+            if changed and (self.services.library_snapshot() is not self.state.snapshot
+                            or self.services.managed_library_revision != self._managed_save_seen):
                 self.reload(preserve=True, after_viewer=True)
             self.refresh_search_scope()
             if self._reload_after_viewer:
@@ -2204,6 +2335,8 @@ class LibraryView(ViewerController):
             return
         self._invalidate_capacity()
         self.closed = True
+        if self._managed_refresh_timer is not None:
+            self._managed_refresh_timer.cancel()
         self._pixiv_epoch += 1
         self.filter_panel.retire()
         if self.similarity is not None:self.similarity.close()

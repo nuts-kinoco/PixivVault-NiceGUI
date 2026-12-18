@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from nicegui import Client, ui
 
@@ -8,23 +9,40 @@ from pixivvault_nicegui.ui.request_status_view import RequestStatusView
 from pixivvault_nicegui.ui.shared_log_view import SharedLogView
 
 
-def test_important_notification_uses_explicit_keyboard_dismissal(monkeypatch):
-    sent = []
-    monkeypatch.setattr(ui, 'notify', lambda message, **options: sent.append((message, options)))
-    monkeypatch.setattr(ui, 'notification', lambda *, options, **_: sent.append((options['message'], options)))
+def test_important_notification_uses_explicit_keyboard_dismissal():
+    client = Client(ui.page('/_notification_contract'))
+    try:
+        with client:
+            failure = action_controls.notify_action('保存できませんでした。', type='negative')
+            warning = action_controls.notify_action('結果を確認してください。', type='warning', important=True)
+            for notice in failure, warning:
+                options = notice.props['options']
+                assert [action['label'] for action in options['actions']] == ['閉じる']
+                assert notice.timeout == 0
+            assert options['timeout'] == 0
+    finally:
+        client.delete()
 
-    action_controls.notify_action('保存できませんでした。', type='negative')
-    action_controls.notify_action('結果を確認してください。', type='warning', important=True)
-    action_controls.notify_action('保存しました。', type='positive')
 
-    assert [message for message, _ in sent] == [
-        '保存できませんでした。', '結果を確認してください。', '保存しました。',
-    ]
-    for _, options in sent[:2]:
-        assert [action['label'] for action in options['actions']] == ['閉じる']
-        assert options['timeout'] == 0
-    assert 'timeout' not in sent[2][1]
-    assert not sent[2][1].get('actions')
+def test_replaceable_timed_notifications_replace_only_other_replaceable_notifications(monkeypatch):
+    dismissed = []
+    client = Client(ui.page('/_timed_notification_contract'))
+    try:
+        with client:
+            first = action_controls.notify_action('状態を確認しました。', type='info', replaceable=True)
+            action_controls.notify_action('結果を確認してください。', type='warning')
+            monkeypatch.setattr(first, 'dismiss', lambda: dismissed.append('info'))
+            completed = action_controls.notify_action('保存しました。', type='positive', replaceable=True)
+            assert completed.timeout == 5
+            assert completed.props['options']['timeout'] == 5000
+            assert not completed.props['options'].get('actions')
+            assert dismissed == ['info']
+            dismiss = Mock()
+            monkeypatch.setattr(completed, 'dismiss', dismiss)
+            action_controls.notify_action('次の保存が完了しました。', type='positive', replaceable=True)
+            dismiss.assert_called_once_with()
+    finally:
+        client.delete()
 
 
 def test_compact_actions_opt_into_shared_hit_area():

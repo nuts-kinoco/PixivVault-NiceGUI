@@ -200,6 +200,7 @@ def fetch_all_bookmarks(
     if type(max_items_per_route) is not int or max_items_per_route < 1:
         raise ValueError("max_items_per_route must be positive")
     from .request_policy import request_checkpoint
+    from .acquisition_stop import stop_code
     from .job_service import JobCancelled, JobRequestPaused
     from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
     from .pixiv_read_client import AuthenticationMissing, ReadDeadlineExceeded, CookieSourceRejected, ClientClosed
@@ -224,6 +225,8 @@ def fetch_all_bookmarks(
                     CookieSourceRejected, ClientClosed, JobCancelled, JobRequestPaused, ReadDeadlineExceeded):
                 raise
             except Exception as exc:
+                if stop_code(exc) == 'process_rate_stopped':
+                    raise
                 request_checkpoint()
                 # Error classes, never exception strings: messages can contain
                 # account identifiers, response bodies, or cookies.

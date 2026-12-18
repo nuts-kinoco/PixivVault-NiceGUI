@@ -253,6 +253,10 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
         change('front');
     }""")
     expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_be_visible()
+    assert page.locator('.pv-image-loading-float').evaluate("""el => {
+        const rect = el.getBoundingClientRect();
+        return rect.left === 0 && rect.top === 0 && rect.right === innerWidth && rect.bottom === innerHeight;
+    }""")
     expect(page.get_by_test_id('viewer-image-placeholder')).to_have_count(0)
     capture(page, 'viewer-initial-loading')
     page.clock.fast_forward(8250)
@@ -295,6 +299,30 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
     expect(elapsed).to_be_hidden()
 
 
+@pytest.mark.parametrize('viewer_id', ['recommend-viewer', 'gallery-viewer',
+                                       'view-history-viewer', 'library-viewer'])
+def test_initial_viewer_loading_has_one_status_and_blocks_background(image_page, viewer_id):
+    page, pending, expect = image_page
+    page.evaluate("""viewerId => {
+        window.props = Vue.reactive({src:'/media/slow', request_id:1, auto_reveal:true});
+        const app = Vue.createApp({render:() => Vue.h('div', [
+            Vue.h('button', {id:'behind', style:'position:fixed;inset:0'}, 'behind'),
+            Vue.h('div', {class:'pv-viewer-overlay hidden', 'data-testid':viewerId,
+                'data-viewer-pending':'true', style:'position:fixed;inset:0'}, [
+                Vue.h('header', [Vue.h('button', {'data-testid':'viewer-close'}, 'close')]),
+                Vue.h(VerifiedImage, props)
+            ])
+        ])});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", viewer_id)
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_have_count(1)
+    expect(page.get_by_test_id('viewer-close')).to_be_hidden()
+    expect(page.get_by_test_id('viewer-loading-close')).to_be_visible()
+    assert page.evaluate("document.elementFromPoint(10, innerHeight - 10).id !== 'behind'")
+    resolve(page, pending, 'slow')
+
+
 def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     page, pending, expect = image_page
     mount_cards(page, ['/media/slow', '/media/ready', '/media/fail', *[None]*98, '/media/far'])
@@ -312,10 +340,10 @@ def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     capture(page, 'list-progress')
     resolve(page, pending, 'fail', 503)
     expect(progress).to_have_attribute('aria-valuenow', '2')
-    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    expect(page.get_by_text('1 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。')).to_be_visible()
     resolve(page, pending, 'slow')
     expect(progress).to_be_hidden()
-    expect(page.get_by_text('1 件失敗。画面を開き直して再試行できます。')).to_be_visible()
+    expect(page.get_by_text('1 件失敗。画面に取得停止の表示がないか、通信状態を確認してください。')).to_be_visible()
     assert scroll.evaluate('node => node.scrollTop') == 30
     capture(page, 'list-failure')
     assert 'far' not in pending

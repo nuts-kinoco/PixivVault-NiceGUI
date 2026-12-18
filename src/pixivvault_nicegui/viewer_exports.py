@@ -164,14 +164,14 @@ def recent(ex):
     """Original author grouping / latest timestamp / 60 authors; partial != complete."""
     import base64
     from io import BytesIO
-    from PIL import Image
+    from .image_budget import open_bounded_image
     root=_owned(ex);authors={};errors=[]
     for path in native_io_path(ex.root).glob('*.viewer-export.json'):
         try:
             value=read(ex,path.name);meta,data,_,_=source(ex.s.managed_downloads,value['identity'])
             aid=meta['author_id'];old=authors.get(aid)
             if old is not None and old['saved_at']>=value['saved_at']:continue
-            with Image.open(BytesIO(data)) as image:
+            with open_bounded_image(data) as image:
                 image.thumbnail((192,192));out=BytesIO();image.convert('RGBA').save(out,format='PNG')
             authors[aid]=dict(meta,manifest=path.name,saved_at=value['saved_at'],
                 thumbnail='data:image/png;base64,'+base64.b64encode(out.getvalue()).decode('ascii'),

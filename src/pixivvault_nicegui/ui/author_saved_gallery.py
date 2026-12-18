@@ -4,6 +4,7 @@ import sqlite3
 from logging import getLogger
 
 from ..author_shelf import ShelfReadingPosition, shelf_neighbors
+from ..library_media_registry import PinnedLibraryImages
 from ..preferences import PreferencesError
 from ..state import GalleryState
 from .card_context_menu import MenuEntry
@@ -37,6 +38,8 @@ class SavedAuthorGallery(GalleryView):
                             js_handler='event => emit(event.detail)')
 
     def show_author(self, author_id, pin, works):
+        if isinstance(pin, PinnedLibraryImages):
+            pin.reuse_list_thumbnails(self.local_pin)
         self.clear()
         self.author_id = author_id
         self.local_pin = self.services.images = pin

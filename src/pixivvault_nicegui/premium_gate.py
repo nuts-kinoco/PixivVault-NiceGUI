@@ -13,16 +13,28 @@ from .external_vault import VaultError, VAULT_INTEGRITY_ERRORS
 from .external_vault_autounlock import _dpapi
 from .managed_downloads import _safe_path,_read_bounded,_write,_fsync_dir
 from .fs_paths import native_io_path
-from .premium_gate_verifier import SALT,VERIFIER,ITERATIONS
+from .local_constants import LocalConstants
+from .premium_gate_verifier import load_verifier
 
 class PremiumGateError(VaultError):pass
 
+ATTEMPT_STATE_UNAVAILABLE = 'premium-attempt-state-unavailable'
+
+
+class PremiumDisableUnconfirmed(PremiumGateError):
+    def __init__(self, *, settings_saved):
+        super().__init__('premium-disconnect-unconfirmed')
+        self.settings_saved = settings_saved
+
+
 class PremiumAuthorization:
-    def __init__(self,vault,*,protect=None,clock=time.time,verifier=None):
+    def __init__(self,vault,*,protect=None,clock=time.time,verifier=None,local_constants=None):
         self.vault=vault;self.root=vault.root;self.protect=protect or _dpapi;self.clock=clock
-        self._verifier=verifier or (SALT,VERIFIER,ITERATIONS)
+        self._verifier=(verifier if verifier is not None else
+                        load_verifier(local_constants if local_constants is not None else LocalConstants()))
         self._binding=hashlib.sha256(b'PV-premium-gate-v1\0'+str(self.root).casefold().encode()).digest()
-        self._verifier_id=hashlib.sha256(self._verifier[0]+self._verifier[1]).hexdigest()
+        self._verifier_id=(hashlib.sha256(self._verifier[0]+self._verifier[1]).hexdigest()
+                           if self._verifier is not None else None)
         self._lock=threading.RLock();self._enabled=False;self._remembered=False
         self._pending=False;self._material=None;self._closed=False;self._error=None
         self._prompting=False;self._epoch=0
@@ -57,6 +69,8 @@ class PremiumAuthorization:
             except FileNotFoundError:
                 # A missing activation record is not authorization to modify files.
                 return
+            if self._verifier is None or getattr(self.vault, 'configuration_error', None):
+                return
             if state == b'off\n':
                 # 明示的な OFF 記録がある場合だけ、旧版が残した保存済みの鍵を取り除く。
                 # 記録が無い場合は従来どおりファイルに触れない。
@@ -81,23 +95,31 @@ class PremiumAuthorization:
         except Exception:
             self._enabled=self._remembered=False;self._error='premium-restore-unconfirmed'
     def _attempts(self):
-        p=self._path('attempts.json')
-        if not native_io_path(p).exists():return dict(failures=0,next_at=0)
         try:
+            p=self._path('attempts.json')
+            if not native_io_path(p).exists():return dict(failures=0,next_at=0)
             state=json.loads(_read_bounded(p,2048))
             if (set(state)!={'failures','next_at'} or type(state['failures']) is not int or not 0<=state['failures']<=1000
                     or type(state['next_at']) not in (float,int) or not 0<=state['next_at']<1e12):raise ValueError()
             return state
-        except Exception:raise PremiumGateError('premium-attempt-state-unavailable') from None
+        except Exception:raise PremiumGateError(ATTEMPT_STATE_UNAVAILABLE) from None
     def status(self):
         with self._lock:
-            try:wait=max(0,self._attempts()['next_at']-self.clock())
-            except PremiumGateError:wait=900
+            configuration_error=self._configuration_error()
+            attempt_error=None
+            wait=0
+            if configuration_error is None:
+                try:wait=max(0,self._attempts()['next_at']-self.clock())
+                except PremiumGateError as error:attempt_error=error.code
             return dict(enabled=self._enabled and not self._closed,remembered=self._remembered,
-                pending=self._pending,retry_after=wait,error=self._error)
+                pending=self._pending,retry_after=wait,error=attempt_error or self._error or configuration_error)
+    def _configuration_error(self):
+        if self._verifier is None:return 'premium-verifier-unconfigured'
+        return getattr(self.vault, 'configuration_error', None)
     def require_enabled(self):
         with self._lock:
-            if self._closed or not self._enabled:raise PremiumGateError('premium-disabled')
+            if self._closed:raise PremiumGateError('premium-disabled')
+            if not self._enabled:raise PremiumGateError(self._configuration_error() or 'premium-disabled')
     def begin_prompt(self):
         with self._lock:
             if self._closed or self._enabled or self._prompting:return None
@@ -110,6 +132,8 @@ class PremiumAuthorization:
             if self._closed:raise PremiumGateError('premium-disabled')
             if expected_epoch is not None and expected_epoch!=self._epoch:raise PremiumGateError('stale-session')
             self._pending=False
+            configuration_error=self._configuration_error()
+            if configuration_error:raise PremiumGateError(configuration_error)
             state=self._attempts();now=self.clock()
             if state['next_at']>now:raise PremiumGateError('premium-password-wait')
             salt,expected,rounds=self._verifier
@@ -261,15 +285,27 @@ class PremiumAuthorization:
             self._epoch+=1
             self._enabled=False;self._pending=False
             self._remembered=False
+            off_written = settings_saved = False
             try:
                 # OFF fence is authoritative even if DPAPI subsequently fails.
                 self._atomic('activation-state',b'off\n')
                 self._write_protected('activation.dpapi',dict(purpose='pv-premium-permission-v1',verifier=self._verifier_id,enabled=False))
+                off_written = True
             finally:
-                try:self._remove_material()
+                try:
+                    self._remove_material()
+                    settings_saved = off_written
                 finally:
                     self._material=None
-                    if self.vault.status()['initialized']:self.vault.lock_explicitly()
-                    else:self.vault.lock()
+                    try:
+                        initialized = self.vault.status()['initialized']
+                        if initialized:
+                            self.vault.lock_explicitly()
+                        else:
+                            self.vault.lock()
+                    except Exception as error:
+                        if isinstance(error, VaultError) and error.code == 'autounlock-revoke-failed':
+                            raise
+                        raise PremiumDisableUnconfirmed(settings_saved=settings_saved) from error
     def close(self):
         with self._lock:self._closed=True;self._enabled=False;self._pending=False;self._material=None;self._epoch+=1

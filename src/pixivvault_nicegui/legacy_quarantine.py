@@ -15,10 +15,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
-from threading import RLock, local
+from threading import Condition, RLock, local
 from uuid import uuid4
 from zipfile import ZipFile
-from PIL import Image
+from .image_budget import open_bounded_image
 from .fs_paths import logical_path, native_io_path
 from .local_media_adapter import (
     LegacyRecoveryRequired, MediaMissing, MediaUnavailable, ReadonlyLocalMediaCatalog,
@@ -33,7 +33,7 @@ from .managed_quarantine import (QuarantineIssueEntry, QuarantineListing, Quaran
                                  sort_quarantine_issues, sort_quarantine_works)
 from .library_models import LibrarySnapshot
 from .media import ImageBlob
-from .managed_root_writer import fenced_writer, writer_fence
+from .managed_root_writer import fenced_writer, holds_writer_fence, writer_fence
 
 LIMIT=8*1024*1024
 STORE_LIMIT=2*1024*1024*1024
@@ -73,6 +73,70 @@ def digest_file(path):
     return value.hexdigest()
 
 
+class _StillReaders:
+    """One overlapping set of reads inside both existing OS writer fences.
+
+    Only a top-level thumbnail can start a group. The owner thread alone
+    acquires/releases both fences. Each guest still checks the live source,
+    exclusions, recovery and file identity; no page or state is shared. Close
+    admission before draining so a busy grid cannot keep writers out forever.
+    """
+
+    def __init__(self):
+        self._pid = os.getpid()
+        self._gate = Condition()
+        self._phase = 'idle'
+        self._guests = 0
+
+    @contextmanager
+    def read(self, store, *, thumbnail):
+        if store.owner is None or self._pid != os.getpid() or holds_writer_fence():
+            with store._media_read():
+                yield
+            return
+        with self._gate:
+            self._gate.wait_for(lambda: self._phase in ('idle', 'reading'))
+            guest = self._phase == 'reading'
+            if guest:
+                self._guests += 1
+            elif thumbnail:
+                self._phase = 'acquiring'
+        if guest:
+            try:
+                yield
+            except ManagedDownloadError as error:
+                raise MediaUnavailable('legacy source writer unavailable') from error
+            finally:
+                with self._gate:
+                    self._guests -= 1
+                    if not self._guests:
+                        self._gate.notify_all()
+            return
+        if not thumbnail:
+            with store._media_read():
+                yield
+            return
+        try:
+            # No gate or local mutex while waiting on a writer. Keep the same
+            # fence order as store._guard. _page serializes metadata, not I/O.
+            with writer_fence(store.owner.root), writer_fence(store.catalog.root):
+                with self._gate:
+                    self._phase = 'reading'
+                    self._gate.notify_all()
+                try:
+                    yield
+                finally:
+                    with self._gate:
+                        self._phase = 'draining'
+                        self._gate.wait_for(lambda: not self._guests)
+        except ManagedDownloadError as error:
+            raise MediaUnavailable('legacy source writer unavailable') from error
+        finally:
+            with self._gate:
+                self._phase = 'idle'
+                self._gate.notify_all()
+
+
 class LegacyQuarantine:
     def __init__(self,image_root,snapshot,*,owner=None,source_guard=lambda:None,maintenance=None):
         self.catalog=ReadonlyLocalMediaCatalog(image_root,snapshot)
@@ -85,6 +149,7 @@ class LegacyQuarantine:
         self.identity=_quarantine_identity(sha256(str(self.catalog.root).casefold().encode()).hexdigest())
         self._mutex=RLock();self._closed=False;self._rows={}
         self._card_batch = local()
+        self._stills = _StillReaders()
         self._physical=None
         self._recovery_page_bindings={}
         if owner is not None:
@@ -721,6 +786,22 @@ def _guarded_media_read(method):
     return run
 
 
+def _guarded_still_read(method):
+    @wraps(method)
+    def run(catalog, wid, page_no=0, variant='view'):
+        work = catalog.works.get(wid)
+        store = catalog.store
+        thumbnail = method.__name__ == 'get' and variant == 'thumb'
+        if (thumbnail or variant == 'view') and getattr(work, 'work_type', None) in {
+                'illustration', 'illust', 'manga'}:
+            guard = store._stills.read(store, thumbnail=thumbnail)
+        else:
+            guard = store._media_read()
+        with guard:
+            return method(catalog, wid, page_no, variant)
+    return run
+
+
 class LegacyQuarantineCatalog:
     """A pinned visible-to-original map; no fallback to a quarantined page."""
     def __init__(self,store,original,visible,mapping,state):
@@ -731,23 +812,24 @@ class LegacyQuarantineCatalog:
             raise MediaMissing('legacy page excluded')
         original=self.source_pages[wid][page]
         # Old viewer pins may retain the old visible map after publication.
-        state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
-        if f'{wid}:{original+1}' in state['exclusions']:
-            raise MediaMissing('legacy page excluded')
-        self.store.require_available(wid,original,read_state=state,thumbnail=thumbnail)
+        with self.store._mutex:
+            state = self.store._url_state() if for_url else self.store.state(verify_outputs=False, recover=False)
+            if f'{wid}:{original+1}' in state['exclusions']:
+                raise MediaMissing('legacy page excluded')
+            self.store.require_available(wid,original,read_state=state,thumbnail=thumbnail)
         return original
     def supports_novel_cover(self,wid):
         return wid in self.works and self.leaf.supports_novel_cover(wid)
     @_guarded_media_read
     def check_novel_preview(self,wid,page_no):
         self._page(wid,page_no)
-    @_guarded_media_read
+    @_guarded_still_read
     def url(self,wid,page_no=0,variant='view'):
         self._page(wid,page_no,for_url=True,thumbnail=variant in {'thumb', 'cover'})
         if variant not in ('thumb','cover','view','original'):raise MediaMissing('invalid variant')
         return f'/media/{wid}/{page_no}/{variant}.png'
     def supports_original(self,wid):return wid in self.works and self.leaf.supports_original(wid)
-    @_guarded_media_read
+    @_guarded_still_read
     def get(self,wid,page_no=0,variant='view'):
         page=self._page(wid,page_no);self.leaf._ensure_index()
         path,member=self.leaf._source(wid,page,variant)
@@ -764,7 +846,7 @@ class LegacyQuarantineCatalog:
                 raise MediaUnavailable('rebuilt archive image could not be verified') from exc
         blob=verified_original_blob(raw)
         if variant=='original':return blob
-        with Image.open(BytesIO(raw)) as image:
+        with open_bounded_image(raw) as image:
             image.thumbnail((192,192) if variant=='thumb' else (640,640))
             out=BytesIO();image.convert('RGB').save(out,format='PNG')
         data=out.getvalue()

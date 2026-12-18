@@ -8,7 +8,7 @@
         const button = toggle(region);
         if (!button) return;
         button.setAttribute('aria-expanded', String(value));
-        button.querySelector('[data-nav-action]').textContent = value ? '全画面の一覧を閉じる' : '全画面の一覧を開く';
+        button.querySelector('[data-nav-action]').textContent = value ? '画面一覧を閉じる' : '画面一覧を開く';
         if (restore) button.focus({preventScroll:true});
     }
     document.addEventListener('click', event => {
@@ -40,7 +40,16 @@
         }
     }
     function start() {
+        const region = document.querySelector('[data-pv-navigation]');
+        setOpen(region, opened(region));
         new MutationObserver(records => {
+            for (const record of records) {
+                for (const node of record.addedNodes) {
+                    if (node.nodeType !== Node.ELEMENT_NODE) continue;
+                    const action = node.matches('[data-nav-action]') ? node : node.querySelector('[data-nav-action]');
+                    if (action) setOpen(root(action), opened(root(action)));
+                }
+            }
             if (records.some(record => [...record.addedNodes].some(node =>
                 node.nodeType === Node.ELEMENT_NODE && (node.matches(toolbarSelector) || node.querySelector(toolbarSelector))))) {
                 setupToolbars();
@@ -63,7 +72,7 @@
     document.addEventListener('keydown', event => {
         if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
         const region = document.querySelector('[data-pv-navigation]');
-        if (narrow.matches && opened(region)) {
+        if (narrow.matches && opened(region) && !event.target.closest('.pv-viewer-overlay, .q-dialog, .q-menu')) {
             event.preventDefault();
             event.stopPropagation();
             setOpen(region, false, true);

@@ -10,6 +10,7 @@ import json,os,re,logging
 from .fs_paths import native_io_path
 from .managed_downloads import _read_bounded,_write,_safe_path,_fsync_dir
 from .legacy_zip_export import _INVALID_FILENAME
+from .job_failure import TargetExistsConflict
 from . import ugoira_storage
 from .managed_ugoira import MAX_GIF_BYTES, MAX_INTENT_BYTES
 
@@ -222,8 +223,13 @@ def export_media(exports,identity,context,manifest):
             target=base/relative
             exports._io_operation='media_projection_hardlink';_safe_path(target.parent);target.parent.mkdir(parents=True,exist_ok=True)
             if target.exists():
-                exports._owned_bytes(target,projected_sha)
-                if not os.path.samefile(body,target):raise ValueError('unowned media projection collision')
+                try:exports._owned_bytes(target,projected_sha)
+                except PermissionError:
+                    raise TargetExistsConflict('unowned media projection collision') from None
+                except ValueError as error:
+                    if str(error)=='projection bytes changed':raise TargetExistsConflict('unowned media projection collision') from None
+                    raise
+                if not os.path.samefile(body,target):raise TargetExistsConflict('unowned media projection collision')
             else:
                 os.link(body,target)
                 _fsync_dir(target.parent)

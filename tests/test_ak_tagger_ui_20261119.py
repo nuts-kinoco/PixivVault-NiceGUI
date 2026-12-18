@@ -19,7 +19,7 @@ async def test_settings_tagger_path_enable_and_status(tmp_path):
         with client:
             view = PreferencesView(store, tagger=Manager(), on_tagger_change=lambda: changed.append(True))
             view.open()
-            assert view.tagger_path.value
+            assert view.tagger_path.value == ''
             view.tagger_path.set_value(str(tmp_path))
             view.tagger_enabled.set_value(False)
             assert view.save()

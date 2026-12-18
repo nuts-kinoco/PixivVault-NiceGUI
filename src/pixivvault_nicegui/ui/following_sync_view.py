@@ -170,7 +170,7 @@ class FollowingSyncView:
             ui.label('公開・非公開のフォローを保存します。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                 self.sync_button = primary_button('Pixivから同期', synchronize, icon='sync', testid='following-sync-button')
-                self.cancel_button = secondary_button('同期を取消', cancel, icon='close', testid='following-sync-cancel')
+                self.cancel_button = secondary_button('同期を取消', cancel, icon='close', outline=True, testid='following-sync-cancel')
                 self.synced_at = ui.label('').classes('pv-subtitle').props('data-testid=following-sync-time')
             with ui.row().classes('w-full items-baseline gap-x-4 gap-y-1'):
                 self.summary = ui.label('').classes('pv-subtitle').props('data-testid=following-sync-summary')
@@ -180,7 +180,7 @@ class FollowingSyncView:
                     'dense data-testid=following-sync-list').classes('w-full'):
                 self.rows = ui.column().classes('pv-tone-b-following-list pv-tone-b-list w-full gap-1').props(
                     'data-testid=following-sync-rows')
-                self.more_button = secondary_button('もっと見る', more, testid='following-sync-more')
+                self.more_button = secondary_button('もっと見る', more, outline=True, testid='following-sync-more')
         self._render()
         self._timer.active = True
         self._initial_task = background_tasks.create(self.refresh(), name='following-local-snapshot')
@@ -191,7 +191,7 @@ class FollowingSyncView:
         snapshot = self.snapshot
         authors = snapshot.following if snapshot is not None else ()
         if self._store is None:
-            summary = '同期の保存先が未設定です。「起動と保存先の設定」を確認してください。'
+            summary = 'この起動ではフォロー一覧を保存できません。「設定」の「作品の保存先フォルダ」を確認してください。'
         elif self._reader is None or getattr(self._reader, '_closed', False):
             summary = 'Pixivへの接続が未設定です。Cookieの設定を確認してください。'
         elif self.account_id is None:

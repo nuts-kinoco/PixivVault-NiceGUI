@@ -11,11 +11,11 @@ import hashlib
 
 from PIL import Image, UnidentifiedImageError
 
+from .image_budget import MAX_ORIGINAL_PIXELS, open_bounded_image
 from .media import ImageBlob
 
 
 MAX_ORIGINAL_BYTES = 24 * 1024 * 1024
-MAX_ORIGINAL_PIXELS = 28_000_000
 MIME_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png',
               'WEBP': 'image/webp', 'GIF': 'image/gif'}
 INPUT_FORMATS = (*MIME_TYPES, 'BMP')
@@ -27,6 +27,7 @@ def verified_original_blob(
     expected_size=None,
     known_sha256: str | None = None,
     max_pixels: int = MAX_ORIGINAL_PIXELS,
+    max_bytes: int = MAX_ORIGINAL_BYTES,
 ) -> ImageBlob:
     """Full source pixels and actual image dimensions, no resampling.
 
@@ -34,7 +35,7 @@ def verified_original_blob(
     converted to PNG, never described as the same encoded source. No user bytes
     enter logs.
     """
-    return _verified_blob(data, expected_size, known_sha256, max_pixels, INPUT_FORMATS, decode=False)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, max_bytes, INPUT_FORMATS, decode=False)
 
 
 def verified_view_blob(
@@ -44,24 +45,21 @@ def verified_view_blob(
     expected_size=None,
     known_sha256: str | None = None,
     max_pixels: int = MAX_ORIGINAL_PIXELS,
+    max_bytes: int = MAX_ORIGINAL_BYTES,
     already_decoded: bool = False,
 ) -> ImageBlob:
     """Validate a viewer frame, reusing a full decode proof for identical bytes."""
     formats = INPUT_FORMATS if allow_bmp else tuple(MIME_TYPES)
-    return _verified_blob(data, expected_size, known_sha256, max_pixels, formats, decode=not already_decoded)
+    return _verified_blob(data, expected_size, known_sha256, max_pixels, max_bytes, formats, decode=not already_decoded)
 
 
-def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, decode):
-    if type(data) is not bytes or not 0 < len(data) <= MAX_ORIGINAL_BYTES:
+def _verified_blob(data, expected_size, known_sha256, max_pixels, max_bytes, formats, *, decode):
+    if type(data) is not bytes or not 0 < len(data) <= max_bytes:
         raise ValueError('original image exceeds bounded source size')
     converted_bytes = False
     try:
-        with Image.open(BytesIO(data), formats=formats) as image:
+        with open_bounded_image(data, formats=formats, max_pixels=max_pixels) as image:
             width, height = image.size
-            if (not 0 < width <= max_pixels
-                    or not 0 < height <= max_pixels
-                    or width * height > max_pixels):
-                raise ValueError('original image dimensions rejected')
             if expected_size is not None and image.size != tuple(expected_size):
                 raise ValueError('original image dimensions changed')
             if image.format == 'BMP':
@@ -70,7 +68,7 @@ def _verified_blob(data, expected_size, known_sha256, max_pixels, formats, *, de
                 converted = BytesIO()
                 image.save(converted, format='PNG')
                 browser_data = converted.getvalue()
-                if not 0 < len(browser_data) <= MAX_ORIGINAL_BYTES:
+                if not 0 < len(browser_data) <= max_bytes:
                     raise ValueError('converted original image exceeds limit')
                 media_type = 'image/png'
                 converted_bytes = True

@@ -13,11 +13,18 @@ def size_buttons(on_change, *, prefix: str, small_first: bool = False) -> dict[s
     for label, size, icon in reversed(sizes) if small_first else sizes:
         button = ui.button(label, icon=icon, color=None,
                            on_click=lambda _, value=size: on_change(value))
-        accessible_label = f"サムネイル{label}" if prefix == 'duplicate' else label
-        button.props(f"flat dense stack no-caps aria-label={accessible_label} aria-pressed=false "
-                     f"data-testid={prefix}-size-{size}").classes("pv-card-size pv-size-button")
+        button.props(f"flat dense stack no-caps aria-pressed=false data-testid={prefix}-size-{size}")
+        button.props['aria-label'] = f"サムネイル{label}" if prefix == 'duplicate' else f"カードサイズ {label}"
+        button.classes("pv-card-size pv-size-button")
         result[size] = button
     return result
+
+
+def labeled_size_buttons(on_change, *, prefix: str) -> dict[str, ui.button]:
+    with ui.row().classes('pv-library-sizes items-center no-wrap').props('role=group') as group:
+        heading = ui.label('カードサイズ').classes('pv-subtitle')
+        group.props['aria-labelledby'] = heading.html_id
+        return size_buttons(on_change, prefix=prefix)
 
 
 def update_size_buttons(buttons: dict, size: str) -> None:

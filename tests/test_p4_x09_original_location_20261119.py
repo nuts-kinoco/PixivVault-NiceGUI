@@ -49,13 +49,13 @@ async def test_healthy_trash_shows_open_location_failure(tmp_path, original):
             view = DuplicateView(source, open_trash=fail_open)
             view.set_active(True)
             await view.open_trash()
-            assert not view.trash_status.visible
+            assert view.trash_status.visible and view.trash_status.text == 'ごみ箱は空です。'
             await view.open_trash_location(original=original)
             assert attempted == [{'original': True} if original else {}]
             assert '開けませんでした' in view.trash_status.text
             assert view.trash_status.visible
             await view.refresh_trash()
-            assert not view.trash_status.visible
+            assert view.trash_status.visible and view.trash_status.text == 'ごみ箱は空です。'
     finally:
         client.delete()
         source.close()

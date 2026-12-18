@@ -6,17 +6,16 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import replace
 import hashlib
-from io import BytesIO
 from threading import BoundedSemaphore, RLock
 from typing import NamedTuple
 
-from PIL import Image, UnidentifiedImageError
-
+from .acquisition_stop import RemoteRateStopped, stop_code
 from .bookmark_remote_adapter import RemoteBookmark, thumbnail_url
+from .image_budget import open_bounded_image, thumbnail_png
 from .image_concurrency import CDN_PREPARATION_SLOTS, DisplayImageConcurrency
 from .media import ImageBlob
 from .list_thumbnail_prefetch import ListThumbnailCancelled
-from .pixiv_read_client import HTTPStatusRejected, read_display_image
+from .pixiv_read_client import HTTPStatusRejected, IMAGE_LIMIT, read_display_image
 from .request_policy import request_checkpoint, request_send_checkpoint
 
 
@@ -24,7 +23,15 @@ _CURRENT_GENERATION = object()
 
 
 class RemoteImageNotFound(RuntimeError):
-    """An individual work is missing both its page list and its listing image."""
+    """The requested listing image returned HTTP 404."""
+
+
+def _propagate_image_stop(error):
+    reason = stop_code(error)
+    if reason == 'process_rate_stopped':
+        raise RemoteRateStopped("remote image acquisition stopped") from None
+    if reason:
+        raise
 
 
 class RemoteImageWithVariant(NamedTuple):
@@ -84,7 +91,7 @@ class RemoteBookmarkImages:
         self._flights = {}
 
     def append_author_records(self, records):
-        """Extend one unpublished author catalog with a validated suffix."""
+        """Extend an author catalog without replacing its existing records."""
         with self._lock:
             author = next(iter(self.works.values())).author_id
             additions = {record.work_id: record for record in records}
@@ -94,6 +101,12 @@ class RemoteBookmarkImages:
                            for record in records)):
                 raise ValueError('author image snapshot changed')
             self.works.update(additions)
+
+    def listing_thumbnail_identity(self, work_id):
+        record = self.works.get(work_id)
+        if record is not None and record.thumbnail and not getattr(record, 'unavailable', False):
+            return id(self.client), record.visibility, record.thumbnail
+        return None
 
     def configure_cache(self, shared_cache):
         """Bind one application-owned aggregate cache before publication."""
@@ -284,6 +297,7 @@ class RemoteBookmarkImages:
             for url in pages:
                 thumbnail_url(url)
         except Exception as error:
+            _propagate_image_stop(error)
             if allow_thumbnail_fallback and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
                 return None
             raise RuntimeError("remote page metadata unavailable") from None
@@ -440,8 +454,9 @@ class RemoteBookmarkImages:
                     thumbnail_url(original_url)
                 with self._lock:self._record(work_id,page_no,variant)
                 raw=read_display_image(self.client, pages[page_no])
-                blob=verified_original_blob(raw)
-            except Exception:
+                blob=verified_original_blob(raw, max_bytes=IMAGE_LIMIT)
+            except Exception as error:
+                _propagate_image_stop(error)
                 raise RuntimeError('remote original image unavailable') from None
             with self._lock:
                 self._record(work_id,page_no,variant)
@@ -449,10 +464,14 @@ class RemoteBookmarkImages:
         if variant == 'view' and record.illustration_type == 2:
             from .ugoira_gif import render_ugoira_gif
             with self._lock:self._record(work_id,page_no,variant)
-            manifest=self.client.get_ugoira_manifest(record.remote_id)
-            if manifest.work_id!=record.remote_id:raise ValueError('animation identity changed')
-            with self._lock:self._record(work_id,page_no,variant)
-            archive=self.client.get_ugoira_archive(manifest)
+            try:
+                manifest=self.client.get_ugoira_manifest(record.remote_id)
+                if manifest.work_id!=record.remote_id:raise ValueError('animation identity changed')
+                with self._lock:self._record(work_id,page_no,variant)
+                archive=self.client.get_ugoira_archive(manifest)
+            except HTTPStatusRejected as error:
+                _propagate_image_stop(error)
+                raise
             with self._decode_slots:
                 with self._lock:self._record(work_id,page_no,variant)
                 rendered=render_ugoira_gif(archive,manifest)
@@ -507,35 +526,30 @@ class RemoteBookmarkImages:
                 self._before_image_fetch()
                 request_checkpoint()
                 data = read_display_image(self.client, thumbnail_url(url))
-            if not isinstance(data, bytes) or len(data) > 24 * 1024 * 1024:
+            if not isinstance(data, bytes) or len(data) > IMAGE_LIMIT:
                 raise RuntimeError("remote image exceeds limit")
             if variant == "thumb":
                 with self._decode_slots:
                     with self._lock:
                         self._record(work_id, page_no, variant)
-                    with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP", "GIF"]) as image:
-                        if image.width * image.height > 28_000_000:
-                            raise RuntimeError("remote image exceeds pixel limit")
-                        image.draft("RGB", (192, 192))
-                        image.thumbnail((192, 192))
-                        out = BytesIO()
-                        image.convert("RGBA" if "A" in image.getbands() or "transparency" in image.info
-                                      else "RGB").save(out, format="PNG")
-                png = out.getvalue()
+                    with open_bounded_image(data, formats=("PNG", "JPEG", "WEBP", "GIF")) as image:
+                        png = thumbnail_png(image)
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
             else:
                 from .image_original import verified_view_blob
                 with self._decode_slots:
                     with self._lock:
                         self._record(work_id, page_no, variant)
-                    blob = verified_view_blob(data)
+                    blob = verified_view_blob(data, max_bytes=IMAGE_LIMIT)
         except ListThumbnailCancelled:
             raise
         except Exception as error:
             # HTTP exception strings and Pillow messages may contain external data.
+            _propagate_image_stop(error)
             if detail_view and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
                 return self._get_uncached(work_id, page_no, variant, generation, allow_first_view=False)
-            if use_listing_thumbnail and isinstance(error, HTTPStatusRejected) and error.status_code == 404:
+            if ((use_listing_thumbnail or variant == 'thumb') and isinstance(error, HTTPStatusRejected)
+                    and error.status_code == 404 and not getattr(error, 'gate_cleanup_errors', ())):
                 raise RemoteImageNotFound("remote image unavailable") from None
             raise RuntimeError("remote image unavailable") from None
         with self._lock:

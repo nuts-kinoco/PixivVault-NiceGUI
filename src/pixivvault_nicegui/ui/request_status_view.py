@@ -3,6 +3,8 @@ import asyncio
 
 from nicegui import ui
 
+from ..job_failure import job_failure_text
+from .network_stop_message import FORBIDDEN_SCOPE
 from ..request_policy import is_pinned_notice, is_rate_stop_notice
 from .action_controls import notice_role, secondary_button, status_label
 from .management_dialog import focus_region, remember_focus
@@ -27,7 +29,8 @@ def _displayed_records(records, acknowledged):
 
 
 def _important(record):
-    return is_pinned_notice(record) or record['phase'] in ('stopped', 'failed')
+    return (is_pinned_notice(record) or record['phase'] in ('stopped', 'failed')
+            or 'failure_code' in record)
 
 
 _RATE_STOP_SCOPE = ('同じ通信の仕組みを使う取得は、この起動中は停止しています。'
@@ -36,9 +39,30 @@ _RATE_STOP_NEXT = 'アプリを起動し直した後、必要な取得を手動�
 _RATE_STOP_PAST = '再起動後も、過去に記録した通信停止は残ります。自動再送は行いません。'
 
 
-def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, compact=False):
+def _rate_stop_reason(record):
+    attempt, limit = record['attempt'], record['limit']
+    cause = record.get('stop_cause')
+    if cause == 'shared_limit' or cause is None and attempt < limit:
+        return (f'今回のHTTP 429: この操作の試行 {attempt}/{limit}（この回は送信前に停止）。'
+                '別の取得処理が429の試行上限に達したため、通信を止めています。'
+                'この操作自身は試行上限に達していません。')
+    if cause == 'cleanup_429':
+        return (f'HTTP 429 の応答を受けました。試行 {attempt}/{limit}。'
+                '通信の終了を確認できなかったため、再試行を中止しました。')
+    if cause == 'shared_cleanup_429':
+        return (f'試行 {attempt}/{limit} は送信前に停止しました。'
+                '別の取得処理が HTTP 429 の応答後に終了を確認できなかったため、通信を止めています。')
+    if cause == 'own_limit':
+        return (f'今回のHTTP 429: この操作の試行 {attempt}/{limit}。'
+                'この操作自身が429の試行上限に達したため、通信を止めています。')
+    return (f'今回のHTTP 429: この操作の試行表示 {attempt}/{limit}。429の試行上限に達したため、通信を止めています。'
+            'この記録には停止原因の処理が残っていないため、この操作自身か別の取得処理かは特定できません。')
+
+
+def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, compact=False,
+                      process_rate_stopped=False):
     messages=[]
-    cancelled = sum(record['phase'] == 'cancelled' for record in records)
+    cancelled = sum(record['phase'] == 'cancelled' and not _important(record) for record in records)
     cancelled_added = False
     for record in records:
         if is_pinned_notice(record) and record.get('notice_id') in acknowledged:
@@ -63,9 +87,13 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
         elif phase=='requesting' and attempt>1:
             messages.append(f'取得を再試行中: 試行 {attempt}/{attempt_limit}')
         elif phase=='stopped' and record.get('stop_cause')=='durable_gate':
+            if status == 403:
+                messages.append('通信を止めています（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
+                                + 'アプリでは解除できません。'
+                                  '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
+                continue
             guidance = {
                 401: 'ログイン情報を確認してください。',
-                403: 'アクセスが拒否されました。ログイン情報とアクセス権を確認してください。',
                 429: 'アクセスが制限されました。取得停止の理由を確認してください。',
             }.get(status, '取得停止の理由を確認してください。')
             messages.append('通信を止めています。' + guidance)
@@ -76,37 +104,57 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             messages.append(f'{subject}を確認できないため、取得を止めています。'
                             '取得停止の理由を確認してください。' + _storage_authority_text(record))
         elif phase=='stopped' and status==429:
-            cause=record.get('stop_cause')
-            if cause=='shared_limit' or cause is None and attempt<attempt_limit:
-                message=(f'今回のHTTP 429: この操作の試行 {attempt}/{attempt_limit}（この回は送信前に停止）。'
-                         '別の取得処理が429の試行上限に達したため、通信を止めています。'
-                         'この操作自身は試行上限に達していません。')
-            elif cause=='cleanup_429':
-                message=(f'HTTP 429 の応答を受けました。試行 {attempt}/{attempt_limit}。'
-                         '通信の終了を確認できなかったため、再試行を中止しました。')
-            elif cause=='shared_cleanup_429':
-                message=(f'試行 {attempt}/{attempt_limit} は送信前に停止しました。'
-                         '別の取得処理が HTTP 429 の応答後に終了を確認できなかったため、通信を止めています。')
-            elif cause=='own_limit':
-                message=(f'今回のHTTP 429: この操作の試行 {attempt}/{attempt_limit}。'
-                         'この操作自身が429の試行上限に達したため、通信を止めています。')
-            else:
-                message=(f'今回のHTTP 429: この操作の試行表示 {attempt}/{attempt_limit}。429の試行上限に達したため、通信を止めています。'
-                         'この記録には停止原因の処理が残っていないため、この操作自身か別の取得処理かは特定できません。')
-            messages.append(message + (_RATE_STOP_NEXT if compact else
-                                       _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST))
+            messages.append(_rate_stop_reason(record) + (_RATE_STOP_NEXT if compact else
+                            _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST))
         elif phase in ('stopped','failed'):
             messages.append(f'{reason}: 試行 {attempt}/{attempt_limit}で取得を終了しました。')
+        elif 'failure_code' in record:
+            messages.append(job_failure_text(record['failure_code']) or '取得に失敗しました。')
         elif phase=='cancelled':
             if not cancelled_added:
                 count = f'（{cancelled} 件）' if cancelled > 1 else ''
-                messages.append(f'取得または待機を中止しました{count}。必要な場合は、もう一度お試しください。')
+                guidance = ('再開にはアプリの再起動が必要です。' if process_rate_stopped
+                            else '必要な場合は、もう一度お試しください。')
+                messages.append(f'取得または待機を中止しました{count}。{guidance}')
                 cancelled_added = True
     return '\n'.join(messages if limit is None else messages[-limit:])
 
 
 def _storage_authority_text(record):
-    return {('local',): '（この端末側）', ('shared',): '（共有側）'}.get(record.get('gate_owners'), '')
+    return {('local',): '（この端末側）', ('shared',): '（共有側）',
+            ('local', 'shared'): '（端末側・共有側）'}.get(tuple(sorted(record.get('gate_owners', ()))), '')
+
+
+def _stop_heading(record):
+    # The header has only one line; keep codes, scope and counters in the disclosure.
+    cause = record.get('stop_cause')
+    if cause == 'gate_busy':
+        return '通信記録を使用中。お待ちください'
+    if cause == 'gate_unverified':
+        return ('前の通信結果が不明。詳細を確認' if record.get('gate_problem') == 'uncertain'
+                else '通信状態が不明。詳細を確認')
+    if is_rate_stop_notice(record):
+        return 'アクセス制限。再起動後に手動再開'
+    if cause == 'durable_gate':
+        return {401: '取得停止。ログイン情報を確認',
+                403: 'アクセス拒否で全取得停止。詳細を確認',
+                429: '以前の停止は再起動で解除されません'}.get(record['status'], '取得停止。詳細を確認')
+    return '取得停止。詳細を確認'
+
+
+def _stop_details_heading(record):
+    scope = _storage_authority_text(record)
+    cause = record.get('stop_cause')
+    if cause == 'gate_unverified':
+        state = '前の通信結果が不明' if record.get('gate_problem') == 'uncertain' else '通信の状態を確認できません'
+        return state + scope
+    if cause == 'gate_busy':
+        return '別の処理が通信記録を使用中' + scope
+    if is_rate_stop_notice(record):
+        return f'取得停止中（HTTP 429・{record["attempt"]}/{record["limit"]}）' + scope
+    if record['status'] is not None:
+        return f'取得停止中（HTTP {record["status"]}）' + scope
+    return '取得停止中' + scope
 
 
 def _set_prop(element, key, value):
@@ -116,9 +164,10 @@ def _set_prop(element, key, value):
 
 
 class RequestStatusView:
-    def __init__(self, policy, *, prefix="request-retry", compact=False):
+    def __init__(self, policy, *, prefix="request-retry", compact=False, shared_recovery_available=False):
         self.policy = policy
         self.compact = compact
+        self.shared_recovery_available = shared_recovery_available
         self._closed = False
         self._dismissed = set()
         self._acknowledged = {}
@@ -133,26 +182,34 @@ class RequestStatusView:
             self.label = status_label(testid=f'{prefix}-status', classes='pv-subtitle pv-request-status')
             self.progress = status_label(testid=f'{prefix}-progress', classes='pv-subtitle pv-request-status pv-warning-banner')
             if compact:
-                with ui.element('details').classes('pv-request-stop-details') as self.stop_details:
+                with ui.element('details').classes('pv-request-stop-details').style('flex:0 0 auto') as self.stop_details:
                     with ui.element('summary').classes('pv-hit28 pv-focus-ring').props(
                             f'data-testid={prefix}-stop-details-toggle'):
                         ui.label('停止の詳細')
-                    ui.label(_RATE_STOP_SCOPE + _RATE_STOP_PAST).classes(
-                        'pv-request-stop-supplement pv-focus-ring').props(
-                        f'tabindex=0 data-testid={prefix}-stop-details-text')
+                    with ui.column().classes('pv-request-stop-supplement pv-focus-ring gap-2').props(
+                        f'tabindex=0 data-testid={prefix}-stop-details-text') as stop_supplement:
+                        self.stop_reason = status_label(
+                            testid=f'{prefix}-stop-reason', classes='pv-subtitle whitespace-pre-line')
+                        self.restart_guidance = status_label(
+                            '再起動が必要です。' + _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST,
+                            testid=f'{prefix}-stop-restart', classes='pv-subtitle')
+                        if not shared_recovery_available:
+                            self.shared_recovery_reason = status_label(
+                                '共有側の通信記録に接続できないため、この画面では回復できません。',
+                                testid='shared-get-recovery-unavailable', classes='pv-subtitle')
+                            self.shared_recovery_button = secondary_button(
+                                '取得停止の確認・回復', testid='shared-get-recovery-open')
+                            self.shared_recovery_button.disable()
+                            self.shared_recovery_button.props['aria-describedby'] = self.shared_recovery_reason.html_id
             self.more_button = secondary_button('', self.toggle_more, testid=f'{prefix}-more')
             self.details = status_label(testid=f'{prefix}-details', classes='pv-subtitle pv-request-status')
             self.detail_progress = status_label(testid=f'{prefix}-details-progress', classes='pv-subtitle pv-request-status')
             self.progress_announcement = ui.label().classes('pv-retry-announcement').props(
                 f'aria-atomic=true data-testid={prefix}-progress-announcement')
             self.progress_announcement.props['role'] = notice_role()
-            self.confirm_button = secondary_button('取得停止を再確認', self.confirm_gate,
-                                                   testid=f'{gate_prefix}-confirm')
-            self.confirm_status = status_label(testid=f'{gate_prefix}-confirm-result')
-            self.confirm_status.set_visibility(False)
-            self.unrecheckable_status = status_label(testid=f'{gate_prefix}-confirm-unavailable')
-            self.unrecheckable_status.set_text('確認に使える取得経路がないため、ここから通信状態を再確認できません。')
-            self.unrecheckable_status.props['title'] = self.unrecheckable_status.text
+            self._build_gate_controls(gate_prefix)
+            if compact:
+                self.unrecheckable_status.move(stop_supplement)
             self.dismiss_button = secondary_button('閉じる', testid=f'{prefix}-dismiss')
             self.dismiss_button.props['aria-label'] = '取得の通知を閉じる'
             self.dismiss_button.on(
@@ -164,6 +221,15 @@ class RequestStatusView:
         self.timer = ui.timer(.2, self.refresh)
         self._gate_timer = (ui.timer(2, self.recheck_gate)
                             if hasattr(policy, 'should_watch_gate') else None)
+
+    def _build_gate_controls(self, prefix):
+        self.confirm_button = secondary_button('取得停止を再確認', self.confirm_gate,
+                                               testid=f'{prefix}-confirm')
+        self.confirm_status = status_label(testid=f'{prefix}-confirm-result')
+        self.confirm_status.set_visibility(False)
+        self.unrecheckable_status = status_label(
+            '確認に使える取得経路がないため、ここから通信状態を再確認できません。',
+            testid=f'{prefix}-confirm-unavailable', classes='pv-subtitle')
 
     async def recheck_gate(self):
         if not self._closed and self.policy.should_watch_gate():
@@ -222,25 +288,23 @@ class RequestStatusView:
         tone = 'pv-alert-banner' if important or any(map(is_pinned_notice, overflow)) else 'pv-warning-banner'
         if tone not in self.label.classes:
             self.label.classes(remove='pv-alert-banner pv-warning-banner', add=tone)
-        rate_stop = self.compact and any(is_rate_stop_notice(record) for record in displayed)
+        heading = ''
         if self.compact:
-            self.stop_details.set_visibility(rate_stop)
-            _set_prop(self.label, 'data-rate-stop', str(rate_stop).lower())
-            if rate_stop:
-                _set_prop(self.label, 'tabindex', '0')
-                self.label.classes(add='pv-focus-ring')
-            else:
-                self.label.props.pop('tabindex', None)
-                self.label.classes(remove='pv-focus-ring')
-        announcements = self._render_lines(displayed, self.label, self.progress, compact=rate_stop)
+            heading = self._render_stop_details(displayed, can_confirm)
+        # The session stop can outlive a dismissed notice or originate in another reader.
+        process_rate_stopped = getattr(self.policy, '_rate_stopped', False) is True
+        announcements = self._render_lines(displayed, self.label, self.progress, heading=heading,
+                                           process_rate_stopped=process_rate_stopped)
         pins = sum(is_pinned_notice(record) for record in overflow)
         summary = f'ほか {len(overflow)} 件' + (f'（停止 {pins} 件）' if pins else '')
         self.more_button.set_text('明細を閉じる' if self._expanded else summary)
         _set_prop(self.more_button, 'aria-expanded', str(self._expanded).lower())
         self.more_button.set_visibility(bool(overflow))
         announcements += self._render_lines(overflow if self._expanded else [],
-                                            self.details, self.detail_progress)
-        self.progress_announcement.set_text(retry_status_text(announcements, limit=None, countdown=False))
+                                            self.details, self.detail_progress,
+                                            process_rate_stopped=process_rate_stopped)
+        self.progress_announcement.set_text(retry_status_text(
+            announcements, limit=None, countdown=False, process_rate_stopped=process_rate_stopped))
         self.dismiss_button.set_visibility(bool(self._shown_important))
         self.confirm_button.set_visibility(can_confirm)
         if not can_confirm:
@@ -249,7 +313,34 @@ class RequestStatusView:
             not can_confirm and any(is_pinned_notice(record) or is_rate_stop_notice(record) for record in records))
         self.root.set_visibility(bool(displayed))
 
-    def _render_lines(self, records, main, progress, *, compact=False):
+    def _render_stop_details(self, displayed, can_confirm):
+        alerts = [record for record in displayed if _important(record)]
+        stops = [record for record in alerts if is_pinned_notice(record) or record['phase'] == 'stopped']
+        rate_stop = any(map(is_rate_stop_notice, stops))
+        _set_prop(self.label, 'data-rate-stop', str(rate_stop).lower())
+        self.stop_details.set_visibility(bool(stops or can_confirm))
+        self.restart_guidance.set_visibility(rate_stop)
+        if not self.shared_recovery_available:
+            needs_shared_route = any(
+                is_pinned_notice(record) and 'shared' in record.get('gate_owners', ()) for record in stops)
+            self.shared_recovery_button.set_visibility(needs_shared_route)
+            self.shared_recovery_reason.set_visibility(needs_shared_route)
+        self.stop_reason.set_text('\n'.join(
+            ('確認済み　' if record.get('notice_id') in self._acknowledged else '')
+            + (_stop_details_heading(record) + '：' if record in stops else '')
+            + (_rate_stop_reason(record) if is_rate_stop_notice(record) else retry_status_text([record]))
+            for record in alerts
+        ) if stops else '')
+        if not stops:
+            return ''
+        # Prefer the shared authority whenever it needs the explicit recovery route.
+        record = next((record for record in stops if 'shared' in record.get('gate_owners', ())), stops[0])
+        heading = _stop_heading(record)
+        if record.get('notice_id') in self._acknowledged:
+            heading = '確認済み　' + heading
+        return heading + (f'＋{len(alerts) - 1}件' if len(alerts) > 1 else '')
+
+    def _render_lines(self, records, main, progress, *, process_rate_stopped, heading=''):
         alerts = [record for record in records if _important(record)]
         routine = [record for record in records if not _important(record)]
         countdown = any(record['phase'] == 'waiting' for record in routine)
@@ -260,7 +351,8 @@ class RequestStatusView:
             main.props.pop('aria-live')
         _set_prop(progress, 'aria-live', 'off' if countdown else 'polite')
         for label, lines in ((main, alerts or routine), (progress, routine if alerts else [])):
-            message = retry_status_text(lines, acknowledged=self._acknowledged, limit=None, compact=compact)
+            message = heading if label is main and heading else retry_status_text(
+                lines, acknowledged=self._acknowledged, limit=None, process_rate_stopped=process_rate_stopped)
             label.set_text(message)
             _set_prop(label, 'title', message)
             label.set_visibility(bool(message))

@@ -2257,7 +2257,7 @@ class Database:
             conn.execute("DELETE FROM discovery_preference")
             conn.execute("DELETE FROM discovery_author_preference")
 
-    def reset_discovery_learning(self, keep_seed=True, *, expected_count=None):
+    def reset_discovery_learning(self, keep_seed=True, *, expected_count=None, before_delete=None):
         """学習状況をリセットします（判定履歴の全削除＋判定由来カウントの初期化）。
 
         範囲は docs/design/DISCOVERY_RESET_SPEC_2026-09-03.md §2 の案B——
@@ -2282,6 +2282,8 @@ class Database:
                 actual = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT work_id FROM discovery_swipe_history)").fetchone()[0]
                 if actual != expected_count:
                     raise DiscoveryResetConflict("judgment count changed")
+            if before_delete is not None:
+                before_delete()
             cursor = conn.execute("DELETE FROM discovery_swipe_history")
             history_count = cursor.rowcount
 

@@ -57,7 +57,8 @@ def test_late_unlock_does_not_admit_another_shared_get(tmp_path, monkeypatch, au
             monkeypatch.setattr(shared, '_trip_locked', fail_shared_commit)
         monkeypatch.setattr(gate_io, '_set_stop_byte_lock', unlock)
         monkeypatch.setattr(dual_transport, '_dispatch_dual_stop', probe_after_gate_unwind)
-        with pytest.raises(ManagedNetworkStopped) as caught:
+        expected = ManagedNetworkGateStorageError if commit_fails else ManagedNetworkStopped
+        with pytest.raises(expected) as caught:
             get(reader)
 
         assert injected == [True]
@@ -70,5 +71,8 @@ def test_late_unlock_does_not_admit_another_shared_get(tmp_path, monkeypatch, au
         else:
             assert shared.snapshot().status_code == 403
         assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'3'
-        assert len(paths) == 1
         assert entered == [False]
+        with pytest.raises(ManagedNetworkStopped) as blocked:
+            get(reader, path='/ajax/illust/125/pages')
+        assert blocked.value.status_code == 403
+        assert len(paths) == 1

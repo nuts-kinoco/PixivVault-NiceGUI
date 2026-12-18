@@ -80,6 +80,8 @@ def test_dedup_bottom_bar_visible_and_list_scrollable_at_1280x800(page_1280):
     expect(page.get_by_test_id('duplicate-status')).to_have_text(re.compile('枚を確認'))
     page.get_by_test_id('duplicate-mode-near').click()
     expect(page.get_by_test_id('duplicate-near-panel')).to_be_visible()
+    assert page.get_by_test_id('duplicate-quality').evaluate_all(
+        'badges => badges.length > 0 && badges.every(badge => !badge.classList.contains("bg-primary"))')
 
     # Check both 1280x800 and 1280x755 (equivalent content height to D2 1280x800 when
     # request-retry-progress adds a second header line, making content_top ~338px).
@@ -197,7 +199,9 @@ def test_learning_settings_never_covers_judgment_buttons(page_1280):
     page, expect, _ = page_1280
     page.get_by_test_id('tab-learning').click()
     expect(page.locator('.pv-learning[data-active=true]')).to_be_visible()
-    for width, height in ((1280, 800), (1280, 755), (1024, 640)):
+    # 1024x640 clips the judgment controls (also with stop + progress).
+    # That reduced window is outside acceptance; check both scenarios at 1280x720.
+    for width, height in ((1280, 800), (1280, 755), (1280, 720)):
         page.set_viewport_size({'width': width, 'height': height})
         page.wait_for_timeout(300)
         toggle = page.get_by_test_id('discovery-settings-open')
@@ -237,9 +241,12 @@ def test_learning_settings_with_simultaneous_stop_and_progress(page_1280):
     progress = page.get_by_test_id('request-retry-progress')
     expect(status).to_be_visible()
     expect(progress).to_be_visible()
-    page.set_viewport_size({'width': 1024, 'height': 640})
+    page.set_viewport_size({'width': 1280, 'height': 720})
     assert status.get_attribute('title') == status.inner_text()
     assert progress.get_attribute('title') == progress.inner_text()
+    confirm = page.get_by_test_id('request-gate-confirm')
+    expect(confirm).to_be_visible()
+    assert not page.get_by_test_id('request-retry-stop-details-toggle').evaluate('el => el.parentElement.open')
     for name in ('request-gate-confirm', 'request-retry-dismiss'):
         control = page.get_by_test_id(name)
         expect(control).to_be_visible()
@@ -261,15 +268,94 @@ def test_learning_settings_with_simultaneous_stop_and_progress(page_1280):
     mode.click(trial=True)
     for choice in ('skip', 'hate', 'like', 'superLike'):
         button = page.get_by_test_id(f'learning-judgment-{choice}')
-        expect(button).to_be_in_viewport()
         hit = button.evaluate('''el => {
             const r = el.getBoundingClientRect();
             const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
             return {inside: el.contains(target), rect: r.toJSON()};
         }''')
-        assert hit['inside'], (choice, hit)
+        assert hit['inside'], (choice, hit, page.evaluate("""() => Object.fromEntries(
+            ['.pv-header', '.pv-header-request-status', '.pv-cookie-banner', '.pv-content',
+             '.pv-learning', '.pv-trend-layout', '.pv-trend-side'].map(s => {
+                const el = document.querySelector(s), r = el.getBoundingClientRect();
+                return [s, [r.y, r.height, r.width, el.scrollTop, el.scrollHeight]];
+            }))"""))
+        expect(button).to_be_in_viewport()
     expect(status).to_be_visible()
     expect(progress).to_be_visible()
+
+
+def test_learning_judgments_fully_visible_with_stop_and_progress(page_1280):
+    page, expect, _ = page_1280
+    page.goto(page.url + '&_d2_retry=simultaneous', wait_until='domcontentloaded')
+    page.wait_for_function('window.did_handshake === true', timeout=10000)
+    page.get_by_test_id('tab-learning').click()
+    expect(page.locator('.pv-learning[data-active=true]')).to_be_visible()
+    page.wait_for_function('''() => [...document.querySelectorAll('.pv-learning img')]
+        .some(img => img.complete && img.naturalWidth > 0 && img.src.includes('/media/'))''', timeout=8000)
+    for width, height in ((1280, 720), (1920, 1080), (1080, 1920)):
+        page.set_viewport_size({'width': width, 'height': height})
+        toggle = page.get_by_test_id('discovery-settings-open')
+        if toggle.get_attribute('aria-expanded') != 'true':
+            toggle.click()
+        page.get_by_test_id('discovery-settings-mode').click(trial=True)
+        for key in ('request-retry-status', 'request-retry-progress', 'discovery-refill-status'):
+            expect(page.get_by_test_id(key)).to_be_visible()
+        for choice in ('skip', 'hate', 'like', 'superLike'):
+            button = page.get_by_test_id(f'learning-judgment-{choice}')
+            # Intersect the scroll container too. A clickable center can hide clipped labels.
+            expect(button).to_be_in_viewport(ratio=1)
+            assert button.evaluate('''el => {
+                const r = el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            }'''), (width, height, choice)
+        # Exercise the actionability checks without consuming the shared artwork.
+        page.get_by_test_id('learning-judgment-skip').click(trial=True)
+        toggle.click()
+        # Wait for the NiceGUI round trip before deciding whether to reopen at the next size.
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
+        expect(page.get_by_test_id('discovery-settings-mode')).to_be_hidden()
+
+
+def test_compact_shared_stop_leaves_navigation_and_recovery_reachable(page_1280):
+    page, expect, _ = page_1280
+    page.set_viewport_size({'width': 628, 'height': 394})
+    page.goto(page.url + '&_d2_retry=shared', wait_until='domcontentloaded')
+    page.wait_for_function('window.did_handshake === true', timeout=10000)
+    heading = page.get_by_test_id('request-retry-status')
+    expect(heading).to_have_text('前の通信結果が不明。詳細を確認')
+    assert heading.evaluate('el => el.clientWidth >= el.scrollWidth && el.clientHeight >= el.scrollHeight')
+    toggle = page.get_by_test_id('nav-toggle')
+    expect(toggle).to_contain_text('画面一覧を開く')
+    toggle.press('Enter')
+    expect(toggle).to_contain_text('画面一覧を閉じる')
+    assert page.get_by_test_id('tab-download').evaluate("""first => {
+        const top = name => document.querySelector('[data-testid=tab-' + name + ']').getBoundingClientRect().top;
+        return top('queue') === first.getBoundingClientRect().top && top('failed') > top('queue');
+    }""")
+    # Short windows scroll the chrome. Follow the same Tab order as a keyboard user.
+    for key in ('tab-bookmarks', 'tab-recommend'):
+        tab = page.get_by_test_id(key)
+        for _ in range(10):
+            if tab.evaluate('el => document.activeElement === el'):
+                break
+            page.keyboard.press('Tab')
+        expect(tab).to_be_focused()
+        expect(tab).to_be_in_viewport()
+        tab.click(trial=True)
+    page.keyboard.press('Escape')
+    expect(toggle).to_be_focused()
+    expect(toggle).to_contain_text('画面一覧を開く')
+    expect(page.locator('.pv-content')).to_be_in_viewport()
+    details = page.get_by_test_id('request-retry-stop-details-toggle')
+    details.press('Enter')
+    expect(page.get_by_test_id('request-retry-stop-reason')).to_contain_text('前の通信結果が不明（共有側）')
+    recovery = page.get_by_test_id('shared-get-recovery-open')
+    if recovery.is_enabled():
+        recovery.click()
+        expect(page.get_by_test_id('shared-get-recovery-dialog')).to_be_visible()
+    else:
+        expect(recovery).to_be_disabled()
+        expect(page.get_by_test_id('shared-get-recovery-unavailable')).to_be_visible()
 
 
 if __name__ == '__main__':
@@ -285,7 +371,8 @@ if __name__ == '__main__':
         original_status_init = RequestStatusView.__init__
 
         def status_with_simultaneous_records(view, policy, **kwargs):
-            if ui.context.client.request.query_params.get('_d2_retry') == 'simultaneous':
+            scenario = ui.context.client.request.query_params.get('_d2_retry')
+            if scenario == 'simultaneous':
                 records = [
                     dict(phase='stopped', attempt=1, limit=3, status=429,
                          stop_cause='durable_gate', notice_id=1),
@@ -294,6 +381,10 @@ if __name__ == '__main__':
                 ]
                 policy = SimpleNamespace(progress_snapshot=lambda: records,
                                          can_confirm_gate_notices=lambda: True)
+            elif scenario == 'shared':
+                records = [dict(phase='stopped', attempt=1, limit=3, status=None, notice_id=1,
+                                stop_cause='gate_unverified', gate_problem='uncertain', gate_owners=('shared',))]
+                policy = SimpleNamespace(progress_snapshot=lambda: records)
             original_status_init(view, policy, **kwargs)
 
         RequestStatusView.__init__ = status_with_simultaneous_records

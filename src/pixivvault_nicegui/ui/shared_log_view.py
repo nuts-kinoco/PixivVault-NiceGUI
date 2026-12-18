@@ -38,8 +38,9 @@ def render_log_entries(panel, entries):
 
 
 class SharedLogView:
-    def __init__(self, log, *, following=None):
+    def __init__(self, log, *, following=None, entry_filter=None):
         self.log = log
+        self.entry_filter = entry_filter
         self.client = ui.context.client
         self.closed = False
         self.expanded = True
@@ -100,7 +101,8 @@ class SharedLogView:
     def refresh(self):
         if self.closed or not self.root.visible or not self.expanded:
             return
-        entries = tuple(entry for entry in self.log.snapshot() if _visible(entry))
+        entries = tuple(entry for entry in self.log.snapshot()
+                        if (self.entry_filter is None or self.entry_filter(entry)) and _visible(entry))
         if entries == self._signature:
             return
         self._signature = entries

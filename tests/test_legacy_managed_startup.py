@@ -52,6 +52,7 @@ _ROOT_CONSUMERS = {
     'native_io_path', 'publish_rebuilt_ledger', 'rebuild_undecidable_ledger', 'replace',
     'require_no_unmigrated_root_stop', 'resolve_rebuilt_group', 'validate_media_roots', 'writer_fence',
     'source.is_relative_to',  # viewer_folders: a read-only check against the managed root.
+    'lightweight_backup.py:protect(managed_root)',  # Disallow backups in the artwork tree.
 }
 _SQLITE_TRANSIENTS = {
     '.pixivvault-legacy-author-sync.sqlite3-journal',
@@ -81,7 +82,11 @@ def _source_artwork_layout():
             if isinstance(node, ast.Call):
                 args = [*node.args, *(kw.value for kw in node.keywords)]
                 if any(ast.unparse(arg) in _ARTWORK_ROOTS for arg in args):
-                    consumers[ast.unparse(node.func)] = f'{path.name}:{node.lineno}'
+                    consumer = ast.unparse(node.func)
+                    # Do not allow any other helper merely because it is also called protect.
+                    if consumer == 'protect':
+                        consumer = f'{path.name}:{ast.unparse(node)}'
+                    consumers[consumer] = f'{path.name}:{node.lineno}'
             if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Div):
                 continue
             base = node.left
@@ -142,6 +147,26 @@ def test_indexless_artwork_root_preserves_existing_outputs_on_both_opens(old_art
             assert after == first_open
 
     assert (client.identity, client.urls, client.count) == (0, 0, 0)
+
+
+def test_indexless_managed_backup_protects_root_and_children(old_artwork_root):
+    from pixivvault_nicegui.lightweight_backup import (
+        LightweightBackupError, collect_service_backup_targets, create_lightweight_backup,
+    )
+
+    root = old_artwork_root
+    before = snapshot(root)
+    # Only the managed owner supplies the path; no fallback pixiv_download_root.
+    services = SimpleNamespace(managed_downloads=SimpleNamespace(root=root))
+    targets, protected = collect_service_backup_targets(services)
+    assert root in protected
+    receipt, = (root / 'outputs').glob('*/receipt.json')
+    assert receipt in {target.source for target in targets}
+    for destination in (root, root / 'outputs'):
+        with pytest.raises(LightweightBackupError) as error:
+            create_lightweight_backup(targets, destination, protected_roots=protected)
+        assert error.value.code == 'invalid_destination'
+    assert snapshot(root) == before
 
 
 def test_indexless_artwork_root_with_real_sibling_owners(tmp_path):

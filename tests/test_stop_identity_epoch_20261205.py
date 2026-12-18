@@ -14,7 +14,7 @@ from test_managed_network_stop_exact_reader import _cookie
 
 @pytest.mark.parametrize('mode', ('exact', 'shared-profile'))
 @pytest.mark.parametrize('status,route', ((401, 'author'), (403, 'author'), (403, 'work')))
-def test_durable_stop_revokes_only_account_rejections(tmp_path, mode, status, route):
+def test_observed_rejection_revokes_identity_even_on_work(tmp_path, mode, status, route):
     calls = []
 
     def reject(request, *_):
@@ -38,16 +38,20 @@ def test_durable_stop_revokes_only_account_rejections(tmp_path, mode, status, ro
             request('91')
         assert error.value.status_code == gate.snapshot().status_code == status
         assert len(calls) == 1
+        assert reader._verified_identity is None
+        assert reader._auth_epoch == proof.epoch + 1
+        with pytest.raises(AccountMismatch):
+            proof.verify_observed()
         if route == 'work':
-            assert reader.require_identity() == proof.account_id
-            proof.verify_observed()
-            # An already-latched work 403 does not establish a fresh account-level 403.
-            with pytest.raises(ManagedNetworkStopped):
+            # A latched refusal isn't a fresh response. The stale proof remains
+            # revoked and neither identity verification nor a direct GET can send.
+            with pytest.raises(ManagedNetworkStopped) as refused:
+                reader.require_identity()
+            assert refused.value.status_code == 403
+            with pytest.raises(ManagedNetworkStopped) as blocked:
                 reader._get('home', 'https://www.pixiv.net/', deadline=time.monotonic() + 5)
+            assert blocked.value.status_code == 403
             assert len(calls) == 1
-            proof.verify_observed()
-        else:
-            assert reader._verified_identity is None
             assert reader._auth_epoch == proof.epoch + 1
             with pytest.raises(AccountMismatch):
                 proof.verify_observed()

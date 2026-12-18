@@ -13,13 +13,15 @@ from nicegui import ui
 
 STATE_LABELS = {
     'queued': '待機中', 'running': '実行中', 'paused': '一時停止',
-    'stopping': '停止中', 'done': '完了', 'error': 'エラー', 'stopped': '停止',
+    'stopping': '停止処理中', 'done': '完了', 'error': 'エラー', 'stopped': '停止',
 }
 MIN_DETAIL_HEIGHT = 540
 
 
 class DownloadStatusDetails:
     """One owner/client. A tab roundtrip never recreates or hides the panel."""
+
+    REFRESH_INTERVAL_SECONDS = 1.0
 
     def __init__(self, owner, *, managed: bool):
         self.owner = owner
@@ -36,7 +38,6 @@ class DownloadStatusDetails:
             self.notice = ui.label('').props('role=status data-testid=download-detail-notice')
             with ui.column().classes('w-full gap-1 rounded px-3 py-2').style(
                     'max-height: 210px; overflow-y: auto; border: 1px solid var(--q-separator-color, #8b8b8b)') as self.panel:
-                self.selection_label = ui.label().props('data-testid=download-detail-selection')
                 self.queue_label = ui.label().props('data-testid=download-detail-queue')
                 self.destination_label = ui.label(
                     '保存先：専用管理フォルダー（元の画像・SQLiteは変更しません）' if managed else
@@ -46,6 +47,7 @@ class DownloadStatusDetails:
                 self.refresh_button = ui.button('状態を更新', icon='refresh',
                     on_click=self.refresh).props('flat dense data-testid=download-detail-refresh')
             self.panel.set_visibility(False)
+            self.timer = ui.timer(self.REFRESH_INTERVAL_SECONDS, self.refresh, immediate=False)
         self.root.props['data-expanded'] = 'false'
         self.button.props(f'aria-controls={self.panel.html_id}')
         payload = (f"{{epoch:document.getElementById('{self.owner.root.html_id}').dataset.epoch,"
@@ -88,11 +90,6 @@ class DownloadStatusDetails:
     def refresh(self):
         if self.owner.closed:
             return
-        selected = getattr(self.owner, 'selected', ())
-        count = len(selected)
-        author_targets = len(getattr(self.owner, 'author_targets', ())) if self.managed else 0
-        self.selection_label.set_text(
-            f'選択中：作品 {count}件' + (f'・作者 {author_targets}件' if self.managed else ''))
         jobs = getattr(self.owner.services, 'jobs', None)
         snapshot = getattr(jobs, 'snapshot', None) if jobs is not None else None
         if not callable(snapshot):
@@ -108,7 +105,7 @@ class DownloadStatusDetails:
                 summary = '現在のキューは0件です'
             self.queue_label.set_text('キュー：' + summary)
             active = sum(counts[s] for s in ('queued','running','paused','stopping'))
-            self.state_label.set_text(f'進行中 {active}件・選択中 {count}件')
+            self.state_label.set_text(f'進行中 {active}件')
         except Exception:
             self.state_label.set_text('キュー確認待ち')
             self.queue_label.set_text('現在のキュー状態を読み取れません。キュー画面で確認してください。')
@@ -116,7 +113,12 @@ class DownloadStatusDetails:
     def set_active(self, active):
         # Root visibility is owned by DemoShell. State is preserved, never
         # toggled/auto-collapsed while switching tabs.
-        self.button.set_enabled(bool(active) and not self.owner.closed)
-        self.refresh_button.set_enabled(bool(active) and not self.owner.closed)
+        active = bool(active) and not self.owner.closed
+        self.timer.active = active
+        self.button.set_enabled(active)
+        self.refresh_button.set_enabled(active)
         if active:
             self.refresh()
+
+    def close(self):
+        self.timer.cancel()

@@ -75,6 +75,15 @@ class RecommendationRemoteImages:
     def url(self, work_id, page_no=0, variant='view'):
         return self._checked(work_id, self._remote.url, page_no, variant)
 
+    def recommendation_thumbnail_identity(self, work_id):
+        # Catalog tokens change on shelf publication. The listing reference
+        # stays the same until a new source is published for this reader.
+        thumbnail = self.works[work_id].thumbnail
+        return id(self._remote.client), work_id, sha256(thumbnail.encode()).digest()
+
+    def listing_thumbnail_identity(self, work_id):
+        return self._remote.listing_thumbnail_identity(work_id)
+
     def has_verified_view_page(self, work_id, page_no):
         return self._checked(work_id, self._remote.has_verified_view_page, page_no)
 
@@ -159,6 +168,19 @@ def _record(work):
         page_count_known=work.page_count is not None or work.illust_type == 2)
 
 
+def read_remote_viewer_record(reader, work_id):
+    """Resolve the displayed work and its media type through the bound reader."""
+    read = getattr(reader, 'get_discovery_work', None)
+    if not callable(read):
+        raise RecommendationMediaUnavailable()
+    raw = read(work_id)
+    candidate = RecommendationWork.from_record(raw)
+    if candidate.work_id != work_id or candidate.illust_type is None or not candidate.author_id:
+        raise RecommendationMediaUnavailable()
+    return replace(_record(candidate), x_restrict=candidate.x_restrict,
+                   first_view_url=raw.get('first_view_url') if type(raw) is dict else None)
+
+
 def _local_snapshot(services):
     """Observe a local catalog inside one retained, immutable version."""
     acquire = getattr(services, 'acquire_library_images', None)
@@ -186,7 +208,7 @@ def _local_snapshot(services):
 class RecommendationMediaSnapshot:
     """Two borrowed service catalogs at most; never own or close the reader."""
 
-    def __init__(self, services, works, *, view_observer=None):
+    def __init__(self, services, works, *, view_observer=None, previous=None):
         self.services = services
         self.closed = False
         self.works = {}
@@ -229,6 +251,9 @@ class RecommendationMediaSnapshot:
                     # A read-only/offline profile may have no remote image
                     # capability. It still displays saved metadata/local data.
                     self.remote_pin = None
+            for pin, label in ((self.local_pin, 'local_pin'), (self.remote_pin, 'remote_pin')):
+                if isinstance(pin, PinnedLibraryImages):
+                    pin.reuse_list_thumbnails(getattr(previous, label, None))
         except BaseException:
             self.close()
             raise
@@ -280,10 +305,14 @@ class RecommendationMediaSnapshot:
         work = self._require(work_id)
         self.ensure_source(work_id)
         if work_id in self.reserved:
-            return self.local_pin.url(work_id, 0, 'thumb')
-        if self.remote_pin is None or not work.thumbnail_url:
+            pin = self.local_pin
+        elif self.remote_pin is not None and work.thumbnail_url:
+            pin = self.remote_pin
+        else:
             return None
-        return self.remote_pin.url(work_id, 0, 'thumb')
+        if isinstance(pin, PinnedLibraryImages):
+            return pin.registry.recommendation_thumbnail_url(pin.token, work_id)
+        return pin.url(work_id, 0, 'thumb')
 
     def capture_display(self, groups, *, lineage=True, view_lookup=None):
         """Retain existing PNG bytes for this draw without touching LRU recency."""
@@ -432,17 +461,10 @@ class RecommendationMediaSnapshot:
         self.ensure_source(work_id)
         reader = (getattr(self.services, 'live_client', None)
                   or getattr(getattr(self.services, 'ranking_source', None), 'reader', None))
-        read = getattr(reader, 'get_discovery_work', None)
-        if not callable(read):
+        record = read_remote_viewer_record(reader, work_id)
+        if work.author_id and record.author_id != work.author_id:
             raise RecommendationMediaUnavailable()
-        raw = read(work_id)
-        candidate = RecommendationWork.from_record(raw)
-        if (candidate.work_id != work_id or candidate.illust_type is None
-                or not candidate.author_id
-                or (work.author_id and candidate.author_id != work.author_id)):
-            raise RecommendationMediaUnavailable()
-        return replace(_record(candidate), x_restrict=candidate.x_restrict,
-                       first_view_url=raw.get('first_view_url') if type(raw) is dict else None)
+        return record
 
     @property
     def borrowed_view_observer(self):

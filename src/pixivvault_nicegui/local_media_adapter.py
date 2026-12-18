@@ -9,7 +9,6 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections import defaultdict, OrderedDict
 from contextlib import contextmanager
-from io import BytesIO
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -21,6 +20,7 @@ from zipfile import ZipFile, BadZipFile
 
 from PIL import Image, UnidentifiedImageError
 
+from .image_budget import MAX_ORIGINAL_PIXELS as _MAX_PIXELS, DimensionLimit, open_bounded_image, thumbnail_png
 from .library_models import LibrarySnapshot
 from .media import ImageBlob
 
@@ -29,7 +29,6 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _IMAGE = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 _COVER_IMAGE = _IMAGE | {".gif"}
 _MAX_FILE = 24 * 1024 * 1024
-_MAX_PIXELS = 28_000_000
 _MAX_MEMBERS = 100_000
 _MAX_RATIO = 200
 _MAX_FILES = 250_000
@@ -876,18 +875,13 @@ class ReadonlyLocalMediaCatalog:
                     with self._lock:
                         if self._closed or generation != self._generation:
                             raise MediaUnavailable("obsolete image request")
-                    with Image.open(BytesIO(data)) as img:
-                        if img.width * img.height > _MAX_PIXELS:
-                            raise MediaUnavailable("image dimension limit")
-                        img.draft("RGB", (192, 192))
-                        img.thumbnail((192, 192))
-                        output = BytesIO()
-                        img.convert("RGBA" if "A" in img.getbands() or "transparency" in img.info
-                                    else "RGB").save(output, format="PNG")
-                png = output.getvalue()
+                    with open_bounded_image(data, max_pixels=_MAX_PIXELS) as img:
+                        png = thumbnail_png(img)
                 blob = ImageBlob(png, "image/png", '"' + hashlib.sha256(png).hexdigest() + '"')
         except MediaAmbiguous:
             raise
+        except DimensionLimit as exc:
+            raise MediaUnavailable("image dimension limit") from exc
         except (OSError, BadZipFile, UnidentifiedImageError, Image.DecompressionBombError,
                 ValueError, KeyError, NotImplementedError, zlib.error) as exc:
             raise MediaUnavailable("media read failed") from exc

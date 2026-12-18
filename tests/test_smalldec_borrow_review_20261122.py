@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
@@ -37,9 +38,14 @@ def app_vault(tmp_path, monkeypatch):
     root = tmp_path / 'vault'
     protection = Protection()
     monkeypatch.delenv('PIXIVVAULT_PREMIUM_STARTUP', raising=False)
-    monkeypatch.setattr(premium_gate, 'SALT', CHECK[0])
-    monkeypatch.setattr(premium_gate, 'VERIFIER', CHECK[1])
-    monkeypatch.setattr(premium_gate, 'ITERATIONS', CHECK[2])
+    salt, verifier, iterations = CHECK
+    settings = tmp_path / 'local-constants.json'
+    settings.write_text(json.dumps({
+        'premium_salt_hex': salt.hex(),
+        'premium_verifier_hex': verifier.hex(),
+        'premium_iterations': iterations,
+    }), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(settings))
     monkeypatch.setattr(premium_gate, '_dpapi', protection)
     monkeypatch.setattr(external_vault_autounlock, '_dpapi', protection)
 

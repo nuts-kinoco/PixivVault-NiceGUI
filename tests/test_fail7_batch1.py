@@ -121,7 +121,7 @@ async def test_x09_missing_summary_visible_in_product_dialog(tmp_path):
             assert view._trash_state == 'ready'
             assert '0件' in view.trash_copy_count.text
             assert '2ページ' in view.trash_excluded.text
-            assert '実体が見つからない隔離コピー: 2件' in view.trash_status.text
+            assert 'ファイルが見つからない項目: 2件' in view.trash_status.text
             view.close()
     finally:client.delete();source.close();owner.close()
 

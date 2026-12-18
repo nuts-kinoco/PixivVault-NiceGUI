@@ -4,6 +4,8 @@ import sqlite3
 from dataclasses import replace
 from uuid import uuid4
 from nicegui import ui
+from .artwork_status import DETAIL_UNCONFIRMED
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..author_media import AuthorMediaCandidate, AuthorTargetChanged, AuthorZipSettingChanged
 from .job_views import _accepted_call, _browser_event
 
@@ -221,12 +223,18 @@ class AuthorMediaView:
         try:
             rows=[]
             setting_source=getattr(getattr(self.services,'author_media',None),'author_target',None)
+            preview = self.services.author_media_preview
+            save_read = getattr(self.services, '_run_save_read', None)
+            reader = getattr(self.services, 'live_client', None)
             for author in snapshot[1]:
                 setting_before=(await asyncio.to_thread(setting_source,author.user_id)
                                 if snapshot[2]=='author' and callable(setting_source) else None)
-                found=await asyncio.to_thread(self.services.author_media_preview,author.user_id,
-                    target_type=None if snapshot[2]=='author' else snapshot[2],
-                    novel_format=snapshot[3],ugoira_format=snapshot[4])
+                options = dict(target_type=None if snapshot[2] == 'author' else snapshot[2],
+                               novel_format=snapshot[3], ugoira_format=snapshot[4])
+                if save_read is None:
+                    found = await asyncio.to_thread(preview, author.user_id, **options)
+                else:
+                    found = await save_read(reader, preview, author.user_id, **options)
                 if not self._valid() or self.generation!=generation or self._snapshot()!=snapshot:
                     return False
                 if setting_before is not None:
@@ -324,6 +332,7 @@ class AuthorMediaView:
                 or self.selection_snapshot!=self._snapshot()): return False
         self.busy=True
         accepted=0; failed=False; setting_changed=False
+        unconfirmed=False
         generation=self.generation
         origins={a.user_id:a.origin for a in self.selection_snapshot[1]}
         self.render()
@@ -339,6 +348,9 @@ class AuthorMediaView:
                 try:
                     await _accepted_call(self.services.enqueue_author_media,candidate,operation,
                                          origin=origins[candidate.author_id])
+                except ArtworkDetailUnconfirmed:
+                    unconfirmed=True; failed=True
+                    break
                 except AuthorTargetChanged:
                     setting_changed=True; failed=True
                     self._changed()
@@ -348,7 +360,9 @@ class AuthorMediaView:
                 self.selected.discard(candidate.key); accepted+=1
                 self.operations.pop(signature,None)
             if self._valid():
-                if setting_changed:
+                if unconfirmed:
+                    self.status.set_text(f'{accepted} 件を受付しました。' + DETAIL_UNCONFIRMED)
+                elif setting_changed:
                     self.status.set_text(
                         f'{accepted} 件を受付しました。別の画面で作者設定が変更されました。'
                         '差分を再確認してから未受付分を選んでください')

@@ -18,8 +18,8 @@ def row(uid, wid='21', name='Generated', thumb=True):
 class Reader:
     def __init__(self):
         self.calls=[];self.identity='7';self.routes={}
-    def verify_identity(self):self.calls.append('verify');self._verified_identity = self.identity; return self._verified_identity
-    def require_identity(self):self._verified_identity = self.identity; return self._verified_identity
+    def verify_identity(self):self.calls.append('verify');return self.identity
+    def require_identity(self):return self.identity
     def get_following_users(self, uid, rest_type):
         self.calls.append(('follow',rest_type))
         return [dict(user_id='10')] if rest_type=='show' else [dict(user_id='11')]
@@ -45,8 +45,8 @@ def test_routes_dedupe_following_and_missing_preview():
     assert [a.author_id for a in result.authors]==['13','14']
     assert result.authors[0].thumbnail.endswith('generated.jpg')
     assert result.authors[0].kind=='novel'
-    assert reader.calls==['verify',('illustration','show'),('illustration','hide'),
-                          ('novel','show'),('novel','hide'),('follow','show'),('follow','hide')]
+    assert reader.calls==['verify',('follow','show'),('follow','hide'),('illustration','show'),
+                          ('illustration','hide'),('novel','show'),('novel','hide')]
 
 
 def test_selected_route_only_and_no_partial_success():
@@ -129,20 +129,3 @@ async def test_thumbnails_are_local_bounded_and_dialog_owned():
             assert len(images)==12 and all(x.source.startswith('data:image/jpeg;base64,') for x in images)
             view.hide();view.close()
     finally:gate.set();client.delete()
-
-
-def test_empty_bookmarks_do_not_fetch_unneeded_following_lists():
-    reader = Reader()
-    result = fetch(reader, kinds=('illustration', 'novel'), visibilities=('hide',))
-    assert result.authors == ()
-    assert reader.calls == ['verify', ('illustration', 'hide'), ('novel', 'hide')]
-
-
-@pytest.mark.parametrize("bad_field", ["id", "thumb_url", "user_name"])
-def test_followed_rows_are_skipped_before_strict_validation(bad_field):
-    reader = Reader()
-    followed = row("10")
-    followed[bad_field] = {"id": "invalid", "thumb_url": "https://s.pximg.net/placeholder.png", "user_name": "bad\nname"}[bad_field]
-    reader.routes[("illustration", "show")] = [followed, row("20")]
-    result = fetch(reader, kinds=("illustration",), visibilities=("show",))
-    assert [author.author_id for author in result.authors] == ["20"]

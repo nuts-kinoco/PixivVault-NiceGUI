@@ -962,7 +962,7 @@ class ManagedScheduler:
         return path.is_file()
 
 
-def _require_managed_network_allowed(services):
+def _require_managed_network_allowed(services, *, wait_for_contention=False):
     """Check the same durable GET stop used by managed reader/job admission.
 
     Never treat missing/indeterminate state as permission. Synthetic services
@@ -970,7 +970,11 @@ def _require_managed_network_allowed(services):
     """
     integration = getattr(services, 'managed_network_stop', None)
     if integration is not None:
-        integration.require_allowed()
+        if wait_for_contention:
+            from .request_policy import check_read_gate
+            check_read_gate(integration.require_allowed)
+        else:
+            integration.require_allowed()
 
 
 def _dispatch_account(ledger):
@@ -998,7 +1002,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
     must be preconfigured in isolated managed settings, not inferred from a
     legacy database. A fresh owner capability is scoped to this one dispatch.
     """
-    _require_managed_network_allowed(services)
+    _require_managed_network_allowed(services, wait_for_contention=True)
     if getattr(services, 'author_media', None) is not None:
         return submit_author_media_batch(services, author_ids, cancellation=cancellation,
             max_items=max_items, ledger=ledger, slot=slot, displayed_owner=displayed_owner)
@@ -1040,7 +1044,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
         full_reader = getattr(reader, 'get_author_artworks_complete', None)
         if not callable(full_reader):
             raise ScheduleError('complete author inventory is required')
-        _require_managed_network_allowed(services)
+        _require_managed_network_allowed(services, wait_for_contention=True)
         scope = AccountScope(reader.verify_identity(), reader)
         if bound is not None:
             require_same_account(bound, scope.account_id)
@@ -1049,7 +1053,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
         for author_id in verified_authors:
             if cancellation.is_set() or services.closing:
                 break
-            _require_managed_network_allowed(services)
+            _require_managed_network_allowed(services, wait_for_contention=True)
             scope.verify_current(services)
             # No fallback to partial/masked inventories: fail closed.
             listing = OwnedListing(scope, author_id, 'illust', tuple(full_reader(author_id)))
@@ -1066,7 +1070,7 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
             deferred_ids = ledger.deferred_ids(author_id) if ledger is not None else frozenset()
             ordered_works = sorted(works, key=lambda work: (work['id'] not in deferred_ids, -int(work['id'])))
             for work_index, work in enumerate(ordered_works):
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 scope.verify_current(services)
                 if cancellation.is_set() or services.closing:
                     if ledger is not None:
@@ -1255,7 +1259,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
     Complete inventories are fetched before admitting an author's first item.
     Deferred keys retain their media namespace; old bare static keys survive.
     """
-    _require_managed_network_allowed(services)
+    _require_managed_network_allowed(services, wait_for_contention=True)
     from .author_media import AuthorMediaCandidate, identifier
     from .author_download import Difference
     from .job_service import UNFINISHED
@@ -1275,7 +1279,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
     try:
         for aid in authors:
             if cancellation.is_set() or services.closing: break
-            _require_managed_network_allowed(services)
+            _require_managed_network_allowed(services, wait_for_contention=True)
             listing = services.author_media_preview_owned(aid, expected_account=bound)
             if type(listing) is not OwnedListing or listing.author_id != aid:
                 raise AccountMismatch()
@@ -1291,7 +1295,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
             backlog=ledger.deferred_ids(aid) if ledger else frozenset()
             rows=sorted(rows,key=lambda c:(c.key not in backlog,-int(c.work_id),c.kind))
             for c in rows:
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 listing.scope.verify_current(services)
                 if (c.kind == 'illustration' and c.difference == Difference.MISSING
                         and c.prior_token is not None):
@@ -1308,7 +1312,7 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     if ledger is not None:
                         deferred_writer.defer_work(author_id=aid,work=c.deferred_work(),now=datetime.now(timezone.utc))
                     continue
-                _require_managed_network_allowed(services)
+                _require_managed_network_allowed(services, wait_for_contention=True)
                 if sum(j.state in UNFINISHED for j in services.jobs.snapshot())>=max_items:
                     deferred+=1
                     if ledger is not None:
@@ -1441,7 +1445,8 @@ class ManagedScheduleRunner:
         try:
             self.dispatch(slot, cancellation)
         except Exception as error:
-            outcome = 'blocked' if isinstance(error, ManagedNetworkStopped) else 'failed'
+            outcome = ('blocked' if isinstance(error, ManagedNetworkStopped)
+                       or getattr(error, 'process_rate_stopped', False) else 'failed')
             if claimed:
                 try:
                     self.ledger._complete(slot, succeeded=False)
@@ -1655,7 +1660,7 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
             if ledger is not None:
                 ledger.finish_dispatch(slot, status='empty', accepted=0, deferred=0, error_code='run_active', account_id=bound)
             return {'accepted': 0, 'deferred': 0, 'authors': 0}
-        _require_managed_network_allowed(services)
+        _require_managed_network_allowed(services, wait_for_contention=True)
         dispatch = {} if ledger is None else {'dispatch': _BatchDispatch(ledger, slot, account, bound)}
         # The owned dispatch row is already reserved. Do not hold the following
         # lock across the batch ledger's own transaction and lock ordering.

@@ -11,6 +11,8 @@ from test_external_vault import FixtureTransport
 from test_required_vault_controls import legacy_packet
 from test_oauth_send_boundary import make_vault
 
+pytestmark = pytest.mark.usefixtures("synthetic_vault_device_settings")
+
 
 PASSWORD = 'generated-only-password'
 

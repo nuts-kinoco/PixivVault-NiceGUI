@@ -33,9 +33,9 @@ async def test_calendar_has_named_dialog_and_safe_initial_focus():
         try:
             view.open_calendar()
             assert view.calendar_dialog.props.get('aria-label') == 'ランキングの日付を選択'
-            cancel = next(element for element in view.calendar_dialog.descendants()
-                          if element.props.get('data-testid') == 'ranking-date-cancel')
-            assert 'data-autofocus' in cancel.props
+            date_input = next(element for element in view.calendar_dialog.descendants()
+                              if element.props.get('data-testid') == 'ranking-date')
+            assert date_input.props.get('autofocus') is True
         finally:
             view.close()
             client.delete()

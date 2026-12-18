@@ -225,8 +225,9 @@ async def test_empty_connected_legacy_db_does_not_duplicate_managed_tools(tmp_pa
                     await asyncio.sleep(0.01)
             assert not legacy.state.records
             assert legacy.root.visible
-            assert '失敗はありません' in legacy.empty.text
-            assert shell.job_views['failed'].root.visible
+            assert legacy.empty.visible and legacy.empty.text == '失敗した取得はありません'
+            managed = shell.job_views['failed']
+            assert not managed.root.visible and not managed.pager.visible and not legacy.pages.row.visible
     finally:
         if shell is not None:
             with client: shell.close()

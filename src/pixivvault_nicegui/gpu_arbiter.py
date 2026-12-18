@@ -26,7 +26,7 @@ def check_gpu_stop(stop):
 
 _LEASE_CALL_TIMEOUT = 8
 _LEASE_RETRY_SECONDS = 2
-_SHARED_LEASE_SCRIPT = Path(r'S:\Work\_tmp\_gpu_lease\lease.py')
+_SHARED_LEASE_SCRIPT = Path('REVIEW_ONLY_NO_LEASE')
 
 
 def cuda_memory_pressure(error):

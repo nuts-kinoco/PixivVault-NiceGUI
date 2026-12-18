@@ -11,17 +11,8 @@ import pytest
 import pixivvault_nicegui.external_vault_transport as transport_module
 from pixivvault_nicegui.external_vault import ExternalVaultService,VaultError
 from pixivvault_nicegui.external_vault_transport import ShaftTransport,UrlopenVaultRequest
-from stage5_generated_shared_owner import generated_shared_scope
 from test_external_vault import FixtureCrypto,profile
 from vault_tls_loopback_fixture import LoopbackTLS,CA
-
-
-@pytest.fixture(autouse=True)
-def no_network():
-    """全体実行の required_network_guard を、この module だけ置き換える。
-    この試験は実際の loopback TCP/TLS 接続が目的で、Session の RestrictedSocket と
-    DNS 差し替えが 127.0.0.1 の試験サーバー以外への接続・名前解決を禁止する。"""
-    yield
 
 
 class Session:
@@ -68,7 +59,6 @@ class Session:
             # Explicit synthetic permission for this localhost-only transport
             # fixture. Socket/DNS/certificate fences below remain unchanged.
             self.transport.bind_premium_authorization(lambda:None)
-            self.transport.bind_shared_pixiv_stop(generated_shared_scope(tmp_path))
             original=self.transport._socket_fence.register
             @contextmanager
             def register(sock,epoch):
@@ -162,6 +152,32 @@ def test_real_tls_validates_localhost_and_uses_owned_connection(session_factory,
     assert session.client_context.check_hostname and session.client_context.verify_mode==ssl.CERT_REQUIRED
     assert session.server.accepted==1 and len(session.server.requests)==1
     evidence(record_property,session,'verified-localhost')
+
+
+@pytest.mark.parametrize('status', [200, 403])
+def test_partial_status_observation_keeps_the_fence_clean(session_factory, monkeypatch, status):
+    session = session_factory(status=status)
+    monkeypatch.setattr(transport_module, 'APP_READ_ROUTES', (session.destination,))
+    sendall = ssl.SSLSocket.sendall
+
+    def send_partial_status(sock, data, *args, **kwargs):
+        if sock.server_side and data.startswith(b'HTTP/1.1 '):
+            data = data.split(b'\r\n', 1)[0]
+        return sendall(sock, data, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLSocket, 'sendall', send_partial_status)
+    observations = []
+    fence = session.transport._socket_fence
+    with pytest.raises(VaultError, match='transport-failed'):
+        session.transport.request.fenced_request(
+            'GET', session.destination, headers={}, body=None, timeout=3,
+            fence=fence, epoch=fence.snapshot(), validate=lambda: None,
+            observe_status=lambda observed, *, complete: observations.append((observed, complete)),
+        )
+    expected = [(403, False)] if status == 403 else []
+    assert observations == expected + [(None, False)]
+    assert len(session.server.requests) == 1
+    assert not session.registered and not fence.revocation_unverified
 
 
 def test_wrong_hostname_rejected_with_verification_enabled(session_factory,record_property):

@@ -32,6 +32,11 @@ if hasattr(os, 'register_at_fork'):
     os.register_at_fork(after_in_child=_after_fork)
 
 
+def holds_writer_fence() -> bool:
+    """A nested read must never invite another thread into its writer."""
+    return bool(getattr(_THREAD, 'depths', None))
+
+
 @contextmanager
 def _local_fence(lock, blocking):
     from .managed_downloads import ManagedDownloadError

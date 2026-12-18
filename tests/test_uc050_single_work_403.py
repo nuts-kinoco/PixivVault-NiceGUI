@@ -11,6 +11,7 @@ import pytest
 from PIL import Image
 
 from pixivvault_nicegui import owned_https
+from pixivvault_nicegui.account_scope import AccountMismatch, AccountScope
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
 from pixivvault_nicegui.job_failure import job_failure_text
 from pixivvault_nicegui.job_service import JobService
@@ -23,11 +24,14 @@ from pixivvault_nicegui.managed_network_stop_shared_scope import (
 )
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
 from pixivvault_nicegui.managed_novel_jobs import ManagedNovelJobs, NovelJobIntent, PinnedNovelSource
-from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected, TransportFailed, _read_response
+from pixivvault_nicegui.pixiv_read_client import (
+    AuthenticationMissing, HTTPStatusRejected, TransportFailed, _read_response,
+)
 from pixivvault_nicegui.preferences import RequestPreferences
 from pixivvault_nicegui.request_policy import RequestRetryPolicy
 from pixivvault_nicegui.ugoira_practical import PinnedUgoiraSource, PracticalUgoiraJobs, UgoiraSelection
 from pixivvault_nicegui.ui.job_views import _failure_category
+from pixivvault_nicegui.ui.network_stop_message import network_stop_message
 from pixivvault_nicegui.ui.request_status_view import retry_status_text
 from stage5_generated_shared_owner import generated_shared_scope
 from test_stage5_r1_shared_stop_transport import generated_owners
@@ -154,28 +158,47 @@ def assert_blocked(local, shared):
     assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'3'
 
 
-def test_owned_json_403_retains_identity_and_next_work_can_continue(tmp_path, monkeypatch):
+def assert_no_followup(reader, local, shared, paths):
+    """UC-050 (2026-12-15): first 403 stops all work until formal recovery."""
+    before = paths.copy()
+    assert_blocked(local, shared)
+    assert reader._verified_identity is None
+    with pytest.raises(ManagedNetworkStopped) as denied:
+        get(reader, 'novel', '/ajax/novel/125')
+    assert denied.value.status_code == 403
+    assert_blocked(local, shared)
+    assert paths == before
+
+
+def test_owned_json_403_revokes_identity_and_blocks_next_work(tmp_path, monkeypatch):
     def response(path):
         return (403, 'application/json', DENIED, {}) if '/123/' in path else (200, 'application/json', PAGE, {})
 
     with session(tmp_path, monkeypatch, response) as (reader, local, shared, paths, markers):
         epoch = reader._auth_epoch
-        with pytest.raises(HTTPStatusRejected) as rejected:
+        with pytest.raises(ManagedNetworkStopped) as stopped:
             get(reader, path='/ajax/illust/123/pages')
-        assert rejected.value.single_work_denied is True
-        assert 'fictional response detail' not in str(rejected.value)
-        assert markers and set(markers) == {_PENDING_GET_BYTES + b'c'}
-        assert reader._verified_identity == '55' and reader._auth_epoch == epoch
-        assert not local.snapshot().blocked and not shared.snapshot().blocked
-        assert not shared.inflight_path.exists()
-        assert not retry_status_text(reader._retry_policy.progress_snapshot())
-        assert get(reader)[0]['urls']['original'].endswith('124_p0.png')
-        assert paths == ['/ajax/illust/123/pages', '/ajax/illust/124/pages']
+        assert stopped.value.status_code == 403
+        notice = network_stop_message(stopped.value)
+        progress = retry_status_text(reader._retry_policy.progress_snapshot())
+        for text in (notice, progress):
+            assert '403' in text and 'アクセス拒否' in text and '取得全体' in text
+            assert '取得停止の確認・回復' in text and '解除できません' in text
+            assert '停止履歴を消さず' in text
+            assert all(word not in text for word in ('続けます', '復旧後', '手動で再開', '再開してください'))
+            assert 'fictional response detail' not in text
+        assert 'fictional response detail' not in str(stopped.value)
+        assert not markers
+        assert reader._auth_epoch == epoch + 1
+        assert_no_followup(reader, local, shared, paths)
+        with pytest.raises(ManagedNetworkStopped):
+            get(reader)
+        assert paths == ['/ajax/illust/123/pages']
 
 
 @pytest.mark.parametrize('statuses', [(403, 403, 403), (403, 404, 403, 404, 403),
                                        (200, 403, 200, 403, 200, 403, 200, 403, 200, 403)])
-def test_escalates_at_threshold_and_blocks_next_send(tmp_path, monkeypatch, statuses):
+def test_first_403_blocks_every_remaining_send(tmp_path, monkeypatch, statuses):
     replies = iter(statuses)
 
     def response(path):
@@ -183,22 +206,15 @@ def test_escalates_at_threshold_and_blocks_next_send(tmp_path, monkeypatch, stat
         return status, 'application/json', PAGE if status == 200 else DENIED, {}
 
     with session(tmp_path, monkeypatch, response) as (reader, local, shared, paths, _):
-        for status in statuses[:-1]:
-            if status == 200:
-                assert get(reader)
-            else:
-                with pytest.raises(HTTPStatusRejected) as rejected:
-                    get(reader)
-                assert rejected.value.status_code == status
-                assert rejected.value.single_work_denied is (status == 403)
-        with pytest.raises(ManagedNetworkStopped) as stopped:
-            get(reader)
-        assert stopped.value.status_code == 403
-        assert_blocked(local, shared)
-        assert reader._verified_identity is None
-        with pytest.raises(ManagedNetworkStopped):
-            get(reader)
-        assert len(paths) == len(statuses)
+        first = statuses.index(403)
+        for status in statuses[:first]:
+            assert status == 200 and get(reader)
+        for _ in statuses[first:]:
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                get(reader)
+            assert stopped.value.status_code == 403
+            assert len(paths) == first + 1
+        assert_no_followup(reader, local, shared, paths)
 
 
 @pytest.mark.parametrize('kind,path,verified,content_type,body', [
@@ -229,63 +245,58 @@ def test_cdn_json_403_persists_both_gates(tmp_path, monkeypatch):
         assert len(paths) == 1
 
 
-def test_interrupted_403_body_preserves_deferred_marker(tmp_path, monkeypatch):
+def test_403_stops_before_interrupted_body(tmp_path, monkeypatch):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {'interrupt': True})) as (
             reader, local, shared, paths, markers):
-        with pytest.raises(ManagedNetworkGateStorageError):
+        with pytest.raises(ManagedNetworkStopped) as stopped:
             get(reader)
-        assert markers == [_PENDING_GET_BYTES + b'c']
-        assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'c'
-        with pytest.raises(SharedGetOutcomeUncertain):
-            generated_shared_scope(tmp_path).gate.snapshot()
+        assert stopped.value.status_code == 403
+        assert not markers
+        assert generated_shared_scope(tmp_path).gate.snapshot().status_code == 403
+        assert_no_followup(reader, local, shared, paths)
         assert len(paths) == 1
 
 
 @pytest.mark.parametrize('failure', ['interrupt_headers', 'truncate_headers'])
-def test_interrupted_403_headers_preserve_deferred_marker(tmp_path, monkeypatch, failure):
+def test_403_status_line_stops_before_incomplete_headers(tmp_path, monkeypatch, failure):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', b'', {failure: True})) as (
-            reader, _, shared, paths, _):
-        with pytest.raises(SharedGetOutcomeUncertain):
+            reader, local, shared, paths, markers):
+        with pytest.raises(ManagedNetworkStopped) as stopped:
             get(reader)
-        assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'c'
-        with pytest.raises(SharedGetOutcomeUncertain):
-            generated_shared_scope(tmp_path).gate.snapshot()
+        assert stopped.value.status_code == 403
+        assert not markers
+        assert generated_shared_scope(tmp_path).gate.snapshot().status_code == 403
+        assert_no_followup(reader, local, shared, paths)
         assert len(paths) == 1
 
 
-@pytest.mark.parametrize('coding, chunk_end, trailer, complete', [
-    ('chunked', b'\r\n', b'\r\n', True),
-    ('chunked', b'\r\n', b'', False),
-    ('chunked', b'XX', b'\r\n', False),
-    ('chunked ', b'\r\n', b'\r\n', True),
-    ('chunked ', None, None, False),
+@pytest.mark.parametrize('coding, chunk_end, trailer', [
+    ('chunked', b'\r\n', b'\r\n'),
+    ('chunked', b'\r\n', b''),
+    ('chunked', b'XX', b'\r\n'),
+    ('chunked ', b'\r\n', b'\r\n'),
+    ('chunked ', None, None),
 ])
-def test_403_chunked_framing_requires_complete_delimiters(tmp_path, monkeypatch, coding, chunk_end, trailer, complete):
+def test_403_stops_independently_of_chunk_delimiters(tmp_path, monkeypatch, coding, chunk_end, trailer):
     body = DENIED if chunk_end is None else (
         f'{len(DENIED):x}\r\n'.encode('ascii') + DENIED + chunk_end + b'0\r\n' + trailer
     )
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', body, {'chunked': coding})) as (
-            reader, local, shared, paths, _):
-        if complete:
-            with pytest.raises(HTTPStatusRejected) as rejected:
-                get(reader)
-            assert rejected.value.single_work_denied
-            assert not local.snapshot().blocked and not shared.snapshot().blocked
-        else:
-            with pytest.raises(SharedGetOutcomeUncertain):
-                get(reader)
-            assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'c'
-            with pytest.raises(SharedGetOutcomeUncertain):
-                generated_shared_scope(tmp_path).gate.snapshot()
+            reader, local, shared, paths, markers):
+        with pytest.raises(ManagedNetworkStopped):
+            get(reader)
+        assert not markers
+        assert_no_followup(reader, local, shared, paths)
         assert len(paths) == 1
 
 
-def test_close_delimited_403_cannot_prove_a_complete_body(tmp_path, monkeypatch):
+def test_close_delimited_403_stops_before_body(tmp_path, monkeypatch):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {'close_delimited': True})) as (
-            reader, _, shared, paths, _):
-        with pytest.raises(SharedGetOutcomeUncertain):
+            reader, local, shared, paths, markers):
+        with pytest.raises(ManagedNetworkStopped):
             get(reader)
-        assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'c'
+        assert not markers
+        assert_no_followup(reader, local, shared, paths)
         assert len(paths) == 1
 
 
@@ -311,6 +322,8 @@ def test_managed_queue_records_403_and_honors_admission(tmp_path, monkeypatch, c
             return 200, 'text/html', b'<meta id="meta-global-data" content="{&quot;userData&quot;:{&quot;id&quot;:&quot;55&quot;}}">', {}
         if path == '/ajax/user/extra':
             return 200, 'application/json', b'{"error":false,"body":{"id":"55"}}', {}
+        if path == '/ajax/user/24/profile/illusts':
+            return 200, 'application/json', b'{"error":false,"body":{"works":{}}}', {}
         if path == '/ajax/illust/123/pages':
             return 403, content_type, DENIED, {}
         if path == '/ajax/illust/124/pages':
@@ -328,29 +341,36 @@ def test_managed_queue_records_403_and_honors_admission(tmp_path, monkeypatch, c
         try:
             queue.enqueue('pixiv-illust', '123', 'First', operation_id='first')
             queue.enqueue('pixiv-illust', '124', 'Second', operation_id='second')
-            soft = content_type == 'application/json'
-            jobs = wait_jobs(queue, {'123': 'error', '124': 'done' if soft else 'paused'})
-            if soft:
-                assert jobs['123'].error_code == 'http_forbidden'
-                assert _failure_category(jobs['123']) == 'permission_age'
-                message = job_failure_text(jobs['123'].error_code)
-                assert 'HTTP 403' in message and 'fictional response detail' not in message
-                assert (writer.root / jobs['124'].result).is_file()
-                assert len(writer.saved_receipts()) == 1
-                assert not local.snapshot().blocked and not shared.snapshot().blocked
-                assert not retry_status_text(reader._retry_policy.progress_snapshot())
-                assert paths[-2:] == ['/ajax/illust/124/pages', image]
-            else:
-                assert jobs['123'].error_code != 'http_forbidden'
-                assert jobs['124'].error_code == 'admission_blocked'
-                assert_blocked(local, shared)
-                assert paths == ['/', '/ajax/user/extra', '/ajax/illust/123/pages']
+            states = {'123': 'error', '124': 'paused'}
+            jobs = wait_jobs(queue, states)
+            assert jobs['123'].error_code == 'network_stopped'
+            message = job_failure_text(jobs['123'].error_code)
+            assert '取得停止' in message and '取得停止の確認・回復' in message
+            assert all(word not in message for word in ('復旧後', '手動で再開', '再開してください'))
+            assert '続けます' not in message and 'fictional response detail' not in message
+            assert '403' in retry_status_text(reader._retry_policy.progress_snapshot())
+            second = jobs['124']
+            assert second.error_code == 'admission_blocked'
+            assert_blocked(local, shared)
+            # A queue Resume cannot clear STOP. A subsequent Cancel must stick.
+            assert queue.control(second.job_id, 'resume', second.revision)
+            paused = wait_jobs(queue, states)['124']
+            assert paused.revision >= second.revision + 2
+            assert paused.error_code == 'admission_blocked'
+            assert queue.control(paused.job_id, 'stop', paused.revision)
+            cancelled = wait_jobs(queue, {'123': 'error', '124': 'stopped'})['124']
+            assert not queue.control(cancelled.job_id, 'resume')
+            assert not queue.control(cancelled.job_id, 'retry')
+            assert not writer.saved_receipts()
+            assert_blocked(local, shared)
+            assert paths == ['/', '/ajax/user/extra', '/ajax/user/24/profile/illusts',
+                             '/ajax/illust/123/pages']
         finally:
             queue.close()
             writer.close()
 
 
-def test_novel_queue_preserves_forbidden_code(tmp_path, monkeypatch):
+def test_novel_queue_stops_without_sending_next_novel(tmp_path, monkeypatch):
     def response(path):
         if path == '/ajax/novel/123':
             return 403, 'application/json', DENIED, {}
@@ -365,16 +385,17 @@ def test_novel_queue_preserves_forbidden_code(tmp_path, monkeypatch):
         try:
             first = owner.enqueue(NovelJobIntent('123', '24'), 'first')
             second = owner.enqueue(NovelJobIntent('124', '24'), 'second')
-            jobs = wait_jobs(owner.jobs, {first.target_id: 'error', second.target_id: 'done'})
-            assert jobs[first.target_id].error_code == 'http_forbidden'
-            assert not local.snapshot().blocked and not shared.snapshot().blocked
-            assert paths == ['/ajax/novel/123', '/ajax/novel/124']
+            jobs = wait_jobs(owner.jobs, {first.target_id: 'error', second.target_id: 'error'})
+            assert all(job.error_code == 'network_stopped' and job.result is None
+                       for job in jobs.values())
+            assert_no_followup(reader, local, shared, paths)
+            assert paths == ['/ajax/novel/123']
         finally:
             owner.close()
 
 
 @pytest.mark.parametrize('denied_path', ['/ajax/illust/123', '/ajax/illust/123/ugoira_meta'])
-def test_ugoira_queue_preserves_forbidden_code_from_metadata(tmp_path, monkeypatch, denied_path):
+def test_ugoira_queue_stops_at_forbidden_metadata(tmp_path, monkeypatch, denied_path):
     def response(path):
         if path == denied_path:
             return 403, 'application/json', DENIED, {}
@@ -394,45 +415,36 @@ def test_ugoira_queue_preserves_forbidden_code_from_metadata(tmp_path, monkeypat
             ))
             queued = owner.enqueue_selection(selection, 'first')
             jobs = wait_jobs(owner.jobs, {queued.target_id: 'error'})
-            assert jobs[queued.target_id].error_code == 'http_forbidden'
-            assert not local.snapshot().blocked and not shared.snapshot().blocked
+            assert jobs[queued.target_id].error_code == 'network_stopped'
+            assert jobs[queued.target_id].result is None
+            assert_no_followup(reader, local, shared, paths)
             assert paths == (['/ajax/illust/123'] if denied_path == '/ajax/illust/123' else
                              ['/ajax/illust/123', '/ajax/illust/123/ugoira_meta'])
         finally:
             owner.close()
 
 
-@pytest.mark.parametrize('extra,body,expected', [
-    ({'headers': 'Content-Encoding: gzip\r\n'}, gzip.compress(DENIED), 'individual'),
-    ({'headers': 'Content-Encoding: gzip\r\n'}, gzip.compress(DENIED + b' ' * 65536), 'stop'),
-    ({'headers': 'Content-Length: 10\r\n'}, DENIED, 'stop'),
-    ({'length': len(DENIED) + 10}, DENIED, 'uncertain'),
-    ({}, b'{"error":false,"error":true}', 'stop'),
+@pytest.mark.parametrize('extra,body', [
+    pytest.param({'headers': 'Content-Encoding: gzip\r\n'}, gzip.compress(DENIED), id='gzip'),
+    pytest.param({'headers': 'Content-Encoding: gzip\r\n'}, gzip.compress(DENIED + b' ' * 65536), id='large-gzip'),
+    pytest.param({'headers': 'Content-Length: 10\r\n'}, DENIED, id='duplicate-length'),
+    pytest.param({'length': len(DENIED) + 10}, DENIED, id='truncated'),
+    pytest.param({}, b'{"error":false,"error":true}', id='duplicate-key'),
 ])
-def test_403_validates_body_framing_and_bounded_gzip(tmp_path, monkeypatch, extra, body, expected):
+def test_403_stops_without_parsing_or_decompressing_body(tmp_path, monkeypatch, extra, body):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/problem+json', body, extra)) as (
-            reader, local, shared, _, _):
-        if expected == 'individual':
-            with pytest.raises(HTTPStatusRejected) as rejected:
-                get(reader)
-            assert rejected.value.single_work_denied
-            assert not shared.inflight_path.exists()
-        elif expected == 'uncertain':
-            with pytest.raises(SharedGetOutcomeUncertain):
-                get(reader)
-            assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'c'
-        else:
-            with pytest.raises(ManagedNetworkStopped):
-                get(reader)
-            assert_blocked(local, shared)
+            reader, local, shared, paths, markers):
+        with pytest.raises(ManagedNetworkStopped):
+            get(reader)
+        assert not markers
+        assert_no_followup(reader, local, shared, paths)
+        assert len(paths) == 1
 
 
-def test_shared_commit_failure_during_escalation_still_stops_local(tmp_path, monkeypatch):
+def test_shared_commit_failure_on_first_403_still_stops_local(tmp_path, monkeypatch):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {})) as (
             reader, local, shared, paths, _):
-        for _ in range(2):
-            with pytest.raises(HTTPStatusRejected):
-                get(reader)
+        proof = AccountScope('55', reader)
 
         def fail_commit(status):
             assert status == 403
@@ -444,10 +456,18 @@ def test_shared_commit_failure_during_escalation_still_stops_local(tmp_path, mon
                 get(reader)
         assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'3'
         assert local.snapshot().status_code == 403
-        assert reader._verified_identity is None
-        with pytest.raises(ManagedNetworkStopped):
-            get(reader)
-        assert len(paths) == 3
+        with pytest.raises(SharedGetOutcomeUncertain):
+            shared.snapshot()
+        revoked = reader._verified_identity is None
+        with pytest.raises(ManagedNetworkStopped) as refused:
+            get(reader, path='/ajax/illust/125/pages')
+        assert refused.value.status_code == 403
+        assert len(paths) == 1
+        assert_blocked(local, shared)
+        # Do not trade away identity revocation for the no-send guarantee.
+        assert revoked
+        with pytest.raises(AccountMismatch):
+            proof.verify_observed()
 
 
 def test_owned_403_cleanup_failure_denies_relaxation(tmp_path, monkeypatch):
@@ -474,6 +494,7 @@ def test_late_shared_gate_cleanup_stops_both_owners(tmp_path, monkeypatch):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {})) as (
             reader, local, shared, paths, _):
         request = shared.request
+        injected = []
 
         @contextmanager
         def fail_after_shared_decision():
@@ -481,54 +502,54 @@ def test_late_shared_gate_cleanup_stops_both_owners(tmp_path, monkeypatch):
                 with request():
                     yield
             except HTTPStatusRejected as error:
-                assert error.single_work_denied
+                assert error.status_code == 403 and not error.single_work_denied
+                injected.append(error.status_code)
                 _attach_gate_cleanup(error, ManagedNetworkGateStorageError('synthetic unlock failure'))
                 raise
 
         monkeypatch.setattr(shared, 'request', fail_after_shared_decision)
         with pytest.raises(ManagedNetworkStopped):
             get(reader)
-        assert local.snapshot().status_code == shared.snapshot().status_code == 403
+        assert injected == [403]
+        assert_no_followup(reader, local, shared, paths)
         assert len(paths) == 1
 
 
-@pytest.mark.parametrize('later', [200, None])
-def test_old_denials_expire_from_the_last_ten_gets(tmp_path, monkeypatch, later):
-    statuses = (403, 200, 403, 200, 403, 200, 403, *([later] * 10), 403)
-    replies = iter(statuses)
+@pytest.mark.parametrize('prior', [200, None])
+def test_403_stop_does_not_expire_after_ten_attempts(tmp_path, monkeypatch, prior):
+    replies = iter((prior, 403))
 
     def response(_):
         status = next(replies)
         return status, 'application/json', PAGE if status == 200 else DENIED, {}
 
     with session(tmp_path, monkeypatch, response) as (reader, local, shared, paths, _):
-        for status in statuses:
-            if status == 200:
-                assert get(reader)
-            elif status is None:
-                with pytest.raises(TransportFailed):
-                    get(reader)
-            else:
-                with pytest.raises(HTTPStatusRejected):
-                    get(reader)
-        assert not local.snapshot().blocked and not shared.snapshot().blocked
-        assert len(paths) == len(statuses)
-
-
-def test_sealed_shared_reader_keeps_individual_denials_and_persists_escalation(tmp_path, monkeypatch):
-    with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {}),
-                 shared_only=True) as (reader, _, shared, paths, _):
-        for _ in range(2):
-            with pytest.raises(HTTPStatusRejected) as rejected:
+        if prior is None:
+            with pytest.raises(TransportFailed):
                 get(reader)
-            assert rejected.value.single_work_denied
-            assert not shared.snapshot().blocked
+        else:
+            assert get(reader)
         with pytest.raises(ManagedNetworkStopped):
             get(reader)
+        for _ in range(10):
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                get(reader)
+            assert stopped.value.status_code == 403
+        assert_no_followup(reader, local, shared, paths)
+        assert len(paths) == 2
+
+
+def test_sealed_shared_reader_stops_on_first_denial(tmp_path, monkeypatch):
+    with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {}),
+                 shared_only=True) as (reader, _, shared, paths, _):
+        for _ in range(3):
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                get(reader)
+            assert stopped.value.status_code == 403
         assert shared.snapshot().status_code == 403
         assert shared.inflight_path.read_bytes() == _PENDING_GET_BYTES + b'3'
         assert reader._verified_identity is None
-        assert len(paths) == 3
+        assert len(paths) == 1
 
 
 def test_borrowed_pixiv_transport_cannot_supply_403_proof(tmp_path):
@@ -548,3 +569,90 @@ def test_borrowed_pixiv_transport_cannot_supply_403_proof(tmp_path):
         assert_blocked(local.gate, shared.gate)
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize('content_type', ['application/json', 'text/html'])
+@pytest.mark.parametrize('operation', ['pages', 'revision'])
+def test_single_work_403_revision_matches_pages(tmp_path, monkeypatch, content_type, operation):
+    denied_path = ('/ajax/user/99/profile/illusts' if operation == 'revision'
+                   else '/ajax/illust/123/pages')
+
+    def response(path):
+        if path == denied_path:
+            return 403, content_type, DENIED, {}
+        return 200, 'application/json', PAGE, {}
+
+    with session(tmp_path, monkeypatch, response) as (reader, local, shared, paths, _):
+        def lookup():
+            if operation == 'revision':
+                return reader.get_artwork_update_revision('123', '99')
+            return reader.get_artwork_original_pages('123')
+
+        with pytest.raises(ManagedNetworkStopped) as stopped:
+            lookup()
+        assert stopped.value.status_code == 403
+        assert_no_followup(reader, local, shared, paths)
+        if operation == 'revision':
+            with pytest.raises(AuthenticationMissing):
+                lookup()
+        with pytest.raises(ManagedNetworkStopped):
+            reader.get_artwork_original_pages('124')
+        assert paths == [denied_path]
+
+
+def test_stopped_queue_does_not_promise_continuation_for_historical_403(tmp_path, monkeypatch):
+    """A persisted row may predate global STOP. Never infer current state from it."""
+    from types import SimpleNamespace
+
+    from nicegui import Client, ui
+
+    from pixivvault_nicegui.job_failure import JobFailure
+    from pixivvault_nicegui.ui.job_views import QueueView
+
+    def previous_failure(job, context):
+        raise JobFailure(reason_code='http_forbidden')
+
+    storage = tmp_path / 'jobs.sqlite'
+    previous = JobService(previous_failure, storage=storage)
+    try:
+        previous.enqueue('pixiv-illust', '122', 'Previous', operation_id='previous')
+        wait_jobs(previous, {'122': 'error'})
+    finally:
+        previous.close()
+
+    with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {})) as (
+            reader, local, shared, paths, _):
+        with pytest.raises(ManagedNetworkStopped):
+            get(reader)
+        assert_blocked(local, shared)
+        queue = JobService(previous_failure, storage=storage,
+                           dispatch_admission=generated_shared_scope(tmp_path).admit_job)
+        try:
+            job, = queue.snapshot()
+            assert job.error_code == 'http_forbidden'
+            assert _failure_category(job) == 'permission_age'
+            client = Client(ui.page('/_uc050_legacy_403'))
+            texts = []
+            try:
+                with client:
+                    for failed_only in (False, True):
+                        with ui.column() as holder:
+                            view = QueueView(SimpleNamespace(jobs=queue, artworks=()), failed_only=failed_only)
+                        try:
+                            row = view.rows[job.job_id]
+                            texts.extend((row['result'].text, row['tooltip'].text))
+                            if failed_only:
+                                texts.append(view.failure_csv().decode('utf-8-sig'))
+                        finally:
+                            view.close()
+                            holder.delete()
+            finally:
+                client.delete()
+            assert len(texts) == 5
+            for text in texts:
+                assert 'HTTP 403' in text and '続けます' not in text and '非公開' not in text
+                assert 'アクセス拒否' in text and '取得停止の確認・回復' in text
+            assert_blocked(local, shared)
+            assert paths == ['/ajax/illust/124/pages']
+        finally:
+            queue.close()

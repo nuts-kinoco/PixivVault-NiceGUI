@@ -71,10 +71,10 @@ async def test_bad_payload_retains_healthy_summary_and_real_open_route(trash, da
             view.set_active(True)
             await view.open_trash()
             assert view._trash_state == 'ready' and view.trash_open_button.enabled
-            assert view.trash_copy_count.text == '検証できた健全な隔離コピー: 1件'
+            assert view.trash_copy_count.text == 'ごみ箱の正常なファイル: 1件'
             assert '実測容量' in view.trash_copy_bytes.text
-            assert '見つからない隔離コピー: 1件' in view.trash_status.text
-            assert '一致しない隔離コピー: 1件' in view.trash_status.text
+            assert 'ファイルが見つからない項目: 1件' in view.trash_status.text
+            assert '破損・内容不一致の項目: 1件' in view.trash_status.text
             await view.open_trash_location()
         assert opened == [source.quarantine_location()]
         assert files(root) == before
@@ -118,10 +118,10 @@ async def test_all_payloads_corrupt_reports_no_healthy_copies_not_empty(trash):
             view.set_active(True)
             await view.open_trash()
             assert view._trash_state == 'ready'
-            assert view.trash_status.text.startswith('健全な隔離コピーはありません。')
-            assert '一致しない隔離コピー: 3件' in view.trash_status.text
-            assert 'ごみ箱に隔離コピーはありません。' not in view.trash_status.text
-            assert view.trash_copy_count.text == '検証できた健全な隔離コピー: 0件'
+            assert view.trash_status.text.startswith('正常なファイルはありません。')
+            assert '破損・内容不一致の項目: 3件' in view.trash_status.text
+            assert 'ごみ箱にファイルはありません。' not in view.trash_status.text
+            assert view.trash_copy_count.text == 'ごみ箱の正常なファイル: 0件'
             assert view.trash_excluded.text == '通常の一覧から除外中: 3ページ'
         assert files(root) == before
     finally:

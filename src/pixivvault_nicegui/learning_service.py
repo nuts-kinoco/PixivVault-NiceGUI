@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -26,7 +27,17 @@ from .models import Artwork
 
 DATABASE_NAME = "learning.sqlite3"
 MARKER_NAME = ".pixivvault-synthetic-learning.json"
+RESET_BACKUP_NAME = "learning-reset-backup.sqlite3"
+RESET_PENDING_NAME = "learning-reset-backup.pending.sqlite3"
 _LOG = logging.getLogger(__name__)
+
+
+class LearningResetBackupError(Exception):
+    """The reset was stopped before changing the learning database."""
+
+    def __init__(self, phase):
+        super().__init__('learning reset backup failed')
+        self.phase = phase
 
 
 def notify_shadow(callback, *args, route='observer'):
@@ -128,7 +139,10 @@ class LearningService:
             raise ValueError("learning sandbox must be a dedicated directory")
         marker_name = getattr(self, "marker_name", MARKER_NAME)
         allowed = {marker_name, DATABASE_NAME, DATABASE_NAME + "-wal",
-                   DATABASE_NAME + "-shm", DATABASE_NAME + "-journal"}
+                   DATABASE_NAME + "-shm", DATABASE_NAME + "-journal",
+                   RESET_BACKUP_NAME, RESET_PENDING_NAME,
+                   RESET_PENDING_NAME + "-wal", RESET_PENDING_NAME + "-shm",
+                   RESET_PENDING_NAME + "-journal"}
         entries = list(root.iterdir())
         for entry in entries:
             if (entry.name not in allowed or entry.is_symlink() or entry.is_junction()
@@ -500,8 +514,73 @@ class LearningService:
     async def reset_learning(self):
         return await self._wait(self.submit_reset())
 
+    def _backup_before_reset(self, db):
+        """Copy and check the entire locked database before any reset writes.
+
+        Retain one verified snapshot: replacement happens only after the new
+        snapshot is complete, so repeated resets do not consume unbounded space.
+        """
+        root = self.sandbox_root
+        final = root / RESET_BACKUP_NAME
+        pending = root / RESET_PENDING_NAME
+        created = False
+        phase = 'create'
+        try:
+            if any((root / (RESET_PENDING_NAME + suffix)).exists()
+                   for suffix in ('-wal', '-shm', '-journal')):
+                raise ValueError('unfinished backup journal exists')
+            if final.exists() or final.is_symlink():
+                if (not final.is_file() or final.is_symlink() or final.is_junction()
+                        or final.stat().st_nlink != 1):
+                    raise ValueError('backup destination is not an owned file')
+                # Never replace an unrelated file even if it has the expected name.
+                with closing(sqlite3.connect(final.as_uri() + '?mode=ro&immutable=1', uri=True)) as old:
+                    old_identity = old.execute('SELECT id, payload FROM learning_service_identity').fetchall()
+                identity = db.conn.execute('SELECT id, payload FROM learning_service_identity').fetchall()
+                if [tuple(row) for row in identity] != old_identity:
+                    raise ValueError('backup belongs to a different database')
+            descriptor = os.open(pending, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            created = True
+            os.close(descriptor)
+            # The outer BEGIN IMMEDIATE excludes other writers. A separate
+            # reader is needed: sqlite backup from a write transaction stalls.
+            with closing(sqlite3.connect(Path(db.db_path).as_uri() + '?mode=ro', uri=True)) as source:
+                with closing(sqlite3.connect(pending)) as target:
+                    source.backup(target)
+                    if target.execute('PRAGMA journal_mode=DELETE').fetchone()[0].lower() != 'delete':
+                        raise ValueError('backup is not self-contained')
+                # Reopen the finished file so validation reads the saved copy.
+                phase = 'verify'
+                with closing(sqlite3.connect(pending.as_uri() + '?mode=ro&immutable=1', uri=True)) as target:
+                    if target.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                        raise ValueError('backup integrity check failed')
+                    def digest(connection):
+                        value = hashlib.sha256()
+                        for line in connection.iterdump():
+                            value.update(line.encode('utf-8'))
+                            value.update(b'\n')
+                        return value.digest()
+                    if digest(source) != digest(target):
+                        raise ValueError('backup content mismatch')
+            phase = 'save'
+            with pending.open('r+b') as file:
+                os.fsync(file.fileno())
+            os.replace(pending, final)
+            created = False
+        except Exception as exc:
+            raise LearningResetBackupError(phase) from exc
+        finally:
+            if created:
+                try:
+                    pending.unlink()
+                except OSError:
+                    pass
+
     def _reset(self, *, expected_count=None):
-        result = self._database().reset_discovery_learning(keep_seed=True, expected_count=expected_count)
+        db = self._database()
+        result = db.reset_discovery_learning(
+            keep_seed=True, expected_count=expected_count,
+            before_delete=lambda: self._backup_before_reset(db))
         self.reset_revision += 1
         self._shadow_judgment('reset')
         # 判定行が消えたあとも残る取り消し状態（Undoスタック・振り返りの取消済み台帳）は

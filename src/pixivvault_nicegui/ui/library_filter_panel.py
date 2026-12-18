@@ -136,26 +136,15 @@ class LibraryFilterPanel:
                     self.clear_button = ui.button("条件をクリア").classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-filter-clear")
                 seats = (
-                    ("sort", "01", "並び順", "ここには無い →", "一覧上部の並び替えボタンで指定します"),
-                    ("date", "02", "期間・日付", None, "開始日を指定すると、投稿日不明の作品は対象外。"),
-                    ("bookmark", "03", "ブクマ数", None, "下限を指定すると、ブクマ数不明の作品は対象外。"),
-                    ("tags_include", "04", "タグ含む", "下の「タグ」欄", None),
-                    ("tags_exclude", "05", "タグ除く", "下の「タグ」欄", None),
-                    ("per_author", "06", "作者あたり上限", "仕様上不要", None),
-                    ("exclude", "07", "除外", None, "AIと判定済みの作品だけ除外します。"),
-                    ("type_format", "08", "種別・形式", "仕様上不要", None),
+                    ("date", "期間・日付", "開始日を指定すると、投稿日不明の作品は対象外。"),
+                    ("bookmark", "ブクマ数", "下限を指定すると、ブクマ数不明の作品は対象外。"),
+                    ("exclude", "除外", "AIと判定済みの作品だけ除外します。"),
                 )
-                self._sort_labels = None
-                for key, number, title, state, reason in seats:
+                for key, title, reason in seats:
                     with ui.column().classes("pv-library-filter-seat").style("flex:0 0 auto").props(
                             f"data-testid=library-filter-seat-{key}"):
-                        ui.label(f"{number}  {title}").classes("pv-subtitle")
-                        if state:
-                            badge = ui.label(state).classes("pv-library-filter-state")
-                        if reason:
-                            explanation = ui.label(reason).classes("pv-library-filter-reason")
-                        if key == "sort":
-                            self._sort_labels = badge, explanation
+                        ui.label(title).classes("pv-subtitle")
+                        ui.label(reason).classes("pv-library-filter-reason")
                         if key == "date":
                             with ui.row():
                                 self.date_buttons=[]
@@ -445,10 +434,6 @@ class LibraryFilterPanel:
         if subview == self.subview:
             return
         self.subview = subview
-        badge, reason = self._sort_labels
-        badge.set_text("ここには無い →" if subview == "downloaded" else "仕様上不要")
-        reason.set_text("一覧上部の並び替えボタンで指定します" if subview == "downloaded"
-                        else "このサブビューでは並び替えできません")
         self.invalidate()
 
     def invalidate(self) -> None:

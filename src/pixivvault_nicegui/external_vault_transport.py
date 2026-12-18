@@ -7,6 +7,7 @@ are never put in a repr, exception, log, UI status, or source defaults.
 from dataclasses import dataclass, field
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
+from functools import cached_property
 from types import SimpleNamespace
 import hashlib
 import hmac
@@ -17,7 +18,9 @@ import threading
 from time import monotonic, sleep
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSent, _SharedGateBusy, TOKEN_FIELDS,
-    VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, normalize_data)
+    VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, validate_token_fields)
+from .external_public_profiles import configured_profiles, _USER_AGENT
+from .local_constants import LocalConstants
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
 from .request_policy import (
     _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
@@ -227,10 +230,12 @@ class _PendingInvalid:
 
 
 class ShaftTransport:
-    def __init__(self,request,*,oauth_profiles,shaft_user_agent='PixivVault',clock=None):
+    def __init__(self,request,*,oauth_profiles=None,local_constants=None,shaft_user_agent='PixivVault',clock=None):
         from .vault_socket_fence import SocketFence
         self._socket_fence=SocketFence()
-        self.request=request;self.profiles=tuple(oauth_profiles);self.shaft_user_agent=shaft_user_agent
+        self.request=request;self.shaft_user_agent=shaft_user_agent
+        self._oauth_profiles = tuple(oauth_profiles) if oauth_profiles is not None else None
+        self._local_constants = local_constants
         self.clock=clock or (lambda:datetime.now().astimezone());self._online=[];self._online_lock=threading.RLock();self._online_generation=0;self._session=threading.local()
         self._pending_invalid={}
         # A rejected app-client pair is not a rejected borrowed account. Keep
@@ -245,7 +250,26 @@ class ShaftTransport:
         self._send_admission=None
         self._budget=None
         self.borrowed_429_scope='shared'
-        if not self.profiles or any(not isinstance(p,OAuthProfile) for p in self.profiles):raise VaultError('profile-unavailable')
+        if self._oauth_profiles is not None and (
+                not self._oauth_profiles or any(not isinstance(p,OAuthProfile) for p in self._oauth_profiles)):
+            raise VaultError('profile-unavailable')
+        if self._oauth_profiles is None and local_constants is None:
+            raise VaultError('profile-unavailable')
+
+    @cached_property
+    def profiles(self):
+        if self._oauth_profiles is not None:
+            return self._oauth_profiles
+        return tuple(OAuthProfile(**profile) for profile in configured_profiles(self._local_constants))
+
+    @property
+    def configuration_error(self):
+        return 'oauth-profile-unconfigured' if not self.profiles else None
+
+    def _require_profiles(self):
+        if not self.profiles:
+            raise VaultError('oauth-profile-unconfigured')
+        return self.profiles
 
     def bind_shared_pixiv_stop(self,scope):
         from .managed_network_stop_shared_scope import ManagedUserNetworkStopScope
@@ -542,13 +566,14 @@ class ShaftTransport:
                 (slot is not None and digest in slot.get('rejected_refresh_hashes',[]))
                 or (rejected is not None and rejected(digest)))
     def _refresh_oauth(self,refresh_token,slot=None):
+        configured = self._require_profiles()
         if self._payout_credential_rejected(refresh_token,slot):
             # Known invalid_grant from this vault, including its other UIDs.
             # Still allow the bounded ACCOUNT re-fetch to supply a new token.
             raise VaultError('refresh-token-rejected')
         digest=hashlib.sha256(refresh_token.encode('utf-8')).hexdigest() if type(refresh_token) is str else None
         with self._oauth_profile_lock:
-            profiles=sorted(enumerate(self.profiles),key=lambda item:item[0] in self._oauth_rejected_profiles)
+            profiles=sorted(enumerate(configured),key=lambda item:item[0] in self._oauth_rejected_profiles)
         for profile_index,profile in profiles:
             body=urlencode({'grant_type':'refresh_token','refresh_token':refresh_token,'client_id':profile.client_id,
                 'client_secret':profile.client_secret,'include_policy':'true'}).encode('ascii')
@@ -578,7 +603,7 @@ class ShaftTransport:
                 token=token_fields(response.body)
                 # Reuse the vault's token-field validation before declaring
                 # success known. Malformed credential replies stay fenced.
-                try:normalize_data({'secret_key':'local-validation','shaft_uids':[1],'slots':{'1':token}})
+                try:validate_token_fields(token)
                 except VaultError:pass
                 else:self._oauth_result_known(token)
                 return token,online_fields(response.body)
@@ -589,6 +614,7 @@ class ShaftTransport:
             self._oauth_result_known()
         raise VaultError('oauth-failed')
     def fetch_account(self,request_uid,secret,slot,now):
+        self._require_profiles()
         # Match the original product: request a Shaft payout first. Only
         # refresh the credential returned by an expired/short payout below.
         # The service's durable unknown-send fence remains authoritative.
@@ -807,8 +833,9 @@ class ShaftTransport:
 
     def _app_read(self,route,access_token,params):
         if route not in APP_READ_ROUTES:raise VaultError('destination-rejected')
+        profile=self._require_profiles()[0]
         if self._budget is not None:self._budget('borrow',getattr(self._session,'account',None) or 'account:unknown')
-        profile=self.profiles[0];stamp=self.clock().isoformat(timespec='seconds')
+        stamp=self.clock().isoformat(timespec='seconds')
         headers={'User-Agent':profile.ua,'app-os':profile.os,'app-os-version':profile.os_version,'app-version':profile.version,
             'accept-language':'ja','x-client-time':stamp,'x-client-hash':hashlib.md5((stamp+profile.salt).encode('utf-8')).hexdigest(),
             'Authorization':'Bearer '+access_token}
@@ -845,6 +872,7 @@ class UrlopenVaultRequest:
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
                        observe_status=None,observe_send=None,account_429=False):
         import socket, ssl
+        from .managed_network_stop_gate import STOP_STATUSES
         from .owned_https import ObservedHTTPSConnection, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
@@ -979,8 +1007,7 @@ class UrlopenVaultRequest:
             cleanup_owned(connection,raw,registration,response)
 
 
-def default_transport():
-    """Original public app profiles, dedicated bounded transport; no I/O yet."""
-    from .external_public_profiles import OAUTH_PROFILES, _USER_AGENT
-    profiles=tuple(OAuthProfile(**{k:p[k] for k in OAuthProfile.__dataclass_fields__}) for p in OAUTH_PROFILES)
-    return ShaftTransport(UrlopenVaultRequest(),oauth_profiles=profiles,shaft_user_agent=_USER_AGENT)
+def default_transport(local_constants=None):
+    """Dedicated bounded transport using the installation's client profiles."""
+    settings = local_constants if local_constants is not None else LocalConstants()
+    return ShaftTransport(UrlopenVaultRequest(),local_constants=settings,shaft_user_agent=_USER_AGENT)

@@ -1,4 +1,4 @@
-"""原版のタブ内画集ビューアに合わせた、一度だけ構築する表示部品。"""
+"""ウィンドウ全面で表示する、一度だけ構築する画集ビューア。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from collections.abc import Callable
 
 from nicegui import ui
 
-from .management_dialog import dismiss_focus_js
+from .management_dialog import bind_menu_open_focus, dismiss_focus_js, install_focus_recovery
+from .display_time import format_local_date_or_time
 
 from ..models import Artwork
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
@@ -32,11 +33,13 @@ class ArtworkViewer:
     ) -> None:
         self.dialog = self  # GalleryView's existing dialog.open()/close() call sites.
         self.client = ui.context.client
+        install_focus_recovery(self.client)
         self._is_open = False
         self.has_opened = False
         self._zoom_generation = 0
-        with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").props(
-            "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=false aria-hidden=true "
+        with ArtworkPage() as self.page, PageColumn().classes("pv-viewer pv-viewer-overlay hidden").style("position:fixed;inset:0").props(
+            "tabindex=-1 role=dialog aria-label=画集ビューア aria-modal=true aria-hidden=true "
+            "data-pv-focus-region "
             f"data-testid={test_id} data-zoom-generation=0 data-zoom-ready=false data-viewer-pending=false"
         ) as self.root:
                 with ui.row().classes("pv-viewer-header w-full items-center"):
@@ -62,12 +65,13 @@ class ArtworkViewer:
                     self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
                         'flat dense no-caps data-testid=viewer-quality-toggle '
                         'aria-label=現在のページを原寸で表示')
+                    self.quality_button.tooltip("高画質（原寸）に切り替え")
                     self.quality_button.set_enabled(False)
                     self.download_button = self._unavailable_action("download", "個別DL", "個別ダウンロード")
                     self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
                     self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
                     with ui.button(icon='more_vert', color=None).classes('pv-hit28').props('flat round aria-label=作品メニュー'):
-                        with ui.menu():
+                        with bind_menu_open_focus(ui.menu()):
                             self.pixiv_link = PageLink('Pixivで作品を開く…', new_tab=True).classes('p-3 pv-focus-ring').props(
                                 'data-testid=viewer-pixiv-link')
                             self.pixiv_link.props['rel'] = 'noopener noreferrer'
@@ -81,6 +85,7 @@ class ArtworkViewer:
                     self.previous_page = PageButton(
                         icon="chevron_left", on_click=on_previous, color=None
                     ).props("flat round aria-label=前のページ").classes("pv-viewer-page-prev pv-hit28")
+                    self.previous_page.tooltip("前のページ（←）")
                     with ui.element("div").classes("pv-viewer-viewport").props(
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
@@ -92,6 +97,7 @@ class ArtworkViewer:
                     self.next_page = PageButton(
                         icon="chevron_right", on_click=on_next, color=None
                     ).props("flat round aria-label=次のページ").classes("pv-viewer-page-next pv-hit28")
+                    self.next_page.tooltip("次のページ（→）")
                     with ui.row().classes("pv-viewer-zoom-tools items-center").props(
                         "role=group aria-label=画像の拡大縮小"
                     ) as self.zoom_tools:
@@ -186,6 +192,7 @@ class ArtworkViewer:
                                  enabled=False,
                                  testid='viewer-context-folder'))
         self.context_menu, self.context_items = build_context_menu(entries, testid='viewer-context-menu', item_type=PageMenuItem)
+        bind_menu_open_focus(self.context_menu)
         open_from_keyboard(self.root, self.context_menu)
 
     def set_context_target(self, artwork: Artwork, *, hide_ok: bool, folder_ok: bool) -> None:
@@ -431,7 +438,7 @@ class ArtworkViewer:
             delete node.dataset.pvAutoRevealed;
             const generation = (node.__pvFocusGeneration || 0) + 1;
             node.__pvFocusGeneration = generation;
-            node.pvFocusOrigin = document.activeElement;
+            node.pvFocusOrigin ??= document.activeElement;
             requestAnimationFrame(() => {{
                 if (node.__pvFocusGeneration === generation && node.isConnected &&
                     node.getClientRects().length &&
@@ -461,7 +468,7 @@ class ArtworkViewer:
                 const previous = node.pvFocusOrigin;
                 node.pvFocusOrigin = null;
                 const atViewport = window.pvFocus.viewportVersion();
-                if ({str(restore_focus and was_open).lower()}) requestAnimationFrame(() => {{
+                if ({str(restore_focus and (was_open or pending)).lower()}) requestAnimationFrame(() => {{
                     if (node.__pvFocusGeneration === generation &&
                         node.getAttribute('aria-hidden') === 'true' && previous)
                         window.pvFocus.restore({{origin: previous, excluded: node, replaceFallback: node, atViewport}});
@@ -507,6 +514,8 @@ class ArtworkViewer:
         self.counter.set_text(f"{page_no + 1}/{artwork.page_count}")
         self.counter._props["aria-label"] = f"ページ {page_no + 1} / {artwork.page_count}"
         self.counter.update()
+        self.previous_page.set_visibility(artwork.page_count > 1)
+        self.next_page.set_visibility(artwork.page_count > 1)
         self.previous_page.set_enabled(page_no > 0)
         self.next_page.set_enabled(page_no + 1 < artwork.page_count)
 
@@ -520,7 +529,7 @@ class ArtworkViewer:
         info = self._detail_numbers
         def known(value): return str(value) if value is not None else '不明'
         resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
-        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        text = f"投稿日 {format_local_date_or_time(info['date'])} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
         if info['saved'] is True:
             text += ' · 保存済み'
         elif info['saved'] is False:

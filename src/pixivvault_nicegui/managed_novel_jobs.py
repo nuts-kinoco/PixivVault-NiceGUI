@@ -19,13 +19,14 @@ from threading import RLock
 from uuid import uuid4
 
 from .job_service import JobService, UNFINISHED
+from .acquisition_stop import stop_code
 from .job_failure import JobFailure, job_failure_code
 from .managed_downloads import _json_unique, _read_bounded
 from .pixiv_read_client import HTTPStatusRejected, read_saved_image
 from .media_parity_policy import parse_novel_detail
 from .novel_storage import (
     NovelExportStore, NovelStoragePublicationUncertain, SavedNovel,
-    NovelStorageIOError, NovelStorageIntegrityError,
+    NovelStorageDiskFull, NovelStorageIOError, NovelStorageIntegrityError,
     _fsync_dir, _safe, _write_new,
 )
 
@@ -171,9 +172,9 @@ class PinnedNovelSource:
             return deepcopy(body)
         except (JobCancelled, JobRequestPaused):
             raise
-        except HTTPStatusRejected as error:
-            raise ManagedNovelError(reason_code=job_failure_code(error)) from None
-        except Exception:
+        except Exception as error:
+            if isinstance(error, HTTPStatusRejected) or stop_code(error):
+                raise ManagedNovelError(reason_code=job_failure_code(error)) from None
             raise ManagedNovelError() from None
 
 
@@ -549,8 +550,12 @@ class ManagedNovelJobs:
                 # Source/transport errors are not evidence of storage I/O.
                 # Keep JobService's existing safe built-in classification.
                 raise
-            reason = ("novel_publication_unconfirmed" if pending is not None
-                      else "novel_storage_io")
+            if pending is not None:
+                reason = "novel_publication_unconfirmed"
+            elif isinstance(error, NovelStorageDiskFull):
+                reason = "disk_full"
+            else:
+                reason = "novel_storage_io"
             raise ManagedNovelError(reason_code=reason) from None
 
     def _run_checked(self, job, context):

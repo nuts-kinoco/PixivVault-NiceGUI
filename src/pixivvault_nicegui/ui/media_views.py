@@ -11,6 +11,7 @@ class MediaView:
         self.active = False
         self.closed = False
         self.views = {}
+        self.tab_buttons = {}
         available = []
         if services.managed_downloads is not None:
             available.append(('illustration', 'イラスト・漫画'))
@@ -25,8 +26,8 @@ class MediaView:
                 'data-testid=media-library' if library else 'data-testid=media-download') as self.root:
             with ui.row().classes('pv-toolbar'):
                 for key, label in available:
-                    ui.button(label, on_click=lambda _, key=key: self.select(key)).props(
-                        f'flat data-testid=media-select-{key}')
+                    self.tab_buttons[key] = ui.button(label, color=None, on_click=lambda _, key=key: self.select(key)).props(
+                        f'flat data-testid=media-select-{key}').classes('pv-media-tab')
             if services.managed_downloads is not None:
                 if library:
                     from .library_view import LibraryView
@@ -35,7 +36,7 @@ class MediaView:
                         on_open_preferences=on_open_preferences)
                 else:
                     from .managed_download_view import ManagedDownloadView
-                    self.views['illustration'] = ManagedDownloadView(services)
+                    self.views['illustration'] = ManagedDownloadView(services, on_open_preferences=on_open_preferences)
             if services.novel_jobs is not None:
                 self.views['novel'] = (NovelLibraryView(services) if library else
                                        NovelDownloadView(services, navigate=navigate))
@@ -52,6 +53,11 @@ class MediaView:
 
     def set_active(self, active):
         self.active = bool(active) and not self.closed
+        for key, button in self.tab_buttons.items():
+            selected = key == self.selected
+            button.classes(add='pv-tab-active' if selected else '', remove='' if selected else 'pv-tab-active')
+            button.props['aria-pressed'] = str(selected).lower()
+            button.update()
         for key, view in self.views.items():
             visible = self.active and key == self.selected
             view.root.set_visibility(visible)

@@ -13,6 +13,7 @@ def json_size(data):
     return len(json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode())
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_real_limit_history_growth_does_not_leave_known_result_pending(tmp_path, monkeypatch):
     pytest.importorskip('cryptography')
     old = payout()
@@ -130,6 +131,7 @@ def test_archive_backed_ciphertext_alone_is_not_a_complete_import(tmp_path):
 
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_keeper_does_not_retry_a_local_capacity_refusal(tmp_path, monkeypatch):
     pytest.importorskip('cryptography')
     v, wire, _ = make_vault(tmp_path, [payout(), VaultResponse(400, {'error': 'invalid_grant'})],
@@ -228,6 +230,7 @@ def test_unreadable_archive_blocks_before_oauth_and_recovers_when_readable(tmp_p
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_insufficient_nonhistory_space_refuses_before_send_and_config_can_recover(tmp_path, monkeypatch):
     pytest.importorskip('cryptography')
     from pixivvault_nicegui.external_vault_transport import ONLINE

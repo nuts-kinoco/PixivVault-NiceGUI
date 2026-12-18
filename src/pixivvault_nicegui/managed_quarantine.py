@@ -18,7 +18,7 @@ from .managed_root_writer import fenced_writer, writer_fence
 from .managed_downloads import (
     IDENTITY, MARKER, MAX_PAGE_BYTES, MAX_RECEIPT_BYTES, ManagedDownloadError,
     ManagedPixivDownloads, _fsync_dir, _image, _json_unique, _read_bounded,
-    _safe_path, _write,
+    _safe_path, _stand_in_pages, _write,
 )
 
 _OPERATION = re.compile(r'[a-f0-9]{32}\Z')
@@ -42,6 +42,7 @@ class QuarantineResult:
     unprocessed: tuple = ()
     item_results: tuple = ()
     recovery_required: bool = False
+    relocation_results: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -216,6 +217,62 @@ class ManagedQuarantine:
                           object_pairs_hook=_json_unique) != _QIDENTITY:
                 raise ManagedDownloadError('quarantine root rejected')
             return self.root
+
+    def verify_repair_exclusions(self, state, relative, receipt, digest):
+        """Validate copies and intentional purges against the pinned active source.
+
+        Do not acquire the quarantine lock inside a work lock. The caller
+        rechecks the snapshot and proofs under the writer fence before publish.
+        """
+        self._check()
+        if json.loads(_read_bounded(self.root / _QMARKER, 4096),
+                      object_pairs_hook=_json_unique) != _QIDENTITY:
+            raise ManagedDownloadError('quarantine root rejected')
+        wid = receipt['work_id']
+        pages = state['exclusions'][wid]
+        proofs = {relative: (receipt, digest, frozenset())}
+        purged_moves = set()
+        for operation_id in set(pages.values()):
+            op = state['operations'][operation_id]
+            moving = op.get('mode', 'copy') == 'move'
+            purged = op['state'] == 'purged'
+            if not purged and (moving or op['state'] != 'committed'):
+                raise ManagedDownloadError('quarantine repair requires committed copy or purge')
+            manifest = self._manifest(operation_id, op)
+            if not purged:
+                self._verify_copies(manifest)
+            for item in manifest['items']:
+                if item['work_id'] != wid:
+                    continue
+                number = item['page_no']
+                # A previous repair may have published a new generation.
+                # Pin the original manifest to its own receipt, *and* require
+                # the same verified page in the current active generation.
+                source = item['relative_receipt']
+                if source not in proofs:
+                    original, original_hash, absent, _ = self.owner._verify_receipt(
+                        source, allow_missing_pages=True, recover=False)
+                    proofs[source] = (original, original_hash, absent)
+                original, original_hash, absent = proofs[source]
+                if (pages.get(str(number)) != operation_id or number in absent
+                        or item['receipt_sha256'] != original_hash
+                        or any(original[key] != receipt[key] for key in
+                               ('work_id', 'author_id', 'illustration_type', 'page_count'))
+                        or number >= receipt['page_count']
+                        or any(item[key] != original['files'][number][key]
+                               for key in ('sha256', 'bytes', 'format', 'width', 'height'))):
+                    raise ManagedDownloadError('quarantine repair source changed')
+                if moving:
+                    # A purged move intentionally has no source or backup. On
+                    # later repairs only the inert stand-in may have replaced it.
+                    if (not self.owner._page_is_purged(source, number, original['files'][number])
+                            or (relative != source and number not in _stand_in_pages(receipt))):
+                        raise ManagedDownloadError('purged relocation proof changed')
+                    purged_moves.add(number)
+                elif any(item[key] != receipt['files'][number][key]
+                         for key in ('sha256', 'bytes', 'format', 'width', 'height')):
+                    raise ManagedDownloadError('quarantine repair page changed')
+        return frozenset(purged_moves)
 
     def snapshot(self):
         """Count present published copies separately from active exclusions.
@@ -993,8 +1050,33 @@ class ManagedQuarantine:
                 # The index is durable and excludes every selected page before
                 # the first physical rename. An interrupted relocation remains
                 # 'relocating' and can only be recovered or completed explicitly.
-                for item, _ in successful:
-                    self._relocate_verified_page(item, operation_id)
+                moved = []
+                for index, (item, _) in enumerate(successful):
+                    try:
+                        self._relocate_verified_page(item, operation_id)
+                    except Exception:
+                        # The failing operation may have removed its source
+                        # before reporting an error; never guess its status.
+                        state = self.owner._generations.state_snapshot()
+                        result = self._result(plan, operation_id, manifest, state)
+                        statuses = tuple((page, '移動済み') for page in moved)
+                        status = '移動状態を要確認'
+                        try:
+                            receipt, digest = self.owner._receipt(item.relative_receipt, verify_pages=False)
+                            entry = receipt['files'][item.page - 1]
+                            path = (self.owner.root / item.relative_receipt).parent / entry['name']
+                            data = _read_bounded(path, MAX_PAGE_BYTES)
+                            if (digest == item.receipt_sha256 and len(data) == item.file_size
+                                    and hashlib.sha256(data).hexdigest() == item.image_sha256):
+                                status = '元ファイルあり・移動未完了'
+                        except Exception:
+                            pass  # Preserve uncertainty if the source cannot be verified.
+                        statuses += ((item, status),)
+                        statuses += tuple((page, '未処理') for page, _ in successful[index + 1:])
+                        return QuarantineResult(result.operation_id, result.committed, result.failed,
+                                                result.state_revision, recovery_required=True,
+                                                relocation_results=statuses)
+                    moved.append(item)
                 state = self.owner._generations.transition_quarantine(
                     operation_id, expected_revision=state['revision'], state='moved')
             warning = self._cleanup_empty(stage) or warning
@@ -1017,7 +1099,8 @@ class ManagedQuarantine:
             with ExitStack() as locks:
                 for wid in sorted({item['work_id'] for item in manifest['items']}):
                     locks.enter_context(self.owner.work_lock(wid))
-                self._verify_copies(manifest)
+                if moving:
+                    self._verify_copies(manifest)
                 if moving and operation['state'] != 'restoring':
                     state = self.owner._generations.transition_quarantine(
                         operation_id, expected_revision=expected_revision, state='restoring')

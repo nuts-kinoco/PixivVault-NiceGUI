@@ -36,9 +36,10 @@ def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_upda
         dialog.props('no-refocus')
     if focus_after_update:
         dialog.props['data-pv-focus-after-update'] = 'true'
-    dialog.on('before-show', js_handler='''() => {
-        document.activeElement?.closest('button, [role="switch"]')?.focus({preventScroll:true});
-    }''')
+    dialog.on('before-show', js_handler=f'''() => {{
+        document.activeElement?.closest('button, [role="switch"]')?.focus({{preventScroll:true}});
+        window.pvFocus.focusOnOpen(() => document.getElementById({element_id})?.querySelector('.q-dialog__inner'));
+    }}''')
     dialog.on('keydown', js_handler=f'''event => {{
         if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
         const scope = document.getElementById({element_id})?.querySelector('.q-dialog__inner');
@@ -57,7 +58,8 @@ def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_upda
             const closing = document.getElementById({element_id});
             const atViewport = window.pvFocus.viewportVersion();
             requestAnimationFrame(() => {{
-                window.pvFocus.restore({{origin: {origin}, excluded: closing, atViewport}});
+                window.pvFocus.restore({{origin: {origin} ?? window.pvFocus.originOf(closing),
+                                        excluded: closing, atViewport}});
             }});
         }}''')
     if cancel is not None:
@@ -68,6 +70,14 @@ def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_upda
 def managed_dialog(*, cancel=None, return_focus=None, focus_after_update=False):
     return bind_dialog_keys(ui.dialog(), cancel=cancel, return_focus=return_focus,
                             focus_after_update=focus_after_update)
+
+
+def bind_menu_open_focus(menu):
+    """Enter an explicit application menu without waiting for its animation."""
+    install_focus_recovery(menu.client)
+    menu_id = json.dumps(menu.html_id)
+    menu.on('before-show', js_handler=f'''() => window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}))''')
+    return menu
 
 
 def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediately=False):

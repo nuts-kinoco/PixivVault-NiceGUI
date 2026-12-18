@@ -11,6 +11,10 @@ from pathlib import Path
 from threading import Event, Lock, RLock
 
 
+class NativeProfileLocationError(ValueError):
+    pass
+
+
 def native_entry_arguments(arguments):
     """Only an ordinary no-argument executable launch selects the user profile."""
     arguments = list(arguments)
@@ -22,14 +26,23 @@ def native_entry_arguments(arguments):
     else:
         local = os.environ.get('LOCALAPPDATA')
         if not local:
-            raise ValueError('起動設定の保存先を確認できません。')
+            raise NativeProfileLocationError('起動設定の保存先を確認できません。')
         # LOCALAPPDATA already exists on Windows. Own one direct child rather
         # than requiring an uncreated, unmarked application parent directory.
         root = Path(local) / 'PixivVault-NiceGUI-Profile'
     if not root.is_absolute():
-        raise ValueError('起動設定の保存先には絶対パスが必要です。')
+        raise NativeProfileLocationError('起動設定の保存先には絶対パスが必要です。')
     # Resolving or creating the directory belongs to the validated startup path.
     return ['--native', '--profile-root', str(root)]
+
+
+def show_profile_location_error(error):
+    if getattr(sys, 'frozen', False):
+        from ctypes import windll
+
+        windll.user32.MessageBoxW(None, str(error), 'PixivVault の起動設定', 0x10)
+    else:
+        print(str(error), file=sys.stderr)
 
 
 def _application_folder():
@@ -382,6 +395,7 @@ class NativeProfileBinding:
         view.consume_profile_notice = self.consume_profile_notice
         view.request_retry_policy = self.auth_retry_policy
         view.default_parent = self.default_parent
+        view.active_save_parent = lambda: self.launch_snapshot.save_parent if self.launch_snapshot else None
         return view
 
     def create_migration_service(self):

@@ -54,7 +54,8 @@ class MetadataView:
         self._status_busy = False
         self.revision = None
         with ui.column().classes('pv-metadata-view w-full gap-2').props('data-testid=metadata-view') as self.root:
-            ui.label('メタデータ後埋め').classes('pv-library-heading pv-serif-heading')
+            if not hosted:
+                ui.label('メタデータ補完').classes('pv-library-heading pv-serif-heading')
             ui.label('作品ごとにブックマーク数などを取得して専用管理フォルダーに保存し、元DB・既存画像は変更しません。'
                      '自動実行は設定の「作品メタデータ」で切り替えられます（既定ON、ダウンロード中・取得停止中は待機し、停止要求時は通信完了待ち）。').classes('pv-subtitle')
             with ui.row().classes('pv-toolbar'):
@@ -68,6 +69,9 @@ class MetadataView:
                     'data-testid=metadata-status-line role=status')
                 self.run_status = ui.label('取得処理: 未実行').classes('pv-subtitle').props(
                     'data-testid=metadata-run-status role=status')
+            self.manual_run_hint = ui.label('再確認のため手動で実行できます。').classes('pv-subtitle').props(
+                'data-testid=metadata-manual-run-hint')
+            self.manual_run_hint.set_visibility(False)
             self.action_notice = ui.label('').classes('pv-subtitle pv-tone-b-notice').props(
                 'data-testid=metadata-action-notice role=status')
             with ui.expansion('台帳の詳細・保留と中断の確認', icon='fact_check').props('dense').classes('w-full') as self.details:
@@ -85,20 +89,20 @@ class MetadataView:
                             ui.label('この欄の操作は通信や自動再試行を行いません。').classes('pv-subtitle')
                             with ui.row().classes('items-center gap-x-3 gap-y-1'):
                                 self.inspect_button = secondary_button('作品の台帳状態を確認', self.inspect,
-                                                                       testid='metadata-inspect')
+                                                                       outline=True, testid='metadata-inspect')
                                 self.ack_button = secondary_button('以前の中断を確認済みにする', self.acknowledge,
-                                                                   testid='metadata-ack-interrupted')
+                                                                   outline=True, testid='metadata-ack-interrupted')
                                 self.resume_interrupted_button = secondary_button('中断不明から待機へ戻す', self.resume_interrupted,
-                                                                                  testid='metadata-resume-interrupted')
+                                                                                  outline=True, testid='metadata-resume-interrupted')
                                 self.resume_blocked_button = secondary_button('保留から待機へ戻す', self.resume_blocked,
-                                                                              testid='metadata-resume-blocked')
+                                                                              outline=True, testid='metadata-resume-blocked')
                             self.entry_status = ui.label('指定した作品の状態: 未確認').classes('pv-subtitle').props(
                                 'data-testid=metadata-entry-status role=status')
                         with ui.column().classes('min-w-0 gap-1 pv-tone-b-metadata-remote').props('data-testid=metadata-ledger-remote'):
                             ui.label('Pixivから取得（通信あり）').classes('pv-section-heading')
                             ui.label('上で指定した作品IDを使います。').classes('pv-subtitle')
                             self.run_button = secondary_button('指定した保存済み1作品を取得', self.run_one, icon='cloud_download',
-                                                               testid='metadata-run-one')
+                                                               outline=True, testid='metadata-run-one')
             self.stop_button.set_enabled(False)
         self.details.on('show', self.refresh)
         self._set_controls(False)
@@ -142,8 +146,10 @@ class MetadataView:
                 return
             _feedback(self.meta_status, status.text + (f'  {extra}' if extra else ''))
             self.retry_button.set_visibility(bool(status.gave_up) and not self._busy)
+            self.manual_run_hint.set_visibility(status.remaining == 0 and self.run_all_button.enabled)
         except Exception:
             if not self.closed and epoch == self._detail_epoch:
+                self.manual_run_hint.set_visibility(False)
                 _feedback(self.meta_status, 'メタデータ: 状態を読めませんでした', error=True)
         finally:
             self._status_busy = False

@@ -5,13 +5,13 @@ from io import BytesIO
 import logging
 from threading import Event, Lock
 from time import monotonic
-from PIL import Image
 from nicegui import ui
 
+from ..image_budget import open_bounded_image
 from .view_lifetime import register_view_cleanup
 from .image_failure import loading_image
 from .management_dialog import managed_dialog
-from ..pixiv_read_client import ReadDeadlineExceeded, read_display_image
+from ..pixiv_read_client import IMAGE_LIMIT, ReadDeadlineExceeded, read_display_image
 from ..unfollowed_authors import (
     UnfollowedAuthorFetchError,
     UnfollowedAuthorsCancelled,
@@ -36,7 +36,7 @@ def _failure_notice(category, stage, error_type, status_code):
     stage_label = _STAGE_LABELS.get(stage, '処理中')
     detail = f'{error_type} {status_code}' if status_code is not None else error_type
     if category == 'stopped':
-        return f'取得停止中のため取得できませんでした（{stage_label}・{detail}）。停止状態を確認してから再度操作してください。'
+        return f'取得停止中のため取得できませんでした（{stage_label}・{detail}）。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'gate_busy':
         return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}・{detail}）。しばらく待ってから再度操作してください。'
     if category == 'gate_storage':
@@ -54,9 +54,8 @@ def _failure_notice(category, stage, error_type, status_code):
 
 def _thumbnail(reader,url):
     raw=read_display_image(reader,url)
-    if type(raw) is not bytes or not 0<len(raw)<=24*1024*1024:raise ValueError()
-    with Image.open(BytesIO(raw)) as opened:
-        if opened.width*opened.height>28_000_000:raise ValueError()
+    if type(raw) is not bytes or not 0<len(raw)<=IMAGE_LIMIT:raise ValueError()
+    with open_bounded_image(raw) as opened:
         opened.thumbnail((180,180));image=opened.convert('RGB')
     out=BytesIO();image.save(out,format='JPEG',quality=80)
     return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode('ascii')

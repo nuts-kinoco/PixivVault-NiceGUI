@@ -313,8 +313,16 @@ async def exercise_entry(entrance, services, wire, monkeypatch):
         try:
             assert not wire.requests
             if entrance == 'recommend-menu':
-                await click_menu(recommend_item(view, 'superlike', WORK, 'ブックマークする'))
-                await click_menu(recommend_item(view, 'superlike', WORK, 'pixivでフォローする'))
+                menu_id = f'recommend-pixiv-context-superlike-{WORK}'
+                opener = next(node for node in view.body.descendants()
+                              if node.props.get('data-testid') == f'{menu_id}-open')
+                menu = next(node for node in view.body.descendants()
+                            if node.props.get('data-testid') == menu_id)
+                for label in ('ブックマークする', 'pixivでフォローする'):
+                    await click_menu(opener)
+                    item = recommend_item(view, 'superlike', WORK, label)
+                    assert item.parent_slot.parent is menu
+                    await click_menu(item, args=item.props['data-action-token'])
                 return ['/ajax/illusts/bookmarks/add', '/bookmark_add.php']
             buttons = {node.props.get('data-testid'): node for node in view.body.descendants()}
             prefix = f'recommend-action-superlike-{WORK}-'

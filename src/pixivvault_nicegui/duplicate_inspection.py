@@ -18,6 +18,7 @@ from threading import Event, RLock, Lock
 from uuid import uuid4
 from PIL import Image
 from .fs_paths import sqlite_readonly_uri
+from .image_budget import open_bounded_image
 from .managed_downloads import ManagedDownloadError, ManagedPixivDownloads
 from .managed_quarantine import (
     QuarantineListing, QuarantineWorkEntry, TrashEmptyResult,
@@ -92,6 +93,27 @@ def dhash(image,hash_size=8):
     for y in range(hash_size):
         for x in range(hash_size):value=(value<<1)|int(gray.getpixel((x+1,y))>gray.getpixel((x,y)))
     return value
+
+def _page_features(raw):
+    """Keep full-resolution dHash semantics without a second large RGB copy."""
+    with open_bounded_image(raw) as opened:
+        width, height = opened.size
+        image = opened if opened.mode == 'RGB' else opened.convert('RGB')
+        try:
+            value = dhash(image)
+            thumb = None
+            try:
+                image.thumbnail((150, 150))
+                stream = BytesIO()
+                image.save(stream, format='JPEG', quality=80)
+                thumb = base64.b64encode(stream.getvalue()).decode('ascii')
+            except Exception:
+                pass  # Original: thumbnail failure retains candidate.
+            return width, height, value, thumb
+        finally:
+            if image is not opened:
+                image.close()
+
 
 def hamming(a,b):return (a^b).bit_count()
 
@@ -328,17 +350,11 @@ class ManagedDuplicateInspection:
                     try:
                         reader=self.legacy if receipt.get('legacy') else self.owner
                         raw=reader.read_saved_page(relative,page-1,digest)
-                        with Image.open(BytesIO(raw)) as opened:image=opened.convert('RGB')
-                        value=dhash(image)
+                        width,height,value,thumb=_page_features(raw)
                     except Exception:
                         unreadable.append(f"{receipt['work_id']}:{page}");continue
-                    thumb=None
-                    try:
-                        small=image.copy();small.thumbnail((150,150));stream=BytesIO()
-                        small.save(stream,format='JPEG',quality=80);thumb=base64.b64encode(stream.getvalue()).decode('ascii')
-                    except Exception:pass  # Original: thumbnail failure retains candidate.
                     items.append(DuplicatePage(receipt['work_id'],page,aid,receipt['author_name'],relative,digest,
-                        hashlib.sha256(raw).hexdigest(),image.width,image.height,len(raw),thumb,
+                        hashlib.sha256(raw).hexdigest(),width,height,len(raw),thumb,
                         'legacy' if receipt.get('legacy') else 'managed',
                         file.get('filename') or Path(file.get('name',file.get('path',''))).name,
                         file.get('store_name',''),file.get('store_size',0)));hashes.append(value)
@@ -549,7 +565,7 @@ class ManagedDuplicateInspection:
             return self.owner.root
 
     def recoverable_moves(self):
-        """List owned physical moves without exposing original paths."""
+        """List recoverable managed copies and moves without exposing paths."""
         with self._lock:
             self._check()
             if self.owner is None:return ()
@@ -557,8 +573,9 @@ class ManagedDuplicateInspection:
             results = []
             for operation_id, operation in state['operations'].items():
                 if operation_id in state['unconfirmed_operations']:continue  # reported by the summary
-                if (operation.get('mode') != 'move'
-                        or operation['state'] not in ('relocating', 'moved', 'restoring')):
+                if not ((operation.get('mode', 'copy') == 'copy' and operation['state'] == 'committed')
+                        or (operation.get('mode') == 'move'
+                            and operation['state'] in ('relocating', 'moved', 'restoring'))):
                     continue
                 manifest = self.owner.quarantine._manifest(operation_id, operation)
                 results.append((operation_id, operation['state'],
@@ -569,7 +586,7 @@ class ManagedDuplicateInspection:
             return tuple(results)
 
     def restore_move(self, operation_id, *, expected_revision):
-        """Restore a confirmed move and invalidate the existing scan."""
+        """Restore a confirmed quarantine and invalidate the existing scan."""
         from .legacy_physical_restore import LEGACY_RESTORE_PREFIX
 
         with self._lock:
@@ -590,7 +607,7 @@ class ManagedDuplicateInspection:
             else:
                 state = self.owner._generations.state_snapshot()
                 operation = state['operations'].get(operation_id)
-                if operation is None or operation.get('mode') != 'move':
+                if operation is None:
                     raise DuplicateInspectionError()
                 result = self.owner.quarantine.restore(
                     operation_id, expected_revision=expected_revision)

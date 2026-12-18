@@ -34,6 +34,27 @@
         return false;
     };
 
+    const activeViewer = () => [...document.querySelectorAll('[data-pv-viewer-shortcuts="true"]')]
+        .filter(el => el.getAttribute('aria-hidden') === 'false' && visible(el)).at(-1);
+
+    const pendingViewer = () => [...document.querySelectorAll(
+        '[data-pv-viewer-shortcuts="true"][data-viewer-pending="true"]')]
+        .filter(el => el.isConnected && !el.parentElement?.closest('[hidden], .hidden, [inert], [aria-hidden="true"]'))
+        .at(-1);
+
+    document.addEventListener('focusin', (event) => {
+        const waiting = pendingViewer();
+        const dialog = waiting && document.getElementById(waiting.id + '-loading');
+        const viewer = activeViewer() || (visible(dialog) ? dialog : null);
+        if (!viewer || viewer.contains(event.target) ||
+            visible(event.target.closest('.q-dialog .q-dialog__inner, .q-menu'))) return;
+        const previous = event.relatedTarget;
+        const control = viewer.contains(previous) && visible(previous) &&
+            !previous.matches(':disabled, [aria-disabled="true"]') ? previous :
+            viewer.querySelector('[data-testid=viewer-close], [data-testid=viewer-loading-close]') ?? viewer;
+        control.focus({preventScroll:true});
+    }, true);
+
     const forward = (target, event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -60,27 +81,24 @@
         if (!key) return;
 
         // 1) 開いている画集ビューアが最優先（表示中は背後の学習タブへ絶対に落とさない）
-        const openViewers = [...document.querySelectorAll('[data-pv-viewer-shortcuts="true"]')]
-            .filter(el => el.getAttribute('aria-hidden') === 'false' && visible(el));
-        const activeViewer = openViewers.at(-1) ?? null;
-        if (activeViewer) {
-            if (!activeViewer.contains(event.target) &&
+        const viewer = activeViewer();
+        if (viewer) {
+            if (!viewer.contains(event.target) &&
                 !event.ctrlKey && !event.altKey && !event.metaKey &&
                 VIEWER_KEYS.has(key)) {
-                forward(activeViewer, event);
+                forward(viewer, event);
             }
             return;
         }
 
-        // 読み込み待ち中のビューアに対する Escape
-        if (!event.ctrlKey && !event.altKey && !event.metaKey && key === 'escape') {
-            const pendingViewer = [...document.querySelectorAll('[data-pv-viewer-shortcuts="true"][data-viewer-pending="true"]')]
-                .filter(el => el.isConnected && !el.parentElement?.closest('[hidden], .hidden, [inert], [aria-hidden="true"]'))
-                .at(-1) ?? null;
-            if (pendingViewer && !pendingViewer.contains(event.target)) {
-                forward(pendingViewer, event);
-                return;
+        // 読み込み中は閉じる操作だけを受け付け、背面へキーを渡さない。
+        const waiting = pendingViewer();
+        if (waiting) {
+            if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+                if (key === 'escape') forward(waiting, event);
+                if (key === 'tab') event.preventDefault();
             }
+            return;
         }
 
         // 作者ブラウザ等のオーバーレイが開いているときは背後の学習タブへ飛ばさない

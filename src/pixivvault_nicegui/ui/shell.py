@@ -8,7 +8,7 @@ from nicegui import app, ui
 from .management_dialog import dismiss_focus_js, install_focus_recovery, managed_dialog
 
 from ..services import ApplicationServices, get_services
-from .action_controls import notify_action
+from .action_controls import control_tooltip, dialog_actions, dialog_card, notify_action, secondary_button
 from .gallery import GalleryView
 from .grid_layout import MAX_COLUMNS
 from .view_host import ViewHost
@@ -16,6 +16,7 @@ from ..auth_status import (BLUE as AUTH_BLUE, CHECKING_TEXT as AUTH_CHECKING_TEX
                            RED as AUTH_RED, YELLOW as AUTH_YELLOW)
 from .theme import CSS, TOKENS
 from ..startup_tab import TAB_INITIAL, shell_tab_key
+from .. import test_owner_runtime
 from ..db_status import db_status
 
 from .automation_dialog import AutomationDialog, PROCESSES
@@ -152,19 +153,21 @@ class DemoShell:
                                 profile = getattr(services, 'native_profile', None)
                                 self.get_recovery_view = SharedGetRecoveryView(
                                     shared, getattr(profile, 'recovered_401', None),
-                                    can_check_auth=getattr(profile, 'can_check_auth_recovery', False))
+                                    can_check_auth=getattr(profile, 'can_check_auth_recovery', False),
+                                    request_policy=getattr(services, '_request_retry', None))
                         policy=getattr(self.services,'_request_retry',None)
                         if policy is not None:
-                            self.request_status_view = RequestStatusView(policy, compact=True)
+                            self.request_status_view = RequestStatusView(
+                                policy, compact=True, shared_recovery_available=self.get_recovery_view is not None)
                             self.request_status_view.root.classes('pv-header-request-status')
                     # 元 gui.py:6125-6136 の右カラム: IconButton 6 個（バックアップ・閲覧履歴・保存フォルダー・テーマ・Pixiv・設定）。
                     with ui.element("div").classes("pv-header-actions"):
                         history = ui.button(icon='history', color=None, on_click=lambda _: self.show('history')).classes(
                             'pv-hbtn').props('flat round data-testid=tab-history aria-label=直近のバックアップ')
                         history_available = self._tab_available('history')
-                        with history:
-                            # 使えないときは理由を出す（タブ側と同じ文言）。
-                            ui.tooltip('直近のバックアップ' if history_available else 'この起動設定では利用できません')
+                        control_tooltip(
+                            history, '直近のバックアップ' if history_available else 'この起動設定では利用できません')
+                        history.props['aria-label'] = '直近のバックアップ'
                         history.set_enabled(history_available)
                         self.buttons['history'] = history
                         self.view_history_button = ui.button(icon='visibility', color=None,
@@ -173,28 +176,27 @@ class DemoShell:
                         with self.view_history_button:
                             self.view_history_badge = ui.badge('').props('floating color=primary')
                             self.view_history_badge.set_visibility(False)
-                            self.view_history_tooltip = ui.tooltip('閲覧履歴')
+                        self.view_history_tooltip = control_tooltip(self.view_history_button, '閲覧履歴')
                         from .saved_folder_button import SavedFolderButton
                         self.saved_folder_button = SavedFolderButton(services)
                         self.saved_folder_button.button.classes('pv-hbtn').props('round')
                         self.theme_button = ui.button(icon='light_mode', color=None, on_click=self.toggle_theme).classes(
                             'pv-hbtn').props('flat round data-testid=theme-toggle aria-label=ライトモードへ切り替え')
-                        with self.theme_button:
-                            self.theme_tooltip = ui.tooltip('ライトモードへ切り替え')
+                        self.theme_tooltip = control_tooltip(self.theme_button, 'ライトモードへ切り替え')
                         self.pixiv_home = ui.link('', 'https://www.pixiv.net/', new_tab=True).classes('pv-hbtn').props(
                             'data-testid=pixiv-home-link aria-label=ブラウザでPixivを開く')
                         self.pixiv_home.on('click', self._log_pixiv_open)
                         with self.pixiv_home:
                             ui.icon('public')
-                            ui.tooltip('ブラウザで Pixiv を開く (ログイン状態確認・自動連携)')
+                        control_tooltip(self.pixiv_home, 'ブラウザで Pixiv を開く (ログイン状態確認・自動連携)')
+                        self.pixiv_home.props['aria-label'] = 'ブラウザでPixivを開く'
                         # NiceGUI's .props parser treats whitespace as a separator:
                         # ``rel=noopener noreferrer`` serializes only ``noopener``.
                         # Assign the complete HTML rel value as one property instead.
                         self.pixiv_home.props['rel'] = 'noopener noreferrer'
                         settings = ui.button(icon='settings', color=None, on_click=self.open_preferences).classes(
                             'pv-hbtn').props('flat round data-testid=preferences-open aria-label=設定')
-                        with settings:
-                            ui.tooltip('設定')
+                        control_tooltip(settings, '設定')
                         settings.set_enabled(getattr(services, 'preferences', None) is not None
                                              or getattr(services, 'native_profile', None) is not None)
                         automation = ui.button(icon='autorenew', color=None,
@@ -209,7 +211,7 @@ class DemoShell:
                     with ui.element('button').classes('pv-nav-toggle pv-hit28 pv-focus-ring').props(
                             'type=button aria-expanded=false data-testid=nav-toggle') as self.nav_toggle:
                         self.nav_current = ui.label('')
-                        ui.label('全画面の一覧を開く').props('data-nav-action')
+                        ui.label('画面一覧を開く').props('data-nav-action')
                         ui.icon('expand_more')
                     with ui.element("nav").classes("pv-nav").props("aria-label=メインナビゲーション") as nav:
                         self.nav_toggle.props['aria-controls'] = nav.html_id
@@ -227,7 +229,7 @@ class DemoShell:
                                 button.tooltip(description)
                             self.buttons[key] = button
             with ViewHost().classes("pv-content w-full") as self.content:
-                if services.ranking_source is not None:
+                if services.ranking_source is not None or getattr(services, 'native_profile', None) is not None:
                     from .ranking_view import RankingView
                     self.gallery = RankingView(services, card_size=self.card_size, on_size_change=self.change_card_size)
                 else:
@@ -256,26 +258,38 @@ class DemoShell:
 
     def _build_db_banner(self):
         production, text = db_status(self.services)
-        if not production:
-            self.db_banner = ui.label(text).classes('pv-db-banner pv-db-passive').props(
+        isolated = test_owner_runtime.owner_root() is not None
+        if production and not isolated:
+            return
+        if not production and getattr(self.services, 'pixiv_download_root', None) is None:
+            tone = 'pv-db-isolated' if isolated else 'pv-db-passive'
+            self.db_banner = ui.label(text).classes(f'pv-db-banner {tone}').props(
                 'role=status data-testid=db-status-banner')
             return
-        with ui.element('div').classes('pv-db-banner pv-db-production').props(
+        tone = 'pv-db-isolated' if isolated else 'pv-db-production'
+        icon = 'science' if isolated else 'info'
+        with ui.element('div').classes(f'pv-db-banner {tone}').props(
                 'data-testid=db-status-banner') as self.db_banner:
-            path = PureWindowsPath(text.split(': ', 1)[1])
+            label, full_path = text.split(': ', 1)
+            path = PureWindowsPath(full_path)
             compact = str(path) if len(str(path)) <= 48 else f'{path.anchor}…\\{path.name}'
             with ui.element('div').classes('pv-db-compact'):
-                compact_label = ui.label(f'本番DBを使用中：{compact}').props('role=status')
-                compact_label.props['title'] = text
+                with ui.element('div').classes('min-w-0 flex items-center gap-1'):
+                    ui.icon(icon).classes('shrink-0').props('aria-hidden=true')
+                    compact_label = ui.label(f'{label}：{compact}').classes('truncate').props('role=status')
+                    compact_label.props['title'] = text
                 entry = ui.button('詳細', color=None).classes('pv-hit28 pv-focus-ring').props(
                     'flat dense no-caps aria-haspopup=dialog data-testid=db-warning-details')
-                with managed_dialog(return_focus=entry).props('data-testid=db-warning-dialog') as dialog, ui.card():
-                    title = ui.label('本番DBの使用と保存先').classes('pv-dialog-title').props(
+                with managed_dialog(return_focus=entry).props('data-testid=db-warning-dialog') as dialog, dialog_card():
+                    heading = '隔離試験の保存先' if isolated else '本番DBの使用と保存先'
+                    title = ui.label(heading).classes('pv-dialog-title').props(
                         'role=heading aria-level=2 data-autofocus tabindex=-1')
                     dialog.props['aria-labelledby'] = title.html_id
-                    ui.label(text).classes('break-all')
-                    ui.button('閉じる', on_click=dialog.close).classes('pv-hit28').props(
-                        'flat data-testid=db-warning-close')
+                    with ui.row().classes('w-full items-start no-wrap gap-2'):
+                        ui.icon(icon).classes('shrink-0').props('aria-hidden=true')
+                        ui.label(text).classes('min-w-0 break-all')
+                    with dialog_actions():
+                        secondary_button('閉じる', dialog.close, testid='db-warning-close')
                 entry.on_click(dialog.open)
 
     def _select_navigation(self, tab):
@@ -302,8 +316,8 @@ class DemoShell:
             with ui.column().classes('gap-0').style('flex:1 1 0;min-width:0'):
                 ui.label('【Cookie未連携】').classes('pv-banner-title')
                 ui.label('PV拡張機能をご利用中の場合、cookies.txtの手動DLは不要です。\n'
-                         + cookie_banner_second_line(getattr(self.services, 'extension_bridge_status', 'disabled'))).classes(
-                    'pv-banner-body')
+                         + cookie_banner_second_line(getattr(self.services, 'extension_bridge_status', 'disabled'))
+                         ).classes('pv-banner-body')
             link = ui.link('', 'https://www.pixiv.net/', new_tab=True).classes('pv-pill').props(
                 'data-testid=cookie-banner-open aria-label=ブラウザでPixivを開く')
             with link:
@@ -385,14 +399,16 @@ class DemoShell:
         self._close_account_switch()
         if request is None:
             return
-        with managed_dialog().props('persistent data-testid=account-switch-dialog') as dialog,                 ui.card().style('max-width:480px'):
-            ui.label('別アカウントのCookieを検出しました').style('font-size:16px;font-weight:700')
+        with managed_dialog().props('persistent data-testid=account-switch-dialog') as dialog, dialog_card():
+            title = ui.label('別アカウントのCookieを検出しました').classes('pv-dialog-title').props(
+                'role=heading aria-level=2')
+            dialog.props['aria-labelledby'] = title.html_id
             ui.label(
                 f'現在保存されているフォロー中データ（お気に入り・ダウンロード状況などを含む）を'
                 f'すべて削除し、アカウント（ID: {request.new_account}）の情報で再取得します。'
                 'この操作は元に戻せません。よろしいですか？'
-            ).style(f'font-size:13px;color:var(--pv-muted)')
-            with ui.row().classes('w-full justify-end'):
+            ).classes('pv-subtitle')
+            with dialog_actions():
                 ui.button('キャンセル', on_click=self._followup.cancel_account_switch).props(
                     'flat no-caps data-testid=account-switch-cancel')
                 ui.button('削除して再取得する', on_click=self._followup.confirm_account_switch).props(
@@ -487,8 +503,13 @@ class DemoShell:
                     await self._open_automation_from_settings(key)
 
                 button = ui.button(f'{label}の詳細を開く…', color=None, on_click=open_details)
-                button.classes('pv-hit28').props(f'flat no-caps data-testid=preferences-automation-{key}')
-                button.set_enabled(self._tab_available(key))
+                button.classes('pv-btn-secondary pv-hit28').props(f'outline dense no-caps data-testid=preferences-automation-{key}')
+                available = self._tab_available(key)
+                button.set_enabled(available)
+                if not available:
+                    reason = ui.label('この起動では利用不可').classes('pv-field-hint').props(
+                        f'data-testid=preferences-automation-{key}-unavailable')
+                    button.props['aria-describedby'] = reason.html_id
 
     @property
     def scheduler_view(self):
@@ -519,7 +540,7 @@ class DemoShell:
             return
         view = self.view_history
         if view is None or view.storage is None:
-            notify_action('閲覧履歴を利用できません。', type='warning')
+            notify_action('この起動設定では閲覧履歴の保存先が未接続のため利用できません。', type='warning')
             return
         await view.open()
 
@@ -542,11 +563,16 @@ class DemoShell:
         gate=getattr(self.services,'premium_authorization',None)
         status=gate.status() if gate is not None else self.services.external_vault.status()
         self._syncing_borrow=True
-        try:self.borrow_switch.set_value(bool(status.get('enabled') if gate is not None else status.get('open')))
+        try:self.borrow_switch.set_value(bool((status.get('enabled') or status.get('pending')) if gate is not None else status.get('open')))
         finally:self._syncing_borrow=False
-        if self.borrow_dialog is not None and status.get('error') == 'premium-recovery-failed':
-            from ..premium_read import BORROW_STATE_ERROR
-            self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
+        if self.borrow_dialog is not None:
+            self.borrow_dialog.sync_success_notice(status)
+            if status.get('error') == 'premium-recovery-failed':
+                from ..premium_read import BORROW_STATE_ERROR
+                self.borrow_dialog.notice.set_text(BORROW_STATE_ERROR)
+        if self.personal_view is not None and self.personal_view.active:
+            self.personal_view.availability(gate_status=status if gate is not None else None,
+                                            update_notice=False)
         library = self.library
         if library is not None:
             library = getattr(library, 'views', {}).get('illustration', library)
@@ -558,11 +584,14 @@ class DemoShell:
         vault=self.services.external_vault
         gate=getattr(self.services,'premium_authorization',None)
         if gate is not None:
-            if bool(event.value)==gate.status()['enabled']:return
+            status=gate.status()
+            if bool(event.value)==bool(status['enabled'] or status.get('pending')):return
             if event.value:
                 self.sync_borrow()
                 await self.borrow_dialog.request_enable()
             else:
+                if status.get('pending'):
+                    self.borrow_dialog.cancel_password_prompt()
                 await self.borrow_dialog.request_disable()
             self.sync_borrow();return
         if bool(event.value)==bool(vault.status().get('open')):return
@@ -629,12 +658,9 @@ class DemoShell:
     def _legacy_failed_refreshed(self, legacy):
         if self.closed or legacy is not self.failed_records:
             return
-        present = bool(legacy.state.records) or legacy.state.error
         legacy.root.set_visibility(self.active_tab == 'failed')
         managed = self.job_views.get('failed')
         if managed is not None:
-            managed.alongside_legacy = present
-            managed.root.set_visibility(managed.active and (not present or managed._has_failed_content))
             managed.refresh()
 
     def show(self, tab: str) -> None:
@@ -717,20 +743,26 @@ class DemoShell:
         if (tab in {"download", "queue"} or
                 (tab == "failed" and self.services.jobs is not None)) and tab not in self.job_views:
             from .job_views import DownloadView, QueueView
+            has_settings = (getattr(self.services, "preferences", None) is not None
+                            or getattr(self.services, "native_profile", None) is not None)
+            open_settings = self.open_preferences if has_settings else None
             with self.content:
                 if tab == "download" and self.services.managed_downloads is not None:
                     # 元の統合ダウンロード画面。作品単位の確認・小説・うごイラは「詳細」の中の従来画面に残す。
                     from .unified_download_view import UnifiedDownloadView
                     if self.multiple_media:
                         from .media_views import MediaDownloadView
-                        legacy = lambda: MediaDownloadView(self.services, navigate=self.show)
+                        legacy = lambda: MediaDownloadView(
+                            self.services, navigate=self.show, on_open_preferences=open_settings)
                     else:
                         legacy = None
                     self.job_views[tab] = UnifiedDownloadView(self.services, navigate=self.show,
-                                                              legacy_factory=legacy)
+                                                              legacy_factory=legacy,
+                                                              on_open_preferences=open_settings)
                 elif tab == "download" and self.multiple_media:
                     from .media_views import MediaDownloadView
-                    self.job_views[tab] = MediaDownloadView(self.services, navigate=self.show)
+                    self.job_views[tab] = MediaDownloadView(
+                        self.services, navigate=self.show, on_open_preferences=open_settings)
                 elif tab == "download" and self.services.ugoira is not None:
                     from .ugoira_view import UgoiraDownloadView
                     self.job_views[tab] = UgoiraDownloadView(self.services, navigate=self.show)
@@ -738,7 +770,7 @@ class DemoShell:
                     from .novel_save_view import NovelDownloadView
                     self.job_views[tab] = NovelDownloadView(self.services, navigate=self.show)
                 elif tab == "download":
-                    self.job_views[tab] = DownloadView(self.services)
+                    self.job_views[tab] = DownloadView(self.services, on_open_preferences=open_settings)
                 else:
                     alongside_legacy = tab == "failed" and self.failed_records is not None
                     self.job_views[tab] = QueueView(

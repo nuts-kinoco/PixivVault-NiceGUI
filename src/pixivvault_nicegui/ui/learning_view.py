@@ -10,6 +10,8 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
+from .artwork_status import DETAIL_UNCONFIRMED
+from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from .view_lifetime import register_view_cleanup
 from ..learning_review import ReviewFilter, PAGE_SIZE, requeue_outcome, review_trace
 from ..learning_trend_layout import PreferenceCapacity, displayed_rows, layout_mode
@@ -20,12 +22,16 @@ from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed, Summary
 from nicegui import background_tasks, ui
 
 from .management_dialog import dismiss_focus_js
+from .action_controls import page_navigation
 
 from ..image_events import source_matches
 from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
+from ..library_media_registry import PinnedLibraryImages
 from ..services import ApplicationServices
 from ..viewer_metadata import pixiv_url
 from .learning_toast import LearningToast
+from ..acquisition_stop import stop_code
+from .network_stop_message import PROCESS_RATE_STOP_MESSAGE, stop_message
 from .image_failure import loading_image
 from .verified_image import VerifiedImage
 
@@ -34,6 +40,19 @@ from .verified_image import VerifiedImage
 EMPTY_TITLE = "表示できる候補がありません"
 EMPTY_BODY = ("作品を「見送る」「合わない」「いいね」「SuperLike」で判定していくと、\n"
               "好みの傾向を学習し、次第に精度の高いおすすめが表示されるようになります。")
+
+
+def _format_review_timestamp(value) -> str:
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return text.replace('T', ' ', 1).partition('.')[0]
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone()
+    return parsed.strftime('%Y-%m-%d %H:%M:%S')
 
 
 class _ReviewSection:
@@ -91,6 +110,7 @@ class LearningView:
         self._trend_mode = 'rail'
         self._trend_capacity = PreferenceCapacity()
         self._trend_snapshot = None
+        self._trend_save_revision = 0
         self._seed_watch_task = None
         self._tagger_rank_epoch = 0
         self._trend_visible_rows = 0
@@ -168,7 +188,7 @@ class LearningView:
         register_view_cleanup(self.client, self.close)
 
         with ui.column().classes("pv-learning pv-tone-learning pv-focus-ring w-full") as self.root:
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label("学習（デモ）").classes("pv-library-heading pv-serif-heading")
             description = (
                 "判定はデモ専用フォルダーに保存します。Undoはこの画面での直前の判定だけが対象です。"
@@ -177,13 +197,14 @@ class LearningView:
             )
             if self.discovery is not None:
                 description = "発掘の判定は専用保存先に記録します。設定された取得元から初回候補を自動で読み込み、この画面を開いている間に候補を補充します。作品保存は明示操作で実行します。"
-            if self.discovery is None:
+            if self.discovery is None and not self._offline_profile():
                 ui.label(description).classes("pv-subtitle")
             stage_start = len(self.root.default_slot.children)
-            if self.discovery is not None:
+            if self.discovery is not None or self._offline_profile():
                 with ui.column().classes('pv-learning-intro w-full gap-1'):
                     ui.label('学習').classes('pv-library-heading pv-serif-heading')
-                    ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
+                    if self.discovery is not None:
+                        ui.label('判定は保存され、次に出す候補の並べ替えに反映されます。').classes('pv-subtitle')
             with ui.element('div').classes('pv-learning-candidate-heading w-full relative') as self.candidate_header:
                 with ui.row().classes('pv-learning-title-row w-full items-center no-wrap gap-2'):
                     self.title = ui.label().classes("pv-library-heading pv-serif-heading pv-learning-work-title")
@@ -205,7 +226,7 @@ class LearningView:
                 self.candidate_tags = ui.label().classes('pv-subtitle pv-learning-meta').props('data-testid=learning-candidate-tags')
                 with ui.card().classes('pv-learning-summary-board').props(
                         'role=region aria-label=作品の概要 data-testid=learning-summary-board').style(
-                        'position:absolute;right:0;top:34px;z-index:25;'
+                        'margin-top:4px;'
                         'width:min(276px,calc(100vw - 32px));max-width:calc(100vw - 32px);'
                         'background:var(--pv-raised);border:1px solid var(--pv-border);'
                         'overflow:hidden;box-sizing:border-box;padding:10px;gap:4px;') as self.summary_board:
@@ -269,7 +290,7 @@ class LearningView:
                     self.tagger_settings_button=ui.button('設定を開く', on_click=on_open_preferences).props('flat dense data-testid=learning-tagger-settings')
                     self.tagger_settings_button.set_enabled(on_open_preferences is not None)
             self.empty_card.set_visibility(False)
-            with ui.row().classes("pv-learning-judgment-controls items-center gap-2") as self.judgment_controls:
+            with ui.row().classes("pv-learning-judgment-controls w-full items-center justify-center gap-2") as self.judgment_controls:
                 self.buttons = {}
                 arrow_keys = {
                     'arrowleft': ('ArrowLeft', '←'), 'arrowdown': ('ArrowDown', '↓'),
@@ -293,7 +314,8 @@ class LearningView:
                     "data-testid=learning-superlike-used")
             self.superlike_used_label.set_visibility(False)
             with ui.row().classes("pv-learning-secondary-actions items-center gap-2"):
-                self.undo_button = ui.button("ひとつ戻す（Undo）", color=None).props("flat dense no-caps").classes("pv-undo")
+                self.undo_button = ui.button("取り消す", icon='undo', color=None).props("flat dense no-caps").classes("pv-undo")
+                self.undo_button.tooltip('直前の判定を取り消す（Ctrl+Z）')
                 self.undo_button.on("click", self._on_undo, js_handler=self._click_js('block-open'))
                 self.retry_button = ui.button("画像を再読込", on_click=self.request_image).props("flat dense no-caps")
                 self.save_retry_button = ui.button("保存を再試行", on_click=self.retry_save).props("flat dense no-caps")
@@ -369,13 +391,13 @@ class LearningView:
         with self.root, ui.column().classes('w-full gap-3').props('data-testid=learning-review-dialog') as self.review_panel:
             self.review_dialog = _ReviewSection(self, self.review_panel)
             with ui.card().classes('w-full'):
-                ui.label('学習の振り返り').classes('pv-view-title')
+                ui.label('学習の振り返り').classes('pv-view-title pv-section-heading')
                 ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
                 with ui.row().classes('w-full'):
                     self.review_text = ui.input('タイトル・タグで検索', on_change=lambda _: self._review_filter_changed()).props('outlined dense data-testid=learning-review-query')
                     self.review_period = ui.select({'today':'今日','7d':'直近7日','30d':'直近30日','all':'すべて','session':'この学習セッション'},value='all',on_change=lambda _:self._review_filter_changed()).props('outlined dense data-testid=learning-review-period')
                 self.review_status = ui.label().props('role=status data-testid=learning-review-status')
-                self.review_columns, self.review_bodies = {}, {}
+                self.review_columns, self.review_bodies, self.review_pagers = {}, {}, {}
                 with ui.row().classes('w-full items-start no-wrap') as self.review_content:
                     for positive, label in ((True, '好意側（いいね／SuperLike）'), (False, '否定側（見送る／合わない）')):
                         with ui.column().classes('flex-1 min-w-0').style('max-height:calc(100dvh - 240px);overflow-y:auto').props('data-testid=learning-review-positive' if positive else 'data-testid=learning-review-negative') as column:
@@ -388,6 +410,10 @@ class LearningView:
                                 else:
                                     self.review_hate = ui.checkbox('合わないだけ',on_change=lambda _:self._review_column_filter_changed(False))
                             self.review_bodies[positive] = ui.column().classes('w-full gap-1 shrink-0')
+                            self.review_pagers[positive] = page_navigation(
+                                1, 0, lambda selected, positive=positive: self._review_page(
+                                    positive, selected - 1 - self._review_pages[positive]),
+                                hide_single=True, testid=f'learning-review-pager-{positive}', return_handle=True)
         self.review_panel.set_visibility(False)
         self._review_timer = ui.timer(1.0, self._poll_review_jobs)
         self._local_trend_revision = None
@@ -1028,16 +1054,27 @@ class LearningView:
                 self.close()
             elif self.state.complete_save(command):
                 saved_state = self.state
-                saved_generation = self.state.generation
+                self._trend_save_revision += 1
+                trend_revision = self._trend_save_revision
                 self._count_superlike(command.judgment.choice, undo=command.undo)
                 # Publish the committed next card before any background ranking.
                 self.refresh()
+                saved_generation = self.state.generation
                 if command.undo:
                     self.toast.hide()
                 else:
                     self._show_judgment_toast(command.judgment.choice, command)
                 if self.discovery is not None:
                     if not command.undo:self._set_trend_open(False)
+                    try:
+                        trend = await self.discovery.trend_snapshot()
+                        if (not self.state.closed and self.state is saved_state
+                                and self._trend_save_revision == trend_revision):
+                            self._render_trend(trend)
+                    except Exception:
+                        if (not self.state.closed and self.state is saved_state
+                                and self._trend_save_revision == trend_revision):
+                            self.trend_label.set_text('判定は保存済みです。傾向を読み込めませんでした。')
                     try:
                         # Keep the newly visible head and Undo prefix stable. Only
                         # rerank unseen tail against the committed preference counts.
@@ -1055,13 +1092,12 @@ class LearningView:
                         self._notice='判定は保存済みです。候補の並び替えを更新できませんでした。'
                 if self.state is not saved_state or self.state.generation != saved_generation or self._storage_busy:
                     return
-                self.refresh()
-                if self.discovery is not None:
-                    try:
-                        trend=await self.discovery.trend_snapshot()
-                        if not self.state.closed:self._render_trend(trend)
-                    except Exception:
-                        if not self.state.closed:self.trend_label.set_text('判定は保存済みです。傾向を読み込めませんでした。')
+                self._update_frame_badge()
+                if self.state.current_artwork is None and self._notice:
+                    self.status.set_text(self._resting_message() if self._empty_state_shown() else self._notice)
+                elif self.state.ready and not self.state.saving and self._notice:
+                    self.status.set_text(self._resting_message())
+                self.refresh_prefetch()
 
     def reset_superlike_count(self) -> None:
         """学習状況のリセット後は回数も0に戻す（元 discovery_tab.py:5669 §3-3-7）。"""
@@ -1206,6 +1242,8 @@ class LearningView:
                     pin = self.services.acquire_ranking_images(records)
                     self._stop_prefetch(close=True)
                     old = self._discovery_pin
+                    if isinstance(pin, PinnedLibraryImages):
+                        pin.reuse_list_thumbnails(old)
                     self._discovery_pin = self._images = pin
                     if old is not None: old.close()
                 if not self.state.closed:
@@ -1307,7 +1345,7 @@ class LearningView:
                     if (node?.isConnected && node.getAttribute('data-active') === 'true' &&
                         node.getClientRects().length &&
                         !node.closest('[inert], [aria-hidden="true"]'))
-                        node.focus({{preventScroll:true}});
+                        node.focus({{preventScroll:true, focusVisible:false}});
                 }})"""
             )
             self.client.run_javascript(
@@ -1486,10 +1524,27 @@ class LearningView:
                     'flat dense no-caps data-testid=learning-candidate-retry')
         self.candidate_status_stage.set_visibility(False)
 
+    @property
+    def _rate_stopped(self):
+        return getattr(self.services, 'process_rate_stopped', False) is True
+
+    @property
+    def _stop_notice(self):
+        if self._rate_stopped:
+            return PROCESS_RATE_STOP_MESSAGE
+        return getattr(self, '_discovery_stop', '')
+
+    def _remember_stop(self, error):
+        code = stop_code(error)
+        if code:
+            self._discovery_stop = stop_message(code, getattr(error, 'status_code', None))
+
     def _render_candidate_status(self) -> None:
         policy = self._refill
         judged = self._judged_before_session + self.state.index
-        failed = policy.last_failed
+        rate_stop = self._rate_stopped
+        stop_notice = self._stop_notice
+        failed = policy.last_failed or bool(stop_notice)
         no_candidate = self._empty_state_shown()
         show_status = no_candidate and (failed or judged > 0 or bool(self.state.artworks))
         self.empty_card.set_visibility(no_candidate and not show_status)
@@ -1500,14 +1555,14 @@ class LearningView:
         for element in (self.candidate_header, self.progress, self.judgment_controls, self.judgment_help,
                         self.retry_button, self.bookmark_button, self.managed_button):
             element.set_visibility(not no_candidate)
-        self.fetch_button.set_visibility(not show_status and (policy.gave_up or policy.last_failed))
+        self.fetch_button.set_visibility(not rate_stop and not show_status and (policy.gave_up or policy.last_failed))
         self.refill_status.set_visibility(not show_status)
         if not show_status:
             self.candidate_status_retry.set_visibility(False)
             return
 
         # 元 discovery_tab.py:4381-4488 と discovery_display_state.py:71-88。
-        stopped = policy.gave_up
+        stopped = policy.gave_up or bool(stop_notice)
         if failed:
             title = '候補を取りにいけませんでした'
             body = '通信に失敗しました。30秒ごとにもう一度試しています。'
@@ -1515,13 +1570,18 @@ class LearningView:
             title = 'しばらく新しい候補が見つかりませんでした' if stopped else '次の候補を探しています'
             body = 'いま出せる候補はすべて判定しました。新しい候補が見つかると続きから始まります。'
         self.candidate_status_title.set_text(title)
-        self.candidate_status_body.set_text('自動での再取得は止まっています。' if stopped else body)
+        self.candidate_status_body.set_text(stop_notice or (
+            '自動での再取得は止まっています。' if stopped else body))
         self.candidate_status_judged.set_text(f'これまでの判定: {judged}枚')
         self.candidate_status_spinner.set_visibility(not stopped)
         self.candidate_status_icon.props('name=cloud_off' if failed else 'name=search_off')
         self.candidate_status_icon.set_visibility(stopped)
-        self.candidate_status_retry.set_visibility(failed or stopped)
+        self.candidate_status_retry.set_visibility(not rate_stop and (failed or stopped))
         self.candidate_status_retry.set_enabled(self.fetch_button.enabled and not policy.running)
+
+    def _offline_profile(self) -> bool:
+        return (getattr(self.services, 'native_profile', None) is not None
+                and self.services.live_client is None and self.discovery is None)
 
     def refresh(self) -> None:
         item = self.state.current_artwork
@@ -1554,6 +1614,12 @@ class LearningView:
             self.request_image()
         self._update_buttons()
         self._kick_candidate_refill()
+        if self._offline_profile():
+            self.empty_card.set_visibility(True)
+            self.candidate_header.set_visibility(False)
+            self.progress.set_visibility(False)
+            self.judgment_controls.set_visibility(False)
+            self.status.set_text('')
 
     def _stop_prefetch(self,*,close=False):
         if self._prefetch is not None:
@@ -1569,7 +1635,7 @@ class LearningView:
     def _start_prefetch(self):
         preferences=getattr(self.services,'preferences',None)
         pin=self._discovery_pin
-        if (self.discovery is None or preferences is None or pin is None
+        if (self.discovery is None or preferences is None or pin is None or self._stop_notice
                 or getattr(self.services.images,'shared_cache',None) is None
                 or not self.active or self.state.closed or self.services.closing):return
         if self._prefetch is None or self._prefetch_pin is not pin:
@@ -1586,11 +1652,17 @@ class LearningView:
         if self._prefetch_task is None or self._prefetch_task.done():
             worker=self._prefetch
             async def run_prefetch():
-                try:await worker.run()
-                except Exception:
-                    # Prefetch failure never substitutes for the current image's
-                    # own decode/retry state, and never starts an automatic retry.
-                    return
+                try:
+                    await worker.run()
+                    stop = worker.terminal_stop
+                    if self._prefetch is worker and self.active and not self.state.closed and stop:
+                        self._discovery_stop = stop_message(stop.status, stop.stop_status)
+                        self._render_refill_status()
+                except Exception as error:
+                    if self._prefetch is worker and self.active and not self.state.closed:
+                        self._remember_stop(error)
+                        if self._stop_notice:
+                            self._render_refill_status()
                 finally:
                     if self._prefetch is not None and self._prefetch is not worker:
                         self._prefetch_task=None
@@ -1641,7 +1713,7 @@ class LearningView:
             self.state.finish_load(self._image_token, success=False)
             self._update_frame_badge()
             if self.state.last_error:
-                self.status.set_text("画像を読み込めませんでした。再読込してください。")
+                self.status.set_text(self._stop_notice or "画像を読み込めませんでした。再読込してください。")
                 self._update_buttons()
 
     async def open_review(self):
@@ -1792,7 +1864,6 @@ class LearningView:
 
     def _render_review(self, only=None):
         if not self._review_open:return
-        from ..library_media_registry import PinnedLibraryImages
 
         filters = ReviewFilter(str(self.review_text.value or ''),self.review_period.value,
                                bool(self.review_unsaved.value),bool(self.review_superlike.value),bool(self.review_hate.value))
@@ -1854,7 +1925,7 @@ class LearningView:
                             title_label.props['title'] = review_title
                             with title_label:
                                 ui.tooltip(review_title)
-                            ui.label(row.get('judged_at','')).classes('pv-subtitle').style('font-size:9.5px')
+                            ui.label(_format_review_timestamp(row.get('judged_at', ''))).classes('pv-subtitle').style('font-size:9.5px')
                             if wid in self._review_detail_failed and (detail is not None or wid in self._discovery_image_ids):
                                 ui.button('取得失敗（タップで再取得）',
                                           on_click=lambda _,w=wid:self._review_retry_detail(w)).props('flat no-caps')
@@ -1871,12 +1942,7 @@ class LearningView:
                         with button:
                             ui.tooltip('取り消す')
                         button.set_enabled(not self._review_busy and not self._review_refresh_busy and not self._storage_busy and not self.state.saving)
-                with ui.row():
-                    previous=ui.button('前',on_click=lambda _,positive=positive:self._review_page(positive,-1)).props('flat')
-                    previous.set_enabled(page>0)
-                    ui.label(f'{page+1} / {max(1,(len(rows)+PAGE_SIZE-1)//PAGE_SIZE)}')
-                    following=ui.button('次',on_click=lambda _,positive=positive:self._review_page(positive,1)).props('flat')
-                    following.set_enabled((page+1)*PAGE_SIZE<len(rows))
+            self.review_pagers[positive].update(page + 1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
 
     async def _on_learning_bookmark(self, event):
         payload = self._payload(event)
@@ -2094,6 +2160,8 @@ class LearningView:
                 pin.close()
                 return
             old_pin = self._review_image_pin
+            if isinstance(pin, PinnedLibraryImages):
+                pin.reuse_list_thumbnails(old_pin)
             self._review_records = records
             self._review_image_pin = pin
             self._review_details = {key:(item.as_artwork(), pin) for key, item in records.items()}
@@ -2483,12 +2551,15 @@ class LearningView:
             else:self._kick_candidate_refill()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             if self._initial_current(epoch):
+                self._remember_stop(error)
                 self._initial_done=True
                 self._refill.arm(self._refill_clock())
                 self._refill.last_failed=True
-                if self.state.current_artwork is not None:
+                if self._stop_notice:
+                    self._notice = self._stop_notice
+                elif self.state.current_artwork is not None:
                     self._notice='初回候補を取得できませんでした。'
                     self.toast.show_gave_up('初回の候補を取得できませんでした',
                                             '「候補を取得」でもう一度探せます。', heavy=True, key='initial')
@@ -2521,7 +2592,7 @@ class LearningView:
 
     def _kick_candidate_refill(self):
         self._refill_wake.set()
-        if (self.discovery is None or not self._refill.armed or not self.active or self.state.closed
+        if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active or self.state.closed
                 or self.services.closing or self._storage_busy or not self._storage_ready):return
         self._render_refill_status()
         if self._remaining_candidates()>0 and not self._topup_has_room():return
@@ -2539,13 +2610,19 @@ class LearningView:
         if (not self._refill_current(self._refill_epoch) or self.state.current_artwork is not None
                 or not self.candidate_status_retry.visible or not self.candidate_status_retry.enabled):
             return
+        if self._stop_notice:
+            background_tasks.create(self.fetch_discovery(), name='manual candidate retry')
+            return
         self._refill.resume(self._refill_clock())
         self._kick_candidate_refill()
 
     def _render_refill_status(self):
         if self.discovery is None:return
         policy=self._refill
-        if not policy.armed:text='設定された取得元から初回候補を読み込んでいます。'
+        if self._stop_notice:
+            policy.gave_up = True
+            text = self._stop_notice
+        elif not policy.armed:text='設定された取得元から初回候補を読み込んでいます。'
         elif not self.active:text=''
         elif policy.gave_up:
             text=('候補の取得に失敗しました。' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした。')+' 自動補充は停止しています。「候補を取得」で再開できます。'
@@ -2562,7 +2639,7 @@ class LearningView:
     def _sync_refill_notice(self):
         """仕入れが止まったことを、消えない通知枠で一度だけ知らせる（元 discovery_tab.py:896-901, 1137-1151）。"""
         policy=self._refill
-        stopped=policy.armed and policy.gave_up and not self.candidate_status_stage.visible
+        stopped=policy.armed and policy.gave_up and not self.candidate_status_stage.visible and not self._stop_notice
         if stopped and not self._refill_notice_shown:
             self._refill_notice_shown=self.toast.show_gave_up(
                 '候補を取りにいけませんでした' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした',
@@ -2574,6 +2651,7 @@ class LearningView:
     async def _run_candidate_refill(self,epoch):
         try:
             while self._refill_current(epoch):
+                if self._stop_notice:return
                 if self._storage_busy or not self._storage_ready:
                     self._refill_wake.clear()
                     await self._refill_wake.wait()
@@ -2613,15 +2691,17 @@ class LearningView:
                     if not self._refill_current(epoch):return
                     if self._storage_busy:continue
                     added=self._append_refill(cached,records,epoch)
-                except Exception:
+                except Exception as error:
                     if not self._refill_current(epoch):return
+                    self._remember_stop(error)
                     added=0;failed=True
                 self._refill.complete(added,failed,self._refill_clock())
                 self._render_refill_status()
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as error:
             if self._refill_current(epoch):
+                self._remember_stop(error)
                 self._refill.gave_up=True
                 self._refill.failed_rounds+=1
                 self._render_refill_status()
@@ -2645,6 +2725,8 @@ class LearningView:
         old_current=self.state.current_artwork
         pin=self.services.acquire_ranking_images(records)
         old=self._discovery_pin
+        if isinstance(pin, PinnedLibraryImages):
+            pin.reuse_list_thumbnails(old)
         self._stop_prefetch(close=True)
         self._discovery_pin=self._images=pin
         if old is not None:self._refill_retired_pins.append((old,self.state.generation))
@@ -2673,9 +2755,14 @@ class LearningView:
         self._refill_retired_pins=retained
 
     async def fetch_discovery(self):
+        if self._rate_stopped:
+            self._render_refill_status()
+            return
         if self._initial_task is not None and not self._initial_task.done():return
         if not self.active or self.state.closed or self._storage_busy or self.state.saving or self._managed_busy:return
         self._stop_candidate_refill()
+        # Manual action only. The reader still enforces its existing stop gate.
+        self._discovery_stop = ''
         self._refill.arm(self._refill_clock())
         epoch=self._refill_epoch
         self._storage_busy=True
@@ -2692,12 +2779,23 @@ class LearningView:
                     '候補を取得しました。' if batch.artworks else '新しい候補はありません。')
             if not batch.artworks and self.state.current_artwork is None:
                 notice=''
-        except Exception:
+        except Exception as error:
+            if not self._refill_current(epoch):return
+            self._remember_stop(error)
             self._refill.last_failed=True
             notice='候補を取得できませんでした。再試行できます。' if self.state.current_artwork is not None else ''
         finally:
             self._storage_busy=False
-        if self._refill_current(epoch):self.reload_storage(notice=notice)
+            if self.active and not self.state.closed:
+                # The fetch owns this busy flag until it returns. A tab change
+                # invalidates its result, but the current controls still need to recover.
+                self._update_buttons()
+                if epoch != self._refill_epoch:
+                    self._start_initial_load()
+                    self._kick_candidate_refill()
+                    self._render_refill_status()
+        if self._refill_current(epoch):
+            self.reload_storage(notice=self._stop_notice or notice)
 
     def _on_managed_save(self,event):
         data=self._payload(event)
@@ -2723,10 +2821,14 @@ class LearningView:
             if not self.state.closed:
                 self._notice='保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。'
                 self.status.set_text(self._notice)
-        except Exception:
+        except Exception as error:
+            self._remember_stop(error)
+            text = self._stop_notice or (
+                DETAIL_UNCONFIRMED if isinstance(error, ArtworkDetailUnconfirmed) else
+                '保存を受け付けられませんでした。同じ操作で再試行できます。')
             if self._review_open and self.active:
-                self.review_status.set_text('保存を受け付けられませんでした。同じ操作で再試行できます。')
-            if not self.state.closed:self.status.set_text('保存を受け付けられませんでした。同じ操作で再試行できます。')
+                self.review_status.set_text(text)
+            if not self.state.closed:self.status.set_text(text)
         finally:
             self._managed_busy=False
             if self.state.closed or self.services.closing:

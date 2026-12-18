@@ -5,6 +5,7 @@ from importlib.util import find_spec
 from importlib import import_module
 from pathlib import Path
 import inspect
+import json
 from nicegui import background_tasks, ui
 from .deferred_slot import DeferredSlot
 from .management_dialog import managed_dialog
@@ -14,9 +15,29 @@ from .action_controls import (
 from .. import __version__
 from ..preferences import SPECS, SPEC_BY_KEY, PreferencesConflict, PreferencesError, download_interval_choices
 from ..legacy_metadata_export import LegacyMetadataExportError
-from ..lightweight_backup import LightweightBackupError, format_bytes
+from ..lightweight_backup import (
+    LightweightBackupError, RESTORE_GUIDE_SECTIONS, format_bytes,
+)
 from ..notifications import windows_notifications_available
 
+
+_BACKUP_ITEM_LABELS = {
+    'storage': '作品やフォロー一覧の保存記録',
+    'learning': '学習・閲覧履歴',
+    'preferences': '設定',
+    'jobs': '取得などの作業履歴',
+}
+
+_BACKUP_FAILURE_LABELS = {
+    'invalid_destination': 'このフォルダは保存先に使えません。アプリのデータがある場所とは別のフォルダを選んでください。',
+    'permission': '保存先フォルダに書き込めません。書き込めるフォルダを選んでください。',
+    'disk_space': '保存先の空き容量が足りません。空きのあるフォルダを選んでください。',
+    'no_targets': 'まだバックアップできる設定や記録がありません。',
+    'source_changed': '作成中に元のデータが変わりました。処理が終わってからやり直してください。',
+    'verification_failed': '作成したファイルの確認に失敗しました。有効なバックアップは作成されていません。',
+    'invalid_backup': '作成したファイルの確認に失敗しました。有効なバックアップは作成されていません。',
+    'io_error': 'ファイルを読み書きできませんでした。保存先と空き容量を確認してください。',
+}
 
 EXTENSION_STATUS_LABELS = {
     'running': '拡張連携: 受付中',
@@ -29,7 +50,7 @@ EXTENSION_STATUS_LABELS = {
 
 UNAVAILABLE_REASONS = {
     'bookmark_auto_refresh': 'この起動では自動更新の設定を保存できません。',
-    'extension_bridge_enabled': 'この起動には保存先がないため、拡張機能の受信は使えません。',
+    'extension_bridge_enabled': 'この起動では拡張機能から受け取った作品を保存できません。作品の保存先フォルダを確認してください。',
     'pixiv_actions_enabled': 'この起動ではPixiv操作の設定を変更できません。',
     'api_retry_count': 'この保存経路は停止して確認後に再試行します。通信の自動再送は未対応です。',
     'api_retry_wait': '429は全体障害として停止します。自動待機・再送は未接続です。',
@@ -103,6 +124,8 @@ PREFERENCE_GROUP_TITLES = {
     'enable_notifications': '保存ポリシー・通知',
     'Windows': '詳細設定',
 }
+NETWORK_DETAIL_KEYS = frozenset({'download_interval', 'api_retry_count', 'api_retry_wait',
+                                 'display_image_concurrency'})
 CACHE_LIMIT_FIELDS = {
     'bytes': 'discovery_cache_size_mb',
     'count': 'discovery_cache_size_count',
@@ -250,6 +273,9 @@ class PreferencesView:
         self.backup_retry_folder_button=None
         self.backup_status=None
         self.backup_notices=None
+        self.backup_restore_guide=None
+        self.backup_folder_details = None
+        self.network_details = None
         self.closed=False
         self._epoch=0
         self.opened=False
@@ -265,6 +291,22 @@ class PreferencesView:
         self.external_viewer_clear_button=None
         self._cache_limit_fields={}
         self.dialog=managed_dialog().props('persistent no-shake data-testid=preferences-dialog')
+        self.dialog.on('show', js_handler=f'''() => {{
+            // Quasar's first autofocus can run before the heading is focusable.
+            // Repair only an unclaimed, topmost settings dialog, not a user's choice.
+            const dialog = document.getElementById({json.dumps(self.dialog.html_id)});
+            const scope = dialog?.querySelector('.q-dialog__inner');
+            const focus = window.pvFocus;
+            if (!scope || !focus?.valid(scope)) return;
+            const modals = [...document.querySelectorAll('.q-dialog--modal .q-dialog__inner')];
+            if (modals.filter(node => focus.valid(node)).at(-1) !== scope ||
+                    (scope.contains(document.activeElement) && document.activeElement !== scope)) return;
+            const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
+            const close = scope.querySelector('[data-testid="preferences-close-top"]');
+            const options = {{scope, preserveScroll: true}};
+            if (!focus.focusVisible(title, options) && !focus.focusVisible(close, options))
+                scope.focus({{preventScroll: true}});
+        }}''')
         self.dialog.on('keyup', self._on_dialog_key, js_handler="(event) => { if (event.key === 'Escape') emit({key: event.key}); }")
 
     def open(self, *, focus_key=None):
@@ -291,6 +333,7 @@ class PreferencesView:
         self._epoch+=1
         epoch=self._epoch
         self.snapshot=None
+        self.network_details = self.backup_folder_details = None
         self._pending_apply=set()
         self._carried_values={}
         self._expected_revision=None
@@ -326,7 +369,7 @@ class PreferencesView:
                         self._build_preference_group('ブラウザ拡張機能との自動連携',
                                                      (SPEC_BY_KEY['extension_bridge_enabled'],))
                 if self.native_profile is not None:
-                    with settings_group('アカウント'):
+                    with settings_group('基本設定'):
                         self.native_profile.build(embedded=True, after_cookie=build_following,
                                                   after_folder=build_extension)
                 else:
@@ -334,32 +377,34 @@ class PreferencesView:
                 if self.snapshot is not None:
                     self._build_settings(epoch)
                 if self.build_learning_reset is not None:
-                    with settings_group('学習状況', heading_testid='preferences-learning-heading'):
+                    with settings_group('作品の好み・判定履歴', heading_testid='preferences-learning-heading'):
                         self.learning_reset = self.build_learning_reset(
                             lambda: self.opened and self._epoch == epoch)
+                ui.label(f'ver {__version__}').props('data-testid=preferences-version').style(
+                    'font-size:11px;color:var(--pv-muted);text-align:center;width:100%')
             with ui.column().classes('w-full pv-preferences-footer'):
                 self.status = ui.label(message).classes('pv-subtitle pv-compact-status').props(
                     'data-testid=preferences-status role=status')
-                ui.label(f'ver {__version__}').props('data-testid=preferences-version').style(
-                    'font-size:11px;color:var(--pv-muted);text-align:center;width:100%')
                 with dialog_actions():
                     self.reload_button = secondary_button(
-                        '変更を破棄して再読込', self.open, icon='refresh', testid='preferences-reload')
+                        '変更を破棄して再読込', self.open, icon='refresh', outline=True, testid='preferences-reload')
                     self.reload_button.set_visibility(False)
                     close = self.finish_from_ui if self.native_profile is not None else self.close_dialog
-                    primary_button('閉じる', close, testid='preferences-close-top')
+                    secondary_button('閉じる', close, outline=True, testid='preferences-close-top')
             if self.native_profile is not None:
                 self.native_profile.on_conflict = lambda: self.reload_button.set_visibility(True)
         self.dialog.open()
+        if focus_key in NETWORK_DETAIL_KEYS and self.network_details is not None:
+            self.network_details.open()
         if focus_key is not None and focus_key in self.controls and self.dialog.client.has_socket_connection:
             target = self.controls[focus_key]
             ui.run_javascript(
                 f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
-                "el?.scrollIntoView({block:'center'}); el?.querySelector('input')?.focus(); })")
+                "const input = el?.matches('input') ? el : el?.querySelector('input'); "
+                "el?.scrollIntoView({block:'center'}); input?.focus({preventScroll:true}); })")
 
     def _build_settings(self, epoch):
-        application_notice = '変更は専用設定に保存され、次の操作から使われます。'
-        ui.label(application_notice + '実行中のジョブは変更しません。').classes('pv-field-hint')
+        ui.label('変更は次の操作から反映されます。実行中の処理には影響しません。').classes('pv-field-hint')
         groups = {}
         for spec in SPECS:
             if spec.group in {'local_tagger_internal', 'ui_internal'} or spec.key == 'grid_card_size_mode':
@@ -375,44 +420,86 @@ class PreferencesView:
         if self.build_automation is not None:
             with settings_group('自動処理', heading_testid='preferences-automation-heading'):
                 self.build_automation()
-        with settings_group('データバックアップ', heading_testid='preferences-backup-heading'):
+        with settings_group('設定と履歴のバックアップ', heading_testid='preferences-backup-heading'):
             ui.label(
-                '保存の台帳・索引・世代、学習・閲覧履歴、設定、ジョブ履歴などの軽量データのみを指定フォルダへバックアップします（画像本体・Cookieは含めません）。'
+                'アプリの設定、作品の保存記録、学習や取得の履歴などを保存します。'
             ).classes('pv-field-hint').props('data-testid=preferences-backup-description')
             ui.label(
-                'ヘッダーの「直近のバックアップ」（作者ごとの取得履歴の表示）とは別の機能です。'
-            ).classes('pv-field-hint').props('data-testid=preferences-backup-distinction')
-            self.backup_destination_input = outlined_input(
-                'バックアップ保存先フォルダ', value=self.backup_destination
-            ).classes('w-full').props('data-testid=preferences-backup-destination input-class=pv-focus-ring')
-            self.backup_destination_input.props['title'] = self.backup_destination or ''
-            def _update_backup_dest(event):
-                self.backup_destination = event.value or ''
-                event.sender.props.update(title=self.backup_destination)
-            self.backup_destination_input.on_value_change(_update_backup_dest)
-            with ui.row().classes('pv-toolbar pv-compact-toolbar'):
+                '画像ファイル本体、ログイン情報、旧ライブラリの記録は含みません。'
+            ).classes('pv-field-hint').props('data-testid=preferences-backup-exclusions')
+            selected = ui.label().classes('pv-field-hint break-all').props(
+                'data-testid=preferences-backup-current')
+
+            def show_destination(path):
+                selected.set_text(f'バックアップ先: {path.strip()}')
+                selected.set_visibility(bool(path.strip()))
+
+            show_destination(self.backup_destination)
+            self.backup_folder_details = ui.expansion(
+                'バックアップ先を指定', value=self.pick_backup_folder is None and self.create_backup is not None
+            ).props('dense header-class=pv-focus-ring data-testid=preferences-backup-destination-details').classes(
+                'w-full pv-settings-expansion')
+            with self.backup_folder_details:
+                self.backup_destination_input = outlined_input(
+                    'バックアップ保存先フォルダ', value=self.backup_destination
+                ).classes('w-full pv-management-input').props('data-testid=preferences-backup-destination')
+                self.backup_destination_input.props['title'] = self.backup_destination or ''
+                def _update_backup_dest(event):
+                    self.backup_destination = event.value or ''
+                    event.sender.props.update(title=self.backup_destination)
+                    show_destination(self.backup_destination)
+                self.backup_destination_input.on_value_change(_update_backup_dest)
                 self.backup_pick_button = secondary_button(
                     '保存先フォルダを選ぶ', self.choose_backup_folder, icon='folder_open',
-                    testid='preferences-backup-pick-folder')
-                self.backup_button = secondary_button(
+                    outline=True, testid='preferences-backup-pick-folder')
+                self.backup_pick_button.set_visibility(self.pick_backup_folder is not None)
+            with ui.row().classes('pv-toolbar pv-compact-toolbar'):
+                self.backup_button = primary_button(
                     'バックアップを作成', self.run_data_backup, icon='backup',
                     testid='preferences-backup-create')
                 self.backup_retry_folder_button = secondary_button(
                     '保存先を選び直す', self.reselect_backup_folder, icon='folder_open',
-                    testid='preferences-backup-reselect-folder')
+                    outline=True, testid='preferences-backup-reselect-folder')
             if self.create_backup is None:
-                ui.label('この起動ではバックアップ対象の軽量データ保存先が接続されていません。').classes('pv-field-hint')
+                ui.label('この起動では、バックアップできる設定や記録がありません。').classes('pv-field-hint')
             with ui.column().classes('w-full gap-0 pv-hide-empty'):
                 self.backup_status = ui.label(self.backup_message).classes(
                     'pv-compact-status whitespace-pre-wrap break-all'
                 ).props('data-testid=preferences-backup-status role=status')
                 _set_status_alert(self.backup_status, self.backup_failed, normal_role='status')
                 self.backup_notices = ui.column().classes('w-full gap-0 pv-hide-empty')
+            ui.label(
+                '復元前にアプリを終了し、バックアップのコピーを確認。今のデータ一式を別の場所に退避してから差し替えます。'
+            ).classes('pv-field-hint').props('data-testid=preferences-backup-restore-summary')
+            self.backup_restore_guide = ui.expansion('復元のしかた（手作業）', value=False).props(
+                'dense header-class=pv-focus-ring data-testid=preferences-backup-restore-guide'
+            ).classes('w-full pv-settings-expansion')
+            with self.backup_restore_guide:
+                ui.label(
+                    '「直近のバックアップ」は別機能（作品の取得履歴）です。'
+                    '元のバックアップには触れず、次の手順でコピーの内容を照合してください。'
+                ).classes('pv-field-hint')
+                with ui.expansion('上級者向けの手順', value=False).props(
+                    'dense header-class=pv-focus-ring data-testid=preferences-backup-restore-advanced'
+                ).classes('w-full pv-settings-expansion'):
+                    for guide_key, guide_title, guide_lines in RESTORE_GUIDE_SECTIONS:
+                        if guide_key == 'manifest':
+                            with ui.expansion('詳細コマンドを見る').classes('w-full'):
+                                ui.label(guide_title).classes('pv-field-hint')
+                                for guide_line in guide_lines:
+                                    ui.label(guide_line).classes('pv-field-hint whitespace-pre-wrap break-all')
+                        else:
+                            ui.label(guide_title).classes('pv-field-hint')
+                            for guide_line in guide_lines:
+                                ui.label(guide_line).classes('pv-field-hint whitespace-pre-wrap break-all')
             self._sync_backup_controls()
         if self.native_profile is None or self.export_legacy is not None or self.export_metadata is not None:
-            with settings_group('エクスポート', heading_testid='preferences-export-heading'):
+            with settings_group('エクスポート', heading_testid='preferences-export-heading',
+                                collapsible=self.native_profile is not None, default_open=False) as export_section:
+                if export_section is not None:
+                    export_section.props['data-testid'] = 'preferences-export-details'
                 self.export_metadata_button = secondary_button(
-                    'DBを書き出す', self.run_metadata_export, icon='archive', testid='preferences-export-metadata')
+                    'DBを書き出す', self.run_metadata_export, icon='archive', outline=True, testid='preferences-export-metadata')
                 self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
                 ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
                 self.export_images = ui.expansion('画像付きエクスポート').props(
@@ -421,7 +508,7 @@ class PreferencesView:
                     ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
                     ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
                     self.export_button = secondary_button(
-                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', testid='preferences-export-db')
+                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', outline=True, testid='preferences-export-db')
                     self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
                     if self.export_legacy is None:
                         ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
@@ -431,34 +518,43 @@ class PreferencesView:
 
         self._build_preference_group('詳細設定', groups.pop('詳細設定', ()))
         with settings_group('ブラウザ拡張機能', collapsible=True, default_open=False):
+            protocol_available = self.desktop is not None and getattr(self.desktop, 'protocol', None) is not None
+            if not protocol_available:
+                ui.label('ブラウザ拡張機能の自動起動: URI起動経路が未接続です。').classes(
+                    'pv-field-hint').props('data-testid=extension-uri-unavailable')
             if self.extension_status is not None:
                 label=EXTENSION_STATUS_LABELS.get(self.extension_status(),'拡張連携: 状態不明')
                 ui.label(label).classes('pv-subtitle').props('role=status data-testid=extension-status')
                 if self.extension_snapshot is not None or self.extension_counts is not None:
                     counts, reasons = self.extension_snapshot() if self.extension_snapshot is not None else (self.extension_counts(), self.extension_reasons() if self.extension_reasons is not None else {})
-                    ui.label(f"拡張応答（設定を開いた時点）: 200 {counts.get(200,0)} / 400 {counts.get(400,0)} / 503 {counts.get(503,0)}").props('data-testid=extension-counts')
+                    ui.label(f"拡張応答（設定を開いた時点）: 成功(200) {counts.get(200,0)}件 / 不正(400) {counts.get(400,0)}件 / 利用不可(503) {counts.get(503,0)}件").props('data-testid=extension-counts')
                     if self.extension_snapshot is not None or self.extension_reasons is not None:
                         labels={'framing':'形式不正','invalid_cookie':'Cookie形式不正','invalid_command':'コマンド不正','status_unavailable':'状態取得不可','queue_unavailable':'キュー利用不可','cookie_unavailable':'Cookie受付未確認','cookie_received':'Cookie受付','accepted':'正常応答','unknown':'理由不明'}
                         ui.label('内訳: ' + (' / '.join(f'{status} {labels.get(reason, "理由不明")} {count}' for (status,reason),count in sorted(reasons.items())) or '応答なし')).props('data-testid=extension-reasons')
-            if self.desktop is not None and getattr(self.desktop,'protocol',None) is not None:
-                secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, testid='preferences-uri')
-            else:
-                ui.label('ブラウザ拡張機能の自動起動: URI起動経路が未接続です。').classes('pv-field-hint')
+            if protocol_available:
+                secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, outline=True, testid='preferences-uri')
 
         self._build_preference_group('キャッシュ', groups.pop('キャッシュ', ()))
         for title, specs in groups.items():
-            self._build_preference_group(title, specs)
+            regular = [spec for spec in specs if spec.key not in NETWORK_DETAIL_KEYS]
+            details = [spec for spec in specs if spec.key in NETWORK_DETAIL_KEYS]
+            if regular:
+                self._build_preference_group(title, regular)
+            if details:
+                self._build_preference_group('通信の詳細設定（通常は変更不要）', details, network=True)
         with settings_group('画像キャッシュ'):
-            secondary_button('画像キャッシュを削除', lambda:self._clear_cache(epoch), icon='delete_outline', testid='preferences-clear-cache').set_enabled(self.clear_cache is not None)
+            secondary_button('画像キャッシュを削除', lambda:self._clear_cache(epoch), icon='delete_outline', outline=True, testid='preferences-clear-cache').set_enabled(self.clear_cache is not None)
             ui.label('アプリ全体で表示した作品・作者のサムネイル画像キャッシュを削除します。保存した作品は削除しません。').classes('pv-field-hint')
         if self.tagger is not None:
             with settings_group('ローカルタグ補完モデル（任意）', collapsible=True, default_open=False) as self.tagger_group:
-                self.tagger_path=outlined_input('モデルフォルダ', value=self.snapshot.values['local_tagger_path']).classes('w-full').props('data-testid=tagger-path input-class=pv-focus-ring')
+                self.tagger_path=outlined_input('モデルフォルダ', value=self.snapshot.values['local_tagger_path']).classes('w-full pv-management-input').props('data-testid=tagger-path')
                 self.tagger_path.props['title'] = self.tagger_path.value or ''
                 self.tagger_path.on_value_change(lambda event: event.sender.props.update(title=event.value or ''))
                 self.tagger_enabled=ui.switch('タグ補完を自動で使う', value=self.snapshot.values['local_tagger_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=tagger-enabled')
                 self.tagger_effective=ui.label('状態 検証中').props('role=status data-testid=tagger-effective')
                 self.tagger_status=ui.label('検証中').props('data-testid=tagger-status')
+                self.tagger_runtime_hint=ui.label('推論ランタイム（onnxruntime）未導入のため無効').classes('pv-field-hint')
+                self.tagger_runtime_hint.set_visibility(False)
                 self._tagger_pending=True
                 try:
                     loop=asyncio.get_running_loop()
@@ -473,9 +569,12 @@ class PreferencesView:
             if self.opened and not self.closed and self._epoch == epoch else None)
         self._sync_cache_limit_visibility()
 
-    def _build_preference_group(self, title, specs, *, hint=None):
+    def _build_preference_group(self, title, specs, *, hint=None, network=False):
         visual = title == '絵柄・構図の推論' and self.visual_service is not None
-        with settings_group(title):
+        with settings_group(title, collapsible=network, default_open=not network) as section:
+            if network:
+                self.network_details = section
+                section.props['data-testid'] = 'preferences-network-details'
             if hint:
                 ui.label(hint).classes('pv-field-hint')
             with ui.element('div').classes('pv-settings-fields'):
@@ -493,10 +592,9 @@ class PreferencesView:
                             control = ui.switch(spec.label, value=value).classes('pv-filter-switch pv-hit28').props(
                                 'dense true-value=1 false-value=0')
                         elif not spec.choices:
-                            placeholder = ('空欄＝従来どおり自動探索（例: C:\\Program Files\\Honeyview\\Honeyview.exe）'
+                            placeholder = ('空欄＝従来どおり自動探索（例: Z:/Backup-Example'
                                            if spec.key == 'external_viewer_path' else None)
-                            control = outlined_input(spec.label, value=value, placeholder=placeholder).classes('w-full').props(
-                                'input-class=pv-focus-ring')
+                            control = outlined_input(spec.label, value=value, placeholder=placeholder).classes('w-full pv-management-input')
                             control.props['title'] = value or ''
                         else:
                             labels = KEY_CHOICE_LABELS.get(spec.key, {})
@@ -519,18 +617,20 @@ class PreferencesView:
                                 if self.pick_external_viewer is not None:
                                     self.external_viewer_pick_button = secondary_button(
                                         '実行ファイルを選択', self.choose_external_viewer,
-                                        icon='folder_open', testid='preference-external_viewer_path-pick')
+                                        icon='folder_open', outline=True, testid='preference-external_viewer_path-pick')
                                     self.external_viewer_pick_button.set_enabled(spec.key in self.enabled_keys)
                                 self.external_viewer_clear_button = secondary_button(
                                     '自動探索に戻す', self.clear_external_viewer,
-                                    testid='preference-external_viewer_path-clear')
-                                self.external_viewer_clear_button.set_enabled(spec.key in self.enabled_keys)
+                                    outline=True, testid='preference-external_viewer_path-clear')
+                                self.external_viewer_clear_button.set_enabled(spec.key in self.enabled_keys and bool(control.value))
+                                control.on_value_change(lambda event: self.external_viewer_clear_button.set_enabled(
+                                    'external_viewer_path' in self.enabled_keys and bool(event.value)))
                         if spec.key in DESCRIPTIONS:
                             ui.label(DESCRIPTIONS[spec.key]).classes('pv-field-hint').props(
                                 f'data-testid=preference-description-{spec.key}')
                         if spec.key == 'embed_auto_on_download' and self.similarity_status is not None:
                             self.similarity_status_label=ui.label('').props('role=status data-testid=preferences-similarity-status')
-                            self.similarity_resume_button=secondary_button('いま推論する', self._resume_similarity, testid='preferences-similarity-resume')
+                            self.similarity_resume_button=secondary_button('いま推論する', self._resume_similarity, outline=True, testid='preferences-similarity-resume')
                             self._refresh_similarity_status()
                             self._similarity_timer=ui.timer(1.0, self._refresh_similarity_status)
                         if spec.key == 'visual_preference_thumb_prefetch':
@@ -546,13 +646,15 @@ class PreferencesView:
                             ui.label('設定保存だけでは通信しません。通常起動では、マイブックマークの「再読込」が成功してから、そのアカウントの保存配置に適用します。').classes(
                                 'pv-field-hint').props('data-testid=preference-bookmark-account-gate')
                         elif spec.key not in self.enabled_keys:
+                            if spec.key in ('meta_backfill_enabled', 'embed_auto_on_download'):
+                                ui.label(f'設定: {"ON" if value == "1" else "OFF"} ／ 今回の起動: 停止中').classes('pv-field-hint')
                             note=ui.label(self.reasons.get(spec.key,'この起動では適用先が接続されていません。')).classes('pv-field-hint').props(
                                 f'data-testid=preference-unavailable-{spec.key}')
                             if spec.key in CACHE_LIMIT_FIELDS.values():
                                 self._cache_limit_notes[spec.key]=note
 
             if visual:
-                with settings_group('視覚学習の操作', collapsible=True) as group:
+                with settings_group('絵柄解析の手動操作・データ削除', collapsible=True, default_open=False) as group:
                     self._build_visual_controls(group, self._epoch)
 
     def _build_visual_controls(self, group, epoch):
@@ -563,9 +665,9 @@ class PreferencesView:
             self.visual_start = primary_button('いま解析する', self._start_visual,
                                                testid='preferences-visual-start')
             self.visual_pause = secondary_button('解析を停止', self._pause_visual,
-                                                 testid='preferences-visual-pause')
-            self.visual_clear = secondary_button('視覚学習データを削除…', self._confirm_visual_clear,
-                                                 testid='preferences-visual-clear').props('aria-haspopup=dialog')
+                                                 outline=True, testid='preferences-visual-pause')
+            self.visual_clear = secondary_button('画像の解析データだけを削除…', self._confirm_visual_clear,
+                                                 outline=True, testid='preferences-visual-clear').props('aria-haspopup=dialog')
         for button in (self.visual_start, self.visual_pause, self.visual_clear):
             button.set_enabled(False)
 
@@ -627,9 +729,9 @@ class PreferencesView:
         if expected is None:
             return
         epoch = self._epoch
-        with managed_dialog() as dialog, dialog_card('視覚学習データを削除', size='sm'):
+        with managed_dialog() as dialog, dialog_card('画像の解析データだけを削除', size='sm'):
             dialog.props['data-testid'] = 'preferences-visual-clear-dialog'
-            dialog.props['aria-label'] = '視覚学習データを削除'
+            dialog.props['aria-label'] = '画像の解析データだけを削除'
             ui.label('保存した作品・判定履歴・「似た絵を探す」の解析台帳は削除しません。').classes('pv-subtitle')
             with dialog_actions():
                 secondary_button('キャンセル', dialog.close, testid='preferences-visual-clear-cancel').props('autofocus')
@@ -686,10 +788,15 @@ class PreferencesView:
         configured = self.snapshot.values['local_tagger_enabled'] == '1'
         usable = getattr(self.tagger, 'usable', configured and result == '利用可能')
         state = '検証中' if result == '検証中' else ('有効' if usable and result == '利用可能' else '無効')
-        self.tagger_effective.set_text(f'状態 {state}')
+        runtime_missing = result == 'onnxruntime なし'
+        if runtime_missing:
+            self.tagger_effective.set_text(f'設定: {"ON" if configured else "OFF"} ／ 今回の起動: 停止中')
+        else:
+            self.tagger_effective.set_text(f'状態 {state}')
+        alert = result in TAGGER_ALERT_STATUSES
+        self.tagger_runtime_hint.set_visibility(runtime_missing)
         if self.tagger_status.text == result:
             return
-        alert = result in TAGGER_ALERT_STATUSES
         _set_status_alert(self.tagger_status, alert)
         self.tagger_status.set_text(result)
         if alert:
@@ -781,7 +888,7 @@ class PreferencesView:
             picked = await self.choose_backup_folder()
             if picked is not None and not self.closed and self.opened:
                 self.backup_failed = False
-                self.backup_message = f'保存先を変更しました: {picked}\n「バックアップを作成」を押して再実行してください。'
+                self.backup_message = f'保存先: {picked}\n「バックアップを作成」を押してください。'
                 if self.backup_notices is not None:
                     self.backup_notices.clear()
                 if self.backup_status is not None:
@@ -790,6 +897,8 @@ class PreferencesView:
                 self._sync_backup_controls()
             return picked
         if self.backup_destination_input is not None:
+            if self.backup_folder_details is not None:
+                self.backup_folder_details.open()
             self.backup_destination_input.run_method('focus')
         return None
 
@@ -806,7 +915,7 @@ class PreferencesView:
             destination = str(picked)
         if not destination:
             self.backup_failed = True
-            self.backup_message = '[失敗] 保存先フォルダを指定してください。フォルダを選んでから「バックアップを作成」を押してください。'
+            self.backup_message = '[失敗] バックアップを保存するフォルダを選んでください。'
             if self.backup_status is not None:
                 self.backup_status.set_text(self.backup_message)
                 _set_status_alert(self.backup_status, True, normal_role='status')
@@ -819,7 +928,7 @@ class PreferencesView:
         self.backup_failed = False
         if self.backup_notices is not None:
             self.backup_notices.clear()
-        self.backup_message = '軽量データのバックアップを作成して検証しています…'
+        self.backup_message = 'バックアップを作成し、ファイルを確認しています…'
         if self.backup_status is not None:
             self.backup_status.set_text(self.backup_message)
             _set_status_alert(self.backup_status, False, normal_role='status')
@@ -828,27 +937,29 @@ class PreferencesView:
         try:
             result = await asyncio.to_thread(self.create_backup, Path(destination))
             targets_text = '、'.join(
-                f'{cat.label}（{cat.file_count}件 / {format_bytes(cat.bytes)}）'
+                f'{_BACKUP_ITEM_LABELS.get(cat.id, "その他の設定・履歴")}（{cat.file_count}件 / {format_bytes(cat.bytes)}）'
                 for cat in result.categories
             )
             self.backup_message = (
-                '[完了] 軽量データのバックアップを作成し、manifest を検証しました。\n'
+                '[完了] バックアップを保存し、作成したファイルを確認しました。\n'
                 f'保存先: {result.path}\n'
-                f'作成対象: {targets_text}\n'
-                f'合計: {result.file_count}件 / {format_bytes(result.total_bytes)}（画像本体は含みません）'
+                f'保存した内容: {targets_text}\n'
+                f'合計: {result.file_count}件 / {format_bytes(result.total_bytes)}\n'
+                '画像ファイル本体とログイン情報は含みません。戻すときは「復元のしかた」を開いてください。'
             )
             self.backup_failed = False
             succeeded = True
         except LightweightBackupError as error:
             self.backup_failed = True
             cleanup_note = (
-                '\n※ 一時フォルダの片付けに失敗しましたが、一時名の出力は有効なバックアップとして扱われません。'
+                '\n作成途中のフォルダが残りました。復元には使わないでください。'
                 if error.cleanup_failed else ''
             )
-            self.backup_message = f'[失敗] {error}{cleanup_note}'
+            reason = _BACKUP_FAILURE_LABELS.get(error.code, 'バックアップを作成できませんでした。保存先を確認してください。')
+            self.backup_message = f'[失敗] {reason}{cleanup_note}'
         except Exception:
             self.backup_failed = True
-            self.backup_message = '[失敗] バックアップを作成できませんでした。保存先フォルダの権限や空き容量を確認して選び直してください。'
+            self.backup_message = '[失敗] バックアップを作成できませんでした。書き込みできるか、空き容量があるか確認してください。'
         finally:
             self.backup_busy = False
             if not self.closed:
@@ -864,10 +975,10 @@ class PreferencesView:
                                     else self.backup_button)
                 with self.dialog:
                     if succeeded:
-                        notify_action('軽量データのバックアップが完了しました。', type='positive')
+                        notify_action('バックアップを保存しました。', type='positive')
                     else:
                         result_notice = notify_action(
-                            'バックアップの作成に失敗しました。保存先を選び直して再試行できます。',
+                            'バックアップを作成できませんでした。表示された理由を確認してください。',
                             type='negative', within_dialog=notices, return_focus=return_focus)
                         if notices is not None:
                             alert, _, _ = result_notice

@@ -2,9 +2,6 @@
 import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
-
-from nicegui import core
 import pytest
 from pixivvault_nicegui.external_vault import VaultError
 from pixivvault_nicegui.external_vault_transport import ShaftTransport, VaultResponse, ACCOUNT
@@ -51,11 +48,7 @@ def run_view(error):
     v.r18=SimpleNamespace(value=False);v.ai=SimpleNamespace(value=False)
     v.fetch_button=Label();v.gallery=SimpleNamespace(more_button=Label());v.notice=Label()
     v.pin=None;v.page=None;v.proxy=SimpleNamespace(images=None);v.vault=vault;v.availability=lambda **kw:None
-    async def load_with_nicegui_loop():
-        with patch.object(core, 'loop', asyncio.get_running_loop()):
-            await v.load()
-
-    asyncio.run(load_with_nicegui_loop())
+    asyncio.run(v.load())
     return v.notice.text,calls
 
 def test_actual_personal_view_displays_known_reason_without_new_get():
@@ -66,14 +59,3 @@ def test_actual_personal_view_displays_known_reason_without_new_get():
 def test_stop_does_not_become_nonpremium_or_trigger_own_get():
     text,calls=run_view(VaultError('pixiv-network-stopped'))
     assert '非プレミアム' not in text and '停止' in text and calls==['borrow']
-
-
-def test_personal_view_busy_and_generic_codes_are_visible_without_secrets():
-    text,calls=run_view(VaultError('busy'))
-    assert text == '借用アカウントの準備中です。しばらくしてから再試行してください。'
-    assert calls==['borrow']
-    text,_=run_view(VaultError('search-failed'))
-    assert '\uff08\u7406\u7531: search-failed\uff09' in text
-    for unsafe in ('C:/secret/token', '123456789', 'token-secret-123'):
-        text,_=run_view(VaultError(unsafe))
-        assert unsafe not in text

@@ -19,12 +19,16 @@ async def test_duplicate_toolbar_original_presentation_and_modes():
         assert not details.props.get('open')
         assert view.mode_counts['undecidable'].text == '1'
         assert view.mode_counts['near'].text == '–'
+        assert view.mode_buttons['undecidable'].props['aria-label'] == '自動判定できないもの（1）'
+        assert not view.mode_buttons['undecidable'].props.get('label')
         assert view.mode_buttons['near'].props.get('disable') is True
         await view.scan()
         assert view.mode_counts['near'].text == '2'
         view.set_mode('near')
         assert view.mode_buttons['near'].props['aria-pressed'] == 'true'
         assert view.near_panel.visible and not view.undecidable_panel.visible
+        badges = [n for n in view.rows.descendants() if n.props.get('data-testid') == 'duplicate-quality']
+        assert {'pv-dedup-quality-best', 'pv-dedup-quality-low'} <= {c for n in badges for c in n.classes}
     finally:
         view.close()
         client.delete()

@@ -19,6 +19,7 @@ from .card_context_menu import MenuEntry
 from .card_grid import CardGrid, MoreCell
 from .card_size_control import size_buttons, update_size_buttons
 from .viewer_controller import ViewerController
+from .action_controls import secondary_button
 
 
 @dataclass
@@ -53,12 +54,13 @@ class GalleryView(ViewerController):
                 self.search_section = ui.expansion('取得済み一覧を検索', value=False).props('dense') if collapse_search else None
                 with self.search_section if self.search_section is not None else nullcontext():
                     self.search_input = ui.input(
+                        label="表示中の一覧を絞り込み",
                         placeholder="作品名・作者・タグで検索",
                         on_change=lambda event: self.search(event.value),
                     ).props("outlined dense clearable debounce=200 data-testid=gallery-search").classes("pv-search")
                     self.search_input.on("keydown.enter", lambda _: self.search(self.search_input.value))
-                    ui.button("検索", on_click=lambda: self.search(self.search_input.value)).props(
-                        "data-testid=gallery-search-submit")
+                    secondary_button("絞り込む", lambda: self.search(self.search_input.value),
+                                     testid="gallery-search-submit", outline=True)
                 with ui.row().classes("items-center no-wrap gap-2").style("flex:none"):
                     ui.label("カードサイズ").classes("pv-subtitle")
                     self.size_buttons = size_buttons(self.change_size, prefix="gallery")
@@ -82,6 +84,7 @@ class GalleryView(ViewerController):
 
     def _build_viewer(self):
         self._init_viewer(self.services, self.state, self.root, bind_host_escape=self._viewer_slot is None)
+        self.viewer.root.style('position:fixed')
 
     def _card_source(self, art: Artwork):
         return self.services.images.url(art.work_id, 0, 'thumb')

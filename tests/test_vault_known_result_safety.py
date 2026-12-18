@@ -17,6 +17,7 @@ def record_bytes(v):
             for p in (v.root / 'known-results').rglob('*.enc')}
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('slot_count,explicit_false', [(1, False), (2, False), (2, True), (10, True)])
 def test_pending_boundary_accepts_only_target_resolution(tmp_path, monkeypatch, slot_count, explicit_false):
     v, wire, _ = interrupted_result(tmp_path, monkeypatch, slot_count=slot_count, other_pending_false=explicit_false)
@@ -34,6 +35,7 @@ def test_pending_boundary_accepts_only_target_resolution(tmp_path, monkeypatch, 
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('pending_uids', [(), (1, 2), tuple(range(1, 11))])
 def test_zero_or_multiple_pending_cannot_use_single_result(tmp_path, monkeypatch, pending_uids):
     v, wire, scope = interrupted_result(tmp_path, monkeypatch, slot_count=10)
@@ -57,6 +59,7 @@ def test_zero_or_multiple_pending_cannot_use_single_result(tmp_path, monkeypatch
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('field,value', [('oauth_send_pending', None), ('oauth_send_pending', 0)])
 def test_pending_requires_boolean_even_in_authenticated_result(tmp_path, monkeypatch, field, value):
     v, wire, _ = interrupted_result(tmp_path, monkeypatch)
@@ -70,6 +73,7 @@ def test_pending_requires_boolean_even_in_authenticated_result(tmp_path, monkeyp
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_unlock_reopen_and_observation_never_restore_implicitly(tmp_path, monkeypatch):
     v, wire, _ = interrupted_result(tmp_path, monkeypatch)
     try:
@@ -93,6 +97,7 @@ def test_unlock_reopen_and_observation_never_restore_implicitly(tmp_path, monkey
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('field,value', [
     ('base', '0' * 32), ('uid', True),
     ('source_sha256', '0' * 64), ('result_sha256', '0' * 64),
@@ -114,6 +119,7 @@ def test_authenticated_proof_must_bind_exact_generation_slot_and_ciphertexts(tmp
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('fault,recoverable', [
     ('result-before', False), ('result-partial', False), ('result-after', False),
     ('proof-before', False), ('proof-partial', False), ('proof-after', True),
@@ -179,6 +185,7 @@ def test_record_and_publish_interruption_restarts_without_guessing(tmp_path, mon
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 @pytest.mark.parametrize('rejected', [False, True])
 @pytest.mark.parametrize('fault,committed', [
     ('vault-write', False), ('settings-write', False), ('generation-sync', False),
@@ -240,6 +247,7 @@ def test_restore_interruption_is_old_pending_or_complete_result(tmp_path, monkey
         v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_two_explicit_recoveries_cannot_commit_concurrently(tmp_path, monkeypatch):
     v, wire, _ = interrupted_result(tmp_path, monkeypatch)
     entered, release = threading.Event(), threading.Event()
@@ -267,6 +275,7 @@ def test_two_explicit_recoveries_cannot_commit_concurrently(tmp_path, monkeypatc
         release.set();thread.join(3);v.close()
 
 
+@pytest.mark.usefixtures("synthetic_vault_device_settings")
 def test_journal_does_not_reduce_supported_windows_root_length(tmp_path):
     # Existing generation directory is 247 characters; the new journal is 249.
     # No OS long-path setting changes or test skip are needed.

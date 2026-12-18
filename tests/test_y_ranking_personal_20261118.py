@@ -331,7 +331,7 @@ async def test_unchanged_candidate_projection_keeps_controls_and_sends_no_update
             view._render_candidate_tags({'trend_rows': []})
             assert view.trend_row.default_slot.children == []
             assert view.candidates_menu.default_slot.children == []
-            assert view.candidates_closed_label.text == '絞り込みを開く'
+            assert view.candidates_toggle.text == 'よく効くタグを隠す'
     finally:
         client.delete()
         services.close()
