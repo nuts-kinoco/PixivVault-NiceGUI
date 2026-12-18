@@ -24,6 +24,7 @@ STATUS_LABELS = {
     'partial': '一部完了', 'unknown': '不明', 'interrupted': '中断',
 }
 FAILED_STATUSES = {'failed', 'error', 'interrupted'}
+_UNSET = object()
 
 
 def format_next_due(value):
@@ -66,6 +67,9 @@ class SchedulerView:
         self._settings_dirty = False
         self._loading_settings = False
         self._refresh_pending = False
+        self._status_label = None
+        self._status_error = False
+        self._hosted_next = None
         with ui.column().classes('pv-scheduler-view w-full gap-2').props('data-testid=scheduler-view') as self.root:
             ui.label('お気に入り作者の定期チェック').classes('pv-library-heading pv-serif-heading')
             ui.label('☆を付けた作者全員をチェックします（☆はダウンロード画面で変更できます）。'
@@ -137,15 +141,22 @@ class SchedulerView:
         else:
             self._timer.deactivate()
 
-    def update_automation_controls(self, state, running, *, next_display=None):
+    def update_automation_controls(self, state, running, *, next_display=_UNSET):
         show_live = bool(running)
         self.automation_status.set_text(state if show_live else '')
         self.automation_status.set_visibility(show_live)
         runner = getattr(self.services, 'managed_schedule_runner', None)
         self.stop_button.set_enabled(bool(running and state == '実行中' and runner is not None))
-        if self.hosted and self.status.text.startswith('定期状態:') and ' / 次回: ' in self.status.text:
-            prefix = self.status.text.split(' / 次回: ', 1)[0]
-            self.status.set_text(f'{prefix} / 次回: {next_display or "—"}')
+        if next_display is not _UNSET:
+            self._hosted_next = next_display
+        if self.hosted:
+            self._render_status()
+
+    def _render_status(self):
+        if self._status_label is None:
+            return
+        self._show_notice(self.status, f'定期状態: {self._status_label} / 次回: {self._hosted_next or "—"}',
+                          error=self._status_error)
 
     def request_dispatch_stop(self):
         runner = getattr(self.services, 'managed_schedule_runner', None)
@@ -162,6 +173,7 @@ class SchedulerView:
             self._show_notice(self.action_notice, '現在の定期チェックを確認できません', error=True)
 
     def _show_status(self, text, *, error=False):
+        self._status_label = None
         self._show_notice(self.status, text, error=error)
 
     @staticmethod
@@ -274,13 +286,11 @@ class SchedulerView:
             self._show_status('定期状態: 実行履歴の紐づけを確認できません')
             return
         status_label = STATUS_LABELS.get(status, '状態不明')
-        if self.hosted:
-            from .automation_dialog import summaries
-            next_text = summaries(self.services)['scheduler'].next or '—'
-        else:
-            next_text = format_next_due(state.next_due_utc)
-        self._show_status(f'定期状態: {status_label} / 次回: {next_text}',
-                          error=status in FAILED_STATUSES)
+        self._status_label = status_label
+        self._status_error = status in FAILED_STATUSES
+        if not self.hosted:
+            self._hosted_next = format_next_due(state.next_due_utc)
+        self._render_status()
 
     def _show_acknowledgement(self, visible):
         self.ack_button.set_visibility(visible)
