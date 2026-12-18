@@ -1208,7 +1208,19 @@ class RecommendView:
                 document.getElementById('{card.html_id}');
             opener.pvButtonOpen = false;
         }}""")
-        menu.on('show', js_handler=f"() => document.getElementById('{button.html_id}')?.setAttribute('aria-expanded', 'true')")
+        menu.on('show', js_handler=f"""() => {{
+            const opener = document.getElementById('{button.html_id}');
+            opener?.setAttribute('aria-expanded', 'true');
+            const popup = document.getElementById('{menu.html_id}');
+            const active = document.activeElement;
+            // Pointer activation can blur the QBtn's focus helper without
+            // Quasar placing focus in the portal. Leave any chosen item alone.
+            if (popup && !popup.contains(active) && (
+                active === document.body || active === opener?.pvMenuOrigin ||
+                opener?.contains(active))) {{
+                popup.focus({{preventScroll: true}});
+            }}
+        }}""")
         menu.on('hide', js_handler=f"""() => {{
             const opener = document.getElementById('{button.html_id}');
             opener?.setAttribute('aria-expanded', 'false');
