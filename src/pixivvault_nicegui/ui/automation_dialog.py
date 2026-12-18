@@ -69,7 +69,8 @@ def summaries(services):
                   '要確認' if failure else '予定待ち')
         next_display = (None if status == '停止（設定 OFF）' or not state.next_due_utc
                         else format_next_due(state.next_due_utc))
-        periodic = Summary(status, state.last_due_utc, next_display, failure,
+        last_display = format_next_due(state.last_due_utc) if state.last_due_utc else None
+        periodic = Summary(status, last_display, next_display, failure,
                            blocked and enabled, phase in {'running', 'stopping'})
     if services.managed_downloads is None:
         metadata = Summary('利用不可')
