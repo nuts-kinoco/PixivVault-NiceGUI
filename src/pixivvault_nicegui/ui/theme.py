@@ -688,7 +688,7 @@ CSS += """
 .q-btn.pv-btn-primary, .q-btn.pv-btn-secondary, .q-btn.pv-btn-danger { border-radius:var(--pv-radius-control); padding-inline:10px; }
 .q-btn--outline.pv-btn-secondary:not(.pv-warning-action)::before { border-color:color-mix(in srgb, currentColor 38%, transparent); }
 .q-btn--outline.pv-btn-secondary:not(.pv-warning-action):hover::before { border-color:color-mix(in srgb, currentColor 65%, transparent); }
-.q-btn--outline.pv-btn-secondary:is(:disabled, .disabled) { opacity:.48 !important; }
+.q-btn.q-btn--outline.pv-btn-secondary:is(:disabled, .disabled) { opacity:.48 !important; }
 .pv-section-heading { color:var(--pv-text-main); font-size:15px; font-weight:700; }
 .pv-field-hint { color:var(--pv-muted); font-size:11.5px; line-height:1.5; }
 .pv-alert-banner, .pv-warning-banner { padding:6px 10px; line-height:1.45; border-radius:var(--pv-radius-control); }
