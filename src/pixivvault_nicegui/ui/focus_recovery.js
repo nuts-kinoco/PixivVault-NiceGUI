@@ -70,6 +70,58 @@
             .filter(element => element.tabIndex >= 0 && valid(element, scope));
     }
 
+    // Quasar normally focuses after its enter transition. The surface is
+    // already visible before then; put focus inside it as soon as it mounts.
+    let cancelOpening = null;
+    function focusOnOpen(findSurface) {
+        cancelOpening?.();
+        const opener = document.activeElement;
+        let observer, timeout;
+        function stop() {
+            observer?.disconnect();
+            clearTimeout(timeout);
+            document.removeEventListener('pointerdown', onInput, true);
+            document.removeEventListener('keydown', onInput, true);
+            if (cancelOpening === stop) cancelOpening = null;
+        }
+        function onInput(event) {
+            if (event.isTrusted) stop();
+        }
+        function tryFocus() {
+            const surface = findSurface();
+            if (!valid(surface) || !document.hasFocus()) return;
+            const active = document.activeElement;
+            // Never override a focus choice already made by the widget,
+            // keyboard or pointer. The only fallback target is the surface.
+            if (surface.contains(active) || (valid(active) && active !== opener)) {
+                stop();
+                return;
+            }
+            const preferred = [...surface.querySelectorAll('[autofocus],[data-autofocus]')]
+                .flatMap(node => [node, ...stops(node)]);
+            if (!surface.hasAttribute('tabindex')) surface.tabIndex = -1;
+            for (const node of [...preferred, surface]) {
+                if (!valid(node, surface)) continue;
+                node.focus({preventScroll: true});
+                if (document.activeElement === node) {
+                    stop();
+                    return;
+                }
+            }
+        }
+        cancelOpening = stop;
+        observer = new MutationObserver(tryFocus);
+        observer.observe(document.documentElement, {
+            childList: true, subtree: true, attributes: true,
+            attributeFilter: ['class', 'hidden', 'style', 'aria-hidden', 'disabled', 'inert'],
+        });
+        document.addEventListener('pointerdown', onInput, true);
+        document.addEventListener('keydown', onInput, true);
+        timeout = setTimeout(stop, 400);
+        tryFocus();
+        return stop;
+    }
+
     let deferred = null;
     let provisionalFocus = null;
     let viewportVersion = 0;
@@ -203,5 +255,5 @@
         attributeFilter: ['class','style','hidden','inert','disabled','aria-hidden','aria-disabled','tabindex'],
     });
 
-    window.pvFocus = {valid, stops, restore, originOf, focusVisible, viewportVersion: () => viewportVersion};
+    window.pvFocus = {valid, stops, restore, originOf, focusVisible, focusOnOpen, viewportVersion: () => viewportVersion};
 })();

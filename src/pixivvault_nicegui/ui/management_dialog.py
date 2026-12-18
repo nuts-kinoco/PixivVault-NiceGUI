@@ -36,9 +36,10 @@ def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_upda
         dialog.props('no-refocus')
     if focus_after_update:
         dialog.props['data-pv-focus-after-update'] = 'true'
-    dialog.on('before-show', js_handler='''() => {
-        document.activeElement?.closest('button, [role="switch"]')?.focus({preventScroll:true});
-    }''')
+    dialog.on('before-show', js_handler=f'''() => {{
+        document.activeElement?.closest('button, [role="switch"]')?.focus({{preventScroll:true}});
+        window.pvFocus.focusOnOpen(() => document.getElementById({element_id})?.querySelector('.q-dialog__inner'));
+    }}''')
     dialog.on('keydown', js_handler=f'''event => {{
         if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
         const scope = document.getElementById({element_id})?.querySelector('.q-dialog__inner');
