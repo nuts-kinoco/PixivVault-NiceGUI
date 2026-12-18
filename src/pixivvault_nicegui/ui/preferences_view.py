@@ -5,6 +5,7 @@ from importlib.util import find_spec
 from importlib import import_module
 from pathlib import Path
 import inspect
+import json
 from nicegui import background_tasks, ui
 from .deferred_slot import DeferredSlot
 from .management_dialog import managed_dialog
@@ -290,6 +291,22 @@ class PreferencesView:
         self.external_viewer_clear_button=None
         self._cache_limit_fields={}
         self.dialog=managed_dialog().props('persistent no-shake data-testid=preferences-dialog')
+        self.dialog.on('show', js_handler=f'''() => {{
+            // Quasar's first autofocus can run before the heading is focusable.
+            // Repair only an unclaimed, topmost settings dialog, not a user's choice.
+            const dialog = document.getElementById({json.dumps(self.dialog.html_id)});
+            const scope = dialog?.querySelector('.q-dialog__inner');
+            const focus = window.pvFocus;
+            if (!scope || !focus?.valid(scope)) return;
+            const modals = [...document.querySelectorAll('.q-dialog--modal .q-dialog__inner')];
+            if (modals.filter(node => focus.valid(node)).at(-1) !== scope ||
+                    (scope.contains(document.activeElement) && document.activeElement !== scope)) return;
+            const title = document.getElementById(dialog.getAttribute('aria-labelledby'));
+            const close = scope.querySelector('[data-testid="preferences-close-top"]');
+            const options = {{scope, preserveScroll: true}};
+            if (!focus.focusVisible(title, options) && !focus.focusVisible(close, options))
+                scope.focus({{preventScroll: true}});
+        }}''')
         self.dialog.on('keyup', self._on_dialog_key, js_handler="(event) => { if (event.key === 'Escape') emit({key: event.key}); }")
 
     def open(self, *, focus_key=None):
@@ -383,7 +400,8 @@ class PreferencesView:
             target = self.controls[focus_key]
             ui.run_javascript(
                 f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
-                "el?.scrollIntoView({block:'center'}); el?.querySelector('input')?.focus(); })")
+                "const input = el?.matches('input') ? el : el?.querySelector('input'); "
+                "el?.scrollIntoView({block:'center'}); input?.focus({preventScroll:true}); })")
 
     def _build_settings(self, epoch):
         ui.label('変更は次の操作から反映されます。実行中の処理には影響しません。').classes('pv-field-hint')
