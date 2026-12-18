@@ -944,7 +944,41 @@ class RecommendView:
             self._management_badge = ui.badge('').props('floating data-testid=recommend-management-badge')
             self._management_badge.set_visibility(False)
             with bind_menu_open_focus(ui.menu()).props('no-parent-event data-testid=recommend-management-menu') as self._management_menu:
-                self._management_menu.on('before-show', js_handler=f'() => getElement({tooltip.id})?.hide?.()')
+                self._management_menu.on('before-show', js_handler=f'''() => {{
+                    getElement({tooltip.id})?.hide?.();
+                    const origin = document.getElementById('{button.html_id}');
+                    if (origin) delete origin.pvManagementEscape;
+                }}''')
+                # This manually opened menu must own Esc even when Quasar's
+                # desktop window-level handler does not see the key.
+                self._management_menu.on('keydown', js_handler=f'''event => {{
+                    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing ||
+                        event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                    const closing = event.currentTarget;
+                    const menu = getElement({self._management_menu.id});
+                    if (!closing?.contains(document.activeElement) || typeof menu?.hide !== 'function') return;
+                    const origin = document.getElementById('{button.html_id}');
+                    if (origin) origin.pvManagementEscape = {{closing, atViewport: window.pvFocus.viewportVersion()}};
+                    event.preventDefault();
+                    event.stopPropagation();
+                    menu.hide(event);
+                }}''')
+                self._management_menu.on('hide', js_handler=f'''() => {{
+                    const origin = document.getElementById('{button.html_id}');
+                    const recent = origin?.pvManagementEscape;
+                    if (!recent) return;
+                    delete origin.pvManagementEscape;
+                    requestAnimationFrame(() => {{
+                        // QBtn's late pointer refocus may target its focus helper.
+                        // Do not override any focus subsequently chosen elsewhere.
+                        const active = document.activeElement;
+                        if (active !== origin && origin.contains(active) && window.pvFocus.valid(origin))
+                            origin.focus({{preventScroll:true}});
+                        else
+                            window.pvFocus.restore({{origin, excluded: recent.closing, retiring:true,
+                                                    atViewport:recent.atViewport}});
+                    }});
+                }}''')
                 self._management_items = {}
                 for kind, (_, title, unit, _) in _MANAGEMENT_LISTS.items():
                     with ui.menu_item(on_click=lambda _, k=kind: self._open_management(k)).props(
