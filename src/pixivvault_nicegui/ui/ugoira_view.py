@@ -90,12 +90,13 @@ class UgoiraLibraryView:
         self.active=self.closed=self.busy=False
         self.epoch=0
         self.playback_generation=0
+        self._playback_origin = None
         self.entries=()
         with ui.column().classes('pv-jobs-view w-full').props(
                 'data-testid=ugoira-library data-active=false data-playback-generation=0') as self.root:
             with ui.row().classes('pv-toolbar'):
                 ui.label('うごイラライブラリ').classes('pv-library-heading')
-                ui.button('保存結果を確認',color=None,on_click=self.refresh).props('flat data-testid=ugoira-library-refresh')
+                self.refresh_button = ui.button('保存結果を確認',color=None,on_click=self.refresh).props('flat data-testid=ugoira-library-refresh')
             self.notice=ui.label().props('role=status data-testid=ugoira-library-notice')
             self.rows=ui.column().classes('pv-jobs-scroll w-full')
         with managed_dialog().props('no-refocus data-testid=ugoira-player') as self.dialog,ui.card().classes('w-full').style('max-width:900px;background:var(--pv-surface)'):
@@ -119,8 +120,9 @@ class UgoiraLibraryView:
             if (!root) return;
             root.dataset.playbackGeneration = 'retired';
             const button = document.getElementById(root.dataset.trigger ?? '');
-            if (root.dataset.active === 'true' && root.contains(button))
-                window.pvFocus.restore({{origin: button, near: root}});
+            if (root.dataset.active === 'true')
+                window.pvFocus.restore({{origin: root.contains(button) ? button : null, near: root,
+                    alternatives: [document.getElementById('{self.refresh_button.html_id}')]}});
         }}''')
     def explicit_save_refreshed(self):
         if self.closed or not self.active:return
@@ -147,6 +149,10 @@ class UgoiraLibraryView:
                         title_label.props['title'] = row_title
                         button=secondary_button('再生',outline=True,testid=f"ugoira-read-{spec['work_id']}-{spec['output']}")
                         button.on_click(lambda e,entry=entry,button=button:self.read(entry,button.html_id))
+                        # A completed save can rebuild all rows while the player is
+                        # open. Keep the same work and requested format as its opener.
+                        if (spec['work_id'], spec['output']) == self._playback_origin:
+                            self.root.props['data-trigger'] = button.html_id
                 if not entries:
                     ui.label('保存済みのうごイラはありません').classes('pv-empty')
             self.notice.set_text(f'保存済み {len(entries)} 件')
@@ -169,6 +175,7 @@ class UgoiraLibraryView:
             self.playback_generation+=1
             generation=self.playback_generation
             self.root.props['data-playback-generation']=str(generation)
+            self._playback_origin = (entry['spec']['work_id'], entry['spec']['output'])
             self.root.props['data-trigger']=trigger; self.root.update()
             self.play_button.set_enabled(False)
             self.dialog.open()
