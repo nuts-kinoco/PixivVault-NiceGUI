@@ -299,6 +299,30 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
     expect(elapsed).to_be_hidden()
 
 
+@pytest.mark.parametrize('viewer_id', ['recommend-viewer', 'ranking-viewer',
+                                       'view-history-viewer', 'gallery-viewer'])
+def test_initial_viewer_loading_has_one_status_and_blocks_background(image_page, viewer_id):
+    page, pending, expect = image_page
+    page.evaluate("""viewerId => {
+        window.props = Vue.reactive({src:'/media/slow', request_id:1, auto_reveal:true});
+        const app = Vue.createApp({render:() => Vue.h('div', [
+            Vue.h('button', {id:'behind', style:'position:fixed;inset:0'}, 'behind'),
+            Vue.h('div', {class:'pv-viewer-overlay hidden', 'data-testid':viewerId,
+                'data-viewer-pending':'true', style:'position:fixed;inset:0'}, [
+                Vue.h('header', [Vue.h('button', {'data-testid':'viewer-close'}, 'close')]),
+                Vue.h(VerifiedImage, props)
+            ])
+        ])});
+        app.use(Quasar);
+        app.mount('#app');
+    }""", viewer_id)
+    expect(page.get_by_text('画像を読み込んでいます', exact=True).filter(visible=True)).to_have_count(1)
+    expect(page.get_by_test_id('viewer-close')).to_be_hidden()
+    expect(page.get_by_test_id('viewer-loading-close')).to_be_visible()
+    assert page.evaluate("document.elementFromPoint(10, innerHeight - 10).id !== 'behind'")
+    resolve(page, pending, 'slow')
+
+
 def test_list_progress_counts_started_requests_and_preserves_scroll(image_page):
     page, pending, expect = image_page
     mount_cards(page, ['/media/slow', '/media/ready', '/media/fail', *[None]*98, '/media/far'])

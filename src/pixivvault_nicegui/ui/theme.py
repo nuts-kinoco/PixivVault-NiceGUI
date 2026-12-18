@@ -228,6 +228,9 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
   align-items:center; justify-content:center; pointer-events:none; }
 .pv-image-loading-float[aria-modal=true] { pointer-events:auto; background:rgba(0,0,0,.45); }
 .pv-viewer-overlay.hidden[data-viewer-pending=true] ~ .pv-image-loading-float { display:flex; }
+/* The floating dialog owns the pending presentation; keep the modal backdrop
+   hit-testable without showing a second status or the controls behind it. */
+.pv-viewer-overlay.hidden[data-viewer-pending=true]:has(~ .pv-image-loading-float) > * { visibility:hidden; }
 .pv-image-loading-float .q-btn.pv-image-loading-close { position:absolute; top:8px; right:8px;
   background:var(--pv-surface); color:var(--pv-text); border:1px solid var(--pv-border); }
 .pv-image-loading-float .pv-image-loading-status { padding:14px 18px; border:1px solid var(--pv-border);
