@@ -1,6 +1,5 @@
 """Regression checks for download controls and the two affected layouts."""
 import pytest
-from playwright.sync_api import sync_playwright
 
 from pixivvault_nicegui.ui.theme import CSS
 from test_w_dl_screen_20261118 import make, finish
@@ -47,6 +46,7 @@ async def test_target_type_updates_band(tmp_path):
 
 @pytest.mark.parametrize('layout', ['queue', 'trend'])
 def test_queue_and_trend_real_styles_in_headless_browser(layout):
+    sync_playwright = pytest.importorskip('playwright.sync_api').sync_playwright
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
