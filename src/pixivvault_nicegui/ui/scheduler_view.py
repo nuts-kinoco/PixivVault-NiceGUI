@@ -591,7 +591,8 @@ class SchedulerView:
                                 else STATUS_LABELS.get(latest['status'], '状態不明'))
                 if latest['status'] in {'failed', 'error'}:
                     self._show_retry(latest['status'])
-                finished = latest['finished_utc'] or ('実行中' if latest['status'] == 'running' else '完了日時なし')
+                finished = (format_next_due(latest['finished_utc']) if latest['finished_utc']
+                            else ('実行中' if latest['status'] == 'running' else '完了日時なし'))
                 self._show_notice(self.history_label,
                     f'最終実行: {status_label} / 受付 {latest["accepted"]}件 / '
                     f'保留 {latest["deferred"]}件 / {finished}', error=latest['status'] in FAILED_STATUSES)
