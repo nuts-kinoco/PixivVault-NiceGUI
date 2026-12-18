@@ -7,6 +7,7 @@ from collections.abc import Callable
 from nicegui import ui
 
 from .management_dialog import dismiss_focus_js, install_focus_recovery
+from .display_time import format_local_date_or_time
 
 from ..models import Artwork
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
@@ -527,7 +528,7 @@ class ArtworkViewer:
         info = self._detail_numbers
         def known(value): return str(value) if value is not None else '不明'
         resolution = f"{info['width']} × {info['height']}" if info['width'] is not None and info['height'] is not None else '不明'
-        text = f"投稿日 {known(info['date'] or None)} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
+        text = f"投稿日 {format_local_date_or_time(info['date'])} · ブクマ {known(info['bookmarks'])} · 閲覧 {known(info['views'])} · 解像度 {resolution}"
         if info['saved'] is True:
             text += ' · 保存済み'
         elif info['saved'] is False:
