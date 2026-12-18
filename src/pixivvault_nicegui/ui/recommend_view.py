@@ -10,7 +10,7 @@ from .view_lifetime import register_view_cleanup
 from nicegui import background_tasks, core, ui
 
 from .image_failure import image_failure_slot, loading_image
-from .management_dialog import focus_region, managed_dialog
+from .management_dialog import bind_menu_open_focus, focus_region, managed_dialog
 from ..learning_service import notify_shadow
 from ..recommendation_state import LABELS, ORDER, RecommendationWork
 from ..recommendation_media import RecommendationDisplayGroup, RecommendationMediaSnapshot, RecommendationVisual
@@ -943,7 +943,7 @@ class RecommendView:
         with button:
             self._management_badge = ui.badge('').props('floating data-testid=recommend-management-badge')
             self._management_badge.set_visibility(False)
-            with ui.menu().props('no-parent-event data-testid=recommend-management-menu') as self._management_menu:
+            with bind_menu_open_focus(ui.menu()).props('no-parent-event data-testid=recommend-management-menu') as self._management_menu:
                 self._management_menu.on('before-show', js_handler=f'() => getElement({tooltip.id})?.hide?.()')
                 self._management_items = {}
                 for kind, (_, title, unit, _) in _MANAGEMENT_LISTS.items():
@@ -1191,6 +1191,7 @@ class RecommendView:
         entries = [replace(entry, on_click=None, disabled_reason=None)
                    if entry.key in ('bookmark', 'follow', 'hide-reason') else entry for entry in entries]
         menu, items = build_context_menu(entries, testid=testid, item_type=_CardActionMenuItem)
+        bind_menu_open_focus(menu)
         menu.props('anchor="top right" self="top right" no-refocus')
         open_from_keyboard(card,menu)
         feedback = ui.label().classes('pv-subtitle w-full').style('overflow-wrap:anywhere')
