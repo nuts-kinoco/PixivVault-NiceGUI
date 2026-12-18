@@ -3,6 +3,8 @@ from threading import Event
 
 import pytest
 
+from pixivvault_nicegui.ui.premium_gate_view import ON_CONFIRMED
+
 from pixivvault_nicegui import external_vault_autounlock
 from pixivvault_nicegui.external_vault import ExternalVaultService, VaultError
 from pixivvault_nicegui.external_vault_transport import ACCOUNT, OAUTH
@@ -37,7 +39,7 @@ async def test_on_prompt_resolves_pending_without_replaying(tmp_path, monkeypatc
         require_borrow_ready(h.vault)
         assert 'refresh_token' not in h.vault._snapshot()[1]['slots']['12345']
         assert h.transport.calls == [] and old_generation.read_bytes() == old_bytes
-        assert not dialog.notice.text
+        assert dialog.notice.text == ON_CONFIRMED
         assert not hasattr(dialog, 'recovery_dialog') and not hasattr(dialog, 'off_choices')
     finally:
         h.close()
