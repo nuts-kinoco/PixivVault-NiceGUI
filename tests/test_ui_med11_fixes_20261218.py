@@ -4,6 +4,41 @@ from __future__ import annotations
 from pixivvault_nicegui.ui.unified_download_view import CSS as UNIFIED_CSS
 
 
+def test_r2_m3_type_button_has_secondary_colors_in_both_states():
+    rule = UNIFIED_CSS.split('.pv-ud-type {', 1)[1].split('}', 1)[0]
+    dim = UNIFIED_CSS.split('.pv-ud-type[data-dim=true] {', 1)[1].split('}', 1)[0]
+    assert 'background:var(--pv-raised)' in rule
+    assert 'border-color:var(--pv-download-accent-text)' in rule
+    assert 'background:var(--pv-surface)' in dim and 'border-color:var(--pv-border)' in dim
+    assert '.pv-ud-type:hover { background:var(--pv-accent-tint); }' in UNIFIED_CSS
+
+
+def test_r2_secondary_outline_styles_and_following_buttons(monkeypatch):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.following_sync_view import FollowingSyncView
+    from pixivvault_nicegui.ui.theme import CSS
+    from nicegui import background_tasks
+
+    def discard_refresh(coroutine, **_kwargs):
+        coroutine.close()
+        return None
+    monkeypatch.setattr(background_tasks, 'create', discard_refresh)
+
+    assert 'currentColor 38%' in CSS and 'currentColor 65%' in CSS
+    assert '.q-btn.q-btn--outline.pv-btn-secondary:is(:disabled, .disabled) { opacity:.48 !important;' in CSS
+    client = Client(ui.page('/_med11_r2_following'))
+    try:
+        with client:
+            view = FollowingSyncView(SimpleNamespace())
+            view.build()
+            assert view.cancel_button.props.get('outline')
+            assert view.more_button.props.get('outline')
+            view.close()
+    finally:
+        client.delete()
+
+
 def test_m1_unified_author_row_focus_ring_stays_inside_scroll_container():
     rule = next(
         block for block in UNIFIED_CSS.split('}')
@@ -87,10 +122,13 @@ def test_m6_personal_candidates_order_and_empty_suppression(tmp_path):
                 'personal-candidates-toggle',
             ]
             assert view.candidates_row.props['data-has-candidates'] == 'false'
+            assert not view.candidates_row.visible
             view._render_candidate_tags({'trend_rows': [{'tag': 'sky', 'display': '空'}]})
             assert view.candidates_row.props['data-has-candidates'] == 'true'
+            assert view.candidates_row.visible
             view._render_candidate_tags({'trend_rows': []})
             assert view.candidates_row.props['data-has-candidates'] == 'false'
+            assert not view.candidates_row.visible
             assert '.pv-personal-candidates[data-has-candidates="false"]' in THEME_CSS
             view.close()
     finally:
@@ -147,8 +185,10 @@ def test_m8_preferences_version_moves_to_scroll_end_and_scrollbar_visible():
             footer = next(e for e in view.dialog.descendants() if 'pv-preferences-footer' in getattr(e, 'classes', []))
             assert any(getattr(e, 'props', {}).get('data-testid') == 'preferences-version' for e in content.descendants())
             assert not any(getattr(e, 'props', {}).get('data-testid') == 'preferences-version' for e in footer.descendants())
-            assert 'overflow-y:scroll' in THEME_CSS.split('.q-card.pv-preferences-card {', 1)[1].split('}', 1)[0]
-            assert '.q-card.pv-preferences-card::-webkit-scrollbar-thumb' in THEME_CSS
+            content_rule = THEME_CSS.rsplit('.pv-preferences-content {', 1)[1].split('}', 1)[0]
+            assert 'overflow-y:scroll' in content_rule
+            assert 'scrollbar-width' not in content_rule
+            assert '.pv-preferences-content::-webkit-scrollbar-thumb' in THEME_CSS
             view.close()
     finally:
         client.delete()
@@ -272,8 +312,17 @@ def test_m11_automation_dialog_aligns_next_time_removes_duplicates_and_aligns_to
             services.managed_schedule_runner.display_state = (state, None)
             expected_next = format_next_due(state.next_due_utc)
             assert summaries(services)['scheduler'].next == expected_next
+            sview.update_automation_controls('予定待ち', False, next_display=expected_next)
             sview._load(ledger)
             assert sview.status.text == f'定期状態: 未実行 / 次回: {expected_next}'
+            sview._detail_active = True
+            services.managed_schedule_runner.request_dispatch_stop = lambda: True
+            sview.request_dispatch_stop()
+            assert sview.status.text == f'定期状態: 未実行 / 次回: {expected_next}'
+            sview.update_automation_controls('予定待ち', False, next_display=None)
+            assert sview.status.text == '定期状態: 未実行 / 次回: —'
+            state.last_due_utc = '2026-12-18T03:00:00+00:00'
+            assert summaries(services)['scheduler'].last == format_next_due(state.last_due_utc)
 
             # Hosted MetadataView omits duplicate heading; standalone keeps it
             m_hosted = MetadataView(services, hosted=True)
