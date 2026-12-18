@@ -1174,9 +1174,11 @@ class RecommendView:
         # ビューアの右クリックで出さないにした。保存済みの結果を読み直して棚から外す。
         self._queue_refresh(preserve_viewer=True)
     def _card_menu(self,kind,work,generation,card,data):
-        button = ui.button(icon='more_vert', color=None, on_click=lambda: menu.open()).classes(
-            'pv-hit28 pv-focus-ring pv-recommend-menu-trigger').props(
-                'flat dense round aria-haspopup=menu aria-expanded=false')
+        with ui.element('div').classes('pv-recommend-menu-anchor').style(
+                'position:absolute;top:4px;right:4px;z-index:1'):
+            button = ui.button(icon='more_vert', color=None, on_click=lambda: menu.open()).classes(
+                'pv-hit28 pv-focus-ring pv-recommend-menu-trigger').props(
+                    'flat dense round aria-haspopup=menu aria-expanded=false')
         testid, entries = self._card_menu_entries(kind,work,generation,data)
         button.props['data-testid'] = f'{testid}-open'
         button.on('pointerdown', js_handler=f"() => {{ document.getElementById('{button.html_id}').pvPointerOpen = true; }}")

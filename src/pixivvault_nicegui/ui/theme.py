@@ -555,9 +555,7 @@ CSS += """
 .pv-recommend-card-actions { gap:2px 4px; }
 .pv-recommend-card-actions > .q-btn { font-size:11px; }
 .pv-recommend-tile { position:relative; }
-.pv-recommend-tile > .q-btn.pv-recommend-menu-trigger {
-  position:absolute; top:4px; right:4px; z-index:1; background:var(--pv-surface);
-}
+.pv-recommend-menu-anchor > .q-btn.pv-recommend-menu-trigger { background:var(--pv-surface); }
 .pv-recommend-tile .pv-recommend-thumb-empty { display:grid; place-content:center; justify-items:center; gap:4px; }
 
 .pv-tone-dedup [data-testid=duplicate-recovery-status]:empty,
