@@ -204,7 +204,7 @@ async def test_following_saved_rows_are_inside_a_closed_expansion(client, monkey
         assert expansion.props['label'] == '同期済みの作者一覧を見る'
         assert not expansion.value
         assert [e for e in view.root.descendants() if isinstance(e, ui.expansion)] == [expansion]
-        assert view.more_button.props['flat']
+        assert view.more_button.props['outline']
         assert [e for e in view.root.descendants() if e.props.get('role') == 'status'] == [view.status]
         assert view.status.text == '' and view.status.visible
         assert 'pv-tone-b-notice' in view.status.classes
