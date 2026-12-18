@@ -709,6 +709,11 @@ class QueueView:
                 dialog.delete()
         if confirmed and self._valid(epoch) and generation == self.view_generation:
             await self.apply_failure_action('delete', targets)
+        if self._valid(epoch) and generation == self.view_generation:
+            # The opener was disabled while confirming. If clearing removed
+            # the final error, return to the still-available refresh control.
+            focus_after_dialog(self.client, f'#{self.failure_clear.html_id}',
+                               f'#{self.refresh_button.html_id}')
 
     async def apply_failure_action(self, action, targets):
         service = self.services.jobs
