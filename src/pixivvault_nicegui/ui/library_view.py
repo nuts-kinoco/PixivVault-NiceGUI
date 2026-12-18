@@ -30,6 +30,7 @@ from .bookmark_view import BookmarkView, add_library_card_titles
 from .card_grid import CardGrid, MoreCell
 from .card_size_control import labeled_size_buttons, update_size_buttons
 from .grid_layout import MAX_COLUMNS
+from .display_time import format_local_date_or_time
 from .viewer_controller import ViewerController
 
 
@@ -1619,7 +1620,9 @@ class LibraryView(ViewerController):
         cover = getattr(self._image_provider, 'supports_novel_cover', None)
         variant = ('cover' if work.work_type == 'novel' and callable(cover)
                    and cover(work.work_id) else 'thumb')
-        saved = work.last_backup[:10] if work.last_backup else '保存日 不明'
+        saved = format_local_date_or_time(work.last_backup)[:10] if work.last_backup else '保存日 不明'
+        if saved == '不明':
+            saved = '保存日 不明'
         count = work.artwork.bookmark_count
         source = self._image_provider.url(work.work_id, page.page_no, variant)
         can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
