@@ -116,8 +116,9 @@ CSS = """
 .pv-ud-sq { flex:0 0 44px; width:44px; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:var(--pv-raised); color:var(--pv-text); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; padding:0; }
 .pv-ud-sq .q-icon { font-size:18px; }
 .pv-ud-sq:disabled { cursor:default; }
-.pv-ud-type { background:#0096FA; border-color:#0096FA; color:#0b0b10; transition:background-color .12s; }
-.pv-ud-type[data-dim=true] { background:var(--pv-raised); color:var(--pv-text); }
+.pv-ud-type { background:var(--pv-raised); border-color:var(--pv-download-accent-text); color:var(--pv-download-accent-text); transition:background-color .12s, border-color .12s; }
+.pv-ud-type:hover { background:var(--pv-accent-tint); }
+.pv-ud-type[data-dim=true] { background:var(--pv-surface); border-color:var(--pv-border); color:var(--pv-text); }
 .pv-ud-run-wrap { flex:1 1 0; min-width:0; height:44px; }
 .pv-ud-run { width:100%; height:44px; border-radius:8px; border:1px solid var(--pv-border); background:#0096FA; color:#0b0b10; font:inherit; font-size:14px; display:inline-flex; align-items:center; justify-content:center; gap:8px; cursor:pointer; padding:0; }
 .pv-ud-run .q-icon { font-size:18px; }
