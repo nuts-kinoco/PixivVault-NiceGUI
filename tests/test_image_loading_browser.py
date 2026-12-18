@@ -299,8 +299,8 @@ def test_viewer_pending_slow_retained_cancelled_failed_and_empty(image_page):
     expect(elapsed).to_be_hidden()
 
 
-@pytest.mark.parametrize('viewer_id', ['recommend-viewer', 'ranking-viewer',
-                                       'view-history-viewer', 'gallery-viewer'])
+@pytest.mark.parametrize('viewer_id', ['recommend-viewer', 'gallery-viewer',
+                                       'view-history-viewer', 'library-viewer'])
 def test_initial_viewer_loading_has_one_status_and_blocks_background(image_page, viewer_id):
     page, pending, expect = image_page
     page.evaluate("""viewerId => {
