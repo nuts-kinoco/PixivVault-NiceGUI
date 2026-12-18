@@ -253,9 +253,12 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 :root { --pv-viewer-layer:5600; }
 .pv-viewer-overlay { position:absolute; inset:0; z-index:var(--pv-viewer-layer); }
 .pv-viewer-overlay.hidden { display:none !important; }
-/* Prepare the cold recommendation viewer's layout while its image loads. */
-.pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true] {
-  display:flex !important; visibility:hidden; opacity:0; pointer-events:none;
+/* Keep the viewer modal even before its first image or metadata has arrived. */
+.pv-viewer-overlay.hidden[data-viewer-pending=true] {
+  visibility:visible; opacity:1; pointer-events:auto;
+}
+@layer quasar_importants {
+  .pv-viewer-overlay.hidden[data-viewer-pending=true] { display:flex !important; }
 }
 /* Give the first decoded image its final geometry before revealing the viewer. */
 .pv-viewer-overlay.hidden[data-testid=recommend-viewer][data-viewer-pending=true]

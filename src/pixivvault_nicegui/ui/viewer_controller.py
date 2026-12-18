@@ -195,7 +195,7 @@ class ViewerController:
         # Publish modal ownership before either the static source or the
         # asynchronous animation placeholder can enter its loading state.
         if not self.viewer.is_open:
-            self.viewer.root.props('data-viewer-pending=true')
+            self.viewer.root.props('data-viewer-pending=true aria-hidden=false')
         self.request_image(use_preload=use_preload)
 
     def _viewer_provider(self):
