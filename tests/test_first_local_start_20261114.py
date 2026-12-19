@@ -138,6 +138,10 @@ def test_first_local_start_connects_real_services_and_settings(tmp_path, monkeyp
     original_register = bootstrap.register_pages
     calls, recovered, registered = _stub_native(monkeypatch)
     monkeypatch.setattr(bootstrap, 'register_pages', original_register)
+    # Restore the singleton after this real registration. Its service closes
+    # when the mocked window returns and must not leak into the next launch.
+    monkeypatch.setattr(bootstrap, '_registered', False)
+    monkeypatch.setattr(app.state, _APP_KEY, None, raising=False)
     inspected = []
     def run(**kwargs):
         service = getattr(app.state, _APP_KEY)

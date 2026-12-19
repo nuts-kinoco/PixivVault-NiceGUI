@@ -85,6 +85,16 @@ def test_normal_cli_initializes_and_uses_guarded_reader(isolated, cookie, remote
 
 
 def test_new_native_draft_save_restart_borrow_entry(isolated, cookie, remote, monkeypatch):
+    # A configured installation is required to reach the cancelable prompt.
+    # Never fall back to the user's installation settings.
+    import secrets
+    settings = isolated / 'synthetic-local-constants.json'
+    settings.write_text(json.dumps({
+        'premium_salt_hex': secrets.token_hex(16),
+        'premium_verifier_hex': secrets.token_hex(32),
+        'vault_device_suffix_hex': secrets.token_hex(40),
+    }), encoding='utf-8')
+    monkeypatch.setenv('PIXIVVAULT_LOCAL_CONSTANTS', str(settings))
     actual_register = bootstrap.register_pages
     calls, recovery, registrations = _stub_native(monkeypatch)
     profile = isolated/'profile'

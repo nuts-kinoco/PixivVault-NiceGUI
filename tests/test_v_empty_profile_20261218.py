@@ -137,6 +137,14 @@ def test_profile_shows_only_reader_data_after_sign_in(tmp_path, monkeypatch, sta
                 await activation.build_page()
                 assert client.pixivvault_shell.services is current
                 assert current.live_client is not None and current.artworks == ()
+                if startup == 'already-signed-in':
+                    # A configured native launch starts auth and media recovery
+                    # from the NiceGUI connection callback, after page creation.
+                    assert profile.startup_auth_task is None
+                    await client.handle_handshake('signed-in', client.id, None, client.id, None)
+                    await asyncio.sleep(0)
+                    await current.media_startup.drain()
+                    assert current.media_startup.ready
                 assert profile.startup_auth_task is not None
                 await profile.startup_auth_task
                 assert profile.auth_status.status.ok

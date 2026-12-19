@@ -86,26 +86,126 @@ def _application_folder():
     return Path(__file__).resolve().parents[2]
 
 
-def prepare_uri_runtime(profile_root):
+def prepare_uri_runtime(profile_root, *, private_session=False):
     """Restore the S: write boundary before a browser-launched process loads UI code."""
-    import tempfile
-
     from .managed_network_stop_shared_scope import open_existing_windows_user_stop, shared_owner_root
-    from .native_profile import PROFILE_IDENTITY, PROFILE_MARKER, _assert_chain, _owned_marker
+    from .native_profile import PROFILE_IDENTITY, PROFILE_MARKER, _owned_marker
 
     _owned_marker(profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
     if shared_owner_root().drive.upper() != 'S:':
         open_existing_windows_user_stop()
+    return _prepare_runtime(profile_root, private_session)
+
+
+_SESSION_MARKER = '.pixivvault-temp-v1'
+native_temp = None
+
+
+def _prepare_runtime(profile_root, private_session):
+    import tempfile
+    from uuid import uuid4
+    from .native_profile import _assert_chain
+
     runtime = profile_root / 'runtime'
     nicegui = runtime / 'nicegui'
-    webview = runtime / 'webview2'
+    temp = runtime / f'pv-{os.getpid()}-{uuid4().hex}' if private_session else runtime
+    webview = temp / 'webview2'
     for path in (runtime, nicegui, webview):
         _assert_chain(path)
     runtime.mkdir(exist_ok=True)
     _assert_chain(runtime)
-    os.environ.update(TEMP=str(runtime), TMP=str(runtime), TMPDIR=str(runtime),
+    if private_session:
+        temp.mkdir()
+        _assert_chain(temp)
+        with (temp / _SESSION_MARKER).open('xb') as stream:
+            stream.write(temp.name.encode('ascii'))
+    os.environ.update(TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
                       NICEGUI_STORAGE_PATH=str(nicegui), WEBVIEW2_USER_DATA_FOLDER=str(webview))
-    tempfile.tempdir = str(runtime)
+    tempfile.tempdir = str(temp)
+    return webview
+
+
+@contextmanager
+def native_runtime(profile_root, *, uri):
+    """Keep the process and spawned children inside one owned launch directory."""
+    global native_temp
+    import tempfile
+    from .native_profile import PROFILE_IDENTITY, PROFILE_MARKER, _owned_marker
+
+    keys = ('TEMP', 'TMP', 'TMPDIR', 'NICEGUI_STORAGE_PATH', 'WEBVIEW2_USER_DATA_FOLDER',
+            'CUDA_CACHE_PATH', 'OPENCV_OPENCL_CACHE_DIR')
+    previous = {key: os.environ.get(key) for key in keys}
+    cached = tempfile.tempdir
+    prior_temp = native_temp
+    try:
+        if uri:
+            webview = prepare_uri_runtime(profile_root, private_session=True)
+        else:
+            _owned_marker(profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
+            webview = _prepare_runtime(profile_root, True)
+        for key, name in (('CUDA_CACHE_PATH', 'cuda'), ('OPENCV_OPENCL_CACHE_DIR', 'opencl')):
+            folder = webview.parent / name
+            folder.mkdir()
+            os.environ[key] = str(folder)
+        native_temp = webview.parent
+        yield webview
+    finally:
+        native_temp = prior_temp
+        tempfile.tempdir = cached
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+def cleanup_native_runtime(profile_root):
+    """Only the admitted Windows owner reclaims abandoned launch directories."""
+    import re
+    import shutil
+    from .native_instance import _Windows
+    from .native_profile import PROFILE_IDENTITY, PROFILE_MARKER, _assert_chain, _owned_marker
+
+    runtime = profile_root / 'runtime'
+    try:
+        _owned_marker(profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
+        _assert_chain(runtime)
+        candidates = list(runtime.iterdir())
+        # Snapshot after enumeration so a concurrent launch cannot be mistaken
+        # for an old session. Include parents of orphaned window/codec children.
+        active = {pid for pair in _Windows().pairs() for pid in pair}
+    except (OSError, ValueError):
+        return
+    for path in candidates:
+        match = re.fullmatch(r'pv-([1-9][0-9]{0,9})-[0-9a-f]{32}', path.name)
+        if not match or int(match[1]) in active:
+            continue
+        try:
+            _assert_chain(path)
+            _owned_marker(path, _SESSION_MARKER, path.name.encode('ascii'))
+            _check_idle_tree(path)
+            shutil.rmtree(path)
+        except (OSError, ValueError, RecursionError):
+            # Unknown ownership, reparse points and sharing violations defer cleanup.
+            continue
+
+
+def _check_idle_tree(folder):
+    """Preflight the entire tree before deleting even a single file."""
+    import _winapi
+    import stat
+    from .native_profile import _assert_chain
+
+    _assert_chain(folder)
+    for entry in folder.iterdir():
+        info = entry.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            _check_idle_tree(entry)
+        else:
+            _assert_chain(entry, kind='file')
+            handle = _winapi.CreateFile(str(entry), _winapi.GENERIC_READ, 0, 0,
+                                        _winapi.OPEN_EXISTING, 0, 0)
+            _winapi.CloseHandle(handle)
 
 
 def _probe_default_parent(path):

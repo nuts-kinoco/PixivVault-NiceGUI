@@ -986,17 +986,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config.native and importlib.util.find_spec("webview") is None:
         raise SystemExit("native用のpywebviewは未導入です。Windows配布検証の段階で専用環境へ追加します。")
 
-    if (config.native and config.startup_uri is not None and config.profile_root is not None
-            and config.profile_root.drive.upper() == 'S:'):
-        from .managed_network_stop_gate import ManagedNetworkGateStorageError
-        from .native_startup import prepare_uri_runtime
-
-        try:
-            prepare_uri_runtime(config.profile_root)
-        except (OSError, ValueError, ManagedNetworkGateStorageError):
-            print('URI 起動用のプロファイルと取得停止の保存先を確認してください。', file=sys.stderr)
-            return 2
-
     from contextlib import ExitStack
     from .native_startup_progress import StartupProgress
 
@@ -1018,20 +1007,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             progress.finish(failed)
 
 
-def _run(config, argv, progress, owner_cleanup):
-    multiprocessing.freeze_support()
+def _configure_window(config, progress, webview, owner_cleanup):
     from nicegui import ui
 
+    layout = app = None
     window_size = (1920, 1080) if config.native else None
     if config.native and sys.platform == "win32":
         from nicegui import app
         from pixivvault_nicegui.native_layout import current_startup_layout
 
-        # Establish layout before creating DB/session resources. Only our new
-        # native window receives these logical coordinates; no other HWND moves.
+        # Only our new native window receives these logical coordinates.
         layout = current_startup_layout()
         window_size = (layout.width, layout.height)
         app.native.window_args.update(native_window_options(layout))
+        if webview is not None:
+            # pywebview 6.2.1 removes UserDataFolder on private-mode exit.
+            # Pass only this launch's disposable directory to the window child.
+            original = app.native.start_args
+            app.native.start_args = dict(original, private_mode=True, storage_path=str(webview))
+            owner_cleanup.callback(setattr, app.native, 'start_args', original)
         # pywebview otherwise cancels even an explicit CSV download. In this
         # newly created Windows app only, retain its owned SaveFileDialog so
         # the user chooses the destination (and confirms any replacement).
@@ -1039,6 +1033,27 @@ def _run(config, argv, progress, owner_cleanup):
         if config.profile_root is None:
             # Profile-less diagnostic launches have no existing owner check.
             progress.start(layout, app.native)
+    return ui, app, layout, window_size
+
+
+def _run(config, argv, progress, owner_cleanup):
+    multiprocessing.freeze_support()
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
+    from .native_startup import native_runtime
+
+    root = config.profile_root
+    redirect = config.native and root is not None and root.drive.upper() == 'S:'
+    webview = None
+    if redirect and config.startup_uri is not None:
+        # URI admission requires an existing profile and the original shared STOP check.
+        try:
+            webview = owner_cleanup.enter_context(native_runtime(root, uri=True))
+        except (OSError, ValueError, ManagedNetworkGateStorageError):
+            print('URI 起動用のプロファイルと取得停止の保存先を確認してください。', file=sys.stderr)
+            return 2
+
+    if root is None:
+        ui, app, layout, window_size = _configure_window(config, progress, webview, owner_cleanup)
 
     registration = {}
     if config.enable_pixiv_actions:
@@ -1055,7 +1070,6 @@ def _run(config, argv, progress, owner_cleanup):
     observed_shared_stop = None
     startup_stop_recheck = None
     deadline = None
-    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
     from .managed_network_stop_startup import (
         StartupStopProfileChanged, check_startup_cancel, open_or_initialize_windows_user_stop,
         retry_startup_lock, startup_lock_deadline,
@@ -1088,6 +1102,16 @@ def _run(config, argv, progress, owner_cleanup):
                 warn_unavailable()
             raise
         try:
+            # First launch establishes both the ownership marker and DB before
+            # runtime writes. NiceGUI captures its storage path at import time.
+            if redirect and webview is None:
+                try:
+                    webview = owner_cleanup.enter_context(native_runtime(store.root, uri=False))
+                except (OSError, ValueError):
+                    store.close()
+                    print('起動用の一時保存先を確認してください。', file=sys.stderr)
+                    return 2
+            ui, app, layout, window_size = _configure_window(config, progress, webview, owner_cleanup)
             if new_profile or config.implicit_profile:
                 from .crash_evidence import install
                 install(profile_root=store.root)
@@ -1131,6 +1155,9 @@ def _run(config, argv, progress, owner_cleanup):
 
                 owner_cleanup.callback(close_native_owner)
                 progress.start(layout, app.native)
+                if redirect:
+                    from .native_startup import cleanup_native_runtime
+                    cleanup_native_runtime(store.root)
             preferred_parent = (native_default_save_parent(store.root)
                                 if config.implicit_profile and snapshot.save_parent is None else None)
             native_profile = NativeProfileBinding(store, launch_snapshot=snapshot,
