@@ -18,27 +18,33 @@ from test_managed_downloads import Context, png, record
 
 @pytest.mark.parametrize('same_name', [False, True])
 def test_unledgered_archive_is_never_adopted(tmp_path, same_name):
+    # Historical case ID is fixed. Rev5 adopts a readable same-author legacy
+    # ZIP in the selected save root without altering any of its old members.
     foreign = tmp_path / ('tester(456).zip' if same_name else 'another(456).zip')
     with ZipFile(foreign, 'w') as archive:
         archive.writestr('unrelated.bin', b'user-owned')
-    before = foreign.read_bytes()
+    target = tmp_path / ('tester(456).zip' if same_name else 'tester(another)(456).zip')
     writer = open_writer(tmp_path)
     try:
-        if same_name:
-            with pytest.raises(ManagedDownloadError):
-                writer.run(Job(), Context())
-            assert writer._generations.current('123') is None
-        else:
-            writer.run(Job(), Context())
-            with ZipFile(tmp_path / 'tester(456).zip') as archive:
-                assert archive.namelist() == ['synthetic title(123)_1.png', 'synthetic title(123)_2.png']
-        assert foreign.read_bytes() == before
-        assert not tuple(tmp_path.glob('*another*tester*')) and not tuple(tmp_path.glob('*tester*another*'))
+        writer.run(Job(), Context())
+        assert list(tmp_path.glob('*.zip')) == [target]
+        with ZipFile(target) as archive:
+            assert archive.namelist() == [
+                'unrelated.bin', 'synthetic title(123)_1.png', 'synthetic title(123)_2.png',
+            ]
+            assert archive.read('unrelated.bin') == b'user-owned'
+            assert archive.read('synthetic title(123)_1.png') == png()
+            assert archive.read('synthetic title(123)_2.png') == png()
+        receipt = writer.verified_saved_receipt('123')
+        assert writer.author_storage.binding('456', receipt[2])[0] == target.name
+        assert not tuple(writer.author_storage.ledger.glob('*.pending'))
     finally:
         writer.close()
 
 
 def test_unledgered_archive_with_matching_payload_cannot_be_adopted(tmp_path):
+    # Historical case ID is fixed. Rev5 must reuse verified existing pages
+    # without rewriting the ZIP or adding a second copy.
     foreign = tmp_path / 'tester(456).zip'
     with ZipFile(foreign, 'w') as archive:
         archive.writestr('synthetic title(123)_1.png', png())
@@ -46,11 +52,12 @@ def test_unledgered_archive_with_matching_payload_cannot_be_adopted(tmp_path):
     before = foreign.read_bytes()
     writer = open_writer(tmp_path)
     try:
-        with pytest.raises(ManagedDownloadError) as exc:
-            writer.run(Job(), Context())
-        assert exc.value.reason_code == 'target_exists_conflict'
+        writer.run(Job(), Context())
         assert foreign.read_bytes() == before
-        assert not writer.author_storage._index('456')
+        receipt = writer.verified_saved_receipt('123')
+        assert writer.author_storage.binding('456', receipt[2]) == [
+            foreign.name, ['synthetic title(123)_1.png', 'synthetic title(123)_2.png'],
+        ]
         assert not tuple(writer.author_storage.ledger.glob('*.pending'))
     finally:
         writer.close()

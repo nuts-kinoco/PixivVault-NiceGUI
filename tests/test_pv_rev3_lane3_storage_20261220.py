@@ -167,6 +167,9 @@ def test_legacy_zip_name_policy_keeps_old_bytes_and_has_exact_diagnostic(tmp_pat
     store = writer.author_storage
     ledger = store.ledger / '456.json'
     existing_ledger = ledger.read_bytes()
+    # Keep all historical test IDs. Rev5 changes only the previously accepted
+    # unflagged CP932 case; UTF-8 and the earlier blocked case are unchanged.
+    blocked = blocked or (legacy and not name.isascii())
     try:
         if blocked:
             with pytest.raises(JobFailure) as error:

@@ -20,7 +20,8 @@ import zlib
 
 from .fs_paths import logical_path, native_io_path
 from .job_failure import JobFailure, TargetExistsConflict
-from .legacy_zip_export import _INVALID_FILENAME, _page_names
+from .legacy_zip_export import (_INVALID_FILENAME, _page_names, author_zip_candidates,
+                                largest_author_zip)
 from .managed_downloads import _safe_path, _write, _read_bounded, _fsync_dir, _json_unique
 from .managed_root_writer import writer_fence
 from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
@@ -35,6 +36,14 @@ _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
 # Reserved key in the existing ledger shape (container, list of safe members).
 # Never a receipt binding: it names one verified archive member and its bytes.
 _ARCHIVE_WITNESS = sha256(b'pixivvault.author-zip-witness.v1').hexdigest()
+
+
+class _AuthorZipRenameFailed(Exception):
+    pass
+
+
+def _archive_witness_key(name):
+    return sha256(b'pixivvault.author-zip-witness.v2:' + os.path.normcase(name).encode()).hexdigest()
 
 
 def _component(name):
@@ -139,13 +148,13 @@ def _remove_created_file(path, expected):
 
 
 def _assert_appendable_legacy_names(source):
-    # zipfile decodes non-UTF-8 central directory names as CP437 (byte 0x5C is
-    # a backslash). On Windows it normalizes that character when reserializing,
-    # although in CP932 it may be a byte inside an ordinary Japanese character.
-    # Do not guess the original encoding or rewrite any member.
+    # zipfile decodes unflagged names as CP437, which need not be their real
+    # encoding. Refuse names an append would re-encode or normalize.
     with ZipFile(source) as archive:
         for member in archive.infolist():
-            if not member.flag_bits & 0x800 and chr(0x5C) in member.orig_filename:
+            if ((not member.flag_bits & 0x800 and not member.orig_filename.isascii())
+                    or member.orig_filename != member.filename
+                    or chr(0x5C) in member.orig_filename):
                 raise JobFailure(reason_code='author_zip_legacy_name')
 
 
@@ -302,7 +311,8 @@ class AuthorStorage:
         aid = pending.stem
         try:
             self._recover(pending)
-        except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError, AttributeError):
+        except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError, AttributeError,
+                BadZipFile, EOFError, zlib.error, NotImplementedError):
             self._hold_author(pending)
             return False
         if self.author_held(aid):
@@ -511,15 +521,39 @@ class AuthorStorage:
             return any(container in names
                        for container, _ in self._index(aid, known_reads=True).values())
 
+        def owned_rediscovery(current):
+            prior = data.get('prior_name')
+            return (isinstance(prior, str) and prior.lower().endswith(f'({aid}).zip')
+                    and _component(prior) == prior and owned_prior_name(prior)
+                    and self._proven_archive(
+                        current, self._index(aid, known_reads=True),
+                        self._known_members(_inventory(current)), aid, prior_name=prior))
+
+        def owned_legacy_transaction(current, phase):
+            # A legacy archive has no prior ledger. A new-format transaction
+            # records the exact preflight or staged file, inside the writer's
+            # owned ledger. Never apply this recovery to an older intent.
+            if old is None or data.get('legacy_zip') != 1:
+                return False
+            identity = data.get(phase + '_identity')
+            if (not isinstance(identity, list) or len(identity) != 4
+                    or any(type(value) is not int for value in identity)
+                    or tuple(identity) != _identity(current)):
+                return False
+            return phase == 'before' or self._proven_archive(
+                current, data['index'], self._known_members(_inventory(current)), aid)
+
         if path.exists() and _digest(path) == data['after']:
             # An old pending format alone cannot adopt an unmanaged ZIP
             # that an earlier release may have moved or overwritten.
-            if old is not None and not owned_prior_name(old.name, path.name):
+            if (old is not None and not owned_prior_name(old.name, path.name)
+                    and not owned_rediscovery(path) and not owned_legacy_transaction(path, 'after')):
                 raise TargetExistsConflict()
             _json(self.ledger / (aid + '.json'), data['index'])
         elif old is not None:
             if not old.exists() and path.exists() and _digest(path) == data['before']:
-                if not owned_prior_name(old.name):
+                if (not owned_prior_name(old.name) and not owned_rediscovery(path)
+                        and not owned_legacy_transaction(path, 'before')):
                     raise TargetExistsConflict()
                 _new(path, old)
             if _digest(old) != data['before']:
@@ -648,33 +682,115 @@ class AuthorStorage:
             s._assert_legacy_library_source()
         return bool(setting)
 
+    @staticmethod
+    def _archive_names(aid, index):
+        return {container for container, _ in index.values()
+                if container.lower().endswith(f'({aid}).zip')}
+
     def owned_archive(self, aid, index=None):
-        # A suffix can discover a readable ZIP, never authorize a write.
         self._check()
         entries = self._index(aid) if index is None else index
-        names = {container for container, _ in entries.values()
-                 if container.lower().endswith(f'({aid}).zip')}
-        if len(names) > 1:
-            self.warnings[aid] = f'作者 {aid} の管理済みZIPが複数あるため、どれも変更しません。'
-            raise TargetExistsConflict()
-        if not names:
-            return None
-        path = self.parent / _component(names.pop())
-        _safe_path(path, file=True)
-        return path
+        found = []
+        for name in self._archive_names(aid, entries):
+            path = self.parent / _component(name)
+            _safe_path(path, file=True)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                continue
+            found.append(path)
+        return largest_author_zip(sorted(found)) if found else None
 
-    def _proven_archive(self, old, index, known, aid):
-        # Even a ledger path may now hold a different ZIP. Verify an independently
-        # recorded member; do not depend on its name or the ZIP's pathname alone.
+    def _resolve_archive(self, aid, title, stem, index):
+        target = self.parent / (stem + '.zip')
+        candidates = author_zip_candidates(self.parent, aid)
+        names = self._archive_names(aid, index)
+        if not candidates:
+            # A deleted archive is never confused with an unreadable one.
+            # A case variant or invalid path cannot fall through to overwrite.
+            missing = set()
+            for name in names:
+                old = self.parent / _component(name)
+                _safe_path(old, file=True)
+                try:
+                    old.lstat()
+                except FileNotFoundError:
+                    missing.add(name)
+                else:
+                    candidates.append(old)
+            if not candidates:
+                for key, (container, _) in tuple(index.items()):
+                    if container in missing:
+                        del index[key]
+                return None, target, None, False
+
+        # Match the library view for equal-size ZIPs, independently of
+        # enumeration order; file size remains the deciding criterion.
+        old = largest_author_zip(sorted(candidates, key=lambda path: path.name))
+        _safe_path(old, file=True)
+        prior_name = next((name for name in sorted(names)
+                           if os.path.normcase(name) == os.path.normcase(old.name)), None)
+        if prior_name is None:
+            missing = []
+            for name in names:
+                prior = self.parent / _component(name)
+                _safe_path(prior, file=True)
+                try:
+                    prior.lstat()
+                except FileNotFoundError:
+                    missing.append(name)
+            if len(missing) > 1:
+                raise TargetExistsConflict()
+            prior_name = missing[0] if missing else None
+        legacy = prior_name is None
+        if prior_name == old.name:
+            prior_name = None
+
+        if len(candidates) > 1:
+            self.warnings[aid] = f'作者 {aid} のZIPが{len(candidates)}件あります。最大のものを使います。'
+            target = old  # never merge or rename a multiple-archive selection
+        elif old == target:
+            target = old  # preserve the actual spelling on Windows
+        else:
+            alias = old.stem[:-len(f'({aid})')]
+            if alias.startswith(title + '(') and alias.endswith(')'):
+                target = old
+            else:
+                renamed = f'{title}({alias})({aid}).zip'
+                if len(renamed) <= 150:
+                    target = self.parent / _component(renamed)
+                else:
+                    self.warnings[aid] = f'作者 {aid} のZIP名が長いため、旧名を省きました。'
+                if target.exists() or target.is_symlink():
+                    self.warnings[aid] = f'作者 {aid} のZIP改名先が既にあります。現在の名前を使います。'
+                    target = old
+        return old, target, prior_name, legacy
+
+    @staticmethod
+    def _known_members(inventory):
+        known = defaultdict(list)
+        for name, size, _, digest in inventory:
+            known[name.casefold()].append((name, size, digest))
+        return known
+
+    def _proven_archive(self, old, index, known, aid, *, prior_name=None):
+        # A moved archive must independently match the receipt or witness
+        # attached to its former ledger path, never its new ID suffix alone.
+        ledger_name = old.name if prior_name is None else prior_name
+
         def matches(name, size, digest):
             return known.get(name.casefold(), ()) == [(name, size, digest)]
 
-        witness = index.get(_ARCHIVE_WITNESS)
+        witness = index.get(_archive_witness_key(ledger_name))
+        if witness is None:
+            primary = index.get(_ARCHIVE_WITNESS)
+            if primary is not None and primary[0] == ledger_name:
+                witness = primary
         if witness is not None:
             name, rows = witness
             metadata, slash, member = rows[0].partition('/')
             size, dot, digest = metadata.partition('.')
-            return (name == old.name and len(rows) == 1 and slash and dot
+            return (name == ledger_name and len(rows) == 1 and slash and dot
                     and size.isascii() and size.isdecimal() and 0 < len(size) <= 20
                     and re.fullmatch(r'[a-f0-9]{64}', digest) is not None
                     and matches(member, int(size), digest))
@@ -683,14 +799,14 @@ class AuthorStorage:
         # identified by the old ledger proof establishes content ownership.
         def proves(proof, files):
             destination = index.get(proof)
-            return (destination is not None and destination[0] == old.name and files
+            return (destination is not None and destination[0] == ledger_name and files
                     and len(destination[1]) == len(files)
                     and all(matches(member, page['bytes'], page['sha256'])
                             for member, page in zip(destination[1], files)))
 
         for entry in self.writer._generations.state_snapshot()['entries'].values():
             proof = entry['sha256']
-            if proof not in index or index[proof][0] != old.name:
+            if proof not in index or index[proof][0] != ledger_name:
                 continue
             try:
                 receipt, actual = self.writer._receipt(entry['relative_receipt'], verify_pages=False)
@@ -703,7 +819,7 @@ class AuthorStorage:
                 from .managed_downloads import MAX_RECEIPT_BYTES
                 raw = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
                 proof = sha256(raw).hexdigest()
-                if proof not in index or index[proof][0] != old.name:
+                if proof not in index or index[proof][0] != ledger_name:
                     continue
                 receipt = json.loads(raw, object_pairs_hook=_json_unique)
                 if receipt['record']['author_id'] == aid and proves(proof, [receipt['file']]):
@@ -788,41 +904,46 @@ class AuthorStorage:
                 self._folders(aid, stem, groups, index, check, bookmark)
                 _json(self.ledger / (aid + '.json'), index)
                 return
-            old = self.owned_archive(aid, index)
-            target = self.parent / (stem + '.zip')
-            if old and old != target:
-                # Preserve the legacy alias behavior only for the one ZIP
-                # explicitly registered for this author, never a suffix match.
-                alias = old.stem[:-len(f'({aid})')]
-                if alias.startswith(title + '(') and alias.endswith(')'):
-                    target = old
-                else:
-                    renamed = f'{title}({alias})({aid}).zip'
-                    if len(renamed) <= 150:
-                        target = self.parent / _component(renamed)
+            old, target, prior_name, legacy = self._resolve_archive(aid, title, stem, index)
             if target != old and (target.exists() or target.is_symlink()):
                 self.warnings[aid] = f'作者 {aid} のZIPの保存先に既存ファイルがあるため、変更しません。'
                 raise TargetExistsConflict()
             try:
-                self._archive(old, target, groups, index, check, pending)
+                try:
+                    self._archive(old, target, groups, dict(index), check, pending,
+                                  prior_name=prior_name, legacy=legacy)
+                except _AuthorZipRenameFailed as error:
+                    # Legacy keeps the current name if rename is unavailable.
+                    # Retry only when the prior transaction established that
+                    # its owned intent was removed without any publication.
+                    expected_id, expected_hash = error.args
+                    if (pending.exists() or pending.is_symlink() or _identity(old) != expected_id
+                            or _digest(old) != expected_hash):
+                        raise error.__cause__ from None
+                    self.warnings[aid] = f'作者 {aid} のZIPを改名できません。現在の名前を使います。'
+                    self._archive(old, old, groups, index, check, pending,
+                                  prior_name=prior_name, legacy=legacy)
             except (BadZipFile, EOFError, zlib.error, NotImplementedError):
                 raise JobFailure(reason_code='author_zip_invalid') from None
 
-    def _archive(self, old, target, groups, index, check, pending):
+    def _archive(self, old, target, groups, index, check, pending, *, prior_name=None, legacy=False):
         before = _digest(old) if old else None
         old_id = _identity(old) if old else None
         original = _inventory(old) if old else []
-        known = defaultdict(list)
-        for name, size, _, digest in original:
-            known[name.casefold()].append((name, size, digest))
-        if old and not self._proven_archive(old, index, known, pending.stem):
+        known = self._known_members(original)
+        if old and not legacy and not self._proven_archive(old, index, known, pending.stem, prior_name=prior_name):
             self.warnings[pending.stem] = f'作者 {pending.stem} のZIPの中身を管理記録と照合できず、変更しません。'
             raise TargetExistsConflict()
         additions = []
         witness = None
-        if old and old != target:
+        if old and (old != target or prior_name is not None):
+            ledger_name = prior_name or old.name
             index.update({key: [target.name, names] for key, (container, names) in index.items()
-                          if container == old.name})
+                          if container == ledger_name})
+            old_key = _archive_witness_key(ledger_name)
+            new_key = _archive_witness_key(target.name)
+            if old_key != new_key and old_key in index:
+                index[new_key] = index.pop(old_key)
         owners = {}
         for proof, rows in groups.items():
             names = []
@@ -834,11 +955,9 @@ class AuthorStorage:
                     if len(matches) != 1 or matches[0][1:] != (row.size, row.digest):
                         raise TargetExistsConflict()
                     name = matches[0][0]
-                    if row.aliases and name != row.name and name == row.aliases[-1]:
-                        # No work ID in the old name. Even equal bytes may
-                        # belong to a different work with the same title.
-                        from .legacy_zip_export import LegacyZipAmbiguousError
-                        raise LegacyZipAmbiguousError()
+                    # A single legacy alias with identical bytes needs no
+                    # second copy. Never let two incoming proofs claim the same
+                    # alias in this operation or overwrite mismatching members.
                     if row.aliases and name in owners and owners[name] != proof:
                         raise TargetExistsConflict()
                 else:
@@ -850,7 +969,10 @@ class AuthorStorage:
                     witness = f'{row.size}.{row.digest}/{name}'
             index[proof] = [target.name, names]
         if witness is not None:
-            index[_ARCHIVE_WITNESS] = [target.name, [witness]]
+            primary = index.get(_ARCHIVE_WITNESS)
+            key = (_ARCHIVE_WITNESS if primary is None or primary[0] == target.name
+                   else _archive_witness_key(target.name))
+            index[key] = [target.name, [witness]]
         if old and additions:
             _safe_path(old, file=True)
             _assert_appendable_legacy_names(old)
@@ -900,8 +1022,14 @@ class AuthorStorage:
 
             # No durable intent until stop/root/destination checks pass.
             prepublish()
-            _json(pending, dict(name=target.name, old=old.name if old else None,
-                                before=before, after=after, index=index))
+            intent = dict(name=target.name, old=old.name if old else None,
+                          before=before, after=after, index=index)
+            if prior_name is not None:
+                intent['prior_name'] = prior_name
+            if legacy:
+                intent.update(legacy_zip=1, before_identity=old_id,
+                              after_identity=stage_id if additions else old_id)
+            _json(pending, intent)
             pending_id = _identity(pending)
             if old is None:
                 prepublish()
@@ -909,7 +1037,10 @@ class AuthorStorage:
             else:
                 if old != target:
                     prepublish()
-                    _new(old, target)
+                    try:
+                        _new(old, target)
+                    except OSError as error:
+                        raise _AuthorZipRenameFailed(old_id, before) from error
                 if additions:
                     def still_ready():
                         check()
