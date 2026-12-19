@@ -33,6 +33,7 @@ class BookmarkCandidate:
     prior_token: object = None
     work_type: int = 0
     scope: object = field(default=None, repr=False, compare=False)
+    local_projection: str | None = None
 
     @property
     def key(self):
@@ -53,18 +54,41 @@ def classify_native(records, services):
                 'ugoira' if record.illustration_type == 2 else 'illustration')
         if kind == 'illustration' and (not record.page_count_known or record.illustration_type not in (0, 1)):
             continue
-        if storage and storage._candidates(aid):
+        local_projection = None
+        if storage and storage.author_held(aid):
+            difference = Difference.UNKNOWN
+        elif storage and storage._candidates(aid):
             skipped += 1
             difference = Difference.SKIPPED
         elif kind == 'illustration':
-            current = services.managed_downloads.verified_saved_receipt(wid)
-            difference = (Difference.SKIPPED if current else
-                          storage.existing(aid, wid, record.title, record.page_count) if storage else Difference.NEW)
+            from . import bookmark_local
+            account = getattr(getattr(services, 'save_exports', None), 'account', None)
+            preferences = getattr(services, 'preferences', None)
+            layout = preferences.get_setting('bookmark_download_mode', 'direct') if preferences else 'direct'
+            local = None
+            if storage and account is not None:
+                try:
+                    local = bookmark_local.plan(storage, account=account, aid=aid, wid=wid,
+                                                count=record.page_count, layout=layout)
+                except (OSError, ValueError, RuntimeError):
+                    local = bookmark_local.LocalBookmark(layout, '', (), 'unverified')
+            if local and local.star_state == 'complete':
+                difference = Difference.SKIPPED
+            elif local and local.star_state == 'unverified':
+                difference = Difference.UNKNOWN
+            elif local and local.pages:
+                local_projection = layout
+                difference = Difference.SKIPPED  # mirrored locally, never put in the network queue
+            else:
+                current = services.managed_downloads.verified_saved_receipt(wid)
+                difference = (Difference.SKIPPED if current else
+                              storage.existing(aid, wid, record.title, record.page_count) if storage else Difference.NEW)
         else:
             fmt = media_format(services, kind)
             difference = Difference.SKIPPED if services.author_media._proof(kind, wid, fmt) else Difference.NEW
         out.append(BookmarkCandidate(wid, aid, record.title, record.visibility, difference, record=record,
-                                     kind=kind, page_count=record.page_count, work_type=record.illustration_type or 0))
+                                     kind=kind, page_count=record.page_count, work_type=record.illustration_type or 0,
+                                     local_projection=local_projection))
     if skipped:
         storage.warnings['bookmark'] = f'作者ZIPがあるためブックマーク {skipped} 件をスキップしました。'
     return tuple(out)

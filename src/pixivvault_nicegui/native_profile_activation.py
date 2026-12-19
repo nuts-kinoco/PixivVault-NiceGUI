@@ -1,7 +1,7 @@
 """Apply a saved first-use profile in the existing application and window."""
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
@@ -165,16 +165,24 @@ class NativeProfileActivation:
 
     @contextmanager
     def _hold_idle_jobs(self, services):
-        if services.jobs is None or services.closed:
-            yield True
-            return
-        tray = services.tray
-        lease = tray.hold_idle_jobs() if tray is not None else ()
-        try:
-            yield bool(lease)
-        finally:
-            if lease:
-                tray.release_idle_jobs(lease)
+        engine = getattr(services, 'batch_runs', None)
+        # Reserve admission, not just a snapshot of the media jobs. An author
+        # run can be active while waiting between authors with no queued jobs.
+        reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
+        with reserve as batch_idle:
+            if not batch_idle:
+                yield False
+                return
+            if services.jobs is None or services.closed:
+                yield True
+                return
+            tray = services.tray
+            lease = tray.hold_idle_jobs() if tray is not None else ()
+            try:
+                yield bool(lease)
+            finally:
+                if lease:
+                    tray.release_idle_jobs(lease)
 
     async def convert_storage(self, expected_revision):
         async with self._transition:

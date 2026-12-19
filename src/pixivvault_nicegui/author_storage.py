@@ -11,6 +11,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
@@ -24,6 +25,10 @@ from .managed_root_writer import writer_fence
 from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
 
 LEDGER = 'author-storage'
+_STAGE_RECORD = re.compile(r'[a-f0-9]{32}\.stage\Z')
+# New stages can be attributed by file ID; previous unlabeled .part files
+# are never swept. Leave a short recovery window in case an OS handle remains.
+_STAGE_STALE_NS = 60 * 60 * 1_000_000_000
 _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
 
 
@@ -160,6 +165,7 @@ class AuthorStorage:
         self.parent = self.base.parent
         self.ledger = self.base / LEDGER
         self._cache = {}
+        self._blocked_authors = set()
         self.warnings = {}
         self.listings = {}
         self._verified_names = {}
@@ -171,7 +177,79 @@ class AuthorStorage:
             self.ledger.mkdir(exist_ok=True)
             self._roots = self._root_ids()
             for pending in self.ledger.glob('*.pending'):
-                self._recover(pending)
+                if not _ID.fullmatch(pending.stem):
+                    continue  # unrelated private files are never replayed
+                try:
+                    self._recover(pending)
+                except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError):
+                    # Preserve the pending record and ZIP verbatim. Readers
+                    # for unrelated authors must still be available.
+                    self._hold_author(pending.stem)
+            self._reap_stages()
+
+    def _hold_author(self, aid):
+        self._blocked_authors.add(aid)
+        self.warnings[aid] = f'作者 {aid} のZIPは保存が未確定のため、この作者だけ保留しました。元のZIPを確認してください。'
+
+    def author_held(self, aid):
+        return aid in self._blocked_authors
+
+    @staticmethod
+    def _stage_identity(info):
+        return [info.st_dev, info.st_ino, info.st_birthtime_ns if os.name == 'nt' else 0]
+
+    def _reap_stages(self):
+        # Caller holds the managed-root writer fence for all operations.
+        # A valid record and unchanged single-link regular file are both
+        # required. Unknown paths or replaced files are not ours to remove.
+        cutoff = time.time_ns() - _STAGE_STALE_NS
+        for record in self.ledger.glob('*.stage'):
+            if not _STAGE_RECORD.fullmatch(record.name):
+                continue
+            stage = record.with_suffix('.part')
+            try:
+                _safe_path(record, file=True)
+                if record.stat().st_mtime_ns > cutoff:
+                    continue
+                meta = _load(record)
+                if (type(meta) is not dict or meta.get('version') != 1
+                        or not isinstance(meta.get('author'), str)
+                        or not _ID.fullmatch(meta['author']) or self.author_held(meta['author'])):
+                    continue
+                _safe_path(stage, file=True)
+                if stage.exists():
+                    info = stage.stat()
+                    if info.st_mtime_ns > cutoff or self._stage_identity(info) != meta.get('identity'):
+                        continue
+                    stage.unlink()
+                record.unlink()
+            except (OSError, ValueError, TypeError, RuntimeError):
+                continue  # keep indeterminate material; never touch live originals
+
+    def _record_stage(self, stage, aid, identity):
+        record = stage.with_suffix('.stage')
+        _write(record, json.dumps(dict(version=1, author=aid, identity=identity)).encode())
+        return _identity(record)[:2]
+
+    def _clear_stage(self, stage, identity, record_id):
+        # Do not clean a colliding UUID or a fragment/marker replaced by
+        # someone else, even when the current write raises immediately.
+        if identity is None:
+            return
+        try:
+            self._check()
+            _safe_path(stage, file=True)
+            if stage.exists():
+                if self._stage_identity(stage.stat()) != identity:
+                    return
+                stage.unlink()
+            if record_id is not None:
+                record = stage.with_suffix('.stage')
+                _safe_path(record, file=True)
+                if _identity(record)[:2] == record_id:
+                    record.unlink()
+        except (OSError, ValueError, RuntimeError):
+            pass  # preserve uncertain fragments for conservative recovery
 
     def _root_ids(self):
         return tuple(_identity(path)[:2] for path in (self.parent, self.base, self.ledger))
@@ -226,6 +304,8 @@ class AuthorStorage:
     def _index(self, aid):
         if not _ID.fullmatch(aid):
             raise ValueError('invalid author')
+        if self.author_held(aid):
+            return {}
         path = self.ledger / (aid + '.json')
         try:
             _safe_path(path, file=True)
@@ -255,6 +335,8 @@ class AuthorStorage:
         return cached[1]
 
     def binding(self, aid, proof):
+        if self.author_held(aid):
+            return None  # only independently verified original receipts may be used
         entries = self._index(aid)
         item = entries.get(proof)
         if item and proof + '.master' in entries:
@@ -314,10 +396,22 @@ class AuthorStorage:
             self.warnings[aid] = f'作者 {aid} の保存先が{len(found)}件あります。最大のものを使います。'
         return sorted(found, key=lambda p: (-p.stat().st_size, p.name))
 
+    @staticmethod
+    def _read_folder_member(path):
+        # A saved page can have one verified local star alias. This is
+        # filename evidence only; writers still require their normal fences.
+        _safe_path(path.parent)
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink not in (1, 2)
+                or getattr(info, 'st_file_attributes', 0) & 0x400):
+            raise ValueError('unexpected saved folder member')
+
     def existing(self, aid, wid, title, count):
         """Match explicit IDs first. Old title-only matches cannot prove ownership."""
         from .author_download import Difference
         from .legacy_zip_export import legacy_filename
+        if self.author_held(aid):
+            return Difference.UNKNOWN
         title = _INVALID_FILENAME.sub('_', title or wid)
         names = set()
         try:
@@ -338,12 +432,12 @@ class AuthorStorage:
                     if path.name.endswith(f'({wid})'):
                         _safe_path(path)
                         for child in path.iterdir():
-                            _safe_path(child, file=True)
+                            self._read_folder_member(child)
                             names.add(path.name + '/' + child.name)
                     elif (path.suffix.lower() in ('.png', '.jpg', '.webp', '.jpeg')
                           and (f'({wid})' in path.name or re.fullmatch(
                               re.escape(title) + r'(?:_[0-9]+)?\.[^.]+', path.name, re.I))):
-                        _safe_path(path, file=True)
+                        self._read_folder_member(path)
                         names.add(path.name)
         except (OSError, ValueError, BadZipFile, EOFError, RuntimeError, zlib.error):
             self.warnings[aid] = f'作者 {aid} の保存先を確認できないため保留しました。'
@@ -414,8 +508,14 @@ class AuthorStorage:
             pending = self.ledger / (aid + '.pending') if _ID.fullmatch(aid) else None
             if pending is None:
                 raise ValueError('invalid author')
+            if self.author_held(aid):
+                raise JobFailure(reason_code='author_zip_unsettled')
             if pending.exists():
-                self._recover(pending)
+                try:
+                    self._recover(pending)
+                except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError):
+                    self._hold_author(aid)
+                    raise JobFailure(reason_code='author_zip_unsettled') from None
             title = _INVALID_FILENAME.sub('_', author)
             stem = _component(f'{title}({aid})')
             index = dict(self._index(aid))
@@ -478,10 +578,14 @@ class AuthorStorage:
         if additions and shutil.disk_usage(self.ledger).free < required:
             raise OSError(errno.ENOSPC, 'author archive')
         stage = self.ledger / (uuid4().hex + '.part')
+        fragment_id = record_id = None
         try:
             after = before
             if additions:
                 with stage.open('xb+') as stream:
+                    fragment_id = self._stage_identity(os.fstat(stream.fileno()))
+                    record_id = self._record_stage(stage, pending.stem, fragment_id)
+                    _fsync_dir(self.ledger)
                     if old:
                         with old.open('rb') as source:
                             shutil.copyfileobj(source, stream, 1 << 20)
@@ -532,7 +636,7 @@ class AuthorStorage:
             _json(self.ledger / (pending.stem + '.json'), index)
             pending.unlink()
         finally:
-            stage.unlink(missing_ok=True)
+            self._clear_stage(stage, fragment_id, record_id)
 
     def media(self, kind, entry):
         from .bookmark_projection import novel_snapshot, ugoira_snapshot
@@ -721,9 +825,13 @@ class AuthorStorage:
                 _safe_path(path.parent)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temp = self.ledger / (uuid4().hex + '.part')
+                fragment_id = record_id = None
                 try:
                     _safe_path(row.path, file=True)
                     with row.path.open('rb') as source, temp.open('xb') as dest:
+                        fragment_id = self._stage_identity(os.fstat(dest.fileno()))
+                        record_id = self._record_stage(temp, aid, fragment_id)
+                        _fsync_dir(self.ledger)
                         shutil.copyfileobj(source, dest)
                         dest.flush()
                         os.fsync(dest.fileno())
@@ -731,7 +839,7 @@ class AuthorStorage:
                         raise ValueError('source changed')
                     _new(temp, path)
                 finally:
-                    temp.unlink(missing_ok=True)
+                    self._clear_stage(temp, fragment_id, record_id)
             if _digest(path) != row.digest:
                 raise TargetExistsConflict()
         for link, master in links.items():

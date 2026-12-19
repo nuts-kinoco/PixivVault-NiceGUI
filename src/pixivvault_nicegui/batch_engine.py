@@ -13,6 +13,7 @@ the job states. Tests supply a fake port; the app supplies `ServicesPort`.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Condition, RLock, Thread
 from types import MappingProxyType
@@ -211,6 +212,22 @@ class ServicesPort:
                 return False
         return classify((r for r in records if r.visibility == visibility), is_saved=saved)
 
+    def project_local_bookmark(self, candidate, scope, check):
+        from .bookmark_local import project
+        storage = getattr(self.s.managed_downloads, 'author_storage', None)
+        if storage is None:
+            raise ValueError('bookmark storage unavailable')
+        scope = scope or AccountScope(self.s.save_exports.account, self.s.live_client)
+
+        def checkpoint():
+            check()
+            self.verify_author_scope(scope)
+            require_same_account(scope.account_id, self.s.save_exports.account)
+
+        checkpoint()
+        project(storage, account=scope.account_id, aid=candidate.author_id, wid=candidate.work_id,
+                count=candidate.page_count, layout=candidate.local_projection, check=checkpoint)
+
     def _owner(self, kind):
         media = getattr(self.s, 'author_media', None)
         return media.owner_jobs(kind) if media is not None else self.s.jobs
@@ -308,6 +325,7 @@ class BatchRunEngine:
         self._monotonic = monotonic
         self._cond = Condition(RLock())
         self._pause_generation = 0
+        self._profile_transition = False
         self._download_state = None
         self._stop = False
         self._paused = False
@@ -322,6 +340,20 @@ class BatchRunEngine:
     @property
     def active(self):
         return self.state in ('running', 'paused', 'stopping')
+
+    @contextmanager
+    def reserve_idle_for_profile(self):
+        """Reserve batch admission while native settings switch, including empty-queue waits."""
+        with self._cond:
+            reserved = not self.active and not self._profile_transition
+            if reserved:
+                self._profile_transition = True
+        try:
+            yield reserved
+        finally:
+            if reserved:
+                with self._cond:
+                    self._profile_transition = False
 
     @property
     def run_id(self):
@@ -523,6 +555,8 @@ class BatchRunEngine:
                 raise ValueError('invalid bookmark visibility')
         if self.port.closing:
             raise RuntimeError('application services are closed')
+        if self._profile_transition:
+            raise RuntimeError('save destination is changing')
         if self.active:
             raise RuntimeError('a batch run is already active')
         owner = self._default_account if account_id is _ACCOUNT_UNSET else account_id
@@ -819,8 +853,19 @@ class BatchRunEngine:
         self.ledger.update_author(run_id, row_id, state='downloading', counters=counters, account_id=handle.account_id)
         self._emit(handle, 'author_listed', index=index, total=total, author_id=row_id, counters=dict(counters))
         queue = sorted((c for c in rows if c.eligible), key=lambda c: (-int(c.work_id), c.kind))
+        failure_count = 0
+        for candidate in rows:
+            if getattr(candidate, 'local_projection', None) is None:
+                continue
+            self._check_state()
+            self._wait_for_gate()
+            try:
+                self.port.project_local_bookmark(candidate, scope, self._check_state)
+            except (ValueError, OSError, RuntimeError) as error:
+                self._check_stop(error)
+                failure_count += 1
         failed = self._download(handle, index, total, row_id, queue, scope=scope)
-        counters['n_failed'] = failed
+        counters['n_failed'] = failed + failure_count
         self._check_state()
         if scope is not None:
             self.port.verify_author_scope(scope)

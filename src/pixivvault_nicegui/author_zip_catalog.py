@@ -59,7 +59,7 @@ def discover(storage, excluded):
     archives = defaultdict(list)
     for path in storage.parent.iterdir():
         match = _ARCHIVE.fullmatch(path.name)
-        if match and not path.name.startswith('☆ブックマーク('):
+        if match and not path.name.startswith('☆ブックマーク(') and not storage.author_held(match[2]):
             archives[match[2]].append((path, match[1]))
     found, ambiguous = {}, set()
     for aid, paths in archives.items():
