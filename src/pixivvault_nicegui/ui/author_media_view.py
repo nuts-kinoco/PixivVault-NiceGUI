@@ -50,6 +50,7 @@ class AuthorMediaView:
             self.zip_revision=None
             with ui.row():
                 self.zip_choice=ui.select({'inherit':'ZIP: 全体設定に従う','on':'ZIP: この作者を有効','off':'ZIP: この作者を無効'},value='inherit').props('data-testid=author-zip-choice')
+                self.zip_choice.props['aria-label'] = 'この作者のZIP保存設定'
                 self.zip_save=ui.button('ZIP設定を保存').props('data-testid=author-zip-save')
             with ui.row().classes('items-center'):
                 self.setting_status=ui.label().classes('pv-subtitle').props('role=status data-testid=author-media-setting-status')

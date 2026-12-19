@@ -375,12 +375,12 @@ class UnifiedDownloadView:
                 with ui.element("div").classes("pv-ud-note"):
                     self.count_label = ui.label("0 / 0 人").props("data-testid=unified-count")
                     self.prev_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-prev title=前の50人")
+                        "type=button data-testid=unified-page-prev title=前の50人 aria-label=前の50人")
                     with self.prev_button:
                         ui.icon("arrow_back_ios_new")
                     self.prev_button.on("click", lambda _e: self.go_page(-1))
                     self.next_button = ui.element("button").classes("pv-ud-ibtn pv-focus-ring").props(
-                        "type=button data-testid=unified-page-next title=次の50人")
+                        "type=button data-testid=unified-page-next title=次の50人 aria-label=次の50人")
                     with self.next_button:
                         ui.icon("arrow_forward_ios")
                     self.next_button.on("click", lambda _e: self.go_page(1))
@@ -1714,11 +1714,16 @@ class UnifiedDownloadView:
         self._set_disabled(self.type_button, not idle)
         self.pause_icon.props["name"] = "play_arrow" if paused else "pause"
         self.pause_icon.update()
-        self.pause_button.props["title"] = "再開" if paused else "一時停止"
+        pause_action = "再開" if paused else "一時停止"
+        self.pause_button.props.update({"title": pause_action, "aria-label": pause_action})
         self.pause_button.update()
         self.type_icon.props["name"] = TYPE_ICONS[self.target_type]
         self.type_icon.update()
-        self.type_button.props["title"] = TYPE_TOOLTIPS[self.target_type]
+        type_label = TYPE_TOOLTIPS[self.target_type]
+        self.type_button.props.update({
+            "title": type_label,
+            "aria-label": f"取得する作品種別を切り替える（現在：{type_label}）",
+        })
         self.type_button.update()
         for button in (self.select_all_button, self.deselect_all_button, self.favorite_add_button):
             self._set_disabled(button, self.running)

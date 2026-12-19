@@ -192,6 +192,7 @@ class LibraryFilterPanel:
                             "flat dense no-caps data-testid=library-filter-mode")
                     self.tag_input = ui.input(placeholder="タグを追加").props(
                         "outlined dense data-testid=library-filter-tag-input maxlength=256")
+                    self.tag_input.props["aria-label"] = "絞り込むタグを入力"
                     self.add_button = ui.button("追加").classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-filter-tag-add")
                     self.tags = ui.row().classes("pv-library-tag-chips w-full").props(

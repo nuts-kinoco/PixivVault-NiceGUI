@@ -137,6 +137,7 @@ class DownloadView:
                 ui.label("ダウンロード").classes("pv-library-heading")
                 self.search_input = ui.input(placeholder="作品名・作者・IDで絞り込む").props(
                     "outlined dense clearable debounce=200 data-testid=download-search").classes("pv-search")
+                self.search_input.props["aria-label"] = "ダウンロード候補を検索"
                 self.search_input.on("update:model-value", self._search_event,
                     js_handler=f"value => emit({{value, epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props("data-testid=download-count")
@@ -384,6 +385,8 @@ class QueueView:
                     self.log_toggle = secondary_button('ログを隠す', self.toggle_log, testid='queue-log-toggle')
                 self.search_input = ui.input(placeholder="タイトル・IDで検索" if failed_only else "作者名・作品IDで絞り込む").props(
                     f"outlined dense clearable debounce=200 data-testid={self.prefix}-search").classes("pv-search")
+                self.search_input.props["aria-label"] = (
+                    "失敗したジョブを検索" if failed_only else "ダウンロードキューを検索")
                 self.search_input.on("update:model-value", self._search_event,
                     js_handler=f"value => emit({{value,epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props(f"data-testid={self.prefix}-count")
@@ -901,6 +904,8 @@ class QueueView:
                     with ui.row().classes("pv-job-head w-full items-center"):
                         title = ui.label(display_title).classes("pv-job-title")
                         title.props["title"] = display_title
+                        if checkbox is not None:
+                            checkbox.props["aria-label"] = f"ジョブを選択：{display_title}"
                         state = ui.label().classes("pv-job-state").props("data-testid=job-state")
                         with state:
                             tooltip = ui.tooltip().props("data-testid=job-error-tooltip")
@@ -1118,6 +1123,7 @@ class QueueView:
                 checkbox.set_visibility(self.selection_mode)
                 checkbox.set_value(job.job_id in self.selected)
                 checkbox.set_enabled(not self.bulk_busy)
+                checkbox.props["aria-label"] = f"ジョブを選択：{display_title}"
                 checkbox.props["data-selection-revision"] = str(self.selection_revision)
                 checkbox.update()
                 show_order = not self.selection_mode and job.state == "queued"

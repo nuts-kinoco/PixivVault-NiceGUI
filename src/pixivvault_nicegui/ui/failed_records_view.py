@@ -118,6 +118,7 @@ class FailedRecordsView:
                 self.search_input = ui.input(placeholder="タイトル・IDで検索").props(
                     "outlined dense clearable maxlength=4096 data-testid=failed-search"
                 ).classes("pv-failure-search")
+                self.search_input.props["aria-label"] = "失敗記録を検索"
                 self.counter = ui.label().classes("pv-counter").props("data-testid=failed-count")
                 self.retry_exclusions = ui.label().classes('pv-failure-reason').props(
                     'role=status data-testid=failed-retry-exclusions')

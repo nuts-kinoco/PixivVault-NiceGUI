@@ -74,6 +74,7 @@ class DuplicateView:
             with ui.row().classes('pv-nav-fixed-tools pv-tone-toolbar w-full') as tools:
                 ui.label('重複整理').classes('pv-library-heading pv-serif-heading')
                 self.search=ui.input(placeholder='作者名・IDで絞り込む',on_change=lambda e:self.filter(e.value)).props('outlined dense clearable debounce=200 data-testid=duplicate-search')
+                self.search.props['aria-label'] = '重複整理で作者名・IDを検索'
                 self.mode_buttons={};self.mode_counts={}
                 for label,key in (('自動判定できないもの','undecidable'),('似た画像の候補','near')):
                     button=ui.button(color=None,on_click=lambda _,value=key:self.set_mode(value)).props(
