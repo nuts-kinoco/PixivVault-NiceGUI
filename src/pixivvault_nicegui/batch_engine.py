@@ -110,6 +110,7 @@ class RunResult:
 class BookmarkRunInput:
     scope: AccountScope | None
     records: tuple
+    scoped: bool = False
 
 
 class ServicesPort:
@@ -153,12 +154,17 @@ class ServicesPort:
         record = getattr(candidate, 'record', None)
         if record is not None:
             storage = getattr(self.s.managed_downloads, 'author_storage', None)
-            if storage:
-                from .bookmark_run import media_format
-                account = self.s.save_exports.account
-                scope = AccountScope(account, self.s.live_client)
+            scope = candidate.scope
+            if scope is not None:
                 self.verify_author_scope(scope)
-                storage.remember_bookmark(operation_id, candidate.author_id, candidate.kind, candidate.work_id)
+            if storage or candidate.kind != 'illustration':
+                from .bookmark_run import media_format
+                if scope is None:
+                    scope = AccountScope(self.s.save_exports.account, self.s.live_client)
+                    self.verify_author_scope(scope)
+                if storage:
+                    require_same_account(scope.account_id, self.s.save_exports.account)
+                    storage.remember_bookmark(operation_id, candidate.author_id, candidate.kind, candidate.work_id)
                 if candidate.kind != 'illustration':
                     fmt = media_format(self.s, candidate.kind)
                     with request_scope(checkpoint=self.s._save_read_checkpoint, wait_for_save_gate=True):
@@ -174,7 +180,17 @@ class ServicesPort:
                             self.verify_author_scope(scope)
                             job = self.s.enqueue_ugoira_selection(selection, operation_id)
                     return job.job_id, True
-            job, created = self.s.enqueue_managed_download(record, operation_id, return_created=True)
+            if candidate.scope is not None:
+                # A scoped listing is not a full cache refresh. Bind only the
+                # selected work for the duration of admission.
+                owner = uuid4().hex
+                self.s.remember_managed_work_id(owner, record)
+                try:
+                    job, created = self.s.enqueue_managed_download(record, operation_id, owner=owner, return_created=True)
+                finally:
+                    self.s.release_managed_owner(owner)
+            else:
+                job, created = self.s.enqueue_managed_download(record, operation_id, return_created=True)
             return job.job_id, bool(created)
         job, created, _ = self.s.enqueue_author_media(candidate, operation_id, origin='follow')
         return job.job_id, bool(created)
@@ -183,7 +199,8 @@ class ServicesPort:
         """Classify one visibility of this execution’s frozen bookmark input."""
         from .bookmark_run import classify
         owner = self.s.managed_downloads
-        if getattr(owner, 'author_storage', None):
+        if (getattr(owner, 'author_storage', None) or
+                getattr(self.s, 'author_media', None)):
             from .bookmark_run import classify_native
             return classify_native((r for r in records if r.visibility == visibility), self.s)
 
@@ -783,6 +800,9 @@ class BatchRunEngine:
             if records is not None and self.target_type in ('illust', 'novel'):
                 records = tuple(row for row in records if (row.kind == 'novel') == (self.target_type == 'novel'))
             rows = self.port.list_bookmarks(ROW_VISIBILITY[row_id], records)
+            if bookmarks is not None and bookmarks.scoped:
+                from dataclasses import replace
+                rows = tuple(replace(row, scope=scope) for row in rows)
         except Exception as error:
             self._check_stop(error)
             raise

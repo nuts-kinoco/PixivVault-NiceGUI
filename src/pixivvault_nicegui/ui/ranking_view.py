@@ -179,6 +179,8 @@ class RankingView(RankingCardMenus):
             _, _, filter_controls = manual_toolbar(self.root, 'ranking', tuple(conditions.default_slot.children), opened=True, index=1)
             conditions.delete()
             self.notice=ui.label('条件を選び、取得してください。').props('role=status data-testid=ranking-notice')
+            self._own_controls = ui.row().classes('items-center gap-2')
+            self._clear_ranking_choice()
             self._build_hide_status()
             self.gallery=_RankingGallery(self.proxy, card_size=card_size, on_size_change=on_size_change,
                                         toolbar_host=filter_controls)
@@ -222,6 +224,7 @@ class RankingView(RankingCardMenus):
     def changed(self,*,refresh=False):
         if self.closed or self._syncing_controls:return
         self.epoch+=1
+        self._clear_ranking_choice()
         self._condition_pending=False
         self._close_calendar()
         self._sync_date_button()
@@ -518,10 +521,49 @@ class RankingView(RankingCardMenus):
             raise
         return pin, reader
 
+    def _clear_ranking_choice(self):
+        controls = getattr(self, '_own_controls', None)
+        if controls is not None:
+            self._own_choice = None
+            controls.clear()
+            controls.set_visibility(False)
+
+    def _offer_ranking_choice(self, error, query):
+        from ..premium_read import WAIT_CODES
+        if (not error.may_use_own or (error.reason or error.code) in WAIT_CODES
+                or self._ranking_stop_notice or not hasattr(self, '_own_controls')):
+            return
+        epoch, page, source = self.epoch, self.page, self.services.ranking_source
+        reader, vault = source.reader, source.vault
+        auth_epoch = getattr(reader, '_auth_epoch', None)
+        visible_query = self.query()
+        self._own_choice = error
+
+        async def choose():
+            if (self._own_choice is not error or not self.active or self.closed or self.busy
+                    or self.epoch != epoch or self.page is not page or self.query() != visible_query
+                    or source is not self.services.ranking_source or source.reader is not reader
+                    or source.vault is not vault or getattr(reader, '_auth_epoch', None) != auth_epoch
+                    or self._sync_ranking_stop()):
+                return
+            self._clear_ranking_choice()
+            if query.date != visible_query.date:
+                self._date_before_apply = (self._ranking_date,)
+                self._ranking_date = calendar_date.fromisoformat(query.date) if query.date else None
+                self._sync_date_button()
+            await self.load(own_once=True)
+
+        with self._own_controls:
+            ui.label(error.own_note).classes('pv-subtitle')
+            ui.button('自分のアカウントで先頭から開く').on('click', choose).props(
+                'outline no-caps data-testid=ranking-own-once')
+        self._own_controls.set_visibility(True)
+
     async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
         if not self.active or self.closed or self.busy:return
         if self.services.ranking_source is None:
             return
+        self._clear_ranking_choice()
         if self._sync_ranking_stop():
             return
         epoch=self.epoch
@@ -541,9 +583,14 @@ class RankingView(RankingCardMenus):
         rebuild_preferences = refresh_preferences or not self._preferred_built
         published = False
         old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
+        source = self.services.ranking_source
+        reader = getattr(source, 'reader', None)
+        auth_epoch = getattr(reader, '_auth_epoch', None)
 
         def check_current():
-            if self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False):
+            if (self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False)
+                    or source is not self.services.ranking_source or getattr(source, 'reader', None) is not reader
+                    or getattr(reader, '_auth_epoch', None) != auth_epoch):
                 raise VaultError('stale-page')
 
         try:
@@ -552,6 +599,7 @@ class RankingView(RankingCardMenus):
                 **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
                 **({'borrow_only':True} if borrow_only else {}))
             if self.closed or not self.active or epoch!=self.epoch:return
+            check_current()
             require_current = getattr(self.services.ranking_source, 'require_current', None)
             if require_current is not None:
                 require_current(candidate)
@@ -622,6 +670,8 @@ class RankingView(RankingCardMenus):
                                                   or code == 'pixiv-network-stopped'))):
                     self._remember_ranking_stop(message)
                 self.notice.set_text(self._load_failure_notice(query, message, published=published))
+                if isinstance(error, BorrowedReadUnavailable) and not kind and not published:
+                    self._offer_ranking_choice(error, query)
         finally:
             if candidate_provider is not None:
                 self.pin,self.proxy.images=old_pin,old_images
@@ -706,10 +756,15 @@ class RankingView(RankingCardMenus):
                 return provider.prepare_artwork(work_id)
 
         try:artwork=await asyncio.to_thread(resolve)
-        except Exception:
-            if current():self.notice.set_text('作品のページ情報を取得できませんでした。')
+        except Exception as error:
+            if current():
+                self.notice.set_text(refusal_message(error) if refusal_kind(error) else
+                                     'ページ情報を取得できませんでした。通信状態を確認し、作品を選び直してください。')
             return
         if not current():return
+        if artwork is None or artwork.work_id != work_id:
+            self.notice.set_text('作品情報が変わりました。「取得・更新」から作品を選び直してください。')
+            return
         self.gallery.open_resolved_artwork(artwork)
     async def _refresh_ranking_stop(self, epoch, previous):
         def current():
@@ -744,6 +799,7 @@ class RankingView(RankingCardMenus):
         if self.active!=bool(active):self.epoch+=1
         self.active=bool(active) and not self.closed;self.gallery.set_viewer_active(self.active)
         if not self.active:
+            self._clear_ranking_choice()
             self._condition_pending=False;self._close_calendar()
             self._restore_date_after_failure()
         else:

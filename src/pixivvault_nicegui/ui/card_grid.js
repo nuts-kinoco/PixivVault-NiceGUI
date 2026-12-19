@@ -444,11 +444,15 @@ export default {
       }
     },
     onKey(event, card) {
-      if (event.repeat || event.isComposing) return;
+      if (event.isComposing) return;
+      if (event.repeat) {
+        if (event.key === ' ') event.preventDefault();
+        return;
+      }
       if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
         const bounds = event.currentTarget.getBoundingClientRect();
         this.contextMenu(event, card, bounds.left, bounds.bottom);
-      } else if (event.key === 'Enter') {
+      } else if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
         event.stopPropagation();
         this.openCard(card);

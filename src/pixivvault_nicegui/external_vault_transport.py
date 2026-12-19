@@ -825,11 +825,15 @@ class ShaftTransport:
             raise VaultError('public-illust-unavailable')
         if not 200<=response.status<300:
             raise VaultError('public-illust-failed')
-        if response.body.get('error') is True:
+        packet = response.body
+        if type(packet) is dict and packet.get('error') is True:
             raise VaultError('public-illust-unavailable')
-        if response.body.get('error') is not False:
+        # The Web reader also accepts a successful envelope without an
+        # error flag. Never coerce strings or containers to a boolean.
+        if (type(packet) is not dict or 'body' not in packet
+                or packet.get('error', False) is not False):
             raise VaultError('invalid-response')
-        return response.body.get('body')
+        return packet['body']
 
     def _app_read(self,route,access_token,params):
         if route not in APP_READ_ROUTES:raise VaultError('destination-rejected')

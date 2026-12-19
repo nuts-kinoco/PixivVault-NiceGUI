@@ -45,8 +45,11 @@ def test_routes_dedupe_following_and_missing_preview():
     assert [a.author_id for a in result.authors]==['13','14']
     assert result.authors[0].thumbnail.endswith('generated.jpg')
     assert result.authors[0].kind=='novel'
-    assert reader.calls==['verify',('follow','show'),('follow','hide'),('illustration','show'),
-                          ('illustration','hide'),('novel','show'),('novel','hide')]
+    assert reader.calls==['verify',('illustration','show'),('illustration','hide'),
+                          ('novel','show'),('novel','hide'),('follow','show'),('follow','hide')]
+    empty = Reader()
+    assert not fetch(empty,kinds=('novel',),visibilities=('show',)).authors
+    assert empty.calls == ['verify', ('novel', 'show')]
 
 
 def test_selected_route_only_and_no_partial_success():

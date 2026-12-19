@@ -30,23 +30,20 @@ _SYNC_STAGE_LABELS = {
 def _sync_failure_message(error, fallback_stage):
     stage = getattr(error, 'stage', None) or fallback_stage or 'following'
     stage_label = _SYNC_STAGE_LABELS.get(stage, '処理中')
-    error_type = getattr(error, 'error_type', None) or type(error).__name__
-    status = getattr(error, 'status_code', None)
-    detail = f'{error_type} {status}' if type(status) is int and 100 <= status <= 599 else error_type
     category = getattr(error, 'category', None)
     if isinstance(error, FollowingSyncTimedOut) or category == 'timeout':
-        return f'同期が時間内に完了しませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'同期が時間内に完了しませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'stopped':
-        return f'取得停止中のため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止中のため同期できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'gate_busy':
-        return f'他の通信との競合により同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'他の通信との競合により同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'gate_storage':
-        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'auth':
-        return f'認証を確認できないため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'認証を確認できないため同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'limit':
-        return f'取得件数の上限に達したため同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
-    return f'同期できませんでした（{stage_label}・{detail}）。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得件数の上限に達したため同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
+    return f'同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
 
 
 class _PinnedReader:

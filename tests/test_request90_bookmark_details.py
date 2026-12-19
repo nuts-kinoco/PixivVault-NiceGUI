@@ -17,6 +17,10 @@ async def test_bookmark_details_reopens_in_requested_mode():
             view = SimpleNamespace(closed=False, active=True, legacy=managed, managed=managed,
                                    bookmark_open_button=object(), details_button=object(),
                                    dialog=SimpleNamespace(open=lambda: opened.append(True)))
+            view.services = SimpleNamespace(media_startup=SimpleNamespace(ready=False))
+            view._starting = lambda: UnifiedDownloadView._starting(view)
+            assert not UnifiedDownloadView.open_details(view, 'bookmark') and not opened
+            view.services.media_startup.ready = True
             view._ensure_legacy = lambda: None
             view._mirror_to_legacy = lambda: None
             view._set_legacy_active = lambda: UnifiedDownloadView._set_legacy_active(view)

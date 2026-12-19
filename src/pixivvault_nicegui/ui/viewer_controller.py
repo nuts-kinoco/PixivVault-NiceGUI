@@ -87,6 +87,13 @@ class ViewerController:
                 emit({{open: root.dataset.openSerial, serial: root.dataset.qualitySerial,
                        work: root.dataset.qualityWork, page: root.dataset.qualityPage}});
             }}""")
+        self._recovery = {}
+        for area, (_, retry, own, _) in (('page', self.viewer.page_recovery),
+                                         ('detail', self.viewer.detail_recovery)):
+            for button, use_own in ((retry, False), (own, True)):
+                button.on('click', lambda event, key=area, choice=use_own:
+                          self._recover_viewer(key, event.args, choice),
+                          js_handler='event => emit(event.currentTarget.dataset.recovery)')
         self.dialog = self.viewer.dialog
         self.viewer_image = self.viewer.image
         self.description = self.viewer.description
@@ -165,11 +172,12 @@ class ViewerController:
         self.viewer.set_saved_status(saved)
 
     def move_page(self, delta: int) -> None:
-        if self._stage2_pin is None and (self._stage2_task is not None or self._stage2_failure is not None):
+        if self._stage2_failure is not None or self._stage2_pin is None and self._stage2_task is not None:
             return
         if self._viewer_active and self._viewer_state.move_page(delta):
             self._quality = 'view'
             self.detail_open = False
+            self._stage2_detail_task = None
             self.viewer.set_details_open(False)
             self.update_viewer(use_preload=delta == 1)
 
@@ -178,6 +186,7 @@ class ViewerController:
         art = state.selected_artwork
         if art is None or state.closed or not self._viewer_active:
             return
+        self._hide_recovery()
         self.viewer.set_metadata(art, state.selected_page)
         self._sync_work_navigation()
         self._set_page_saved(None)
@@ -204,7 +213,14 @@ class ViewerController:
     def _uses_stage2(self, work_id):
         return viewer_borrow_enabled(self.services, work_id)
 
+    def _hide_recovery(self, area=None):
+        for key in tuple(getattr(self, '_recovery', ())):
+            if area is None or area == key:
+                del self._recovery[key]
+                getattr(self.viewer, key + '_recovery')[0].set_visibility(False)
+
     def _clear_stage2(self):
+        self._hide_recovery()
         self._stage2_selection = None
         self._stage2_read = None
         self._stage2_task = None
@@ -222,7 +238,7 @@ class ViewerController:
             and self._open_serial == serial and getattr(self.services, 'external_vault', None) is vault
             and self._viewer_reader() is reader and self._uses_stage2(work_id))
 
-    def _start_stage2(self, *, details_only=False):
+    def _start_stage2(self, *, details_only=False, own_once=False):
         from ..premium_read import VaultError
         from ..viewer_metadata import ViewerRead
         state = self._viewer_state
@@ -230,7 +246,9 @@ class ViewerController:
         vault = getattr(self.services, 'external_vault', None)
         reader = self._viewer_reader()
         selection = (state, art.work_id, self._open_serial, vault, reader)
+        self._hide_recovery()
         self._stage2_selection = selection
+        auth_epoch = getattr(reader, '_auth_epoch', None)
         if not details_only and self._stage2_pin is not None:
             self._stage2_pin.close()
             self._stage2_pin = None
@@ -238,7 +256,8 @@ class ViewerController:
         self._stage2_detail_task = None
 
         def check():
-            if not self._stage2_current(selection):
+            if (not self._stage2_current(selection)
+                    or own_once and getattr(reader, '_auth_epoch', None) != auth_epoch):
                 raise VaultError('stale-session')
             source_check = getattr(self, '_viewer_source_check', None)
             if source_check is not None:
@@ -251,9 +270,11 @@ class ViewerController:
                 known_animation = is_animation(art.work_id) is True
             except (KeyError, ValueError, RuntimeError):
                 pass
+        if self._stage2_read is not None and self._stage2_read.kind == 2:
+            known_animation = True
         self._stage2_read = read = ViewerRead(vault, reader, art.work_id, art.author_id,
             restriction=art.x_restrict, known_multiple=art.page_count > 1,
-            known_animation=known_animation, checkpoint=check)
+            known_animation=known_animation, checkpoint=check, own_once=own_once)
         if details_only:
             self._request_stage2_details()
             return
@@ -262,6 +283,7 @@ class ViewerController:
         self._decoded_generation = None
         self.viewer_image.set_source('', retain_previous=False)
         self.viewer.download_button.set_enabled(False)
+        self.viewer.set_quality_mode('view', supported=False, ready=False)
         self.viewer.set_status('作品のページ情報を確認しています…')
         self._stage2_task = asyncio.create_task(
             self._load_stage2_pages(art, read, selection, state.selected_page))
@@ -270,8 +292,9 @@ class ViewerController:
         from dataclasses import replace
         try:
             pages = await asyncio.to_thread(read.prepare_pages, page_no)
-            if not self._stage2_current(selection):
+            if not self._stage2_current(selection) or self._viewer_state.selected_page != page_no:
                 return
+            read.require_current_view()
             art = replace(art, title=read.title or art.title, author=read.author or art.author,
                 author_id=read.author_id or art.author_id, page_count=read.page_count,
                 thumbnail_url=art.thumbnail_url or read.thumbnail_url)
@@ -288,7 +311,86 @@ class ViewerController:
                 self._stage2_task = None
                 self._show_stage2_failure(error)
 
-    def _show_stage2_failure(self, error, *, details_only=False):
+    def _offer_recovery(self, error, *, details_only, own_once=False):
+        from uuid import uuid4
+        from ..premium_read import BorrowedReadUnavailable, WAIT_CODES
+        from ..viewer_metadata import pixiv_url
+        from .network_stop_message import refusal_kind
+        area = 'detail' if details_only else 'page'
+        state = self._viewer_state
+        reader = self._viewer_reader()
+        selection = self._stage2_selection
+        code = getattr(error, 'code', None)
+        blocked = (refusal_kind(error) in ('stopped', 'unknown')
+                   or getattr(error, 'status_code', None) in (401, 403, 429)
+                   or code in ('vault-state-unavailable', 'socket-shutdown-unverified',
+                               'premium-recovery-failed', 'stale-session')
+                   or getattr(self.services, 'process_rate_stopped', False))
+        retry_ok = not blocked and not getattr(error, 'retry_seconds', None)
+        own_ok = (not blocked and not own_once and isinstance(error, BorrowedReadUnavailable)
+                  and error.may_use_own and (error.reason or code) not in WAIT_CODES)
+        row, retry, own, link = getattr(self.viewer, area + '_recovery')
+        token = uuid4().hex
+        for button, available in ((retry, retry_ok), (own, own_ok)):
+            button.props['data-recovery'] = token
+            button.set_visibility(available)
+        url = pixiv_url(state.selected_id)
+        link.props['href'] = url or ''
+        link.set_visibility(bool(url))
+        row.set_visibility(True)
+        page, serial = state.selected_page, self._open_serial
+        epoch = getattr(reader, '_auth_epoch', None)
+
+        def recover(use_own):
+            if (not (own_ok if use_own else retry_ok) or self._open_serial != serial
+                    or self._viewer_state is not state or not self._viewer_active or state.closed
+                    or not state.viewer_open or state.selected_page != page
+                    or self._viewer_reader() is not reader or getattr(reader, '_auth_epoch', None) != epoch
+                    or getattr(self.services, 'closing', False) or getattr(self.services, 'process_rate_stopped', False)
+                    or details_only and not self.detail_open
+                    or selection is not None and not self._stage2_current(selection)):
+                return
+            self._hide_recovery(area)
+            if selection is not None:
+                try:
+                    self._stage2_read.require_current_view()
+                except Exception:
+                    message = '取得元が変わりました。閉じて作品を選び直してください。'
+                    if details_only:
+                        self.viewer.detail_status.set_text(message)
+                    else:
+                        self.viewer.set_status(message)
+                    return
+            if selection is None:
+                # Non-borrowed details use the existing per-reader cache and request fence.
+                self.detail_open = False
+                self.toggle_details()
+            elif details_only:
+                # A detail-only choice must not invalidate the displayed image's lease.
+                from ..viewer_metadata import ViewerRead
+                art = state.selected_artwork
+                def check():
+                    from ..premium_read import VaultError
+                    if (not self._stage2_current(selection) or not self.detail_open
+                            or state.selected_page != page or getattr(reader, '_auth_epoch', None) != epoch):
+                        raise VaultError('stale-session')
+                    source_check = getattr(self, '_viewer_source_check', None)
+                    if source_check is not None:
+                        source_check(art.work_id)
+                read = ViewerRead(selection[3], reader, art.work_id, art.author_id,
+                                  restriction=art.x_restrict, own_once=use_own or own_once, checkpoint=check)
+                self._request_stage2_details(read)
+            else:
+                self._start_stage2(own_once=use_own or own_once)
+
+        self._recovery[area] = token, recover
+
+    def _recover_viewer(self, area, token, use_own):
+        pending = self._recovery.get(area)
+        if pending and pending[0] == token:
+            pending[1](use_own)
+
+    def _show_stage2_failure(self, error, *, details_only=False, read=None):
         from ..premium_read import BorrowedReadUnavailable, unavailable_message
         from .network_stop_message import refusal_kind, refusal_message
         choice = isinstance(error, BorrowedReadUnavailable)
@@ -297,6 +399,11 @@ class ViewerController:
                    refusal_message(error) if refusal_kind(error) else
                    unavailable_message(getattr(error, 'code', None))
                    or '作品の情報を取得できませんでした。')
+        own_once = (read or self._stage2_read).own_once
+        if own_once and not refusal_kind(error):
+            message = '自分のアカウントでは作品情報を取得できませんでした。' + (
+                unavailable_message(getattr(error, 'code', None)) or '')
+        self._offer_recovery(error, details_only=details_only, own_once=own_once)
         if details_only:
             self.viewer.set_detail_loading(False)
             self.viewer.detail_status.set_text(message)
@@ -306,18 +413,25 @@ class ViewerController:
         if not details_only:
             self._stage2_failure = True
 
-    def _request_stage2_details(self):
+    def _request_stage2_details(self, read=None):
         if self._stage2_detail_task is not None:
             return
+        self._hide_recovery('detail')
         self.viewer.set_detail_loading(True)
         self.viewer.detail_status.set_text('詳細を取得しています…')
         self._stage2_detail_task = asyncio.create_task(
-            self._load_stage2_details(self._stage2_read, self._stage2_selection))
+            self._load_stage2_details(read or self._stage2_read, self._stage2_selection,
+                                      self._viewer_state.selected_page))
 
-    async def _load_stage2_details(self, read, selection):
+    async def _load_stage2_details(self, read, selection, page_no):
+        def current():
+            return (self._stage2_current(selection) and self.detail_open
+                    and self._viewer_state.selected_page == page_no
+                    and self._stage2_detail_task is asyncio.current_task())
         try:
             data = await asyncio.to_thread(read.details)
-            if self._stage2_current(selection) and self.detail_open:
+            if current():
+                read.require_current_view()
                 art = self._viewer_state.selected_artwork
                 for key, value in (('tags', art.tags or None), ('create_date', art.create_date),
                                    ('bookmarkCount', art.bookmark_count)):
@@ -328,10 +442,10 @@ class ViewerController:
                     self._pixiv_actions.bind(art.work_id, read.author_id, author_name=read.author or art.author,
                         confirm_unknown=True, is_current=lambda: self._stage2_current(selection))
         except Exception as error:
-            if self._stage2_current(selection) and self.detail_open:
-                self._show_stage2_failure(error, details_only=True)
+            if current():
+                self._show_stage2_failure(error, details_only=True, read=read)
         finally:
-            if self._stage2_selection is selection:
+            if self._stage2_detail_task is asyncio.current_task():
                 self._stage2_detail_task = None
 
     def _viewer_image_url(self, provider, work_id, page_no):
@@ -729,6 +843,7 @@ class ViewerController:
     def toggle_details(self) -> None:
         if self._viewer_active and self._viewer_state.viewer_open and not self._viewer_state.closed:
             self.detail_open = not self.detail_open
+            self._hide_recovery('detail')
             self.viewer.set_details_open(self.detail_open)
             if self.detail_open:
                 art=self._viewer_state.selected_artwork
@@ -788,10 +903,13 @@ class ViewerController:
                 self._show_detail(data)
             completed = True
             return data
-        except Exception:
+        except Exception as error:
             if current():
+                from .network_stop_message import refusal_kind, refusal_message
                 self.viewer.set_detail_loading(False)
-                self.viewer.detail_status.set_text('詳細を取得できませんでした。画面に取得停止の表示がないか、通信状態を確認してください。')
+                self.viewer.detail_status.set_text(refusal_message(error) if refusal_kind(error) else
+                                                   '詳細を取得できませんでした。通信状態を確認してください。')
+                self._offer_recovery(error, details_only=True, own_once=True)
         finally:
             self._detail_pending.discard(request)
             if not completed and self._detail_cache.get(key) is asyncio.current_task():

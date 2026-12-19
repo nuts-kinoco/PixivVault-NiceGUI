@@ -32,6 +32,7 @@ class BookmarkCandidate:
     update_date: str = ''
     prior_token: object = None
     work_type: int = 0
+    scope: object = field(default=None, repr=False, compare=False)
 
     @property
     def key(self):
@@ -43,7 +44,7 @@ class BookmarkCandidate:
 
 
 def classify_native(records, services):
-    storage = services.managed_downloads.author_storage
+    storage = getattr(services.managed_downloads, 'author_storage', None)
     out = []
     skipped = 0
     for record in records:
@@ -52,13 +53,13 @@ def classify_native(records, services):
                 'ugoira' if record.illustration_type == 2 else 'illustration')
         if kind == 'illustration' and (not record.page_count_known or record.illustration_type not in (0, 1)):
             continue
-        if storage._candidates(aid):
+        if storage and storage._candidates(aid):
             skipped += 1
             difference = Difference.SKIPPED
         elif kind == 'illustration':
             current = services.managed_downloads.verified_saved_receipt(wid)
             difference = (Difference.SKIPPED if current else
-                          storage.existing(aid, wid, record.title, record.page_count))
+                          storage.existing(aid, wid, record.title, record.page_count) if storage else Difference.NEW)
         else:
             fmt = media_format(services, kind)
             difference = Difference.SKIPPED if services.author_media._proof(kind, wid, fmt) else Difference.NEW
@@ -70,6 +71,8 @@ def classify_native(records, services):
 
 
 def media_format(services, kind):
+    if not getattr(services, 'preferences', None):
+        return 'EPUB' if kind == 'novel' else 'gif'
     if kind == 'novel':
         return services.preferences.get_setting('novel_save_format', 'epub').upper()
     output = services.preferences.get_setting('ugoira_save_format', 'gif')

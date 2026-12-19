@@ -1505,7 +1505,7 @@ class LivePixivReadClient:
             _BOOKMARK_SYNC_IDS.reset(token)
 
     def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool,
-                   start_offset=0, max_results=None):
+                   start_offset=0, max_results=None, for_save=False):
         from .request_policy import bookmark_page_is_monitored, bookmark_page_completed
         self._ensure_open()
         if rest_type not in ("show", "hide"):
@@ -1566,7 +1566,9 @@ class LivePixivReadClient:
                     continue
                 thumb = work.get("url")
                 if thumb is None or thumb == "":
-                    continue  # Legacy library omits works without a preview.
+                    if not for_save or not (novel or work.get('illustType', work.get('type')) in (2, 'ugoira')):
+                        continue  # The library requires previews, media saving does not.
+                    thumb = ''
                 if type(thumb) is not str:
                     raise InvalidPayload()
                 tags = work.get("tags") or []
@@ -1582,6 +1584,8 @@ class LivePixivReadClient:
                         tag_names.append(tag.get("tag", tag.get("name")))
                     else:
                         raise InvalidPayload()
+                if for_save and (work.get('userId') in (0, '0') or work.get('userName') == '-----'):
+                    continue
                 try:
                     aid = _identifier(work.get("userId"))
                 except InvalidPayload:
@@ -1602,7 +1606,9 @@ class LivePixivReadClient:
                     "x_restrict": restrict,
                 }
                 if not novel:
-                    illust_type = work.get("illustType", 0)
+                    illust_type = work.get("illustType", work.get("type", 0))
+                    if illust_type == 'ugoira':
+                        illust_type = 2
                     pages = work.get("pageCount", 1)
                     if type(illust_type) is not int or illust_type not in (0, 1, 2):
                         raise InvalidPayload()
@@ -1625,6 +1631,9 @@ class LivePixivReadClient:
             if max_results is not None:
                 next_offset = offset + len(works)
         raise ResponseLimitExceeded()
+
+    def bookmark_save_rows(self, my_user_id, rest_type, *, novel):
+        return self._bookmarks(my_user_id, rest_type, novel=novel, for_save=True)
 
     def get_bookmarked_works(self, my_user_id: str, rest_type: str = "show"):
         yield from self._bookmarks(my_user_id, rest_type, novel=False)

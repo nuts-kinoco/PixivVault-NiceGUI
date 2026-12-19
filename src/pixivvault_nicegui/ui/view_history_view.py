@@ -94,6 +94,8 @@ class ViewHistoryView:
                     'flat dense round data-testid=view-history-layout').classes('pv-hit28')
                 self._sync_layout_button()
             self.notice = ui.label().classes('pv-subtitle pv-tone-b-notice').props('role=status data-testid=view-history-status')
+            self._open_actions = ui.row().classes('items-center gap-2')
+            self._open_actions.set_visibility(False)
             with ui.column().classes('pv-tone-b-history-list pv-tone-b-list w-full gap-2') as self.body:
                 self.grid = CardGrid(self._open_grid_card).classes('pv-grid w-full').props('layout=history')
                 self.list_body = ui.column().classes('w-full gap-2')
@@ -263,6 +265,8 @@ class ViewHistoryView:
             self._finish_history_resume()
 
     def hide(self):
+        self._open_actions.clear()
+        self._open_actions.set_visibility(False)
         self.opened = False
         self.generation += 1
         self.grid.set_active(False)
@@ -523,6 +527,8 @@ class ViewHistoryView:
 
     async def open_work(self, wid, record=False, *, work_ids=None):
         if self.closed or not self.parent.active:return
+        self._open_actions.clear()
+        self._open_actions.set_visibility(False)
         epoch = self.generation
         self._open_serial += 1
         open_serial = self._open_serial
@@ -671,6 +677,18 @@ class ViewHistoryView:
                 else:
                     message = '作品を表示できません。取得状態を確認してください。'
                 self.parent.status.set_text(message)
+                if self.opened and not record:
+                    from ..viewer_metadata import pixiv_url
+                    self._show_notice(message, error=True)
+                    async def retry():
+                        if self.opened and current():
+                            await self.open_work(wid, work_ids=work_ids)
+                    with self._open_actions:
+                        if refusal_kind(error) not in ('stopped', 'unknown'):
+                            ui.button('再試行', on_click=retry).props('outline data-testid=history-open-retry')
+                        if url := pixiv_url(wid):
+                            ui.link('Pixiv の作品ページ', url, new_tab=True).props('rel="noopener noreferrer"')
+                    self._open_actions.set_visibility(True)
         finally:
             if selection is not None:
                 selection.close()

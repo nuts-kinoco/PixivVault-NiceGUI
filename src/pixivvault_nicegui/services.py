@@ -3897,14 +3897,17 @@ class ApplicationServices:
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
-                                     return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None):
+                                     return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
+                                     _batch_routes=None):
         """Publish complete bookmark routes and their verified export account."""
+        if _batch_routes and not return_batch_input:
+            raise ValueError('scoped bookmark read requires a batch')
         if (not automatic or expected_account is not None or return_account or return_batch_input
                 or _verified_scope is not None or _checkpoint is not None or _progress is not None):
             return await self._refresh_bookmark_cache(
                 automatic=automatic, expected_account=expected_account, return_account=return_account,
                 return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint,
-                _progress=_progress)
+                _progress=_progress, _batch_routes=_batch_routes)
 
         # Automatic views share a result, without serializing the library or
         # making a caller with explicit execution/stop ownership join it.
@@ -3932,7 +3935,8 @@ class ApplicationServices:
                 self._bookmark_automatic_refresh = None
 
     async def _refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
-                                      return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None):
+                                      return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
+                                      _batch_routes=None):
         from .batch_engine import BookmarkRunInput
         def progress(stage):
             if _progress is not None:
@@ -4056,14 +4060,15 @@ class ApplicationServices:
                 capture = getattr(reader, 'capture_bookmark_ids', None)
                 with capture() if callable(capture) else nullcontext() as ids:
                     progress('network')
-                    result = fetch_all_bookmarks(reader, identity)
+                    result = fetch_all_bookmarks(reader, identity, **(_batch_routes or {}))
                 if not result.ok:
                     for failure in result.failures:
                         _LOG.warning('bookmark refresh stage=network type=%s', failure.error_type)
                     raise RuntimeError("bookmark routes incomplete")
                 return result.records, read_scope, frozenset(ids) if ids is not None else None
 
-            self._viewer_bookmark_sync = None
+            if not _batch_routes:
+                self._viewer_bookmark_sync = None
             # Initial and resumed saves both arrive here, including loop
             # handoffs whose submitting thread has no request context.
             if return_batch_input:
@@ -4072,6 +4077,13 @@ class ApplicationServices:
                 records, read_scope, bookmark_ids = await asyncio.to_thread(read_all)
             account = read_scope.account_id
             check_current_read()
+            if _batch_routes:
+                # A selected subset is complete for this run only. Do not
+                # publish it over the full library, disk cache or bookmark IDs.
+                if exports is not None:
+                    with exports.verified_account_binding(account):
+                        check_current_read()
+                return BookmarkRunInput(read_scope, records, scoped=True)
             remote = tuple(record.as_artwork() for record in records)
         else:
             records, local = await asyncio.to_thread(self._read_legacy_source, 'bookmark_bundle')
@@ -4553,8 +4565,8 @@ class ApplicationServices:
                             reason = (f'{phase}で取得停止ゲートが使用中です' if isinstance(error, ManagedNetworkGateBusy)
                                       else f'{phase}に失敗しました')
                             # Exception messages and tracebacks can carry account data.
-                            message = f'☆ お気に入り自動チェック中にエラーが発生しました。{reason}（{type(error).__name__}）'
-                            _LOG.error('%s', message)
+                            message = f'☆ お気に入り自動チェック中にエラーが発生しました。{reason}。取得の状態を確認してください。'
+                            _LOG.error('%s (%s)', message, type(error).__name__)
                             self.shared_log.append(message, level='error')
                         raise
 
@@ -4833,7 +4845,9 @@ class ApplicationServices:
             from concurrent.futures import TimeoutError
             from .job_service import JobCancelled
 
+            routes = self._bookmark_routes(engine.ledger.unfinished_authors(handle.run_id), run.target_type)
             refresh = self.refresh_bookmark_cache(expected_account=scope.account_id, return_batch_input=True,
+                                                  _batch_routes=routes,
                                                   _verified_scope=scope, _checkpoint=engine._request_stop_checkpoint)
             future = asyncio.run_coroutine_threadsafe(refresh, loop)
             # All publications on the loop call the same stop fence. Cancelling
@@ -4939,8 +4953,19 @@ class ApplicationServices:
             return engine.start(tuple(author_ids), kind=kind, origin=origin, target_type=target_type,
                                 account_id=scope.account_id, **callbacks)
 
+    @staticmethod
+    def _bookmark_routes(visibilities, target_type):
+        from .bookmark_remote_adapter import KINDS, VISIBILITIES
+        from .bookmark_run import ROW_VISIBILITY
+        chosen = {ROW_VISIBILITY.get(value, value) for value in visibilities}
+        if (not chosen or not chosen <= set(VISIBILITIES)
+                or target_type not in (None, '', 'both', 'illust', 'novel')):
+            raise ValueError('invalid bookmark selection')
+        kinds = {'illust': ('illustration',), 'novel': ('novel',)}.get(target_type, KINDS)
+        return dict(for_save=True, kinds=kinds, visibilities=tuple(v for v in VISIBILITIES if v in chosen))
+
     async def start_bookmark_run(self, visibilities, *, origin='manual', target_type=None, expected_account=None):
-        """「マイブックマーク」の実行 1 回: read the complete bookmark lists (Pixiv, behind the stop gate), then run.
+        """Read all selected bookmark routes behind the stop gate, then run.
 
         The refresh is the same one the bookmark screen uses; a run is never started on a partial list.
         """
@@ -4950,7 +4975,10 @@ class ApplicationServices:
             raise RuntimeError('a batch run is already active')
         if self.live_client is None:
             raise AccountMismatch()
-        bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True)
+        visibilities = tuple(visibilities)
+        routes = self._bookmark_routes(visibilities, target_type)
+        bookmarks = await self.refresh_bookmark_cache(expected_account=expected_account, return_batch_input=True,
+                                                       _batch_routes=routes)
         scope = bookmarks.scope
         if scope is None:
             raise AccountMismatch()

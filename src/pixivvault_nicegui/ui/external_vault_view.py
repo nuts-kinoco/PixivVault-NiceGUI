@@ -6,6 +6,18 @@ from .action_controls import outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, parse_uid_text, LIMIT, VAULT_INTEGRITY_ERRORS
 from .premium_gate_view import vault_unlock_error_message
 
+def _vault_action_error(code):
+    from ..premium_read import unavailable_message
+    line = code.removeprefix('invalid-uid-line-')
+    if line.isdecimal():
+        return f'{line} 行目の UID を正の整数に直して、もう一度指定してください。'
+    return (vault_unlock_error_message(code) or unavailable_message(code) or {
+        'uid-source-ambiguous': 'UID はファイルか直接入力のどちらか一方で指定してください。',
+        'uid-count': 'UID を 1〜10 件で指定してください。',
+        'no-changes': '変更がありません。更新する項目を入力してください。',
+    }.get(code, '操作を完了できませんでした。入力内容と保管庫の状態を確認し、再試行してください。'))
+
+
 class ExternalVaultView:
     def __init__(self,services,**_):
         self.vault=getattr(services,'external_vault',None);self.closed=False;self.busy=False;self.active=False
@@ -230,7 +242,7 @@ class ExternalVaultView:
             self.notice.set_text('txt ファイルを UTF-8 として読み込めませんでした。')
             return
         except VaultError as exc:
-            self.notice.set_text('UID 一覧を読み込めませんでした: '+exc.code)
+            self.notice.set_text(_vault_action_error(exc.code) + ' ファイルを再選択してください。')
             return
         self._picked_uids=uids
         self.picked_count.set_text(f'選択済み: {len(uids)} 件')
@@ -401,7 +413,7 @@ class ExternalVaultView:
                 self.render()
                 if error=='signing-key-required':self.notice.set_text('Shaft 署名キーを入力してください。借用通信は行いません。')
                 elif error and not self.vault.status().get('socket_shutdown_unverified') and not self.vault.status().get('oauth_review_required'):
-                    self.notice.set_text(vault_unlock_error_message(error) or '操作を完了できませんでした: '+error)
+                    self.notice.set_text(_vault_action_error(error))
                 elif kind=='update' and not error and not self.vault.status().get('socket_shutdown_unverified'):
                     self.notice.set_text(f"設定を更新しました（登録 {len(self.vault.status()['slots'])} 件）。")
                 if kind=='reopen_saved' and not error:

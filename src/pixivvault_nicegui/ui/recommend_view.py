@@ -92,6 +92,8 @@ class RecommendView:
                                                        testid='toolbar-toggle-recommend')
             self.notice=ui.label().classes('pv-subtitle pv-focus-ring w-full').props(
                 'role=status tabindex=0 data-testid=recommend-notice').style('white-space:normal;overflow-wrap:anywhere')
+            self._open_actions=ui.row().classes('items-center gap-2')
+            self._open_actions.set_visibility(False)
             self.busy_notice=ui.label('処理中…').classes('pv-subtitle w-full').props(
                 'role=status data-testid=recommend-busy-status').style('white-space:normal;overflow-wrap:anywhere')
             self.busy_notice.set_visibility(False)
@@ -135,6 +137,9 @@ class RecommendView:
         self.settings_toggle.props['aria-expanded'] = str(opened).lower()
 
     def _set_notice(self, text):
+        if hasattr(self, '_open_actions'):
+            self._open_actions.clear()
+            self._open_actions.set_visibility(False)
         refusal = self._acquisition_refusal
         if refusal and text != refusal:
             text = f'{refusal} {text}' if text else refusal
@@ -731,6 +736,8 @@ class RecommendView:
                 and not getattr(self.services, 'closing', False) and self._media is media
                 and reader is (getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)))
         selection=None
+        identity_changed = False
+        saved = work_id in getattr(media, 'reserved', ())
         try:
             resolved=None
             select_borrowed = getattr(media, 'select_borrowed_viewer', None)
@@ -747,11 +754,15 @@ class RecommendView:
                     self._resolved_details[work_id] = (reader, resolved)
             if selection is None:
                 selection=media.select(work_id,resolved)
+            if selection.artwork.work_id != work_id:
+                identity_changed = True
+                raise ValueError('recommendation selection changed')
             if selection.images is not None and selection.images.needs_metadata(work_id):
                 self._set_notice('作品のページ情報を確認しています…')
                 artwork=await asyncio.to_thread(selection.images.prepare_artwork,work_id)
                 if not current():return
                 if artwork is None or artwork.work_id!=work_id:
+                    identity_changed = True
                     raise ValueError('recommendation page identity changed')
                 from dataclasses import replace
                 selection.artwork=replace(artwork,x_restrict=selection.artwork.x_restrict)
@@ -770,9 +781,32 @@ class RecommendView:
                 old_media.close()
             selection=None  # Viewer owns this lease until close/replacement.
             self._set_notice('')
-        except Exception:
+        except Exception as error:
             if current():
-                self._set_notice('作品を開けませんでした。画面に取得停止の表示がないか、通信状態を確認してください。')
+                from .network_stop_message import refusal_kind, refusal_message
+                from ..recommendation_media import RecommendationMediaUnavailable
+                refusal = refusal_kind(error)
+                if refusal:
+                    message = refusal_message(error)
+                elif saved and not identity_changed:
+                    message = '保存済みの作品を開けませんでした。保存先のフォルダーや ZIP を確認してください。'
+                elif identity_changed or isinstance(error, RecommendationMediaUnavailable):
+                    self._resolved_details.pop(work_id, None)
+                    message = '作品情報が変わりました。おすすめを更新し、作品を選び直してください。'
+                else:
+                    message = '作品情報を取得できませんでした。通信状態を確認して再試行してください。'
+                self._set_notice(message)
+
+                async def retry():
+                    if current():
+                        await self.open_work(work_id, generation=generation, work_ids=work_ids, navigating=navigating)
+
+                with self._open_actions:
+                    if not identity_changed and refusal not in ('stopped', 'unknown'):
+                        ui.button('再試行', on_click=retry).props('outline data-testid=recommend-open-retry')
+                    if url := pixiv_url(work_id):
+                        ui.link('Pixiv の作品ページ', url, new_tab=True).props('rel="noopener noreferrer"')
+                self._open_actions.set_visibility(True)
         finally:
             if selection is not None:selection.close()
             if self._opening==opening and request==self._open_generation:self._opening=None

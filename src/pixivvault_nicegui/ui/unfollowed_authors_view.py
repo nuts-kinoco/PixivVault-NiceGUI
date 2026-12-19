@@ -34,22 +34,21 @@ _STAGE_LABELS = {
 
 def _failure_notice(category, stage, error_type, status_code):
     stage_label = _STAGE_LABELS.get(stage, '処理中')
-    detail = f'{error_type} {status_code}' if status_code is not None else error_type
     if category == 'stopped':
-        return f'取得停止中のため取得できませんでした（{stage_label}・{detail}）。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
+        return f'取得停止中のため取得できませんでした（{stage_label}）。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'gate_busy':
-        return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}・{detail}）。しばらく待ってから再度操作してください。'
+        return f'他の通信の完了待ちが上限に達し取得できませんでした（{stage_label}）。しばらく待ってから再度操作してください。'
     if category == 'gate_storage':
-        return f'取得停止の状態を確認できず取得できませんでした（{stage_label}・{detail}）。'
+        return f'取得停止の状態を確認できず取得できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。'
     if category == 'auth':
-        return f'認証を確認できないため取得できませんでした（{stage_label}・{detail}）。Cookieの設定を確認してください。'
+        return f'認証を確認できないため取得できませんでした（{stage_label}）。Cookieの設定を確認してください。'
     if category == 'limit':
-        return f'取得件数の上限に達したため取得できませんでした（{stage_label}・{detail}）。条件を見直してください。'
+        return f'取得件数の上限に達したため取得できませんでした（{stage_label}）。条件を見直してください。'
     if category == 'timeout':
-        return f'進捗のない時間が上限に達したため取得を中断しました（{stage_label}・{detail}）。'
+        return f'進捗のない時間が上限に達したため取得を中断しました（{stage_label}）。'
     if category == 'cancelled':
-        return f'取得を中断しました（{stage_label}・{detail}）。'
-    return f'全件を取得できませんでした（{stage_label}・{detail}）。接続・利用枠を確認してから再度操作してください。'
+        return f'取得を中断しました（{stage_label}）。'
+    return f'全件を取得できませんでした（{stage_label}）。接続・利用枠を確認してから再度操作してください。'
 
 
 def _thumbnail(reader,url):

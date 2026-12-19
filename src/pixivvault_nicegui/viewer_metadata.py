@@ -278,6 +278,7 @@ class ViewerRead:
         self.author = None
         self.thumbnail_url = None
         self._epoch = None
+        self._validation = None
 
     def _check(self):
         from .premium_read import VaultError
@@ -296,6 +297,7 @@ class ViewerRead:
         from .request_policy import request_scope
         with self._lock, read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS):
             self._check()
+            self._validation = None
             try:
                 if not self.own_once and self._epoch is None:
                     if not borrow_enabled(self.vault):
@@ -318,6 +320,7 @@ class ViewerRead:
                     import logging
                     logging.getLogger(__name__).warning(json.dumps({
                         'event': 'borrowed_viewer_read_failed', 'reason': error.code,
+                        'check': self._validation or 'route',
                     }, separators=(',', ':')))
                 raise borrow_failure(self.vault, error, self.own_reader, '',
                                      extra_codes=diagnostic_codes) from None
@@ -336,6 +339,7 @@ class ViewerRead:
             app = False
         elif not app:
             try:
+                self._validation = 'public-detail-envelope'
                 raw = self.vault.public_illust(self.work_id)
                 if (raw is None or raw == {} or (type(raw) is dict
                         and (raw.get('isMasked') is True or raw.get('xRestrict') in (1, 2)
@@ -348,13 +352,18 @@ class ViewerRead:
                     raise
                 app = True
         if app:
+            self._validation = 'app-detail-envelope'
             raw = self.vault.illust_detail(self.work_id)
-        if type(raw) is not dict or positive_id(raw.get('id')) != self.work_id:
+        self._validation = 'work-id'
+        if (type(raw) is not dict
+                or positive_id(raw.get('id') if app else raw.get('id', raw.get('illustId'))) != self.work_id
+                or not app and 'illustId' in raw and positive_id(raw['illustId']) != self.work_id):
             raise VaultError('invalid-response')
         if app and borrowed_work_unavailable(raw):
             raise VaultError('borrow-unsupported')
         author = raw.get('user') if app else {'id': raw.get('userId'), 'name': raw.get('userName')}
         aid = positive_id(author.get('id')) if type(author) is dict else None
+        self._validation = 'author-id'
         if self.author_id is not None and aid is not None and aid != self.author_id:
             raise VaultError('invalid-response')
         self.author_id = aid or self.author_id
@@ -388,12 +397,16 @@ class ViewerRead:
         if self._pages is not None:
             return
         if self.own_once:
+            if self.known_animation or self.kind == 2:
+                self.kind = 2
+                return
             self._pages = self.own_reader.get_artwork_pages(self.work_id)
             return
         count = None
         if self.known_multiple and self.restriction == 0 and not self.known_animation and self._raw is None:
             # The page response already contains the first image and every
             # subsequent URL. Leave description/counters to the details pane.
+            self._validation = 'public-pages-envelope'
             rows = self.vault.public_illust(self.work_id, pages=True)
             url_key, view_key = 'urls', 'regular'
         else:
@@ -417,24 +430,36 @@ class ViewerRead:
             else:
                 count = _optional_number(raw.get('pageCount'))
                 url_key, view_key = 'urls', 'regular'
-                rows = (self.vault.public_illust(self.work_id, pages=True) if count != 1
-                        else [raw])
+                # A detail can have only thumbnail variants. The original
+                # viewer reads /pages for the regular image even for one page.
+                self._validation = 'public-pages-envelope'
+                if count == 1 and _first_valid_image(raw.get('urls'), 'regular', 'original'):
+                    rows = [raw]
+                else:
+                    rows = self.vault.public_illust(self.work_id, pages=True)
+        self._validation = 'page-count'
         if (type(rows) is not list or not 1 <= len(rows) <= MAX_ARTWORK_PAGES
                 or count is not None and len(rows) != count):
             raise VaultError('invalid-response')
         pages, originals = [], []
         for row in rows:
+            self._validation = 'page-shape'
             urls = row.get(url_key) if type(row) is dict else None
             if type(urls) is not dict:
                 raise VaultError('invalid-response')
             self._remember_thumbnail(urls)
             original = _first_valid_image(urls, 'original')
             view = _first_valid_image(urls, view_key) or original
+            self._validation = 'page-url'
             if view is None:
                 raise VaultError('invalid-response')
             pages.append(view)
             originals.append(original)
-        if len(set(pages)) != len(pages) or self.first_page is not None and pages[0] != self.first_page:
+        self._validation = 'duplicate-page'
+        if len(set(pages)) != len(pages):
+            raise VaultError('invalid-response')
+        self._validation = 'first-page'
+        if self.first_page is not None and pages[0] != self.first_page:
             raise VaultError('invalid-response')
         self._pages = tuple(pages)
         self._originals = tuple(originals)
@@ -492,6 +517,7 @@ class ViewerRead:
         def read():
             if self.own_once:
                 return self.own_reader.get_ugoira_manifest(work_id)
+            self._validation = 'animation-manifest'
             raw = self.vault.ugoira_metadata(work_id)
             urls = raw.get('zip_urls') if type(raw) is dict else None
             for variant in ('original', 'medium'):

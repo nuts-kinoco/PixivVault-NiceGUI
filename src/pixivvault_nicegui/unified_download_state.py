@@ -358,7 +358,8 @@ def end_message(outcome, error_code=""):
     if outcome == "failed" and error_code == "author_account_mismatch":
         return "確認したアカウントが異なるため、作者の取得を中止しました。ログイン中のアカウントを確認してください。"
     if outcome == "failed" and error_code:
-        return f"失敗しました: {error_code}"
+        from .job_failure import job_failure_text
+        return job_failure_text(error_code) or '保存に失敗しました。実行結果と保存先を確認し、もう一度実行してください。'
     return END_MESSAGES.get(outcome, "")
 
 

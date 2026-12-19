@@ -113,7 +113,9 @@ class ArtworkViewer:
                             "pv-viewer-zoom-help")
                         ui.tooltip("ホイール・＋／−で拡大縮小、0でリセット。拡大中はドラッグで移動")
                     self.zoom_tools.props(f"aria-describedby={self.zoom_help.html_id}")
-                    self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
+                    with PageColumn().classes('pv-viewer-feedback items-center gap-2'):
+                        self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
+                        self.page_recovery = self._recovery_controls('page')
                     self.retry_button = PageButton(
                         "画像を再読込", on_click=on_retry, color=None
                     ).props("flat").classes("pv-viewer-retry pv-hit28")
@@ -136,6 +138,7 @@ class ArtworkViewer:
                         self.tags = PageTags().classes("gap-1 flex-wrap").props('data-testid=viewer-detail-tags')
                         self.numbers = PageLabel().props('data-testid=viewer-detail-numbers')
                         self.detail_status = PageLabel().props('role=status data-testid=viewer-detail-status')
+                        self.detail_recovery = self._recovery_controls('detail')
                 with ui.column().classes("pv-viewer-bottom w-full"):
                     with ui.row().classes("pv-viewer-info w-full items-center"):
                         self.title = PageLabel().classes("pv-view-title")
@@ -164,6 +167,16 @@ class ArtworkViewer:
         self.set_details_open(False)
         self.set_status("")
 
+    @staticmethod
+    def _recovery_controls(area):
+        with PageRow().classes('items-center justify-center') as row:
+            retry = PageButton('再試行').props(f'outline data-testid=viewer-{area}-retry')
+            own = PageButton('自分のアカウントで開く').props(f'outline data-testid=viewer-{area}-own')
+            link = PageLink('Pixiv の作品ページ', new_tab=True).props(
+                f'rel="noopener noreferrer" data-testid=viewer-{area}-pixiv')
+        row.set_visibility(False)
+        return row, retry, own, link
+
     def bind_transport(self) -> None:
         """Start ordered updates once the controller has wired the initial elements."""
         self.page.bind(
@@ -173,7 +186,7 @@ class ArtworkViewer:
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
             self.description_skeleton, self.description, self.tags_skeleton, self.tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,
-            self.pixiv_link, *self.context_items.values(),
+            self.pixiv_link, *self.page_recovery, *self.detail_recovery, *self.context_items.values(),
         )
 
     def _build_context_menu(self, with_hide: bool) -> None:

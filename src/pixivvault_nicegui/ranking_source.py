@@ -233,7 +233,7 @@ class RankingSource:
         borrowable = bool(query.tag or query.content=='illust')
         if previous is not None and (previous.query!=query or previous.exhausted or page!=previous.page+1):
             raise RankingReadFailed('stale-page')
-        if own_once and (not scoped or page!=1 or previous is not None or borrow_only):
+        if own_once and (not borrowable or self.reader is None or page!=1 or previous is not None or borrow_only):
             raise RankingReadFailed('stale-page')
         route = 'own'
         try:
@@ -277,8 +277,11 @@ class RankingSource:
             def check_own_route():
                 if route == 'own' and borrow_enabled(self.vault):
                     raise VaultError('stale-page')
-            with own_read_scope(self.vault,explicit=route=='own-once'), request_scope(before_send=check_own_route):
-                return self._own_page(query,page,deadline,route,scoped)
+            if read_checkpoint is not None:
+                read_checkpoint()
+            with (own_read_scope(self.vault,explicit=route=='own-once'),
+                  request_scope(checkpoint=read_checkpoint, before_send=check_own_route)):
+                return self._own_page(query,page,deadline,route,scoped or route=='own-once')
         except (BorrowedReadUnavailable, RankingUnavailable, ManagedNetworkStopped):
             raise
         except Exception as error:

@@ -298,7 +298,9 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-detail-skeleton-tags { gap:8px; flex:0 0 auto; }
 .pv-detail-skeleton-chip { width:64px; height:24px; flex:0 0 64px; border:1px solid var(--pv-border); border-radius:8px; }
 .pv-viewer-stage .pv-description { overflow-wrap:anywhere; }
-.pv-viewer-stage .pv-viewer-status, .pv-viewer-stage .pv-viewer-retry { position:absolute; z-index:3; left:50%; top:50%; transform:translate(-50%,-50%); }
+.pv-viewer-feedback { width:max-content; max-width:85%; text-align:center; pointer-events:none; }
+.pv-viewer-feedback .row { pointer-events:auto; background:var(--pv-overlay); padding:8px; }
+.pv-viewer-stage .pv-viewer-feedback, .pv-viewer-stage .pv-viewer-retry { position:absolute; z-index:3; left:50%; top:50%; transform:translate(-50%,-50%); }
 .pv-view-art { width:100%; max-width:100%; max-height:min(55dvh, 560px); min-height:0; object-fit:contain; }
 .pv-view-art img { object-fit:contain !important; max-height:min(55dvh, 560px); }
 .pv-viewer .q-btn, .pv-toolbar .q-btn { max-width:100%; }
