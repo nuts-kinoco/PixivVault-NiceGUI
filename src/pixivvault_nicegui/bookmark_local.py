@@ -150,6 +150,7 @@ def project(storage, *, account, aid, wid, count, layout, check):
                 os.link(master, target)  # exclusive: even a competing creator wins
                 done.append((master, target, expected))
                 linked_pair(master, target)
+            check()  # keep the final ownership check inside rollback
         except BaseException:
             for master, target, expected in reversed(done):
                 # Roll back only the links created by this call. Never remove a
