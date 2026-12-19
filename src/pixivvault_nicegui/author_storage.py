@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256, file_digest
 import errno
@@ -28,6 +29,7 @@ LEDGER = 'author-storage'
 _STAGE_RECORD = re.compile(r'[a-f0-9]{32}\.stage\Z')
 # New stages can be attributed by file ID; previous unlabeled .part files
 # are never swept. Leave a short recovery window in case an OS handle remains.
+_ZIP_REPLACE_BUDGET = 0.75
 _STAGE_STALE_NS = 60 * 60 * 1_000_000_000
 _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
 
@@ -46,9 +48,28 @@ def _member(name):
     return name
 
 
-def _digest(path):
+@contextmanager
+def _open_archive_bytes(path):
+    from .managed_generations import _open_shared
     _safe_path(path, file=True)
-    with path.open('rb') as source:
+    with _open_shared(path) as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink not in (0, 1)
+                or getattr(info, 'st_file_attributes', 0) & 0x400):
+            raise ValueError('unexpected author archive')
+        yield stream
+
+
+@contextmanager
+def _open_archive(path):
+    # Product readers keep a consistent descriptor and share delete. A
+    # successful atomic replace can publish a new pathname concurrently.
+    with _open_archive_bytes(path) as stream, ZipFile(stream) as archive:
+        yield archive
+
+
+def _digest(path):
+    with _open_archive_bytes(path) as source:
         return file_digest(source, 'sha256').hexdigest()
 
 
@@ -66,6 +87,28 @@ def _new(source, target):
         source.unlink()
 
 
+def _replace_zip(source, target, check):
+    from .managed_generations import _posix_replace
+    deadline = time.monotonic() + _ZIP_REPLACE_BUDGET
+    delay = 0.015
+    while True:
+        check()
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if os.name != 'nt' or getattr(error, 'winerror', None) not in (5, 32, 33):
+                raise
+            check()
+            if _posix_replace(source, target):
+                return
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                raise JobFailure(reason_code='author_zip_busy') from None
+            time.sleep(min(remain, delay))
+            delay = min(delay * 2, 0.08)
+
+
 def _json(path, value):
     temp = path.with_name(uuid4().hex + '.tmp')
     _write(temp, json.dumps(value, ensure_ascii=False).encode())
@@ -80,7 +123,7 @@ def _load(path):
 def _inventory(path):
     """Read through EOF (including CRC), retain order, duplicates and directories."""
     rows = []
-    with ZipFile(path) as archive:
+    with _open_archive(path) as archive:
         for entry in archive.infolist():
             with archive.open(entry) as stream:
                 digest = file_digest(stream, 'sha256').hexdigest()
@@ -143,7 +186,7 @@ def read_member(parent, container, member, size, digest, *, master=None):
     elif container.lower().endswith('.zip'):
         _safe_path(path, file=True)
         try:
-            with ZipFile(path) as archive:
+            with _open_archive(path) as archive:
                 if archive.getinfo(member).file_size != size:
                     raise ValueError('member size changed')
                 with archive.open(member) as stream:
@@ -166,6 +209,7 @@ class AuthorStorage:
         self.ledger = self.base / LEDGER
         self._cache = {}
         self._blocked_authors = set()
+        self._held_watch = {}
         self.warnings = {}
         self.listings = {}
         self._verified_names = {}
@@ -179,17 +223,68 @@ class AuthorStorage:
             for pending in self.ledger.glob('*.pending'):
                 if not _ID.fullmatch(pending.stem):
                     continue  # unrelated private files are never replayed
-                try:
-                    self._recover(pending)
-                except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError):
-                    # Preserve the pending record and ZIP verbatim. Readers
-                    # for unrelated authors must still be available.
-                    self._hold_author(pending.stem)
+                self._settle_pending(pending)
             self._reap_stages()
 
-    def _hold_author(self, aid):
+    def _pending_paths(self, pending, data):
+        aid = pending.stem
+        if not _ID.fullmatch(aid):
+            raise ValueError('invalid pending author')
+        target = self.parent / _component(data['name'])
+        old = self.parent / _component(data['old']) if data['before'] is not None else None
+        for path in (target, old):
+            if path is not None and not path.name.lower().endswith(f'({aid}).zip'):
+                raise ValueError('invalid pending destination')
+        return target, old
+
+    @staticmethod
+    def _watch_stamp(paths):
+        def stamp(path):
+            try:
+                _safe_path(path, file=True)
+                return _identity(path)
+            except (OSError, ValueError, RuntimeError) as error:
+                return type(error).__name__, getattr(error, 'winerror', None)
+        return tuple(stamp(path) for path in paths)
+
+    def _hold_author(self, pending):
+        aid = pending.stem
+        try:
+            paths = (pending, *(p for p in self._pending_paths(pending, _load(pending)) if p is not None))
+        except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError, AttributeError):
+            paths = (pending,)
+        self._held_watch[aid] = paths, self._watch_stamp(paths)
         self._blocked_authors.add(aid)
-        self.warnings[aid] = f'作者 {aid} のZIPは保存が未確定のため、この作者だけ保留しました。元のZIPを確認してください。'
+        self.warnings[aid] = (f'作者 {aid} のZIPは保存が未確定のため新規保存を保留しました。'
+                              '元のZIPを確認し、復旧後にライブラリを更新してください。')
+
+    def _settle_pending(self, pending):
+        aid = pending.stem
+        try:
+            self._recover(pending)
+        except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError, AttributeError):
+            self._hold_author(pending)
+            return False
+        if self.author_held(aid):
+            self._blocked_authors.discard(aid)
+            self._held_watch.pop(aid, None)
+            self._cache.pop(aid, None)
+            self.warnings.pop(aid, None)
+        return True
+
+    def _retry_changed_pending(self):
+        from .managed_downloads import ManagedDownloadError
+        for aid, (paths, previous) in tuple(self._held_watch.items()):
+            if self._watch_stamp(paths) == previous:
+                continue
+            try:
+                with writer_fence(self.writer.root, blocking=False):
+                    if self._held_watch.get(aid) != (paths, previous):
+                        continue
+                    self._check()
+                    self._settle_pending(paths[0])
+            except ManagedDownloadError:
+                continue  # a concurrent writer will not block the library refresh
 
     def author_held(self, aid):
         return aid in self._blocked_authors
@@ -274,6 +369,7 @@ class AuthorStorage:
     def discover(self, excluded):
         from .author_zip_catalog import discover
         self._check()
+        self._retry_changed_pending()
         # Individual page receipts never establish a complete work.
         partial = {wid for _, wid, gif in self._viewer_pages() if not gif}
         entries = discover(self, set(excluded) | partial)
@@ -301,10 +397,10 @@ class AuthorStorage:
                             return True
         return False
 
-    def _index(self, aid):
+    def _index(self, aid, *, known_reads=False):
         if not _ID.fullmatch(aid):
             raise ValueError('invalid author')
-        if self.author_held(aid):
+        if self.author_held(aid) and not known_reads:
             return {}
         path = self.ledger / (aid + '.json')
         try:
@@ -335,13 +431,19 @@ class AuthorStorage:
         return cached[1]
 
     def binding(self, aid, proof):
-        if self.author_held(aid):
-            return None  # only independently verified original receipts may be used
-        entries = self._index(aid)
+        held = self.author_held(aid)
+        try:
+            # A previous committed binding is independent of pending. Each
+            # member still has to match the caller's known size and digest.
+            entries = self._index(aid, known_reads=held)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+            if held:
+                return None
+            raise
         item = entries.get(proof)
         if item and proof + '.master' in entries:
             return (*item, entries[proof + '.master'])
-        return item or self.external_bindings.get((aid, proof))
+        return item if held else item or self.external_bindings.get((aid, proof))
 
     def location(self, binding, index):
         return _target(self.parent, binding[0], binding[1][index])
@@ -363,17 +465,10 @@ class AuthorStorage:
         """Only commit the index for the exact published bytes. Never replay a write."""
         data = _load(pending)
         aid = pending.stem
-        if not _ID.fullmatch(aid):
-            raise ValueError('invalid pending author')
-        path = self.parent / _component(data['name'])
-        if not path.name.lower().endswith(f'({aid}).zip'):
-            raise ValueError('invalid pending destination')
+        path, old = self._pending_paths(pending, data)
         if path.exists() and _digest(path) == data['after']:
             _json(self.ledger / (aid + '.json'), data['index'])
-        elif data['before'] is not None:
-            old = self.parent / _component(data['old'])
-            if not old.name.lower().endswith(f'({aid}).zip'):
-                raise ValueError('invalid prior destination')
+        elif old is not None:
             if not old.exists() and path.exists() and _digest(path) == data['before']:
                 _new(path, old)
             if _digest(old) != data['before']:
@@ -508,13 +603,8 @@ class AuthorStorage:
             pending = self.ledger / (aid + '.pending') if _ID.fullmatch(aid) else None
             if pending is None:
                 raise ValueError('invalid author')
-            if self.author_held(aid):
-                raise JobFailure(reason_code='author_zip_unsettled')
-            if pending.exists():
-                try:
-                    self._recover(pending)
-                except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError):
-                    self._hold_author(aid)
+            if pending.exists() or pending.is_symlink() or self.author_held(aid):
+                if not self._settle_pending(pending):
                     raise JobFailure(reason_code='author_zip_unsettled') from None
             title = _INVALID_FILENAME.sub('_', author)
             stem = _component(f'{title}({aid})')
@@ -578,7 +668,8 @@ class AuthorStorage:
         if additions and shutil.disk_usage(self.ledger).free < required:
             raise OSError(errno.ENOSPC, 'author archive')
         stage = self.ledger / (uuid4().hex + '.part')
-        fragment_id = record_id = None
+        fragment_id = record_id = pending_id = None
+        published = False
         try:
             after = before
             if additions:
@@ -606,37 +697,70 @@ class AuthorStorage:
                 after = _digest(stage)
             if after is None:
                 raise ValueError('empty publication')
-            self._check()
-            if old != target and target.exists():
-                raise TargetExistsConflict()
+            def prepublish():
+                check()
+                self._check()
+                if old and (_identity(old) != old_id or _digest(old) != before):
+                    raise TargetExistsConflict()
+                if old != target and (target.exists() or target.is_symlink()):
+                    raise TargetExistsConflict()
+                if additions and (_identity(stage) != stage_id or _digest(stage) != after):
+                    raise BadZipFile('candidate changed')
+
+            # No durable intent until stop/root/destination checks pass.
+            prepublish()
             _json(pending, dict(name=target.name, old=old.name if old else None,
                                 before=before, after=after, index=index))
-            check()
-            self._check()
-            if old and (_digest(old) != before or _identity(old) != old_id):
-                raise TargetExistsConflict()
-            if additions and (_identity(stage) != stage_id or _digest(stage) != after):
-                raise BadZipFile('candidate changed')
+            pending_id = _identity(pending)
             if old is None:
+                prepublish()
                 _new(stage, target)
             else:
                 if old != target:
+                    prepublish()
                     _new(old, target)
                 if additions:
-                    try:
+                    def still_ready():
+                        check()
+                        self._check()
                         if _identity(target) != old_id:
                             raise TargetExistsConflict()
-                        os.replace(stage, target)
+                        if _identity(stage) != stage_id:
+                            raise BadZipFile('candidate changed')
+                    try:
+                        _replace_zip(stage, target, still_ready)
                     except BaseException:
                         if old != target and _digest(target) == before:
                             _new(target, old)
                         raise
+                elif old == target:
+                    prepublish()
+            published = True
             if _digest(target) != after:
                 raise BadZipFile('published archive changed')
             _json(self.ledger / (pending.stem + '.json'), index)
             pending.unlink()
+        except BaseException:
+            if pending_id is not None and not published:
+                self._discard_unpublished(pending, pending_id, old, old_id, before, target)
+            raise
         finally:
             self._clear_stage(stage, fragment_id, record_id)
+
+    def _discard_unpublished(self, pending, pending_id, old, old_id, before, target):
+        try:
+            self._check()
+            _safe_path(pending, file=True)
+            if _identity(pending) != pending_id:
+                return
+            if old is not None and (_identity(old) != old_id or _digest(old) != before):
+                return
+            if old != target and (target.exists() or target.is_symlink()):
+                return
+            pending.unlink()
+            _fsync_dir(self.ledger)
+        except (OSError, ValueError, RuntimeError):
+            pass  # no deletion when current proof cannot exclude publication
 
     def media(self, kind, entry):
         from .bookmark_projection import novel_snapshot, ugoira_snapshot

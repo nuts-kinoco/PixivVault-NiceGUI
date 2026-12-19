@@ -4,10 +4,10 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
-from zipfile import ZipFile, BadZipFile
+from zipfile import BadZipFile
 import zlib
 
-from .author_storage import _identity, _member
+from .author_storage import _identity, _member, _open_archive
 from .managed_downloads import MAX_PAGE_BYTES, MAX_TOTAL, MAX_PAGES, _image, _safe_path
 
 _ARCHIVE = re.compile(r'(.+)\(([1-9][0-9]{0,19})\)\.zip', re.I)
@@ -74,7 +74,7 @@ def discover(storage, excluded):
             if cache is None or cache[:2] != (path, identity):
                 stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
                 rows = {}
-                with ZipFile(path) as archive:
+                with _open_archive(path) as archive:
                     if not archive.infolist():
                         raise BadZipFile()
                     for wid, pages in _pages(archive, excluded).items():
