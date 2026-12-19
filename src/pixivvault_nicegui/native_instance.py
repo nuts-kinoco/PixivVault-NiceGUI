@@ -36,6 +36,10 @@ class NativeInstanceOwnerClosed(NativeInstanceError):
     """The previously locked owner has ended; retry only exclusive admission."""
 
 
+class NativeInstanceAlreadyRunning(NativeInstanceError):
+    """An existing owner could not be restored safely."""
+
+
 class NativeAppRuntimeError(RuntimeError):
     """A packaged native GUI failed after entering its run/exit lifecycle.
 
@@ -454,6 +458,8 @@ def claim_or_restore(root, *, timeout=30):
                 if time.monotonic()>=deadline:
                     break
                 time.sleep(min(.1,max(0,deadline-time.monotonic())))
+            except NativeInstanceError:
+                raise NativeInstanceAlreadyRunning('すでに起動しています。既存のウィンドウを確認してください。') from None
         raise NativeInstanceError('前の起動が終了中です。起動状態を確認して再試行してください。')
     except Exception:
         instance.close()

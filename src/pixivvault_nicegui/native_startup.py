@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import ExitStack, contextmanager
 import os
 import sys
@@ -20,9 +21,12 @@ def native_entry_arguments(arguments):
     arguments = list(arguments)
     if arguments:
         return arguments
+    settings = _launch_file_settings() if getattr(sys, 'frozen', False) else {}
     configured = os.environ.get('PIXIVVAULT_PROFILE_ROOT')
     if configured:
         root = Path(configured)
+    elif settings:
+        root = Path(settings['profile_root'])
     else:
         local = os.environ.get('LOCALAPPDATA')
         if not local:
@@ -33,7 +37,38 @@ def native_entry_arguments(arguments):
     if not root.is_absolute():
         raise NativeProfileLocationError('起動設定の保存先には絶対パスが必要です。')
     # Resolving or creating the directory belongs to the validated startup path.
-    return ['--native', '--profile-root', str(root)]
+    result = ['--native', '--profile-root', str(root)]
+    if 'local_constants' in settings and 'PIXIVVAULT_LOCAL_CONSTANTS' not in os.environ:
+        os.environ['PIXIVVAULT_LOCAL_CONSTANTS'] = settings['local_constants']
+    if 'port' in settings:
+        result.extend(['--port', str(settings['port'])])
+    return result
+
+
+def _launch_file_settings():
+    path = _application_folder() / 'PixivVault.launch.json'
+    try:
+        with path.open(encoding='utf-8-sig') as stream:
+            settings = json.load(stream)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        raise NativeProfileLocationError('PixivVault.launch.json を読み取れません。JSON の形式を確認してください。') from None
+    if (type(settings) is not dict or 'profile_root' not in settings
+            or set(settings) - {'profile_root', 'local_constants', 'port'}):
+        raise NativeProfileLocationError('PixivVault.launch.json の設定項目が正しくありません。')
+    for key, directory in (('profile_root', True), ('local_constants', False)):
+        if key not in settings:
+            continue
+        value = settings[key]
+        if type(value) is not str or not value or not Path(value).is_absolute():
+            raise NativeProfileLocationError(f'PixivVault.launch.json の {key} には絶対パスが必要です。')
+        target = Path(value)
+        if not (target.is_dir() if directory else target.is_file()):
+            raise NativeProfileLocationError(f'PixivVault.launch.json の {key} の指定先が見つかりません。')
+    if 'port' in settings and (type(settings['port']) is not int or not 1 <= settings['port'] <= 65535):
+        raise NativeProfileLocationError('PixivVault.launch.json の port は 1〜65535 の整数で指定してください。')
+    return settings
 
 
 def show_profile_location_error(error):

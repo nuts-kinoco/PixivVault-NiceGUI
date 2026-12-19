@@ -1085,8 +1085,14 @@ def _run(config, argv, progress, owner_cleanup):
                 raise ValueError('起動設定が変更されました。もう一度起動してください。')
             validate_profile_boundaries(config.profile_root, snapshot, values)
             if config.native and sys.platform == 'win32':
-                from .native_instance import claim_or_restore
-                native_instance = claim_or_restore(store.root)
+                from .native_instance import NativeInstanceAlreadyRunning, claim_or_restore
+                try:
+                    native_instance = claim_or_restore(store.root)
+                except NativeInstanceAlreadyRunning as error:
+                    from .native_startup import show_profile_location_error
+                    show_profile_location_error(error)
+                    store.close()
+                    return 2
                 if native_instance is None:
                     # The exact existing owner's window was restored. Do not
                     # provision storage, start jobs, register pages, or bind a
