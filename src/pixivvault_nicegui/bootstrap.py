@@ -1426,6 +1426,7 @@ def _run(config, argv, progress, owner_cleanup):
             title="PixivVault" if config.profile_root is not None else "PixivVault-NiceGUI / 移植デモ",
             # NiceGUIではwindow_sizeの指定だけでもnativeが有効になる。
             window_size=window_size,
+            favicon=Path(__file__).parent / "assets" / "icon.ico",
             binding_refresh_interval=None,
         )
     except (ValueError, OSError):
