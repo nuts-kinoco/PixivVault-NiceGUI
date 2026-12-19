@@ -88,19 +88,13 @@ def test_external_nonsharing_reader_release_retries_and_preserves_zip(tmp_path,m
     pending=logical_path(s.ledger)/'456.pending'
     clash=Event()
     release=Event()
-    actual=os.replace
     failures=[]
-    def watched(src,dst):
-        if logical_path(dst)!=target:
-            return actual(src,dst)
-        try:
-            return actual(src,dst)
-        except PermissionError as error:
-            failures.append(error.winerror)
-            clash.set()
-            assert release.wait(5)
-            raise
-    monkeypatch.setattr(os,'replace',watched)
+    def watched(error, remain):
+        # The real conflicting Windows handle must deny in-place ownership.
+        failures.append(error)
+        clash.set()
+        assert release.wait(5)
+    monkeypatch.setattr(a,'_wait_zip_share_conflict',watched)
     reader=target.open('rb')  # a normal Windows handle: no share-delete
     try:
         with ThreadPoolExecutor(1) as pool:

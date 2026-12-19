@@ -249,14 +249,14 @@ def test_legacy_rename_unavailable_uses_original_path_without_loss(tmp_path, mon
     _archive(legacy, {'old.bin': b'old'})
     writer = open_writer(tmp_path)
     try:
-        native_new = implementation._new
+        native_new = implementation._rename_open_zip
 
-        def denied(source, target):
+        def denied(stream, source, target):
             if source.name == legacy.name and target.name == 'tester(old)(456).zip':
                 raise PermissionError('test: rename unavailable')
-            return native_new(source, target)
+            return native_new(stream, source, target)
 
-        monkeypatch.setattr(implementation, '_new', denied)
+        monkeypatch.setattr(implementation, '_rename_open_zip', denied)
         evidence = _publish(writer, _source(tmp_path, 'work(124).png', b'second'))
         assert list(tmp_path.glob('*.zip')) == [legacy]
         assert writer.author_storage.binding(AUTHOR_ID, evidence)[0] == legacy.name

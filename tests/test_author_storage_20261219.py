@@ -96,13 +96,11 @@ def test_hold_original(tmp_path, monkeypatch, problem, reason):
     if problem == 'full':
         monkeypatch.setattr(storage.shutil, 'disk_usage', lambda path: SimpleNamespace(free=0))
     if problem == 'replace':
-        original = storage.os.replace
+        # Rev6 writes the existing interval rather than replacing the file.
+        def fail(stream, redo, data, check):
+            raise PermissionError()
 
-        def fail(source, dest):
-            if Path(dest).name == archive.name:
-                raise PermissionError()
-            return original(source, dest)
-        monkeypatch.setattr(storage.os, 'replace', fail)
+        monkeypatch.setattr(storage, '_apply_zip_tail', fail)
     before = archive.read_bytes()
     if problem in ('broken', 'crc'):
         from pixivvault_nicegui.author_download import Difference

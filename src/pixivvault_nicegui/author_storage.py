@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
 from hashlib import sha256, file_digest
 import errno
@@ -16,6 +16,7 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
+import zipfile
 import zlib
 
 from .fs_paths import logical_path, native_io_path
@@ -76,7 +77,7 @@ def _open_archive_bytes(path):
 def _open_archive(path):
     # Product readers keep a consistent descriptor and share delete. A
     # successful atomic replace can publish a new pathname concurrently.
-    with _open_archive_bytes(path) as stream, ZipFile(stream) as archive:
+    with _open_archive_bytes(path) as stream, _open_checked_directory(stream) as archive:
         yield archive
 
 
@@ -99,26 +100,402 @@ def _new(source, target):
         source.unlink()
 
 
-def _replace_zip(source, target, check):
-    from .managed_generations import _posix_replace
-    deadline = time.monotonic() + _ZIP_REPLACE_BUDGET
-    delay = 0.015
-    while True:
-        check()
-        try:
-            os.replace(source, target)
-            return
-        except PermissionError as error:
-            if os.name != 'nt' or getattr(error, 'winerror', None) not in (5, 32, 33):
-                raise
-            check()
-            if _posix_replace(source, target):
-                return
+# Keep the old central directory and prospective trailer, never the old
+# member payloads.  These bounded reads also cover max-length ZIP comments.
+_TAIL_LIMIT = 128 << 20
+_ZIP_CHUNK = 1 << 20
+_ZIP_PREAMBLE = 128 << 10
+_TAIL_STAGE = re.compile(r'[a-f0-9]{32}\.part\Z')
+
+
+def _identity_info(info):
+    return [info.st_dev, info.st_ino, info.st_birthtime_ns if os.name == 'nt' else 0]
+
+
+def _zip_file_info(stream):
+    info = os.fstat(stream.fileno())
+    if (not info.st_ino or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, 'st_file_attributes', 0) & 0x400):
+        raise ValueError('unsafe archive handle')
+    return info
+
+
+def _zip_path_info(stream, name):
+    _safe_path(name, file=True)
+    info = _zip_file_info(stream)
+    current = name.stat()
+    if _identity_info(info) != _identity_info(current):
+        raise TargetExistsConflict()
+    return info
+
+
+def _wait_zip_share_conflict(error, remaining):
+    time.sleep(min(remaining, 0.03))
+
+
+@contextmanager
+def _locked_zip(path):
+    # GET read/write/delete access to this particular file ID.  Deny a second
+    # writer or renamer while the transaction owns the handle; a reader that
+    # already shares write/delete keeps access to unchanged local members.
+    _safe_path(path, file=True)
+    if os.name == 'nt':
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        create.restype = wintypes.HANDLE
+        deadline = time.monotonic() + _ZIP_REPLACE_BUDGET
+        while True:
+            handle = create(str(path), 0xc0010000, 1, None, 3, 0x00200000, None)
+            if handle not in (None, wintypes.HANDLE(-1).value):
+                break
+            error = ctypes.get_last_error()
+            if error not in (32, 33):
+                raise ctypes.WinError(error)
             remain = deadline - time.monotonic()
             if remain <= 0:
-                raise JobFailure(reason_code='author_zip_busy') from None
-            time.sleep(min(remain, delay))
-            delay = min(delay * 2, 0.08)
+                raise JobFailure(reason_code='author_zip_busy')
+            _wait_zip_share_conflict(error, remain)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_RDWR)
+        except BaseException:
+            kernel.CloseHandle(handle)
+            raise
+    else:
+        import fcntl
+        fd = os.open(path, os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise
+    with os.fdopen(fd, 'r+b', buffering=0) as stream:
+        _zip_path_info(stream, path)
+        yield stream
+
+
+def _rename_open_zip(stream, source, target):
+    _zip_path_info(stream, source)
+    _safe_path(target.parent)
+    if os.name == 'nt':
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        raw = str(target).encode('utf-16-le')
+        length_at = ctypes.sizeof(ctypes.c_void_p) * 2
+        buffer = ctypes.create_string_buffer(length_at + 4 + len(raw) + 2)
+        # FileRenameInfoEx with POSIX_SEMANTICS, but WITHOUT REPLACE_IF_EXISTS.
+        ctypes.c_uint32.from_buffer(buffer, 0).value = 2
+        ctypes.c_uint32.from_buffer(buffer, length_at).value = len(raw)
+        ctypes.memmove(ctypes.addressof(buffer) + length_at + 4, raw, len(raw))
+        set_info = kernel.SetFileInformationByHandle
+        set_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+        set_info.restype = wintypes.BOOL
+        if not set_info(msvcrt.get_osfhandle(stream.fileno()), 22, buffer, len(buffer)):
+            error = ctypes.get_last_error()
+            if error in (1, 50, 87):
+                # Older Win32 without FileRenameInfoEx; same no-replace rule.
+                ctypes.c_uint32.from_buffer(buffer, 0).value = 0
+                if not set_info(msvcrt.get_osfhandle(stream.fileno()), 3, buffer, len(buffer)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                raise ctypes.WinError(error)
+    else:
+        _new(source, target)
+    _zip_path_info(stream, target)
+    _fsync_dir(target.parent)
+
+
+
+def _zip_windows_move(source, target, *, replace):
+    import ctypes
+    from ctypes import wintypes
+    move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+    move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+    move.restype = wintypes.BOOL
+    if not move(str(source), str(target), 8 | int(replace)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _zip_intent(path, value):
+    # Separate checkpoint so no target bytes may change before this returns.
+    _json(path, value)
+
+
+def _retire_zip_intent(path):
+    if os.name == 'nt':
+        # Do not delete the proof fragments until a durable rename tells the
+        # next startup this intent has already been resolved.
+        done = path.with_name(uuid4().hex + '.done')
+        _zip_windows_move(path, done, replace=False)
+        done.unlink()
+    else:
+        path.unlink()
+        _fsync_dir(path.parent)
+
+
+def _zip_change_time(stream, info):
+    if os.name != 'nt':
+        return info.st_ctime_ns
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    class BasicInfo(ctypes.Structure):
+        _fields_ = [(k, ctypes.c_int64) for k in ('created', 'access', 'written', 'changed')] + [
+            ('attributes', wintypes.DWORD)
+        ]
+    query = ctypes.WinDLL('kernel32', use_last_error=True).GetFileInformationByHandleEx
+    query.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    query.restype = wintypes.BOOL
+    value = BasicInfo()
+    if not query(msvcrt.get_osfhandle(stream.fileno()), 0, ctypes.byref(value), ctypes.sizeof(value)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return value.changed
+
+
+def _zip_exact(source, size):
+    parts = bytearray()
+    while len(parts) < size:
+        chunk = source.read(size - len(parts))
+        if not chunk:
+            raise BadZipFile('short archive trailer')
+        parts.extend(chunk)
+    return bytes(parts)
+
+
+def _zip_write(stream, data):
+    view = memoryview(data)
+    while view:
+        amount = stream.write(view)
+        if not amount:
+            raise OSError('short archive write')
+        view = view[amount:]
+
+
+def _zip_slice(stream, offset, size):
+    stream.seek(offset)
+    return _zip_exact(stream, size)
+
+
+def _zip_copy(source, output, size, check=None):
+    digest = sha256()
+    while size:
+        if check is not None:
+            check()
+        data = _zip_exact(source, min(size, _ZIP_CHUNK))
+        if output is not None:
+            _zip_write(output, data)
+        digest.update(data)
+        size -= len(data)
+    return digest.hexdigest()
+
+
+def _zip_prefix(stream, base):
+    n = min(base, _ZIP_PREAMBLE)
+    return sha256(_zip_slice(stream, 0, min(n, 4096))
+                  + _zip_slice(stream, base - n, n)).hexdigest()
+
+
+class _ZipWindow:
+    # A physically short side file with an absolute logical offset so that
+    # Zip64 and local-header offsets are generated exactly as for the ZIP.
+    def __init__(self, stream, floor):
+        self.stream = stream
+        self.floor = floor
+
+    def seek(self, offset, whence=0):
+        return self.stream.seek(offset - self.floor if whence == 0 else offset, whence) + self.floor
+
+    def tell(self):
+        return self.stream.tell() + self.floor
+
+    def read(self, count=-1):
+        return self.stream.read(count)
+
+    def write(self, data):
+        return self.stream.write(data)
+
+    def flush(self):
+        return self.stream.flush()
+
+    def seekable(self):
+        return True
+
+    def truncate(self):
+        return self.stream.truncate() + self.floor
+
+
+def _open_checked_directory(stream, mode='r'):
+    # ZipFile reads the whole directory in its constructor, so learn its
+    # declared allocation from the same footer parser before opening it.
+    record = zipfile._EndRecData(stream)
+    if record is None or not 0 < record[zipfile._ECD_SIZE] <= _TAIL_LIMIT:
+        raise BadZipFile('author archive directory out of bounds')
+    return ZipFile(stream, mode, ZIP_DEFLATED, allowZip64=True)
+
+def _zip_directory(archive):
+    members = archive.infolist()
+    if not members:
+        raise BadZipFile('empty archive')
+    return [(z.filename, z.file_size, z.CRC, z.header_offset, z.compress_size,
+             z.compress_type, z.flag_bits) for z in members]
+
+
+
+class _ZipKnown:
+    def __init__(self, archive):
+        self.archive = archive
+        self.members = defaultdict(list)
+        self.verified = defaultdict(list)
+        for entry in archive.infolist():
+            self.members[entry.filename.casefold()].append(entry)
+
+    def get(self, key, default):
+        if key not in self.members:
+            return self.verified.get(key, default)
+        if key not in self.verified:
+            rows = []
+            for entry in self.members[key]:
+                with self.archive.open(entry) as source:
+                    digest = file_digest(source, 'sha256').hexdigest()
+                rows.append((entry.filename, entry.file_size, digest))
+            self.verified[key] = rows
+        return self.verified[key]
+
+    def __getitem__(self, key):
+        return self.verified[key]
+
+
+def _zip_tail_shape(data):
+    base, end, floor, after = (data[key] for key in ('base', 'end', 'floor', 'after_end'))
+    if (any(type(x) is not int for x in (base, end, floor, after))
+            or not 0 <= floor <= base < end <= after
+            or floor != max(0, base - _ZIP_PREAMBLE)
+            or not 0 < end - base <= _TAIL_LIMIT
+            or any(not isinstance(data.get(k), str) or not re.fullmatch(r'[a-f0-9]{64}', data[k])
+                   for k in ('before', 'after', 'prefix'))):
+        raise ValueError('invalid author trailer intent')
+    for key in ('old_file', 'backup_id', 'redo_id'):
+        ident = data[key]
+        if not isinstance(ident, list) or len(ident) != 3 or any(type(v) is not int for v in ident):
+            raise ValueError('invalid author trailer identity')
+    if data['phase'] not in ('prepared', 'ready') or type(data['index']) is not dict:
+        raise ValueError('invalid author trailer phase')
+    return base, end, floor, after
+
+
+def _recognize_zip_tail(stream, backup, redo, data):
+    """Accept only the unchanged bytes or a prefix of our exact write."""
+    base, end, floor, after = _zip_tail_shape(data)
+    size = _zip_file_info(stream).st_size
+    if not end <= size <= after or _zip_prefix(stream, base) != data['prefix']:
+        raise TargetExistsConflict()
+    old_used = False
+    for offset in range(base, size, _ZIP_CHUNK):
+        amount = min(size - offset, _ZIP_CHUNK)
+        now = _zip_slice(stream, offset, amount)
+        new = _zip_slice(redo, offset - floor, amount)
+        old = _zip_slice(backup, offset - base, min(amount, max(0, end - offset)))
+        if not old_used and now == new:
+            continue
+        if old_used or now == old:
+            old_used = True
+            if now != old:
+                raise TargetExistsConflict()
+            continue
+        split = next(i for i, (n, k) in enumerate(zip(now, new)) if n != k)
+        if now[split:] != old[split:]:
+            raise TargetExistsConflict()
+        old_used = True
+    return size
+
+
+def _apply_zip_tail(stream, redo, data, check):
+    base, _, floor, after = _zip_tail_shape(data)
+    stream.seek(base)
+    redo.seek(base - floor)
+    _zip_copy(redo, stream, after - base, check)
+    stream.truncate(after)
+    os.fsync(stream.fileno())
+
+
+
+class _OriginalZipView:
+    """Read-only original ZIP assembled without restoring bytes to the file."""
+    def __init__(self, stream, backup, start, end):
+        self.stream = stream
+        self.backup = backup
+        self.start = start
+        self.end = end
+        self.cursor = 0
+
+    def seek(self, offset, whence=0):
+        if whence not in (0, 1, 2):
+            raise ValueError('unsupported archive seek')
+        next_pos = (0, self.cursor, self.end)[whence] + offset
+        if next_pos < 0:
+            raise OSError(errno.EINVAL, 'negative archive seek')
+        self.cursor = next_pos
+        return self.cursor
+
+    def tell(self):
+        return self.cursor
+
+    def seekable(self):
+        return True
+
+    def read(self, count=-1):
+        remaining = max(0, self.end - self.cursor)
+        count = remaining if count < 0 else min(count, remaining)
+        split = min(count, max(0, self.start - self.cursor))
+        prefix = _zip_slice(self.stream, self.cursor, split) if split else b''
+        tail = _zip_slice(self.backup, self.cursor + split - self.start, count - split) if count > split else b''
+        self.cursor += count
+        return prefix + tail
+
+
+def _zip_crc_scrub(archive, check=None):
+    for entry in archive.infolist():
+        if check is not None:
+            check()
+        with archive.open(entry) as source:
+            while source.read(8 << 20):
+                if check is not None:
+                    check()
+
+
+def _verify_recovery_prefix(stream, backup, base, end):
+    # Only the exceptional recovery path may re-read old payloads. Never
+    # certify bytes outside our write range if something modified them while
+    # the handle was not held after a process exit.
+    original_view = _OriginalZipView(stream, backup, base, end)
+    with _open_checked_directory(original_view) as archive:
+        if archive.start_dir != base:
+            raise BadZipFile('journal directory does not match')
+        _zip_directory(archive)
+        _zip_crc_scrub(archive)
+
+
+def _restore_zip_tail(stream, backup, size, data):
+    base, end, _, _ = _zip_tail_shape(data)
+    # Truncate extension before restoring backwards. A process exit during
+    # the restore still leaves only a redo prefix followed by original bytes.
+    if size > end:
+        stream.truncate(end)
+    cursor = end
+    while cursor > base:
+        start = max(base, cursor - _ZIP_CHUNK)
+        before = _zip_slice(backup, start - base, cursor - start)
+        if _zip_slice(stream, start, cursor - start) != before:
+            stream.seek(start)
+            _zip_write(stream, before)
+        cursor = start
+    os.fsync(stream.fileno())
 
 
 def _regular_file_id(path):
@@ -161,8 +538,11 @@ def _assert_appendable_legacy_names(source):
 def _json(path, value):
     temp = path.with_name(uuid4().hex + '.tmp')
     _write(temp, json.dumps(value, ensure_ascii=False).encode())
-    os.replace(temp, path)
-    _fsync_dir(path.parent)
+    if os.name == 'nt':
+        _zip_windows_move(temp, path, replace=True)
+    else:
+        os.replace(temp, path)
+        _fsync_dir(path.parent)
 
 
 def _load(path):
@@ -511,10 +891,272 @@ class AuthorStorage:
         return read_member(self.parent, binding[0], binding[1][index], entry['bytes'], entry['sha256'],
                            master=master)
 
+    def _zip_stamped(self, path, stream=None):
+        if stream is None:
+            with _open_archive_bytes(path) as handle:
+                return self._zip_stamped(path, handle)
+        info = _zip_path_info(stream, path)
+        return [*_identity_info(info), info.st_size, info.st_mtime_ns, _zip_change_time(stream, info)]
+
+    def _zip_seal(self, aid, path, stamp):
+        # An optimization only: failure to save it must not invalidate a
+        # proven publication. The next cold read will recheck CRCs.
+        try:
+            _json(self.ledger / (aid + '.zipchecked'), [1, path.name, stamp])
+        except OSError:
+            pass
+
+    def _zip_qualified(self, aid, path, archive, stamp, check=None):
+        try:
+            seal = _load(self.ledger / (aid + '.zipchecked'))
+        except (OSError, ValueError, JobFailure):
+            seal = None
+        cached = self._verified_names.get(aid)
+        if seal == [1, path.name, stamp]:
+            return True
+        if cached is not None and cached[:2] == (path, tuple(stamp)):
+            return False
+        # One cold CRC scrub when the archive has never been witnessed or
+        # has externally changed. Metadata alone cannot detect old CRC
+        # damage. Do not compute an old member SHA unless its name matches.
+        _zip_crc_scrub(archive, check)
+        return False
+
+    def _load_zip_listing(self, aid, path, stamp):
+        try:
+            value = _load(self.ledger / (aid + '.zipcatalog'))
+            if (type(value) is dict and value.get('version') == 1
+                    and value.get('archive') == [path.name, stamp] and type(value.get('works')) is dict):
+                return value['works']
+        except (OSError, ValueError, JobFailure):
+            pass
+        return {}
+
+    def _store_zip_listing(self, aid, path, stamp, proof):
+        _json(self.ledger / (aid + '.zipcatalog'), dict(version=1, archive=[path.name, stamp], works=proof))
+
+    def _carry_zip_listing(self, aid, old, before_stamp, target, after_stamp):
+        # The same locked file, with only append bytes changed; the existing
+        # local payloads and central-directory identities just matched.
+        rows = self._load_zip_listing(aid, old, before_stamp)
+        if rows:
+            try:
+                self._store_zip_listing(aid, target, after_stamp, rows)
+            except (OSError, ValueError, JobFailure):
+                pass  # missing cache cannot alter an actual accepted write
+
+
+    def _tail_parts(self, pending, data, stack):
+        files = []
+        for name_key, identity_key in (('backup', 'backup_id'), ('redo', 'redo_id')):
+            name = data[name_key]
+            if not isinstance(name, str) or not _TAIL_STAGE.fullmatch(name):
+                raise ValueError('invalid author trailer fragment name')
+            part = self.ledger / name
+            record = part.with_suffix('.stage')
+            ident = data[identity_key]
+            if _load(record) != dict(version=1, author=pending.stem, identity=ident):
+                raise ValueError('invalid author trailer ownership')
+            source = stack.enter_context(_open_archive_bytes(part))
+            if _identity_info(_zip_path_info(source, part)) != ident:
+                raise ValueError('author trailer replaced')
+            files.append((part, source, ident, _identity(record)[:2]))
+        if files[0][0] == files[1][0]:
+            raise ValueError('duplicate author trailer fragment')
+        base, end, floor, after = _zip_tail_shape(data)
+        backup, redo = (item[1] for item in files)
+        if (_zip_file_info(backup).st_size != end - base
+                or _zip_file_info(redo).st_size != after - floor):
+            raise ValueError('author trailer size changed')
+        backup.seek(0)
+        redo.seek(base - floor)
+        if (_zip_copy(backup, None, end - base) != data['before']
+                or _zip_copy(redo, None, after - base) != data['after']):
+            raise ValueError('author trailer journal changed')
+        return files
+
+    def _recover_zip_tail(self, pending, data):
+        base, end, _, after = _zip_tail_shape(data)
+        target, old = self._pending_paths(pending, data)
+        _safe_path(target, file=True)
+        _safe_path(old, file=True)
+        if old == target:
+            current = target
+        else:
+            if target.exists() == old.exists():
+                raise TargetExistsConflict()  # not a single proven name
+            current = target if target.exists() else old
+        with ExitStack() as stack:
+            stream = stack.enter_context(_locked_zip(current))
+            info = _zip_path_info(stream, current)
+            if _identity_info(info) != data['old_file']:
+                raise TargetExistsConflict()
+            files = self._tail_parts(pending, data, stack)
+            backup, redo = (item[1] for item in files)
+            if data['phase'] == 'ready':
+                if (current != target or info.st_size != after or
+                        _zip_prefix(stream, base) != data['prefix']):
+                    raise TargetExistsConflict()
+                stream.seek(base)
+                if _zip_copy(stream, None, after - base) != data['after']:
+                    raise TargetExistsConflict()
+                _verify_recovery_prefix(stream, backup, base, end)
+                self._zip_seal(pending.stem, current, self._zip_stamped(current, stream))
+                _json(self.ledger / (pending.stem + '.json'), data['index'])
+            else:
+                size = _recognize_zip_tail(stream, backup, redo, data)
+                _verify_recovery_prefix(stream, backup, base, end)
+                _restore_zip_tail(stream, backup, size, data)
+                stream.seek(base)
+                if _zip_copy(stream, None, end - base) != data['before']:
+                    raise BadZipFile('archive rollback verification failed')
+                if current != old:
+                    _rename_open_zip(stream, current, old)
+                self._zip_seal(pending.stem, old, self._zip_stamped(old, stream))
+            _retire_zip_intent(pending)
+        for part, _, ident, record_id in files:
+            self._clear_stage(part, ident, record_id)
+
+    def _archive_in_place(self, old, target, groups, index, check, pending, *, prior_name, legacy):
+        temp = []
+        committed = False
+        try:
+            with _locked_zip(old) as stream:
+                stamp = self._zip_stamped(old, stream)
+
+                def still_current(name):
+                    check()
+                    self._check()
+                    _zip_path_info(stream, name)
+
+                with _open_checked_directory(stream) as original:
+                    directory = _zip_directory(original)
+                    base = original.start_dir
+                    end = stamp[3]
+                    if not 0 <= base < end or end - base > _TAIL_LIMIT:
+                        raise BadZipFile('archive trailer exceeds supported bounds')
+                    still_current(old)
+                    sealed = self._zip_qualified(pending.stem, old, original, stamp, check)
+                    known = _ZipKnown(original)
+                    additions = self._plan_archive(old, target, groups, index, known, pending,
+                                                   prior_name=prior_name, legacy=legacy,
+                                                   owned=sealed and prior_name is None)
+
+                if not additions and old == target:
+                    still_current(old)
+                    self._zip_seal(pending.stem, old, stamp)
+                    _json(self.ledger / (pending.stem + '.json'), index)
+                    return
+                if additions:
+                    _assert_appendable_legacy_names(stream)
+                floor = max(0, base - _ZIP_PREAMBLE)
+                # A non-compressible addition can grow a little; reserve
+                # both small trailers plus conservative codec/batch overhead.
+                required = 2 * (end - floor) + sum(r.size + r.size // 100 + 4096 for r in additions)
+                if shutil.disk_usage(self.ledger).free < required:
+                    raise OSError(errno.ENOSPC, 'author archive journal')
+                with ExitStack() as fragments:
+                    handles = []
+                    for _ in range(2):
+                        part = self.ledger / (uuid4().hex + '.part')
+                        holder = fragments.enter_context(part.open('xb+'))
+                        part_id = _identity_info(os.fstat(holder.fileno()))
+                        record_id = self._record_stage(part, pending.stem, part_id)
+                        temp.append((part, part_id, record_id))
+                        handles.append(holder)
+                    backup, redo = handles
+                    stream.seek(base)
+                    before = _zip_copy(stream, backup, end - base)
+                    stream.seek(floor)
+                    _zip_copy(stream, redo, end - floor)
+                    if additions:
+                        window = _ZipWindow(redo, floor)
+                        with _open_checked_directory(window, 'a') as appendix:
+                            if appendix.start_dir != base:
+                                raise BadZipFile('inconsistent central directory')
+                            for row in additions:
+                                still_current(old)
+                                _safe_path(row.path, file=True)
+                                with row.path.open('rb') as source, appendix.open(
+                                        row.name, 'w', force_zip64=row.size >= (1 << 31)) as output:
+                                    actual = _zip_copy(source, output, row.size, check)
+                                    if actual != row.digest or source.read(1):
+                                        raise BadZipFile('append input changed')
+                        redo.truncate()
+                    after_end = redo.seek(0, os.SEEK_END) + floor
+                    if after_end < end:
+                        raise BadZipFile('append unexpectedly shortened archive')
+                    redo.seek(base - floor)
+                    after = _zip_copy(redo, None, after_end - base)
+                    for fragment in handles:
+                        fragment.flush()
+                        os.fsync(fragment.fileno())
+                    _fsync_dir(self.ledger)
+                    data = dict(version='tail-v1', phase='prepared', name=target.name, old=old.name,
+                                old_file=stamp[:3], before=before, after=after,
+                                prefix=_zip_prefix(stream, base),
+                                base=base, end=end, floor=floor, after_end=after_end, index=index,
+                                backup=temp[0][0].name, redo=temp[1][0].name,
+                                backup_id=temp[0][1], redo_id=temp[1][1])
+                    still_current(old)
+                    if self._zip_stamped(old, stream) != stamp:
+                        raise TargetExistsConflict()
+                    if old != target and (target.exists() or target.is_symlink()):
+                        raise TargetExistsConflict()
+                    _zip_intent(pending, data)
+                    if old != target:
+                        try:
+                            _rename_open_zip(stream, old, target)
+                        except OSError as error:
+                            raise _AuthorZipRenameFailed() from error
+                    still_current(target)
+                    if additions:
+                        _apply_zip_tail(stream, redo, data, lambda: still_current(target))
+                    with _open_checked_directory(stream) as updated:
+                        actual = _zip_directory(updated)
+                        if (actual[:len(directory)] != directory or len(actual) != len(directory) + len(additions)
+                                or updated.comment != original.comment):
+                            raise BadZipFile('archive directory changed')
+                        for entry, row in zip(updated.infolist()[len(directory):], additions):
+                            if (entry.filename, entry.file_size) != (row.name, row.size):
+                                raise BadZipFile('added archive member changed')
+                            with updated.open(entry) as source:
+                                if file_digest(source, 'sha256').hexdigest() != row.digest:
+                                    raise BadZipFile('added archive bytes changed')
+                    still_current(target)
+                    _zip_intent(pending, dict(data, phase='ready'))
+                    committed = True
+                    after_stamp = self._zip_stamped(target, stream)
+                    self._zip_seal(pending.stem, target, after_stamp)
+                    self._carry_zip_listing(pending.stem, old, stamp, target, after_stamp)
+                    _json(self.ledger / (pending.stem + '.json'), index)
+                    _retire_zip_intent(pending)
+        except BaseException as error:
+            if pending.exists() and not committed:
+                try:
+                    data = _load(pending)
+                    if data['phase'] == 'prepared':
+                        self._recover_zip_tail(pending, data)
+                except (OSError, ValueError, JobFailure, RuntimeError, KeyError, TypeError,
+                        BadZipFile, EOFError, zlib.error, NotImplementedError):
+                    self._hold_author(pending)
+            if isinstance(error, _AuthorZipRenameFailed):
+                if pending.exists() or not old.exists():
+                    raise error.__cause__ from None
+                raise _AuthorZipRenameFailed(_identity(old)) from error.__cause__
+            raise
+        finally:
+            if not pending.exists():
+                for part, ident, record_id in temp:
+                    self._clear_stage(part, ident, record_id)
+
+
     def _recover(self, pending):
         """Only commit the index for the exact published bytes. Never replay a write."""
         data = _load(pending)
         aid = pending.stem
+        if data.get('version') == 'tail-v1':
+            return self._recover_zip_tail(pending, data)
         path, old = self._pending_paths(pending, data)
 
         def owned_prior_name(*names):
@@ -598,12 +1240,16 @@ class AuthorStorage:
             archives = self._candidates(aid)
             if archives:
                 path = archives[0]
-                stamp = _identity(path)
+                stamp = tuple(self._zip_stamped(path))
                 cached = self._verified_names.get(aid)
                 if not cached or cached[:2] != (path, stamp):
-                    verified = tuple(row[0] for row in _inventory(path))
-                    if _identity(path) != stamp:
-                        raise BadZipFile()
+                    with _open_archive_bytes(path) as stream, _open_checked_directory(stream) as archive:
+                        if tuple(self._zip_stamped(path, stream)) != stamp:
+                            raise BadZipFile('archive changed before listing')
+                        self._zip_qualified(aid, path, archive, list(stamp))
+                        verified = tuple(row[0] for row in _zip_directory(archive))
+                        if tuple(self._zip_stamped(path, stream)) != stamp:
+                            raise BadZipFile('archive changed during listing')
                     cached = self._verified_names[aid] = (path, stamp, verified)
                 names.update(cached[2])
             folders = self._candidates(aid, False)
@@ -916,9 +1562,8 @@ class AuthorStorage:
                     # Legacy keeps the current name if rename is unavailable.
                     # Retry only when the prior transaction established that
                     # its owned intent was removed without any publication.
-                    expected_id, expected_hash = error.args
-                    if (pending.exists() or pending.is_symlink() or _identity(old) != expected_id
-                            or _digest(old) != expected_hash):
+                    expected_id, = error.args
+                    if pending.exists() or pending.is_symlink() or _identity(old) != expected_id:
                         raise error.__cause__ from None
                     self.warnings[aid] = f'作者 {aid} のZIPを改名できません。現在の名前を使います。'
                     self._archive(old, old, groups, index, check, pending,
@@ -926,12 +1571,9 @@ class AuthorStorage:
             except (BadZipFile, EOFError, zlib.error, NotImplementedError):
                 raise JobFailure(reason_code='author_zip_invalid') from None
 
-    def _archive(self, old, target, groups, index, check, pending, *, prior_name=None, legacy=False):
-        before = _digest(old) if old else None
-        old_id = _identity(old) if old else None
-        original = _inventory(old) if old else []
-        known = self._known_members(original)
-        if old and not legacy and not self._proven_archive(old, index, known, pending.stem, prior_name=prior_name):
+    def _plan_archive(self, old, target, groups, index, known, pending, *, prior_name, legacy, owned=False):
+        if (old and not (legacy or owned)
+                and not self._proven_archive(old, index, known, pending.stem, prior_name=prior_name)):
             self.warnings[pending.stem] = f'作者 {pending.stem} のZIPの中身を管理記録と照合できず、変更しません。'
             raise TargetExistsConflict()
         additions = []
@@ -973,116 +1615,65 @@ class AuthorStorage:
             key = (_ARCHIVE_WITNESS if primary is None or primary[0] == target.name
                    else _archive_witness_key(target.name))
             index[key] = [target.name, [witness]]
-        if old and additions:
-            _safe_path(old, file=True)
-            _assert_appendable_legacy_names(old)
-        required = (old_id[2] if old else 0) + sum(r.size for r in additions)
-        if additions and shutil.disk_usage(self.ledger).free < required:
+        return additions
+
+    def _archive(self, old, target, groups, index, check, pending, *, prior_name=None, legacy=False):
+        if old is not None:
+            return self._archive_in_place(old, target, groups, index, check, pending,
+                                          prior_name=prior_name, legacy=legacy)
+        additions = self._plan_archive(None, target, groups, index, defaultdict(list), pending,
+                                       prior_name=None, legacy=False)
+        if not additions:
+            raise ValueError('empty publication')
+        if shutil.disk_usage(self.ledger).free < sum(r.size for r in additions):
             raise OSError(errno.ENOSPC, 'author archive')
         stage = self.ledger / (uuid4().hex + '.part')
-        fragment_id = record_id = pending_id = None
-        published = False
+        fragment_id = record_id = None
         try:
-            after = before
-            if additions:
-                with stage.open('xb+') as stream:
-                    fragment_id = self._stage_identity(os.fstat(stream.fileno()))
-                    record_id = self._record_stage(stage, pending.stem, fragment_id)
-                    _fsync_dir(self.ledger)
-                    if old:
-                        with old.open('rb') as source:
-                            shutil.copyfileobj(source, stream, 1 << 20)
-                        _assert_appendable_legacy_names(stream)
-                    with ZipFile(stream, 'a' if old else 'w', ZIP_DEFLATED, allowZip64=True) as archive:
-                        for row in additions:
-                            _safe_path(row.path, file=True)
-                            with row.path.open('rb') as source, archive.open(
-                                    row.name, 'w', force_zip64=row.size >= (1 << 31)) as output:
-                                shutil.copyfileobj(source, output, 1 << 20)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                stage_id = _identity(stage)
-                actual = _inventory(stage)
-                if (actual[:len(original)] != original or
-                        [(n, size, digest) for n, size, _, digest in actual[len(original):]]
-                        != [(r.name, r.size, r.digest) for r in additions]):
-                    raise BadZipFile('archive verification failed')
-                after = _digest(stage)
-            if after is None:
-                raise ValueError('empty publication')
+            with stage.open('xb+') as stream:
+                fragment_id = self._stage_identity(os.fstat(stream.fileno()))
+                record_id = self._record_stage(stage, pending.stem, fragment_id)
+                _fsync_dir(self.ledger)
+                with ZipFile(stream, 'w', ZIP_DEFLATED, allowZip64=True) as archive:
+                    for row in additions:
+                        _safe_path(row.path, file=True)
+                        with row.path.open('rb') as source, archive.open(
+                                row.name, 'w', force_zip64=row.size >= (1 << 31)) as output:
+                            shutil.copyfileobj(source, output, 1 << 20)
+                stream.flush()
+                os.fsync(stream.fileno())
+            stage_id = _identity(stage)
+            actual = _inventory(stage)
+            if ([(n, size, digest) for n, size, _, digest in actual]
+                    != [(r.name, r.size, r.digest) for r in additions]):
+                raise BadZipFile('archive verification failed')
+            after = _digest(stage)
+
             def prepublish():
                 check()
                 self._check()
-                if old and (_identity(old) != old_id or _digest(old) != before):
+                if target.exists() or target.is_symlink():
                     raise TargetExistsConflict()
-                if old != target and (target.exists() or target.is_symlink()):
-                    raise TargetExistsConflict()
-                if additions and (_identity(stage) != stage_id or _digest(stage) != after):
+                if _identity(stage) != stage_id:
                     raise BadZipFile('candidate changed')
 
-            # No durable intent until stop/root/destination checks pass.
             prepublish()
-            intent = dict(name=target.name, old=old.name if old else None,
-                          before=before, after=after, index=index)
-            if prior_name is not None:
-                intent['prior_name'] = prior_name
-            if legacy:
-                intent.update(legacy_zip=1, before_identity=old_id,
-                              after_identity=stage_id if additions else old_id)
-            _json(pending, intent)
-            pending_id = _identity(pending)
-            if old is None:
+            _json(pending, dict(name=target.name, old=None, before=None, after=after, index=index))
+            try:
                 prepublish()
                 _new(stage, target)
-            else:
-                if old != target:
-                    prepublish()
-                    try:
-                        _new(old, target)
-                    except OSError as error:
-                        raise _AuthorZipRenameFailed(old_id, before) from error
-                if additions:
-                    def still_ready():
-                        check()
-                        self._check()
-                        if _identity(target) != old_id:
-                            raise TargetExistsConflict()
-                        if _identity(stage) != stage_id:
-                            raise BadZipFile('candidate changed')
-                    try:
-                        _replace_zip(stage, target, still_ready)
-                    except BaseException:
-                        if old != target and _digest(target) == before:
-                            _new(target, old)
-                        raise
-                elif old == target:
-                    prepublish()
-            published = True
+            except BaseException:
+                if not target.exists():
+                    pending.unlink()
+                    _fsync_dir(self.ledger)
+                raise
             if _digest(target) != after:
                 raise BadZipFile('published archive changed')
+            self._zip_seal(pending.stem, target, self._zip_stamped(target))
             _json(self.ledger / (pending.stem + '.json'), index)
             pending.unlink()
-        except BaseException:
-            if pending_id is not None and not published:
-                self._discard_unpublished(pending, pending_id, old, old_id, before, target)
-            raise
         finally:
             self._clear_stage(stage, fragment_id, record_id)
-
-    def _discard_unpublished(self, pending, pending_id, old, old_id, before, target):
-        try:
-            self._check()
-            _safe_path(pending, file=True)
-            if _identity(pending) != pending_id:
-                return
-            if old is not None and (_identity(old) != old_id or _digest(old) != before):
-                return
-            if old != target and (target.exists() or target.is_symlink()):
-                return
-            pending.unlink()
-            _fsync_dir(self.ledger)
-        except (OSError, ValueError, RuntimeError):
-            pass  # no deletion when current proof cannot exclude publication
 
     def media(self, kind, entry):
         from .bookmark_projection import novel_snapshot, ugoira_snapshot

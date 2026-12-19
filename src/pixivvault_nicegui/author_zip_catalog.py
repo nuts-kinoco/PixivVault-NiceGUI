@@ -7,7 +7,9 @@ import re
 from zipfile import BadZipFile
 import zlib
 
-from .author_storage import _identity, _member, _open_archive
+from .author_storage import _member, _open_archive_bytes, _open_checked_directory
+from .job_failure import JobFailure
+from .managed_root_writer import writer_fence
 from .managed_downloads import MAX_PAGE_BYTES, MAX_TOTAL, MAX_PAGES, _image, _safe_path
 
 _ARCHIVE = re.compile(r'(.+)\(([1-9][0-9]{0,19})\)\.zip', re.I)
@@ -33,29 +35,66 @@ def _pages(archive, excluded):
     return groups
 
 
-def _work(archive, path, aid, author, wid, pages, stamp):
+def _page_signatures(pages):
+    return [[page, title, entry.filename, entry.file_size, entry.CRC, entry.header_offset,
+             entry.compress_size, entry.compress_type, entry.flag_bits] for page, title, entry in pages]
+
+
+def _match_page_proof(files, pages):
+    if not isinstance(files, list) or len(files) != len(pages):
+        return False
+    for position, (entry, (_, _, info)) in enumerate(zip(files, pages), 1):
+        if type(entry) is not dict:
+            return False
+        fmt = entry.get('format')
+        if not isinstance(fmt, str):
+            return False
+        extension = {'jpeg': 'jpg', 'png': 'png', 'webp': 'webp'}.get(fmt)
+        if (extension is None or entry.get('bytes') != info.file_size
+                or entry.get('name') != f'page-{position}.{extension}'
+                or type(entry.get('width')) is not int or entry['width'] <= 0
+                or type(entry.get('height')) is not int or entry['height'] <= 0
+                or not isinstance(entry.get('sha256'), str)
+                or not re.fullmatch(r'[a-f0-9]{64}', entry['sha256'])):
+            return False
+    return True
+
+
+def _work(archive, path, aid, author, wid, pages, stamp, proof=None):
     pages.sort(key=lambda row: row[0])
     if (len(pages) > MAX_PAGES or sum(info.file_size for _, _, info in pages) > MAX_TOTAL
             or len({title for _, title, _ in pages}) != 1):
         raise ValueError()
-    files, names = [], []
+    names = []
     for index, (page, title, info) in enumerate(pages, 1):
         if page != index or not 0 < info.file_size <= MAX_PAGE_BYTES or len(title) > 256:
             raise ValueError()
         names.append(_member(info.filename))
-        data = archive.read(info)
-        ext, fmt, width, height = _image(data)
-        files.append(dict(name=f'page-{index}.{ext}', bytes=len(data), sha256=sha256(data).hexdigest(),
-                          format=fmt, width=width, height=height))
+    signatures = _page_signatures(pages)
+    if (isinstance(proof, list) and len(proof) == 2 and proof[0] == signatures
+            and _match_page_proof(proof[1], pages)):
+        files = proof[1]
+    else:
+        files = []
+        for index, (_, _, info) in enumerate(pages, 1):
+            data = archive.read(info)
+            ext, fmt, width, height = _image(data)
+            files.append(dict(name=f'page-{index}.{ext}', bytes=len(data), sha256=sha256(data).hexdigest(),
+                              format=fmt, width=width, height=height))
+    title = pages[0][1]
     receipt = dict(version=1, source='pixiv-original', author_id=aid, work_id=wid, author_name=author,
                    page_count=len(files), title=title, files=files, tags=[], created_at='', saved_at=stamp,
                    illustration_type=0, x_restrict=0)
-    proof = sha256(json.dumps([receipt, names], sort_keys=True).encode()).hexdigest()
-    return (f'author-zip/work-{wid}-{proof[:32]}/receipt.json', receipt, proof), (path.name, names)
+    digest = sha256(json.dumps([receipt, names], sort_keys=True).encode()).hexdigest()
+    row = (f'author-zip/work-{wid}-{digest[:32]}/receipt.json', receipt, digest)
+    return (row, (path.name, names)), [signatures, files]
+
+
 
 
 def discover(storage, excluded):
-    """No import, extraction or file creation. Only explicit work IDs are displayable."""
+    """Read the archive only; cache verified metadata in the private ledger."""
+    excluded = frozenset(excluded)
     archives = defaultdict(list)
     for path in storage.parent.iterdir():
         match = _ARCHIVE.fullmatch(path.name)
@@ -69,23 +108,37 @@ def discover(storage, excluded):
             path, author = min(paths, key=lambda item: (-item[0].stat().st_size, item[0].name))
             if len(paths) > 1:
                 storage.warnings[aid] = f'作者 {aid} のZIPが複数あります。最大のものを使います。'
-            identity = _identity(path)
+            identity = storage._zip_stamped(path)
             cache = storage.listings.get(aid)
-            if cache is None or cache[:2] != (path, identity):
+            if cache is None or cache[:3] != (path, identity, excluded):
                 stamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
-                rows = {}
-                with _open_archive(path) as archive:
-                    if not archive.infolist():
+                saved = storage._load_zip_listing(aid, path, identity)
+                if cache is not None and cache[:2] == (path, identity):
+                    saved.update(cache[4])
+                proofs, rows = dict(saved), {}
+                with _open_archive_bytes(path) as stream, _open_checked_directory(stream) as archive:
+                    if storage._zip_stamped(path, stream) != identity or not archive.infolist():
                         raise BadZipFile()
                     for wid, pages in _pages(archive, excluded).items():
                         try:
-                            rows[wid] = _work(archive, path, aid, author, wid, pages, stamp)
+                            rows[wid], proofs[wid] = _work(
+                                archive, path, aid, author, wid, pages, stamp, saved.get(wid))
                         except (ValueError, BadZipFile, EOFError, zlib.error):
                             storage.warnings[aid] = f'作者 {aid} のZIPで一部の作品を確認できません。'
-                if _identity(path) != identity:
+                if storage._zip_stamped(path) != identity:
                     raise ValueError()
-                cache = storage.listings[aid] = (path, identity, rows)
-            for wid, item in cache[2].items():
+                cache = storage.listings[aid] = (path, identity, excluded, rows, proofs)
+                if proofs != saved:
+                    try:
+                        with writer_fence(storage.writer.root, blocking=False):
+                            storage._check()
+                            if (not storage.author_held(aid)
+                                    and storage._zip_stamped(path) == identity):
+                                storage._store_zip_listing(aid, path, identity, proofs)
+                    except (OSError, ValueError, JobFailure):
+                        pass  # any missing cache repeats validation, never weakens it
+
+            for wid, item in cache[3].items():
                 if wid in excluded:
                     continue
                 if wid in found:
