@@ -503,10 +503,21 @@ class AuthorStorage:
         data = _load(pending)
         aid = pending.stem
         path, old = self._pending_paths(pending, data)
+
+        def owned_prior_name(*names):
+            return any(container in names
+                       for container, _ in self._index(aid, known_reads=True).values())
+
         if path.exists() and _digest(path) == data['after']:
+            # An old pending format alone cannot adopt an unmanaged ZIP
+            # that an earlier release may have moved or overwritten.
+            if old is not None and not owned_prior_name(old.name, path.name):
+                raise TargetExistsConflict()
             _json(self.ledger / (aid + '.json'), data['index'])
         elif old is not None:
             if not old.exists() and path.exists() and _digest(path) == data['before']:
+                if not owned_prior_name(old.name):
+                    raise TargetExistsConflict()
                 _new(path, old)
             if _digest(old) != data['before']:
                 raise ValueError('unsettled author ZIP')
