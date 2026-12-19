@@ -32,6 +32,9 @@ _STAGE_RECORD = re.compile(r'[a-f0-9]{32}\.stage\Z')
 _ZIP_REPLACE_BUDGET = 0.75
 _STAGE_STALE_NS = 60 * 60 * 1_000_000_000
 _ID = re.compile(r'[1-9][0-9]{0,19}\Z')
+# Reserved key in the existing ledger shape (container, list of safe members).
+# Never a receipt binding: it names one verified archive member and its bytes.
+_ARCHIVE_WITNESS = sha256(b'pixivvault.author-zip-witness.v1').hexdigest()
 
 
 def _component(name):
@@ -645,6 +648,130 @@ class AuthorStorage:
             s._assert_legacy_library_source()
         return bool(setting)
 
+    def owned_archive(self, aid, index=None):
+        # A suffix can discover a readable ZIP, never authorize a write.
+        self._check()
+        entries = self._index(aid) if index is None else index
+        names = {container for container, _ in entries.values()
+                 if container.lower().endswith(f'({aid}).zip')}
+        if len(names) > 1:
+            self.warnings[aid] = f'作者 {aid} の管理済みZIPが複数あるため、どれも変更しません。'
+            raise TargetExistsConflict()
+        if not names:
+            return None
+        path = self.parent / _component(names.pop())
+        _safe_path(path, file=True)
+        return path
+
+    def _proven_archive(self, old, index, known, aid):
+        # Even a ledger path may now hold a different ZIP. Verify an independently
+        # recorded member; do not depend on its name or the ZIP's pathname alone.
+        def matches(name, size, digest):
+            return known.get(name.casefold(), ()) == [(name, size, digest)]
+
+        witness = index.get(_ARCHIVE_WITNESS)
+        if witness is not None:
+            name, rows = witness
+            metadata, slash, member = rows[0].partition('/')
+            size, dot, digest = metadata.partition('.')
+            return (name == old.name and len(rows) == 1 and slash and dot
+                    and size.isascii() and size.isdecimal() and 0 < len(size) <= 20
+                    and re.fullmatch(r'[a-f0-9]{64}', digest) is not None
+                    and matches(member, int(size), digest))
+
+        # Pre-upgrade ledgers did not store a witness. A still-retained receipt
+        # identified by the old ledger proof establishes content ownership.
+        def proves(proof, files):
+            destination = index.get(proof)
+            return (destination is not None and destination[0] == old.name and files
+                    and len(destination[1]) == len(files)
+                    and all(matches(member, page['bytes'], page['sha256'])
+                            for member, page in zip(destination[1], files)))
+
+        for entry in self.writer._generations.state_snapshot()['entries'].values():
+            proof = entry['sha256']
+            if proof not in index or index[proof][0] != old.name:
+                continue
+            try:
+                receipt, actual = self.writer._receipt(entry['relative_receipt'], verify_pages=False)
+                if proof == actual and receipt['author_id'] == aid and proves(proof, receipt['files']):
+                    return True
+            except (OSError, ValueError, JobFailure, TypeError, KeyError):
+                continue
+        for folder, _, _ in self._viewer_pages():
+            try:
+                from .managed_downloads import MAX_RECEIPT_BYTES
+                raw = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
+                proof = sha256(raw).hexdigest()
+                if proof not in index or index[proof][0] != old.name:
+                    continue
+                receipt = json.loads(raw, object_pairs_hook=_json_unique)
+                if receipt['record']['author_id'] == aid and proves(proof, [receipt['file']]):
+                    return True
+            except (OSError, ValueError, JobFailure, TypeError, KeyError):
+                continue
+        for kind, owner in (('novel', self.services.novel_jobs), ('ugoira', self.services.ugoira)):
+            if owner is None:
+                continue
+            try:
+                entries = owner.saved_entries() if kind == 'novel' else owner.library()
+                for entry in entries:
+                    source, rows = self.media(kind, entry)
+                    if source['author_id'] == aid and proves(source['proof'], [
+                            {'bytes': row.size, 'sha256': row.digest} for row in rows]):
+                        return True
+            except (OSError, ValueError, JobFailure, TypeError, KeyError):
+                continue
+        return False
+
+    def existing_update_page(self, record, previous, index, url):
+        # The original keeps the already saved page at the same name even
+        # when updateDate changes. Reuse only the accepted prior receipt,
+        # not a same-title member guessed from an unowned/legacy ZIP.
+        _, receipt, proof = previous
+        if receipt['author_id'] != record.author_id or index >= receipt['page_count']:
+            return None
+        entries = self._index(record.author_id)
+        binding = entries.get(proof)
+        if not binding or proof + '.master' in entries or binding[0].startswith('☆ブックマーク('):
+            return None
+        if binding[0].lower().endswith('.zip') != self._zip_enabled(record.author_id):
+            return None
+        page = receipt['files'][index]
+        filename = urlsplit(url).path.rsplit('/', 1)[-1]
+        ext = {'jpeg': 'jpg', 'png': 'png', 'webp': 'webp'}[page['format']]
+        suffixes = ('.jpg', '.jpeg') if ext == 'jpg' else ('.' + ext,)
+        if not filename.lower().endswith(suffixes):
+            return None
+        if self.services.preferences.get_setting('use_work_folder', '0') == '1':
+            title = _INVALID_FILENAME.sub('_', record.title)
+            name = f'{title[:30]}({record.remote_id})/{_component(filename)}'
+        else:
+            from .legacy_zip_export import legacy_filename
+            name = legacy_filename(record.title, record.remote_id, index, record.page_count, ext)
+        if binding[1][index].casefold() != name.casefold():
+            return None
+        return self.read(binding, index, page)
+
+    def publish_viewer_page(self, aid, author, proof, member, data, digest, check):
+        # Legacy unprojected page: stage exactly one already verified item.
+        # The caller holds the writer and work locks. Keep crash ownership of
+        # the local fragment, and never inspect or convert the author's catalog.
+        stage = self.ledger / (uuid4().hex + '.part')
+        fragment_id = record_id = None
+        try:
+            with stage.open('xb') as stream:
+                fragment_id = self._stage_identity(os.fstat(stream.fileno()))
+                record_id = self._record_stage(stage, aid, fragment_id)
+                _fsync_dir(self.ledger)
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            row = Source(stage, member, len(data), digest)
+            self.publish(aid, author, {proof: [row]}, check)
+        finally:
+            self._clear_stage(stage, fragment_id, record_id)
+
     def publish(self, aid, author, groups, check, *, convert=False, bookmark=None):
         with writer_fence(self.writer.root):
             self._check()
@@ -661,17 +788,21 @@ class AuthorStorage:
                 self._folders(aid, stem, groups, index, check, bookmark)
                 _json(self.ledger / (aid + '.json'), index)
                 return
-            paths = self._candidates(aid)
-            old = paths[0] if paths else None
+            old = self.owned_archive(aid, index)
             target = self.parent / (stem + '.zip')
             if old and old != target:
+                # Preserve the legacy alias behavior only for the one ZIP
+                # explicitly registered for this author, never a suffix match.
                 alias = old.stem[:-len(f'({aid})')]
-                if len(paths) > 1 or (alias.startswith(title + '(') and alias.endswith(')')):
+                if alias.startswith(title + '(') and alias.endswith(')'):
                     target = old
                 else:
                     renamed = f'{title}({alias})({aid}).zip'
                     if len(renamed) <= 150:
                         target = self.parent / _component(renamed)
+            if target != old and (target.exists() or target.is_symlink()):
+                self.warnings[aid] = f'作者 {aid} のZIPの保存先に既存ファイルがあるため、変更しません。'
+                raise TargetExistsConflict()
             try:
                 self._archive(old, target, groups, index, check, pending)
             except (BadZipFile, EOFError, zlib.error, NotImplementedError):
@@ -684,7 +815,11 @@ class AuthorStorage:
         known = defaultdict(list)
         for name, size, _, digest in original:
             known[name.casefold()].append((name, size, digest))
+        if old and not self._proven_archive(old, index, known, pending.stem):
+            self.warnings[pending.stem] = f'作者 {pending.stem} のZIPの中身を管理記録と照合できず、変更しません。'
+            raise TargetExistsConflict()
         additions = []
+        witness = None
         if old and old != target:
             index.update({key: [target.name, names] for key, (container, names) in index.items()
                           if container == old.name})
@@ -711,7 +846,11 @@ class AuthorStorage:
                     known[name.casefold()].append((name, row.size, row.digest))
                 owners[name] = proof
                 names.append(name)
+                if witness is None:
+                    witness = f'{row.size}.{row.digest}/{name}'
             index[proof] = [target.name, names]
+        if witness is not None:
+            index[_ARCHIVE_WITNESS] = [target.name, [witness]]
         if old and additions:
             _safe_path(old, file=True)
             _assert_appendable_legacy_names(old)

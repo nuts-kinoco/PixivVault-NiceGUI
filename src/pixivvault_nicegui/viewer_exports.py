@@ -122,27 +122,40 @@ def publish(ex,saved,*,use_work_folder,original_loader=None):
         return _publish_identity(ex,root,identity)
 
 
+def _page_projection(storage, aid, identity):
+    # Full-work receipts are shared by all pages. A legacy page export can
+    # only bind its own page, not that receipt's whole page list.
+    projected = storage.binding(aid, digest(identity))
+    if projected is not None:
+        return projected, 0
+    complete_binding = storage.binding(aid, identity['sha256'])
+    if complete_binding is not None:
+        separate = identity['receipt'].startswith('viewer-pages/')
+        return complete_binding, 0 if separate else identity['page_no']
+    return None, 0
+
+
 def _publish_identity(ex,root,identity):
     meta,data,date,ext=source(ex.s.managed_downloads,identity)
     body_sha=sha256(data).hexdigest()
     manifest=native_io_path(ex.root)/(digest(identity)+'.viewer-export.json')
     owner = ex.s.managed_downloads
     storage = getattr(owner, 'author_storage', None)
-    if storage and not storage.binding(meta['author_id'], identity['sha256']):
-        storage.convert(only_author=meta['author_id'])
-        if not storage.binding(meta['author_id'], identity['sha256']):
-            raise ValueError('viewer publication unavailable')
     if manifest.exists():
         old=read(ex,manifest.name)
         if old['identity']!=identity:raise ValueError('viewer export changed')
         if not storage:
             ex._owned_bytes(root/old['output']['relative'],body_sha)
+        elif _page_projection(storage, meta['author_id'], identity)[0] is None:
+            _publish_legacy_page(ex, storage, identity, meta, data, old['output']['relative'], body_sha)
         return manifest.name
     folder_name=author_folder(ex,meta,root)
     target=destination(identity,meta,ext,folder_name)
     output=dict(relative=target,sha256=body_sha,bytes=len(data))
     if not storage:
         publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
+    elif _page_projection(storage, meta['author_id'], identity)[0] is None:
+        _publish_legacy_page(ex, storage, identity, meta, data, target, body_sha)
     value=dict(version=1,identity=identity,author_folder=folder_name,output=output,saved_at=datetime.now(timezone.utc).isoformat())
     encoded=packet(value)
     def existing(path):
@@ -153,6 +166,27 @@ def _publish_identity(ex,root,identity):
     publish_bytes(manifest,encoded,existing)
     read(ex,manifest.name)
     return manifest.name
+
+
+def _publish_legacy_page(ex, storage, identity, meta, data, relative, body_sha):
+    aid = meta['author_id']
+    member = PurePosixPath(relative)
+    if len(member.parts) > 1 and member.parts[0].endswith(f'({aid})'):
+        member = PurePosixPath(*member.parts[1:])
+
+    def check():
+        _owned(ex)
+        latest, raw, _, _ = source(ex.s.managed_downloads, identity)
+        if latest != meta or len(raw) != len(data) or sha256(raw).hexdigest() != body_sha:
+            raise ValueError('viewer publication source changed')
+
+    # No caller-controlled conversion flag: use the ordinary ZIP setting.
+    storage.publish_viewer_page(aid, meta['author_name'], digest(identity), member.as_posix(),
+                                data, body_sha, check)
+    binding, index = _page_projection(storage, aid, identity)
+    if binding is None:
+        raise ValueError('viewer publication unavailable')
+    storage.read(binding, index, dict(bytes=len(data), sha256=body_sha))
 
 
 def read(ex,name):
@@ -205,9 +239,9 @@ def saved_folder(ex,manifest):
     storage = getattr(owner, 'author_storage', None)
     if storage:
         meta, _, _, _ = source(owner, value['identity'])
-        binding = storage.binding(meta['author_id'], value['identity']['sha256'])
+        binding, page = _page_projection(storage, meta['author_id'], value['identity'])
         if binding:
-            return logical_path(storage.location(binding, 0).parent)
+            return logical_path(storage.checked_location(binding, page).parent)
     # Current user-editable projection may differ from source; do not overwrite,
     # but still reject unsafe links and missing targets when opening its folder.
     _safe_path(target,file=True)

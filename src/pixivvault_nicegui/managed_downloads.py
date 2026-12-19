@@ -1506,7 +1506,14 @@ class ManagedPixivDownloads:
                 else:
                     stage = _SaveStage.ORIGINAL_REQUEST
                     try:
-                        data = read_saved_image(self.client, url)
+                        data = None
+                        if (self.author_storage is not None and intent is not None
+                                and intent.mode == 'updated' and previous is not None and present
+                                and not legacy_pages and not excluded_pages
+                                and not self.author_storage.bookmark_for(job, aid=record.author_id)):
+                            data = self.author_storage.existing_update_page(record, previous, index - 1, url)
+                        if data is None:
+                            data = read_saved_image(self.client, url)
                     except Exception:
                         stage = _SaveStage.PROGRESS
                         context.checkpoint()

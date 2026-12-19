@@ -82,8 +82,10 @@ def test_new_append_rename_restart_and_view(tmp_path):
 ])
 def test_hold_original(tmp_path, monkeypatch, problem, reason):
     writer = open_writer(tmp_path)
+    # Establish ownership before injecting damage to an existing ZIP.
+    writer.run(Job('124'), Context())
     archive = tmp_path / 'tester(456).zip'
-    with ZipFile(archive, 'w') as out:
+    with ZipFile(archive, 'a') as out:
         out.writestr('existing', b'old bytes')
         if problem == 'collision':
             out.writestr('synthetic title(123)_2.png', b'other')

@@ -2549,10 +2549,10 @@ class ApplicationServices:
         if storage:
             def convert():
                 storage.convert(only_author=author_id)
-                archives = storage._candidates(author_id)
-                if not archives:
+                archive = storage.owned_archive(author_id)
+                if archive is None:
                     raise ValueError('no publishable works')
-                return archives[0].name
+                return archive.name
             return await asyncio.to_thread(convert)
         archive = await asyncio.to_thread(self.legacy_zip_exporter.export_author, author_id)
         return archive.name
