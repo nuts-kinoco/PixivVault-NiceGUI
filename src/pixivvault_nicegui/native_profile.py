@@ -163,7 +163,7 @@ def _create_marker(root: Path, marker: str, identity: bytes) -> None:
 
 
 def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
-                  *, live_paths: bool, legacy_live_paths: bool = True) -> NativeProfileSnapshot:
+                  *, live_paths: bool, legacy_live_paths: bool = True, defer_default_model=False) -> NativeProfileSnapshot:
     if not isinstance(snapshot, NativeProfileSnapshot) or type(snapshot.revision) is not int or snapshot.revision < 0:
         raise NativeProfileError('保存された設定の形式が不正です。')
     if (snapshot.similarity_provider not in ('auto', 'cuda', 'cpu')
@@ -194,8 +194,13 @@ def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
     # pass the same storage fences as a selection, but are never persisted.
     if (live_paths and snapshot.similarity_model_file is None and snapshot.save_parent is not None
             and (snapshot.cookie_file is not None or snapshot.library_readonly_db is not None)):
-        from .egara_inference import default_model_path
-        model = default_model_path()
+        from .egara_inference import default_model_candidate, default_model_path
+        # Only the ordinary managed launch can defer the optional bundled
+        # model. Preserve the same read-only boundary before creating storage.
+        if defer_default_model and not snapshot.similarity_auto and snapshot.library_readonly_db is None:
+            model = default_model_candidate()
+        else:
+            model = default_model_path()
         if model is not None:
             snapshot = replace(snapshot, similarity_model_file=model)
     if snapshot.similarity_model_file is not None:
@@ -252,7 +257,7 @@ def plan_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[st
     return paths
 
 
-def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[str, Path]:
+def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path, *, defer_default_model=False) -> dict[str, Path]:
     """Own only the empty managed parent marker after profile validation.
 
     App service owners later create each separate output root with their own
@@ -262,7 +267,8 @@ def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> di
     require_inside(profile_root)
     for value in (snapshot.cookie_file, snapshot.save_parent, snapshot.library_readonly_db, snapshot.library_image_root, snapshot.similarity_model_file):
         if value is not None: require_inside(value)
-    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
+    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True,
+                             defer_default_model=defer_default_model)
     paths = plan_storage(snapshot, profile_root)
     if paths:
         base = next(iter(paths.values())).parent
@@ -271,7 +277,7 @@ def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> di
     return paths
 
 
-def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
+def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path, *, defer_default_model=False) -> dict:
     """Pure, opt-in flat RunConfig kwargs for the native launcher/--check.
 
     Does not create roots, read Cookie bytes or override explicit CLI inputs.
@@ -284,7 +290,8 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
     require_inside(profile_root)
     for value in (snapshot.cookie_file, snapshot.save_parent, snapshot.library_readonly_db, snapshot.library_image_root, snapshot.similarity_model_file):
         if value is not None: require_inside(value)
-    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
+    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True,
+                             defer_default_model=defer_default_model)
     plan = plan_storage(snapshot, profile_root)
     values = {}
     if snapshot.cookie_file is not None:

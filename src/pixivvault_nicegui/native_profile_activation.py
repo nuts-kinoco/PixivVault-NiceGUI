@@ -15,6 +15,58 @@ from .native_startup import validate_profile_boundaries
 from .services import _APP_KEY
 
 
+class NativeMediaStartup:
+    """One per native launch. Keep consumers fenced until all media owners recover."""
+
+    def __init__(self):
+        self.checks = []
+        self.starts = []
+        self.task = None
+        self.ready = False
+        self.failed = False
+
+    def start(self, services):
+        if self.task is None and not services.closing:
+            self.task = asyncio.create_task(self._recover(services))
+            services.native_profile.start_startup_auth_check()
+        return self.task
+
+    async def _recover(self, services):
+        try:
+            if services.closing:
+                return
+            # These owners have disjoint roots. Drain every thread even if
+            # another check fails, before allowing shutdown to close owners.
+            results = await asyncio.gather(*(asyncio.to_thread(check) for check in self.checks),
+                                           return_exceptions=True)
+            if services.closing:
+                return
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            await services.refresh_library_snapshot()
+            if services.closing:
+                return
+            for start in self.starts:
+                start()
+            self.ready = True
+            auth = services.native_profile.startup_auth_task
+            if auth is None or auth.done():
+                services.start_discovery_initial_load()
+            else:
+                auth.add_done_callback(lambda _: services.start_discovery_initial_load())
+        except Exception:
+            # Never promote a partially verified library or enable dependent actions.
+            self.failed = True
+        finally:
+            self.checks.clear()
+            self.starts.clear()
+
+    async def drain(self):
+        if self.task is not None:
+            await asyncio.shield(self.task)
+
+
 class NativeProfileActivation:
     def __init__(self, app, binding, options):
         self.app = app

@@ -798,6 +798,13 @@ class NativeProfileBinding:
                             identity = adopted_identity
                     if (identity is not None and identity[0] is not None
                             and not self._closed and not self._applying_profile):
+                        # Publish the verified header immediately. Follow sync and its
+                        # scheduler handoff require the fully recovered media owners.
+                        media = getattr(getattr(self, '_shared_event_services', None), 'media_startup', None)
+                        if media is not None:
+                            await media.drain()
+                            if not media.ready or self._closed or self._applying_profile:
+                                return
                         await self.followup.after_confirmed(str(identity[0]))
                 if self._refresh_again is None:
                     return

@@ -59,6 +59,7 @@ def cookie_banner_second_line(status):
 class DemoShell:
     def __init__(self, services: ApplicationServices, *, track_client=True) -> None:
         self.services = services
+        self._startup = getattr(services, "media_startup", None)
         self.multiple_media = sum(owner is not None for owner in (
             services.managed_downloads, services.novel_jobs, services.ugoira)) > 1
         self.client = ui.context.client
@@ -166,7 +167,7 @@ class DemoShell:
                             'pv-hbtn').props('flat round data-testid=tab-history aria-label=直近のバックアップ')
                         history_available = self._tab_available('history')
                         control_tooltip(
-                            history, '直近のバックアップ' if history_available else 'この起動設定では利用できません')
+                            history, '直近のバックアップ' if history_available or self._starting() else 'この起動設定では利用できません')
                         history.props['aria-label'] = '直近のバックアップ'
                         history.set_enabled(history_available)
                         self.buttons['history'] = history
@@ -221,7 +222,7 @@ class DemoShell:
                                                on_click=lambda _, tab=key: self._select_navigation(tab))
                             button.classes("pv-tab pv-hit28").props(f"flat no-caps data-testid=tab-{key}")
                             button.set_enabled(available)
-                            if not available:
+                            if not available and not self._starting():
                                 button.tooltip("この起動設定では利用できません")
                             elif key in NAVIGATION_DESCRIPTIONS:
                                 description = NAVIGATION_DESCRIPTIONS[key]
@@ -235,7 +236,15 @@ class DemoShell:
                 else:
                     self.gallery = GalleryView(services, card_size=self.card_size, on_size_change=self.change_card_size)
             # 閲覧履歴（元 gui.py の閲覧履歴ボタン）は学習タブを開かずに、起動時から件数を出してダイアログを開く。
-            self._build_view_history()
+            if self._starting():
+                self.view_history_button.disable()
+                settings.disable()
+                automation.disable()
+                self._startup_notice = ui.label('保存作品とうごイラを確認中です。作者の検索・選択ができます。').props(
+                    'role=status data-testid=startup-check')
+                self.client.on_connect(self._finish_startup)
+            else:
+                self._build_view_history()
         self._attach_auth_status()
         self._visual_timer = (ui.timer(1.0, self._sync_visual_preference)
                               if getattr(services, 'visual_preference_available', False) else None)
@@ -253,8 +262,33 @@ class DemoShell:
         explicit = getattr(services, 'startup_automation', None)
         if explicit in PROCESSES:
             self.automation.open(explicit)
-        if getattr(services, 'preferences', None) is not None:
+        if not self._starting() and getattr(services, 'preferences', None) is not None:
             ui.timer(0, self.automation.show_hint, once=True)
+
+    def _starting(self):
+        return self._startup is not None and not self._startup.ready
+
+    async def _finish_startup(self):
+        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+            return
+        self._startup.start(self.services)
+        await self._startup.drain()
+        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+            return
+        if not self._startup.ready:
+            self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
+            return
+        self._startup_notice.delete()
+        self._cookie_help.set_text(self._cookie_banner_text())
+        with self.root:
+            self._build_view_history()
+        self.view_history_button.enable()
+        self.automation.settings_button.enable()
+        self.automation.button.enable()
+        for key, button in self.buttons.items():
+            button.set_enabled(self._tab_available(key))
+        self.job_views['download'].finish_startup()
+        self.automation.show_hint()
 
     def _build_db_banner(self):
         production, text = db_status(self.services)
@@ -300,13 +334,20 @@ class DemoShell:
                     document.getElementById('{self.buttons[tab].html_id}'))))""")
 
     async def _sync_visual_preference(self):
-        if not self.closed:
+        if not self.closed and not self._starting():
             await asyncio.to_thread(self.services.sync_visual_preference, account_only=True)
 
     def _log_pixiv_open(self, *_):
         if not self.closed:
             self.services.shared_log.append(
                 'ブラウザで Pixiv を開きました。PV拡張機能をお使いの場合、ページを開くと自動で Cookie が連携・更新されます。', level='info')
+
+    def _cookie_banner_text(self):
+        status = getattr(self.services, 'extension_bridge_status', 'disabled')
+        if self._starting() and status == 'disabled':
+            return '拡張機能の受信状態を確認中です。'
+        return ('PV拡張機能をご利用中の場合、cookies.txtの手動DLは不要です。\n'
+                + cookie_banner_second_line(status))
 
     def _build_cookie_banner(self):
         # Original gui.py cookie_banner: 青枠の情報帯。ヘッダーとタブバーの間。
@@ -315,9 +356,7 @@ class DemoShell:
             ui.icon('info_outline').classes('pv-banner-icon').style('color:var(--pv-auth-blue)')
             with ui.column().classes('gap-0').style('flex:1 1 0;min-width:0'):
                 ui.label('【Cookie未連携】').classes('pv-banner-title')
-                ui.label('PV拡張機能をご利用中の場合、cookies.txtの手動DLは不要です。\n'
-                         + cookie_banner_second_line(getattr(self.services, 'extension_bridge_status', 'disabled'))
-                         ).classes('pv-banner-body')
+                self._cookie_help = ui.label(self._cookie_banner_text()).classes('pv-banner-body')
             link = ui.link('', 'https://www.pixiv.net/', new_tab=True).classes('pv-pill').props(
                 'data-testid=cookie-banner-open aria-label=ブラウザでPixivを開く')
             with link:
@@ -372,7 +411,8 @@ class DemoShell:
         self._auth_gate_timer = ui.timer(2, profile.reconcile_busy_auth_status)
         self._attach_followup(profile)
         # Once per process, only for a STOP-fenced profile; a no-op otherwise.
-        profile.start_startup_auth_check()
+        if not self._starting():
+            profile.start_startup_auth_check()
 
     def _attach_followup(self, profile):
         followup = getattr(profile, 'followup', None)
@@ -426,7 +466,7 @@ class DemoShell:
                 dialog.delete()
 
     def open_preferences(self, *, focus_key=None):
-        if self.closed:
+        if self.closed or self._starting():
             return
         profile = getattr(self.services, 'native_profile', None)
         if profile is not None and self.profile_view is None:
@@ -634,6 +674,8 @@ class DemoShell:
         dialog.reflect_uid_file_at_startup()
 
     def _tab_available(self, tab: str) -> bool:
+        if self._starting() and tab != 'download':
+            return False
         services = self.services
         profile = getattr(services, 'profile_root', None) is not None
         return (tab in AVAILABLE_TABS and

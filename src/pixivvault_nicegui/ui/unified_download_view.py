@@ -227,10 +227,11 @@ class UnifiedDownloadView:
         self._empty_author_row = None
         self._loaded = False
         self._author_load_error = False
-        self._author_loading = False
+        self._author_loading = self._starting()
         self._last_rate_stopped = bool(getattr(getattr(self.services, '_request_retry', None), '_rate_stopped', False))
         self.engine_error = ""
-        self._provision_engine()
+        if not self._starting():
+            self._provision_engine()
         ui.add_css(CSS)
         self._build()
         self._subscribe()
@@ -242,6 +243,15 @@ class UnifiedDownloadView:
         self._first_load = ui.timer(0.05, self.reload, once=True)
 
     # ------------------------------------------------------------------ engine wiring
+    def _starting(self):
+        startup = getattr(self.services, "media_startup", None)
+        return startup is not None and not startup.ready
+
+    def finish_startup(self):
+        self._provision_engine()
+        self.render_all()
+        self._schedule_reload(force_counts=True)
+
     def _provision_engine(self):
         """実行台帳とエンジンを開く（開くだけ。実行も通信もしない）。無ければ実行ボタンを塞ぐ。"""
         services = self.services
@@ -615,7 +625,7 @@ class UnifiedDownloadView:
         return views.get("illustration") if isinstance(views, dict) else legacy
 
     def open_details(self, mode=None):
-        if self.closed:
+        if self.closed or self._starting():
             return False
         self._ensure_legacy()
         self._details_opener = self.bookmark_open_button if mode == "bookmark" else self.details_button
@@ -711,6 +721,10 @@ class UnifiedDownloadView:
             return False
         self._author_loading = False
         self._replace_authors(rows, account)
+        if self._starting():
+            self._loaded = True
+            self.render_all()
+            return True
         identify = getattr(self.services, "_confirm_bookmark_run_account", None)
         if callable(identify):
             try:
@@ -811,6 +825,8 @@ class UnifiedDownloadView:
 
     def run_block_reason(self):
         """実行できない理由（できるなら ""）。"""
+        if self._starting():
+            return "保存データの確認後に実行できます"
         if self.running:
             return "実行中です"
         if self.starting:
@@ -1177,6 +1193,8 @@ class UnifiedDownloadView:
         """「未フォロー作者を確認」: 従来のダイアログ（代表作つき・その場でフォロー）をそのまま開く。"""
         if self.closed:
             return False
+        if self._starting():
+            return False
         if self.unfollowed_view is None:
             from .unfollowed_authors_view import UnfollowedAuthorsView
             with self.client:
@@ -1297,7 +1315,7 @@ class UnifiedDownloadView:
         """0.4 秒ごと: エンジンの進捗イベントを取り込み、状態を画面へ写す。UI スレッドで呼ぶ。"""
         if self.closed or not self.active:
             return
-        if self._loaded and (self._counts_task is None or self._counts_task.done()):
+        if not self._starting() and self._loaded and (self._counts_task is None or self._counts_task.done()):
             revision = self._settled_save_revision()
             if revision is not None and revision not in (self._counts_revision, self._counts_failed_revision):
                 self._counts_task = asyncio.create_task(self._refresh_counts_after_save())
@@ -1486,7 +1504,7 @@ class UnifiedDownloadView:
                 entry = self._rows[uid]
                 if children[index] is not entry['row']:
                     entry['row'].move(target_index=index)
-                entry['count'].set_text(str(self.work_counts.get(uid, 0)))
+                entry['count'].set_text(self._count_text(uid))
         self._rows = {uid: self._rows[uid] for uid in visible}
         total = len(shown)
         if self._author_loading:
@@ -1507,6 +1525,11 @@ class UnifiedDownloadView:
             button.set_visibility(pages > 1)
             self._set_disabled(button, disabled)
         self._sync_marks()
+
+    def _count_text(self, uid):
+        if getattr(self.services, "media_startup", None) is not None and self._counts_at == float("-inf"):
+            return "—"
+        return str(self.work_counts.get(uid, 0))
 
     def _row(self, author, picked):
         uid = str(author["user_id"])
@@ -1543,7 +1566,7 @@ class UnifiedDownloadView:
             row.on("keydown.escape", js_handler=f"() => runMethod({name_tip.id}, 'hide', [])")
             id_label = ui.label(uid).classes("pv-ud-c-id")
             id_label.props["title"] = uid
-            count = ui.label(str(self.work_counts.get(uid, 0))).classes("pv-ud-c-count").props("data-testid=unified-row-count")
+            count = ui.label(self._count_text(uid)).classes("pv-ud-c-count").props("data-testid=unified-row-count")
             last_text = U.format_last_downloaded(local_stamp(author.get("last_downloaded")))
             last_label = ui.label(last_text).classes("pv-ud-c-last").props(
                 "data-testid=unified-row-last")
@@ -1660,7 +1683,7 @@ class UnifiedDownloadView:
 
     def _render_favorite_card(self):
         count = sum(1 for a in self.authors if a.get("is_favorite"))
-        self.favorite_count.set_text(f"{count} 人")
+        self.favorite_count.set_text("—" if self._author_loading else f"{count} 人")
 
     def render_controls(self):
         if self.closed:
@@ -1680,8 +1703,10 @@ class UnifiedDownloadView:
         self.run_button.props["aria-label"] = reason if reason else "実行"
         self.run_button.update()
         self.run_label.set_text("実行中" if self.running else "実行")
+        for button in (self.details_button, self.bm_unfollowed_button, self.bookmark_open_button):
+            self._set_disabled(button, self._starting())
         self.settings_button.set_visibility(
-            self.on_open_preferences is not None and self.engine is None)
+            not self._starting() and self.on_open_preferences is not None and self.engine is None)
         idle = not self.running
         paused = self.run_state == "paused"
         self._set_disabled(self.pause_button, idle or self.engine is None or self.run_state == "stopping")

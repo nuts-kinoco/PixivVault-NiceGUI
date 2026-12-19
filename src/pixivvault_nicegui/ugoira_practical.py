@@ -62,10 +62,10 @@ class UgoiraSelection:
     saved: dict | None = field(repr=False,default=None)
 
 class PracticalUgoiraJobs(ManagedUgoiraJobs):
-    def __init__(self,root,source,*,codec_python=None):
+    def __init__(self,root,source,*,codec_python=None,startup_checks=None):
         self.source=source
         self._fetch_state=local()
-        super().__init__(root,codec_python=codec_python)
+        super().__init__(root,codec_python=codec_python,startup_checks=startup_checks)
     def _spec(self,key):
         if re.fullmatch(r'[a-f0-9]{64}',key or '') is None: raise ManagedUgoiraError()
         folder=self.requests/key

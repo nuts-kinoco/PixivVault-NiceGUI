@@ -177,7 +177,7 @@ class ApplicationServices:
                  following_sync_root=None, pixiv_actions_mode='readonly',
                  managed_network_stop_scope=None, shared_network_stop_scope=None, legacy_copy_root=None,
                  scheduler_wait_for_auth=False, startup_stop_deadline=None,
-                 profile_root=None, _previous_services=None, _auth_retry_policy=None) -> None:
+                 profile_root=None, _previous_services=None, _auth_retry_policy=None, _startup=None) -> None:
         failed_queue_source_db = failed_queue_readonly_db
         if (type(pixiv_actions_mode) is not str or
                 pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -294,6 +294,7 @@ class ApplicationServices:
         self.extension_bridge = None
         self.extension_bridge_status = "disabled"
         self._startup_discovery_stop = Event()
+        self.media_startup = _startup
         self._startup_discovery_task = None
         self._public_images = None
         self._vault_images = None
@@ -772,10 +773,11 @@ class ApplicationServices:
                         raise ValueError("managed job request identity mismatch")
                     self._managed_job_records[job.job_id] = first
                 self._reconcile_interrupted_author_jobs()
-                snapshot, catalog, local = build_managed_library(self.managed_downloads)
-                self._publish_managed_library(snapshot, catalog, local,
-                    legacy_snapshot=self._legacy_library_snapshot,
-                    legacy_local=self._legacy_local_bookmarks, records=self._remote_records)
+                if _startup is None:
+                    snapshot, catalog, local = build_managed_library(self.managed_downloads)
+                    self._publish_managed_library(snapshot, catalog, local,
+                        legacy_snapshot=self._legacy_library_snapshot,
+                        legacy_local=self._legacy_local_bookmarks, records=self._remote_records)
             except BaseException:
                 self.close()
                 raise
@@ -854,7 +856,8 @@ class ApplicationServices:
         if ugoira_root is not None:
             from .ugoira_practical import PracticalUgoiraJobs
             try:
-                self.ugoira = PracticalUgoiraJobs(ugoira_root,ugoira_source,codec_python=ugoira_codec_python)
+                self.ugoira = PracticalUgoiraJobs(ugoira_root, ugoira_source, codec_python=ugoira_codec_python,
+                    startup_checks=_startup.checks if _startup is not None else None)
                 require_no_unmigrated_root_stop(self.ugoira.root)
                 from .pixiv_read_client import LivePixivReadClient
                 ugoira_reader = getattr(ugoira_source, 'reader', None)
@@ -915,9 +918,15 @@ class ApplicationServices:
                 from .notifications import NotificationDispatcher
                 self.notifications = NotificationDispatcher(self.preferences,backend=notification_backend)
                 from .shared_image_cache import SharedImageCache, DiskThumbnailCache
-                disk = (DiskThumbnailCache(image_cache_root,
-                    max_bytes=int(self.preferences.get_setting('pixiv_disk_thumbnail_cache_size_gb','12'))*1024**3)
-                    if image_cache_root is not None else None)
+                disk = None
+                if image_cache_root is not None:
+                    budget = int(self.preferences.get_setting('pixiv_disk_thumbnail_cache_size_gb','12'))*1024**3
+                    if _startup is None:
+                        disk = DiskThumbnailCache(image_cache_root, max_bytes=budget)
+                    else:
+                        def open_disk_cache():
+                            self.shared_image_cache.disk = DiskThumbnailCache(image_cache_root, max_bytes=budget)
+                        _startup.checks.append(open_disk_cache)
                 self.shared_image_cache = SharedImageCache(
                     max_bytes=int(self.preferences.get_setting('pixiv_shared_image_cache_size_mb','1024'))*1024**2,
                     disk=disk)
@@ -997,7 +1006,10 @@ class ApplicationServices:
                 if self.ranking_source is not None:
                     self.ranking_source.vault = self.external_vault
                 if self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']:
-                    self.external_vault.start_keeper()
+                    if _startup is None:
+                        self.external_vault.start_keeper()
+                    else:
+                        _startup.starts.append(self.external_vault.start_keeper)
             if self.managed_downloads is not None and (self.novel_jobs is not None or self.ugoira is not None):
                 from .author_media import AuthorMediaService
                 self.author_media = AuthorMediaService(self)
@@ -1804,6 +1816,8 @@ class ApplicationServices:
     async def drain_startup_discovery(self):
         self.closing = True
         self._startup_discovery_stop.set()
+        if self.media_startup is not None:
+            await self.media_startup.drain()
         if self._startup_discovery_task is not None:
             await asyncio.shield(self._startup_discovery_task)
 
@@ -2906,6 +2920,8 @@ class ApplicationServices:
         return policy is not None and policy._rate_stopped
 
     def _admit_managed_job(self, job):
+        if self.media_startup is not None and not self.media_startup.ready:
+            return False
         return self.managed_network_stop.admit_job(job) and not self.process_rate_stopped
 
     def _managed_job_finished(self, job):
@@ -5483,7 +5499,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                  managed_network_stop_scope=None, shared_network_stop_scope=None,
                  legacy_copy_root=None, scheduler_wait_for_auth=False,
                  startup_stop_deadline=None, profile_root=None, _previous_services=None,
-                 _auth_retry_policy=None) -> ApplicationServices:
+                 _auth_retry_policy=None, _startup=None) -> ApplicationServices:
     """Return resources scoped to the ASGI app; no-argument access is legacy."""
     global _services
     with _lock:
@@ -5510,7 +5526,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
-                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup)
             services = _services
         else:
             services = getattr(app.state, _APP_KEY, None)
@@ -5536,7 +5552,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
-                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy)
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup)
                 setattr(app.state, _APP_KEY, services)
         if services.closing:
             raise RuntimeError("application services are closed")

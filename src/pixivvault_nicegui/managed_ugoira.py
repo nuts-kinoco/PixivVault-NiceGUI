@@ -133,7 +133,7 @@ class ManagedUgoiraJobs:
     must call them off its UI loop. Snapshot/control keep JobService semantics.
     """
 
-    def __init__(self, root: Path, *, codec_python=None):
+    def __init__(self, root: Path, *, codec_python=None, startup_checks=None):
         from .ugoira_mp4 import default_codec_python
         self.codec_python = default_codec_python(codec_python)
         self.jobs = None
@@ -187,7 +187,10 @@ class ManagedUgoiraJobs:
             _fsync_dir(self.root)
             _fsync_dir(self.root.parent)
             self.jobs = JobService(job_request_runner(self.run), logical_path(self.root) / 'jobs.sqlite3')
-            self._recover()
+            if startup_checks is None:
+                self._recover()
+            else:
+                startup_checks.append(self._recover)
             self._inspect_diagnostics()
         except Exception:
             try:

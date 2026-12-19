@@ -82,7 +82,7 @@ def _validate_managed_paths(root: Path, cookie: Path) -> None:
         raise ValueError("managed storage must be outside the Cookie source directory")
 
 
-def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
+def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) -> RunConfig:
     parser = argparse.ArgumentParser(description="PixivVault-NiceGUI 独立デモ")
     parser.add_argument("--host", choices=["127.0.0.1", "::1"], default="127.0.0.1")
     parser.add_argument("--port", type=_port, default=8089)
@@ -167,7 +167,7 @@ def parse_args(argv: Sequence[str] | None = None) -> RunConfig:
             from .native_startup import validate_profile_boundaries
             snapshot = NativeProfileStore.peek(args.profile_root)
             try:
-                values = native_kwargs(snapshot, args.profile_root)
+                values = native_kwargs(snapshot, args.profile_root, defer_default_model=defer_default_model)
             except (NativeProfileReferenceUnavailable, NativeProfileSourceUnavailable):
                 values = {}
                 profile_reference_unavailable = True
@@ -564,8 +564,15 @@ def register_pages(learning_sandbox: Path | None = None,
     from pixivvault_nicegui.media_routes import register_media_routes
     from pixivvault_nicegui.services import get_services
     services_app = app
+    startup = None
+    if (_runtime_startups is None and desktop_enabled and native_profile is not None
+            and managed_network_stop_scope is not None and shared_network_stop_scope is not None
+            and pixiv_download_root is not None and library_readonly_db is None
+            and startup_tab == 'download' and startup_automation is None):
+        from .native_profile_activation import NativeMediaStartup
+        startup = NativeMediaStartup()
     if _runtime_startups is None:
-        add_startup = app.on_startup
+        add_startup = app.on_startup if startup is None else startup.starts.append
     else:
         from types import SimpleNamespace
         # Use the same constructor and ownership checks. Publish the new
@@ -757,7 +764,7 @@ def register_pages(learning_sandbox: Path | None = None,
             startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
             profile_root=getattr(getattr(native_profile, 'store', None), 'root', None),
             _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
-            scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
+            _startup=startup, scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
         if novel_download_root is not None and novel_source is not None:
             novel_source._reader.close()
@@ -770,12 +777,22 @@ def register_pages(learning_sandbox: Path | None = None,
             services.configure_save_exports(save_export_root,bookmark_account_id)
             add_startup(services.save_exports.start)
         if similarity_index_root is not None:
-            services.configure_similarity_index(similarity_index_root,
-                model_file=similarity_model_file, provider=similarity_provider)
+            if (startup is not None and native_profile.launch_snapshot.similarity_model_file is None
+                    and not similarity_auto):
+                def verify_bundled_model():
+                    from .egara_inference import default_model_path
+                    model = default_model_path()
+                    if model is not None and model == similarity_model_file and not services.closing:
+                        services.configure_similarity_index(similarity_index_root,
+                            model_file=model, provider=similarity_provider)
+                startup.checks.append(verify_bundled_model)
+            else:
+                services.configure_similarity_index(similarity_index_root,
+                    model_file=similarity_model_file, provider=similarity_provider)
             # 元 gui.py:6344-6346: 自動実行が ON（既定）なら起動時に起こす。モデルが無ければ何もしない。
             # 設定の保存先があるときは設定が決める（旧 profile の「自動」印で OFF を打ち消さない）。
             services.similarity_auto_flag = bool(similarity_auto) and services.preferences is None
-            if _runtime_startups is None:
+            if _runtime_startups is None and startup is None:
                 app.on_startup(services.start_similarity_auto)
             else:
                 add_startup(services.start_similarity_auto)
@@ -784,7 +801,7 @@ def register_pages(learning_sandbox: Path | None = None,
         from .pixiv_read_client import LivePixivReadClient
         if (services.managed_downloads is not None and services.preferences is not None
                 and isinstance(services.live_client, LivePixivReadClient)):
-            if _runtime_startups is None:
+            if _runtime_startups is None and startup is None:
                 app.on_startup(services.start_metadata_auto)
             else:
                 add_startup(services.start_metadata_auto)
@@ -797,7 +814,7 @@ def register_pages(learning_sandbox: Path | None = None,
             def bind_profile_loop():
                 native_profile.bind_loop(asyncio.get_running_loop())
 
-            add_startup(bind_profile_loop)
+            app.on_startup(bind_profile_loop)
         bridge_wanted = extension_bridge_wanted(extension_bridge, extension_bridge_auto, services.preferences)
         if extension_bridge_auto and not bridge_wanted:
             services.extension_bridge_status = 'setting_off'
@@ -845,7 +862,8 @@ def register_pages(learning_sandbox: Path | None = None,
                     if native_profile is not None and services.closed:
                         native_profile.close()
 
-        add_startup(services.start_discovery_initial_load)
+        if startup is None:
+            add_startup(services.start_discovery_initial_load)
         app.on_shutdown(close_services)
         from .ui.tailwind_candidates import register_tailwind_asset
         from .ui.element_update_handlers import reuse_update_signatures
@@ -928,7 +946,7 @@ def _launch_config(argv: Sequence[str] | None) -> RunConfig:
     if argv is None and sys.platform == 'win32' and not sys.argv[1:]:
         from .native_startup import native_entry_arguments
 
-        return replace(parse_args(native_entry_arguments([])), implicit_profile=True)
+        return replace(parse_args(native_entry_arguments([]), defer_default_model=True), implicit_profile=True)
     return parse_args(argv)
 
 
@@ -1076,7 +1094,7 @@ def _run(config, argv, progress, owner_cleanup):
             snapshot = store.snapshot()
             unavailable = False
             try:
-                values = native_kwargs(snapshot, config.profile_root)
+                values = native_kwargs(snapshot, config.profile_root, defer_default_model=config.implicit_profile)
             except (NativeProfileReferenceUnavailable, NativeProfileSourceUnavailable):
                 values = {}
                 unavailable = True
@@ -1172,7 +1190,7 @@ def _run(config, argv, progress, owner_cleanup):
                                        deadline=deadline, cancel=cancel)
                 check_startup_cancel(cancel)
                 if not storage_ready:
-                    step(lambda: provision_storage(snapshot, config.profile_root))
+                    step(lambda: provision_storage(snapshot, config.profile_root, defer_default_model=config.implicit_profile))
                 if save_parent is not None and scope is not None:
                     retry_startup_lock(lambda: step(lambda: bind_new_native_storage(scope, save_parent)),
                                        deadline=deadline, cancel=cancel)

@@ -54,13 +54,27 @@ def _default_digest(path, identity):
         return file_digest(stream, 'sha256').hexdigest()
 
 
-def default_model_path() -> Path | None:
+def default_model_candidate() -> Path | None:
+    """Reserve the read-only path at startup. This does not approve the model."""
     from .native_startup import _application_folder
     from .test_owner_runtime import require_inside
 
     path = _application_folder() / 'models' / 'egara_bb.onnx'
     try:
         require_inside(path)
+        identity = _default_identity(path)
+        if not 0 < identity[2] <= 2 * 1024**3:
+            return None
+        return path
+    except (OSError, ValueError):
+        return None
+
+
+def default_model_path() -> Path | None:
+    path = default_model_candidate()
+    if path is None:
+        return None
+    try:
         identity = _default_identity(path)
         if not 0 < identity[2] <= 2 * 1024**3:
             return None
