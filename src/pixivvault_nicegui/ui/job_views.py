@@ -70,6 +70,21 @@ def _novel_identity(job):
     return job.title or job.target_id, job.target_id
 
 
+def _job_selection_name(job, title):
+    # A late author label can replace the work title for several distinct
+    # rows. Say the existing visible work/target ID, without exposing an
+    # opaque job key or an arbitrary target path.
+    target = job.target_id
+    if job.kind == "novel-export":
+        _, visible_details = _novel_identity(job)
+        if visible_details != target:
+            return f"ジョブを選択：{title}（{visible_details}）"
+    if isinstance(target, str) and re.fullmatch(r'[1-9][0-9]{0,19}', target) and title != target:
+        kind = "作品ID" if job.kind == "pixiv-illust" else "対象ID"
+        return f"ジョブを選択：{title}（{kind} {target}）"
+    return f"ジョブを選択：{title}"
+
+
 def _accepted_author_id(services, job):
     """Project only a bound, immutable accepted Pixiv author ID; never infer it.
 
@@ -905,7 +920,7 @@ class QueueView:
                         title = ui.label(display_title).classes("pv-job-title")
                         title.props["title"] = display_title
                         if checkbox is not None:
-                            checkbox.props["aria-label"] = f"ジョブを選択：{display_title}"
+                            checkbox.props["aria-label"] = _job_selection_name(job, display_title)
                         state = ui.label().classes("pv-job-state").props("data-testid=job-state")
                         with state:
                             tooltip = ui.tooltip().props("data-testid=job-error-tooltip")
@@ -1123,7 +1138,7 @@ class QueueView:
                 checkbox.set_visibility(self.selection_mode)
                 checkbox.set_value(job.job_id in self.selected)
                 checkbox.set_enabled(not self.bulk_busy)
-                checkbox.props["aria-label"] = f"ジョブを選択：{display_title}"
+                checkbox.props["aria-label"] = _job_selection_name(job, display_title)
                 checkbox.props["data-selection-revision"] = str(self.selection_revision)
                 checkbox.update()
                 show_order = not self.selection_mode and job.state == "queued"

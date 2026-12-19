@@ -22,7 +22,7 @@ from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed, Summary
 from nicegui import background_tasks, ui
 
 from .management_dialog import dismiss_focus_js
-from .action_controls import page_navigation
+from .action_controls import label_compact_select, page_navigation
 
 from ..image_events import source_matches
 from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
@@ -399,7 +399,7 @@ class LearningView:
                 with ui.row().classes('w-full'):
                     self.review_text = ui.input('タイトル・タグで検索', on_change=lambda _: self._review_filter_changed()).props('outlined dense data-testid=learning-review-query')
                     self.review_period = ui.select({'today':'今日','7d':'直近7日','30d':'直近30日','all':'すべて','session':'この学習セッション'},value='all',on_change=lambda _:self._review_filter_changed()).props('outlined dense data-testid=learning-review-period')
-                    self.review_period.props['aria-label'] = '学習の振り返り期間'
+                    label_compact_select(self.review_period, '学習の振り返り期間')
                 self.review_status = ui.label().props('role=status data-testid=learning-review-status')
                 self.review_columns, self.review_bodies, self.review_pagers = {}, {}, {}
                 with ui.row().classes('w-full items-start no-wrap') as self.review_content:

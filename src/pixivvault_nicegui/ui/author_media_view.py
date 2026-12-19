@@ -8,6 +8,7 @@ from .artwork_status import DETAIL_UNCONFIRMED
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..author_media import AuthorMediaCandidate, AuthorTargetChanged, AuthorZipSettingChanged
 from .job_views import _accepted_call, _browser_event
+from .action_controls import label_compact_select
 
 
 class AuthorMediaView:
@@ -50,7 +51,7 @@ class AuthorMediaView:
             self.zip_revision=None
             with ui.row():
                 self.zip_choice=ui.select({'inherit':'ZIP: 全体設定に従う','on':'ZIP: この作者を有効','off':'ZIP: この作者を無効'},value='inherit').props('data-testid=author-zip-choice')
-                self.zip_choice.props['aria-label'] = 'この作者のZIP保存設定'
+                label_compact_select(self.zip_choice, 'この作者のZIP保存設定')
                 self.zip_save=ui.button('ZIP設定を保存').props('data-testid=author-zip-save')
             with ui.row().classes('items-center'):
                 self.setting_status=ui.label().classes('pv-subtitle').props('role=status data-testid=author-media-setting-status')

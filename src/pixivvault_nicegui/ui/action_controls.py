@@ -1,6 +1,7 @@
 """Shared action hierarchy and compact dialog controls."""
 
 from contextlib import contextmanager
+from html import escape
 
 from nicegui import ui
 from nicegui.elements.dialog import Dialog
@@ -236,6 +237,18 @@ def page_navigation(page, page_count, on_change, *, hide_single=False, testid=No
 
 def outlined_input(*args, **kwargs):
     return ui.input(*args, **kwargs).props('outlined dense')
+
+
+def label_compact_select(control, label: str):
+    # On the non-editable QSelect, aria-label attrs go on the wrapper, not
+    # the focusable combobox. Use QSelect's for prop and a native label,
+    # with no floating label, layout change, or client event listener.
+    target = f'{control.html_id}-combobox'
+    control.props['for'] = target
+    relation = ui.html(escape(label), tag='label').style(
+        'position:absolute;width:1px;height:1px;padding:0;margin:-1px;'
+        'overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;pointer-events:none')
+    relation.props['for'] = target
 
 
 def outlined_select(*args, **kwargs):

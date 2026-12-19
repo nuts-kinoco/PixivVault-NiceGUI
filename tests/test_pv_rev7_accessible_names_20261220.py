@@ -61,9 +61,17 @@ async def test_search_and_selection_controls_have_nonvisual_names(scene, factory
         if placeholder is not None:
             assert control.props.get('placeholder') == placeholder
             assert isinstance(control, ui.input)
+            assert control.props.get('aria-label') == label
         else:
             assert isinstance(control, ui.select)
-        assert control.props.get('aria-label') == label
+            native_id = control.props.get('for')
+            assert native_id == f'{control.html_id}-combobox'
+            native_label, = (e for e in client.elements.values()
+                             if isinstance(e, ui.html) and e.props.get('tag') == 'label'
+                             and e.props.get('for') == native_id)
+            assert native_label.content == label
+            assert native_label.style['position'] == 'absolute'
+            assert native_label.style['clip'] == 'rect(0,0,0,0)'
 
 
 @pytest.mark.asyncio
@@ -87,11 +95,54 @@ async def test_queue_row_selection_name_follows_visible_job_title(scene, tmp_pat
             checkbox = row['checkbox']
             assert not checkbox.props.get('label')
             assert not checkbox.visible
-            assert checkbox.props.get('aria-label') == 'ジョブを選択：最初の作品（"試験"）'
+            assert checkbox.props.get('aria-label') == 'ジョブを選択：最初の作品（"試験"）（対象ID 101）'
             presented[job.job_id] = '後から届いた表示名'
             view.refresh()
             assert view.rows[job.job_id]['checkbox'] is checkbox
-            assert checkbox.props.get('aria-label') == 'ジョブを選択：後から届いた表示名'
+            assert checkbox.props.get('aria-label') == 'ジョブを選択：後から届いた表示名（対象ID 101）'
+    finally:
+        release.set()
+        jobs.close()
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('kind','targets','visible_title','expected_suffixes'), [
+    ('pixiv-illust', ('101', '102'), '同じ作者', ('作品ID 101', '作品ID 102')),
+    ('novel-export', ('101:TXT', '101:EPUB'), '小説 101', ('小説 · TXT · ID 101', '小説 · EPUB · ID 101')),
+], ids=['same-author', 'same-novel-with-two-formats'])
+async def test_queue_selection_distinguishes_rows_with_the_same_title(
+        scene, tmp_path, kind, targets, visible_title, expected_suffixes):
+    from types import SimpleNamespace
+
+    release = Event()
+    def runner(_job, controls):
+        while not release.wait(.01):
+            controls.checkpoint()
+        return 'fixture-receipt'
+
+    jobs = JobService(runner, storage=tmp_path / 'same-author-jobs.sqlite')
+    first = jobs.enqueue(kind, targets[0], title='作品1')
+    second = jobs.enqueue(kind, targets[1], title='作品2')
+    same_author = {job.job_id: visible_title for job in (first, second)} if kind == 'pixiv-illust' else {}
+    services = SimpleNamespace(jobs=jobs, artworks=(), queue_log=None,
+                               managed_job_author_names=lambda _rows: same_author)
+    try:
+        with scene(QueueView, services) as (_client, view):
+            view.enter_selection()
+            for job, suffix in zip((first, second), expected_suffixes):
+                row = view.rows[job.job_id]
+                assert row['title'].text == visible_title
+                assert row['checkbox'].props.get('aria-label') == f'ジョブを選択：{visible_title}（{suffix}）'
+            view._select_job_event(SimpleNamespace(args={
+                'epoch': str(view.epoch),
+                'selectionRevision': str(view.selection_revision),
+                'viewGeneration': str(view.view_generation),
+                'value': True,
+            }), second.job_id)
+            assert view.selected == {second.job_id}
+            assert not view.rows[first.job_id]['checkbox'].value
+            assert view.rows[second.job_id]['checkbox'].value
     finally:
         release.set()
         jobs.close()
