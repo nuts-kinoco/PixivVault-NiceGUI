@@ -109,6 +109,43 @@ def _replace_zip(source, target, check):
             delay = min(delay * 2, 0.08)
 
 
+def _regular_file_id(path):
+    """Identity of a regular directory entry, independent of its number of links."""
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not info.st_ino
+            or getattr(info, 'st_file_attributes', 0) & 0x400):
+        raise ValueError('expected regular file')
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _remove_created_file(path, expected):
+    """Remove only an entry we published, never a replacement or reparse path."""
+    try:
+        _safe_path(path.parent)
+        current = _regular_file_id(path)
+        if current[:2] != expected[:2]:
+            return True  # a different file is not ours to remove
+        if current != expected:
+            return False  # another writer may have changed these bytes
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _assert_appendable_legacy_names(source):
+    # zipfile decodes non-UTF-8 central directory names as CP437 (byte 0x5C is
+    # a backslash). On Windows it normalizes that character when reserializing,
+    # although in CP932 it may be a byte inside an ordinary Japanese character.
+    # Do not guess the original encoding or rewrite any member.
+    with ZipFile(source) as archive:
+        for member in archive.infolist():
+            if not member.flag_bits & 0x800 and chr(0x5C) in member.orig_filename:
+                raise JobFailure(reason_code='author_zip_legacy_name')
+
+
 def _json(path, value):
     temp = path.with_name(uuid4().hex + '.tmp')
     _write(temp, json.dumps(value, ensure_ascii=False).encode())
@@ -664,6 +701,9 @@ class AuthorStorage:
                 owners[name] = proof
                 names.append(name)
             index[proof] = [target.name, names]
+        if old and additions:
+            _safe_path(old, file=True)
+            _assert_appendable_legacy_names(old)
         required = (old_id[2] if old else 0) + sum(r.size for r in additions)
         if additions and shutil.disk_usage(self.ledger).free < required:
             raise OSError(errno.ENOSPC, 'author archive')
@@ -680,6 +720,7 @@ class AuthorStorage:
                     if old:
                         with old.open('rb') as source:
                             shutil.copyfileobj(source, stream, 1 << 20)
+                        _assert_appendable_legacy_names(stream)
                     with ZipFile(stream, 'a' if old else 'w', ZIP_DEFLATED, allowZip64=True) as archive:
                         for row in additions:
                             _safe_path(row.path, file=True)
@@ -966,9 +1007,21 @@ class AuthorStorage:
                     self._clear_stage(temp, fragment_id, record_id)
             if _digest(path) != row.digest:
                 raise TargetExistsConflict()
-        for link, master in links.items():
-            _safe_path(link.parent)
-            link.parent.mkdir(parents=True, exist_ok=True)
-            _safe_path(master, file=True)
-            os.link(master, link)
-            linked_pair(master, link)
+        created = []
+        try:
+            for link, master in links.items():
+                _safe_path(link.parent)
+                link.parent.mkdir(parents=True, exist_ok=True)
+                _safe_path(link.parent)
+                _safe_path(master, file=True)
+                identity = _regular_file_id(master)
+                os.link(master, link)
+                created.append((link, identity))
+                linked_pair(master, link)
+        except BaseException:
+            # Do not use linked_pair for rollback: link count is precisely
+            # what may have invalidated a link made by this attempt.
+            cleaned = [_remove_created_file(link, identity) for link, identity in reversed(created)]
+            if not all(cleaned):
+                raise JobFailure(reason_code='bookmark_link_rollback_unconfirmed') from None
+            raise

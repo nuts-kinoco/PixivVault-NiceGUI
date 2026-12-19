@@ -71,6 +71,10 @@ class StorageMoveDestinationExistsError(StorageMoveError):
     """Destination already contains a PixivVault-NiceGUI directory."""
 
 
+class StorageMoveRollbackError(StorageMoveError):
+    """A failed migration could not verify removal of its new copies."""
+
+
 class StorageMoveOwnershipError(StorageMoveError):
     """Source or destination ownership/STOP boundaries forbid migration."""
 
@@ -307,9 +311,9 @@ def _direct_outputs(base):
     return files
 
 
-def _copy_direct(files, src_parent, dst_parent, stage, cancel_event):
+def _copy_direct(files, src_parent, dst_parent, stage, cancel_event, published):
+    from .author_storage import _regular_file_id, linked_pair
     from .managed_downloads import _safe_path
-    from .author_storage import _new
     plans = []
     for source, (size, peer) in files.items():
         _check_cancel(cancel_event)
@@ -317,7 +321,6 @@ def _copy_direct(files, src_parent, dst_parent, stage, cancel_event):
         _safe_path(target, file=True)
         link = dest_peer = None
         if peer:
-            from .author_storage import linked_pair
             link = linked_pair(source, peer)
             dest_peer = native_io_path(dst_parent) / peer.relative_to(native_io_path(src_parent))
             _safe_path(dest_peer, file=True)
@@ -335,13 +338,28 @@ def _copy_direct(files, src_parent, dst_parent, stage, cancel_event):
         plans.append((candidate, target, dest_peer))
     _check_cancel(cancel_event)
     for candidate, target, dest_peer in plans:
+        _check_cancel(cancel_event)
         _safe_path(target.parent)
         target.parent.mkdir(parents=True, exist_ok=True)
-        _new(native_io_path(candidate), target)
+        _safe_path(target.parent)
+        staged_file = native_io_path(candidate)
+        identity = _regular_file_id(staged_file)
+        # Record each published path immediately. The POSIX exclusive-link
+        # path is recorded before unlinking the stage, which can also fail.
+        if os.name == 'nt':
+            staged_file.rename(target)
+            published.append((target, identity))
+        else:
+            os.link(staged_file, target)
+            published.append((target, identity))
+            staged_file.unlink()
         if dest_peer:
             _safe_path(dest_peer.parent)
             dest_peer.parent.mkdir(parents=True, exist_ok=True)
+            _safe_path(dest_peer.parent)
             os.link(target, dest_peer)
+            published.append((dest_peer, identity))
+            linked_pair(target, dest_peer)
 
 
 def inspect_storage_move(
@@ -651,11 +669,22 @@ def copy_and_verify_storage(
             raise StorageMoveDestinationExistsError(
                 '移動先にすでに PixivVault-NiceGUI フォルダが存在するため、上書きを防いで中止しました。'
             )
-        _copy_direct(direct, src_parent, dst_parent, stage, cancel_event)
-        verified_count += len(direct)
-        verified_bytes += sum(size for size, _ in direct.values())
-        native_io_path(stage).rename(native_io_path(dst_base))
-        promoted = True
+        from .author_storage import _remove_created_file
+        published = []
+        try:
+            _copy_direct(direct, src_parent, dst_parent, stage, cancel_event, published)
+            verified_count += len(direct)
+            verified_bytes += sum(size for size, _ in direct.values())
+            _check_cancel(cancel_event)
+            native_io_path(stage).rename(native_io_path(dst_base))
+            promoted = True
+        except BaseException:
+            cleaned = [_remove_created_file(path, identity) for path, identity in reversed(published)]
+            if not all(cleaned):
+                raise StorageMoveRollbackError(
+                    'コピーの取り消しを確認できません。元の保存先の設定のままです。移動先を確認してください。'
+                ) from None
+            raise
         return StorageMoveResult(
             source_parent=src_parent,
             dest_parent=dst_parent,
