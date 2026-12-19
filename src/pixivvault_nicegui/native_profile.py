@@ -163,7 +163,7 @@ def _create_marker(root: Path, marker: str, identity: bytes) -> None:
 
 
 def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
-                  *, live_paths: bool, legacy_live_paths: bool = True) -> None:
+                  *, live_paths: bool, legacy_live_paths: bool = True) -> NativeProfileSnapshot:
     if not isinstance(snapshot, NativeProfileSnapshot) or type(snapshot.revision) is not int or snapshot.revision < 0:
         raise NativeProfileError('保存された設定の形式が不正です。')
     if (snapshot.similarity_provider not in ('auto', 'cuda', 'cpu')
@@ -190,6 +190,14 @@ def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
             raise NativeProfileSourceUnavailable('参照用のデータベースのコピーを確認してください。') from None
     if snapshot.cookie_file is not None:
         validate_media_roots(profile_root, snapshot.cookie_file.parent)
+    # Resolve only for a usable image source. The returned launch settings
+    # pass the same storage fences as a selection, but are never persisted.
+    if (live_paths and snapshot.similarity_model_file is None and snapshot.save_parent is not None
+            and (snapshot.cookie_file is not None or snapshot.library_readonly_db is not None)):
+        from .egara_inference import default_model_path
+        model = default_model_path()
+        if model is not None:
+            snapshot = replace(snapshot, similarity_model_file=model)
     if snapshot.similarity_model_file is not None:
         if snapshot.save_parent is None:
             raise NativeProfileError('解析には専用の保存先が必要です。')
@@ -208,6 +216,7 @@ def _check_config(snapshot: NativeProfileSnapshot, profile_root: Path,
         raise NativeProfileReferenceUnavailable('自動解析にはモデルの選択が必要です。')
     if live_paths and snapshot.save_parent is not None:
         plan_storage(snapshot, profile_root)
+    return snapshot
 
 
 def default_save_parent(profile_root: Path) -> Path:
@@ -253,7 +262,7 @@ def provision_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> di
     require_inside(profile_root)
     for value in (snapshot.cookie_file, snapshot.save_parent, snapshot.library_readonly_db, snapshot.library_image_root, snapshot.similarity_model_file):
         if value is not None: require_inside(value)
-    _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
+    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
     paths = plan_storage(snapshot, profile_root)
     if paths:
         base = next(iter(paths.values())).parent
@@ -275,7 +284,7 @@ def native_kwargs(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict:
     require_inside(profile_root)
     for value in (snapshot.cookie_file, snapshot.save_parent, snapshot.library_readonly_db, snapshot.library_image_root, snapshot.similarity_model_file):
         if value is not None: require_inside(value)
-    _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
+    snapshot = _check_config(snapshot, _absolute(profile_root, kind='directory'), live_paths=True)
     plan = plan_storage(snapshot, profile_root)
     values = {}
     if snapshot.cookie_file is not None:

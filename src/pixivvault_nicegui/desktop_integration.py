@@ -675,11 +675,11 @@ class PystrayFactory:
     def __call__(self,on_show,on_exit):
         try:
             import pystray
-            from PIL import Image, ImageDraw
+            from PIL import Image
         except ImportError:
             raise DesktopUnavailable('タスクトレイの実行依存がありません。') from None
-        image=Image.new('RGB',(64,64),(52,152,219))
-        ImageDraw.Draw(image).rectangle((16,16,48,48),fill=(41,128,185))
+        with Image.open(Path(__file__).parent / 'assets' / 'icon.png') as source:
+            image = source.convert('RGBA')
         ready = Event()
         startup_lock = Lock()
         class DiagnosticIcon(pystray.Icon):

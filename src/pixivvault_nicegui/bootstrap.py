@@ -1080,6 +1080,7 @@ def _run(config, argv, progress, owner_cleanup):
                 unavailable = True
             if (snapshot.revision != config.profile_revision or
                     unavailable != config.profile_reference_unavailable or
+                    values.get('similarity_model_file') != config.similarity_model_file or
                     any(getattr(config, key) != value for key, value in values.items())):
                 raise ValueError('起動設定が変更されました。もう一度起動してください。')
             validate_profile_boundaries(config.profile_root, snapshot, values)
@@ -1426,6 +1427,7 @@ def _run(config, argv, progress, owner_cleanup):
             title="PixivVault" if config.profile_root is not None else "PixivVault-NiceGUI / 移植デモ",
             # NiceGUIではwindow_sizeの指定だけでもnativeが有効になる。
             window_size=window_size,
+            favicon=Path(__file__).parent / "assets" / "icon.ico",
             binding_refresh_interval=None,
         )
     except (ValueError, OSError):
