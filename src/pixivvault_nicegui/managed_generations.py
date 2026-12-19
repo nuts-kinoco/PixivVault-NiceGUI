@@ -716,6 +716,8 @@ class ManagedGenerations:
             total = 0
             names = {'receipt.json'}
             folder = path.parent
+            storage = getattr(self, 'author_storage', None)
+            binding = storage.binding(receipt['author_id'], digest) if storage and verify_complete else None
             for index, item in enumerate(receipt['files'], 1):
                 if type(item) is not dict or item.keys() != _FILE_KEYS:
                     raise ValueError()
@@ -731,7 +733,12 @@ class ManagedGenerations:
                 names.add(name)
                 total += item['bytes']
                 if verify_complete:
-                    data = _read_bounded(folder / name, MAX_PAGE_BYTES)
+                    if binding and binding[1][index-1] is not None:
+                        data = storage.read(binding, index-1, item)
+                        if not native_io_path(folder / name).exists():
+                            names.remove(name)
+                    else:
+                        data = _read_bounded(folder / name, MAX_PAGE_BYTES)
                     if (len(data) != item['bytes'] or
                             hashlib.sha256(data).hexdigest() != item['sha256'] or
                             _image(data)[1:] != (item['format'], item['width'], item['height'])):
@@ -742,6 +749,10 @@ class ManagedGenerations:
                 raise ValueError()
         except (ValueError, TypeError, UnicodeError, RecursionError):
             raise ManagedDownloadError('generation receipt rejected') from None
+        if pieces[0] == 'outputs' and 'generation' in receipt:
+            # A sealed generation copied into the pre-index namespace must
+            # never reappear as a second, independent completed work.
+            raise ManagedDownloadError('duplicate completed artwork rejected')
         if pre_index and 'generation' in receipt:
             raise ManagedDownloadError('active generation index missing')
         return {'work_id': wid, 'relative_receipt': relative,

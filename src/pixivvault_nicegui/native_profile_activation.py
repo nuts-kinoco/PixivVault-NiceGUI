@@ -176,6 +176,22 @@ class NativeProfileActivation:
             if lease:
                 tray.release_idle_jobs(lease)
 
+    async def convert_storage(self, expected_revision):
+        async with self._transition:
+            services = self.current_services()
+            if (self._stopping or services.closing or self.binding._closed or
+                    self.binding.store.snapshot().revision != expected_revision):
+                return '保存先を再確認してください。'
+            storage = getattr(services.managed_downloads, 'author_storage', None)
+            if storage is None:
+                return '保存先とアカウントを設定してください。'
+            with self._hold_idle_jobs(services) as idle:
+                if not idle or services.batch_run_active():
+                    return JOBS_BUSY
+                result = await asyncio.to_thread(storage.convert)
+                await services.refresh_library_snapshot()
+                return result
+
     async def save(self, persist):
         """Reserve the running queues before persisting a changed profile."""
         async with self._transition:

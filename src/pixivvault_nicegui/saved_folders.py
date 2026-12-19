@@ -80,7 +80,10 @@ def saved_folder_choices(services):
     by_root = {}
     for key, label, owner, root, _ in members:
         target = root
-        if base is not None and key != 'readonly' and not root.is_dir():
+        if base is not None and key in ('artwork', 'novel', 'ugoira') and getattr(
+                services.managed_downloads, 'author_storage', None) is not None:
+            target = base.parent
+        elif base is not None and key != 'readonly' and not root.is_dir():
             if key in ('legacy-zip', 'exports'):
                 continue
             target = base

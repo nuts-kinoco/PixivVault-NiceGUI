@@ -516,6 +516,8 @@ class DesktopIntegration:
         if original_quarantine:
             if target != self._original_quarantine or not io_target.is_dir():
                 raise DesktopActionRejected('旧ごみ箱の保存場所を確認できません。')
+        elif getattr(self, 'author_storage', None) and self.author_storage.can_open(target):
+            pass
         elif not any(target==root or target.is_relative_to(root) for root in self.allowed_roots):
             raise DesktopActionRejected('保存先の範囲外です。')
         if not io_target.exists(): raise DesktopActionRejected('保存場所が見つかりませんでした。')

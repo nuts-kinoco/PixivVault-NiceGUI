@@ -37,12 +37,14 @@ def source(owner,identity):
         if json.loads(_read_bounded(pages/PAGE_MARKER,4096),object_pairs_hook=_json_unique)!=PAGE_IDENTITY:
             raise ValueError('viewer source owner rejected')
         folder=native_io_path(owner.root)/relative.rsplit('/',1)[0]
-        row,actual=_read(folder,wid,page,count,None)
+        row,actual=_read(folder,wid,page,count,None,owner)
         if actual!=expected:raise ValueError('viewer page proof changed')
         r=row['record'];entry=row['file']
         if row.get('original_name') is not None and name is not None and row['original_name']!=name:
             raise ValueError('original filename changed')
-        data=_read_bounded(folder/entry['name'],entry['bytes'])
+        storage = getattr(owner, 'author_storage', None)
+        binding = storage.binding(r['author_id'], actual) if storage else None
+        data = storage.read(binding, 0, entry) if binding else _read_bounded(folder/entry['name'],entry['bytes'])
         meta=dict(work_id=wid,author_id=r['author_id'],author_name=r['author_name'],title=r['title'])
         owner.assert_page_visible(wid,page)
         return meta,data,row['saved_at'],entry['name'].rsplit('.',1)[1]
@@ -114,7 +116,9 @@ def publish(ex,saved,*,use_work_folder,original_loader=None):
         original_name(name)
     identity=dict(work_id=saved.work_id,page_no=saved.page_no,page_count=saved.source_page_count,
                   receipt=relative,sha256=saved.receipt_sha256,use_work_folder=use_work_folder,original_name=name)
-    with ex.s.managed_downloads.work_lock(saved.work_id):
+    from .managed_root_writer import writer_fence
+    owner = ex.s.managed_downloads
+    with writer_fence(owner.root), owner.work_lock(saved.work_id):
         return _publish_identity(ex,root,identity)
 
 
@@ -122,15 +126,23 @@ def _publish_identity(ex,root,identity):
     meta,data,date,ext=source(ex.s.managed_downloads,identity)
     body_sha=sha256(data).hexdigest()
     manifest=native_io_path(ex.root)/(digest(identity)+'.viewer-export.json')
+    owner = ex.s.managed_downloads
+    storage = getattr(owner, 'author_storage', None)
+    if storage and not storage.binding(meta['author_id'], identity['sha256']):
+        storage.convert(only_author=meta['author_id'])
+        if not storage.binding(meta['author_id'], identity['sha256']):
+            raise ValueError('viewer publication unavailable')
     if manifest.exists():
         old=read(ex,manifest.name)
         if old['identity']!=identity:raise ValueError('viewer export changed')
-        ex._owned_bytes(root/old['output']['relative'],body_sha)
+        if not storage:
+            ex._owned_bytes(root/old['output']['relative'],body_sha)
         return manifest.name
     folder_name=author_folder(ex,meta,root)
     target=destination(identity,meta,ext,folder_name)
     output=dict(relative=target,sha256=body_sha,bytes=len(data))
-    publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
+    if not storage:
+        publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
     value=dict(version=1,identity=identity,author_folder=folder_name,output=output,saved_at=datetime.now(timezone.utc).isoformat())
     encoded=packet(value)
     def existing(path):
@@ -189,6 +201,13 @@ def recent(ex):
 def saved_folder(ex,manifest):
     value=read(ex,manifest);relative=PurePosixPath(value['output']['relative'])
     root=_owned(ex);target=root/relative
+    owner = ex.s.managed_downloads
+    storage = getattr(owner, 'author_storage', None)
+    if storage:
+        meta, _, _, _ = source(owner, value['identity'])
+        binding = storage.binding(meta['author_id'], value['identity']['sha256'])
+        if binding:
+            return logical_path(storage.location(binding, 0).parent)
     # Current user-editable projection may differ from source; do not overwrite,
     # but still reject unsafe links and missing targets when opening its folder.
     _safe_path(target,file=True)

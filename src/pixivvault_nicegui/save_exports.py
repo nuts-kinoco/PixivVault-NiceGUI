@@ -247,6 +247,9 @@ class SaveExports:
             self._reported_warnings[aid]=message
 
     def status_messages(self):
+        storage = getattr(self.s.managed_downloads, 'author_storage', None)
+        if storage is not None:
+            return tuple(storage.warnings.copy().values())
         return tuple(key+'：'+reason for key,reason in self.scan_errors.copy().items())+tuple('作者'+key+'：'+reason for key,reason in self.scan_warnings.copy().items())
 
     @contextmanager
@@ -550,6 +553,8 @@ class SaveExports:
                 return job
 
     def scan(self):
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return
         self._cycle_errors={};self._cycle_warnings={}
         try:
             result=self._scan()
@@ -665,6 +670,8 @@ class SaveExports:
         return self._publication_completed(job)
 
     def scan_authors(self,author_id=None):
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return set()
         source=getattr(self.s.author_media,'completed_projection_sources',None)
         if source is None:return set()
         outcomes={}
@@ -772,6 +779,8 @@ class SaveExports:
                     if self.s.ugoira.current(wid,fmt) is not None:self.enqueue_media(kind,wid,fmt,value['author_id'],dependencies=batch)
 
     def start(self):
+        if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
+            return
         if self.thread is not None:return
         def loop():
             while not self.stop.is_set():

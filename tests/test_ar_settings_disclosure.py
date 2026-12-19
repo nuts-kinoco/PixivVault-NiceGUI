@@ -86,7 +86,7 @@ async def test_specialist_controls_out_of_daily_path_but_available(tmp_path, mon
 
 @pytest.mark.asyncio
 async def test_folder_summary_tracks_active_not_just_selected_destination(tmp_path, monkeypatch):
-    from pixivvault_nicegui.native_profile import NativeProfileStore, ROOT_NAMES, STORAGE_FOLDER
+    from pixivvault_nicegui.native_profile import NativeProfileStore
     from pixivvault_nicegui.native_startup import NativeProfileBinding
 
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -104,23 +104,23 @@ async def test_folder_summary_tracks_active_not_just_selected_destination(tmp_pa
             view.pick_folder = lambda: new
             view.open()
             assert 'いまの保存先（原画）' in {getattr(n, 'text', '') for n in view.dialog.descendants()}
-            original = ROOT_NAMES['pixiv_download_root']
+            # Originals now live directly in the selected folder.
             current = _find(view, 'native-profile-active-folder')
             change = _find(view, 'native-profile-change-folder')
             pending = _find(view, 'native-profile-pending-folder')
-            assert current.text == str(active / STORAGE_FOLDER / original)
+            assert current.text == str(active)
             assert not change.value and not pending.visible
             assert view.folder_button in change.descendants()
             change.open()
             await view.choose_folder()
             change.close()
             assert store.snapshot().save_parent == new
-            assert current.text == str(active / STORAGE_FOLDER / original)
-            assert pending.visible and str(new / STORAGE_FOLDER / original) in pending.text
+            assert current.text == str(active)
+            assert pending.visible and str(new) in pending.text
             assert pending not in change.descendants()
             binding.launch_snapshot = store.snapshot()
             view._sync_values()
-            assert current.text == str(new / STORAGE_FOLDER / original)
+            assert current.text == str(new)
             assert not pending.visible
     finally:
         client.delete()

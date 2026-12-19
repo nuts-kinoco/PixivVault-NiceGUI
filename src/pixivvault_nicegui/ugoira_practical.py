@@ -62,7 +62,8 @@ class UgoiraSelection:
     saved: dict | None = field(repr=False,default=None)
 
 class PracticalUgoiraJobs(ManagedUgoiraJobs):
-    def __init__(self,root,source,*,codec_python=None,startup_checks=None):
+    def __init__(self,root,source,*,codec_python=None,startup_checks=None,author_storage=None):
+        self.author_storage = author_storage
         self.source=source
         self._fetch_state=local()
         super().__init__(root,codec_python=codec_python,startup_checks=startup_checks)
@@ -174,6 +175,11 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             context.checkpoint()
             current=self.current(spec['work_id'],spec['output'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
+            storage_owner = getattr(self, 'author_storage', None)
+            if storage_owner is not None:
+                from dataclasses import replace
+                entry = self.entry(replace(job, state='done', result=result))
+                storage_owner.publish_media(job, 'ugoira', entry, context.cancel_checkpoint)
             return result
         finally:
             self._fetch_state.allowed=False
@@ -349,14 +355,18 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         def add(data,delay,mime='image/png'):
             images.append(dict(src='data:'+mime+';base64,'+base64.b64encode(data).decode(),delay=delay))
         result_folder=(self.root/entry.get('gif_receipt',entry['proof']['receipt'])).parent
+        owner = getattr(self, 'author_storage', None)
+        read = owner.media_reader('ugoira', entry) if owner else _read_bounded
         if entry['actual_output']=='gif':
-            with Image.open(BytesIO(_read_bounded(result_folder/'animation.gif',MAX_ARCHIVE_BYTES))) as gif:
+            with Image.open(BytesIO(read(result_folder/'animation.gif',MAX_ARCHIVE_BYTES))) as gif:
                 for index in range(gif.n_frames):
                     gif.seek(index)
                     png=BytesIO()
                     gif.convert('RGBA').save(png,format='PNG')
                     add(png.getvalue(),gif.info.get('duration',0))
         elif output=='mp4':
+            if owner:
+                read(result_folder/'animation.mp4',MAX_ARCHIVE_BYTES)
             packet=json.loads(_read_bounded(result_folder/'receipt.json',MAX_INTENT_BYTES*2))
             data=_read_bounded(result_folder/'decoded_frames.zip',MAX_ARCHIVE_BYTES)
             with zipfile.ZipFile(BytesIO(data)) as archive:
@@ -366,7 +376,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             source=self._find_source(job,inspection,lambda:None)
             folder=(self.frames.root/source.relative_receipt).parent
             for frame in inspection.frames:
-                data=_read_bounded(folder/frame.filename,storage.MAX_SINGLE_FRAME_BYTES)
+                data=read(folder/frame.filename,storage.MAX_SINGLE_FRAME_BYTES)
                 mime={'png':'image/png','webp':'image/webp'}.get(frame.filename.rsplit('.',1)[-1].lower(),'image/jpeg')
                 add(data,frame.delay_ms,mime)
         if self.current(spec['work_id'],spec['output'])!=entry: raise ManagedUgoiraError()

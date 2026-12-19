@@ -521,6 +521,7 @@ class NativeProfileBinding:
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
             view.move_profile_storage = self.move_profile_storage
+            view.convert_storage = getattr(self, 'convert_storage', None)
             view.import_cookie = self.import_cookie
             if view.import_cookie is not None:
                 view.recovery_available = self.can_check_auth_recovery

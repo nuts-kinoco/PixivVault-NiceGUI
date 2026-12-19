@@ -33,12 +33,20 @@ async def enqueue(services):
 async def download(services):
     job = await enqueue(services)
     result = await asyncio.to_thread(terminal, services.static_jobs, job.job_id)
-    assert (services.managed_downloads.root / result.result).is_file()
+    assert result.state == 'done', result.error_code
+    receipt = services.managed_downloads.root / result.result
+    assert receipt.is_file()
+    assert not tuple(receipt.parent.glob('page-*'))
+    archive = services.managed_downloads.root.parent.parent / f'Test({AUTHOR}).zip'
+    from zipfile import ZipFile
+    with ZipFile(archive) as saved:
+        assert saved.testzip() is None
+        assert len(saved.namelist()) == 1 and saved.namelist()[0].startswith(f'Synthetic({WORK}).')
     assert [w.work_id for w in (await services.refresh_library_snapshot()).works] == [WORK]
 
 
 @pytest.mark.parametrize('case', [
-    'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure',
+    'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
 ])
 def test_live_folder(tmp_path, monkeypatch, case):
     register = bootstrap.register_pages
@@ -81,7 +89,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
             else:
                 root = parent / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root']
                 assert panel().folder_value.text == str(parent)
-                assert panel().active_folder.text == str(root)
+                assert panel().active_folder.text == str(parent)
                 assert services.managed_downloads.root == root
                 assert binding.saved_folder_context()[0] == parent / STORAGE_FOLDER
             await binding.startup_auth_task
@@ -107,9 +115,41 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 client.pixivvault_shell.open_preferences()
                 panel().pick_folder = lambda: first
                 await panel().choose_folder()
+                if case == 'convert':
+                    from test_author_storage_20261219 import open_writer, Job, Context
+                    prior = open_writer(first, native=False)
+                    image = (prior.root / prior.run(Job(), Context())).parent / 'page-1.png'
+                    original_bytes = image.read_bytes()
+                    prior.close()
                 panel().pick_file = lambda: cookie
                 await panel().choose_cookie()
                 old = await check(first)
+                if case == 'convert':
+                    assert [row.work_id for row in old.library_snapshot().works] == ['123']
+                    assert not list(first.glob('*.zip'))
+                    client.pixivvault_shell.open_preferences()
+                    button = next(e for e in client.elements.values()
+                                  if e.props.get('data-testid') == 'native-convert-zip')
+                    callback = next(e.handler for e in button._event_listeners.values() if e.type == 'click')
+                    status = next(e for e in client.elements.values()
+                                  if e.props.get('data-testid') == 'native-convert-zip-status')
+
+                    async def convert(expected):
+                        callback(None)
+                        async with asyncio.timeout(20):
+                            await asyncio.sleep(.05)
+                            while not button.enabled:
+                                await asyncio.sleep(.05)
+                        assert f'ZIP変換済み {expected} 作者' in status.text, status.text
+                    await convert(1)
+                    archive = first / 'tester(456).zip'
+                    assert archive.is_file()
+                    before = archive.read_bytes()
+                    await convert(0)
+                    assert archive.read_bytes() == before and image.read_bytes() == original_bytes
+                    assert [row.work_id for row in old.library_snapshot().works] == ['123']
+                    assert any(choice.path == first for choice in old.saved_folder_choices())
+                    return
                 if case == 'busy':
                     admit, entered, release = Event(), Event(), Event()
                     jobs = old.static_jobs

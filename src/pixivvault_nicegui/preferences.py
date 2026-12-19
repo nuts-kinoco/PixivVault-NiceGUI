@@ -59,7 +59,7 @@ SPECS = (
     PreferenceSpec('nana7mi_shaft_refresh_interval_hours', '借用アカウント自動更新間隔', '24', ('1','6','12','24','48'), '保存'),
     PreferenceSpec('novel_save_format', '小説の保存形式', 'epub', ('epub','txt','both'), '保存'),
     PreferenceSpec('ugoira_save_format', 'うごイラの保存形式', 'gif', ('gif','mp4','folder'), '保存'),
-    PreferenceSpec('zip_all_after_download', '作者のダウンロード完了後ZIPにする', '0', ('0','1'), '保存'),
+    PreferenceSpec('zip_all_after_download', '全作者の作品をZIPに保存する', '1', ('0','1'), '保存'),
     PreferenceSpec('bookmark_download_mode', 'ブックマークの保存方法', 'direct', ('direct','link'), '保存'),
     PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開いた時に自動更新', '1', ('0','1'), '通信'),
     PreferenceSpec('auto_following_sync', '認証確認後にフォロー中リストを自動同期', '1', ('0','1'), '通信'),

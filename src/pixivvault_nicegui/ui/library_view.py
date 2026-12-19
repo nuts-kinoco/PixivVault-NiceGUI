@@ -577,7 +577,9 @@ class LibraryView(ViewerController):
             if (not self.closed and self.active and
                     captured_epoch == self._zip_export_epoch):
                 self.zip_export_status.set_text(
-                    '専用のZIP出力先に旧形式の作者ZIPを作成しました。元の管理画像は保持しています')
+                    '保存先の作者ZIPを確認しました。元の管理画像は保持しています'
+                    if getattr(getattr(self.services, 'managed_downloads', None), 'author_storage', None)
+                    else '専用のZIP出力先に旧形式の作者ZIPを作成しました。元の管理画像は保持しています')
             return True
         finally:
             self._zip_export_busy = False

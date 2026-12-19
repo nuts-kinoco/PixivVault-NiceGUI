@@ -8,6 +8,8 @@ def measure_managed_capacities(owner, author_ids):
     reader=getattr(owner, 'saved_receipts_with_dates_tolerant', owner.saved_receipts_with_dates)
     receipts=reader()
     targets=set(author_ids); totals={};failed=set()
+    archives = set()
+    storage = getattr(owner, 'author_storage', None)
     # The tolerant catalog can omit an entire unreadable work. Recover only its
     # authenticated receipt metadata to identify the author; never publish a
     # partial sum when the author cannot be established.
@@ -28,6 +30,13 @@ def measure_managed_capacities(owner, author_ids):
         author=receipt['author_id']
         if author not in targets:continue
         try:
+            binding = storage.binding(author, digest) if storage else None
+            if binding and binding[0].lower().endswith('.zip'):
+                path = storage.location(binding, 0)
+                if path not in archives:
+                    totals[author] = totals.get(author, 0) + path.stat().st_size
+                    archives.add(path)
+                continue
             measured_author,size=owner.measure_active_receipt_bytes(relative,digest)
             if measured_author!=author:raise ValueError('author changed')
             totals[author]=totals.get(author,0)+size

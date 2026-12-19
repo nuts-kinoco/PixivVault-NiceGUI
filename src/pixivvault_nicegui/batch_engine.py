@@ -151,7 +151,29 @@ class ServicesPort:
 
     def enqueue(self, candidate, operation_id):
         record = getattr(candidate, 'record', None)
-        if record is not None:        # a bookmark: the managed illustration path, as the old screen does
+        if record is not None:
+            storage = getattr(self.s.managed_downloads, 'author_storage', None)
+            if storage:
+                from .bookmark_run import media_format
+                account = self.s.save_exports.account
+                scope = AccountScope(account, self.s.live_client)
+                self.verify_author_scope(scope)
+                storage.remember_bookmark(operation_id, candidate.author_id, candidate.kind, candidate.work_id)
+                if candidate.kind != 'illustration':
+                    fmt = media_format(self.s, candidate.kind)
+                    with request_scope(checkpoint=self.s._save_read_checkpoint, wait_for_save_gate=True):
+                        if candidate.kind == 'novel':
+                            from .novel_save_presentation import NovelSavePresentation
+                            presentation = NovelSavePresentation(self.s)
+                            presentation.select(candidate.work_id, candidate.author_id)
+                            selection = presentation.preview(candidate.work_id, fmt)
+                            self.verify_author_scope(scope)
+                            job = self.s.enqueue_novel_export(selection.intent, operation_id)
+                        else:
+                            selection = self.s.ugoira.preview(candidate.work_id, candidate.author_id, fmt)
+                            self.verify_author_scope(scope)
+                            job = self.s.enqueue_ugoira_selection(selection, operation_id)
+                    return job.job_id, True
             job, created = self.s.enqueue_managed_download(record, operation_id, return_created=True)
             return job.job_id, bool(created)
         job, created, _ = self.s.enqueue_author_media(candidate, operation_id, origin='follow')
@@ -161,6 +183,9 @@ class ServicesPort:
         """Classify one visibility of this execution’s frozen bookmark input."""
         from .bookmark_run import classify
         owner = self.s.managed_downloads
+        if getattr(owner, 'author_storage', None):
+            from .bookmark_run import classify_native
+            return classify_native((r for r in records if r.visibility == visibility), self.s)
 
         def saved(work_id):
             try:
@@ -754,7 +779,10 @@ class BatchRunEngine:
         self.ledger.update_author(run_id, row_id, state='listing', account_id=handle.account_id)
         self._emit(handle, 'author_start', index=index, total=total, author_id=row_id)
         try:
-            rows = self.port.list_bookmarks(ROW_VISIBILITY[row_id], None if bookmarks is None else bookmarks.records)
+            records = None if bookmarks is None else bookmarks.records
+            if records is not None and self.target_type in ('illust', 'novel'):
+                records = tuple(row for row in records if (row.kind == 'novel') == (self.target_type == 'novel'))
+            rows = self.port.list_bookmarks(ROW_VISIBILITY[row_id], records)
         except Exception as error:
             self._check_stop(error)
             raise

@@ -270,6 +270,80 @@ def _required_bytes(total_bytes: int, file_count: int, reserve_bytes: int | None
     return total_bytes + reserve
 
 
+def _direct_outputs(base):
+    """Copy only paths referenced by this installation. Never walk the selected parent."""
+    from .author_storage import LEDGER, _load, _target, _ID, linked_pair
+    from .managed_downloads import _safe_path
+    ledger = native_io_path(base / LEDGER)
+    files = {}
+    try:
+        _safe_path(ledger)
+        if ledger.exists():
+            for path in ledger.glob('*.json'):
+                if not _ID.fullmatch(path.stem):
+                    continue
+                entries = _load(path)
+                for key, (container, names) in entries.items():
+                    if key.endswith('.master'):
+                        continue
+                    if not (container.lower().endswith((f'({path.stem}).zip', f'({path.stem})'))
+                            or re.fullmatch(r'☆ブックマーク\([1-9][0-9]{0,19}\)', container)):
+                        raise ValueError()
+                    for number, name in enumerate(names):
+                        source = _target(ledger.parent.parent, container, name)
+                        if source not in files:
+                            master = entries.get(key + '.master')
+                            peer = None
+                            if master:
+                                if not master[0].endswith(f'({path.stem})'):
+                                    raise ValueError()
+                                peer = _target(ledger.parent.parent, master[0], master[1][number])
+                                linked_pair(source, peer)
+                            else:
+                                _safe_path(source, file=True)
+                            files[source] = source.stat().st_size, peer
+    except (OSError, TypeError, ValueError, AttributeError):
+        raise StorageMoveVerificationError('作者ZIP・作品ファイルの参照先を確認できません。') from None
+    return files
+
+
+def _copy_direct(files, src_parent, dst_parent, stage, cancel_event):
+    from .managed_downloads import _safe_path
+    from .author_storage import _new
+    plans = []
+    for source, (size, peer) in files.items():
+        _check_cancel(cancel_event)
+        target = native_io_path(dst_parent) / source.relative_to(native_io_path(src_parent))
+        _safe_path(target, file=True)
+        link = dest_peer = None
+        if peer:
+            from .author_storage import linked_pair
+            link = linked_pair(source, peer)
+            dest_peer = native_io_path(dst_parent) / peer.relative_to(native_io_path(src_parent))
+            _safe_path(dest_peer, file=True)
+            if dest_peer.exists() or target.exists():
+                raise StorageMoveDestinationExistsError('移動先に同名のブックマークがあります。')
+        if target.exists():
+            if _hash_regular_file(source) != _hash_regular_file(target):
+                raise StorageMoveDestinationExistsError('移動先に内容の異なる同名の作品があります。')
+            continue
+        candidate = stage / (uuid4().hex + '.part')
+        proof = _copy_regular_file(source, candidate, cancel_event=cancel_event, source_link=link)
+        if (proof[1] != size or _hash_regular_file(candidate, cancel_event=cancel_event) != proof
+                or _hash_regular_file(source, cancel_event=cancel_event, source_link=link) != proof):
+            raise StorageMoveVerificationError('作者ZIP・作品ファイルのコピーを確認できません。')
+        plans.append((candidate, target, dest_peer))
+    _check_cancel(cancel_event)
+    for candidate, target, dest_peer in plans:
+        _safe_path(target.parent)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _new(native_io_path(candidate), target)
+        if dest_peer:
+            _safe_path(dest_peer.parent)
+            dest_peer.parent.mkdir(parents=True, exist_ok=True)
+            os.link(target, dest_peer)
+
+
 def inspect_storage_move(
     source_parent: Path,
     dest_parent: Path,
@@ -283,8 +357,9 @@ def inspect_storage_move(
         source_parent, dest_parent, profile_root=profile_root,
     )
     rel_dirs, rel_files, work_count, _ = _scan_storage_tree(src_base)
-    file_count = len(rel_files)
-    total_bytes = sum(size for _, size in rel_files)
+    direct = _direct_outputs(src_base)
+    file_count = len(rel_files) + len(direct)
+    total_bytes = sum(size for _, size in rel_files) + sum(size for size, _ in direct.values())
     required = _required_bytes(total_bytes, file_count, reserve_bytes)
     usage_fn = shutil.disk_usage if disk_usage_fn is None else disk_usage_fn
     try:
@@ -499,8 +574,9 @@ def copy_and_verify_storage(
             '移動先にすでに PixivVault-NiceGUI フォルダが存在するため、上書きを防いで中止しました。別のフォルダを選んでください。'
         )
     rel_dirs, rel_files, work_count, source_links = _scan_storage_tree(src_base)
-    file_count = len(rel_files)
-    total_bytes = sum(size for _, size in rel_files)
+    direct = _direct_outputs(src_base)
+    file_count = len(rel_files) + len(direct)
+    total_bytes = sum(size for _, size in rel_files) + sum(size for size, _ in direct.values())
     extra_binding = (
         owner_binding_bytes is not None
         and not any(rel == OWNER_MARKER for rel, _ in rel_files)
@@ -575,6 +651,9 @@ def copy_and_verify_storage(
             raise StorageMoveDestinationExistsError(
                 '移動先にすでに PixivVault-NiceGUI フォルダが存在するため、上書きを防いで中止しました。'
             )
+        _copy_direct(direct, src_parent, dst_parent, stage, cancel_event)
+        verified_count += len(direct)
+        verified_bytes += sum(size for size, _ in direct.values())
         native_io_path(stage).rename(native_io_path(dst_base))
         promoted = True
         return StorageMoveResult(

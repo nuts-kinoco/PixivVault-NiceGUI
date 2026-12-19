@@ -179,6 +179,10 @@ class NovelSavePresentation:
             raise NovelPresentationError()
         return title, author
 
+    def _reader(self, saved):
+        owner = getattr(self.services.novel_jobs, 'author_storage', None)
+        return owner.media_reader('novel', saved) if owner else _read_bounded
+
     def read_saved(self, entry):
         if type(entry) is not NovelLibraryEntry:
             raise NovelPresentationError()
@@ -193,11 +197,11 @@ class NovelSavePresentation:
         folder = folder.parent
         if current.metadata is not None:
             from .novel_saved_reader import read_bundle
-            text, _ = read_bundle(folder, current)
+            text, _ = read_bundle(folder, current, self._reader(current))
         elif "novel.txt" in current.output_names:
-            text = _read_bounded(folder / "novel.txt", _MAX_OUTPUT).decode("utf-8", errors="strict")
+            text = self._reader(current)(folder / "novel.txt", _MAX_OUTPUT).decode("utf-8", errors="strict")
         elif current.output_names == ("novel.epub",):
-            data = _read_bounded(folder / "novel.epub", _MAX_OUTPUT)
+            data = self._reader(current)(folder / "novel.epub", _MAX_OUTPUT)
             with zipfile.ZipFile(BytesIO(data)) as archive:
                 chapter = archive.getinfo("OEBPS/Text/chapter.xhtml")
                 if chapter.file_size > _MAX_CHAPTER:
@@ -220,6 +224,6 @@ class NovelSavePresentation:
         self.read_saved(entry)  # verify the active generation before local asset reads
         from .novel_saved_reader import read_bundle
         folder = (self.services.novel_jobs.store.root / entry.saved.relative_receipt).parent
-        _, images = read_bundle(folder, entry.saved) if entry.saved.metadata else ('', ())
+        _, images = read_bundle(folder, entry.saved, self._reader(entry.saved)) if entry.saved.metadata else ('', ())
         self.read_saved(entry)  # reject a generation change during the read
         return images

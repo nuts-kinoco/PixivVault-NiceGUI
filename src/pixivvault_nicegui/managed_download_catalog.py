@@ -21,7 +21,7 @@ from .pixiv_read_client import IMAGE_LIMIT
 
 _ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
-_PATH = re.compile(r"(?:outputs|generations)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json\Z")
+_PATH = re.compile(r"(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json\Z")
 _DECODE = BoundedSemaphore(2)
 _CACHE_LIMIT = 32 * 1024 * 1024
 _MAX_SOURCE = IMAGE_LIMIT
@@ -214,6 +214,10 @@ class ManagedDownloadCatalog:
         if len(raw)!=entry['bytes'] or hashlib.sha256(raw).hexdigest()!=entry['sha256']:
             raise MediaUnavailable('saved image changed')
         target=Path(self._writer.root)/relative.rsplit('/',1)[0]/entry['name']
+        if getattr(self._writer, 'author_storage', None) is not None:
+            binding = self._writer.author_binding(receipt, digest)
+            if binding:
+                target = self._writer.author_storage.location(binding, source_page)
         with self._lock:
             if self._closed:raise MediaUnavailable('catalog closed')
         return target
@@ -384,4 +388,20 @@ def build_managed_library(writer):
     receipts = snapshot.receipts if snapshot is not None else writer.saved_receipts()
     catalog = ManagedDownloadCatalog(writer, receipts, snapshot=snapshot)
     ordered = tuple(sorted(catalog.works.values(), key=lambda item: item.last_backup or "", reverse=True))
-    return LibrarySnapshot(ordered), catalog, tuple(item.artwork for item in ordered)
+    capacities = {}
+    storage = getattr(writer, 'author_storage', None)
+    if storage:
+        archives = set()
+        for work in ordered:
+            aid = work.author_id
+            _, receipt, digest = catalog._entries[work.work_id]
+            binding = storage.binding(aid, digest)
+            size = work.capacity_bytes
+            if binding and binding[0].lower().endswith('.zip'):
+                path = storage.checked_location(binding, 0)
+                if path in archives:
+                    continue
+                archives.add(path)
+                size = path.stat().st_size
+            capacities[aid] = capacities.get(aid, 0) + size
+    return LibrarySnapshot(ordered, author_capacities=capacities), catalog, tuple(item.artwork for item in ordered)

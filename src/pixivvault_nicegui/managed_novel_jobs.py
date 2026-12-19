@@ -268,7 +268,8 @@ class ManagedNovelJobs:
     illustration/ugoira/legacy root. Run enqueue/current off the UI loop.
     """
 
-    def __init__(self, root: Path, source: FixtureNovelSource):
+    def __init__(self, root: Path, source: FixtureNovelSource, *, author_storage=None):
+        self.author_storage = author_storage
         _require(type(source) in (FixtureNovelSource, PinnedNovelSource))
         self.root = Path(root)
         _require(self.root.is_absolute() and self.root.parent != self.root)
@@ -450,6 +451,14 @@ class ManagedNovelJobs:
                 # explicit Stop never enters this path and never becomes done.
                 try:
                     saved = self._verified(intent, pending) if pending is not None else None
+                    if saved is not None and self.author_storage:
+                        binding = self.author_storage.binding(saved.author_id, saved.receipt_sha256)
+                        if not binding:
+                            saved = None
+                        else:
+                            for number, row in enumerate(json.loads(_read_bounded(
+                                    self.store.root / saved.relative_receipt, 65536))['outputs']):
+                                self.author_storage.read(binding, number, row)
                     if saved is not None:
                         self._activate(job, intent, pending)
                 except Exception:
@@ -621,6 +630,8 @@ class ManagedNovelJobs:
         with self._lock:
             proof = deepcopy(self._journal["jobs"][job.job_id]["pending"])
         _require(saved == self._verified(intent, proof))
+        if self.author_storage:
+            self.author_storage.publish_media(job, 'novel', saved, context.cancel_checkpoint)
 
         def activate():
             with self._lock:

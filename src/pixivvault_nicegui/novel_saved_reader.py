@@ -7,17 +7,17 @@ from .managed_downloads import _read_bounded
 from .novel_storage import NovelStorageIntegrityError
 
 
-def read_bundle(folder, saved):
+def read_bundle(folder, saved, read=_read_bounded):
     text = None
     images = []
     for name in saved.output_names:
         if name.endswith('.txt'):
-            text = _read_bounded(folder / name, 32 * 1024 * 1024).decode('utf-8-sig')
+            text = read(folder / name, 32 * 1024 * 1024).decode('utf-8-sig')
         elif name.startswith('images/'):
-            images.append(_read_bounded(folder / name, 8 * 1024 * 1024))
+            images.append(read(folder / name, 8 * 1024 * 1024))
     epub = next((name for name in saved.output_names if name.endswith('.epub')), None)
     if epub and (text is None or not images):
-        with zipfile.ZipFile(BytesIO(_read_bounded(folder / epub, 32 * 1024 * 1024))) as archive:
+        with zipfile.ZipFile(BytesIO(read(folder / epub, 32 * 1024 * 1024))) as archive:
             members = archive.infolist()
             if len(members) > 310 or sum(i.file_size for i in members) > 32 * 1024 * 1024:
                 raise NovelStorageIntegrityError()

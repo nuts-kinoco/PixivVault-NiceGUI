@@ -301,6 +301,9 @@ class AuthorMediaService:
                             saved_update_date=current[3] if current else old.update_date if old else None,
                             deleted=old.deleted if old else False,
                             files_present=True if current else old.files_present if old else None)
+                    storage = getattr(s.managed_downloads, 'author_storage', None)
+                    if storage and current is None and old is None:
+                        difference = storage.existing(author_id, wid, work.get('title'), work['page_count'])
                     payload = dict(work, expected_relative_receipt=current[0] if current else None,
                                    expected_receipt_sha256=prior)
                 elif getattr(s,'ugoira',None) is not None:

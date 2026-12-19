@@ -5,8 +5,7 @@ new, and never touches `last_downloaded`. The engine reuses its per-author rows 
 visibility, under a fixed ID (`1` = 公開 / `2` = 非公開). A bookmarks run never mixes with real authors, and
 the ledger never stamps a `bookmarks` run.
 
-Only illustrations / manga (type 0 and 1) are bookmark-saved by the managed pipeline; ugoira and novel
-bookmarks are not candidates here (novels have their own save screen).
+The native destination supports all three media owners. Isolated static-only runs retain their own scope.
 """
 from __future__ import annotations
 
@@ -36,11 +35,45 @@ class BookmarkCandidate:
 
     @property
     def key(self):
-        return self.work_id
+        return self.work_id if self.kind == 'illustration' else self.kind + ':' + self.work_id
 
     @property
     def eligible(self):
         return self.difference in (Difference.NEW, Difference.UPDATED, Difference.RESTORED, Difference.MISSING)
+
+
+def classify_native(records, services):
+    storage = services.managed_downloads.author_storage
+    out = []
+    skipped = 0
+    for record in records:
+        aid, wid = record.author_id, record.remote_id
+        kind = ('novel' if record.kind == 'novel' else
+                'ugoira' if record.illustration_type == 2 else 'illustration')
+        if kind == 'illustration' and (not record.page_count_known or record.illustration_type not in (0, 1)):
+            continue
+        if storage._candidates(aid):
+            skipped += 1
+            difference = Difference.SKIPPED
+        elif kind == 'illustration':
+            current = services.managed_downloads.verified_saved_receipt(wid)
+            difference = (Difference.SKIPPED if current else
+                          storage.existing(aid, wid, record.title, record.page_count))
+        else:
+            fmt = media_format(services, kind)
+            difference = Difference.SKIPPED if services.author_media._proof(kind, wid, fmt) else Difference.NEW
+        out.append(BookmarkCandidate(wid, aid, record.title, record.visibility, difference, record=record,
+                                     kind=kind, page_count=record.page_count, work_type=record.illustration_type or 0))
+    if skipped:
+        storage.warnings['bookmark'] = f'作者ZIPがあるためブックマーク {skipped} 件をスキップしました。'
+    return tuple(out)
+
+
+def media_format(services, kind):
+    if kind == 'novel':
+        return services.preferences.get_setting('novel_save_format', 'epub').upper()
+    output = services.preferences.get_setting('ugoira_save_format', 'gif')
+    return 'frames' if output == 'folder' else output
 
 
 def classify(records, *, is_saved):

@@ -704,6 +704,14 @@ class ApplicationServices:
                 self.managed_downloads = ManagedPixivDownloads(
                     Path(pixiv_download_root), live_client, resolve_record=self._resolve_managed_record)
                 self.managed_downloads._unreadable_observer = self._observe_managed_unreadable
+                if profile_root is not None:
+                    from .author_storage import AuthorStorage
+                    from .native_profile import ROOT_NAMES, STORAGE_FOLDER
+                    root = self.managed_downloads.root
+                    if root.name == ROOT_NAMES['pixiv_download_root'] and root.parent.name == STORAGE_FOLDER:
+                        storage = AuthorStorage(self, self.managed_downloads)
+                        self.managed_downloads.author_storage = storage
+                        self.managed_downloads._generations.author_storage = storage
                 if self._legacy_library_snapshot is not None:
                     from .legacy_quarantine import LegacyQuarantine
                     self.legacy_quarantine = LegacyQuarantine(
@@ -823,7 +831,8 @@ class ApplicationServices:
         if novel_fixture_root is not None:
             from .managed_novel_jobs import ManagedNovelJobs
             try:
-                self.novel_jobs = ManagedNovelJobs(Path(novel_fixture_root), novel_fixture_source)
+                self.novel_jobs = ManagedNovelJobs(Path(novel_fixture_root), novel_fixture_source,
+                    author_storage=getattr(self.managed_downloads, 'author_storage', None))
                 require_no_unmigrated_root_stop(self.novel_jobs.root)
                 if self.managed_network_stop is None:
                     from .pixiv_read_client import LivePixivReadClient
@@ -857,6 +866,7 @@ class ApplicationServices:
             from .ugoira_practical import PracticalUgoiraJobs
             try:
                 self.ugoira = PracticalUgoiraJobs(ugoira_root, ugoira_source, codec_python=ugoira_codec_python,
+                    author_storage=getattr(self.managed_downloads, 'author_storage', None),
                     startup_checks=_startup.checks if _startup is not None else None)
                 require_no_unmigrated_root_stop(self.ugoira.root)
                 from .pixiv_read_client import LivePixivReadClient
@@ -1277,6 +1287,11 @@ class ApplicationServices:
         if self.author_media is None:self.author_media=AuthorMediaService(self)
         self.author_media.enable_zip_settings()
         self.save_exports=SaveExports(self,root,account_id)
+        storage = self.managed_downloads.author_storage
+        if storage is not None:
+            for owner in (self.novel_jobs, self.ugoira, self.desktop):
+                if owner is not None:
+                    owner.author_storage = storage
         owners=self.jobs.owners if isinstance(self.jobs,MediaJobs) else (self.jobs,)
         self.jobs=MediaJobs(*owners,self.save_exports.jobs)
 
@@ -2300,6 +2315,8 @@ class ApplicationServices:
                 root = getattr(storage, 'root', None)
                 from .fs_paths import logical_path
                 destination = str(logical_path((Path(root) / job.result).parent)) if root is not None else None
+                if getattr(storage, 'author_storage', None):
+                    destination = str(logical_path(storage.author_storage.parent))
                 if refresh_failed:
                     return _SaveRefreshFailure(destination or "")
                 return destination if destination is not None else True
@@ -2353,7 +2370,7 @@ class ApplicationServices:
         if not quiet():
             self._retire_baseline = None
             return None
-        if exports is not None:
+        if exports is not None and getattr(self.managed_downloads, 'author_storage', None) is None:
             # Two scanner passes must complete after the world went quiet and the exporter
             # accepted nothing new. A pass can take seconds on a big library, so the baseline
             # is kept across calls instead of restarting the count on every ask.
@@ -2528,6 +2545,15 @@ class ApplicationServices:
         """Export only a verified local snapshot; never call a Pixiv API."""
         if not self.legacy_zip_export_available:
             raise RuntimeError('legacy ZIP export is not configured')
+        storage = getattr(self.managed_downloads, 'author_storage', None)
+        if storage:
+            def convert():
+                storage.convert(only_author=author_id)
+                archives = storage._candidates(author_id)
+                if not archives:
+                    raise ValueError('no publishable works')
+                return archives[0].name
+            return await asyncio.to_thread(convert)
         archive = await asyncio.to_thread(self.legacy_zip_exporter.export_author, author_id)
         return archive.name
 
@@ -2784,6 +2810,9 @@ class ApplicationServices:
                         deleted=legacy.deleted if legacy is not None and prior is None else False,
                         files_present=(True if prior is not None else
                                        legacy.files_present if legacy is not None else None))
+                storage = getattr(self.managed_downloads, 'author_storage', None)
+                if storage and prior is None and legacy is None:
+                    difference = storage.existing(uid, work['id'], work.get('title'), work['page_count'])
                 if bridge is not None and not complete and prior is None:
                     difference = Difference.UNKNOWN
                 if bridge is None and self.library_repository is not None and prior is None:

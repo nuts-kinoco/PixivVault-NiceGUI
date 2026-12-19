@@ -100,8 +100,8 @@ def destinations(identity,title,author,relative):
     return (mirror,) if 'author_folder' in identity and identity['author_folder'] is None else (Path(master)/suffix,mirror)
 
 
-def novel_snapshot(services,wid,fmt):
-    saved=services.novel_jobs.current(wid,fmt)
+def novel_snapshot(services,wid,fmt,*,saved=None):
+    if saved is None:saved=services.novel_jobs.current(wid,fmt)
     if saved is None:raise ValueError('saved novel unavailable')
     root=native_io_path(services.novel_jobs.store.root);folder=(root/saved.relative_receipt).parent
     raw=_read_bounded(root/saved.relative_receipt,65536)
@@ -120,8 +120,9 @@ def novel_snapshot(services,wid,fmt):
     return dict(proof=saved.receipt_sha256,author_id=receipt['author_id'],title=title,author=author,files=files)
 
 
-def ugoira_snapshot(services,wid,fmt,use_work_folder=False):
-    owner=services.ugoira;entry=owner.current(wid,fmt)
+def ugoira_snapshot(services,wid,fmt,use_work_folder=False,*,entry=None):
+    owner=services.ugoira
+    if entry is None:entry=owner.current(wid,fmt)
     if entry is None:raise ValueError('saved ugoira unavailable')
     spec=entry['spec'];proof=entry['proof'];receipt_path=owner.root/proof['receipt']
     folder=receipt_path.parent

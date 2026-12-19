@@ -1,0 +1,742 @@
+"""Native artwork destinations. Only the private ledger owns temporary files."""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, replace
+from hashlib import sha256, file_digest
+import errno
+import json
+import os
+from pathlib import Path, PureWindowsPath
+import re
+import shutil
+import stat
+from urllib.parse import urlsplit
+from uuid import uuid4
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
+import zlib
+
+from .fs_paths import logical_path, native_io_path
+from .job_failure import JobFailure, TargetExistsConflict
+from .legacy_zip_export import _INVALID_FILENAME, _page_names
+from .managed_downloads import _safe_path, _write, _read_bounded, _fsync_dir, _json_unique
+from .managed_root_writer import writer_fence
+from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
+
+LEDGER = 'author-storage'
+_ID = re.compile(r'[1-9][0-9]{0,19}\Z')
+
+
+def _component(name):
+    if (not name or name.endswith((' ', '.')) or _INVALID_FILENAME.search(name)
+            or any(ord(ch) < 32 for ch in name) or PureWindowsPath(name).name != name
+            or re.fullmatch(r'(?i)(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?', name)):
+        raise ValueError('unsafe output name')
+    return name
+
+
+def _member(name):
+    for part in name.split('/'):
+        _component(part)
+    return name
+
+
+def _digest(path):
+    _safe_path(path, file=True)
+    with path.open('rb') as source:
+        return file_digest(source, 'sha256').hexdigest()
+
+
+def _identity(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _new(source, target):
+    # A competing creator must win even after our last existence check.
+    if os.name == 'nt':
+        source.rename(target)
+    else:
+        os.link(source, target)
+        source.unlink()
+
+
+def _json(path, value):
+    temp = path.with_name(uuid4().hex + '.tmp')
+    _write(temp, json.dumps(value, ensure_ascii=False).encode())
+    os.replace(temp, path)
+    _fsync_dir(path.parent)
+
+
+def _load(path):
+    return json.loads(_read_bounded(path, 128 << 20), object_pairs_hook=_json_unique)
+
+
+def _inventory(path):
+    """Read through EOF (including CRC), retain order, duplicates and directories."""
+    rows = []
+    with ZipFile(path) as archive:
+        for entry in archive.infolist():
+            with archive.open(entry) as stream:
+                digest = file_digest(stream, 'sha256').hexdigest()
+            rows.append((entry.filename, entry.file_size, entry.CRC, digest))
+    if not rows:
+        raise BadZipFile('empty archive')
+    return rows
+
+
+@dataclass(frozen=True)
+class Source:
+    path: Path
+    name: str
+    size: int
+    digest: str
+    aliases: tuple = ()
+
+
+def artwork_sources(folder, receipt, urls=()):
+    wid = receipt['work_id']
+    title = _INVALID_FILENAME.sub('_', receipt['title'])
+    rows = []
+    for index, page in enumerate(receipt['files']):
+        name, aliases = _page_names(receipt, index)
+        if urls:
+            filename = urlsplit(urls[index]).path.split('/')[-1]
+            name = f'{title[:30]}({wid})/{_component(filename)}'
+        rows.append(Source(folder / page['name'], name, page['bytes'], page['sha256'], tuple(aliases)))
+    return rows
+
+
+def _target(parent, container, member):
+    _component(container)
+    _member(member)
+    path = parent / container
+    return path if container.lower().endswith('.zip') else path / member
+
+
+def linked_pair(first, second):
+    for item in (first, second):
+        _safe_path(item.parent)
+        info = item.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 2
+                or getattr(info, 'st_file_attributes', 0) & 0x400):
+            raise ValueError('unexpected bookmark link')
+    if first == second or not first.samefile(second):
+        raise ValueError('bookmark source changed')
+    return info.st_dev, info.st_ino, info.st_nlink
+
+
+def read_member(parent, container, member, size, digest, *, master=None):
+    path = _target(parent, container, member)
+    if master is not None:
+        expected = linked_pair(path, master)
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino, info.st_nlink) != expected:
+                raise ValueError('bookmark changed')
+            data = stream.read(size + 1)
+    elif container.lower().endswith('.zip'):
+        _safe_path(path, file=True)
+        try:
+            with ZipFile(path) as archive:
+                if archive.getinfo(member).file_size != size:
+                    raise ValueError('member size changed')
+                with archive.open(member) as stream:
+                    data = stream.read(size + 1)
+        except (BadZipFile, KeyError, RuntimeError, EOFError, zlib.error):
+            raise ValueError('author ZIP unreadable') from None
+    else:
+        data = _read_bounded(path, size)
+    if len(data) != size or sha256(data).hexdigest() != digest:
+        raise ValueError('published content changed')
+    return data
+
+
+class AuthorStorage:
+    def __init__(self, services, writer):
+        self.services = services
+        self.writer = writer
+        self.base = native_io_path(writer.root.parent)
+        self.parent = self.base.parent
+        self.ledger = self.base / LEDGER
+        self._cache = {}
+        self.warnings = {}
+        self.listings = {}
+        self._verified_names = {}
+        self.external = {}
+        self.external_bindings = {}
+        self._roots = None
+        self._check()
+        with writer_fence(writer.root):
+            self.ledger.mkdir(exist_ok=True)
+            self._roots = self._root_ids()
+            for pending in self.ledger.glob('*.pending'):
+                self._recover(pending)
+
+    def _root_ids(self):
+        return tuple(_identity(path)[:2] for path in (self.parent, self.base, self.ledger))
+
+    def _check(self):
+        if self.base.name != STORAGE_FOLDER or self.writer.closed:
+            raise ValueError('native destination unavailable')
+        _safe_path(self.ledger)
+        _owned_marker(self.base, STORAGE_MARKER, STORAGE_IDENTITY)
+        if self._roots and self._roots != self._root_ids():
+            raise ValueError('destination directory changed')
+
+    def _viewer_pages(self):
+        pages = native_io_path(self.writer.root) / 'viewer-pages'
+        _safe_path(pages)
+        if pages.exists():
+            for folder in pages.iterdir():
+                match = re.fullmatch(r'work-([1-9][0-9]{0,19})-(gif|page-[1-9][0-9]{0,3})', folder.name)
+                if match:
+                    yield folder, match[1], match[2] == 'gif'
+
+    def discover(self, excluded):
+        from .author_zip_catalog import discover
+        self._check()
+        # Individual page receipts never establish a complete work.
+        partial = {wid for _, wid, gif in self._viewer_pages() if not gif}
+        entries = discover(self, set(excluded) | partial)
+        self.external_bindings = {(row[1]['author_id'], row[2]): binding for row, binding in entries.values()}
+        self.external = {wid: row for wid, (row, binding) in entries.items()}
+        return tuple(self.external.values())
+
+    def can_open(self, target):
+        self._check()
+        path = native_io_path(target)
+        if path == self.parent:
+            return True
+        if not path.is_relative_to(self.parent):
+            return False
+        if any(self.parent / name == path for name, _ in self.external_bindings.values()):
+            return True
+        for index in self.ledger.glob('*.json'):
+            if _ID.fullmatch(index.stem):
+                for container, names in self._index(index.stem).values():
+                    if container != path.relative_to(self.parent).parts[0]:
+                        continue
+                    for name in names:
+                        item = _target(self.parent, container, name)
+                        if path == item or path == item.parent:
+                            return True
+        return False
+
+    def _index(self, aid):
+        if not _ID.fullmatch(aid):
+            raise ValueError('invalid author')
+        path = self.ledger / (aid + '.json')
+        try:
+            _safe_path(path, file=True)
+            key = _identity(path)
+        except FileNotFoundError:
+            return {}
+        cached = self._cache.get(aid)
+        if cached is None or cached[0] != key:
+            rows = _load(path)
+            if not isinstance(rows, dict):
+                raise ValueError('invalid author index')
+            for proof, value in rows.items():
+                if (not re.fullmatch(r'[a-f0-9]{64}(?:\.master)?', proof)
+                        or not isinstance(value, list) or len(value) != 2):
+                    raise ValueError('invalid author proof')
+                container, members = value
+                _component(container)
+                if (not container.lower().endswith((f'({aid}).zip', f'({aid})'))
+                        and not re.fullmatch(r'☆ブックマーク\([1-9][0-9]{0,19}\)', container)):
+                    raise ValueError('invalid author destination')
+                if not isinstance(members, list) or not members:
+                    raise ValueError('invalid member list')
+                for name in members:
+                    _member(name)
+            cached = key, rows
+            self._cache[aid] = cached
+        return cached[1]
+
+    def binding(self, aid, proof):
+        entries = self._index(aid)
+        item = entries.get(proof)
+        if item and proof + '.master' in entries:
+            return (*item, entries[proof + '.master'])
+        return item or self.external_bindings.get((aid, proof))
+
+    def location(self, binding, index):
+        return _target(self.parent, binding[0], binding[1][index])
+
+    def checked_location(self, binding, index):
+        path = self.location(binding, index)
+        if len(binding) == 3:
+            linked_pair(path, self.location(binding[2], index))
+        else:
+            _safe_path(path, file=True)
+        return path
+
+    def read(self, binding, index, entry):
+        master = self.location(binding[2], index) if len(binding) == 3 else None
+        return read_member(self.parent, binding[0], binding[1][index], entry['bytes'], entry['sha256'],
+                           master=master)
+
+    def _recover(self, pending):
+        """Only commit the index for the exact published bytes. Never replay a write."""
+        data = _load(pending)
+        aid = pending.stem
+        if not _ID.fullmatch(aid):
+            raise ValueError('invalid pending author')
+        path = self.parent / _component(data['name'])
+        if not path.name.lower().endswith(f'({aid}).zip'):
+            raise ValueError('invalid pending destination')
+        if path.exists() and _digest(path) == data['after']:
+            _json(self.ledger / (aid + '.json'), data['index'])
+        elif data['before'] is not None:
+            old = self.parent / _component(data['old'])
+            if not old.name.lower().endswith(f'({aid}).zip'):
+                raise ValueError('invalid prior destination')
+            if not old.exists() and path.exists() and _digest(path) == data['before']:
+                _new(path, old)
+            if _digest(old) != data['before']:
+                raise ValueError('unsettled author ZIP')
+        elif path.exists():
+            raise TargetExistsConflict()
+        pending.unlink()
+
+    def _candidates(self, aid, zipped=True):
+        if not _ID.fullmatch(aid):
+            raise ValueError('invalid author')
+        suffix = f'({aid})' + ('.zip' if zipped else '')
+        found = []
+        for path in self.parent.iterdir():
+            if path.name.startswith('☆ブックマーク(') or not path.name.lower().endswith(suffix):
+                continue
+            _safe_path(path, file=zipped)
+            found.append(path)
+        if len(found) > 1:
+            self.warnings[aid] = f'作者 {aid} の保存先が{len(found)}件あります。最大のものを使います。'
+        return sorted(found, key=lambda p: (-p.stat().st_size, p.name))
+
+    def existing(self, aid, wid, title, count):
+        """Match explicit IDs first. Old title-only matches cannot prove ownership."""
+        from .author_download import Difference
+        from .legacy_zip_export import legacy_filename
+        title = _INVALID_FILENAME.sub('_', title or wid)
+        names = set()
+        try:
+            archives = self._candidates(aid)
+            if archives:
+                path = archives[0]
+                stamp = _identity(path)
+                cached = self._verified_names.get(aid)
+                if not cached or cached[:2] != (path, stamp):
+                    verified = tuple(row[0] for row in _inventory(path))
+                    if _identity(path) != stamp:
+                        raise BadZipFile()
+                    cached = self._verified_names[aid] = (path, stamp, verified)
+                names.update(cached[2])
+            folders = self._candidates(aid, False)
+            if folders:
+                for path in folders[0].iterdir():
+                    if path.name.endswith(f'({wid})'):
+                        _safe_path(path)
+                        for child in path.iterdir():
+                            _safe_path(child, file=True)
+                            names.add(path.name + '/' + child.name)
+                    elif (path.suffix.lower() in ('.png', '.jpg', '.webp', '.jpeg')
+                          and (f'({wid})' in path.name or re.fullmatch(
+                              re.escape(title) + r'(?:_[0-9]+)?\.[^.]+', path.name, re.I))):
+                        _safe_path(path, file=True)
+                        names.add(path.name)
+        except (OSError, ValueError, BadZipFile, EOFError, RuntimeError, zlib.error):
+            self.warnings[aid] = f'作者 {aid} の保存先を確認できないため保留しました。'
+            return Difference.UNKNOWN
+        if not names:
+            return Difference.NEW
+        pages, uncertain = set(), False
+        for name in names:
+            match = re.fullmatch(r'.*\(' + wid + r'\)(?:_([0-9]+))?\.(?:png|jpe?g|webp)', name, re.I)
+            if match:
+                pages.add(int(match[1] or '1'))
+            match = re.fullmatch(r'[^/]*\(' + wid + r'\)/' + wid + r'_p([0-9]+)\.(?:png|jpe?g|webp)', name, re.I)
+            if match:
+                pages.add(int(match[1]) + 1)
+            if re.fullmatch(re.escape(title) + r'(?:_[0-9]+)?\.(?:png|jpe?g|webp)', name, re.I):
+                uncertain = True
+        if count == 1 and any(legacy_filename(title, wid, 0, 1, ext) in names for ext in ('png','jpg','webp')):
+            return Difference.SKIPPED
+        if pages:
+            if pages == set(range(1, count + 1)):
+                return Difference.SKIPPED
+            return Difference.MISSING if max(pages) <= count else Difference.UNKNOWN
+        return Difference.UNKNOWN if uncertain else Difference.NEW
+
+    def remember_bookmark(self, operation, aid, kind, wid):
+        exports = self.services.save_exports
+        account = exports.account
+        if not account or not _ID.fullmatch(account):
+            raise ValueError('bookmark account not verified')
+        layout = self.services.preferences.get_setting('bookmark_download_mode', 'direct')
+        path = self.ledger / ('bookmark-' + sha256(operation.encode()).hexdigest())
+        value = [aid, kind, wid, account, layout]
+        if path.exists():
+            if _load(path) != value:
+                raise ValueError('bookmark intent changed')
+        else:
+            _json(path, value)
+
+    def bookmark_for(self, job, kind='illustration', wid=None, aid=None):
+        owner = self.services.author_media.owner_jobs(kind)
+        for operation in owner.operation_ids(job.job_id):
+            path = self.ledger / ('bookmark-' + sha256(operation.encode()).hexdigest())
+            if path.exists():
+                author, media, work, account, layout = _load(path)
+                if (author != aid or media != kind or work != (wid or job.target_id)
+                        or account != self.services.save_exports.account):
+                    raise ValueError('bookmark request changed')
+                return account, layout
+        return None
+
+    def _zip_enabled(self, aid):
+        s = self.services
+        if s.preferences.get_setting('zip_all_after_download', '1') == '1':
+            return True
+        setting = s.author_media.author_zip_setting(aid)
+        if setting is None:
+            default = s.preferences.get_setting('auto_archive_new_users', '0') == '1'
+            if s.library_repository is None:
+                return default
+            s._assert_legacy_library_source()
+            setting = s.library_repository.author_zip_flags({aid}, new_author_default=default)[aid]
+            s._assert_legacy_library_source()
+        return bool(setting)
+
+    def publish(self, aid, author, groups, check, *, convert=False, bookmark=None):
+        with writer_fence(self.writer.root):
+            self._check()
+            pending = self.ledger / (aid + '.pending') if _ID.fullmatch(aid) else None
+            if pending is None:
+                raise ValueError('invalid author')
+            if pending.exists():
+                self._recover(pending)
+            title = _INVALID_FILENAME.sub('_', author)
+            stem = _component(f'{title}({aid})')
+            index = dict(self._index(aid))
+            if bookmark or not (convert or self._zip_enabled(aid)):
+                self._folders(aid, stem, groups, index, check, bookmark)
+                _json(self.ledger / (aid + '.json'), index)
+                return
+            paths = self._candidates(aid)
+            old = paths[0] if paths else None
+            target = self.parent / (stem + '.zip')
+            if old and old != target:
+                alias = old.stem[:-len(f'({aid})')]
+                if len(paths) > 1 or (alias.startswith(title + '(') and alias.endswith(')')):
+                    target = old
+                else:
+                    renamed = f'{title}({alias})({aid}).zip'
+                    if len(renamed) <= 150:
+                        target = self.parent / _component(renamed)
+            try:
+                self._archive(old, target, groups, index, check, pending)
+            except (BadZipFile, EOFError, zlib.error, NotImplementedError):
+                raise JobFailure(reason_code='author_zip_invalid') from None
+
+    def _archive(self, old, target, groups, index, check, pending):
+        before = _digest(old) if old else None
+        old_id = _identity(old) if old else None
+        original = _inventory(old) if old else []
+        known = defaultdict(list)
+        for name, size, _, digest in original:
+            known[name.casefold()].append((name, size, digest))
+        additions = []
+        if old and old != target:
+            index.update({key: [target.name, names] for key, (container, names) in index.items()
+                          if container == old.name})
+        owners = {}
+        for proof, rows in groups.items():
+            names = []
+            for row in rows:
+                name = _member(row.name)
+                matches = [item for key in dict.fromkeys(n.casefold() for n in (name, *row.aliases))
+                           for item in known.get(key, ())]
+                if matches:
+                    if len(matches) != 1 or matches[0][1:] != (row.size, row.digest):
+                        raise TargetExistsConflict()
+                    name = matches[0][0]
+                    if row.aliases and name != row.name and name == row.aliases[-1]:
+                        # No work ID in the old name. Even equal bytes may
+                        # belong to a different work with the same title.
+                        from .legacy_zip_export import LegacyZipAmbiguousError
+                        raise LegacyZipAmbiguousError()
+                    if row.aliases and name in owners and owners[name] != proof:
+                        raise TargetExistsConflict()
+                else:
+                    additions.append(row)
+                    known[name.casefold()].append((name, row.size, row.digest))
+                owners[name] = proof
+                names.append(name)
+            index[proof] = [target.name, names]
+        required = (old_id[2] if old else 0) + sum(r.size for r in additions)
+        if additions and shutil.disk_usage(self.ledger).free < required:
+            raise OSError(errno.ENOSPC, 'author archive')
+        stage = self.ledger / (uuid4().hex + '.part')
+        try:
+            after = before
+            if additions:
+                with stage.open('xb+') as stream:
+                    if old:
+                        with old.open('rb') as source:
+                            shutil.copyfileobj(source, stream, 1 << 20)
+                    with ZipFile(stream, 'a' if old else 'w', ZIP_DEFLATED, allowZip64=True) as archive:
+                        for row in additions:
+                            _safe_path(row.path, file=True)
+                            with row.path.open('rb') as source, archive.open(
+                                    row.name, 'w', force_zip64=row.size >= (1 << 31)) as output:
+                                shutil.copyfileobj(source, output, 1 << 20)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                stage_id = _identity(stage)
+                actual = _inventory(stage)
+                if (actual[:len(original)] != original or
+                        [(n, size, digest) for n, size, _, digest in actual[len(original):]]
+                        != [(r.name, r.size, r.digest) for r in additions]):
+                    raise BadZipFile('archive verification failed')
+                after = _digest(stage)
+            if after is None:
+                raise ValueError('empty publication')
+            self._check()
+            if old != target and target.exists():
+                raise TargetExistsConflict()
+            _json(pending, dict(name=target.name, old=old.name if old else None,
+                                before=before, after=after, index=index))
+            check()
+            self._check()
+            if old and (_digest(old) != before or _identity(old) != old_id):
+                raise TargetExistsConflict()
+            if additions and (_identity(stage) != stage_id or _digest(stage) != after):
+                raise BadZipFile('candidate changed')
+            if old is None:
+                _new(stage, target)
+            else:
+                if old != target:
+                    _new(old, target)
+                if additions:
+                    try:
+                        if _identity(target) != old_id:
+                            raise TargetExistsConflict()
+                        os.replace(stage, target)
+                    except BaseException:
+                        if old != target and _digest(target) == before:
+                            _new(target, old)
+                        raise
+            if _digest(target) != after:
+                raise BadZipFile('published archive changed')
+            _json(self.ledger / (pending.stem + '.json'), index)
+            pending.unlink()
+        finally:
+            stage.unlink(missing_ok=True)
+
+    def media(self, kind, entry):
+        from .bookmark_projection import novel_snapshot, ugoira_snapshot
+        if kind == 'novel':
+            source = novel_snapshot(self.services, entry.work_id, entry.output_format, saved=entry)
+        else:
+            spec = entry['spec']
+            source = ugoira_snapshot(self.services, spec['work_id'], spec['output'], entry=entry)
+        return source, [Source(row['path'], row['relative'], row['bytes'], row['sha256'])
+                        for row in source['files']]
+
+    def publish_media(self, job, kind, entry, check):
+        source, rows = self.media(kind, entry)
+        aid = source['author_id']
+        wid = entry.work_id if kind == 'novel' else entry['spec']['work_id']
+        bookmark = self.bookmark_for(job, kind, wid, aid)
+        self.publish(aid, source['author'], {source['proof']: rows}, check, bookmark=bookmark)
+
+    def media_reader(self, kind, entry):
+        source, rows = self.media(kind, entry)
+        binding = self.binding(source['author_id'], source['proof'])
+        if not binding:
+            return _read_bounded
+        by_path = {native_io_path(row.path): i for i, row in enumerate(rows)}
+
+        def read(path, limit):
+            index = by_path[native_io_path(path)]
+            row = rows[index]
+            if row.size > limit:
+                raise ValueError('media limit exceeded')
+            return self.read(binding, index, dict(bytes=row.size, sha256=row.digest))
+        return read
+
+    def convert(self, only_author=None):
+        """The index is the per-author checkpoint. Retain the original CAS in full."""
+        writer = self.writer
+        snapshot = writer.catalog_snapshot_tolerant()
+        groups = defaultdict(dict)
+        authors, tokens = {}, defaultdict(dict)
+        skipped = len(snapshot.unreadable)
+        media_entries = defaultdict(list)
+        viewer_entries = defaultdict(list)
+
+        def pending(aid, proof):
+            if only_author and aid != only_author:
+                return False
+            binding = self.binding(aid, proof)
+            return not binding or (only_author and not binding[0].lower().endswith('.zip')
+                                   and not binding[0].startswith('☆ブックマーク('))
+
+        def add(aid, proof, rows):
+            binding = self.binding(aid, proof)
+            if binding:
+                rows = [replace(row, path=self.checked_location(binding, i)) for i, row in enumerate(rows)]
+            groups[aid][proof] = rows
+
+        for relative, receipt, proof in sorted(snapshot.receipts, key=lambda item: item[1]['saved_at']):
+            aid, wid = receipt['author_id'], receipt['work_id']
+            if not pending(aid, proof):
+                continue
+            if len(snapshot.source_pages[wid]) != receipt['page_count']:
+                skipped += 1
+                continue
+            add(aid, proof, artwork_sources(native_io_path(writer.root / relative).parent, receipt))
+            authors[aid] = receipt['author_name']
+            tokens[aid][wid] = (proof, snapshot.work_tokens[wid])
+        from .managed_downloads import MAX_RECEIPT_BYTES
+        from .viewer_exports import source as viewer_source
+        from .legacy_zip_export import legacy_filename
+        for folder, wid, gif in self._viewer_pages():
+            try:
+                raw = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
+                packet = json.loads(raw, object_pairs_hook=_json_unique)
+                proof = sha256(raw).hexdigest()
+                if not pending(packet['record']['author_id'], proof):
+                    continue
+                page = 0 if gif else packet['page_no']
+                count = 1 if gif else packet['record']['page_count']
+                identity = dict(work_id=wid, page_no=page, page_count=count, sha256=proof,
+                                receipt=f'viewer-pages/{folder.name}/receipt.json',
+                                use_work_folder=False, original_name=None)
+                meta, data, _, ext = viewer_source(writer, identity)
+                aid = meta['author_id']
+                title = _INVALID_FILENAME.sub('_', meta['title'])
+                name = f'{title}({wid}).gif' if gif else legacy_filename(title, wid, page, count, ext)
+                add(aid, proof, [Source(folder / packet['file']['name'], name, len(data), sha256(data).hexdigest())])
+                viewer_entries[aid].append(identity)
+                authors.setdefault(aid, meta['author_name'])
+            except (OSError, ValueError, JobFailure, TypeError, KeyError):
+                skipped += 1
+        for kind, owner in (('novel', self.services.novel_jobs), ('ugoira', self.services.ugoira)):
+            if owner is None:
+                continue
+            try:
+                entries = owner.saved_entries() if kind == 'novel' else owner.library()
+            except (OSError, ValueError, JobFailure):
+                if only_author:
+                    raise
+                skipped += 1
+                continue
+            for entry in entries:
+                source, rows = self.media(kind, entry)
+                aid, proof = source['author_id'], source['proof']
+                if not pending(aid, proof):
+                    continue
+                add(aid, proof, rows)
+                media_entries[aid].append((kind, owner, entry))
+                authors.setdefault(aid, source['author'])
+        success = 0
+        failed = []
+        for aid, group in groups.items():
+            def recheck():
+                if self.services.closing:
+                    raise ValueError('destination closing')
+                for identity in viewer_entries[aid]:
+                    viewer_source(writer, identity)
+                for kind, owner, entry in media_entries[aid]:
+                    if kind == 'novel':
+                        chapters = (entry.metadata or {}).get('chapters', ())
+                        current = owner.current(entry.work_id, entry.output_format,
+                                                chapter_ids=chapters if len(chapters) > 1 else ())
+                    else:
+                        current = owner.current(entry['spec']['work_id'], entry['spec']['output'])
+                    if current != entry:
+                        raise ValueError('media source changed')
+                for wid, (proof, token) in tokens[aid].items():
+                    current = writer.verified_saved_receipt(wid)
+                    if (current is None or current[2] != proof or writer._generations.work_state_token(wid) != token
+                            or len(writer.visible_source_pages(wid)) != current[1]['page_count']):
+                        raise ValueError('conversion source changed')
+            try:
+                with writer_fence(writer.root):
+                    recheck()
+                    self.publish(aid, authors[aid], group, recheck, convert=True)
+                success += 1
+            except (OSError, ValueError, JobFailure) as exc:
+                if only_author:
+                    raise
+                from .job_failure import job_failure_code, job_failure_text
+                failed.append(f'{aid}（{job_failure_text(job_failure_code(exc))}）')
+        result = f'ZIP変換済み {success} 作者、隔離・読取不可 {skipped} 件、保留 {len(failed)} 作者。'
+        if failed:
+            result += ' '.join(failed[:5]) + ' 確認後にもう一度実行してください。'
+        return result
+
+    def _folders(self, aid, stem, groups, index, check, bookmark):
+        folders = self._candidates(aid, False)
+        main = folders[0] if folders else self.parent / stem
+        if bookmark:
+            account, layout = bookmark
+            if not _ID.fullmatch(account) or layout not in ('link', 'direct') or self._candidates(aid):
+                raise TargetExistsConflict()
+            star = self.parent / f'☆ブックマーク({account})'
+        plan, links = {}, {}
+        for proof, rows in groups.items():
+            names = []
+            for row in rows:
+                name = _member(row.name)
+                if not bookmark or folders:
+                    plan[main / name] = row
+                if bookmark:
+                    from .bookmark_projection import arcname
+                    master = main / name
+                    ids = re.findall(r'\(([1-9][0-9]*)\)', name)
+                    flat = arcname(name, ids[-1]) if ids else Path(name).name
+                    name = _member(stem + '/' + name if layout == 'link' else stem + '_' + flat)
+                    if folders:
+                        links[star / name] = master
+                    else:
+                        plan[star / name] = row
+                names.append(name)
+            index[proof] = [(star if bookmark else main).name, names]
+            if bookmark and folders:
+                index[proof + '.master'] = [main.name, [row.name for row in rows]]
+        for link, master in links.items():
+            _safe_path(link.parent)
+            if link.exists() or link.is_symlink():
+                raise TargetExistsConflict()
+        for path, row in plan.items():
+            _safe_path(path, file=True)
+            if path.exists() and _digest(path) != row.digest:
+                raise TargetExistsConflict()
+        check()
+        for path, row in plan.items():
+            if not path.exists():
+                _safe_path(path.parent)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.ledger / (uuid4().hex + '.part')
+                try:
+                    _safe_path(row.path, file=True)
+                    with row.path.open('rb') as source, temp.open('xb') as dest:
+                        shutil.copyfileobj(source, dest)
+                        dest.flush()
+                        os.fsync(dest.fileno())
+                    if _digest(temp) != row.digest:
+                        raise ValueError('source changed')
+                    _new(temp, path)
+                finally:
+                    temp.unlink(missing_ok=True)
+            if _digest(path) != row.digest:
+                raise TargetExistsConflict()
+        for link, master in links.items():
+            _safe_path(link.parent)
+            link.parent.mkdir(parents=True, exist_ok=True)
+            _safe_path(master, file=True)
+            os.link(master, link)
+            linked_pair(master, link)

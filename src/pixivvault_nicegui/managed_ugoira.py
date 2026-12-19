@@ -929,6 +929,11 @@ class ManagedUgoiraJobs:
                 try:
                     result = self._verified_result(job, self._load(job.target_id, checkpoint), checkpoint)
                     valid = result is not None and (job.state != 'done' or result == job.result)
+                    author_storage = getattr(self, 'author_storage', None)
+                    if valid and job.state == 'stopped' and author_storage is not None:
+                        from dataclasses import replace
+                        entry = self.entry(replace(job, state='done', result=result))
+                        valid = bool(author_storage.binding(entry['spec']['author_id'], entry['proof']['sha256']))
                 except JobCancelled:
                     raise
                 except storage.UgoiraStorageIOError:

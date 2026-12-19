@@ -21,7 +21,7 @@ from .action_controls import (
 )
 
 from ..native_profile import (
-    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, ROOT_NAMES, STORAGE_FOLDER,
+    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError,
 )
 from ..native_storage_move import (
     MOVE_KEEP_ORIGINAL_NOTICE, StorageMoveError, copy_and_verify_storage,
@@ -90,6 +90,7 @@ class NativeProfileView:
         self.draft_parent = None
         self.default_parent = None
         self.active_save_parent = None
+        self.convert_storage = None
         self.active_folder = self.pending_folder = None
         self.status = None
         self.cookie_value = None
@@ -215,7 +216,7 @@ class NativeProfileView:
                         chooser = nullcontext()
                     with chooser:
                         if self.active_save_parent is not None:
-                            ui.label('原画・小説・設定に使う親フォルダ').classes('pv-field-hint')
+                            ui.label('ここに作者名(ID).zip を保存します。全作者のZIP保存をオフにすると作者別の設定を使います。').classes('pv-field-hint')
                         self.folder_value = ui.label().classes('pv-field-hint break-all').props('data-testid=native-profile-folder-value')
                         self._sync_values()
                         with ui.row().classes('pv-toolbar pv-compact-toolbar'):
@@ -227,6 +228,20 @@ class NativeProfileView:
                                     await self.clear_folder()
                             secondary_button('選択解除', clear_folder,
                                 outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                        if self.convert_storage is not None and self.active_save_parent():
+                            async def convert():
+                                button.disable()
+                                result.set_text('元の作品を保持して作者ごとに照合しています…')
+                                try:
+                                    result.set_text(await self.convert_storage(self.snapshot.revision))
+                                except Exception:
+                                    result.set_text('変換を中断しました。保存先を確認し、もう一度実行してください。')
+                                finally:
+                                    button.enable()
+                            button = secondary_button('旧形式の保存作品をZIPに変換・再開', convert,
+                                outline=True, testid='native-convert-zip')
+                            result = ui.label('元データは残ります。同名で内容の異なる作品は保留します。').classes(
+                                'pv-field-hint').props('role=status data-testid=native-convert-zip-status')
                 if after_folder is not None:
                     after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(
@@ -315,14 +330,13 @@ class NativeProfileView:
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')
             if self.active_folder is not None:
                 active = self.active_save_parent()
-                originals = Path(STORAGE_FOLDER) / ROOT_NAMES['pixiv_download_root']
-                self.active_folder.set_text(str(active / originals) if active is not None else '未設定')
+                self.active_folder.set_text(str(active) if active is not None else '未設定')
                 # Only the offline repair view saves for a future launch.
                 pending = (self.save_profile_settings is None and self.snapshot is not None
                            and self.snapshot.save_parent != active)
                 if pending:
                     plan = self.snapshot.save_parent
-                    dest = str(plan / originals) if plan is not None else '未設定'
+                    dest = str(plan) if plan is not None else '未設定'
                     self.pending_folder.set_text(f'原画の変更先（未反映）: {dest}')
                 self.pending_folder.set_visibility(pending)
         if self.model_value is not None:
@@ -441,9 +455,9 @@ class NativeProfileView:
             ).props('persistent no-shake data-testid=native-storage-move-dialog')
             with self.move_dialog, dialog_card('保存先の変更と既存データの移行', size='md', classes='pv-settings-modal'):
                 with ui.column().classes('w-full gap-1').props('data-testid=native-storage-move-summary'):
-                    ui.label(f'移動元: {summary.source_base}').classes('pv-field-hint').props(
+                    ui.label(f'移動元: {summary.source_parent}').classes('pv-field-hint').props(
                         'data-testid=native-storage-move-source')
-                    self.move_dest_label = ui.label(f'移動先: {summary.dest_base}').classes('pv-field-hint').props(
+                    self.move_dest_label = ui.label(f'移動先: {summary.dest_parent}').classes('pv-field-hint').props(
                         'data-testid=native-storage-move-dest')
                     self.move_count_label = ui.label(
                         f'件数: 保存作品 {summary.work_count} 件（ファイル {summary.file_count} 件）'
@@ -461,7 +475,7 @@ class NativeProfileView:
                 ).props('dense data-testid=native-storage-move-mode')
                 ui.label(
                     '「移さない」を選ぶと、今の保存済み作品はライブラリに表示されなくなります。'
-                    f'作品は消えず、元の場所（{summary.source_base}）に残ります。'
+                    f'作品は消えず、元の場所（{summary.source_parent}、旧形式は {summary.source_base}）に残ります。'
                 ).classes('pv-field-hint break-all').props('data-testid=native-storage-keep-notice')
                 ui.label(
                     '既存データを移す場合は、新しいフォルダにコピーし、件数・容量・ファイルの中身を確認してから保存先を切り替えます。'

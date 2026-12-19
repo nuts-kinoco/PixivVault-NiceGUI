@@ -355,6 +355,13 @@ from .managed_root_writer import bootstrap_fenced_init
 
 
 class ManagedPixivDownloads:
+    author_storage = None
+
+    def author_binding(self, receipt, digest):
+        if self.author_storage is not None:
+            return self.author_storage.binding(receipt['author_id'], digest)
+        return None
+
     @bootstrap_fenced_init
     def __init__(self, root: Path, client, *, resolve_record):
         self.root = Path(root)
@@ -436,6 +443,22 @@ class ManagedPixivDownloads:
         return cached is not None and cached[2] == digest and cached[3]
 
     def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True):
+        if self.author_storage and relative.startswith('author-zip/'):
+            match = re.fullmatch(r'author-zip/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json', relative)
+            if not match:
+                raise ManagedDownloadError('invalid archive reference')
+            wid = match[1]
+            current = self.author_storage.external.get(wid)
+            if current is None or current[0] != relative or self._generations.current(wid) is not None:
+                raise ManagedDownloadError('author ZIP changed')
+            _, receipt, digest = current
+            binding = self.author_binding(receipt, digest)
+            if not binding:
+                raise ManagedDownloadError('author ZIP changed')
+            if verify_pages:
+                for index, item in enumerate(receipt['files']):
+                    self.author_storage.read(binding, index, item)
+            return deepcopy(receipt), digest
         receipt, digest, _, _ = self._verify_receipt(
             relative, verify_pages=verify_pages, progress=progress, recover=recover,
             allow_missing_pages=False,
@@ -455,7 +478,7 @@ class ManagedPixivDownloads:
         # on each pass (about 9 ms per work, 9 s at 1,000 works). Any change to the folder, its
         # receipt or a page forces a full verification. Pages relocated to quarantine are never cached.
         cache = self.__dict__.setdefault('_receipt_cache', {})
-        signature = None if allow_missing_pages else self._receipt_signature(folder)
+        signature = None if allow_missing_pages or self.author_storage else self._receipt_signature(folder)
         if not allow_missing_pages:
             cached = cache.get(relative)
             if (signature is not None and cached is not None and cached[0] == signature
@@ -509,6 +532,10 @@ class ManagedPixivDownloads:
             relocated = None
             missing_pages = set()
             expected_names = {"receipt.json"}
+            binding = self.author_binding(receipt, hashlib.sha256(raw).hexdigest())
+            if binding and len(binding[1]) != len(entries):
+                raise ValueError('archive page count changed')
+            published = set()
             for index, entry in enumerate(entries, 1):
                 stage = 'receipt'
                 reason = '領収書破損'
@@ -528,6 +555,20 @@ class ManagedPixivDownloads:
                 stage = 'page_path'
                 reason = '保存ファイル不整合'
                 _safe_path(item, file=True)
+                if binding and binding[1][index-1] is not None:
+                    published.add(name)
+                    source = self.author_storage.checked_location(binding, index-1)
+                    stage = 'page_read'
+                    reason = 'ページ破損'
+                    if not source.is_file():
+                        raise FileNotFoundError()
+                    if verify_pages:
+                        data = self.author_storage.read(binding, index-1, entry)
+                        if _image(data)[1:] != (entry["format"], entry["width"], entry["height"]):
+                            raise ValueError()
+                        if progress is not None:
+                            progress(index, len(entries))
+                    continue
                 try:
                     native_io_path(item).lstat()
                     exists = True
@@ -585,7 +626,7 @@ class ManagedPixivDownloads:
                 if path == relative
             }
             missing_names = {entries[number]["name"] for number in missing_pages}
-            if not missing_names <= absent or not absent <= (allowed_absent | missing_names):
+            if not missing_names <= absent or not absent <= (allowed_absent | missing_names | published):
                 # This also catches an unexpected vanished page even when
                 # another page has a valid relocation proof.
                 reason = 'ページ欠損'
@@ -697,6 +738,10 @@ class ManagedPixivDownloads:
             raise ManagedDownloadError('managed receipt lookup rejected')
         entry = self._generations.current(work_id)
         if entry is None:
+            if self.author_storage and work_id in self.author_storage.external:
+                relative = self.author_storage.external[work_id][0]
+                receipt, digest = self._receipt(relative, verify_pages=verify_pages)
+                return relative, receipt, digest, None, None
             return None
         relative = entry.get('relative_receipt')
         receipt, digest = self._receipt(relative, verify_pages=verify_pages)
@@ -776,10 +821,14 @@ class ManagedPixivDownloads:
                 continue
             if found is not None:
                 rows.append((found[0], found[1], found[2]))
+        if self.author_storage:
+            rows.extend(self.author_storage.discover(self._generations.entries()))
         return tuple(rows), skipped
 
     def saved_receipts(self, *, verify_pages=True, progress=None) -> tuple[tuple[str, dict, str], ...]:
-        """Compatibility projection; v1 catalogs keep their original shape."""
+        """Explicit full verification. Pinned page reads keep their cheap receipt proof."""
+        if verify_pages:
+            self.__dict__.get('_receipt_cache', {}).clear()
         return tuple((relative, receipt, digest)
                      for relative, receipt, digest, _ in self.saved_receipts_with_dates(verify_pages=verify_pages,
                          **({'progress':progress} if progress is not None else {})))
@@ -884,6 +933,8 @@ class ManagedPixivDownloads:
             if (legacy_before is not None and
                     self.legacy_quarantine.state(verify_outputs=False)['revision'] != legacy_before['revision']):
                 continue
+            if self.author_storage and not for_diff:
+                rows.extend(self.author_storage.discover(active))
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
             pages = {
@@ -925,7 +976,7 @@ class ManagedPixivDownloads:
             if state['revision'] != snapshot.revision:
                 continue
             return tuple((relative, receipt, digest,
-                          state['entries'][receipt['work_id']].get('update_date') or None)
+                          state['entries'].get(receipt['work_id'], {}).get('update_date') or None)
                          for relative, receipt, digest in snapshot.receipts)
         raise ManagedDownloadError('managed catalog snapshot changed')
 
@@ -935,7 +986,10 @@ class ManagedPixivDownloads:
         state = self._generations.state_snapshot()
         current = state['entries'].get(work_id)
         if current is None:
-            return ()
+            external = self.author_storage.external.get(work_id) if self.author_storage else None
+            if external is None:
+                return ()
+            current = dict(relative_receipt=external[0], sha256=external[2])
         receipt, digest = self._receipt(current['relative_receipt'], verify_pages=False)
         if digest != current['sha256']:
             raise ManagedDownloadError('managed page snapshot changed')
@@ -1035,7 +1089,8 @@ class ManagedPixivDownloads:
         raw = _read_bounded(self.root / relative_receipt, MAX_RECEIPT_BYTES)
         if hashlib.sha256(raw).hexdigest() != digest:
             raise ManagedDownloadError('capacity receipt changed')
-        total = len(raw)
+        binding = self.author_binding(receipt, digest)
+        total = 0 if binding else len(raw)
         for number, entry in enumerate(receipt['files']):
             # Physical capacity still includes immutable recovery originals.
             # A page destroyed by "empty trash" no longer occupies any space.
@@ -1044,7 +1099,12 @@ class ManagedPixivDownloads:
             data = self._read_saved_page_proof(relative_receipt, number, digest)
             if _image(data)[1:] != (entry['format'], entry['width'], entry['height']):
                 raise ManagedDownloadError('capacity image rejected')
-            total += len(data)
+            if binding and binding[0].lower().endswith('.zip') and binding[1][number] is not None:
+                from zipfile import ZipFile
+                with ZipFile(self.author_storage.location(binding, number)) as archive:
+                    total += archive.getinfo(binding[1][number]).compress_size
+            else:
+                total += len(data)
         if self.closed or self._generations.current(work_id) != before:
             raise ManagedDownloadError('capacity active generation changed')
         return receipt['author_id'], total
@@ -1085,6 +1145,9 @@ class ManagedPixivDownloads:
         receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
         if digest != expected_receipt_sha256 or not 0 <= page_no < receipt["page_count"]:
             raise ManagedDownloadError("saved page snapshot changed")
+        binding = self.author_binding(receipt, digest)
+        if binding and binding[1][page_no] is not None:
+            return self.author_storage.read(binding, page_no, receipt['files'][page_no])
         folder = self.root / relative_receipt.rsplit("/", 1)[0]
         path = folder / receipt["files"][page_no]["name"]
         _safe_path(path, file=True)
@@ -1117,6 +1180,11 @@ class ManagedPixivDownloads:
                 and page_no in self.legacy_quarantine.excluded_pages(wid, recover=False)):
             raise ManagedPageQuarantined('managed page is quarantined')
         entry = receipt['files'][page_no]
+        binding = self.author_binding(receipt, digest)
+        if binding and binding[1][page_no] is not None:
+            path = self.author_storage.checked_location(binding, page_no)
+            info = path.stat()
+            return (digest, str(path), binding[1][page_no], info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
         path = native_io_path(self.root / relative_receipt).parent / entry['name']
         _safe_path(path, file=True)
         with path.open('rb') as stream:
@@ -1526,7 +1594,33 @@ class ManagedPixivDownloads:
                             proof_bytes = json.dumps(proof, sort_keys=True).encode('utf-8')
                             _write(proof_path, proof_bytes)
                             _fsync_dir(self.incomplete)
-                        folder.rename(final)
+                        if self.author_storage is not None:
+                            from .author_storage import artwork_sources
+                            proof_hash = hashlib.sha256(_read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)).hexdigest()
+                            storage = self.author_storage
+                            use_folder = storage.services.preferences.get_setting('use_work_folder', '0') == '1'
+                            sources = artwork_sources(folder, receipt, urls if use_folder else ())
+                            if legacy_pages or excluded_pages:
+                                raise ManagedPageQuarantined('excluded artwork cannot be published')
+
+                            def recheck():
+                                if hasattr(context, 'cancel_checkpoint'):
+                                    context.cancel_checkpoint()
+                                if download_scope is not None:
+                                    download_scope.verify_observed()
+                                if self._generations.work_state_token(record.remote_id) != work_state_token:
+                                    raise ManagedDownloadError('generation changed before author publication')
+                                if (self.legacy_quarantine is not None and
+                                        self.legacy_quarantine.download_state(record)[1] != legacy_token):
+                                    raise ManagedDownloadError('quarantine changed before author publication')
+
+                            storage.publish(record.author_id, record.author_name, {proof_hash: sources},
+                                            recheck, bookmark=storage.bookmark_for(job, aid=record.author_id))
+                            recheck()
+                            final.mkdir()
+                            (folder / 'receipt.json').rename(final / 'receipt.json')
+                        else:
+                            folder.rename(final)
                         _fsync_dir(destination)
                         _, digest = self._receipt(relative)
                         expected_previous_sha256 = (
