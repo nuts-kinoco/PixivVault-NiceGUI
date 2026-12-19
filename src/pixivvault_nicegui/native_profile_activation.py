@@ -2,13 +2,14 @@
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import replace
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
 from .managed_network_stop_storage_binding import (
     bind_new_native_storage, prepare_native_storage_binding,
 )
 from .native_profile import (
-    NativeProfileConflict, ROOT_NAMES, _assert_chain, _existing,
+    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, ROOT_NAMES, _assert_chain, _existing,
     default_save_parent, provision_storage,
 )
 from .native_startup import validate_profile_boundaries
@@ -154,7 +155,6 @@ class NativeProfileActivation:
             except BaseException:
                 binding.launch_snapshot = old_snapshot
                 raise
-            setattr(self.app.state, _APP_KEY, replacement)
         return replacement, startups
 
     _profile_options = (
@@ -185,10 +185,14 @@ class NativeProfileActivation:
             with self._hold_idle_jobs(previous) as idle:
                 if not idle:
                     return 'jobs_busy'
+                try:
+                    original = self.binding.store.snapshot()
+                except NativeProfileError:
+                    return 'conflict'
                 snapshot = persist()
                 if snapshot is None:
                     return 'save_failed'
-                return await self._apply(snapshot, previous)
+                return await self._apply(snapshot, previous, original=original)
 
     def _persist_cookie(self, cookie, snapshot, **changes):
         from .native_startup import _application_folder
@@ -253,7 +257,7 @@ class NativeProfileActivation:
                 except (OSError, ValueError, CookieSyncError):
                     return 'selection_failed'
                 on_saved(saved)
-                return await self._apply(saved, previous, imported=True)
+                return await self._apply(saved, previous, original=snapshot, imported=True)
 
     async def apply(self, snapshot):
         """Apply a revision already committed by the authentication flow."""
@@ -267,11 +271,10 @@ class NativeProfileActivation:
                 return await self._apply(snapshot, previous)
 
     def _preflight_storage_move(self, current, new_parent):
-        from dataclasses import replace
         from pathlib import Path
         from .managed_network_stop_storage_binding import _expected, _verify
         from .managed_stop_migration_binding import verified_storage
-        from .native_profile import NativeProfileError, _check_config
+        from .native_profile import _check_config
         from .native_storage_move import (
             StorageMoveDestinationExistsError, StorageMoveError,
             StorageMoveInsufficientSpaceError, StorageMoveOwnershipError,
@@ -312,27 +315,34 @@ class NativeProfileActivation:
                 raise StorageMoveOwnershipError('元の保存先の所有情報を確認できません。')
         return summary, owner_binding_bytes
 
-    async def _reopen_services(self, snapshot, previous):
+    async def _reopen_services(self, snapshot, previous, values=None):
         binding = self.binding
-        values = await asyncio.to_thread(self._settings_for, snapshot)
+        if values is None:
+            values = await asyncio.to_thread(self._settings_for, snapshot)
         replacement, startups = await asyncio.to_thread(self._replace, snapshot, values, previous)
         tray = previous.tray
-        if tray is not None:
-            tray.rebind(replacement)
-            replacement.tray = tray
+        try:
+            if tray is not None:
+                tray.rebind(replacement)
+                replacement.tray = tray
+            for start in startups:
+                start()
+        except Exception:
+            await replacement.drain_startup_discovery()
+            await asyncio.to_thread(replacement.close)
+            raise
+        setattr(self.app.state, _APP_KEY, replacement)
         binding._auth_profile_revision = snapshot.revision
         binding._recovery_restart_required = False
         binding.startup_auth_task = None
-        for start in startups:
-            start()
         return replacement
 
-    def _restart_auth_after_reopen(self):
+    def _restart_auth_after_reopen(self, *, imported=False):
         from .auth_status import CHECKING
 
         binding = self.binding
         binding.auth_status.publish(CHECKING)
-        binding.start_startup_auth_check(startup=False, imported=False)
+        binding.start_startup_auth_check(startup=False, imported=imported)
 
     async def move_storage(self, new_parent, expected_revision, *,
                            on_saved=None, on_progress=None, cancel_event=None):
@@ -353,7 +363,7 @@ class NativeProfileActivation:
             previous = self.current_services()
             with self._hold_idle_jobs(previous) as idle:
                 if not idle:
-                    return 'jobs_busy', '処理中のジョブがあります。完了後にもう一度お試しください。'
+                    return 'jobs_busy', JOBS_BUSY
                 try:
                     current = binding.store.snapshot()
                 except Exception:
@@ -459,90 +469,98 @@ class NativeProfileActivation:
                     self._reload_shells(previous)
                     return 'save_failed', message
 
-                try:
-                    await self._reopen_services(saved, previous)
-                except Exception:
-                    rollback = current
-                    try:
-                        rollback = await asyncio.to_thread(
-                            binding.store.update,
-                            save_parent=current.save_parent,
-                            expected_revision=saved.revision,
-                        )
-                    except Exception:
-                        pass
-                    try:
-                        await self._reopen_services(rollback, previous)
-                    finally:
-                        binding._applying_profile = False
-                    self._restart_auth_after_reopen()
-                    message = '新しい保存先を読み込めなかったため、元の保存先の設定に戻しました。'
-                    binding.set_profile_notice(message, tone='warning')
-                    self._reload_shells(previous)
-                    return 'move_failed', message
-                finally:
-                    binding._applying_profile = False
+                result = await self._apply(saved, previous, original=current, moved=True, on_saved=on_saved)
+                if result == 'applied':
+                    return result, MOVE_KEEP_ORIGINAL_NOTICE
+                if result == 'conflict':
+                    return result, '別の画面で設定が変わりました。再読込してください。'
+                return 'move_failed', FOLDER_ERRORS[result]
 
-                if on_saved is not None:
-                    on_saved(saved)
-                self._restart_auth_after_reopen()
-                binding.set_profile_notice(MOVE_KEEP_ORIGINAL_NOTICE, tone='positive')
-                self._reload_shells(previous)
-                return 'applied', MOVE_KEEP_ORIGINAL_NOTICE
+    async def _restore_folder(self, original, saved, previous, failure):
+        """Undo only our own revision. Never overwrite a concurrent edit."""
+        binding = self.binding
+        if failure != 'conflict':
+            try:
+                restored = await asyncio.to_thread(
+                    binding.store.update, expected_revision=saved.revision,
+                    save_parent=original.save_parent, cookie_file=original.cookie_file,
+                    similarity_model_file=original.similarity_model_file,
+                    similarity_provider=original.similarity_provider, similarity_auto=original.similarity_auto,
+                )
+            except NativeProfileConflict:
+                failure = 'conflict'
+            else:
+                failure = 'folder_' + failure
+        if previous.closed:
+            if failure == 'conflict':
+                restored = binding.store.snapshot()
+            binding.reset_profile_reader()
+            await self._reopen_services(restored, previous)
+        elif failure != 'conflict':
+            binding.launch_snapshot = replace(binding.launch_snapshot, revision=restored.revision)
+            binding._auth_profile_revision = restored.revision
+            if previous.closing:
+                raise RuntimeError('previous services still closing')
+        return failure
 
-    async def _apply(self, snapshot, previous, *, imported=False):
-        from .auth_status import CHECKING
+    async def _apply(self, snapshot, previous, *, original=None, imported=False, moved=False, on_saved=None):
         from .pixiv_read_client import CookieSourceRejected
         from .managed_network_stop_gate import ManagedNetworkGateStorageError
+        from .native_storage_move import MOVE_KEEP_ORIGINAL_NOTICE
 
         binding = self.binding
-        if (previous.managed_downloads is not None and
-                snapshot.save_parent != binding.launch_snapshot.save_parent):
-            return 'restart'
+        original = original or binding.launch_snapshot
+        changing_folder = snapshot.save_parent != original.save_parent
         if snapshot == binding.launch_snapshot and not previous.closing:
             binding.request_cookie_check()
             return 'unchanged'
-        try:
-            values = await asyncio.to_thread(self._settings_for, snapshot)
-        except CookieSourceRejected:
-            return 'cookie'
-        except NativeProfileConflict:
-            return 'conflict'
-        except ManagedNetworkGateStorageError:
-            return 'storage'
-        except Exception:
-            return 'failed'
 
         binding._applying_profile = True
         try:
-            # Drain auth/following and discovery before closing any of
-            # their stores. Never publish two owners for the same roots.
-            if not previous.closed:
-                await previous.drain_startup_discovery()
-            await binding.drain_profile_checks()
-            if not previous.closed:
-                await asyncio.to_thread(previous.close)
-            binding.reset_profile_reader()
-            replacement, startups = await asyncio.to_thread(self._replace, snapshot, values, previous)
-            tray = previous.tray
-            if tray is not None:
-                tray.rebind(replacement)
-                replacement.tray = tray
-            binding._auth_profile_revision = snapshot.revision
-            binding._recovery_restart_required = False
-            binding.startup_auth_task = None
-            for start in startups:
-                start()
-        except NativeProfileConflict:
-            return 'conflict'
-        except Exception:
-            return 'failed'
+            try:
+                values = await asyncio.to_thread(self._settings_for, snapshot)
+                # Drain readers before closing their stores. A verified move
+                # already did this before copying the source.
+                if not previous.closed:
+                    await previous.drain_startup_discovery()
+                    await binding.drain_profile_checks()
+                    await asyncio.to_thread(previous.close)
+                    binding.reset_profile_reader()
+                await self._reopen_services(snapshot, previous, values)
+            except CookieSourceRejected:
+                failure = 'cookie'
+            except NativeProfileConflict:
+                failure = 'conflict'
+            except ManagedNetworkGateStorageError:
+                failure = 'storage'
+            except Exception:
+                failure = 'failed'
+            else:
+                failure = None
+
+            if failure:
+                if not changing_folder:
+                    return failure
+                try:
+                    failure = await self._restore_folder(original, snapshot, previous, failure)
+                except Exception:
+                    return 'folder_restore_failed'
+                if not previous.closed:
+                    return failure
         finally:
             binding._applying_profile = False
-        binding.auth_status.publish(CHECKING)
-        binding.start_startup_auth_check(startup=False, imported=imported)
+
+        if failure == 'conflict':
+            binding.set_profile_notice('別の画面で変更された設定を再読込しました。', tone='warning')
+        elif failure:
+            binding.set_profile_notice(FOLDER_ERRORS[failure], tone='warning')
+        elif moved:
+            if on_saved is not None:
+                on_saved(snapshot)
+            binding.set_profile_notice(MOVE_KEEP_ORIGINAL_NOTICE, tone='positive')
+        self._restart_auth_after_reopen(imported=imported and not failure)
         self._reload_shells(previous)
-        return 'applied'
+        return failure or 'applied'
 
     @staticmethod
     def _reload_shells(previous):

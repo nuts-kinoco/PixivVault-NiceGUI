@@ -1,0 +1,205 @@
+"""Drive the real native settings shell, replacing the window and HTTP wire only."""
+import asyncio
+from threading import Event
+
+import pytest
+from nicegui import app, core, ui
+from nicegui.app.app import State
+
+from pixivvault_nicegui import bootstrap, owned_https
+from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+from pixivvault_nicegui.job_service import JobAdmissionDeferred
+from pixivvault_nicegui.native_profile import ROOT_NAMES, STORAGE_FOLDER
+from pixivvault_nicegui.native_startup import native_entry_arguments
+from pixivvault_nicegui.services import _APP_KEY
+from pixivvault_nicegui.test_owner_runtime import isolated_test_workspace
+from test_bookmark_native_startup_20261130 import AUTHOR, THUMBNAIL, WORK
+from test_firstrun_20261219 import DownloadWire
+from test_first_local_start_20261114 import workspace
+from test_managed_download_services import terminal
+from test_p10_first_profile_20261130 import page_client
+from test_stage5_r1_native_first_draft_shared import _stub_native
+from test_stage5_r1_native_storage_binding import _cookie, _profile, bind_new_native_storage
+
+
+async def enqueue(services):
+    record = RemoteBookmark(WORK, 'illustration', 'show', 'Synthetic', AUTHOR, 'Test',
+                            (), THUMBNAIL, '', 1, 0, 0)
+    owner = 'a' * 32
+    services.remember_managed_work_id(owner, record)
+    return await asyncio.to_thread(services.enqueue_managed_download, record, 'test-download', owner=owner)
+
+
+async def download(services):
+    job = await enqueue(services)
+    result = await asyncio.to_thread(terminal, services.static_jobs, job.job_id)
+    assert (services.managed_downloads.root / result.result).is_file()
+    assert [w.work_id for w in (await services.refresh_library_snapshot()).works] == [WORK]
+
+
+@pytest.mark.parametrize('case', [
+    'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure',
+])
+def test_live_folder(tmp_path, monkeypatch, case):
+    register = bootstrap.register_pages
+    _, recovered, _ = _stub_native(monkeypatch)
+    monkeypatch.setattr(bootstrap, 'register_pages', register)
+    monkeypatch.setattr(bootstrap, '_registered', False)
+    monkeypatch.setattr(app.state, _APP_KEY, None, raising=False)
+    monkeypatch.setattr(app, '_state', State.STOPPED)
+    monkeypatch.setattr(core, 'loop', None)
+    monkeypatch.setattr(ui.navigate, 'reload', lambda: pytest.fail('settings should stay open'))
+    wire = DownloadWire()
+    monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda conn: wire.connect(conn))
+    cookie = _cookie(tmp_path)
+    first, second = tmp_path / 'first', tmp_path / 'second'
+    first.mkdir()
+    second.mkdir()
+
+    async def exercise():
+        monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+        monkeypatch.setattr(app, '_state', State.STARTED)
+        initial = getattr(app.state, _APP_KEY)
+        binding = initial.native_profile
+        activation = binding.save_profile_settings.__self__
+        initial.preferences.set_setting('extension_bridge_enabled', '0')
+        initial.preferences.set_setting('embed_auto_on_download', '0')
+        client = page_client()
+
+        def panel():
+            return client.pixivvault_shell.profile_view
+
+        async def check(parent):
+            services = activation.current_services()
+            assert not services.closing and services.tray.services is services
+            assert client.pixivvault_shell.services is services
+            assert binding.store.snapshot() == binding.launch_snapshot == panel().snapshot
+            assert binding.launch_snapshot.save_parent == panel().draft_parent == parent
+            assert not panel().pending_folder.visible
+            if parent is None:
+                assert services.managed_downloads is None and panel().active_folder.text == '未設定'
+            else:
+                root = parent / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root']
+                assert panel().folder_value.text == str(parent)
+                assert panel().active_folder.text == str(root)
+                assert services.managed_downloads.root == root
+                assert binding.saved_folder_context()[0] == parent / STORAGE_FOLDER
+            await binding.startup_auth_task
+            assert binding.auth_status.status.ok
+            return services
+
+        async def change(parent, move=False):
+            view = panel()
+            view.pick_folder = lambda: parent
+            await view.choose_folder()
+            assert view.move_dialog.value, view.status.text
+            notice = next(e for e in view.move_dialog.descendants()
+                          if e.props.get('data-testid') == 'native-storage-keep-notice')
+            assert 'ライブラリ' in notice.text and '消えず' in notice.text
+            assert str(view.snapshot.save_parent / STORAGE_FOLDER) in notice.text
+            if move:
+                view.move_mode_radio.value = 'move'
+            return await view.confirm_storage_move()
+
+        try:
+            with client:
+                await activation.build_page()
+                client.pixivvault_shell.open_preferences()
+                panel().pick_folder = lambda: first
+                await panel().choose_folder()
+                panel().pick_file = lambda: cookie
+                await panel().choose_cookie()
+                old = await check(first)
+                if case == 'busy':
+                    admit, entered, release = Event(), Event(), Event()
+                    jobs = old.static_jobs
+                    dispatch, run = jobs._dispatch_admission, jobs._runner
+
+                    def defer(job):
+                        if not admit.is_set():
+                            raise JobAdmissionDeferred()
+                        return dispatch(job)
+
+                    def wait(job, context):
+                        entered.set()
+                        assert release.wait(15)
+                        return run(job, context)
+
+                    monkeypatch.setattr(jobs, '_dispatch_admission', defer)
+                    monkeypatch.setattr(jobs, '_runner', wait)
+                    before = binding.store.snapshot()
+                    try:
+                        job = await enqueue(old)
+                        assert jobs.snapshot()[0].state == 'queued'
+                        assert not await change(second)
+                        assert '待機中' in panel().status.text and '完了' in panel().status.text
+                        assert binding.store.snapshot() == before and await check(first) is old
+                        admit.set()
+                        assert await asyncio.to_thread(entered.wait, 5)
+                        assert jobs.snapshot()[0].state == 'running'
+                        await panel().clear_folder()
+                        assert not await change(second, move=True)
+                        assert '待機中' in panel().move_dialog_status.text
+                        assert binding.store.snapshot() == before and await check(first) is old
+                    finally:
+                        admit.set()
+                        release.set()
+                    await asyncio.to_thread(terminal, jobs, job.job_id)
+                    assert await panel().confirm_storage_move(), panel().status.text
+                    await check(second)
+                    return
+
+                if case == 'foreign':
+                    scope, _ = _profile(tmp_path, 'other', cookie, second, prepare=True)
+                    bind_new_native_storage(scope, second)
+                    assert not await change(second)
+                    assert '所有' in panel().status.text
+                    assert await check(first) is old
+                    await download(old)
+                    return
+
+                if case.endswith('failure'):
+                    replace = activation._replace
+
+                    partial = []
+
+                    def fail():
+                        raise OSError('synthetic failure after close')
+
+                    def refuse(snapshot, *args):
+                        if snapshot.save_parent != second:
+                            return replace(snapshot, *args)
+                        if case != 'startup-failure':
+                            fail()
+                        candidate, starts = replace(snapshot, *args)
+                        partial.append(candidate)
+                        return candidate, [*starts, fail]
+
+                    monkeypatch.setattr(activation, '_replace', refuse)
+                    assert not await change(second, move=case == 'move-failure')
+                    assert old.closed and '元の設定' in panel().status.text
+                    if case == 'startup-failure':
+                        assert len(partial) == 1 and partial[0].closed
+                    await download(await check(first))
+                    return
+
+                await download(old)
+                assert await change(second, move=case == 'move'), panel().status.text
+                new = await check(second)
+                assert old.closed and new._request_retry is old._request_retry
+                assert [w.work_id for w in new.library_snapshot().works] == (
+                    [WORK] if case == 'move' else [])
+                if case == 'keep':
+                    await download(new)
+                assert await change(first)
+                restored = await check(first)
+                assert [w.work_id for w in restored.library_snapshot().works] == [WORK]
+                await panel().clear_folder()
+                await check(None)
+        finally:
+            client.delete()
+
+    monkeypatch.setattr(ui, 'run', lambda **_: asyncio.run(exercise()))
+    with isolated_test_workspace(workspace(tmp_path)):
+        assert bootstrap.main(native_entry_arguments(['--native', '--profile-root', str(tmp_path / 'profile')])) == 0
+    assert not recovered and getattr(app.state, _APP_KEY).closed

@@ -20,7 +20,9 @@ from .action_controls import (
     dialog_actions, dialog_card, notify_action, outlined_select, primary_button, secondary_button,
 )
 
-from ..native_profile import NativeProfileConflict, NativeProfileError, ROOT_NAMES, STORAGE_FOLDER
+from ..native_profile import (
+    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, ROOT_NAMES, STORAGE_FOLDER,
+)
 from ..native_storage_move import (
     MOVE_KEEP_ORIGINAL_NOTICE, StorageMoveError, copy_and_verify_storage,
     format_bytes, has_existing_storage_data, inspect_storage_move,
@@ -312,11 +314,12 @@ class NativeProfileView:
             parent = self.draft_parent
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')
             if self.active_folder is not None:
-                # A saved choice can differ from the active instance until restart.
                 active = self.active_save_parent()
                 originals = Path(STORAGE_FOLDER) / ROOT_NAMES['pixiv_download_root']
                 self.active_folder.set_text(str(active / originals) if active is not None else '未設定')
-                pending = self.snapshot is not None and self.snapshot.save_parent != active
+                # Only the offline repair view saves for a future launch.
+                pending = (self.save_profile_settings is None and self.snapshot is not None
+                           and self.snapshot.save_parent != active)
                 if pending:
                     plan = self.snapshot.save_parent
                     dest = str(plan / originals) if plan is not None else '未設定'
@@ -408,6 +411,7 @@ class NativeProfileView:
                     )
                 except StorageMoveError as exc:
                     self.status.set_text(_plain_storage_message(str(exc)))
+                    notify_action(self.status.text, type='warning', important=True)
                     return
                 if summary.has_data:
                     self._open_move_dialog(summary)
@@ -455,6 +459,10 @@ class NativeProfileView:
                     value='keep',
                     on_change=lambda _: self._sync_move_dialog(),
                 ).props('dense data-testid=native-storage-move-mode')
+                ui.label(
+                    '「移さない」を選ぶと、今の保存済み作品はライブラリに表示されなくなります。'
+                    f'作品は消えず、元の場所（{summary.source_base}）に残ります。'
+                ).classes('pv-field-hint break-all').props('data-testid=native-storage-keep-notice')
                 ui.label(
                     '既存データを移す場合は、新しいフォルダにコピーし、件数・容量・ファイルの中身を確認してから保存先を切り替えます。'
                     '元のフォルダはそのまま残ります。'
@@ -629,7 +637,11 @@ class NativeProfileView:
             saved = persist() is not None
             self._sync_values()
             return saved
-        return await self._apply_settings(lambda: self.save_profile_settings(persist))
+        saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
+        if not saved and self._active:
+            self.draft_parent = self.snapshot.save_parent
+            self._sync_values()
+        return saved
 
     async def choose_model(self) -> None:
         value = await self._choose(self.pick_model)
@@ -743,8 +755,7 @@ class NativeProfileView:
         if changes or self._activation_pending:
             persist = lambda: self._persist(changes)
             if self.save_profile_settings is not None:
-                if not await self._apply_settings(lambda: self.save_profile_settings(persist),
-                                                  finishing=True):
+                if not await self._apply_settings(lambda: self.save_profile_settings(persist)):
                     return False
             elif not self.save():
                 return False
@@ -753,7 +764,7 @@ class NativeProfileView:
             self.dialog.close()
         return True
 
-    async def _apply_settings(self, apply, *, finishing=False) -> bool:
+    async def _apply_settings(self, apply) -> bool:
         epoch = self._epoch
         self._busy = True
         self._sync_values()
@@ -763,7 +774,7 @@ class NativeProfileView:
             if self._active and self._epoch == epoch:
                 self._busy = False
                 self._sync_values()
-        succeeded = result in ('applied', 'unchanged', 'restart')
+        succeeded = result in ('applied', 'unchanged')
         if not self._active or self._epoch != epoch:
             return succeeded
         if succeeded:
@@ -774,23 +785,32 @@ class NativeProfileView:
             ui.navigate.reload()
         elif result == 'conflict':
             self._show_conflict()
-        elif result != 'save_failed':
+        elif result in FOLDER_ERRORS:
+            if result != 'folder_restore_failed':
+                self._set_snapshot(self.store.snapshot())
+                self.draft_parent = self.snapshot.save_parent
+                if self.import_cookie is not None:
+                    self.draft_cookie = self.snapshot.cookie_file
+                self._activation_pending = False
+                self._sync_values()
+            self.status.set_text(FOLDER_ERRORS[result])
+            notify_action(self.status.text, type='warning', important=True)
+        elif result == 'save_failed':
+            notify_action(self.status.text, type='warning', important=True)
+        else:
             message = {
                 'unchanged': '設定の変更はありません。',
-                'restart': '保存しました。使用中の保存先を変更するにはアプリを起動し直してください。',
                 'cookie': '保存しました。Cookieを読み込めません。ファイルを選び直してください。',
                 'cookie_rejected': 'Cookieを読み込めません。Pixivにログインし直し、新しい cookies.txt を選んでください。',
                 'commit_unconfirmed': '保存結果を確認できません。再選択する前に設定を開き直してください。',
                 'selection_failed': 'Cookieまたは保存先を確認できません。保存先とは別のフォルダーにある通常のファイルを選んでください。',
                 'storage': '保存しました。停止履歴と保存先の所有を確認してください。',
-                'jobs_busy': '処理中のジョブがあります。完了後にもう一度お試しください。',
-                'closed': '設定は保存しました。終了処理中です。',
+                'jobs_busy': JOBS_BUSY,
+                'closed': '終了処理中のため設定を変更できません。',
             }.get(result, '保存しましたが反映を確認できません。もう一度お試しください。')
             self.status.set_text(message)
-            if result in ('cookie_rejected', 'selection_failed', 'commit_unconfirmed', 'storage', 'failed'):
+            if result in ('cookie_rejected', 'selection_failed', 'commit_unconfirmed', 'storage', 'failed', 'jobs_busy'):
                 notify_action(message, type='warning', important=True)
-            if finishing and result == 'restart':
-                notify_action(message, type='warning')
         return succeeded
 
     async def check_auth(self) -> bool:

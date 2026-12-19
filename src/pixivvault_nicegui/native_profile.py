@@ -29,6 +29,13 @@ PROFILE_IDENTITY = b'{"application":"pixivvault-nicegui","purpose":"native-profi
 STORAGE_IDENTITY = b'{"application":"pixivvault-nicegui","purpose":"native-storage-parent","version":1}\n'
 PROFILE_DB = 'profile.sqlite3'
 STORAGE_FOLDER = 'PixivVault-NiceGUI'
+JOBS_BUSY = '処理中または待機中のジョブがあります。完了するか、ジョブ一覧で停止してからもう一度お試しください。'
+FOLDER_ERRORS = {
+    'folder_cookie': 'Cookieを読み込めないため保存先を変更できません。Cookieファイルを選び直してください。',
+    'folder_storage': '取得停止履歴または保存先の所有を確認できません。元の設定を維持しました。別のフォルダを選んでください。',
+    'folder_failed': '新しい保存先を開けないため元の設定に戻しました。フォルダの場所と書き込み権限を確認してください。',
+    'folder_restore_failed': '保存先の復旧を確認できません。設定を再読込し、元の保存先の状態を確認してください。',
+}
 ROOT_NAMES = {
     'preferences_root': 'preferences',
     'recommendation_preferences_root': 'recommendation-preferences',
