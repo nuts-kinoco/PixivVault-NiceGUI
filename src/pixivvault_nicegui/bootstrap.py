@@ -1080,6 +1080,7 @@ def _run(config, argv, progress, owner_cleanup):
                 unavailable = True
             if (snapshot.revision != config.profile_revision or
                     unavailable != config.profile_reference_unavailable or
+                    values.get('similarity_model_file') != config.similarity_model_file or
                     any(getattr(config, key) != value for key, value in values.items())):
                 raise ValueError('起動設定が変更されました。もう一度起動してください。')
             validate_profile_boundaries(config.profile_root, snapshot, values)

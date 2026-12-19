@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 # Build from the explicitly supplied product source and locked environment.
-import os, hashlib
+import os, hashlib, shutil
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
@@ -82,3 +82,12 @@ exe = EXE(pyz, analysis.scripts, [],
           upx=False, console=False, icon=str(source / 'pixivvault_nicegui' / 'assets' / 'icon.ico'))
 dist = COLLECT(exe, analysis.binaries, analysis.datas,
                strip=False, upx=False, name='PixivVault')
+
+# The native default lives beside the executable, outside _internal.
+model = Path(os.environ['PV_EGARA_MODEL'])
+dest = Path(dist.name) / 'models' / 'egara_bb.onnx'
+dest.parent.mkdir()
+shutil.copyfile(model, dest)
+with dest.open('rb') as stream:
+    if hashlib.file_digest(stream, 'sha256').hexdigest() != 'e50f28211feaef50e80b8bece55bbfae15d3319a70fbd568476bc84c8037f5af':
+        raise SystemExit('unexpected EgaraNet model digest')

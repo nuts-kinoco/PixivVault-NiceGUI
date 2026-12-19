@@ -109,11 +109,12 @@ def validate_profile_boundaries(profile_root, snapshot, values):
     from .media_jobs import validate_media_roots
 
     readonly = ('pixiv_cookie_file', 'library_readonly_db', 'library_image_root', 'similarity_model_file')
+    model = values.get('similarity_model_file', snapshot.similarity_model_file)
     sources = [value for value in (
         Path(snapshot.cookie_file).parent if snapshot.cookie_file else None,
         Path(snapshot.library_readonly_db).parent if snapshot.library_readonly_db else None,
         Path(snapshot.library_image_root) if snapshot.library_image_root else None,
-        Path(snapshot.similarity_model_file).parent if snapshot.similarity_model_file else None,
+        Path(model).parent if model else None,
     ) if value is not None]
     writable = [value for key, value in values.items()
                 if key not in readonly and isinstance(value, Path)]

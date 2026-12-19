@@ -318,7 +318,12 @@ class NativeProfileView:
                     self.pending_folder.set_text(f'原画の変更先（未反映）: {dest}')
                 self.pending_folder.set_visibility(pending)
         if self.model_value is not None:
-            self.model_value.set_text(str(self.draft_model) if self.draft_model else '解析モデル未設定')
+            from ..egara_inference import default_model_path
+            if self.draft_model:
+                self.model_value.set_text(str(self.draft_model))
+            else:
+                model = default_model_path()
+                self.model_value.set_text(f'既定の解析モデル　{model}' if model else '解析モデル未設定')
         if self.model_button is not None:
             self.model_button.set_enabled(self.snapshot is not None and self.pick_model is not None and not self._picking and not self._busy and self._active)
         if self.auth_button is not None:

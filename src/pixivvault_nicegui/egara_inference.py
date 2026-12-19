@@ -11,7 +11,8 @@ module, the UI or the ordinary saved-vector reader never loads the ONNX model.
 """
 from __future__ import annotations
 
-from hashlib import sha256
+from functools import lru_cache
+from hashlib import file_digest, sha256
 import math
 from pathlib import Path
 from threading import RLock
@@ -37,6 +38,37 @@ DEFAULT_GPU_MEM_LIMIT_BYTES = 8 * 1024**3
 CUDA_OPTIONS = {'use_tf32': '0', 'gpu_mem_limit': str(DEFAULT_GPU_MEM_LIMIT_BYTES),
                 'arena_extend_strategy': 'kSameAsRequested',
                 'do_copy_in_default_stream': '1'}
+
+
+def _default_identity(path):
+    _safe_path(path, file=True)
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=1)
+def _default_digest(path, identity):
+    # Avoid re-reading 1.3 GB on each profile validation and settings refresh.
+    # EgaraInference independently verifies the bytes again before use.
+    with path.open('rb') as stream:
+        return file_digest(stream, 'sha256').hexdigest()
+
+
+def default_model_path() -> Path | None:
+    from .native_startup import _application_folder
+    from .test_owner_runtime import require_inside
+
+    path = _application_folder() / 'models' / 'egara_bb.onnx'
+    try:
+        require_inside(path)
+        identity = _default_identity(path)
+        if not 0 < identity[2] <= 2 * 1024**3:
+            return None
+        if _default_digest(path, identity) == EGARA_BB_SHA256 and _default_identity(path) == identity:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 class EgaraInferenceError(RuntimeError):
