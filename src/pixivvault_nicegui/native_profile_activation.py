@@ -139,12 +139,13 @@ class NativeProfileActivation:
                 return await self._apply(snapshot, previous)
 
     def _persist_cookie(self, cookie, snapshot, **changes):
+        from .native_startup import _application_folder
         from .pixiv_read_client import _read_cookies
         from .test_owner_runtime import require_inside
 
         require_inside(cookie)
         _existing(cookie, kind='file')
-        _read_cookies(cookie)
+        jar, _ = _read_cookies(cookie)
         if changes.get('save_parent', snapshot.save_parent) is None:
             fallback = default_save_parent(self.binding.store.root)
             parent = self.binding.default_parent or fallback
@@ -160,10 +161,25 @@ class NativeProfileActivation:
                 _assert_chain(parent)
                 parent.mkdir(exist_ok=True)
             changes['save_parent'] = parent
+        parent = changes.get('save_parent', snapshot.save_parent)
+        if cookie.parent == _application_folder() and parent == cookie.parent / 'Images':
+            # A file beside the exe cannot be a permanent read-only source:
+            # Images is below that same directory. Adopt just the selected
+            # Pixiv entries in the existing owned store, in one profile CAS.
+            if self.binding.cookie_store_factory is None:
+                raise ValueError('Cookieの専用保管先が利用できません。')
+            store = self.binding._open_cookie_store()
+            candidate = store.prepare_selected(jar, expected_revision=snapshot.revision)
+            result = store.commit(candidate, save_parent=parent)
+            saved = self.binding.store.snapshot()
+            if saved.revision != result.profile_revision:
+                raise NativeProfileConflict('別の画面で設定が変更されました。')
+            return saved
         return self.binding.store.update(
             cookie_file=cookie, expected_revision=snapshot.revision, **changes)
 
     async def import_cookie(self, cookie, snapshot, *, on_saved, **changes):
+        from .extension_cookie_store import CookieSyncCommitUnconfirmed, CookieSyncConflict, CookieSyncError
         # A pending folder selection takes precedence over the default.
         from .pixiv_read_client import CookieSourceRejected
 
@@ -178,9 +194,11 @@ class NativeProfileActivation:
                     saved = await asyncio.to_thread(self._persist_cookie, cookie, snapshot, **changes)
                 except CookieSourceRejected:
                     return 'cookie_rejected'
-                except NativeProfileConflict:
+                except (NativeProfileConflict, CookieSyncConflict):
                     return 'conflict'
-                except (OSError, ValueError):
+                except CookieSyncCommitUnconfirmed:
+                    return 'commit_unconfirmed'
+                except (OSError, ValueError, CookieSyncError):
                     return 'selection_failed'
                 on_saved(saved)
                 return await self._apply(saved, previous, imported=True)

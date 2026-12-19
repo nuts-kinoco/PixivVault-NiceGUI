@@ -27,21 +27,35 @@ class DownloadStatusDetails:
         self.owner = owner
         self.managed = bool(managed)
         self.opened = False
+        if managed:
+            mode = '管理保存・差分確認'
+            destination = '保存先：専用管理フォルダー（元の画像・SQLiteは変更しません）'
+        elif getattr(owner, 'setup', False):
+            mode = '設定待ち'
+            profile = getattr(owner.services, 'native_profile', None)
+            parent = getattr(getattr(profile, 'launch_snapshot', None), 'save_parent', None)
+            if parent is not None:
+                destination = f'保存先：{parent}'
+            elif getattr(profile, 'default_parent', None) is not None:
+                destination = f'保存先（既定）：{profile.default_parent}'
+            else:
+                destination = '保存先未指定です。設定で保存先を選択できます。'
+        else:
+            mode = '合成データ・専用保存'
+            destination = '保存先：合成試験の専用フォルダー（本物のPixiv作品ではありません）'
         with ui.column().classes('w-full gap-1').props('data-testid=download-details') as self.root:
             with ui.row().classes('w-full items-center gap-2 rounded px-2 py-1').props(
                     'data-testid=download-detail-bar aria-label=ダウンロード詳細バー') as self.bar:
                 self.state_label = ui.label('待機中').classes('pv-subtitle').props(
                     'data-testid=download-detail-summary')
-                ui.label('管理保存・差分確認' if managed else '合成データ・専用保存').classes('pv-subtitle')
+                ui.label(mode).classes('pv-subtitle')
                 self.button = ui.button('詳細を開く', icon='expand_more').props(
                     'flat dense no-caps data-testid=download-detail-toggle aria-expanded=false')
             self.notice = ui.label('').props('role=status data-testid=download-detail-notice')
             with ui.column().classes('w-full gap-1 rounded px-3 py-2').style(
                     'max-height: 210px; overflow-y: auto; border: 1px solid var(--q-separator-color, #8b8b8b)') as self.panel:
                 self.queue_label = ui.label().props('data-testid=download-detail-queue')
-                self.destination_label = ui.label(
-                    '保存先：専用管理フォルダー（元の画像・SQLiteは変更しません）' if managed else
-                    '保存先：合成試験の専用フォルダー（本物のPixiv作品ではありません）').props(
+                self.destination_label = ui.label(destination).props(
                     'data-testid=download-detail-destination')
                 ui.label('個別ジョブの進捗と操作は「キュー」タブで確認できます。').classes('pv-subtitle')
                 self.refresh_button = ui.button('状態を更新', icon='refresh',

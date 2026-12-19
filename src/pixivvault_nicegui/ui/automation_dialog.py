@@ -54,7 +54,8 @@ def summaries(services):
                 or owner.account_id != getattr(services.live_client, '_verified_identity', None)):
             schedule = None
     if services.managed_scheduler is None:
-        periodic = Summary('未起動' if services.managed_downloads is not None else '利用不可')
+        periodic = Summary('未起動' if services.managed_downloads is not None else
+                           '認証前に設定できます' if getattr(services, 'profile_root', None) is not None else '利用不可')
     elif schedule is None or getattr(services, '_scheduler_waiting_for_auth', False):
         periodic = Summary('認証・フォロー情報の確認待ち')
     else:
@@ -73,7 +74,7 @@ def summaries(services):
         periodic = Summary(status, last_display, next_display, failure,
                            blocked and enabled, phase in {'running', 'stopping'})
     if services.managed_downloads is None:
-        metadata = Summary('利用不可')
+        metadata = Summary('認証前に設定できます' if getattr(services, 'profile_root', None) is not None else '利用不可')
     else:
         enabled = getattr(services, '_metadata_auto_seen', None)
         running = services._metadata_run_lock.locked()

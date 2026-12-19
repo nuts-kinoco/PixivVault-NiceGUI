@@ -635,15 +635,16 @@ class DemoShell:
 
     def _tab_available(self, tab: str) -> bool:
         services = self.services
+        profile = getattr(services, 'profile_root', None) is not None
         return (tab in AVAILABLE_TABS and
                 (tab != 'history' or getattr(services, 'save_exports', None) is not None
                  or getattr(services, 'legacy_backup_history_available', False)) and
                 (tab != 'bookmarks' or services.managed_downloads is not None
                  or (services.novel_jobs is None and services.ugoira is None)) and
                 (tab != 'metadata' or services.managed_downloads is not None) and
-                (tab != 'dedup' or services.duplicate_inspection is not None) and
+                (tab != 'dedup' or profile or services.duplicate_inspection is not None) and
                 (tab != 'recommend' or services.recommendations is not None) and
-                (tab != 'personal' or getattr(services, 'external_vault', None) is not None))
+                (tab != 'personal' or profile or getattr(services, 'external_vault', None) is not None))
 
     def _update_tabs(self) -> None:
         self.nav_current.set_text(dict(NAVIGATION).get(self.active_tab, "直近のバックアップ"))
@@ -740,8 +741,10 @@ class DemoShell:
             from .failed_records_view import FailedRecordsView
             with self.content:
                 self.failed_records = FailedRecordsView(self.services, on_refreshed=self._legacy_failed_refreshed)
-        if (tab in {"download", "queue"} or
-                (tab == "failed" and self.services.jobs is not None)) and tab not in self.job_views:
+        show_failures = tab == "failed" and (
+            self.services.jobs is not None or
+            (self.failed_records is None and getattr(self.services, 'profile_root', None) is not None))
+        if (tab in {"download", "queue"} or show_failures) and tab not in self.job_views:
             from .job_views import DownloadView, QueueView
             has_settings = (getattr(self.services, "preferences", None) is not None
                             or getattr(self.services, "native_profile", None) is not None)

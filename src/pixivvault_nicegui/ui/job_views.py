@@ -129,6 +129,7 @@ class DownloadView:
         self.shown = 50
         self.selected = set()
         self._operations = {}
+        self.setup = getattr(services, 'profile_root', None) is not None
         self.artworks = {item.work_id: item for item in services.artworks}
         self._choices = {}
         with ui.column().classes("pv-jobs-view w-full").props("data-testid=download-view data-active=true") as self.root:
@@ -139,7 +140,12 @@ class DownloadView:
                 self.search_input.on("update:model-value", self._search_event,
                     js_handler=f"value => emit({{value, epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
                 self.counter = ui.label().classes("pv-counter").props("data-testid=download-count")
-            ui.label("架空画像の全ページを専用フォルダーへ保存します").classes("pv-subtitle")
+            if self.setup:
+                self.search_input.set_visibility(False)
+                ui.label('設定でCookieファイルを選択してください。認証後、作者を選ぶか、'
+                         '「作品単位で選ぶ」から作品IDを指定できます。').classes('pv-subtitle')
+            else:
+                ui.label("架空画像の全ページを専用フォルダーへ保存します").classes("pv-subtitle")
             with ui.row().classes("w-full items-center gap-2"):
                 self.notice = ui.label().props("data-testid=download-notice role=status")
                 self.settings_button = secondary_button(
@@ -238,10 +244,15 @@ class DownloadView:
                 more = ui.button("もっと見る", color=None).props("flat data-testid=download-more")
                 more.on("click", lambda event, session=self._render_session: self._more_event(event, session),
                         js_handler=f"() => emit({{epoch:document.getElementById('{self.root.html_id}').dataset.epoch}})")
-            if not matching:
+            if self.setup:
+                ui.label('フォロー中の作者がまだ取り込まれていません。認証後、設定の'
+                         '「フォロー中リストの同期」で「Pixivから同期」を押してください。').classes("pv-empty")
+            elif not matching:
                 ui.label("条件に合う作品がありません").classes("pv-empty")
         self.counter.set_text(f"{min(self.shown, len(matching))} / {len(matching)} 件表示")
-        if self.services.jobs is None:
+        if self.setup:
+            self.notice.set_text("保存先は設定で確認・変更できます。")
+        elif self.services.jobs is None:
             self.notice.set_text("保存先未指定です。専用フォルダーを指定して起動すると保存試験を利用できます。")
         self._render_targets()
 
@@ -975,7 +986,9 @@ class QueueView:
             if (author_id := _accepted_author_id(self.services, job))
         }
         if service is None:
-            self.notice.set_text("専用保存先を指定するとキューと保存試験を利用できます")
+            self.notice.set_text("ダウンロードを始めるには設定でCookieと保存先を確認してください。"
+                                 if getattr(self.services, 'profile_root', None) is not None else
+                                 "専用保存先を指定するとキューと保存試験を利用できます")
         elif service.faulted:
             self.notice.set_text("保存失敗により処理を停止しています。表示は最後に保存できた状態です")
         exports=getattr(self.services,'save_exports',None)

@@ -256,6 +256,11 @@ class PreferencesStore:
 
     @staticmethod
     def _validate(key,value):
+        # First-run scheduling defaults live here until a managed ledger exists.
+        if key == 'auto_check_interval_hours' and value in ('0', '6', '12', '24', '48'):
+            return
+        if key == 'check_on_startup' and value in ('0', '1'):
+            return
         if key in ('local_tagger_path', 'local_tagger_receipt') and type(value) is str and len(value) <= 32767 and '\x00' not in value:
             return
         if key == 'external_viewer_path' and type(value) is str and len(value) <= 32767 and not any(c in value for c in ('\x00', '\r', '\n')):

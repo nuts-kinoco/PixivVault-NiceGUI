@@ -392,7 +392,10 @@ class LearningView:
             self.review_dialog = _ReviewSection(self, self.review_panel)
             with ui.card().classes('w-full'):
                 ui.label('学習の振り返り').classes('pv-view-title pv-section-heading')
-                ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
+                if self._offline_profile():
+                    ui.label('振り返る判定はありません。').classes('pv-subtitle')
+                else:
+                    ui.label(('専用発掘保存先' if self.discovery is not None else 'デモ専用保存先') + 'の判定です。取消した作品は学習候補へ戻り、元に戻す操作はこの画面を閉じるまで有効です。').classes('pv-subtitle')
                 with ui.row().classes('w-full'):
                     self.review_text = ui.input('タイトル・タグで検索', on_change=lambda _: self._review_filter_changed()).props('outlined dense data-testid=learning-review-query')
                     self.review_period = ui.select({'today':'今日','7d':'直近7日','30d':'直近30日','all':'すべて','session':'この学習セッション'},value='all',on_change=lambda _:self._review_filter_changed()).props('outlined dense data-testid=learning-review-period')
@@ -1580,8 +1583,8 @@ class LearningView:
         self.candidate_status_retry.set_enabled(self.fetch_button.enabled and not policy.running)
 
     def _offline_profile(self) -> bool:
-        return (getattr(self.services, 'native_profile', None) is not None
-                and self.services.live_client is None and self.discovery is None)
+        return self.discovery is None and (getattr(self.services, 'profile_root', None) is not None
+                                           or getattr(self.services, 'native_profile', None) is not None)
 
     def refresh(self) -> None:
         item = self.state.current_artwork

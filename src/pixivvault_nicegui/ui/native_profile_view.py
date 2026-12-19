@@ -182,6 +182,11 @@ class NativeProfileView:
                 with ui.column().classes('pv-settings-field'):
                     ui.label('Pixiv Cookieファイル').classes('pv-section-heading pv-serif-heading')
                     self.cookie_value = ui.label().classes('pv-field-hint').props('data-testid=native-profile-cookie-value')
+                    ui.label('Pixivにログインしたブラウザで「Get cookies.txt LOCALLY」などを使い、'
+                             'Pixivの cookies.txt を書き出して選択します。ファイルは他人に渡さないでください。'
+                             'Exeと同じフォルダーから選ぶ場合、既定の保存先を使うためPixivのCookieを専用の保管先に取り込みます。'
+                             'PV拡張機能は配布元の GitHub（nuts-kinoco/PixivVault-Extension）で'
+                             'この版に対応するものを確認してください。').classes('pv-field-hint')
                     self.folder_value = None
                     self._sync_values()
                     with ui.row().classes('pv-toolbar pv-compact-toolbar'):
@@ -774,13 +779,16 @@ class NativeProfileView:
                 'unchanged': '設定の変更はありません。',
                 'restart': '保存しました。使用中の保存先を変更するにはアプリを起動し直してください。',
                 'cookie': '保存しました。Cookieを読み込めません。ファイルを選び直してください。',
-                'cookie_rejected': 'Cookieを読み込めません。ファイルを選び直してください。',
-                'selection_failed': 'Cookieまたは保存先を確認できません。',
+                'cookie_rejected': 'Cookieを読み込めません。Pixivにログインし直し、新しい cookies.txt を選んでください。',
+                'commit_unconfirmed': '保存結果を確認できません。再選択する前に設定を開き直してください。',
+                'selection_failed': 'Cookieまたは保存先を確認できません。保存先とは別のフォルダーにある通常のファイルを選んでください。',
                 'storage': '保存しました。停止履歴と保存先の所有を確認してください。',
                 'jobs_busy': '処理中のジョブがあります。完了後にもう一度お試しください。',
                 'closed': '設定は保存しました。終了処理中です。',
             }.get(result, '保存しましたが反映を確認できません。もう一度お試しください。')
             self.status.set_text(message)
+            if result in ('cookie_rejected', 'selection_failed', 'commit_unconfirmed', 'storage', 'failed'):
+                notify_action(message, type='warning', important=True)
             if finishing and result == 'restart':
                 notify_action(message, type='warning')
         return succeeded

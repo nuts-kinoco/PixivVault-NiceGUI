@@ -119,6 +119,12 @@ class SchedulerView:
             for control in (self.interval, self.startup, self.authors):
                 control.on_value_change(lambda _: self._mark_settings_dirty())
         self._set_controls(False)
+        self._startup_preferences = (services.preferences if getattr(services, 'profile_root', None) is not None
+                                     and services.managed_downloads is None else None)
+        if self._startup_preferences is not None:
+            self.authors.set_visibility(False)
+            self.account_label.set_text('認証後に☆を付けた作者が対象になります。')
+            self._load_startup_preferences()
         self._refreshing = False
         self._background_refresh_tasks: set[asyncio.Task] = set()
         self._timer = ui.timer(5.0, self.refresh, active=not hosted, immediate=not hosted)
@@ -132,6 +138,10 @@ class SchedulerView:
         self._detail_active = active
         self._detail_epoch += 1
         if active:
+            if self._startup_preferences is not None:
+                if not self._settings_dirty:
+                    self._load_startup_preferences()
+                return
             self._timer.activate()
             try:
                 asyncio.get_running_loop()
@@ -202,8 +212,27 @@ class SchedulerView:
             self._settings_dirty = True
             self._enable_save()
 
+    def _load_startup_preferences(self):
+        snapshot = self._startup_preferences.snapshot()
+        self.revision = snapshot.revision
+        self._loading_settings = True
+        try:
+            self.interval.set_value(snapshot.values.get('auto_check_interval_hours', '24'))
+            self.startup.set_value(snapshot.values.get('check_on_startup', '0') == '1')
+        finally:
+            self._loading_settings = False
+        self._settings_dirty = False
+        self.interval.enable()
+        self.startup.enable()
+        self.discard_button.enable()
+        self._enable_save()
+        self._show_status('定期状態: 認証前に間隔と起動時の動作を設定できます。')
+
     def _enable_save(self):
         self.discard_button.set_visibility(self._settings_dirty)
+        if getattr(self, '_startup_preferences', None) is not None:
+            self.save_button.set_enabled(self._settings_dirty and not self._busy)
+            return
         ledger = self.services.managed_scheduler
         if ledger is None or self.revision is None:
             return
@@ -453,6 +482,10 @@ class SchedulerView:
 
     def discard_changes(self):
         """Explicitly abandon stale edits and adopt the newest CAS revision."""
+        if not self.closed and self._startup_preferences is not None:
+            self._load_startup_preferences()
+            self._show_notice(self.action_notice, '')
+            return
         if self.closed or self.services.managed_scheduler is None:
             return
         if self._busy:
@@ -507,7 +540,7 @@ class SchedulerView:
             self._finish_action()
 
     async def refresh(self, *, ensure_after_current: bool = False):
-        if self.closed or not self._detail_active:
+        if self.closed or not self._detail_active or self._startup_preferences is not None:
             return
         if self._refreshing:
             # Queue explicit user/manual-run refreshes, but do not let every
@@ -622,6 +655,18 @@ class SchedulerView:
             return
         if self._busy:
             self._show_notice(self.action_notice, '処理中です。完了後に設定を保存してください')
+            return
+        if self._startup_preferences is not None:
+            from ..preferences import PreferencesError
+            try:
+                self._startup_preferences.update({
+                    'auto_check_interval_hours': self.interval.value,
+                    'check_on_startup': '1' if self.startup.value else '0',
+                }, expected_revision=self.revision)
+                self._load_startup_preferences()
+                self._show_notice(self.action_notice, '設定を保存しました。')
+            except (PreferencesError, sqlite3.Error):
+                self._show_notice(self.action_notice, '設定を保存できません。編集を破棄して再読込してください。', error=True)
             return
         self._busy = True
         self._show_notice(self.action_notice, '')
@@ -838,5 +883,5 @@ def check_failure_message(error):
             return '通信先がHTTP 404を返したためチェックを完了できませんでした。作者IDと作品の公開状態を確認して、再実行してください。'
         return f'通信先がHTTP {error.status_code}を返したためチェックを完了できませんでした。'
     if isinstance(error, (TimeoutError, ConnectionError, OSError)):
-        return '通信または保存先へのアクセスに失敗しました。接続状態と試験保存先を確認してください。'
+        return '通信または保存先へのアクセスに失敗しました。接続状態と保存先を確認してください。'
     return '作者情報またはチェック結果を確認できませんでした。作者ID・接続状態・保存先を確認して再実行してください。'

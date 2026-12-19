@@ -575,6 +575,7 @@ class ApplicationServices:
         self.shared_log = QueueLog()
         self.static_jobs = None
         self.download_writer = None
+        self.profile_root = profile_root
         self.artworks = generate_demo_artworks(count) if profile_root is None else ()
         self.library = build_library_fixture(self.artworks)
         own_cdn = getattr(getattr(live_client, '_transport', None), 'cdn', None)
@@ -1382,7 +1383,7 @@ class ApplicationServices:
         if self.preferences is not None:
             enabled.add('bookmark_auto_refresh')
             if getattr(self, 'native_profile', None) is not None:
-                enabled.add('auto_following_sync')
+                enabled.update(('auto_following_sync', 'meta_backfill_enabled'))
             if self.live_client is not None or self._public_images is not None:
                 enabled.add('display_image_concurrency')
             if self.library_repository is not None and self.live_client is not None:
@@ -3680,7 +3681,9 @@ class ApplicationServices:
             return "pixiv-readonly"
         if self.live_client is not None:
             return "pixiv-readonly"
-        return "library-readonly" if self.library_repository is not None else "synthetic"
+        if self.library_repository is not None:
+            return "library-readonly"
+        return "profile" if self.profile_root is not None else "synthetic"
 
     async def refresh_library_snapshot(self, *, pending_only=False) -> LibrarySnapshot:
         if not self.library_refresh_available:
@@ -4416,6 +4419,10 @@ class ApplicationServices:
                 from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkStopped
                 settings = ApplicationServices._legacy_preference_values(
                     self, ('auto_check_interval_hours', 'check_on_startup'))
+                if getattr(self, 'profile_root', None) is not None and self.preferences is not None:
+                    local = self.preferences.snapshot().values
+                    settings.update({key: local[key] for key in ('auto_check_interval_hours', 'check_on_startup')
+                                     if key in local})
                 defaults = legacy_schedule_preferences(settings)
                 options = {'legacy_defaults': defaults} if defaults is not None else {}
                 ledger = ManagedScheduler(self.managed_downloads.root, **options)

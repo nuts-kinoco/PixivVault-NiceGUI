@@ -946,7 +946,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({
             "python": sys.version.split()[0],
             "nicegui": importlib.metadata.version("nicegui"),
-            "mode": "readonly" if config.library_readonly_db is not None or config.pixiv_cookie_file is not None else "demo",
+            "mode": ("readonly" if config.library_readonly_db is not None or config.pixiv_cookie_file is not None
+                     else "profile" if config.profile_root is not None else "demo"),
             "host": config.host,
             "port": config.port,
             "native_requested": config.native,
@@ -955,7 +956,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "pixiv_actions_policy": ('enabled' if config.enable_pixiv_actions else
                                      'preferences' if config.profile_root is not None else 'readonly'),
             "data": ("pixiv-readonly" if config.pixiv_cookie_file is not None else
-                     "library-readonly" if config.library_readonly_db is not None else "synthetic"),
+                     "library-readonly" if config.library_readonly_db is not None else
+                     "profile" if config.profile_root is not None else "synthetic"),
             "learning_storage": "sandbox" if config.learning_sandbox is not None else "memory",
             "download_storage": ("managed-novel" if config.novel_download_root is not None else
                                  "novel-fixture" if config.novel_fixture_root is not None else

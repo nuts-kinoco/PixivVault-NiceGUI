@@ -930,6 +930,14 @@ class ExtensionCookieStore:
                 raise CookieSyncError() from None
 
     def prepare(self, cookies, *, expected_revision):
+        return self._prepare(cookies, expected_revision=expected_revision)
+
+    def prepare_selected(self, jar, *, expected_revision):
+        # The native reader has already filtered the explicitly selected file.
+        # Preserve session expiry and HttpOnly, unlike an extension refresh.
+        return self._prepare(None, expected_revision=expected_revision, selected=jar)
+
+    def _prepare(self, cookies, *, expected_revision, selected=None):
         with self._guard:
             try:
                 self._usable()
@@ -946,9 +954,20 @@ class ExtensionCookieStore:
                 if previous_metadata is not None:
                     if self._previous(previous)[1] != source or self._metadata_proof(previous.cookie_file) != previous_metadata:
                         raise CookieSyncConflict()
-                rows = _normalize(cookies, old_rows)
-                raw = _serialize(rows)  # Size and every supplied row are checked before mkdir.
-                if source is not None and old_rows == rows:
+                if selected is None:
+                    rows = _normalize(cookies, old_rows)
+                    raw = _serialize(rows)
+                else:
+                    rows, http_only = {}, set()
+                    for item in selected:
+                        key = _key(item.domain, item.path, item.name)
+                        rows[key] = (_text(item.value, 16384), item.secure, item.expires)
+                        if item.has_nonstandard_attr('HTTPOnly'):
+                            http_only.add(key)
+                    raw = _serialize(rows, http_only)
+                    if not rows or _parse_existing(raw) != rows:
+                        raise CookieSyncError()
+                if source is not None and old_rows == rows and (selected is None or raw == old_raw):
                     candidate = PreparedCookieGeneration(False, expected_revision, len(rows), len(old_raw),
                         previous.cookie_file, source.sha256, generation)
                     candidate_metadata = previous_metadata
@@ -1046,7 +1065,7 @@ class ExtensionCookieStore:
                 proofs.append((logical_path(path), cookie_proof.sha256, metadata_proof.sha256))
             yield tuple(proofs)
 
-    def commit(self, candidate):
+    def commit(self, candidate, *, save_parent=None):
         with self._guard, self._pin_commit_source(candidate):
             try:
                 if self._pending is None or candidate is not self._pending.candidate:
@@ -1073,7 +1092,8 @@ class ExtensionCookieStore:
                     with self._pin_adoptions(candidate, pending) as adoptions:
                         saved = self._profile.update(cookie_file=candidate.cookie_file,
                                                      expected_revision=candidate.profile_revision,
-                                                     _cookie_adoptions=adoptions)
+                                                     _cookie_adoptions=adoptions,
+                                                     **({'save_parent': save_parent} if save_parent is not None else {}))
                 except NativeProfileConflict:
                     raise CookieSyncConflict() from None
                 except CookieSyncError:

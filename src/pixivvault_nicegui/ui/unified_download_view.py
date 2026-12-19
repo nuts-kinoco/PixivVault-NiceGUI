@@ -312,6 +312,7 @@ class UnifiedDownloadView:
                 ui.element("div").classes("pv-ud-grow")
                 self.settings_button = secondary_button(
                     "設定を開く", self.on_open_preferences, outline=True, testid="unified-open-settings")
+                ui.label("作品単位で選ぶ →").classes("pv-ud-sub")
                 self.details_button = ui.element("button").classes("pv-ud-tbtn pv-focus-ring").props(
                     "type=button data-testid=unified-details-open")
                 self.details_button.props["aria-label"] = "作品単位で選ぶ（詳細）"

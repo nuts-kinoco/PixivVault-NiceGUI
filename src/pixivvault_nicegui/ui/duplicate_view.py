@@ -274,7 +274,7 @@ class DuplicateView:
             self.legacy_recover_button.set_visibility(True)
         enabled=self.active and not self.closed and not self.busy
         self.legacy_recover_button.set_enabled(enabled)
-        self.scan_button.set_enabled(enabled)
+        self.scan_button.set_enabled(enabled and self.source is not None)
         self.trash_button.set_enabled(enabled and not self._trash_reading
             and callable(getattr(self.source,'quarantine_snapshot',None)))
         if 'trash_dialog' in self.__dict__:
@@ -857,6 +857,7 @@ class DuplicateView:
         self.undecidable_rows.clear()
         if self.undecidable_state=='unavailable':
             self.undecidable_notice.set_text(
+                '整理する保存作品はありません。' if self.source is None else
                 '以前の保存履歴が未接続のため、この一覧は表示できません。')
             return
         if self.undecidable_state=='error':
@@ -911,7 +912,7 @@ class DuplicateView:
             self.busy=False
             if not self.closed:self.sync()
     async def scan(self):
-        if self.closed or not self.active or self.busy:return
+        if self.source is None or self.closed or not self.active or self.busy:return
         self.busy=True;self.generation+=1;generation=self.generation;self.sync();self.notice.set_text('スキャンしています…')
         self.skipped_notice.set_text('');self.skipped_notice.set_visibility(False)
         self.refresh_scan_progress()
