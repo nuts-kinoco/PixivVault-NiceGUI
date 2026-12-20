@@ -226,15 +226,17 @@ class NativeProfileActivation:
             binding = self.binding
             services = self.current_services()
             status = binding.auth_status.status
-            if self._stopping or binding._closed or not status.ok or not status.user_id:
+            if (self._stopping or binding._closed or not status.ok or not status.user_id
+                    or (self._folder_switch_task is not None and not self._folder_switch_task.done())):
                 return False, '保存待ちを確認できません。現在の認証状態または取得停止を確認してください。'
             try:
                 snapshot = binding.store.snapshot()
                 if snapshot.revision != expected_revision or snapshot.queued_save_handoff is None:
                     return False, '設定が変わりました。開き直して確認してください。'
                 token = snapshot.queued_save_handoff
-                destination, rows = await asyncio.to_thread(queue_plan.recovery_plan,
+                source, destination, rows, sealed = await asyncio.to_thread(queue_plan.explicit_recovery_plan,
                     binding.store.root, token, snapshot.save_parent, status.user_id)
+                new_is_selected = snapshot.save_parent == destination
             except (OSError, ValueError, TypeError):
                 return False, '旧先と引継ぎ原票の一致を証明できません。取得は始めず、原票を残しています。'
             engine = getattr(services, 'batch_runs', None)
@@ -250,16 +252,39 @@ class NativeProfileActivation:
                 if active is not None or any(job.error_code != 'folder_restored_paused' for job in pending):
                     return False, JOBS_BUSY
 
-                def restore():
+                def check_stable():
                     if self._stopping or binding.store.snapshot() != snapshot or binding.auth_status.status != status:
                         raise NativeProfileConflict('recovery owner changed')
-                    # Existing real STOP owners remain authoritative. Never
-                    # alter them or run a network request for this proof.
                     binding.shared_network_stop_scope.require_allowed()
                     binding.managed_network_stop_scope.require_allowed()
-                    with queue_plan.new_queue_has_no_claims(destination, binding.managed_network_stop_scope, rows):
-                        services.restore_native_folder_queue(rows, on_restored=lambda: queue_plan.mark(
-                            binding.store.root, token, 'restored'))
+                    if queue_plan.explicit_recovery_plan(binding.store.root, token, snapshot.save_parent,
+                                                        status.user_id) != (source, destination, rows, sealed):
+                        raise NativeProfileConflict('recovery proof changed')
+
+                def record_restored():
+                    queue_plan.mark(binding.store.root, token, 'restored')
+
+                def restore():
+                    check_stable()
+                    scope = binding.managed_network_stop_scope
+                    if new_is_selected:
+                        with (queue_plan.current_new_queue_has_no_claims(services.static_jobs, destination, scope, rows),
+                              queue_plan.exclusive_old_queue_restore(source, scope, rows,
+                                                                    account=status.user_id, sealed=sealed) as old_commit):
+                            check_stable()
+                            old_commit()
+                            record_restored()
+                            # Keep the token fenced while changing the setting
+                            # and reopening the old owner. A new process can
+                            # continue the same explicit recovery if interrupted.
+                            check_stable()
+                            return binding.store.update(expected_revision=snapshot.revision, save_parent=source,
+                                previous_save_parents=previous_save_parents_after_change(snapshot, source),
+                                queued_save_handoff=token)
+                    with queue_plan.new_queue_has_no_claims(destination, scope, rows):
+                        check_stable()
+                        services.restore_native_folder_queue(rows, account=status.user_id, on_restored=record_restored)
+                        check_stable()
                         return binding.store.update(expected_revision=snapshot.revision, queued_save_handoff=None)
 
                 try:
@@ -268,6 +293,37 @@ class NativeProfileActivation:
                     return False, '取得停止中です。保存待ちと原票はそのままです。'
                 except Exception:
                     return False, '新しい保存先に同じ仕事がないことを確認できません。取得は始めず、原票を残しています。'
+                if new_is_selected:
+                    previous = services
+                    binding._applying_profile = True
+                    try:
+                        await previous.drain_startup_discovery()
+                        await binding.drain_profile_checks()
+                        await asyncio.to_thread(previous.close)
+                        binding.reset_profile_reader()
+                        services = await self._reopen_services(restored, previous)
+                        # If STOP or a later settings change occurs here the
+                        # old owner stays locked by the same durable token.
+                        def finish_restore():
+                            scope = binding.managed_network_stop_scope
+                            with queue_plan.new_queue_has_no_claims(destination, scope, rows):
+                                binding.shared_network_stop_scope.require_allowed()
+                                scope.require_allowed()
+                                if queue_plan.explicit_recovery_plan(binding.store.root, token, source,
+                                                                    status.user_id) != (source, destination, rows, sealed):
+                                    raise NativeProfileConflict('recovery receipt is unavailable')
+                                return binding.store.update(expected_revision=restored.revision,
+                                                            queued_save_handoff=None)
+                        settled = await asyncio.to_thread(finish_restore)
+                    except Exception:
+                        binding.set_profile_notice('元の保存先に切り替えました。保存待ちは保留です。'
+                            '起動し直して設定から保存待ちを確認できます。', tone='warning')
+                        self._reload_shells(previous)
+                        return False, '元の保存先に切り替えました。保存待ちは保留のままです。'
+                    finally:
+                        binding._applying_profile = False
+                    restored = settled
+                    self._reload_shells(previous)
                 binding.launch_snapshot = restored
                 binding._auth_profile_revision = restored.revision
                 services._native_handoff_targets = frozenset()

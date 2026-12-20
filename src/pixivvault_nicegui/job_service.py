@@ -77,6 +77,14 @@ class JobSnapshot:
     result: str | None = None
     paused_from: str | None = None
     control_revision: int = 1
+    recovery_account: str | None = None
+
+
+def _job_payload(job):
+    fields = asdict(job)
+    if job.recovery_account is None:
+        del fields['recovery_account']  # unchanged encoding for non-recovered jobs
+    return json.dumps(fields, ensure_ascii=True)
 
 
 def _plain(value, *, maximum=256, empty=False) -> str:
@@ -103,7 +111,7 @@ def _regular_unlinked(path: Path) -> None:
 
 
 class _Store:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, recovery_only=False):
         self.path = Path(path)
         self.connection = None
         self.lock_file = None
@@ -115,14 +123,17 @@ class _Store:
         # Windows extended spelling. Do not shorten or relocate the store.
         self._io_path = native_io_path(self.path)
         _regular_unlinked(self.path)
-        if self._io_path.exists():
-            self._verify()
-        self._io_path.parent.mkdir(parents=True, exist_ok=True)
+        if not recovery_only:
+            if self._io_path.exists():
+                self._verify()
+            self._io_path.parent.mkdir(parents=True, exist_ok=True)
         lock = self._io_path.with_name(self._io_path.name + ".lock")
         _regular_unlinked(lock)
         try:
-            self.lock_file = lock.open("a+b")
+            self.lock_file = lock.open("r+b" if recovery_only else "a+b")
             if os.fstat(self.lock_file.fileno()).st_size == 0:
+                if recovery_only:
+                    raise OSError('unverified empty job lock')
                 self.lock_file.write(b"0")
                 self.lock_file.flush()
             self.lock_file.seek(0)
@@ -140,12 +151,22 @@ class _Store:
         try:
             _regular_unlinked(self.path)
             existed = self._io_path.exists()
-            if existed:
+            if recovery_only:
+                if (not existed or self._io_path.stat().st_size > 256 * 1024 * 1024 or
+                        any(self._io_path.with_name(self._io_path.name + suffix).exists()
+                            for suffix in ('-wal', '-shm', '-journal'))):
+                    raise JobStorageError('unverified recovery database')
+                self._verify(current_only=True)
+            elif existed:
                 self._verify()
             else:
                 descriptor = os.open(self._io_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                 os.close(descriptor)
-            self.connection = sqlite3.connect(self._io_path, check_same_thread=False, timeout=0.1)
+            if recovery_only:
+                uri = sqlite_readonly_uri(self.path, immutable=False).replace('?mode=ro', '?mode=rw')
+                self.connection = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=0.1)
+            else:
+                self.connection = sqlite3.connect(self._io_path, check_same_thread=False, timeout=0.1)
             if not existed:
                 self.connection.executescript(f"""
                     BEGIN IMMEDIATE;
@@ -168,10 +189,10 @@ class _Store:
             self.close()
             raise
 
-    def _verify(self):
+    def _verify(self, *, current_only=False):
         connection = None
         try:
-            connection = sqlite3.connect(sqlite_readonly_uri(self.path), uri=True)
+            connection = sqlite3.connect(sqlite_readonly_uri(self.path, immutable=current_only), uri=True)
             if (connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
                     or connection.execute("PRAGMA user_version").fetchone()[0] not in (1,SCHEMA_VERSION)):
                 raise JobStorageError("unmanaged job database rejected")
@@ -179,6 +200,9 @@ class _Store:
             version=connection.execute("PRAGMA user_version").fetchone()[0]
             if tables != ({"jobs", "operations"} if version==1 else {"jobs","operations","job_history"}):
                 raise JobStorageError("unmanaged job database rejected")
+            if current_only and (version != SCHEMA_VERSION or
+                                 connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',)):
+                raise JobStorageError('unverified recovery database')
         except sqlite3.Error:
             raise JobStorageError("unmanaged job database rejected") from None
         finally:
@@ -197,7 +221,9 @@ class _Store:
                         or type(job.revision) is not int or job.revision < 1
                         or type(job.control_revision) is not int or job.control_revision < 1
                         or type(job.done) is not int or type(job.total) is not int
-                        or not 0 <= job.done <= job.total):
+                        or not 0 <= job.done <= job.total
+                        or (job.recovery_account is not None and (type(job.recovery_account) is not str
+                            or re.fullmatch(r'[1-9][0-9]{0,19}', job.recovery_account) is None))):
                     raise ValueError()
                 _plain(job.kind, maximum=32)
                 _plain(job.target_id, maximum=128)
@@ -247,7 +273,7 @@ class _Store:
                         if old.state in UNFINISHED else old)
             for jid,item in jobs.items():
                 if jid in bound and item.state not in UNFINISHED:history[jid]=item
-            updates=[(jid,json.dumps(asdict(item),ensure_ascii=True)) for jid,item in history.items()
+            updates=[(jid,_job_payload(item)) for jid,item in history.items()
                      if self.history.get(jid)!=item]
             with self.connection:
                 if retired:
@@ -256,7 +282,7 @@ class _Store:
                 self.connection.executemany('INSERT INTO job_history VALUES (?,?) ON CONFLICT(job_id) DO UPDATE SET payload=excluded.payload',updates)
                 self.connection.execute("DELETE FROM jobs")
                 self.connection.executemany("INSERT INTO jobs VALUES (?,?,?)", [
-                    (job.job_id, index, json.dumps(asdict(job), ensure_ascii=True))
+                    (job.job_id, index, _job_payload(job))
                     for index, job in enumerate(jobs.values())])
                 if operations is not self._last_operations:
                     previous = self._last_operations or {}
@@ -345,6 +371,37 @@ class JobContext:
             if done < job.done or (job.total and total != job.total):
                 raise ValueError("job progress cannot move backwards or change total")
             service._replace(job, done=done, total=total)
+
+
+def _folder_recovery_rows(current, history, operations, manifest, *, account, allow_unsealed):
+    """Build a paused old-owner update, or reject every row without writing."""
+    updated = dict(current)
+    states = set()
+    for row in manifest:
+        key = row['job']
+        job = current.get(key) or history.get(key)
+        ids = tuple(identifier for identifier, (owner, _) in operations.items() if owner == key)
+        if (job is None or job.target_id != row['target'] or job.kind != 'pixiv-illust'
+                or job.attempt != 1 or job.done or job.total or job.result is not None
+                or ids != tuple(row['operations']) or job.recovery_account not in (None, account)):
+            raise JobServiceError('old folder queue identity changed')
+        if job.state == 'stopped' and job.error_code == FOLDER_FORWARDED and job.revision == row['revision'] + 1:
+            states.add('sealed')
+        elif (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED
+                and current.get(key) == job and job.revision > row['revision']):
+            states.add('restored')
+        elif (allow_unsealed and current.get(key) == job and job.revision == row['revision']
+                and (job.state, job.paused_from) == (row['state'], row['paused_from']) and not job.error_code):
+            states.add('untouched')
+        else:
+            raise JobServiceError('old folder queue was not proved unclaimed')
+        if job.error_code != FOLDER_RESTORED or job.recovery_account != account:
+            updated[key] = replace(job, state='paused', paused_from='queued', error_code=FOLDER_RESTORED,
+                                   revision=job.revision+1, control_revision=job.control_revision+1,
+                                   recovery_account=account)
+    if len(states) != 1:
+        raise JobServiceError('old folder queue proofs disagree')
+    return updated
 
 
 class JobService:
@@ -647,34 +704,15 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
-    def restore_verified_forwarded_as_paused(self, manifest):
+    def restore_verified_forwarded_as_paused(self, manifest, *, account=None):
         """Restore exact sealed rows without claiming anything under the old root."""
         with self._condition:
             if not self._native_exit_freeze or self._fatal or self._closing or self._store is None:
                 raise JobServiceError('old queue is not exclusively reserved')
-            jobs = dict(self._jobs)
-            for row in manifest:
-                job_id = row['job']
-                job = jobs.get(job_id) or self._store.history.get(job_id)
-                operations = tuple(key for key, (owner, _) in self._operations.items() if owner == job_id)
-                if (job is None or job.target_id != row['target']
-                        or job.kind != 'pixiv-illust' or job.attempt != 1 or job.done or job.total
-                        or job.result is not None or job.revision <= row['revision']
-                        or operations != tuple(row['operations'])
-                        or (job.state, job.error_code) not in (('stopped', FOLDER_FORWARDED),
-                                                              ('paused', FOLDER_RESTORED))):
-                    raise JobServiceError('old forwarded queue match is unconfirmed')
-                if job.error_code == FOLDER_RESTORED:
-                    if jobs.get(job_id) != job or job.paused_from != 'queued':
-                        raise JobServiceError('old restored queue state changed')
-                    continue
-                while len(jobs) >= self._max_jobs and job_id not in jobs:
-                    terminal = next((key for key, item in jobs.items() if item.state not in UNFINISHED), None)
-                    if terminal is None:
-                        raise JobServiceError('old queue is full')
-                    del jobs[terminal]
-                jobs[job_id] = replace(job, state='paused', paused_from='queued', error_code=FOLDER_RESTORED,
-                                       revision=job.revision+1, control_revision=job.control_revision+1)
+            jobs = _folder_recovery_rows(self._jobs, self._store.history, self._operations, manifest,
+                                         account=account, allow_unsealed=False)
+            if len(jobs) > self._max_jobs:
+                raise JobServiceError('old queue is full')
             try:
                 self._commit(jobs)
             except JobStorageError:

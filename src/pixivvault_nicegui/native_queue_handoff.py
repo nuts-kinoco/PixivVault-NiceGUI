@@ -171,34 +171,141 @@ def gate_state(profile_root, token, destination):
 
 
 def recovery_plan(profile_root, token, source, user_id):
+    old, new, rows, sealed = explicit_recovery_plan(profile_root, token, source, user_id)
+    if old != source or not sealed:
+        raise NativeQueueHandoffError('old folder or seal does not match the recovery record')
+    return new, rows
+
+
+def explicit_recovery_plan(profile_root, token, selected, user_id):
     path = _file(profile_root, token, 'plan')
-    value = _read(path)
-    if (value.get('version') != 1 or Path(value.get('source', '')) != source
+    raw = _load_bytes(path)
+    value = json.loads(raw, object_pairs_hook=_unambiguous)
+    if type(value) is not dict:
+        raise NativeQueueHandoffError('queue handoff evidence is not a record')
+    source, destination = Path(value.get('source', '')), Path(value.get('destination', ''))
+    if (value.get('version') != 1 or selected not in (source, destination)
             or value.get('account') != user_id or not ID.fullmatch(user_id or '')):
-        raise NativeQueueHandoffError('old folder/account does not match the recovery record')
+        raise NativeQueueHandoffError('selected folder/account does not match the recovery record')
     # Even a damaged completion proof precludes restoring to the old owner.
     if path_entry_exists(_file(profile_root, token, 'installed')):
         raise NativeQueueHandoffError('new ownership receipt exists or is damaged')
-    digest = {'plan_sha256': sha256(_load_bytes(path)).hexdigest()}
-    if _read(_file(profile_root, token, 'sealed')) != digest:
+    digest = {'plan_sha256': sha256(raw).hexdigest()}
+    seal_path = _file(profile_root, token, 'sealed')
+    sealed = path_entry_exists(seal_path)
+    if sealed and _read(seal_path) != digest:
         raise NativeQueueHandoffError('source queue seal cannot be proved')
     restored = _file(profile_root, token, 'restored')
     if path_entry_exists(restored) and _read(restored) != digest:
         raise NativeQueueHandoffError('old queue restoration receipt is damaged')
-    destination = Path(value.get('destination', ''))
     _identity(source)
     _identity(destination)
     rows = value.get('jobs')
     if (source == destination or type(rows) is not list or not 1 <= len(rows) <= 50
             or any(type(item) is not dict or _TOKEN.fullmatch(item.get('job', '')) is None
-                   or not ID.fullmatch(item.get('target','')) or type(item.get('operations')) is not list
+                   or not ID.fullmatch(item.get('target',''))
+                   or type(item.get('revision')) is not int or item['revision'] < 1
+                   or (item.get('state'), item.get('paused_from')) not in (('queued', None), ('paused', 'queued'))
+                   or type(item.get('request')) is not str
+                   or type(item.get('operations')) is not list
                    or not item['operations'] or any(type(op) is not str or not op or len(op) > 128
                        for op in item['operations'])
                    for item in rows)
             or len({item['job'] for item in rows}) != len(rows)
             or len({op for item in rows for op in item['operations']}) != sum(len(item['operations']) for item in rows)):
         raise NativeQueueHandoffError('old queue recovery rows cannot be identified')
-    return destination, tuple(rows)
+    return source, destination, tuple(rows), sealed
+
+
+def queue_path(parent):
+    return parent / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root'] / 'jobs.sqlite3'
+
+
+def assert_db_has_no_claims(connection, rows):
+    for row in rows:
+        for table in ('jobs', 'job_history'):
+            if connection.execute(
+                f"SELECT 1 FROM {table} WHERE job_id=? OR json_extract(payload,'$.target_id')=? LIMIT 1",
+                (row['job'], row['target'])).fetchone() is not None:
+                raise NativeQueueHandoffError('new folder already has a record of this job or target')
+        if connection.execute(
+            "SELECT 1 FROM operations WHERE job_id=? OR json_extract(fingerprint,'$[1]')=? LIMIT 1",
+            (row['job'], row['target'])).fetchone() is not None:
+            raise NativeQueueHandoffError('new folder already has an operation for this job or target')
+        for identifier in row['operations']:
+            if connection.execute('SELECT 1 FROM operations WHERE operation_id=?',(identifier,)).fetchone():
+                raise NativeQueueHandoffError('new folder already has this operation')
+
+
+def verify_old_intents(root, rows):
+    from .managed_download_requests import ManagedDownloadRequests
+    requests = ManagedDownloadRequests(root, readonly=True)
+    for row in rows:
+        if any(_fingerprint(requests.load(identifier)) != row['request'] for identifier in row['operations']):
+            raise NativeQueueHandoffError('old accepted operation contents changed')
+
+
+@contextmanager
+def exclusive_old_queue_restore(source, profile_scope, rows, *, account, sealed):
+    from .job_service import _Store, _folder_recovery_rows, _job_payload, _regular_unlinked
+    from .managed_network_stop_storage_binding import require_native_storage_binding
+
+    path = queue_path(source)
+    _regular_unlinked(path)
+    require_native_storage_binding(profile_scope, path.parent)
+    # No JobService is constructed or started here. In particular, do not
+    # perform the normal startup-wide rewrite of interrupted/unrelated rows.
+    store = _Store(path, recovery_only=True)
+    try:
+        jobs, operations = store.load()
+        updated = _folder_recovery_rows(jobs, store.history, operations, rows,
+                                        account=account, allow_unsealed=not sealed)
+        if len(updated) > 50:
+            raise NativeQueueHandoffError('old queue has no room to restore exact rows')
+        verify_old_intents(path.parent, rows)
+        def commit():
+            _regular_unlinked(path)
+            info = native_io_path(path).stat()
+            if store.identity != (info.st_dev, info.st_ino):
+                raise NativeQueueHandoffError('old queue database identity changed')
+            with store.connection:
+                store.connection.execute('BEGIN IMMEDIATE')
+                for row in rows:
+                    key = row['job']
+                    if updated[key] == jobs.get(key):
+                        continue
+                    payload = _job_payload(updated[key])
+                    if key in jobs:
+                        store.connection.execute('UPDATE jobs SET payload=? WHERE job_id=?', (payload, key))
+                    else:
+                        store.connection.execute(
+                            'INSERT INTO jobs SELECT ?, COALESCE(MAX(ordinal), -1)+1, ? FROM jobs', (key, payload))
+        yield commit
+    finally:
+        store.close()
+
+
+@contextmanager
+def current_new_queue_has_no_claims(queue, destination, profile_scope, rows):
+    from .job_service import _regular_unlinked
+    from .managed_network_stop_storage_binding import require_native_storage_binding
+
+    path = queue_path(destination)
+    require_native_storage_binding(profile_scope, path.parent)
+    with queue._condition:
+        store = queue._store
+        _regular_unlinked(path)
+        info = native_io_path(path).stat()
+        if (not queue._native_exit_freeze or queue._active is not None or queue._closed or queue._closing
+                or queue._fatal or store is None or store.path != path
+                or store.lock_file is None or store.lock_file.closed
+                or store.identity != (info.st_dev, info.st_ino)
+                or store.connection.in_transaction):
+            raise NativeQueueHandoffError('new queue ownership cannot be established')
+        if store.connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+            raise NativeQueueHandoffError('new queue is damaged')
+        assert_db_has_no_claims(store.connection, rows)
+        yield
 
 
 @contextmanager
@@ -209,7 +316,7 @@ def new_queue_has_no_claims(destination, profile_scope, rows):
     _identity(destination)
     if not native_io_path(destination).is_dir():
         raise NativeQueueHandoffError('destination parent is unavailable')
-    path = destination / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root'] / 'jobs.sqlite3'
+    path = queue_path(destination)
     _regular_unlinked(path)
     if path_entry_exists(destination / STORAGE_FOLDER):
         from .managed_network_stop_storage_binding import require_native_storage_binding
@@ -246,19 +353,7 @@ def new_queue_has_no_claims(destination, profile_scope, rows):
                 raise NativeQueueHandoffError('unverified destination queue format')
             if connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
                 raise NativeQueueHandoffError('damaged destination queue')
-            for row in rows:
-                for table in ('jobs', 'job_history'):
-                    if connection.execute(
-                        f"SELECT 1 FROM {table} WHERE job_id=? OR json_extract(payload,'$.target_id')=? LIMIT 1",
-                        (row['job'], row['target'])).fetchone() is not None:
-                        raise NativeQueueHandoffError('new folder already has a record of this job or target')
-                if connection.execute(
-                    "SELECT 1 FROM operations WHERE job_id=? OR json_extract(fingerprint,'$[1]')=? LIMIT 1",
-                    (row['job'], row['target'])).fetchone() is not None:
-                    raise NativeQueueHandoffError('new folder already has an operation for this job or target')
-                for identifier in row['operations']:
-                    if connection.execute('SELECT 1 FROM operations WHERE operation_id=?',(identifier,)).fetchone():
-                        raise NativeQueueHandoffError('new folder already has this operation')
+            assert_db_has_no_claims(connection, rows)
             yield
         finally:
             connection.close()

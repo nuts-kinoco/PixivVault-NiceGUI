@@ -180,7 +180,7 @@ class ManagedDownloadRequests:
     _counted = None       # entries in the folder after the first full pass; None until then
     _since_scan = 0
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, readonly=False):
         # Public paths and operation identities stay logical; only filesystem
         # boundaries receive the native spelling (including ownership checks).
         self.root = logical_path(root)
@@ -203,7 +203,8 @@ class ManagedDownloadRequests:
                                       ('prepare_incomplete', self.incomplete)):
                 folder_io = native_io_path(folder)
                 _safe_path(folder_io)
-                folder_io.mkdir(exist_ok=True)
+                if not readonly:
+                    folder_io.mkdir(exist_ok=True)
                 _safe_path(folder_io)
             self._lock = Lock()
         except Exception as error:

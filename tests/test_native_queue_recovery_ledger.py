@@ -143,9 +143,9 @@ async def test_explicit_old_queue_recovery_is_conservative(tmp_path, monkeypatch
         tray._job_owners = lambda: (source,)
         now.tray = tray
         old_restorations = []
-        def restore(manifest, *, on_restored):
+        def restore(manifest, *, account, on_restored):
             old_restorations.append(tuple(value['job'] for value in manifest))
-            source.restore_verified_forwarded_as_paused(manifest)
+            source.restore_verified_forwarded_as_paused(manifest, account=account)
             on_restored()
         now.restore_native_folder_queue = restore
         binding = SimpleNamespace(store=store, auth_status=SimpleNamespace(
@@ -181,5 +181,140 @@ async def test_explicit_old_queue_recovery_is_conservative(tmp_path, monkeypatch
                 assert gate.snapshot().blocked and gate.snapshot().status_code == 429
     finally:
         source.close()
+        target.close()
+        store.close()
+
+
+
+@pytest.mark.parametrize('case', ['before-seal', 'after-seal', 'sealed', 'new-claim', 'stop', 'partial',
+                                  'old-locked', 'cas-lost', 'old-reopen-fails'])
+@pytest.mark.asyncio
+async def test_new_path_crash_boundary_recovers_only_exact_unclaimed_ledger(tmp_path, monkeypatch, case):
+    from threading import RLock
+    old, new = tmp_path/'former', tmp_path/'selected'
+    old.mkdir(); new.mkdir()
+    store = NativeProfileStore(tmp_path/'profile')
+    scope = _owner_binding(store.root, old)
+    _owner_binding(store.root, new)
+    old_db, new_db = journal.queue_path(old), journal.queue_path(new)
+    invoked = Event()
+    def never_run(*_):
+        invoked.set()
+        pytest.fail('a recovery started a job')
+    source, target = JobService(never_run, old_db), JobService(never_run, new_db)
+    reopened = None
+    try:
+        with source._condition:
+            item = source.enqueue('pixiv-illust', '11', operation_id='opaque-a')
+            unrelated = source.enqueue('pixiv-illust', '12', operation_id='opaque-b')
+            unrelated = source._replace(unrelated, state='stopped')
+            source._native_exit_freeze = True
+            exported = source.folder_handoff_snapshot((item,))
+            token = _proof(store, old, new, [{'job': item.job_id, 'target': '11',
+                'revision': item.revision, 'state': 'queued', 'paused_from': None,
+                'request': 'opaque proof', 'operations': ['opaque-a']}])
+            # Isolated crash checkpoints. Never call the normal stop path
+            # before checking the unfinished SQLite row.
+            if case in ('before-seal', 'after-seal'):
+                journal._file(store.root, token, 'sealed').unlink()
+            if case != 'before-seal':
+                source.seal_forwarded_jobs((item,))
+            source._closing = True
+            source._condition.notify_all()
+        if case != 'old-locked':
+            source._thread.join(5)
+            source._store.close()
+        snapshot = store.update(expected_revision=0, save_parent=new,
+                                previous_save_parents=(old,), queued_save_handoff=token)
+        if case == 'new-claim':
+            target.install_forwarded_jobs(exported, start=False)
+            assert target.control(item.job_id, 'delete')  # the durable historical claim still blocks
+        if case == 'partial':
+            journal._file(store.root, token, 'installed').write_bytes(b'{"partial":')
+        gate = ManagedNetworkStopGate(tmp_path/'shared-stop.sqlite3')
+        if case == 'stop':
+            gate.trip(429)
+        before_old, before_new = old_db.read_bytes(), new_db.read_bytes()
+        guard_hits = []
+        def old_request_proof(root, rows):
+            # No bookmark, file, media or account content is created/opened.
+            assert root == old_db.parent and tuple(row['operations'] for row in rows) == (['opaque-a'],)
+            guard_hits.append(root)
+        monkeypatch.setattr(journal, 'verify_old_intents', old_request_proof)
+        def get_services(queue):
+            tray = object.__new__(NativeTrayBridge)
+            tray._exit_lock, tray.closed, tray._native_closed = RLock(), False, False
+            tray._job_owners = lambda: (queue,)
+            return SimpleNamespace(jobs=queue, static_jobs=queue, batch_runs=None, tray=tray,
+                close=queue.close, drain_startup_discovery=lambda: asyncio.sleep(0))
+        old_queue_activations = []
+        now = get_services(target)
+        binding = SimpleNamespace(store=store, auth_status=SimpleNamespace(status=SimpleNamespace(ok=True,user_id='7')),
+            launch_snapshot=snapshot, _closed=False, shared_network_stop_scope=gate, managed_network_stop_scope=scope,
+            drain_profile_checks=lambda: asyncio.sleep(0), reset_profile_reader=lambda: None,
+            set_profile_notice=lambda *_args, **_kw: None)
+        activation = NativeProfileActivation(SimpleNamespace(state=SimpleNamespace(**{_APP_KEY:now})), binding, {})
+        monkeypatch.setattr(activation, '_reload_shells', lambda *_:None)
+        async def reopen(snap, previous):
+            nonlocal reopened
+            assert snap.save_parent == old and snap.queued_save_handoff == token
+            if case == 'old-reopen-fails':
+                raise OSError('old owner activation unavailable')
+            reopened = JobService(never_run, old_db,
+                dispatch_admission=lambda job: ApplicationServices._admit_managed_job(helper, job))
+            rebound = get_services(reopened)
+            setattr(activation.app.state, _APP_KEY, rebound)
+            old_queue_activations.append(rebound)
+            return rebound
+        helper = SimpleNamespace(native_profile=binding, live_client=SimpleNamespace(_verified_identity='8'),
+                                 _check_managed_admission_gate=lambda *_: True)
+        monkeypatch.setattr(activation, '_reopen_services', reopen)
+        original_update = store.update
+        if case == 'cas-lost':
+            def lose_cas(**changes):
+                assert changes['save_parent'] == old and changes['queued_save_handoff'] == token
+                raise OSError('simulated process abort before CAS')
+            monkeypatch.setattr(store, 'update', lose_cas)
+
+        ok, message = await activation.recover_folder_queue(snapshot.revision)
+        if case in ('new-claim', 'stop', 'partial', 'old-locked'):
+            assert not ok and store.snapshot() == snapshot and guard_hits == []
+            assert (old_db.read_bytes(), new_db.read_bytes()) == (before_old, before_new)
+            assert (not invoked.is_set()) and not old_queue_activations
+            return
+        if case == 'cas-lost':
+            assert not ok and store.snapshot() == snapshot and old_db.read_bytes() != before_old
+            assert journal._file(store.root, token, 'restored').is_file()
+            monkeypatch.setattr(store, 'update', original_update)
+            ok, message = await activation.recover_folder_queue(snapshot.revision)
+        if case == 'old-reopen-fails':
+            assert not ok and store.snapshot().save_parent == old and store.snapshot().queued_save_handoff == token
+            # After the old-profile restart the same command can settle the
+            # restored, still-paused row without touching the destination.
+            reopened = JobService(never_run, old_db)
+            old_services = get_services(reopened)
+            def restore(manifest, *, account, on_restored):
+                reopened.restore_verified_forwarded_as_paused(manifest, account=account)
+                on_restored()
+            old_services.restore_native_folder_queue = restore
+            setattr(activation.app.state, _APP_KEY, old_services)
+            ok, message = await activation.recover_folder_queue(store.snapshot().revision)
+        assert ok, message
+        assert not invoked.is_set()
+        assert store.snapshot().save_parent == old and store.snapshot().queued_save_handoff is None
+        assert store.snapshot().previous_save_parents == (new,)
+        assert reopened.retained_job(item.job_id).state == 'paused'
+        assert reopened.retained_job(item.job_id).recovery_account == '7'
+        assert reopened.retained_job(unrelated.job_id) == unrelated
+        assert not ApplicationServices._admit_managed_job(helper, reopened.retained_job(item.job_id))
+        helper.live_client._verified_identity = '7'
+        assert ApplicationServices._admit_managed_job(helper, reopened.retained_job(item.job_id))
+        binding.auth_status.status = SimpleNamespace(ok=True,user_id='8')
+        assert not ApplicationServices._admit_managed_job(helper, reopened.retained_job(item.job_id))
+    finally:
+        if reopened is not None:
+            reopened.close()
+        if source._store.connection is not None:
+            source.close()
         target.close()
         store.close()

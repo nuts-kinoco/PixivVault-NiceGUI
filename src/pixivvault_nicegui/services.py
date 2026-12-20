@@ -3025,7 +3025,7 @@ class ApplicationServices:
                 records.append(selected[0])
             return rows, tuple(records)
 
-    def restore_native_folder_queue(self, manifest, *, on_restored):
+    def restore_native_folder_queue(self, manifest, *, account, on_restored):
         from .native_queue_handoff import _fingerprint
         from .managed_network_stop_storage_binding import require_native_storage_binding
         if self.static_jobs is None or self.managed_downloads is None:
@@ -3036,7 +3036,7 @@ class ApplicationServices:
                 saved = [self._managed_requests.load(operation) for operation in row['operations']]
                 if not saved or any(_fingerprint(record) != row['request'] for record in saved):
                     raise ValueError('old accepted operation contents changed')
-            self.static_jobs.restore_verified_forwarded_as_paused(manifest)
+            self.static_jobs.restore_verified_forwarded_as_paused(manifest, account=account)
             on_restored()
 
     def install_native_folder_queue(self, rows, records, *, on_installed):
@@ -3081,7 +3081,18 @@ class ApplicationServices:
         if (getattr(self, '_native_handoff_hold_all', False)
                 or job.target_id in getattr(self, '_native_handoff_targets', ())):
             return False
+        if not ApplicationServices._restored_job_account_matches(self, job):
+            return False
         return self._check_managed_admission_gate(job)
+
+    def _restored_job_account_matches(self, job):
+        account = getattr(job, 'recovery_account', None)
+        if account is None and getattr(job, 'error_code', None) != 'folder_restored_paused':
+            return True
+        binding = getattr(self, 'native_profile', None)
+        status = binding.auth_status.status if binding is not None else None
+        return (account is not None and status is not None and status.ok and status.user_id == account
+                and getattr(getattr(self, 'live_client', None), '_verified_identity', None) == account)
 
     def _check_managed_admission_gate(self, job):
         if self.media_startup is not None and not self.media_startup.ready:
@@ -3113,6 +3124,8 @@ class ApplicationServices:
         # enqueue starts its worker before returning. Wait until the accepting
         # thread has the durable job ID, then bind the record to that ID only.
         with self._managed_enqueue_lock:
+            if not self._restored_job_account_matches(job):
+                raise AccountMismatch()
             accepted = self._managed_job_records.get(job.job_id)
             if accepted is None:
                 raise RuntimeError("refresh and explicitly select the artwork again")
