@@ -715,7 +715,31 @@ class NativeProfileBinding:
                     if services.live_client is not reader or self._applying_profile:
                         identity, runtime = None, 'applying'
         return present_active_status(status, runtime=runtime, active_identity=identity,
-                                     observed_stops=stops, process_rate_stopped=process_stopped)
+                                     observed_stops=stops, process_rate_stopped=process_stopped,
+                                     restart_required=self._recovery_restart_required)
+
+    def _mark_extension_cookie_saved_pending(self):
+        # Called after verification of the saved extension receipt, before
+        # attempting adoption. It changes only the displayed readiness.
+        if not self._closed:
+            self._header_cookie_saved_not_applied = True
+
+    def _mark_verified_active_cookie_snapshot(self, snapshot):
+        # Only call after an existing same-owner in-place installation. A
+        # stored or merely checked snapshot is not enough to promote the view.
+        launch, coordinator = self.launch_snapshot, self._cookie_expiry_coordinator
+        if self._closed or self._applying_profile or launch is None or coordinator is None:
+            return False
+        try:
+            if not coordinator.recognizes_renewal(snapshot, launch.cookie_file):
+                return False
+        except Exception:
+            return False
+        if (self._closed or self._applying_profile or self.launch_snapshot is not launch
+                or self._cookie_expiry_coordinator is not coordinator):
+            return False
+        self._header_cookie_saved_not_applied = False
+        return True
 
     async def reconcile_busy_auth_status(self):
         """Reconcile a busy header through the fenced notice observation path."""
@@ -1113,6 +1137,7 @@ class NativeProfileBinding:
                     install()
                     installed = True
                     self._recovery_restart_required = False
+                    self._header_cookie_saved_not_applied = False
                 gates = scope.gate, shared_owner.gate
                 self.auth_retry_policy.forget_recovered_401(gates)
                 services = getattr(self, '_shared_event_services', None)

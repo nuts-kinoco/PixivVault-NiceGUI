@@ -253,3 +253,41 @@ def test_unproven_rate_label_does_not_invent_wire():
     raw=status('rate_limited',429)
     view=A.present_active_status(raw,runtime='active',active_identity='17')
     assert '今回の応答は未確認' in view.text and '返されました' not in view.text
+
+
+def test_needed_restart_cannot_be_overwritten_by_a_later_verified_status(monkeypatch):
+    binding, services = fake_readiness_binding(monkeypatch)
+    services.live_client._identity = '17'
+    binding._header_cookie_saved_not_applied = True
+    binding._recovery_restart_required = True
+    binding._publish_auth(NativeAuthResult('verified'),False,identity=('17',28))
+    rendered = binding.presented_auth_status(services,binding.auth_status.status)
+    assert not rendered.ok and '再起動が必要' in rendered.text
+    binding.managed_network_stop_scope = SimpleNamespace(
+        gate=SimpleNamespace(_observed_stop_status=429))
+    rendered = binding.presented_auth_status(services,binding.auth_status.status)
+    assert not rendered.ok and '以前のアクセス制限' in rendered.text
+
+
+def test_only_current_coordinator_installation_clears_pending_header(monkeypatch):
+    binding, services = fake_readiness_binding(monkeypatch)
+    services.live_client._identity = '17'
+    binding._mark_extension_cookie_saved_pending()
+    assert binding._header_cookie_saved_not_applied
+    old, current = object(),object()
+
+    def recognizes(snapshot, launch):
+        assert launch == Path('generated-effective-selection')
+        return snapshot is current
+    binding._cookie_expiry_coordinator = SimpleNamespace(recognizes_renewal=recognizes)
+    assert not binding._mark_verified_active_cookie_snapshot(old)
+    assert binding._header_cookie_saved_not_applied
+    assert binding._mark_verified_active_cookie_snapshot(current)
+    assert not binding._header_cookie_saved_not_applied
+    binding._header_cookie_saved_not_applied = True
+    def coordinator_race(snapshot, launch):
+        binding._cookie_expiry_coordinator = None
+        return True
+    binding._cookie_expiry_coordinator = SimpleNamespace(recognizes_renewal=coordinator_race)
+    assert not binding._mark_verified_active_cookie_snapshot(current)
+    assert binding._header_cookie_saved_not_applied

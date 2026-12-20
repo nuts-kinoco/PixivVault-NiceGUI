@@ -116,7 +116,7 @@ def status_from_result(result, user_id=None, days_left=None) -> AuthHeaderStatus
 
 
 def present_active_status(status, *, runtime, active_identity=None, observed_stops=(),
-                          process_rate_stopped=False):
+                          process_rate_stopped=False, restart_required=False):
     """Project already observed facts; never use draft proof to claim readiness."""
     kind, code = status.result_code, status.status_code
     if runtime == 'closing':
@@ -135,7 +135,7 @@ def present_active_status(status, *, runtime, active_identity=None, observed_sto
         return AuthHeaderStatus('stopped', '▲ [通信停止中] 認証エラー（HTTP 401）の記録があります。取得停止の確認・回復で状態を確認してください。', YELLOW)
     if process_rate_stopped or kind == 'process_rate_stopped' or (kind == 'rate_limited' and origin == 'process'):
         return AuthHeaderStatus('stopped', '▲ [通信停止中] この起動でのアクセス制限に達しました。取得停止の確認・回復で状態を確認してください。', YELLOW)
-    if status.restart_needed or kind == 'recovered_restart':
+    if restart_required or status.restart_needed or kind == 'recovered_restart':
         return AuthHeaderStatus('restart', '認証の確認結果を保存しました。取得にはアプリの再起動が必要です。', YELLOW)
     if kind == 'identity_unverified':
         return AuthHeaderStatus('unverified', '▲ [認証未確認] Pixivの応答からログイン状態を確認できませんでした。設定で認証の状態を確認してください。', YELLOW, banner=True)
