@@ -682,6 +682,7 @@ class NativeProfileActivation:
                     return 'commit_unconfirmed'
                 except (OSError, ValueError, CookieSyncError):
                     return 'selection_failed'
+                self.binding._header_cookie_saved_not_applied = True
                 on_saved(saved)
                 return await self._apply(saved, previous, original=snapshot, imported=True)
 
@@ -760,6 +761,7 @@ class NativeProfileActivation:
         setattr(self.app.state, _APP_KEY, replacement)
         binding._auth_profile_revision = snapshot.revision
         binding._recovery_restart_required = False
+        binding._header_cookie_saved_not_applied = False
         binding.startup_auth_task = None
         return replacement
 
@@ -952,6 +954,7 @@ class NativeProfileActivation:
         original = original or binding.launch_snapshot
         changing_folder = snapshot.save_parent != original.save_parent
         if snapshot == binding.launch_snapshot and not previous.closing:
+            binding._header_cookie_saved_not_applied = False
             binding.request_cookie_check()
             return 'unchanged'
 

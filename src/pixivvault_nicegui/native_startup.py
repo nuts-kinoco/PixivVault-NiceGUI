@@ -285,6 +285,7 @@ class NativeProfileBinding:
                                 and callable(getattr(store, 'snapshot', None)) else launch_snapshot)
         self._auth_profile_revision = None if self.launch_snapshot is None else self.launch_snapshot.revision
         self._recovery_restart_required = False
+        self._header_cookie_saved_not_applied = False
         self._closed = False
         self._closing = Event()
         self._picker_lock = asyncio.Lock()
@@ -591,8 +592,16 @@ class NativeProfileBinding:
     async def check_selected_authentication(self, cookie_file, *, _publish=True):
         """Only this settings action can verify a selected Cookie under 401."""
         manual = self.auth_stop_required and self.auth_shared_stop_required
+        # A draft verifies the selected file, not the application's reader.
         result, identity = await self._check_authentication_with_identity(
-            cookie_file, manual=manual, publish=_publish)
+            cookie_file, manual=manual, publish=False)
+        if _publish and (result.code in (
+                'recovered', 'recovered_restart', 'stopped', 'uncertain', 'rate_limited',
+                'process_rate_stopped', 'remote_denied')
+                or (Path(cookie_file) == self._configured_cookie()
+                    and not self._header_cookie_saved_not_applied
+                    and not self.cookie_replaced_since_launch())):
+            self._publish_auth(result, False, identity=identity)
         if result.code in ('recovered', 'recovered_restart'):
             if result.code == 'recovered' or self.apply_profile_settings is None:
                 self._spawn(self.followup.after_confirmed(
@@ -656,15 +665,56 @@ class NativeProfileBinding:
                 self._publish_auth(result, imported, identity=identity)
             return result, identity
 
-    def _publish_auth(self, result, imported, *, identity, notice=None):
+    def _publish_auth(self, result, imported, *, identity, notice=None, restart_needed=False):
+        from dataclasses import replace
         from .auth_status import status_from_result, NOTICE_UPDATED
         if self._closed or result.code == 'closed':
             return
         uid, days = identity or (None, None)
-        status = status_from_result(result, uid, days)
-        if notice is None and imported and status.ok:
+        status = replace(status_from_result(result, uid, days), result_code=result.code,
+                         status_code=result.status_code, restart_needed=restart_needed)
+        if notice is None and imported and status.ok and result.code != 'recovered_restart':
             notice = NOTICE_UPDATED
         self.auth_status.publish(status, notice if status.ok else None)
+
+    def presented_auth_status(self, services, status):
+        from .auth_status import present_active_status
+        from .pixiv_read_client import ClientClosed, LivePixivReadClient
+
+        # Bare development views do not represent the owned Native runtime.
+        if not self.auth_stop_required:
+            return status
+        process_stopped = bool(self.auth_retry_policy._rate_stopped or
+                               getattr(services, 'process_rate_stopped', False))
+        stops = tuple(getattr(gate, '_observed_stop_status', None)
+                      for gate in self._notice_admission_gates() if gate is not None)
+        runtime = 'unverified'
+        identity = None
+        if self._closed or getattr(services, 'closing', False):
+            runtime = 'closing'
+        elif (self._applying_profile or self._pending_cookie_profile is not None or
+              getattr(self, '_shared_event_services', None) is not services):
+            runtime = 'applying'
+        elif self._header_cookie_saved_not_applied:
+            runtime = 'stored'
+        else:
+            media = getattr(services, 'media_startup', None)
+            if media is not None and not media.ready:
+                runtime = 'failed' if media.failed else 'starting'
+            else:
+                reader = getattr(services, 'live_client', None)
+                if type(reader) is LivePixivReadClient:
+                    runtime = 'active'
+                    try:
+                        identity, _ = reader._identity_snapshot()
+                    except ClientClosed:
+                        pass
+                    # Profile adoption closes and replaces the readers. A
+                    # snapshot from the retired service cannot color this view.
+                    if services.live_client is not reader or self._applying_profile:
+                        identity, runtime = None, 'applying'
+        return present_active_status(status, runtime=runtime, active_identity=identity,
+                                     observed_stops=stops, process_rate_stopped=process_stopped)
 
     async def reconcile_busy_auth_status(self):
         """Reconcile a busy header through the fenced notice observation path."""
@@ -830,7 +880,8 @@ class NativeProfileBinding:
             if candidate is not None and store is not None:
                 store.discard(candidate)
             return 'error', None
-        self._publish_auth(result, True, identity=identity,
+        self._header_cookie_saved_not_applied = True
+        self._publish_auth(result, True, identity=identity, restart_needed=True,
                            notice=f'ブラウザ ({found.browser}) からの Cookie 自動抽出・更新に成功しました！'
                                   '取得・更新の通信は再起動後に新しい Cookie で行われます。')
         return 'adopted', identity
@@ -876,6 +927,9 @@ class NativeProfileBinding:
                     from .auth_status import missing_status
                     self.auth_status.publish(missing_status())
                 else:
+                    launch = self.launch_snapshot
+                    if launch is not None and cookie != launch.cookie_file:
+                        self._header_cookie_saved_not_applied = self.cookie_replaced_since_launch()
                     result, identity = await self._check_authentication_with_identity(cookie, imported=imported)
                     # The shared stop gate is briefly busy while another request holds it
                     # (seen on the real app at startup). It is transient, so retry a few
@@ -1178,10 +1232,14 @@ class NativeProfileBinding:
         except ManagedNetworkGateStorageError:
             return NativeAuthResult('local_unavailable'), None
         except ManagedNetworkStopped as error:
-            return NativeAuthResult('rate_limited' if error.status_code == 429 else
-                                    'remote_denied' if getattr(error, 'observed_response', False)
-                                    else 'stopped', error.status_code), None
+            if getattr(error, 'process_rate_stopped', False):
+                return NativeAuthResult('process_rate_stopped', error.status_code), None
+            code = ('rate_limited' if error.status_code == 429 else 'remote_denied'
+                    ) if getattr(error, 'observed_response', False) else 'stopped'
+            return NativeAuthResult(code, error.status_code), None
         except HTTPStatusRejected as error:
+            if getattr(error, 'process_rate_stopped', False):
+                return NativeAuthResult('process_rate_stopped', error.status_code), None
             return NativeAuthResult('rate_limited' if error.status_code == 429 else
                                     'remote_denied' if error.status_code in (401, 403) else
                                     'communication_failed', error.status_code), None

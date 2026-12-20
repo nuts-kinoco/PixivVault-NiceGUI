@@ -389,6 +389,13 @@ class DemoShell:
     def _render_auth_status(self, status, notice=None):
         if self.closed or self.auth_label is None:
             return
+        profile = getattr(self.services, 'native_profile', None)
+        present = getattr(profile, 'presented_auth_status', None)
+        if present is not None:
+            status = present(self.services, status)
+        if getattr(self, '_presented_auth_status', None) == status and not notice:
+            return
+        self._presented_auth_status = status
         self.auth_label.set_text(status.text)
         # 色は CSS 変数（テーマ別。ライトでも 4.5:1 を保つ）から引く。
         tone = {AUTH_RED: 'red', AUTH_GREEN: 'green', AUTH_YELLOW: 'yellow',
@@ -397,7 +404,7 @@ class DemoShell:
         if not status.banner:
             self._banner_dismissed = False
         self.cookie_banner.set_visibility(status.banner and not self._banner_dismissed)
-        if notice:
+        if notice and (status.ok or status.level == 'restart'):
             with self.client:
                 notify_action(notice, type='positive')
 
@@ -421,7 +428,11 @@ class DemoShell:
         holder = profile.auth_status
         self._auth_unsubscribe = holder.subscribe(self._render_auth_status)
         self._render_auth_status(holder.status)
-        self._auth_gate_timer = ui.timer(2, profile.reconcile_busy_auth_status)
+        async def watch_auth():
+            await profile.reconcile_busy_auth_status()
+            self._render_auth_status(holder.status)
+
+        self._auth_gate_timer = ui.timer(2, watch_auth)
         self._attach_followup(profile)
         # Once per process, only for a STOP-fenced profile; a no-op otherwise.
         if not self._starting():
