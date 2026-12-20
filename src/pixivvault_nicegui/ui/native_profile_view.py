@@ -25,8 +25,7 @@ from ..native_profile import (
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError,
 )
 from ..native_storage_move import (
-    StorageMoveError,
-    format_bytes, has_existing_storage_data, inspect_storage_move,
+    StorageMoveError, format_bytes, inspect_storage_move,
 )
 
 
@@ -446,12 +445,11 @@ class NativeProfileView:
         self._busy = True
         self._sync_values()
         try:
-            if await asyncio.to_thread(has_existing_storage_data, current):
-                summary = await asyncio.to_thread(
-                    inspect_storage_move, current, value, profile_root=self.store.root)
-                if summary.has_data and self._active and self._epoch == epoch:
-                    self._open_move_dialog(summary)
-                    return
+            summary = await asyncio.to_thread(
+                inspect_storage_move, current, value, profile_root=self.store.root)
+            if summary.has_data and self._active and self._epoch == epoch:
+                self._open_move_dialog(summary)
+                return
             if self._active and self._epoch == epoch:
                 self.status.set_text('現在の保存先に、移せる作品はありません。')
         except (StorageMoveError, OSError) as exc:

@@ -112,7 +112,6 @@ async def test_am_unmovable_source_keeps_choice_and_explains_blocker(tmp_path, m
     old, new = tmp_path / 'old', tmp_path / 'new'
     def refuse(*_args, **_kwargs):
         raise StorageMoveError(detail)
-    monkeypatch.setattr(panel, 'has_existing_storage_data', lambda parent: parent == old)
     monkeypatch.setattr(panel, 'inspect_storage_move', refuse)
     client = Client(ui.page('/_am_storage_message'))
     try:
@@ -141,8 +140,6 @@ async def test_ordinary_folder_selection_skips_move_inspection(tmp_path, monkeyp
 
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     old, new = tmp_path / 'old', tmp_path / 'new'
-    monkeypatch.setattr(panel, 'has_existing_storage_data',
-                        lambda *_: pytest.fail('ordinary selection must not inventory the old folder'))
     monkeypatch.setattr(panel, 'inspect_storage_move',
                         lambda *_: pytest.fail('ordinary selection must not enter migration preflight'))
     client = Client(ui.page('/_am_storage_switch'))
