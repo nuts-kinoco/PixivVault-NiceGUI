@@ -156,6 +156,10 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 _fsync_dir(self.request_incomplete)
                 os_replace(temporary,pointer)
                 _fsync_dir(pointer.parent)
+        return self._read_stored_source(spec, pointer, checkpoint)
+
+    def _read_stored_source(self, spec, pointer, checkpoint=lambda: None):
+        """Read the sealed local source; never fetch, create or recover it."""
         proof=json.loads(_read_bounded(pointer,1024),object_pairs_hook=_json_unique)
         if set(proof)!={'folder','sha256'} or re.fullmatch(r'[a-f0-9]{32}',proof['folder']) is None: raise ManagedUgoiraError()
         folder=self.request_incomplete/proof['folder']

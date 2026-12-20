@@ -134,9 +134,15 @@ class UgoiraLibraryView:
         self.busy=True; epoch=self.epoch
         self.rows.set_visibility(False)
         try:
-            entries=await asyncio.to_thread(self.services.ugoira.library)
+            library = getattr(self.services, 'saved_ugoira_library', None)
+            if not callable(library):
+                library = self.services.ugoira.library
+            entries=await asyncio.to_thread(library)
             if not self.active or self.epoch!=epoch:return
             self.entries=entries
+            unavailable = getattr(self.services, 'saved_ugoira_unavailable_count', 0)
+            if callable(unavailable):
+                unavailable = unavailable()
             self.rows.clear()
             with self.rows:
                 for entry in entries:
@@ -154,8 +160,11 @@ class UgoiraLibraryView:
                         if (spec['work_id'], spec['output']) == self._playback_origin:
                             self.root.props['data-trigger'] = button.html_id
                 if not entries:
-                    ui.label('保存済みのうごイラはありません').classes('pv-empty')
-            self.notice.set_text(f'保存済み {len(entries)} 件')
+                    empty = ('表示できる保存済みのうごイラはありません' if unavailable
+                             else '保存済みのうごイラはありません')
+                    ui.label(empty).classes('pv-empty')
+            suffix = '。以前の保存先の一部を確認できません。' if unavailable else ''
+            self.notice.set_text(f'保存済み {len(entries)} 件{suffix}')
         except Exception:
             if self.active and self.epoch==epoch:self.notice.set_text('保存結果の整合性を確認できません。')
         finally:
@@ -167,7 +176,10 @@ class UgoiraLibraryView:
         if not self.active or self.closed or self.busy or entry not in self.entries:return
         self.busy=True; epoch=self.epoch
         try:
-            playback=await asyncio.to_thread(self.services.ugoira.playback,entry)
+            playback_for = getattr(self.services, 'play_saved_ugoira', None)
+            if not callable(playback_for):
+                playback_for = self.services.ugoira.playback
+            playback=await asyncio.to_thread(playback_for,entry)
             if not self.active or self.epoch!=epoch:return
             self.title.set_text(entry['spec']['title']+' · '+FORMATS[entry['actual_output']])
             # Retire any prior frame-decode task. A browser may complete its
