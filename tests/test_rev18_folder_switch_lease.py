@@ -69,3 +69,19 @@ def test_storage_failure_is_never_mistaken_for_durable_job_completion():
         assert tray.folder_switch_ready(owners) is None
     finally:
         tray.release_idle_jobs(owners)
+
+
+
+def test_manual_pause_does_not_leave_resume_locked_by_pending_folder_change():
+    running = _job('running', 'running')
+    owner = _owner(running, active=('running', 1))
+    tray = _bridge(owner)
+    owners, active = tray.hold_jobs_for_folder_switch()
+    assert active is owner
+    try:
+        with owner._condition:
+            running.state = 'paused'
+        assert tray.folder_switch_ready(owners) is None
+    finally:
+        tray.release_idle_jobs(owners)
+    assert running.state == 'paused' and not owner._native_exit_freeze

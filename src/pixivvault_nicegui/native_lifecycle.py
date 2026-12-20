@@ -132,7 +132,10 @@ class NativeTrayBridge:
             for owner in owners:
                 stack.enter_context(owner._condition)
             if any(owner._closing or owner._closed or owner._fatal or not owner._native_exit_freeze
-                   or any(job.state not in STATES for job in owner._jobs.values()) for owner in owners):
+                   or any(job.state not in STATES or job.state in {'paused', 'queued'}
+                          for job in owner._jobs.values()) for owner in owners):
+                # If the user pauses an active save, release the switch fence
+                # so the original job can be resumed rather than deadlocked.
                 return None
             return all(owner._active is None
                        and not any(job.state in UNFINISHED for job in owner._jobs.values())
