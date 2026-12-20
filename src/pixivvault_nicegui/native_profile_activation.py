@@ -287,7 +287,12 @@ class NativeProfileActivation:
                 async with self._transition:
                     binding.pending_save_snapshot = None
                     if not self._stopping and not binding._closed and tray.folder_switch_ready(owners) is True:
-                        await self._apply(snapshot, previous, original=original, folder_selected=True)
+                        result = await self._apply(snapshot, previous, original=original, folder_selected=True)
+                        if result not in ('applied', 'unchanged') and not previous.closed:
+                            message = ('別の画面で変更された設定を再読込しました。' if result == 'conflict'
+                                       else FOLDER_ERRORS.get(result, JOBS_BUSY))
+                            binding.set_profile_notice(message, tone='warning')
+                            self._reload_shells(previous)
                         return
                     # A manual pause or an unconfirmed terminal commit must
                     # release the freeze and keep original job ownership.
