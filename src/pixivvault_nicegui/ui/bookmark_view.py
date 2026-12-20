@@ -13,6 +13,7 @@ from uuid import uuid4
 from nicegui import ui
 
 from ..bookmark_state import BookmarkState, BookmarkCard
+from ..retained_save import RetainedAlreadySaved
 from .grid_layout import MAX_COLUMNS
 from .card_size_control import labeled_size_buttons, update_size_buttons
 from .card_grid import CardGrid, MoreCell
@@ -272,7 +273,7 @@ class BookmarkView:
             return False
         self._download_busy=True
         self.refresh()
-        accepted=0;failed=0;interrupted=False
+        accepted=0;retained=0;failed=0;interrupted=False
         self.download_status.set_text(f"選択した {len(chosen)} 件を保存キューへ受け付けています")
         try:
             for wid in chosen:
@@ -284,6 +285,9 @@ class BookmarkView:
                     result=self.on_enqueue(wid,operation,
                         is_current=lambda:not self.state.closed)
                     job=await result if inspect.isawaitable(result) else result
+                except RetainedAlreadySaved:
+                    self._download_operations.pop(wid, None)
+                    retained+=1
                 except Exception:
                     failed+=1
                 else:
@@ -295,6 +299,7 @@ class BookmarkView:
             self._download_busy=False
             if not self.state.closed:
                 message=f"保存キュー受付 {accepted} 件"
+                if retained: message+=f"・以前の保存先に保存済み {retained} 件"
                 if failed: message+=f"・受付できなかった作品 {failed} 件（選択は保持）"
                 if interrupted: message+="・受付が中断されました"
                 message+="。保存完了・失敗はキューで確認してください。"

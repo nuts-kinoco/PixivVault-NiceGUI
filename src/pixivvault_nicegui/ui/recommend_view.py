@@ -20,6 +20,8 @@ from .card_size_control import size_buttons, update_size_buttons
 from .grid_layout import DEFAULT_CARD_SIZE, MAX_COLUMNS
 from .recommendation_viewer import RecommendationViewer
 from .card_actions import CardActions
+from .artwork_status import RETAINED_SAVE_NOTICE
+from ..retained_save import RetainedAlreadySaved
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
 from .pixiv_action_buttons import PixivActionButtons
 
@@ -1387,21 +1389,30 @@ class RecommendView:
     def _search_tag(self,tag):
         if tag and self._on_search_tag is not None and self.active and not self.closed:self._on_search_tag(tag)
     async def save_preferred(self,work_id,kind,*,card_current=None):
-        if await self.save_work(work_id, card_current=card_current) and kind == 'superlike':
-            await self._dismiss_saved_superlike(work_id)
+        retained = False
 
-    async def _dismiss_saved_superlike(self, work_id):
+        def mark_retained():
+            nonlocal retained
+            retained = True
+
+        if await self.save_work(work_id, card_current=card_current, on_retained=mark_retained) and kind == 'superlike':
+            await self._dismiss_saved_superlike(work_id, retained=retained)
+
+    async def _dismiss_saved_superlike(self, work_id, *, retained=False):
         try:
             data = await asyncio.to_thread(self.controller.dismiss_superlike, work_id, None)
         except Exception:
             if self.active and not self.closed:
-                self._set_notice('作品を保存しました。SuperLikeからの取り下げに失敗しました。')
+                prefix = RETAINED_SAVE_NOTICE if retained else '作品を保存しました。'
+                self._set_notice(prefix + 'SuperLikeからの取り下げに失敗しました。')
         else:
             if not self.closed:
                 self._offer_superlike_undo(work_id, data['revision'])
                 if self.active:
                     with self.client:
-                        notify_action('作品を保存し、SuperLikeから取り下げました。', type='positive')
+                        result = (RETAINED_SAVE_NOTICE + 'SuperLikeから取り下げました。' if retained else
+                                  '作品を保存し、SuperLikeから取り下げました。')
+                        notify_action(result, type='positive')
             self._queue_refresh(preserve_viewer=True)
 
     def _has_action_card(self,work_id,card_current):
@@ -1409,7 +1420,7 @@ class RecommendView:
         return self.data is not None and any(w.work_id==work_id for groups in self.data['sections'].values()
                                             for group in groups for w in group.works)
 
-    async def save_work(self,work_id,*,card_current=None,wait_for_save=True):
+    async def save_work(self,work_id,*,card_current=None,wait_for_save=True,on_retained=None):
         if not self.active or self.closed or self.on_enqueue is None or work_id in self._saving:return False
         if not self._has_action_card(work_id,card_current):return False
         operation=self._save_operations.setdefault(work_id,uuid4().hex)
@@ -1441,6 +1452,14 @@ class RecommendView:
                 if getattr(saved, 'refresh_failed', False):
                     self._set_notice('\u4fdd\u5b58\u306f\u3067\u304d\u305f\u304c\u4e00\u89a7\u306e\u66f4\u65b0\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093' + (f'\u3002\u4fdd\u5b58\u5148: {saved}' if saved and str(saved) else ''))
             return bool(saved)
+        except RetainedAlreadySaved:
+            self._save_operations.pop(work_id, None)
+            if current():
+                self._set_notice(RETAINED_SAVE_NOTICE)
+                if on_retained is not None:
+                    on_retained()
+                return True
+            return False
         except Exception:
             if current():
                 self._set_notice('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')

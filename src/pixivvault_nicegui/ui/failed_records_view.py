@@ -12,7 +12,8 @@ from uuid import uuid4
 
 from nicegui import background_tasks, ui
 
-from .artwork_status import DETAIL_UNCONFIRMED
+from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
+from ..retained_save import RetainedAlreadySaved
 from .view_lifetime import register_view_cleanup
 from ..failed_records_fixtures import build_failed_records_fixture
 from ..failed_records_state import CATEGORIES, MAX_RECORDS, PAGE_SIZE, FailedRecordsState, classify_reason, csv_bytes
@@ -396,6 +397,7 @@ class FailedRecordsView:
         except Exception:
             jobs = {}
         failed = batch['failed']; done = pending = 0
+        retained = batch.get('retained', 0)
         stopped = batch.get('blocked', 0)
         admission_blocked = False
         for job_id in batch['jobs']:
@@ -409,15 +411,20 @@ class FailedRecordsView:
                 stopped += 1
                 admission_blocked = True
             else: pending += 1
-        unprocessed = batch['total'] - batch['failed'] - len(batch['jobs']) - batch.get('blocked', 0)
+        unprocessed = batch['total'] - batch['failed'] - retained - len(batch['jobs']) - batch.get('blocked', 0)
+        if batch['total'] == retained == 1:
+            self.retry_notice.set_text(RETAINED_SAVE_NOTICE + '元の失敗記録は変更していません。')
+            return
         # Original `_on_retry_filtered` aggregate notice; unprocessed only when a gate aborted.
         self.retry_notice.set_text(
             f"再試行: {failed}/{batch['total']}件が失敗しました"
             + (f"、未処理 {unprocessed} 件" if unprocessed > 0 else '') + '。'
             + f"対象 {batch['total']} 件中、再失敗 {failed} 件 · 未処理 {unprocessed} 件"
+            + (f" · 以前の保存先に保存済み {retained} 件" if retained else "")
             + f" · 保存完了 {done} 件 · 保存結果未確定 {pending} 件 · 停止 {stopped} 件。"
             + f"{len(batch['jobs'])} 件を管理キューへ追加・照合しました。元失敗DBは変更していません"
-            + (f"。未追加 {batch['total']-len(batch['jobs'])} 件" if len(batch['jobs']) != batch['total'] else '')
+            + (f"。未追加 {batch['total']-len(batch['jobs'])-retained} 件"
+               if len(batch['jobs']) + retained != batch['total'] else '')
             + ('。' + (batch.get('stop_reason') or network_stop_message())
                if batch.get('stop_reason') or admission_blocked else
                '。中断しました。接続・保存先・キュー状態を確認してください' if batch['interrupted'] else '')
@@ -601,7 +608,7 @@ class FailedRecordsView:
         self._retry_generation += 1
         generation = self._retry_generation
         start_epoch, start_revision = self._epoch, self._read_revision
-        accepted, failed = 0, 0
+        accepted, retained, failed = 0, 0, 0
         total = len(rows)
         accepted_ids = []
         self._retry_batch_summary = None
@@ -682,6 +689,10 @@ class FailedRecordsView:
                     self._retry_results[accepted_job.job_id] = accepted_job
                     accepted += 1
                     accepted_ids.append(accepted_job.job_id)
+                except RetainedAlreadySaved:
+                    retained += 1
+                    if key is not None and self._retry_ops.get(key) == (operation, None):
+                        self._retry_ops.pop(key, None)
                 except LegacyRetryCancelled:
                     interrupted = True
                     break
@@ -727,18 +738,18 @@ class FailedRecordsView:
                     break
                 if index % 16 == 0 and current():
                     self.retry_notice.set_text(
-                        f'再投入中 {index}/{total} 件 · 受理 {accepted} 件 · 未追加 {failed} 件')
+                        f'再投入中 {index}/{total} 件 · 受理 {accepted} 件 · 保存済み {retained} 件 · 未追加 {failed} 件')
         except asyncio.CancelledError:
             interrupted = True
             raise
         except ManagedNetworkStopped as exc:
-            blocked = total - accepted - failed
+            blocked = total - accepted - retained - failed
             stop_reason = network_stop_message(exc)
             interrupted = True
         except Exception as exc:
             # Source admission failed before the first GET or commit.
             if is_network_stop(exc):
-                blocked = total - accepted - failed
+                blocked = total - accepted - retained - failed
                 stop_reason = network_stop_message(exc)
             interrupted = True
         finally:
@@ -748,20 +759,21 @@ class FailedRecordsView:
             self._release_retry_owner()
             from ..shared_events import emit_shared
             if unobserved_accept:
-                emit_shared(self.services, f'失敗リストの再投入を中断しました（受理済み{accepted}件・受付結果未確認1件）。')
+                emit_shared(self.services, f'失敗リストの再投入を中断しました（受理済み{accepted}件・保存済み{retained}件・受付結果未確認1件）。')
             elif interrupted:
-                emit_shared(self.services, f'失敗リストの再投入を中断しました（受理{accepted}件）。')
+                emit_shared(self.services, f'失敗リストの再投入を中断しました（受理{accepted}件・保存済み{retained}件）。')
             else:
-                emit_shared(self.services, f'失敗リストの再投入: 受理{accepted}件・失敗{failed}件。',
+                emit_shared(self.services, f'失敗リストの再投入: 受理{accepted}件・保存済み{retained}件・失敗{failed}件。',
                             level='error' if failed else 'normal')
             if not self.closed:
                 self.render()
                 if bulk or (self._allowed() and start_epoch == self._epoch):
-                    self._retry_batch_summary = dict(total=total, failed=failed, jobs=tuple(accepted_ids), interrupted=interrupted,
+                    self._retry_batch_summary = dict(total=total, failed=failed, retained=retained,
+                                                     jobs=tuple(accepted_ids), interrupted=interrupted,
                                                      blocked=blocked, stop_reason=stop_reason,
                                                      detail_unconfirmed=detail_unconfirmed)
                     self._update_retry_summary()
-        return accepted == total
+        return accepted + retained == total
 
     def search(self, query: str) -> None:
         if self._allowed() and self.state.set_query(query):

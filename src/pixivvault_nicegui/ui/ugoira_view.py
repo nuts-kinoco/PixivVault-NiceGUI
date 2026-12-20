@@ -7,6 +7,8 @@ from nicegui import ui
 from .management_dialog import managed_dialog
 from .action_controls import primary_button, secondary_button
 from ..ugoira_practical import FORMATS
+from ..retained_save import RetainedAlreadySaved
+from .artwork_status import RETAINED_SAVE_NOTICE
 
 TIMING='GIFは10ms単位へ切捨て。MP4は原版どおり平均FPS（1〜60）、色はmp4v圧縮・アルファ除去。元のdelayと色を保つ保存はフォルダーを選択。'
 
@@ -70,6 +72,10 @@ class UgoiraDownloadView:
             if self.valid(epoch):
                 self.selection=None
                 self.notice.set_text('キューに追加しました。保存結果はキューとライブラリで確認できます。')
+        except RetainedAlreadySaved:
+            if self.valid(epoch) and self.selection is selection:
+                self.selection=self.operation=None
+                self.notice.set_text(RETAINED_SAVE_NOTICE)
         except Exception:
             if self.valid(epoch): self.notice.set_text('受付を確認できません。キューを確認し、同じ操作を再確認してください。')
         finally:

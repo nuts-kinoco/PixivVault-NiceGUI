@@ -11,7 +11,8 @@ import re
 from collections.abc import Callable
 from uuid import uuid4
 
-from .artwork_status import DETAIL_UNCONFIRMED
+from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
+from ..retained_save import RetainedAlreadySaved
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
@@ -163,6 +164,10 @@ class CardActions:
                 if saved:
                     self._save_operations.pop(work_id, None)
                 return bool(saved)
+        except RetainedAlreadySaved:
+            self._save_operations.pop(work_id, None)
+            notify(RETAINED_SAVE_NOTICE)
+            return True
         except ArtworkDetailUnconfirmed:
             notify(DETAIL_UNCONFIRMED)
         except Exception:

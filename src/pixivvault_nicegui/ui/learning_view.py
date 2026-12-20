@@ -10,7 +10,8 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
-from .artwork_status import DETAIL_UNCONFIRMED
+from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
+from ..retained_save import RetainedAlreadySaved
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from .view_lifetime import register_view_cleanup
 from ..learning_review import ReviewFilter, PAGE_SIZE, requeue_outcome, review_trace
@@ -2829,6 +2830,13 @@ class LearningView:
                 self.review_status.set_text('保存を受け付けました。完了後に保存状態を更新します。')
             if not self.state.closed:
                 self._notice='保存をキューに追加しました。完了・失敗・再試行はダウンロード画面で確認できます。'
+                self.status.set_text(self._notice)
+        except RetainedAlreadySaved:
+            self._managed_operations.pop(wid, None)
+            if self._review_open and self.active:
+                self.review_status.set_text(RETAINED_SAVE_NOTICE)
+            if not self.state.closed:
+                self._notice = RETAINED_SAVE_NOTICE
                 self.status.set_text(self._notice)
         except Exception as error:
             self._remember_stop(error)
