@@ -933,10 +933,16 @@ class ManagedDownloadView:
         if not self._valid() or self.author_loading or self.busy:
             return False
         if self.author_targets:
-            self._set_author_targets(())
-            self._render_author_targets()
-            self._render_follow_list()
-        self.author_status_label.set_text('作者の選択をすべて解除しました')
+            # Match the scope of "select filtered results", not only the rendered page.
+            matching_ids = {author.user_id for author in self._visible_follow_authors()}
+            kept = tuple(author for author in self.author_targets
+                         if author.user_id not in matching_ids)
+            removed = len(self.author_targets) - len(kept)
+            if self._set_author_targets(kept):
+                self._render_author_targets()
+                self._render_follow_list()
+                self.author_status_label.set_text(
+                    f'作者 {removed} 件の選択を解除しました（選択 {len(kept)} 件）')
         return True
 
     def _visible_follow_authors(self):
