@@ -49,6 +49,15 @@ class StubSource:
         raise AssertionError('test must not execute quarantines or mutation')
 
 
+def assert_mode_label(view, mode, count):
+    titles = {'undecidable': '自動判定できないもの', 'near': '似た画像の候補'}
+    title = titles[mode]
+    button = view.mode_buttons[mode]
+    child_labels = [node.text for node in button.descendants() if isinstance(node, ui.label)]
+    assert child_labels == [title, count]
+    assert button.props['aria-label'] == f'{title}（{count}）'
+
+
 async def loaded(view):
     task=view._undecidable_task
     if task is not None:await task
@@ -65,8 +74,8 @@ async def test_two_original_modes_read_distinct_evidence_keep_size_and_near_sele
         await loaded(view)
         assert view.mode=='undecidable'
         assert view.undecidable_state=='ready' and source.reads==1
-        assert '決められないもの（1）' in view.mode_buttons['undecidable'].text
-        assert '近似重複の候補（–）' in view.mode_buttons['near'].text
+        assert_mode_label(view, 'undecidable', '1')
+        assert_mode_label(view, 'near', '–')
         assert not view.mode_buttons['near'].enabled
         assert view.undecidable_panel.visible and not view.near_panel.visible
         assert '1 / 1 組' in view.undecidable_notice.text
@@ -95,7 +104,7 @@ async def test_two_original_modes_read_distinct_evidence_keep_size_and_near_sele
         view.set_mode('undecidable')
         assert view.selections[group_id]=={first.key}
         assert view.selection_revision==revision
-        assert '決められないもの（1）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '1')
         view.filter('102')  # Original undecidable search is candidate work_id.
         assert '1 / 1 組' in view.undecidable_notice.text
         view.filter('known artist')
@@ -135,7 +144,7 @@ async def test_managed_mode_discloses_missing_legacy_db_and_keeps_near_available
         assert view.undecidable_state=='unavailable'
         assert '未接続' in view.undecidable_notice.text
         assert not list(view.undecidable_rows.descendants())
-        assert '（–）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '–')
         await view.scan()
         assert view.mode_buttons['near'].enabled
         view.set_mode('near')
@@ -158,11 +167,11 @@ async def test_explicit_old_ledger_with_no_unresolved_rows_reports_verified_zero
         await loaded(view)
         assert view.undecidable_state=='ready'
         assert view.undecidable_groups==()
-        assert view.mode_buttons['undecidable'].text.endswith('（0）')
-        assert '決められないものはありません' in [
+        assert_mode_label(view, 'undecidable', '0')
+        assert '自動判定できないものはありません' in [
             node.text for node in view.undecidable_rows.descendants() if isinstance(node,ui.label)
         ]
-        assert view.mode_buttons['near'].text.endswith('（–）')
+        assert_mode_label(view, 'near', '–')
     finally:
         client.delete()
 
@@ -179,7 +188,7 @@ async def test_bad_legacy_snapshot_never_becomes_zero_and_retry_recovers():
         await loaded(view)
         assert view.undecidable_state=='error' and '読み込めませんでした' in view.undecidable_notice.text
         assert view.undecidable_groups is None
-        assert '（–）' in view.mode_buttons['undecidable'].text
+        assert_mode_label(view, 'undecidable', '–')
         await view.scan()
         view.set_mode('near')
         assert len(view.thumbnails)==4
