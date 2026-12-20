@@ -3032,7 +3032,7 @@ class ApplicationServices:
             raise ValueError('managed folder queue owner unavailable')
         require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
         with self._managed_enqueue_lock:
-            if any(not self._admit_managed_job(job) for job, _ in rows):
+            if any(not self._check_managed_admission_gate(job) for job, _ in rows):
                 raise ValueError('managed folder handoff admission denied')
             for (job, operations), accepted in zip(rows, records, strict=True):
                 for identifier, _ in operations:
@@ -3061,6 +3061,14 @@ class ApplicationServices:
                 queue.start_forwarded_jobs()
 
     def _admit_managed_job(self, job):
+        # Admission must enforce the restart barrier as well as enqueue.
+        # Resuming or retrying an already-published row cannot bypass an
+        # unresolved folder handoff receipt after a process restart.
+        if job.target_id in getattr(self, '_native_handoff_targets', ()):
+            return False
+        return self._check_managed_admission_gate(job)
+
+    def _check_managed_admission_gate(self, job):
         if self.media_startup is not None and not self.media_startup.ready:
             return False
         return self.managed_network_stop.admit_job(job) and not self.process_rate_stopped

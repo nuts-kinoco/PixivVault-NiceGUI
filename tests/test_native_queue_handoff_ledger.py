@@ -16,7 +16,7 @@ from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate
 from pixivvault_nicegui.managed_network_stop_integration import ManagedNetworkStopIntegration
 from pixivvault_nicegui.native_profile import NativeProfileStore, NativeProfileSnapshot
 from pixivvault_nicegui.native_profile_activation import NativeProfileActivation
-from pixivvault_nicegui.services import _APP_KEY
+from pixivvault_nicegui.services import ApplicationServices, _APP_KEY
 
 
 def freeze_and_seed(source):
@@ -126,11 +126,23 @@ os._exit(73)
         source.close()
     path = tmp_path/'dest.db'
     if phase == 'destination-installed':
-        dest = JobService(lambda *_: pytest.fail('unconfirmed destination ran'), path)
+        # Retry of the already-accepted row must pass the same product
+        # receipt check. An otherwise open gate cannot authorize it.
+        view = SimpleNamespace(_native_handoff_targets=journal.unresolved_targets(
+                                   tmp_path/'profile', state.queued_save_handoff, state.save_parent),
+                               _check_managed_admission_gate=lambda *_: pytest.fail(
+                                   'unresolved handoff reached the live admission gate'))
+        dest = JobService(lambda *_: pytest.fail('unconfirmed destination ran'), path,
+                          dispatch_admission=lambda entry: ApplicationServices._admit_managed_job(view, entry))
         try:
             job, = dest.snapshot()
             assert job.state == 'stopped' and job.error_code == 'interrupted'
             assert len(dest.accepted_operations()) == 1
+            dest.reconcile_interrupted(job.job_id)
+            assert dest.control(job.job_id, 'retry')
+            with dest._condition:
+                assert dest._condition.wait_for(lambda: dest._jobs[job.job_id].state == 'paused', 5)
+            assert dest.retained_job(job.job_id).error_code == 'admission_blocked'
         finally:
             dest.close()
     else:
