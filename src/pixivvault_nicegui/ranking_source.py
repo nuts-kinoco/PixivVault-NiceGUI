@@ -259,12 +259,16 @@ class RankingSource:
                     epoch = self._borrow_epoch()
                     if previous is not None and previous.borrow_epoch != epoch:
                         raise VaultError('stale-page')
+                    vault = self.vault
+
                     def check_session():
-                        if not borrow_enabled(self.vault) or self._borrow_epoch() != epoch:
+                        if self.vault is not vault or not borrow_enabled(vault) or self._borrow_epoch() != epoch:
                             raise VaultError('stale-page')
+                        if read_checkpoint is not None:
+                            read_checkpoint()
 
                     with (read_deadline_scope(deadline),
-                          request_scope(checkpoint=read_checkpoint, before_send=check_session,
+                          request_scope(checkpoint=check_session, before_send=check_session,
                                         allow_retry=False, wait_for_local_read_gate=True)):
                         if read_checkpoint is not None:
                             read_checkpoint()
@@ -275,13 +279,18 @@ class RankingSource:
                     return result
                 except VaultError as error:
                     raise borrow_failure(self.vault,error,self.reader,self._own_note(query)) from None
+            reader, vault = self.reader, self.vault
+
             def check_own_route():
-                if route == 'own' and borrow_enabled(self.vault):
+                if (self.reader is not reader or self.vault is not vault or getattr(reader, '_closed', False)
+                        or route == 'own' and borrow_enabled(vault)):
                     raise VaultError('stale-page')
+                if read_checkpoint is not None:
+                    read_checkpoint()
             if read_checkpoint is not None:
                 read_checkpoint()
             with (own_read_scope(self.vault,explicit=route=='own-once'),
-                  request_scope(checkpoint=read_checkpoint, before_send=check_own_route,
+                  request_scope(checkpoint=check_own_route, before_send=check_own_route,
                                 wait_for_local_read_gate=True)):
                 return self._own_page(query,page,deadline,route,scoped or route=='own-once')
         except (BorrowedReadUnavailable, RankingUnavailable, ManagedNetworkStopped):

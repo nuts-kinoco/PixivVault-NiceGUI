@@ -313,6 +313,7 @@ class DiscoveryLearningService(LearningService):
         if not task.cancelled():task.exception()  # Observe eventual failure after a cancelled UI waiter.
 
     async def _initialize_worker(self,refresh_context_callback):
+        from .request_policy import read_operation_owner, ReadOperationCancelled
         self.initial_load_status='running'
         try:
             if not self._initial_current():
@@ -322,7 +323,11 @@ class DiscoveryLearningService(LearningService):
             await self.trend_snapshot()
             if not self._initial_current():
                 self.initial_load_status='stopped';return None
-            if refresh_context_callback is not None:await refresh_context_callback()
+            if refresh_context_callback is not None:
+                # The initial worker is shared with a separately authorized
+                # application startup; detach only when no live claim remains.
+                with read_operation_owner(self._initial_current):
+                    await refresh_context_callback()
             if not self._initial_current():
                 self.initial_load_status='stopped';return None
             result=await self.fetch_candidates(is_current=self._initial_current)
@@ -331,6 +336,9 @@ class DiscoveryLearningService(LearningService):
             self._initial_finished=True
             self.initial_load_status='failed' if result.nothing_and_failed else 'complete'
             return result
+        except ReadOperationCancelled:
+            self.initial_load_status='stopped'
+            return None
         except Exception:
             self._initial_finished=True
             self.initial_load_status='failed'

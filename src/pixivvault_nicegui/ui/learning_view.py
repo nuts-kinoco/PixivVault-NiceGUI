@@ -717,8 +717,10 @@ class LearningView:
         self._summary_retrying = True
         self._summary_buttons()
         try:
-            from ..request_policy import interactive
-            raw = await asyncio.to_thread(interactive(fetch_summary), reader, *key)   # original discovery_tab.py:3928: interactive
+            from ..request_policy import interactive, read_operation_owner
+            with read_operation_owner(lambda: self._summary_click_current(payload)
+                    and getattr(self.discovery, 'reader', None) is reader):
+                raw = await asyncio.to_thread(interactive(fetch_summary), reader, *key)   # original discovery_tab.py:3928: interactive
             if not self._summary_click_current(payload):
                 return False
             self._summary_fetched[key] = raw
@@ -2773,7 +2775,10 @@ class LearningView:
         self._update_buttons()
         try:
             refresh_context=getattr(self.services,'refresh_discovery_context',None)
-            if callable(refresh_context):await refresh_context()
+            if callable(refresh_context):
+                from ..request_policy import read_operation_owner
+                with read_operation_owner(lambda: self._refill_current(epoch)):
+                    await refresh_context()
             if not self._refill_current(epoch):return
             batch=await self.discovery.fetch_candidates(is_current=lambda:self._refill_current(epoch))
             if not self._refill_current(epoch) or batch is None:return

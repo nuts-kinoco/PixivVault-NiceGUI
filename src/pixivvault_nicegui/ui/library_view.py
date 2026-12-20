@@ -1038,19 +1038,31 @@ class LibraryView(ViewerController):
             self.bookmarks.refresh()
 
     async def _refresh_bookmarks_async(self, epoch: int, *, automatic=False) -> None:
+        from ..request_policy import read_operation_owner, ReadOperationCancelled
+
+        def current():
+            return (not self.closed and self.active and self.subview == 'bookmarks'
+                    and not getattr(self.services, 'closing', False)
+                    and self.bookmark_state.epoch == epoch)
+
         try:
-            if automatic:
-                restored = await self.services.restore_bookmark_cache()
-                if restored and not self.closed and self.active and self.subview == 'bookmarks':
-                    self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
-                    self.bookmark_state.adopt_cache(self.services.bookmark_remote_snapshot(),
-                        self.services.bookmark_local_snapshot(), self.services.bookmark_cache_fetched_at)
-                    self.bookmark_state.silent_fetch = True
-                    with self.client:
-                        self._refresh_bookmark_projection()
-                remote, local = await self.services.refresh_bookmark_cache(automatic=True)
-            else:
-                remote, local = await self.services.refresh_bookmark_cache()
+            with read_operation_owner(current) as checkpoint:
+                if automatic:
+                    restored = await self.services.restore_bookmark_cache()
+                    checkpoint()
+                    if restored:
+                        self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
+                        self.bookmark_state.adopt_cache(self.services.bookmark_remote_snapshot(),
+                            self.services.bookmark_local_snapshot(), self.services.bookmark_cache_fetched_at)
+                        self.bookmark_state.silent_fetch = True
+                        with self.client:
+                            self._refresh_bookmark_projection()
+                    remote, local = await self.services.refresh_bookmark_cache(automatic=True)
+                else:
+                    remote, local = await self.services.refresh_bookmark_cache()
+                checkpoint()
+        except ReadOperationCancelled:
+            accepted = self.bookmark_state.cancel_fetch(epoch)
         except Exception as error:
             from .network_stop_message import refusal_kind, refusal_message
             notice = refusal_message(error) if refusal_kind(error) else None

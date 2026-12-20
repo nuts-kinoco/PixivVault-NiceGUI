@@ -569,7 +569,8 @@ class ManagedDownloadView:
             nonlocal waiting_for_lock
             waiting_for_lock = waiting
         def checkpoint():
-            if cancelled.is_set():
+            if (cancelled.is_set() or not self._valid(issued_epoch)
+                    or getattr(self.services, 'closing', False)):
                 raise BookmarkRefreshInterrupted()
             with activity_lock:
                 if monotonic() - last_progress >= BOOKMARK_REFRESH_TIMEOUT:
@@ -600,7 +601,9 @@ class ManagedDownloadView:
         method = getattr(self.services, 'refresh_bookmark_cache_with_progress', None)
         call = (method(checkpoint=checkpoint, progress=progress) if callable(method)
                 else self.services.refresh_bookmark_cache())
-        worker = asyncio.create_task(call)
+        from ..request_policy import request_scope
+        with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+            worker = asyncio.create_task(call)
         waiter = asyncio.create_task(wakeup.wait())
         activity_waiter = asyncio.create_task(activity.wait())
         def finished(task):
@@ -1046,14 +1049,11 @@ class ManagedDownloadView:
         issued_epoch = self.epoch
         self.follow_refresh_button.set_enabled(False)
 
-        def checkpoint():
-            if not self._valid(issued_epoch):
-                raise JobCancelled('follow author view changed')
-
         try:
-            from ..request_policy import request_scope
-            with request_scope(checkpoint=checkpoint, before_send=checkpoint):
-                checkpoint()
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(lambda: self._valid(issued_epoch)
+                    and not getattr(self.services, 'closing', False),
+                    cancelled=lambda: JobCancelled('follow author view changed')):
                 authors = await self.services.followed_download_authors(owner=self._owner)
             if not self._valid(issued_epoch):
                 return False
@@ -1434,6 +1434,8 @@ class ManagedDownloadView:
         if self.active != bool(active):
             self.epoch += 1
         self.active = bool(active)
+        if not self.active and self.refreshing:
+            self.cancel_bookmark_refresh()
         if not self.active and self.unfollowed_view is not None:self.unfollowed_view.hide()
         if self.author_media_view is not None:
             self.author_media_view.set_active(self.active and self.target_mode == 'author')

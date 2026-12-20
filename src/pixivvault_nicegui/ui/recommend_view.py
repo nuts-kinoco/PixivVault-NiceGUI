@@ -259,25 +259,19 @@ class RecommendView:
         if not self.active or self.busy or self.controller is None:return
         epoch=self.epoch
 
+        from ..request_policy import read_operation_owner
+
         def current():
             return (self.active and not self.closed and self.epoch == epoch
+                    and not getattr(getattr(self, 'services', None), 'closing', False)
                     and (is_current is None or is_current()))
-
-        def checkpoint():
-            if not current():
-                raise RecommendationCancelled()
-
-        def apply():
-            from ..request_policy import request_scope
-            with request_scope(checkpoint=checkpoint, before_send=checkpoint):
-                checkpoint()
-                return callback()
 
         if not current():
             return False
         try:
             self._set_busy(True, text=busy_text)
-            data, preparation = await self._read_publication(apply)
+            with read_operation_owner(current, cancelled=RecommendationCancelled):
+                data, preparation = await self._read_publication(callback)
             if data is not None and current():
                 shelves = None
                 if reveal is not None and not data.get('errors'):

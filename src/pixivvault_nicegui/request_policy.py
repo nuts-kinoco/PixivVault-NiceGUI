@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import wraps
 import math
 import random
-from threading import Lock, RLock
+from threading import Event, Lock, RLock
 import time
 from typing import TYPE_CHECKING, Callable
 from weakref import WeakKeyDictionary
@@ -252,6 +252,39 @@ def durable_stop_status(status, *, error=None):
     return status == 401 or status == 429 and not _BOUNDED_GET_RETRY.get()
 
 
+class ReadWaitOwnerRequired(RuntimeError):
+    """An extended GET wait cannot run without a current operation owner."""
+
+
+class ReadOperationCancelled(RuntimeError):
+    """The operation that requested the GET was cancelled or superseded."""
+
+
+@contextmanager
+def read_operation_owner(is_current, *, cancelled=ReadOperationCancelled):
+    """Bind view/application ownership at the async caller, before worker dispatch."""
+    if not callable(is_current) or not callable(cancelled):
+        raise TypeError('read owner requires a current predicate and cancellation exception')
+    finished = Event()
+
+    def checkpoint():
+        if finished.is_set() or not is_current():
+            raise cancelled()
+
+    with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+        try:
+            checkpoint()
+            yield checkpoint
+        finally:
+            # to_thread does not stop its worker when the waiting Task is cancelled.
+            finished.set()
+
+
+def _require_read_wait_owner(checkpoints):
+    if not checkpoints:
+        raise ReadWaitOwnerRequired('read wait requires a current operation checkpoint')
+
+
 @contextmanager
 def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None,
                   wait_for_save_gate=False,wait_for_local_read_gate=False):
@@ -266,6 +299,8 @@ def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_check
     checkpoints = parent.checkpoints
     if checkpoint is not None:
         checkpoints += ((checkpoint, checkpoint if wait_checkpoint is None else wait_checkpoint),)
+    if wait_for_local_read_gate:
+        _require_read_wait_owner(checkpoints)
     sends=parent.sends+((before_send,) if before_send is not None else ())
     token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends,
                             parent.wait_for_save_gate or wait_for_save_gate,
@@ -494,7 +529,8 @@ def bookmark_page_completed():
 
 @contextmanager
 def explicit_gate_wait():
-    """Allow only the enclosing explicit operation to await gate contention."""
+    """Allow a checkpoint-bound explicit operation to await gate contention."""
+    _require_read_wait_owner(_SCOPE.get().checkpoints)
     token = _EXPLICIT_GATE_WAIT.set(True)
     try:
         yield
@@ -565,8 +601,11 @@ def check_read_gate(operation, *, ensure_open=None, explicit=False):
     from .job_service import JobRequestPaused
     from .managed_network_stop_gate import _carry_gate_cleanup
 
-    local_wait = _SCOPE.get().wait_for_local_read_gate
-    if not (_SCOPE.get().wait_for_save_gate or explicit or local_wait):
+    scope = _SCOPE.get()
+    local_wait = scope.wait_for_local_read_gate
+    if explicit or local_wait:
+        _require_read_wait_owner(scope.checkpoints)
+    if not (scope.wait_for_save_gate or explicit or local_wait):
         return operation()
     while True:
         try:
