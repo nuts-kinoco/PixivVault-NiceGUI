@@ -86,6 +86,58 @@ class NativeTrayBridge:
             for owner in owners:owner._native_exit_freeze=True
         return owners
 
+    def hold_jobs_for_folder_switch(self):
+        """Fence new work and return the sole running item, if one can finish safely.
+
+        Queued or paused jobs already belong to this generation's durable job DB;
+        a profile switch must never stop or silently discard them.
+        """
+        from .job_service import STATES, UNFINISHED
+
+        with self._exit_lock:
+            if self.closed or self._native_closed:
+                return (), None
+            owners = self._job_owners()
+            if not owners:
+                return (), None
+            with ExitStack() as stack:
+                for owner in owners:
+                    stack.enter_context(owner._condition)
+                active = None
+                for owner in owners:
+                    if owner._closing or owner._closed or owner._fatal or owner._native_exit_freeze:
+                        return (), None
+                    if any(job.state not in STATES for job in owner._jobs.values()):
+                        return (), None
+                    unfinished = tuple(job for job in owner._jobs.values() if job.state in UNFINISHED)
+                    if unfinished:
+                        if active is not None or len(unfinished) != 1:
+                            return (), None
+                        job, = unfinished
+                        if job.state != 'running' or owner._active != (job.job_id, job.attempt):
+                            return (), None
+                        active = owner
+                    elif owner._active is not None:
+                        return (), None
+                for owner in owners:
+                    owner._native_exit_freeze = True
+            return owners, active
+
+    @staticmethod
+    def folder_switch_ready(owners):
+        """True only once a durable terminal state is confirmed for every owner."""
+        from .job_service import STATES, UNFINISHED
+
+        with ExitStack() as stack:
+            for owner in owners:
+                stack.enter_context(owner._condition)
+            if any(owner._closing or owner._closed or owner._fatal or not owner._native_exit_freeze
+                   or any(job.state not in STATES for job in owner._jobs.values()) for owner in owners):
+                return None
+            return all(owner._active is None
+                       and not any(job.state in UNFINISHED for job in owner._jobs.values())
+                       for owner in owners)
+
     def hold_idle_jobs(self):
         with self._exit_lock:
             if self.closed or self._native_closed:

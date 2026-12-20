@@ -47,7 +47,7 @@ class SavedFolderButton:
         self.menu.clear()
         try:
             self.choices = self.services.saved_folder_choices()
-            reason = '保存フォルダを開く' if self.choices else '保存先が未設定です。設定を確認して再起動してください。'
+            reason = '保存フォルダを開く' if self.choices else '保存先が未設定です。設定で保存先を選んでください。'
         except (DesktopActionRejected, DesktopUnavailable) as error:
             self.choices = ()
             reason = str(error)

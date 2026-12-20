@@ -318,6 +318,7 @@ class NativeProfileBinding:
         self._refresh_again = None
         self._background_tasks = set()
         self.save_profile_settings = None
+        self.change_save_folder = None
         self.move_profile_storage = None
         self.import_cookie = None
         self.apply_profile_settings = None
@@ -520,6 +521,7 @@ class NativeProfileBinding:
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
+            view.change_save_folder = self.change_save_folder
             view.move_profile_storage = self.move_profile_storage
             view.convert_storage = getattr(self, 'convert_storage', None)
             view.import_cookie = self.import_cookie

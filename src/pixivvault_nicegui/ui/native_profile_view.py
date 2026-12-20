@@ -21,6 +21,7 @@ from .action_controls import (
 )
 
 from ..native_profile import (
+    previous_save_parents_after_change,
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError,
 )
 from ..native_storage_move import (
@@ -63,12 +64,13 @@ class NativeProfileView:
         # rechecks the saved Cookie and updates the header login status.
         self.on_saved = None
         self.save_profile_settings = None
+        self.change_save_folder = None
         self.move_profile_storage = None
         self.consume_profile_notice = None
         self.import_cookie = None
         self.apply_profile_settings = None
         self.move_dialog = None
-        self.move_mode_radio = None
+        self.move_storage_button = None
         self.move_count_label = None
         self.move_size_label = None
         self.move_dest_label = None
@@ -153,6 +155,9 @@ class NativeProfileView:
         async def choose_folder():
             if self._active and self._epoch == epoch:
                 await self.choose_folder()
+        async def choose_storage_move():
+            if self._active and self._epoch == epoch:
+                await self.choose_storage_move()
         async def check_auth():
             if self._active and self._epoch == epoch:
                 await self.check_auth()
@@ -171,6 +176,7 @@ class NativeProfileView:
         # A previous PreferencesView generation may have destroyed its widgets.
         self.cookie_button = None
         self.folder_button = None
+        self.move_storage_button = None
         self.auth_button = None
         self.auth_actions = None
         self.save_button = None
@@ -201,7 +207,7 @@ class NativeProfileView:
                 if after_cookie is not None:
                     after_cookie()
                 with ui.column().classes('pv-settings-field'):
-                    ui.label('いまの保存先（原画）' if self.active_save_parent is not None else '作品の保存先').classes(
+                    ui.label('今後の保存先' if self.active_save_parent is not None else '作品の保存先').classes(
                         'pv-section-heading pv-serif-heading')
                     if self.active_save_parent is not None:
                         self.active_folder = ui.label().classes('break-all').props(
@@ -216,11 +222,11 @@ class NativeProfileView:
                         chooser = nullcontext()
                     with chooser:
                         if self.active_save_parent is not None:
-                            ui.label('ここに作者名(ID).zip を保存します。全作者のZIP保存をオフにすると作者別の設定を使います。').classes('pv-field-hint')
+                            ui.label('変更は次の保存から反映されます。保存済みの作品は元の場所に残り、そのまま開けます。').classes('pv-field-hint')
                         self.folder_value = ui.label().classes('pv-field-hint break-all').props('data-testid=native-profile-folder-value')
                         self._sync_values()
                         with ui.row().classes('pv-toolbar pv-compact-toolbar'):
-                            self.folder_button = secondary_button('保存先を選択', choose_folder, icon='folder_open',
+                            self.folder_button = secondary_button('保存先を変更', choose_folder, icon='folder_open',
                                 outline=True, testid='native-profile-pick-folder')
                             self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
                             async def clear_folder():
@@ -228,6 +234,11 @@ class NativeProfileView:
                                     await self.clear_folder()
                             secondary_button('選択解除', clear_folder,
                                 outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                        if self.active_save_parent is not None:
+                            self.move_storage_button = secondary_button(
+                                '保存済みの作品をまとめて移す…', choose_storage_move, icon='drive_file_move',
+                                outline=True, testid='native-profile-move-storage')
+                            self._sync_values()
                         if self.convert_storage is not None and self.active_save_parent():
                             async def convert():
                                 button.disable()
@@ -355,6 +366,10 @@ class NativeProfileView:
             self.cookie_button.set_enabled(self.snapshot is not None and self.pick_file is not None and not self._picking and not self._busy and self._active)
         if self.folder_button is not None:
             self.folder_button.set_enabled(self.snapshot is not None and self.pick_folder is not None and not self._picking and not self._busy and self._active)
+        if self.move_storage_button is not None:
+            self.move_storage_button.set_enabled(
+                self.snapshot is not None and self.snapshot.save_parent is not None
+                and self.pick_folder is not None and not self._picking and not self._busy and self._active)
         if self.save_button is not None:
             self.save_button.set_enabled((self.snapshot is not None or self._standalone)
                                          and not self.editing_busy and self._active)
@@ -412,26 +427,36 @@ class NativeProfileView:
         value = await self._choose(self.pick_folder)
         if value is None or self.snapshot is None or not self._active:
             return
-        current_parent = self.snapshot.save_parent
-        if current_parent is not None and value != current_parent:
-            has_data = await asyncio.to_thread(has_existing_storage_data, current_parent)
-            if has_data:
-                try:
-                    summary = await asyncio.to_thread(
-                        inspect_storage_move,
-                        current_parent,
-                        value,
-                        profile_root=self.store.root,
-                    )
-                except StorageMoveError as exc:
-                    self.status.set_text(_plain_storage_message(str(exc)))
-                    notify_action(self.status.text, type='warning', important=True)
-                    return
-                if summary.has_data:
-                    self._open_move_dialog(summary)
-                    return
         self.draft_parent = value
         await self._save_folder()
+
+    async def choose_storage_move(self) -> None:
+        value = await self._choose(self.pick_folder)
+        if value is None or self.snapshot is None or not self._active:
+            return
+        current = self.snapshot.save_parent
+        if current is None or value == current:
+            return
+        epoch = self._epoch
+        self._busy = True
+        self._sync_values()
+        try:
+            if await asyncio.to_thread(has_existing_storage_data, current):
+                summary = await asyncio.to_thread(
+                    inspect_storage_move, current, value, profile_root=self.store.root)
+                if summary.has_data and self._active and self._epoch == epoch:
+                    self._open_move_dialog(summary)
+                    return
+            if self._active and self._epoch == epoch:
+                self.status.set_text('現在の保存先に、移せる作品はありません。')
+        except (StorageMoveError, OSError) as exc:
+            if self._active and self._epoch == epoch:
+                self.status.set_text(_plain_storage_message(str(exc)))
+                notify_action(self.status.text, type='warning', important=True)
+        finally:
+            if self._active and self._epoch == epoch:
+                self._busy = False
+                self._sync_values()
 
     def _close_move_dialog(self) -> None:
         dialog = self.move_dialog
@@ -448,12 +473,12 @@ class NativeProfileView:
             previous_dialog.delete()
         self._pending_move_summary = summary
         epoch = self._epoch
-        host_client = self.folder_button.client if self.folder_button is not None else ui.context.client
+        host_client = self.move_storage_button.client if self.move_storage_button is not None else ui.context.client
         with host_client:
             self.move_dialog = managed_dialog(
-                return_focus=self.folder_button,
+                return_focus=self.move_storage_button,
             ).props('persistent no-shake data-testid=native-storage-move-dialog')
-            with self.move_dialog, dialog_card('保存先の変更と既存データの移行', size='md', classes='pv-settings-modal'):
+            with self.move_dialog, dialog_card('保存済みの作品をまとめて移す', size='md', classes='pv-settings-modal'):
                 with ui.column().classes('w-full gap-1').props('data-testid=native-storage-move-summary'):
                     ui.label(f'移動元: {summary.source_parent}').classes('pv-field-hint').props(
                         'data-testid=native-storage-move-source')
@@ -465,18 +490,6 @@ class NativeProfileView:
                     self.move_size_label = ui.label(
                         f'容量: {format_bytes(summary.total_bytes)}（移動先の空き容量: {format_bytes(summary.free_bytes)}）'
                     ).classes('pv-field-hint').props('data-testid=native-storage-move-size')
-                self.move_mode_radio = ui.radio(
-                    {
-                        'keep': '移さない（保存先だけ切り替える）',
-                        'move': '既存データを新しい保存先へ移す',
-                    },
-                    value='keep',
-                    on_change=lambda _: self._sync_move_dialog(),
-                ).props('dense data-testid=native-storage-move-mode')
-                ui.label(
-                    '「移さない」を選ぶと、今の保存済み作品はライブラリに表示されなくなります。'
-                    f'作品は消えず、元の場所（{summary.source_parent}、旧形式は {summary.source_base}）に残ります。'
-                ).classes('pv-field-hint break-all').props('data-testid=native-storage-keep-notice')
                 ui.label(
                     '既存データを移す場合は、新しいフォルダにコピーし、件数・容量・ファイルの中身を確認してから保存先を切り替えます。'
                     '元のフォルダはそのまま残ります。'
@@ -501,29 +514,29 @@ class NativeProfileView:
                             await self.confirm_storage_move()
 
                     self._move_confirm_button = primary_button(
-                        '保存先を変更', on_confirm, testid='native-storage-move-confirm',
+                        'コピーして保存先を切り替える', on_confirm, testid='native-storage-move-confirm',
                     )
         self._sync_move_dialog()
         self.move_dialog.open()
 
     def _sync_move_dialog(self) -> None:
         summary = self._pending_move_summary
-        if summary is None or self.move_mode_radio is None:
+        if summary is None:
             return
-        moving_mode = self.move_mode_radio.value == 'move'
         if self._move_confirm_button is not None:
-            self._move_confirm_button.set_text('コピーして変更' if moving_mode else '保存先を変更')
-            self._move_confirm_button.set_enabled(not self._moving and self._active)
+            self._move_confirm_button.set_enabled(
+                not self._moving and self._active and not summary.destination_exists
+                and summary.free_bytes >= summary.required_bytes)
         if self._move_cancel_button is not None:
             self._move_cancel_button.set_visibility(not self._moving)
         if self._move_abort_button is not None:
             self._move_abort_button.set_visibility(self._moving)
         if not self._moving and self.move_dialog_status is not None:
-            if moving_mode and summary.destination_exists:
+            if summary.destination_exists:
                 self.move_dialog_status.set_text(
                     '移動先にすでに PixivVault-NiceGUI フォルダが存在するため、上書きを防いで移動できません。'
                 )
-            elif moving_mode and summary.free_bytes < summary.required_bytes:
+            elif summary.free_bytes < summary.required_bytes:
                 self.move_dialog_status.set_text(
                     f'移動先の空き容量が不足しています（必要: {format_bytes(summary.required_bytes)} / '
                     f'空き: {format_bytes(summary.free_bytes)}）。'
@@ -548,14 +561,9 @@ class NativeProfileView:
 
     async def confirm_storage_move(self) -> bool:
         summary = self._pending_move_summary
-        if summary is None or self._moving or not self._active or self.snapshot is None:
+        if (summary is None or self._moving or not self._active or self.snapshot is None
+                or summary.destination_exists or summary.free_bytes < summary.required_bytes):
             return False
-        mode = self.move_mode_radio.value if self.move_mode_radio is not None else 'keep'
-        if mode != 'move':
-            dest_parent = summary.dest_parent
-            self._close_move_dialog()
-            self.draft_parent = dest_parent
-            return await self._save_folder()
 
         epoch = self._epoch
         self._moving = True
@@ -609,7 +617,11 @@ class NativeProfileView:
                 except StorageMoveError as exc:
                     code, message = 'move_failed', str(exc)
                 else:
-                    saved = self._persist({'save_parent': summary.dest_parent})
+                    saved = self._persist({
+                        'save_parent': summary.dest_parent,
+                        'previous_save_parents': previous_save_parents_after_change(
+                            self.snapshot, summary.dest_parent, retain_source=False),
+                    })
                     if saved is None:
                         code = 'save_failed'
                         message = self.status.text or '設定を保存できませんでした。元の保存先の設定のままです。'
@@ -651,7 +663,14 @@ class NativeProfileView:
             saved = persist() is not None
             self._sync_values()
             return saved
-        saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
+        if self.change_save_folder is not None:
+            def on_wait():
+                if self._active:
+                    self.status.set_text('保存中の作品は元の場所に保存し、次の保存から新しい場所を使います。')
+
+            saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
+        else:
+            saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
         if not saved and self._active:
             self.draft_parent = self.snapshot.save_parent
             self._sync_values()
@@ -731,6 +750,9 @@ class NativeProfileView:
             # Remove the old profile flag when removing its model.
             if 'similarity_model_file' in changes or self.snapshot.similarity_auto:
                 changes = dict(changes, similarity_auto=False)
+        if 'save_parent' in changes and 'previous_save_parents' not in changes:
+            changes = dict(changes, previous_save_parents=previous_save_parents_after_change(
+                self.snapshot, changes['save_parent']))
         try:
             snapshot = self.store.update(expected_revision=self._expected_revision, **changes)
         except NativeProfileConflict:

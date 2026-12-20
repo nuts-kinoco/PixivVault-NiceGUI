@@ -763,6 +763,9 @@ def register_pages(learning_sandbox: Path | None = None,
             shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
             startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
             profile_root=getattr(getattr(native_profile, 'store', None), 'root', None),
+            native_save_parent=(native_profile.launch_snapshot.save_parent if native_profile is not None else None),
+            previous_save_parents=(native_profile.launch_snapshot.previous_save_parents
+                                   if native_profile is not None else ()),
             _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
             _startup=startup, scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
@@ -837,6 +840,7 @@ def register_pages(learning_sandbox: Path | None = None,
             from .native_profile_activation import NativeProfileActivation
             activation = NativeProfileActivation(app, native_profile, options)
             native_profile.save_profile_settings = activation.save
+            native_profile.change_save_folder = activation.save_folder
             native_profile.move_profile_storage = activation.move_storage
             native_profile.convert_storage = activation.convert_storage
             native_profile.apply_profile_settings = activation.apply

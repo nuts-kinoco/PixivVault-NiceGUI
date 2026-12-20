@@ -8,7 +8,7 @@ from nicegui.app.app import State
 
 from pixivvault_nicegui import bootstrap, owned_https
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
-from pixivvault_nicegui.job_service import JobAdmissionDeferred
+from pixivvault_nicegui.job_service import JobAdmissionDeferred, JobServiceError
 from pixivvault_nicegui.native_profile import ROOT_NAMES, STORAGE_FOLDER
 from pixivvault_nicegui.native_startup import native_entry_arguments
 from pixivvault_nicegui.services import _APP_KEY
@@ -22,12 +22,12 @@ from test_stage5_r1_native_first_draft_shared import _stub_native
 from test_stage5_r1_native_storage_binding import _cookie, _profile, bind_new_native_storage
 
 
-async def enqueue(services):
-    record = RemoteBookmark(WORK, 'illustration', 'show', 'Synthetic', AUTHOR, 'Test',
+async def enqueue(services, work_id=WORK):
+    record = RemoteBookmark(work_id, 'illustration', 'show', 'Synthetic', AUTHOR, 'Test',
                             (), THUMBNAIL, '', 1, 0, 0)
     owner = 'a' * 32
     services.remember_managed_work_id(owner, record)
-    return await asyncio.to_thread(services.enqueue_managed_download, record, 'test-download', owner=owner)
+    return await asyncio.to_thread(services.enqueue_managed_download, record, f'test-download-{work_id}', owner=owner)
 
 
 async def download(services):
@@ -99,14 +99,17 @@ def test_live_folder(tmp_path, monkeypatch, case):
         async def change(parent, move=False):
             view = panel()
             view.pick_folder = lambda: parent
-            await view.choose_folder()
+            if not move:
+                await view.choose_folder()
+                assert view.move_dialog is None or not view.move_dialog.value
+                return binding.launch_snapshot.save_parent == parent
+            original = binding.store.snapshot()
+            await view.choose_storage_move()
             assert view.move_dialog.value, view.status.text
-            notice = next(e for e in view.move_dialog.descendants()
-                          if e.props.get('data-testid') == 'native-storage-keep-notice')
-            assert 'ライブラリ' in notice.text and '消えず' in notice.text
-            assert str(view.snapshot.save_parent / STORAGE_FOLDER) in notice.text
-            if move:
-                view.move_mode_radio.value = 'move'
+            assert binding.store.snapshot() == original
+            assert not (parent / STORAGE_FOLDER).exists(), 'opening preview must not copy or provision'
+            assert not any(e.props.get('data-testid') == 'native-storage-move-mode'
+                           for e in view.move_dialog.descendants())
             return await view.confirm_storage_move()
 
         try:
@@ -177,16 +180,29 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         admit.set()
                         assert await asyncio.to_thread(entered.wait, 5)
                         assert jobs.snapshot()[0].state == 'running'
-                        await panel().clear_folder()
-                        assert not await change(second, move=True)
-                        assert '待機中' in panel().move_dialog_status.text
-                        assert binding.store.snapshot() == before and await check(first) is old
+                        view = panel()
+                        transition = asyncio.create_task(change(second))
+                        async with asyncio.timeout(5):
+                            while not jobs._native_exit_freeze:
+                                await asyncio.sleep(.01)
+                        assert '保存中の作品は元の場所' in view.status.text
+                        assert not transition.done()
+                        assert binding.store.snapshot() == before
+                        assert not (second / STORAGE_FOLDER).exists()
+                        with pytest.raises(JobServiceError):
+                            await enqueue(old, work_id=str(int(WORK) + 1))
                     finally:
                         admit.set()
                         release.set()
-                    await asyncio.to_thread(terminal, jobs, job.job_id)
-                    assert await panel().confirm_storage_move(), panel().status.text
-                    await check(second)
+                    assert await transition
+                    result = next(row for row in jobs.snapshot() if row.job_id == job.job_id)
+                    archive = first / f'Test({AUTHOR}).zip'
+                    assert result.state == 'done' and archive.is_file()
+                    new = await check(second)
+                    assert new.managed_downloads.root.is_relative_to(second)
+                    assert not (second / archive.name).exists()
+                    assert binding.launch_snapshot.previous_save_parents == (first,)
+                    assert [row.work_id for row in (await new.refresh_library_snapshot()).works] == [WORK]
                     return
 
                 if case == 'foreign':
@@ -227,10 +243,14 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 assert await change(second, move=case == 'move'), panel().status.text
                 new = await check(second)
                 assert old.closed and new._request_retry is old._request_retry
-                assert [w.work_id for w in new.library_snapshot().works] == (
-                    [WORK] if case == 'move' else [])
+                assert [w.work_id for w in (await new.refresh_library_snapshot()).works] == [WORK]
+                assert (first / f'Test({AUTHOR}).zip').is_file()
                 if case == 'keep':
-                    await download(new)
+                    assert not (second / f'Test({AUTHOR}).zip').exists()
+                    assert binding.launch_snapshot.previous_save_parents == (first,)
+                else:
+                    assert (second / f'Test({AUTHOR}).zip').is_file()
+                    assert first not in binding.launch_snapshot.previous_save_parents
                 assert await change(first)
                 restored = await check(first)
                 assert [w.work_id for w in restored.library_snapshot().works] == [WORK]

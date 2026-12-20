@@ -103,7 +103,7 @@ async def test_folder_summary_tracks_active_not_just_selected_destination(tmp_pa
             view = binding.create_view(allow_auth=False)
             view.pick_folder = lambda: new
             view.open()
-            assert 'いまの保存先（原画）' in {getattr(n, 'text', '') for n in view.dialog.descendants()}
+            assert '今後の保存先' in {getattr(n, 'text', '') for n in view.dialog.descendants()}
             # Originals now live directly in the selected folder.
             current = _find(view, 'native-profile-active-folder')
             change = _find(view, 'native-profile-change-folder')

@@ -10,7 +10,7 @@ from .managed_network_stop_storage_binding import (
 )
 from .native_profile import (
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, ROOT_NAMES, _assert_chain, _existing,
-    default_save_parent, provision_storage,
+    default_save_parent, previous_save_parents_after_change, provision_storage,
 )
 from .native_startup import validate_profile_boundaries
 from .services import _APP_KEY
@@ -200,6 +200,58 @@ class NativeProfileActivation:
                 await services.refresh_library_snapshot()
                 return result
 
+    async def save_folder(self, persist, *, on_wait=None):
+        """Switch paths after the sole in-flight save reaches a durable terminal state.
+
+        The tray lease fences admission without cancelling the active item. The
+        old owner routes that item to its original path; only the replacement
+        accepts the next enqueue. A batch or queued/paused items may not be
+        torn down merely to apply a path selection.
+        """
+        async with self._transition:
+            if self._stopping or self.binding._closed:
+                return 'closed'
+            previous = self.current_services()
+            engine = getattr(previous, 'batch_runs', None)
+            reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
+            with reserve as batch_idle:
+                if not batch_idle:
+                    return 'jobs_busy'
+                if previous.jobs is None or previous.closed:
+                    return await self._save_reserved_folder(persist, previous)
+                tray = previous.tray
+                if tray is None:
+                    return 'jobs_busy'
+                owners, active = tray.hold_jobs_for_folder_switch()
+                if not owners:
+                    return 'jobs_busy'
+                try:
+                    if active is not None:
+                        if on_wait is not None:
+                            on_wait()
+                        while not self._stopping and not self.binding._closed:
+                            ready = tray.folder_switch_ready(owners)
+                            if ready is None:
+                                return 'jobs_busy'
+                            if ready:
+                                break
+                            await asyncio.sleep(.1)
+                        else:
+                            return 'closed'
+                    return await self._save_reserved_folder(persist, previous)
+                finally:
+                    tray.release_idle_jobs(owners)
+
+    async def _save_reserved_folder(self, persist, previous):
+        try:
+            original = self.binding.store.snapshot()
+        except NativeProfileError:
+            return 'conflict'
+        snapshot = persist()
+        if snapshot is None:
+            return 'save_failed'
+        return await self._apply(snapshot, previous, original=original, folder_selected=True)
+
     async def save(self, persist):
         """Reserve the running queues before persisting a changed profile."""
         async with self._transition:
@@ -255,6 +307,8 @@ class NativeProfileActivation:
             if saved.revision != result.profile_revision:
                 raise NativeProfileConflict('別の画面で設定が変更されました。')
             return saved
+        if 'save_parent' in changes:
+            changes['previous_save_parents'] = previous_save_parents_after_change(snapshot, parent)
         return self.binding.store.update(
             cookie_file=cookie, expected_revision=snapshot.revision, **changes)
 
@@ -465,6 +519,8 @@ class NativeProfileActivation:
                     saved = await asyncio.to_thread(
                         binding.store.update,
                         save_parent=dest,
+                        previous_save_parents=previous_save_parents_after_change(
+                            current, dest, retain_source=False),
                         expected_revision=expected_revision,
                     )
                 except NativeProfileConflict:
@@ -508,6 +564,7 @@ class NativeProfileActivation:
                 restored = await asyncio.to_thread(
                     binding.store.update, expected_revision=saved.revision,
                     save_parent=original.save_parent, cookie_file=original.cookie_file,
+                    previous_save_parents=original.previous_save_parents,
                     similarity_model_file=original.similarity_model_file,
                     similarity_provider=original.similarity_provider, similarity_auto=original.similarity_auto,
                 )
@@ -527,7 +584,8 @@ class NativeProfileActivation:
                 raise RuntimeError('previous services still closing')
         return failure
 
-    async def _apply(self, snapshot, previous, *, original=None, imported=False, moved=False, on_saved=None):
+    async def _apply(self, snapshot, previous, *, original=None, imported=False, moved=False,
+                     folder_selected=False, on_saved=None):
         from .pixiv_read_client import CookieSourceRejected
         from .managed_network_stop_gate import ManagedNetworkGateStorageError
         from .native_storage_move import MOVE_KEEP_ORIGINAL_NOTICE
@@ -582,6 +640,9 @@ class NativeProfileActivation:
             if on_saved is not None:
                 on_saved(snapshot)
             binding.set_profile_notice(MOVE_KEEP_ORIGINAL_NOTICE, tone='positive')
+        elif folder_selected and changing_folder and snapshot.save_parent is not None:
+            binding.set_profile_notice(
+                '今後の保存先を変更しました。保存済みの作品はそのまま開けます。', tone='positive')
         self._restart_auth_after_reopen(imported=imported and not failure)
         self._reload_shells(previous)
         return failure or 'applied'
