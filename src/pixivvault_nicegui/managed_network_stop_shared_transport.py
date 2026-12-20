@@ -36,23 +36,29 @@ from .request_policy import (
 
 
 def _dispatch_dual_stop(local_gate, shared_gate, transport,
-                        request, timeout, limit, deadline, *, before_send=None):
+                        request, timeout, limit, deadline, *, before_send=None,
+                        normal_read=False):
     if request.get_method() != "GET" or request.data is not None:
         raise ValueError("managed network transport accepts GET only")
     from .native_get_drain import owns_shared_get
     with owns_shared_get():
         return _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
-                                         request, timeout, limit, deadline, before_send)
+                                         request, timeout, limit, deadline, before_send, normal_read)
+
 
 
 def _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
-                              request, timeout, limit, deadline, before_send):
-    from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+                              request, timeout, limit, deadline, before_send, normal_read):
+    from .managed_network_stop_shared_scope import (
+        ManagedUserNetworkStopGate, SharedGetOutcomeUncertain,
+    )
+    shared_request = (shared_gate._plain_read_request if normal_read
+                      and type(shared_gate) is ManagedUserNetworkStopGate else shared_gate.request)
     rejected_response = None
     try:
         with _report_stop_authority('local'), local_gate.request():
             try:
-                with _report_stop_authority('shared'), shared_gate.request():
+                with _report_stop_authority('shared'), shared_request():
                     try:
                         if before_send is not None:
                             before_send(local_gate._observed_revision, shared_gate._observed_revision)
@@ -239,7 +245,7 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
         with _serial_stop_turn(), self._admission_owner_checks():
             return _dispatch_dual_stop(self.gate, self.shared_gate, self.transport,
                                        request, timeout, limit, deadline,
-                                       before_send=self._require_generation)
+                                       before_send=self._require_generation, normal_read=True)
 
 
 class _DraftAuthSharedTransport(_GatedReadTransport):

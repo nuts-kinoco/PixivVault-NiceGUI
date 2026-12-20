@@ -58,6 +58,10 @@ _STARTUP_OWNER_SCHEMA = "pixivvault-managed-get-user-startup-owner-v1"
 _INFLIGHT_FILE = ".pixivvault-user-stop-inflight.v1"
 _INFLIGHT_BYTES = b"pixivvault-user-pixiv-get-inflight-v1\n"
 _PENDING_GET_BYTES = b"pixivvault-user-pixiv-get-pending-v2\n"
+# This exact, whole record is written exclusively by the explicitly read-only
+# entrance. It is replaced and flushed before dispatch is possible. The v2
+# pending record can represent a POST or an unrecorded STOP: never auto-retire.
+_PRE_SEND_READ_BYTES = b"pixivvault-v3-read-pre-dispatch-only\n"
 _PENDING_CDN_BYTES = b"pixivvault-user-pixiv-cdn-batch-v3\n"
 _UNANSWERED_GET_BYTES = b"pixivvault-user-pixiv-get-unanswered-v2\n"
 # One byte is enough to distinguish all current STOP statuses. A short
@@ -169,7 +173,9 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
     def _require_admission_extra_locked(self):
         self._no_inflight()
 
-    def _begin_inflight(self, *, header=_PENDING_GET_BYTES):
+    def _begin_inflight(self, *, header=_PENDING_GET_BYTES, recoverable_read=False):
+        if recoverable_read and header != _PENDING_GET_BYTES:
+            raise ValueError("pre-dispatch recovery is limited to plain reads")
         with pending_refusal_check("shared"):
             self._no_inflight()
             stream = None
@@ -183,8 +189,15 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 # Acquire the lease before dispatch. No teardown path needs
                 # to reopen the intent or compete for its byte lock.
                 _set_stop_byte_lock(stream, lock=True)
+                if recoverable_read:
+                    if stream.write(_PRE_SEND_READ_BYTES) != len(_PRE_SEND_READ_BYTES):
+                        raise OSError('pre-dispatch read intent short write')
+                    os.fsync(stream.fileno())
+                    stream.seek(0)
                 if stream.write(header) != len(header):
                     raise OSError('shared GET intent short write')
+                if recoverable_read:
+                    stream.truncate(len(header))
                 os.fsync(stream.fileno())
                 _LIVE_GET_LEASES[self.inflight_path, identity] = _InflightLease(stream, header)
                 return identity
@@ -254,14 +267,15 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
         self._write_response_evidence(identity, _STOP_SUFFIXES[error.status_code], error)
 
     @contextmanager
-    def _inflight(self, *, confirming=False):
+    def _inflight(self, *, confirming=False, recoverable_read=False):
         from .native_get_drain import owns_shared_get
-        with owns_shared_get(), self._owned_inflight(confirming=confirming) as identity:
+        with owns_shared_get(), self._owned_inflight(
+                confirming=confirming, recoverable_read=recoverable_read) as identity:
             yield identity
 
     @contextmanager
-    def _owned_inflight(self, *, confirming=False):
-        identity = self._begin_inflight()
+    def _owned_inflight(self, *, confirming=False, recoverable_read=False):
+        identity = (self._begin_inflight(recoverable_read=True) if recoverable_read else self._begin_inflight())
         lease = _LIVE_GET_LEASES[self.inflight_path, identity]
 
         def observe(status, *, deferred):
@@ -354,15 +368,23 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     _run_gate_cleanup(lambda: self._release_lease(identity),
                                       'shared GET intent close failed', primary=error)
 
-    @contextmanager
     def request(self):
+        # Existing callers include POST and must never get the read-only proof.
+        return self._request()
+
+    def _plain_read_request(self):
+        return self._request(recoverable_read=True)
+
+    @contextmanager
+    def _request(self, *, recoverable_read=False):
         def settled_stop(error):
             # Keep the intent until the observed STOP has been committed.
             if error.status_code == 401 and not _cleanup_unverified(error):
                 self._finish_failed_get(identity, error)
 
         from .native_get_drain import owns_shared_get
-        with owns_shared_get(), super().request(after_stop=settled_stop), self._inflight() as identity:
+        with (owns_shared_get(), super().request(after_stop=settled_stop),
+              self._inflight(recoverable_read=recoverable_read) as identity):
             lease = _LIVE_GET_LEASES[self.inflight_path, identity]
             breaker = _SINGLE_WORK_403.get()
             try:
@@ -408,6 +430,25 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 self._finish_inflight(identity)
                 if breaker is not None:
                     breaker.record(200)
+
+
+def _archive_presend_atomic(source, archive):
+    # Same sealed directory, never replace a prior record. The source marker
+    # was fsync'ed before a producer could transition to dispatch.
+    if os.name == 'nt':
+        move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+        move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+        move.restype = wintypes.BOOL
+        if not move(str(source), str(archive), 0x8):  # MOVEFILE_WRITE_THROUGH
+            raise OSError(ctypes.get_last_error(), 'pre-dispatch archive rename failed')
+    else:
+        from .managed_stop_migration import _rename_atomic_new
+        _rename_atomic_new(source, archive)
+        fd = os.open(archive.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _file_pair(value):
@@ -526,7 +567,7 @@ class ManagedUserNetworkStopScope:
             self._check_owner()
             self.gate.require_allowed()
 
-    def _recovery_plan_locked(self):
+    def _recovery_plan_locked(self, *, require_presend=False):
         """Inspect an abandoned intent only while holding the ordinary GET lock."""
         self._check_owner()
         with self.gate._connection_locked() as conn:
@@ -535,6 +576,8 @@ class ManagedUserNetworkStopScope:
                 error = ManagedNetworkStopped(state.status_code)
                 error.gate_revision = state.revision
                 return error
+            if require_presend and state.blocked:
+                return None
             if state.status_code in (403, 429):
                 raise stopped()
         path = self.gate.inflight_path
@@ -562,16 +605,42 @@ class ManagedUserNetworkStopScope:
                 if (info.st_dev, info.st_ino) != identity:
                     raise ManagedNetworkGateStorageError('shared GET intent changed')
                 observed = _OBSERVED_STOP_RECORDS.get(marker)
-                if observed in (403, 429):
-                    raise ManagedNetworkStopped(observed, authority='shared')
-                if marker not in _ACKNOWLEDGEABLE_GET_RECORDS:
-                    raise ManagedNetworkGateStorageError('shared GET outcome was not classified')
+                if require_presend:
+                    if marker != _PRE_SEND_READ_BYTES:
+                        return None
+                else:
+                    if observed in (403, 429):
+                        raise ManagedNetworkStopped(observed, authority='shared')
+                    if marker not in _ACKNOWLEDGEABLE_GET_RECORDS and marker != _PRE_SEND_READ_BYTES:
+                        raise ManagedNetworkGateStorageError('shared GET outcome was not classified')
             if (_file_identity(path) != identity or path.stat().st_mtime_ns != info.st_mtime_ns):
                 raise ManagedNetworkGateStorageError('shared GET intent changed')
             return SharedGetRecoveryPlan(identity, info.st_mtime_ns, state.revision,
                                          state.status_code or observed, marker)
         except OSError:
             raise ManagedNetworkGateStorageError('shared GET intent unavailable') from None
+
+    def archive_abandoned_presend_read(self):
+        """Startup-only retirement of one proven unsent read. Never dispatch."""
+        if not self.gate._has_inflight():
+            return False
+        with self.gate._exclusive(wait_for_cdn=False):
+            plan = self._recovery_plan_locked(require_presend=True)
+            if plan is None:
+                return False
+            archive = self.root / ('abandoned-presend-read-' + uuid4().hex + '.v1')
+            _reject_links(archive)
+            if self._recovery_plan_locked(require_presend=True) != plan:
+                raise ManagedNetworkGateStorageError('pre-dispatch read evidence changed')
+            with _gate_storage_io('pre-dispatch read archive unavailable'):
+                _archive_presend_atomic(self.gate.inflight_path, archive)
+                if (_file_identity(archive) != plan.marker_identity
+                        or archive.stat().st_mtime_ns != plan.marker_mtime_ns
+                        or archive.read_bytes() != _PRE_SEND_READ_BYTES):
+                    raise ManagedNetworkGateStorageError('pre-dispatch read archive not verified')
+                self._check_owner()
+                self.gate._no_inflight()
+            return True
 
     def preview_uncertain_get_recovery(self):
         # An active GET holds this same cross-process lock: it cannot be

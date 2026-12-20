@@ -457,7 +457,14 @@ class ShaftTransport:
             if scope is None:raise VaultError('shared-stop-migration-required')
             with admission, pacing:
                 scope._check_owner()
-                with scope.gate.request():
+                # Only an already validated allowlisted GET with no body can
+                # produce the new before-dispatch read evidence.
+                from .managed_network_stop_shared_scope import ManagedUserNetworkStopGate
+                gate = scope.gate
+                guarded_request = (gate._plain_read_request if paced_get
+                                   and method == 'GET' and body is None
+                                   and type(gate) is ManagedUserNetworkStopGate else gate.request)
+                with guarded_request():
                     try:
                         if reserve is not None:reserve()
                         result=self._request_unfenced(method,url,headers,body,

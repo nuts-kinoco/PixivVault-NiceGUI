@@ -175,6 +175,12 @@ def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=Non
             if profile_scope is not None:
                 from .managed_network_stop_shared_transport import transfer_current_local_stop
                 retry_lock(lambda: transfer_current_local_stop(profile_scope.gate, scope.gate))
+            validate_startup()
+            # Recovery does not replay anything; active owners keep the fence.
+            try:
+                scope.archive_abandoned_presend_read()
+            except ManagedNetworkGateBusy:
+                pass
         return scope
 
     if previous_scope is not None:
