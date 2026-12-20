@@ -634,6 +634,8 @@ class PersonalRankingView(RankingView):
             return
         self._build_filter_controls()
         defaults=normalize_personal_filters({})
+        self.start_date.set_value('')
+        self.end_date.set_value('')
         self.bookmarks.set_value(defaults['bookmark_min']);self.sort.set_value(defaults['sort'])
         self.date.set_value(defaults['date_preset']);self.include.set_value('');self.exclude.set_value('');self.author_max.set_value(0)
         for key,control in self.exclusions.items():control.set_value(defaults[key])
