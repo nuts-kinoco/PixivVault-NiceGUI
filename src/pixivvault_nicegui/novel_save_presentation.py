@@ -125,10 +125,10 @@ class NovelSavePresentation:
                                 saved.relative_receipt if saved else None,
                                 saved.receipt_sha256 if saved else None, tuple(chapter_ids), series_title)
         intent.spec()
-        if saved is None and self.retained is not None:
-            old = self.retained.current(self.services.novel_jobs, work_id, output_format, chapter_ids=chapter_ids)
-            if old is not None and old[1].author_id == document.author_id:
-                saved = old[1]
+        if saved is None:
+            from .retained_save import retained_save
+            saved = retained_save(self.services, 'novel', work_id, document.author_id,
+                                  output_format=output_format, chapter_ids=chapter_ids)
         return NovelSelection(intent, series_title or document.title, author, document.raw_content[:512],
                               _fingerprint(document, author), saved)
 

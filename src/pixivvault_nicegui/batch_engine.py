@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference
+from .retained_save import RetainedAlreadySaved, retained_save
 from .batch_runs import COUNTERS, BatchRunError, RunHandle
 from .acquisition_stop import is_gate_lock_contention, stop_code
 from .request_policy import SAVE_GATE_WAIT_SECONDS, check_read_gate, request_scope, wait_on_request_pause
@@ -158,8 +159,15 @@ class ServicesPort:
             scope = candidate.scope
             if scope is not None:
                 self.verify_author_scope(scope)
+            from .bookmark_run import media_format
+            fmt = media_format(self.s, candidate.kind) if candidate.kind != 'illustration' else None
+            from .retained_save import has_accepted_operation
+            accepted = has_accepted_operation(getattr(self.s, 'jobs', None), operation_id)
+            if not accepted and retained_save(self.s, candidate.kind, candidate.work_id, candidate.author_id,
+                    page_count=getattr(candidate, 'page_count', None),
+                    illustration_type=getattr(candidate, 'work_type', None), output_format=fmt) is not None:
+                raise RetainedAlreadySaved()
             if storage or candidate.kind != 'illustration':
-                from .bookmark_run import media_format
                 if scope is None:
                     scope = AccountScope(self.s.save_exports.account, self.s.live_client)
                     self.verify_author_scope(scope)
@@ -167,7 +175,6 @@ class ServicesPort:
                     require_same_account(scope.account_id, self.s.save_exports.account)
                     storage.remember_bookmark(operation_id, candidate.author_id, candidate.kind, candidate.work_id)
                 if candidate.kind != 'illustration':
-                    fmt = media_format(self.s, candidate.kind)
                     with request_scope(checkpoint=self.s._save_read_checkpoint, wait_for_save_gate=True):
                         if candidate.kind == 'novel':
                             from .novel_save_presentation import NovelSavePresentation
@@ -175,10 +182,14 @@ class ServicesPort:
                             presentation.select(candidate.work_id, candidate.author_id)
                             selection = presentation.preview(candidate.work_id, fmt)
                             self.verify_author_scope(scope)
+                            if not accepted and getattr(selection, 'saved', None) is not None:
+                                raise RetainedAlreadySaved()
                             job = self.s.enqueue_novel_export(selection.intent, operation_id)
                         else:
                             selection = self.s.ugoira.preview(candidate.work_id, candidate.author_id, fmt)
                             self.verify_author_scope(scope)
+                            if not accepted and getattr(selection, 'saved', None) is not None:
+                                raise RetainedAlreadySaved()
                             job = self.s.enqueue_ugoira_selection(selection, operation_id)
                     return job.job_id, True
             if candidate.scope is not None:
@@ -995,6 +1006,15 @@ class BatchRunEngine:
                     operation_id = pending_operation
                     try:
                         job_id, _created = self.port.enqueue(candidate, operation_id)
+                    except RetainedAlreadySaved:
+                        if self._dispatch is not None:
+                            if scope is not None:
+                                self.port.verify_author_scope(scope)
+                            self._dispatch.skip(handle, candidate, operation_id)
+                        pending.pop(0)
+                        pending_operation = None
+                        progressed = True
+                        continue
                     except (AccountMismatch, JobCancelled):
                         raise
                     except Exception as error:

@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, OwnedListing, require_same_account
 from .author_download import Difference, decide_difference
+from .retained_save import RetainedAlreadySaved, retained_save
 from .job_service import UNFINISHED
 from .fs_paths import native_io_path
 
@@ -258,14 +259,10 @@ class AuthorMediaService:
         output = []
         bridge = getattr(s,'legacy_author_bridge',None)
         legacy_known = bridge.observe_author(author_id, ()).saved if new_only and bridge is not None else {}
-        retained = getattr(s, '_native_saved_artworks', None)
-
         def retained_artwork_matches(row, date):
-            if retained is None or not retained.previous_parents or not date:
-                return False
-            return retained.reusable_artwork(
-                identifier(row['id']), author_id, row.get('page_count'), row.get('type'),
-                update_date=date) is not None
+            return retained_save(s, 'illustration', identifier(row['id']), author_id,
+                                 page_count=row.get('page_count'), illustration_type=row.get('type'),
+                                 update_date=date) is not None
 
         def known(row):
             wid = identifier(row['id'])
@@ -273,10 +270,14 @@ class AuthorMediaService:
             if not date:return False
             if row.get('type') == 'novel':
                 proof = self._proof('novel',wid,novel_format)
-                return proof is not None and self._date(media_key('novel',wid),proof) == date
+                return ((proof is not None and self._date(media_key('novel',wid),proof) == date)
+                        or (proof is None and retained_save(s, 'novel', wid, author_id,
+                                                            output_format=novel_format) is not None))
             if row.get('type') == 2:
                 proof = self._proof('ugoira',wid,ugoira_format)
-                return proof is not None and self._date(media_key('ugoira',wid),proof) == date
+                return ((proof is not None and self._date(media_key('ugoira',wid),proof) == date)
+                        or (proof is None and retained_save(s, 'ugoira', wid, author_id,
+                                                            output_format=ugoira_format, update_date=date) is not None))
             current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             old = legacy_known.get(wid)
             return ((current is not None and (len(current) < 6 or current[5]) and current[3] == date) or
@@ -328,9 +329,12 @@ class AuthorMediaService:
                         saved_update_date=self._date(media_key(kind,wid),proof), files_present=True if proof else None)
                     if not date or payload.spec.get('update_date') != date:
                         difference = Difference.UNKNOWN
+                    elif proof is None and retained_save(s, kind, wid, author_id,
+                                                         output_format=fmt, update_date=date) is not None:
+                        difference = Difference.SKIPPED
                 else:
                     difference = Difference.UNKNOWN
-                if not date:
+                if not date and difference != Difference.SKIPPED:
                     difference = Difference.UNKNOWN
                 output.append(AuthorMediaCandidate(kind,wid,author_id,date,work['page_count'],work.get('title') or wid,
                     difference,fmt,prior,payload,work['type'],account_id=account))
@@ -368,6 +372,9 @@ class AuthorMediaService:
                     saved_update_date=self._date(media_key('novel',wid),proof),files_present=True if proof else None)
                 if type(date) is not str or not date:
                     difference = Difference.UNKNOWN
+                if proof is None and retained_save(s, 'novel', wid, author_id,
+                                                   output_format=novel_format) is not None:
+                    difference = Difference.SKIPPED
                 output.append(AuthorMediaCandidate('novel',wid,author_id,date,1,selection.title,difference,novel_format,
                     canonical(proof) if proof else None,selection,account_id=account))
         if setting is not None:
@@ -484,6 +491,10 @@ class AuthorMediaService:
     def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin):
         from .managed_download_requests import ManagedAuthorIntent
         s = self.services
+        if match.prior_token is None and retained_save(s, match.kind, match.work_id, match.author_id,
+                page_count=match.page_count, illustration_type=match.work_type,
+                output_format=match.output_format, update_date=match.update_date) is not None:
+            raise RetainedAlreadySaved()
         with self._db() as db:
             db.execute('INSERT OR IGNORE INTO admissions(operation_id,media_key,spec) VALUES(?,?,?)',
                        (operation_id, candidate.key, spec))

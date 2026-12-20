@@ -891,6 +891,9 @@ class ApplicationServices:
                 self.ugoira = PracticalUgoiraJobs(ugoira_root, ugoira_source, codec_python=ugoira_codec_python,
                     author_storage=getattr(self.managed_downloads, 'author_storage', None),
                     startup_checks=_startup.checks if _startup is not None else None)
+                from .retained_save import retained_save
+                self.ugoira.retained_lookup = lambda wid, aid, fmt, **kw: retained_save(
+                    self, 'ugoira', wid, aid, output_format=fmt, **kw)
                 require_no_unmigrated_root_stop(self.ugoira.root)
                 from .pixiv_read_client import LivePixivReadClient
                 ugoira_reader = getattr(ugoira_source, 'reader', None)
@@ -1916,8 +1919,11 @@ class ApplicationServices:
                     found[row['user_id']] = dict(user_id=row['user_id'], name=row['name'])
             return uid, tuple(found.values())
         account, value = await asyncio.to_thread(fetch_scoped)
+        from .request_policy import request_checkpoint
+        request_checkpoint()
         checkpoint()
         require_current_account(self, reader, account)
+        request_checkpoint()
         self._following_snapshot = (reader, account, value)
         await asyncio.to_thread(self.sync_visual_preference)
 
@@ -2478,7 +2484,13 @@ class ApplicationServices:
         """Explicit fixture-only M3 acceptance; caller performs local I/O off-loop."""
         if self.closing or self.novel_jobs is None:
             raise RuntimeError("managed novel fixture mode is unavailable")
+        from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
         with self._media_admission_lock:
+            if (intent.expected_relative_receipt is None
+                    and not has_accepted_operation(self.novel_jobs.jobs, operation_id) and retained_save(
+                    self, 'novel', intent.work_id, intent.author_id,
+                    output_format=intent.output_format, chapter_ids=intent.chapter_ids) is not None):
+                raise RetainedAlreadySaved()
             self._assert_media_capacity(self.novel_jobs.jobs, operation_id, 'novel-export', intent.target)
             return self.novel_jobs.enqueue(intent, operation_id)
 
@@ -2507,7 +2519,13 @@ class ApplicationServices:
             raise RuntimeError('ugoira download unavailable')
         from .managed_ugoira import _json
         from .ugoira_practical import digest
+        from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
         with self._media_admission_lock:
+            if (selection.spec.get('predecessor') is None
+                    and not has_accepted_operation(self.ugoira.jobs, operation_id) and retained_save(
+                    self, 'ugoira', selection.spec['work_id'], selection.spec['author_id'],
+                    output_format=selection.spec['output'], update_date=selection.spec.get('update_date')) is not None):
+                raise RetainedAlreadySaved()
             self._assert_media_capacity(self.ugoira.jobs, operation_id,
                 'ugoira-'+selection.spec['output'], digest(_json(selection.spec)))
             return self.ugoira.enqueue_selection(selection, operation_id, reuse_saved=reuse_saved)
@@ -2867,12 +2885,18 @@ class ApplicationServices:
                         deleted=legacy.deleted if legacy is not None and prior is None else False,
                         files_present=(True if prior is not None else
                                        legacy.files_present if legacy is not None else None))
+                from .retained_save import retained_save
                 storage = getattr(self.managed_downloads, 'author_storage', None)
-                if storage and prior is None and legacy is None:
+                retained = prior is None and legacy is None and retained_save(
+                    self, 'illustration', work['id'], uid, page_count=work['page_count'],
+                    illustration_type=work['type'], update_date=work['update_date'])
+                if retained:
+                    difference = Difference.SKIPPED
+                elif storage and prior is None and legacy is None:
                     difference = storage.existing(uid, work['id'], work.get('title'), work['page_count'])
-                if bridge is not None and not complete and prior is None:
+                if not retained and bridge is not None and not complete and prior is None:
                     difference = Difference.UNKNOWN
-                if bridge is None and self.library_repository is not None and prior is None:
+                if not retained and bridge is None and self.library_repository is not None and prior is None:
                     # Without legacy comparison data, deleted old rows cannot
                     # be distinguished from new work. Explicit saves remain.
                     difference = Difference.UNKNOWN
@@ -3143,17 +3167,23 @@ class ApplicationServices:
             with self._managed_target_lock:
                 self._active_managed_record = record
         try:
-            if isinstance(accepted, ManagedAuthorIntent):
-                return self.managed_downloads.run(job, context, intent=accepted)
+            from .retained_save import retained_save
             retained = getattr(self, '_native_saved_artworks', None)
-            if retained is not None and retained.previous_parents:
+            if (retained is not None and retained.previous_parents
+                    and getattr(record, 'page_count_known', True)
+                    and not (isinstance(accepted, ManagedAuthorIntent)
+                             and accepted.expected_receipt_sha256 is not None)):
                 context.checkpoint()
                 if self.managed_downloads._generations.current(record.work_id) is None:
-                    existing = retained.reusable(record)
+                    existing = retained_save(self, 'illustration', record.work_id, record.author_id,
+                        page_count=record.page_count, illustration_type=record.illustration_type,
+                        update_date=accepted.update_date if isinstance(accepted, ManagedAuthorIntent) else None)
                     if existing is not None:
                         context.progress(record.page_count, record.page_count)
                         context.checkpoint()
                         return existing
+            if isinstance(accepted, ManagedAuthorIntent):
+                return self.managed_downloads.run(job, context, intent=accepted)
             return self.managed_downloads.run(job, context)
         finally:
             with self._managed_target_lock:
@@ -4032,6 +4062,8 @@ class ApplicationServices:
             account = getattr(reader, '_verified_identity', None)
             if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
                 account = await asyncio.to_thread(verify)
+            from .request_policy import request_checkpoint
+            request_checkpoint()
             if (self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled() or
                     getattr(reader, '_verified_identity', None) != account):
                 raise RuntimeError('bookmark reader changed')
@@ -4060,6 +4092,7 @@ class ApplicationServices:
                 return False
             if self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled() or getattr(reader, '_verified_identity', None) != account:
                 raise RuntimeError('bookmark reader changed')
+            request_checkpoint()
             self._bookmark_restore_attempted = True
             if stored is None:
                 return False
@@ -4172,7 +4205,10 @@ class ApplicationServices:
         read_scope = None
         mismatch = AccountMismatch() if expected_account is not None else None
 
+        from .request_policy import request_checkpoint
+
         def check_current_read():
+            request_checkpoint()
             if _checkpoint is not None:
                 _checkpoint()
             if self.closing or self.live_client is not reader:

@@ -288,10 +288,14 @@ class NativeSavedArtworks:
                     if result is None:
                         continue
                     relative, receipt, digest, saved_date, _ = result
+                    storage = getattr(reader, 'author_storage', None)
+                    external = getattr(storage, 'external', {}).get(work_id)
+                    archive_only = (saved_date is None and external is not None
+                                    and external[0] == relative and reader._generations.current(work_id) is None)
                     if (receipt['page_count'] != page_count or
                             receipt['illustration_type'] != illustration_type or
                             receipt['author_id'] != author_id or
-                            (update_date is not None and update_date != saved_date)):
+                            (update_date is not None and update_date != saved_date and not archive_only)):
                         continue
                     for number in range(receipt['page_count']):
                         reader.read_saved_page(relative, number, digest)

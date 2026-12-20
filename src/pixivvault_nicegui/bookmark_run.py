@@ -45,6 +45,7 @@ class BookmarkCandidate:
 
 
 def classify_native(records, services):
+    from .retained_save import retained_save
     storage = getattr(services.managed_downloads, 'author_storage', None)
     out = []
     skipped = 0
@@ -81,11 +82,15 @@ def classify_native(records, services):
                 difference = Difference.SKIPPED  # mirrored locally, never put in the network queue
             else:
                 current = services.managed_downloads.verified_saved_receipt(wid)
-                difference = (Difference.SKIPPED if current else
+                retained = retained_save(services, kind, wid, aid, page_count=record.page_count,
+                                         illustration_type=record.illustration_type)
+                difference = (Difference.SKIPPED if current or retained else
                               storage.existing(aid, wid, record.title, record.page_count) if storage else Difference.NEW)
         else:
             fmt = media_format(services, kind)
-            difference = Difference.SKIPPED if services.author_media._proof(kind, wid, fmt) else Difference.NEW
+            current = services.author_media._proof(kind, wid, fmt)
+            retained = retained_save(services, kind, wid, aid, output_format=fmt)
+            difference = Difference.SKIPPED if current or retained else Difference.NEW
         out.append(BookmarkCandidate(wid, aid, record.title, record.visibility, difference, record=record,
                                      kind=kind, page_count=record.page_count, work_type=record.illustration_type or 0,
                                      local_projection=local_projection))

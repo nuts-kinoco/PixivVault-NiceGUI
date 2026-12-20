@@ -62,6 +62,7 @@ class UgoiraSelection:
     saved: dict | None = field(repr=False,default=None)
 
 class PracticalUgoiraJobs(ManagedUgoiraJobs):
+    retained_lookup = None
     def __init__(self,root,source,*,codec_python=None,startup_checks=None,author_storage=None):
         self.author_storage = author_storage
         self.source=source
@@ -86,6 +87,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         packet,_=self.source.describe(wid,aid)
         saved=self.current(wid,output)
         spec=dict(version=2,**packet,output=output,predecessor=None if saved is None else saved['proof'])
+        if saved is None and self.retained_lookup is not None:
+            saved = self.retained_lookup(wid, aid, output, update_date=spec.get('update_date'))
         return UgoiraSelection(spec,saved)
     def enqueue_selection(self,selection,operation_id,*,reuse_saved=False):
         if type(selection) is not UgoiraSelection: raise ManagedUgoiraError()

@@ -206,6 +206,20 @@ class RetainedUgoiraLibrary:
             rows = self._routes(active_owner)
             return tuple(row for _, row in rows.values())
 
+    def current(self, active_owner, work_id, output_format):
+        # Verify just the matching historical output, never open a writer.
+        with self._lock:
+            for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
+                try:
+                    owner = _RetainedUgoira(parent, self.locations.profile_scope)
+                    saved = owner.current(work_id, output_format)
+                    owner.verify_unchanged()
+                except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError):
+                    continue
+                if saved is not None:
+                    return owner, saved
+        return None
+
     def playback(self, active_owner, entry):
         key = entry['spec']['work_id'], entry['spec']['output']
         with self._lock:

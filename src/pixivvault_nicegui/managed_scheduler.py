@@ -19,6 +19,7 @@ from typing import Callable
 from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, BoundSchedulerLedger, OwnedListing, require_same_account
+from .retained_save import RetainedAlreadySaved, retained_save
 
 
 VALID_INTERVALS = frozenset({0, 6, 12, 24, 48})
@@ -531,6 +532,13 @@ class ManagedScheduler:
             self._db.execute("UPDATE dispatch_items SET state='failed' WHERE slot=? AND work_id=? AND operation_id=? AND job_id IS NULL",
                              (slot, work_id, operation_id))
 
+    def skip_dispatch_item(self, *, slot: str, work_id: str, operation_id: str, account_id) -> None:
+        with self._lock:
+            self._ensure_open()
+            self._require_owner(account_id)
+            self._db.execute("UPDATE dispatch_items SET state='skipped' WHERE slot=? AND work_id=? AND operation_id=? AND job_id IS NULL",
+                             (slot, work_id, operation_id))
+
     def _require_owner(self, account_id):
         bound = self._bound_account()
         if self._account_guard or bound is not None:
@@ -628,7 +636,7 @@ class ManagedScheduler:
                 # becomes active before its pending toast is claimed; otherwise
                 # a valid success could be downgraded to unknown and lose its
                 # one-time notification merely because a later update finished.
-                if prior == 'saved':
+                if prior in {'saved', 'skipped'}:
                     continue
                 if jid is None and operation_id in operation_to_job:
                     jid = operation_to_job[operation_id]
@@ -676,13 +684,18 @@ class ManagedScheduler:
             return
         states = {row[0] for row in self._db.execute(
             'SELECT state FROM dispatch_items WHERE slot=?', (slot,))}
+        if states == {'skipped'}:
+            status = 'deferred'
+        else:
+            states.discard('skipped')
+            status = None
         if states == {'saved'}:
             status = 'saved'
         elif states and states <= {'saved', 'failed'}:
             status = 'partial' if 'saved' in states else 'failed'
         elif states and states <= {'saved', 'failed', 'unknown'}:
             status = 'unknown'
-        else:
+        elif status is None:
             return
         self._db.execute("UPDATE dispatch_history SET status=?,finished_utc=COALESCE(finished_utc,?) "
                          "WHERE slot=? AND status IN ('queued','running','unknown','partial')",
@@ -691,7 +704,7 @@ class ManagedScheduler:
     def _unreconciled_operations(self, operations):
         with self._lock:
             self._ensure_open()
-            rows = self._db.execute("SELECT operation_id FROM dispatch_items WHERE state!='saved'")
+            rows = self._db.execute("SELECT operation_id FROM dispatch_items WHERE state NOT IN ('saved','skipped')")
             return {row[0] for row in rows if row[0] in operations}
 
     def pending_notifications(self) -> tuple[str, ...]:
@@ -1122,6 +1135,13 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                         prior = None
                         saved.pop(wid, None)
                 legacy = legacy_saved.get(wid) if prior is None else None
+                if prior is None and legacy is None and retained_save(
+                        services, 'illustration', wid, author_id, page_count=work['page_count'],
+                        illustration_type=work['type'], update_date=work['update_date']) is not None:
+                    deferred += 1
+                    if ledger is not None:
+                        deferred_writer.resolve_deferred(author_id, wid)
+                    continue
                 if legacy is not None:
                     difference = decide_difference(
                         saved=True, remote_update_date=work['update_date'],
@@ -1200,6 +1220,13 @@ def submit_author_batch(services, author_ids, *, cancellation: Event,
                             or record.page_count != work['page_count']
                             or record.illustration_type != work['type']):
                         raise ScheduleError('remote author artwork identity changed')
+                    if latest is None and legacy is None and retained_save(
+                            services, 'illustration', wid, author_id, page_count=record.page_count,
+                            illustration_type=record.illustration_type, update_date=work['update_date']) is not None:
+                        deferred += 1
+                        if ledger is not None:
+                            deferred_writer.resolve_deferred(author_id, wid)
+                        continue
                     (authorized,) = services.remember_managed_author_batch(owner, (record,))
                     intent = ManagedAuthorIntent(
                         authorized, 'follow', work['update_date'],
@@ -1333,6 +1360,13 @@ def submit_author_media_batch(services, author_ids, *, cancellation, max_items=5
                     job, created, fingerprint = services.enqueue_author_media(
                         c, operation, origin='follow', max_items=max_items)
                     listing.scope.verify_current(services)
+                except RetainedAlreadySaved:
+                    listing.scope.verify_current(services)
+                    deferred += 1
+                    if ledger is not None:
+                        ledger.skip_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
+                        deferred_writer.resolve_deferred(aid,c.key)
+                    continue
                 except Exception:
                     if ledger is not None:
                         ledger.fail_dispatch_item(slot=slot,work_id=c.key,operation_id=operation, account_id=bound)
@@ -1598,6 +1632,12 @@ class _BatchDispatch:
         self.ledger.prepare_dispatch_item(slot=self.slot, work_id=candidate.key, author_id=candidate.author_id,
                                          operation_id=operation, account_id=self.bound_account)
         return operation
+
+    def skip(self, handle, candidate, operation):
+        require_same_account(self.account, handle.account_id)
+        self.ledger.skip_dispatch_item(slot=self.slot, work_id=candidate.key,
+                                      operation_id=operation, account_id=self.bound_account)
+        self.ledger.resolve_deferred(candidate.author_id, candidate.key, account_id=self.bound_account)
 
     def fail(self, handle, candidate, operation):
         require_same_account(self.account, handle.account_id)
