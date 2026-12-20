@@ -384,6 +384,17 @@ class ManagedDownloadCatalog:
             self._cache_bytes = 0
 
 
+def author_archive_capacity(owner, receipt, digest):
+    storage = getattr(owner, 'author_storage', None)
+    binding = storage.binding(receipt['author_id'], digest) if storage else None
+    if binding and binding[0].lower().endswith('.zip'):
+        member = next((i for i, name in enumerate(binding[1]) if name is not None), None)
+        if member is not None:
+            path = storage.checked_location(binding, member)
+            return path, path.stat().st_size
+    return None
+
+
 def build_managed_library(writer, *, snapshot=None):
     """Build library listing from verified works; isolate per-work defects when supported."""
     if snapshot is None:
@@ -400,17 +411,14 @@ def build_managed_library(writer, *, snapshot=None):
         for work in ordered:
             aid = work.author_id
             relative, receipt, digest = catalog._entries[work.work_id]
-            owner = catalog.receipt_owner(relative, digest)
-            storage = getattr(owner, 'author_storage', None)
-            binding = storage.binding(aid, digest) if storage else None
+            capacity = getattr(writer, 'receipt_archive_capacity', None)
+            archive = (capacity(relative, receipt, digest) if capacity is not None
+                       else author_archive_capacity(catalog.receipt_owner(relative, digest), receipt, digest))
             size = work.capacity_bytes
-            if binding and binding[0].lower().endswith('.zip'):
-                member = next((i for i, name in enumerate(binding[1]) if name is not None), None)
-                if member is not None:
-                    path = storage.checked_location(binding, member)
-                    if path in archives:
-                        continue
-                    archives.add(path)
-                    size = path.stat().st_size
+            if archive is not None:
+                path, size = archive
+                if path in archives:
+                    continue
+                archives.add(path)
             capacities[aid] = capacities.get(aid, 0) + size
     return LibrarySnapshot(ordered, author_capacities=capacities), catalog, tuple(item.artwork for item in ordered)

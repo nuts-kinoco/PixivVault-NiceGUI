@@ -505,7 +505,7 @@ class DesktopIntegration:
             raise ExternalViewerError('指定されたファイルは実行ファイル（.exe など）ではありません。外部ビューアの実行ファイルを指定してください。')
         return logical_path(io_path.resolve())
 
-    def open_saved(self,target,*,original_quarantine=False):
+    def open_saved(self,target,*,original_quarantine=False,retained_selection=None):
         if self.launcher is None: raise DesktopUnavailable('外部ビューアの接続がありません。')
         original=native_io_path(target)
         if any(node.is_symlink() or (node.exists() and getattr(node.lstat(),'st_file_attributes',0)&0x400) for node in (original,*original.parents)):
@@ -517,6 +517,8 @@ class DesktopIntegration:
             if target != self._original_quarantine or not io_target.is_dir():
                 raise DesktopActionRejected('旧ごみ箱の保存場所を確認できません。')
         elif getattr(self, 'author_storage', None) and self.author_storage.can_open(target):
+            pass
+        elif retained_selection is not None and self._retained_saved_target(target, retained_selection):
             pass
         elif not any(target==root or target.is_relative_to(root) for root in self.allowed_roots):
             raise DesktopActionRejected('保存先の範囲外です。')
@@ -547,6 +549,14 @@ class DesktopIntegration:
             if custom:
                 raise ExternalViewerError('指定された外部ビューアを起動できませんでした。実行ファイルを確認して設定し直してください。') from None
             raise DesktopActionRejected('ファイルを開けませんでした。') from None
+
+
+    @staticmethod
+    def _retained_saved_target(target, selection):
+        from .native_saved_artworks import _PinnedArtworkRoutes
+        return (type(selection) is tuple and len(selection) == 2
+                and type(selection[0]) is _PinnedArtworkRoutes
+                and selection[0].can_open_retained(target, selection[1]))
 
 
 class TrayController:

@@ -93,9 +93,17 @@ class _RetainedArtworks:
 
 class _PinnedArtworkRoutes:
     """Receipt references stay writer-native; ownership is a pinned side table."""
-    def __init__(self, by_work, by_receipt):
+    def __init__(self, by_work, by_receipt, archive_capacities):
         self._by_work = MappingProxyType(by_work)
         self._by_receipt = MappingProxyType(by_receipt)
+        self._archive_capacities = MappingProxyType(archive_capacities)
+
+    def receipt_archive_capacity(self, relative, receipt, digest):
+        key = relative, digest
+        if key in self._archive_capacities:
+            return self._archive_capacities[key]
+        from .managed_download_catalog import author_archive_capacity
+        return author_archive_capacity(self.receipt_owner(relative, digest), receipt, digest)
 
     @staticmethod
     def _check(owner):
@@ -130,6 +138,31 @@ class _PinnedArtworkRoutes:
     def has_decoded_receipt(self, relative, digest):
         return self.receipt_owner(relative, digest).has_decoded_receipt(relative, digest)
 
+    def can_open_retained(self, target, work_id):
+        owner = self._by_work.get(work_id)
+        if not isinstance(owner, _RetainedArtworks):
+            return False
+        owner.assert_owned()
+        path = native_io_path(target)
+        _safe_path(path, file=True)
+        if not path.is_file():
+            return False
+        if owner.author_storage is not None and owner.author_storage.can_open(path):
+            return True
+        try:
+            relative = path.relative_to(native_io_path(owner.root))
+        except ValueError:
+            return False
+        if len(relative.parts) != 3 or relative.parts[0] not in ('outputs', 'generations'):
+            return False
+        receipt_location = relative.parent.as_posix() + '/receipt.json'
+        for (expected, digest), source in self._by_receipt.items():
+            if expected == receipt_location and source is owner:
+                receipt, live_digest = owner._receipt(expected, verify_pages=False, recover=False)
+                return (receipt['work_id'] == work_id and live_digest == digest
+                        and any(entry['name'] == path.name for entry in receipt['files']))
+        return False
+
 
 class NativeSavedArtworks:
     def __init__(self, active_parent=None, previous_parents=(), *, profile_scope=None):
@@ -137,6 +170,8 @@ class NativeSavedArtworks:
         self.profile_scope = profile_scope
         self.previous_parents = tuple(p for p in previous_parents if p != active_parent)
         self._readers = {}
+        self._past_snapshots = {}
+        self._historical_candidates = None
         self._lock = RLock()
         self.unavailable_count = 0
 
@@ -170,8 +205,8 @@ class NativeSavedArtworks:
         reader.assert_owned()
         return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
 
-    def build(self, active_writer):
-        from .managed_download_catalog import build_managed_library
+    def build(self, active_writer, *, refresh_retained=True):
+        from .managed_download_catalog import author_archive_capacity, build_managed_library
         if active_writer is not None and not self.previous_parents:
             return build_managed_library(active_writer)
         with self._lock:
@@ -180,12 +215,35 @@ class NativeSavedArtworks:
                 sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
             past = self.readonly_parents(has_writer=active_writer is not None)
             unavailable = 0
+            reverse = {}
+            capacities = {}
             for parent in past:
                 try:
-                    sources.append(self._snapshot(parent))
+                    if refresh_retained or parent not in self._past_snapshots:
+                        try:
+                            owner, snapshot = self._snapshot(parent)
+                            archive_capacities = {(relative, digest): author_archive_capacity(owner, receipt, digest)
+                                                  for relative, receipt, digest in snapshot.receipts}
+                            self._past_snapshots[parent] = (owner, snapshot, archive_capacities)
+                        except (OSError, ValueError):
+                            self._past_snapshots[parent] = None
+                            raise
+                    pair = self._past_snapshots[parent]
+                    if pair is None:
+                        unavailable += 1
+                        continue
+                    owner, historical, per_root = pair
+                    owner.assert_owned()
+                    sources.append((owner, historical))
+                    capacities.update({(owner, *key): value for key, value in per_root.items()})
+                    if parent in self.previous_parents:
+                        for wid in historical.source_pages:
+                            reverse.setdefault(wid, []).append(parent)
                 except (OSError, ValueError):
                     self._readers.pop(parent, None)
+                    self._past_snapshots[parent] = None
                     unavailable += 1
+            self._historical_candidates = reverse
             self.unavailable_count = unavailable
             rows, pages, tokens, by_work, by_receipt, unreadable = [], {}, {}, {}, {}, {}
             for owner, snapshot in sources:
@@ -202,16 +260,23 @@ class NativeSavedArtworks:
             revision = hashlib.sha256(repr(tuple(s.revision for _, s in sources)).encode()).hexdigest()
             snapshot = ManagedReceiptSnapshot(tuple(rows), MappingProxyType(pages), MappingProxyType(tokens),
                                               revision, tuple(item for wid, item in unreadable.items() if wid not in by_work))
-            return build_managed_library(_PinnedArtworkRoutes(by_work, by_receipt), snapshot=snapshot)
+            pinned_capacities = {key: capacities[(owner, *key)]
+                                 for key, owner in by_receipt.items() if (owner, *key) in capacities}
+            return build_managed_library(_PinnedArtworkRoutes(by_work, by_receipt, pinned_capacities),
+                                         snapshot=snapshot)
 
     def reusable(self, selection, *, update_date=None):
         """Only unchanged, byte-verified, fully visible old originals can suppress a save."""
+        if not getattr(selection, "page_count_known", True):
+            return None
         return self.reusable_artwork(selection.work_id, selection.author_id, selection.page_count,
                                      selection.illustration_type, update_date=update_date)
 
     def reusable_artwork(self, work_id, author_id, page_count, illustration_type, *, update_date=None):
         with self._lock:
-            for parent in self.previous_parents:
+            candidate_roots = (self.previous_parents if self._historical_candidates is None
+                               else self._historical_candidates.get(work_id, ()))
+            for parent in candidate_roots:
                 try:
                     # The normal catalog has already pinned archive-only
                     # entries. Reopen a reader on first use after startup.

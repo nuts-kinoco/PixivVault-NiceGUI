@@ -149,3 +149,77 @@ def test_owned_but_different_profile_never_enters_viewer_or_dedupe(tmp_path):
     finally:
         gallery.close()
     assert inventory(foreign) == before
+
+def test_automatic_republish_does_not_rescan_archives_and_disconnected_owner_is_rejected(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from pixivvault_nicegui import author_zip_catalog
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+
+    profile, old, current, missing = (tmp_path / name for name in ('profile','old','current','missing'))
+    old.mkdir()
+    current.mkdir()
+    scope = scope_for(profile, old, current)
+    before = open_writer(old)
+    live = open_writer(current)
+    save(before, '123')
+    save(live, '124')
+    before.close()
+    history = NativeSavedArtworks(current, (old, missing), profile_scope=scope)
+    _, past_catalog, _ = history.build(live)
+    discovery = author_zip_catalog.discover
+    parents = []
+    def observe(storage, excluded):
+        parents.append(logical_path(storage.parent))
+        return discovery(storage, excluded)
+    monkeypatch.setattr(author_zip_catalog, 'discover', observe)
+    snapshot, catalog, _ = history.build(live, refresh_retained=False)
+    try:
+        assert {entry.work_id for entry in snapshot.works} == {'123','124'}
+        assert parents == [current]
+        assert history.reusable(replace(record(), remote_id='125')) is None
+        detached = tmp_path / 'old-detached'
+        old.rename(detached)
+        with pytest.raises(MediaUnavailable):
+            past_catalog.get('123', 0, 'original')
+        snapshot, unavailable, _ = history.build(live, refresh_retained=False)
+        assert {entry.work_id for entry in snapshot.works} == {'124'}
+        unavailable.close()
+        detached.rename(old)
+        snapshot, returned, _ = history.build(live)
+        assert {entry.work_id for entry in snapshot.works} == {'123','124'}
+        assert returned.get('123', 0, 'original').data == png()
+        returned.close()
+    finally:
+        past_catalog.close()
+        catalog.close()
+        live.close()
+
+def test_the_external_viewer_can_open_the_pinned_old_archive_only(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.desktop_integration import DesktopActionRejected, DesktopIntegration
+
+    profile, old, active = (tmp_path / name for name in ('profile','old','new'))
+    old.mkdir()
+    active.mkdir()
+    scope = scope_for(profile, old, active)
+    writer = open_writer(old)
+    save(writer, '123')
+    writer.close()
+    history = NativeSavedArtworks(active, (old,), profile_scope=scope)
+    _, catalog, _ = history.build(None)
+    opened = []
+    desktop = DesktopIntegration(allowed_roots=(active,), launcher=SimpleNamespace(open_default=opened.append))
+    monkeypatch.setattr(desktop, '_resolve_external_viewer', lambda: None)
+    monkeypatch.setattr(desktop, '_honeyview', lambda: None)
+    old_zip = logical_path(catalog.external_target('123'))
+    foreign = old / 'foreign.zip'
+    foreign.write_bytes(b'not a verified selection')
+    try:
+        with pytest.raises(DesktopActionRejected):
+            desktop.open_saved(old_zip)
+        desktop.open_saved(old_zip, retained_selection=(catalog._writer, '123'))
+        with pytest.raises(DesktopActionRejected):
+            desktop.open_saved(foreign, retained_selection=(catalog._writer, '123'))
+        assert opened == [old_zip]
+    finally:
+        catalog.close()

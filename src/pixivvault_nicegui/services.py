@@ -553,7 +553,9 @@ class ApplicationServices:
             self._native_saved_artworks = NativeSavedArtworks(
                 native_save_parent, previous_save_parents, profile_scope=managed_network_stop_scope)
             from .native_saved_novels import RetainedNovelLibrary
+            from .native_saved_ugoira import RetainedUgoiraLibrary
             self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks)
+            self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
         self._managed_job_records = {}
@@ -1993,6 +1995,7 @@ class ApplicationServices:
                     return candidate
                 return external_archive(candidate)
 
+            selection = None
             try:
                 target = self.images.external_target(catalog_token, work_id, page-1)
             except (MediaAmbiguous, MediaMissing) as error:
@@ -2002,6 +2005,9 @@ class ApplicationServices:
                     raise
                 target = checked_legacy_archive(candidate)
             else:
+                source = getattr(self, '_managed_catalog_reader', None)
+                if getattr(source, 'can_open_retained', None) and source.can_open_retained(target, work_id):
+                    selection = source, work_id
                 if legacy_root is not None and logical_path(target).is_relative_to(logical_path(legacy_root)):
                     preferred = legacy_author_destination(legacy_root, author_id, archive_only=True)
                     try:
@@ -2012,7 +2018,8 @@ class ApplicationServices:
                     target = preferred or checked_legacy_archive(target)
             if self.closing or self.desktop is not desktop or (is_current is not None and not is_current()):
                 raise RuntimeError('saved selection changed')
-            return desktop.open_saved(target)
+            return (desktop.open_saved(target, retained_selection=selection) if selection is not None
+                    else desktop.open_saved(target))
 
         return await asyncio.to_thread(open_target)
 
@@ -2585,7 +2592,7 @@ class ApplicationServices:
     @property
     def library_refresh_available(self) -> bool:
         return (self.library_repository is not None or self.managed_downloads is not None
-                or self._native_saved_artworks is not None)
+                or getattr(self, '_native_saved_artworks', None) is not None)
 
     @property
     def legacy_zip_export_available(self) -> bool:
@@ -3323,16 +3330,16 @@ class ApplicationServices:
                 legacy_catalog.close()
             raise
 
-    def _build_managed_library(self):
+    def _build_managed_library(self, *, refresh_retained=True):
         from .managed_download_catalog import build_managed_library
 
         retained = getattr(self, '_native_saved_artworks', None)
         if retained is not None:
-            return retained.build(self.managed_downloads)
+            return retained.build(self.managed_downloads, refresh_retained=refresh_retained)
         return build_managed_library(self.managed_downloads)
 
-    def _read_managed_library(self, legacy_snapshot, legacy_local):
-        snapshot, catalog, local = self._build_managed_library()
+    def _read_managed_library(self, legacy_snapshot, legacy_local, *, refresh_retained=True):
+        snapshot, catalog, local = self._build_managed_library(refresh_retained=refresh_retained)
         try:
             prepared = self._prepare_managed_library(snapshot, catalog, local, legacy_snapshot, legacy_local)
         except BaseException:
@@ -3817,7 +3824,8 @@ class ApplicationServices:
                     preview_urls = _CURRENT_IMAGE_READER
                 legacy_local = self._legacy_local_bookmarks
                 snapshot, catalog, local, prepared = await asyncio.to_thread(
-                    self._read_managed_library, legacy_snapshot, legacy_local)
+                    self._read_managed_library, legacy_snapshot, legacy_local,
+                    refresh_retained=not pending_only)
                 if self.closing:
                     prepared[0].close()
                     raise RuntimeError("application services are closed")
@@ -4195,7 +4203,7 @@ class ApplicationServices:
                 if self.managed_downloads is not None:
                     progress('catalog')
                     managed_revision = self._managed_save_revision
-                    prepared = await asyncio.to_thread(self._build_managed_library)
+                    prepared = await asyncio.to_thread(self._build_managed_library, refresh_retained=False)
                     catalog = prepared[1]
                 check_current_read()
                 from contextlib import nullcontext
