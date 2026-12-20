@@ -144,6 +144,23 @@ class NativeSavedArtworks:
         head = (self.active_parent,) if not has_writer and self.active_parent is not None else ()
         return (*head, *self.previous_parents)
 
+    def has_saved_media(self, kind):
+        # UI routing only; every item is separately owner/receipt verified.
+        binding = {'illustration': ('pixiv_download_root', MARKER),
+                   'novel': ('novel_download_root', '.pixivvault-novel-jobs.json'),
+                   'ugoira': ('ugoira_root', 'jobs.sqlite3')}
+        root_name, marker_name = binding[kind]
+        for parent in self.readonly_parents(has_writer=False):
+            try:
+                root = assert_native_saved_parent(parent, self.profile_scope) / STORAGE_FOLDER / ROOT_NAMES[root_name]
+                marker = native_io_path(root / marker_name)
+                _safe_path(marker, file=True)
+                if marker.is_file():
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
     def _snapshot(self, parent, *, verify_pages=True):
         reader = self._readers.get(parent)
         # Each refresh validates live marker ownership even when using a

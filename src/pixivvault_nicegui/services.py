@@ -546,10 +546,14 @@ class ApplicationServices:
         self._failed_copy_signature = failure_signature
         self.managed_downloads = None
         self._native_saved_artworks = None
+        self._retained_novels = None
+        self._retained_ugoira = None
         if profile_root is not None and (native_save_parent is not None or previous_save_parents):
             from .native_saved_artworks import NativeSavedArtworks
             self._native_saved_artworks = NativeSavedArtworks(
                 native_save_parent, previous_save_parents, profile_scope=managed_network_stop_scope)
+            from .native_saved_novels import RetainedNovelLibrary
+            self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
         self._managed_job_records = {}
@@ -1050,6 +1054,34 @@ class ApplicationServices:
             except BaseException:
                 self.close()
                 raise
+
+    def saved_library_media(self):
+        """Kinds that may be browsed; this never enables download authority."""
+        retained = getattr(self, '_native_saved_artworks', None)
+        values = []
+        for kind, owner, historical in (
+                ('illustration', self.managed_downloads or self.library_repository, retained),
+                ('novel', self.novel_jobs, getattr(self, '_retained_novels', None)),
+                ('ugoira', self.ugoira, getattr(self, '_retained_ugoira', None))):
+            if owner is not None or (historical is not None and retained.has_saved_media(kind)):
+                values.append(kind)
+        return tuple(values)
+
+    def saved_ugoira_library(self):
+        retained = getattr(self, '_retained_ugoira', None)
+        return (retained.library(self.ugoira) if retained is not None
+                else self.ugoira.library() if self.ugoira is not None else ())
+
+    def play_saved_ugoira(self, entry):
+        retained = getattr(self, '_retained_ugoira', None)
+        if retained is not None:
+            return retained.playback(self.ugoira, entry)
+        if self.ugoira is None:
+            raise ValueError('saved ugoira owner unavailable')
+        return self.ugoira.playback(entry)
+
+    def saved_ugoira_unavailable_count(self):
+        return getattr(getattr(self, '_retained_ugoira', None), 'unavailable_count', 0)
 
     def novel_catalog(self,author_id=None,rest='show'):
         from .managed_novel_jobs import PinnedNovelSource

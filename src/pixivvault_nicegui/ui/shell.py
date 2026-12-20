@@ -62,6 +62,11 @@ class DemoShell:
         self._startup = getattr(services, "media_startup", None)
         self.multiple_media = sum(owner is not None for owner in (
             services.managed_downloads, services.novel_jobs, services.ugoira)) > 1
+        media_read = getattr(services, 'saved_library_media', None)
+        self.saved_media_kinds = media_read() if callable(media_read) else tuple(
+            kind for kind, owner in (('illustration', services.managed_downloads),
+                                      ('novel', services.novel_jobs), ('ugoira', services.ugoira))
+            if owner is not None)
         self.client = ui.context.client
         self.active_tab = "ranking"
         self.backup_view = None
@@ -736,15 +741,15 @@ class DemoShell:
         if tab == "library" and self.library is None:
             from .library_view import LibraryView
             with self.content:
-                if self.multiple_media:
+                if len(self.saved_media_kinds) > 1:
                     from .media_views import MediaLibraryView
                     self.library = MediaLibraryView(self.services, card_size=self.card_size,
                                                    on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
                                                    on_open_preferences=self.open_preferences)
-                elif self.services.ugoira is not None:
+                elif 'ugoira' in self.saved_media_kinds:
                     from .ugoira_view import UgoiraLibraryView
                     self.library = UgoiraLibraryView(self.services)
-                elif self.services.novel_jobs is not None:
+                elif 'novel' in self.saved_media_kinds:
                     from .novel_save_view import NovelLibraryView
                     self.library = NovelLibraryView(self.services)
                 else:

@@ -359,7 +359,7 @@ class NovelLibraryView:
 
     def __init__(self, services, **_):
         self.services = services
-        self.presentation = NovelSavePresentation(services)
+        self.presentation = NovelSavePresentation(services, library=True)
         self.client = ui.context.client
         self.active, self.closed, self.busy = False, False, False
         self.epoch = 0
