@@ -565,13 +565,15 @@ def check_read_gate(operation, *, ensure_open=None, explicit=False):
     from .job_service import JobRequestPaused
     from .managed_network_stop_gate import _carry_gate_cleanup
 
-    if not (_SCOPE.get().wait_for_save_gate or explicit):
+    local_wait = _SCOPE.get().wait_for_local_read_gate
+    if not (_SCOPE.get().wait_for_save_gate or explicit or local_wait):
         return operation()
     while True:
         try:
             if _SCOPE.get().wait_for_save_gate:
                 return dispatch_serial_get(operation, deadline=None, ensure_open=ensure_open)
-            deadline = time.monotonic() + EXPLICIT_GATE_WAIT_SECONDS
+            wait_seconds = EXPLICIT_GATE_WAIT_SECONDS if explicit else LOCAL_READ_GATE_WAIT_SECONDS
+            deadline = time.monotonic() + wait_seconds
             with serial_get_wait(deadline, ensure_open):
                 return operation()
         except _SerialGetNotSent as refusal:

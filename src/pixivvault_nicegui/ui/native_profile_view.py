@@ -357,7 +357,7 @@ class NativeProfileView:
 
     def _sync_values(self) -> None:
         if self.cookie_value is not None:
-            self.cookie_value.set_text(str(self.draft_cookie) if self.draft_cookie else '未設定')
+            self.cookie_value.set_text('ファイル選択済み' if self.draft_cookie is not None else '未設定')
         if self.folder_value is not None:
             parent = self.draft_parent
             self.folder_value.set_text(str(parent) if parent is not None else '未設定')

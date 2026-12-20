@@ -34,7 +34,7 @@ class PixivRecommendationAdapter:
     def __init__(self,reader):
         self.reader=reader
     def search(self,tag,page,mode):
-        return self.reader.search_recommendation_illusts(tag,page=page,mode=mode,lane='interactive')
+        return self._read(self.reader.search_recommendation_illusts, tag, page=page, mode=mode, lane='interactive')
     def author(self,author_id,limit,excluded_ids):
         count=0
         def stop(row):
@@ -42,10 +42,16 @@ class PixivRecommendationAdapter:
             if str(row.get('id','')) not in excluded_ids:
                 count+=1
             return count > limit
-        rows=self.reader.get_user_works(author_id,early_exit_checker=stop,lane='interactive')
+        rows=self._read(self.reader.get_user_works, author_id, early_exit_checker=stop, lane='interactive')
         return [r for r in rows if str(r.get('id','')) not in excluded_ids][:limit]
     def detail(self,work_id):
-        return self.reader.get_recommendation_work(work_id)
+        return self._read(self.reader.get_recommendation_work, work_id)
+
+    @staticmethod
+    def _read(method, *args, **kwargs):
+        from .request_policy import request_scope
+        with request_scope(wait_for_local_read_gate=True):
+            return method(*args, **kwargs)
 
 
 class RecommendationAcquisition:

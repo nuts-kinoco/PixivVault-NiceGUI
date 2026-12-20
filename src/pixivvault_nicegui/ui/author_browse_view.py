@@ -289,7 +289,8 @@ class AuthorBrowseView:
 
         def load():
             before_send()
-            with own_read_scope(vault, explicit=own_once), request_scope(before_send=before_send):
+            with (own_read_scope(vault, explicit=own_once), request_scope(
+                    checkpoint=before_send, before_send=before_send, wait_for_local_read_gate=True)):
                 records = read_author(self.reader, author_id, **options)
             check()
             return records

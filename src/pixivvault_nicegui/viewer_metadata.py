@@ -162,7 +162,8 @@ class BorrowedAuthorRead:
             offset = previous.next_offset if previous is not None else 0
             session = previous.session if previous is not None else None
             with (read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS),
-                  request_scope(checkpoint=checkpoint, before_send=self.require_current, allow_retry=False)):
+                  request_scope(checkpoint=checkpoint, before_send=self.require_current,
+                                allow_retry=False, wait_for_local_read_gate=True)):
                 packet = self.vault.user_illusts(self.author_id, offset=offset,
                                                 page_session=session, with_page_session=True)
             checkpoint()
@@ -305,7 +306,7 @@ class ViewerRead:
                     require_borrow_ready(self.vault)
                     snapshot = getattr(self.vault, 'viewer_read_epoch', None)
                     self._epoch = snapshot() if snapshot is not None else None
-                with (request_scope(checkpoint=self._check, allow_retry=False),
+                with (request_scope(checkpoint=self._check, allow_retry=False, wait_for_local_read_gate=True),
                       own_read_scope(self.vault, explicit=self.own_once)):
                     value = operation()
                     self._check()

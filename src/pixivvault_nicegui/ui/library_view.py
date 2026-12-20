@@ -2009,18 +2009,25 @@ class LibraryView(ViewerController):
         from ..premium_read import borrowed_ready
         from ..personal_ranking import normalize_item
         from ..bookmark_remote_adapter import optional_bookmark_count
+        from ..request_policy import check_read_gate, request_scope
         await asyncio.sleep(0)
         if self.closed or not self.active or self.subview != 'downloaded' or self.search_scope != 'pixiv' or epoch != self._pixiv_epoch:
             return
         def read():
-            if self.closed or not self.active or self.subview != 'downloaded' or self.search_scope != 'pixiv' or epoch != self._pixiv_epoch:
-                raise RuntimeError('stale search')
             vault = self.services.external_vault
-            if not borrowed_ready(vault):
-                raise RuntimeError('borrow unavailable')
-            if self.services.managed_network_stop is not None:
-                self.services.managed_network_stop.require_allowed()
-            return vault.search(query, filters.bookmark_min, r18=filters.include_r18, exclude_ai=filters.exclude_ai)
+
+            def checkpoint():
+                if (self.closed or not self.active or self.subview != 'downloaded' or self.search_scope != 'pixiv'
+                        or epoch != self._pixiv_epoch or self.services.external_vault is not vault):
+                    raise RuntimeError('stale search')
+
+            with request_scope(checkpoint=checkpoint, before_send=checkpoint, wait_for_local_read_gate=True):
+                checkpoint()
+                if not borrowed_ready(vault):
+                    raise RuntimeError('borrow unavailable')
+                if self.services.managed_network_stop is not None:
+                    check_read_gate(self.services.managed_network_stop.require_allowed, ensure_open=checkpoint)
+                return vault.search(query, filters.bookmark_min, r18=filters.include_r18, exclude_ai=filters.exclude_ai)
         try:
             packet = await asyncio.to_thread(read)
             works, records = {}, {}

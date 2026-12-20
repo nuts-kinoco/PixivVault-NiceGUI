@@ -280,7 +280,18 @@ class AccountFollowup:
         key = Event()
         try:
             if reader is None:
-                reader = await asyncio.to_thread(self._open_reader, cookie)
+                from .request_policy import request_scope
+
+                def check_current():
+                    if self.binding._closed or (automatic and not self.auto_sync_enabled()):
+                        raise FollowingSyncCancelled()
+
+                def open_reader():
+                    with request_scope(checkpoint=check_current, wait_for_local_read_gate=True):
+                        check_current()
+                        return self._open_reader(cookie)
+
+                reader = await asyncio.to_thread(open_reader)
             if reader is None:
                 return None  # no stop-gated path here: no request is made
             with self.binding._reader_lock:
@@ -310,17 +321,17 @@ class AccountFollowup:
         if scope is None:
             return None
         from .managed_network_stop_profile_scope import _require_native_stop_owner
-        from .request_policy import request_gate_preflight
+        from .request_policy import check_read_gate, request_gate_preflight
 
         shared = binding.shared_network_stop_scope
         with request_gate_preflight(binding.auth_retry_policy, (scope.gate, shared.gate if shared else None),
                                     checks_selection=binding.auth_shared_stop_required):
             _require_native_stop_owner(scope.root, scope.profile_identity)
-            scope.require_allowed()
+            check_read_gate(scope.require_allowed)
             if binding.auth_shared_stop_required:
                 if shared is None:
                     return None
-                shared.require_allowed()
+                check_read_gate(shared.require_allowed)
                 from .managed_network_stop_shared_transport import create_shared_profile_reader
                 reader = create_shared_profile_reader(
                     scope, cookie_file, shared.gate, shared_owner_check=shared._check_owner)

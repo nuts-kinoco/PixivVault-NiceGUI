@@ -2128,7 +2128,7 @@ class LearningView:
                         raise RuntimeError('review selection changed')
 
                 def read():
-                    with request_scope(checkpoint=checkpoint):
+                    with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
                         checkpoint()
                         return reader.get_discovery_work(wid)
 

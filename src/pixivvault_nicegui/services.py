@@ -2969,7 +2969,11 @@ class ApplicationServices:
                             follow_order=len(seen))
             return uid, tuple(seen.values()), False
 
-        account, result, owned = await asyncio.to_thread(fetch)
+        def fetch_scoped():
+            with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
+                return fetch()
+
+        account, result, owned = await asyncio.to_thread(fetch_scoped)
         checkpoint(account)
         with self._managed_target_lock:
             if owned:
@@ -4010,12 +4014,16 @@ class ApplicationServices:
                 self._bookmark_restore_attempted = True
                 return False
             reader = self.live_client
+            def checkpoint():
+                if self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled():
+                    raise RuntimeError('bookmark reader changed or automatic refresh disabled')
+
             def verify():
-                if not self.bookmark_auto_refresh_enabled():
-                    raise RuntimeError('bookmark automatic refresh disabled')
-                if self.managed_network_stop is not None:
-                    self.managed_network_stop.require_allowed()
-                return reader.verify_identity()
+                with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
+                    checkpoint()
+                    if self.managed_network_stop is not None:
+                        check_read_gate(self.managed_network_stop.require_allowed, ensure_open=checkpoint)
+                    return reader.verify_identity()
             account = getattr(reader, '_verified_identity', None)
             if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
                 account = await asyncio.to_thread(verify)
@@ -4208,7 +4216,7 @@ class ApplicationServices:
                         _checkpoint()
                 deadline = getattr(_checkpoint, 'deadline', None)
                 page_progress = getattr(_checkpoint, 'page_progress', None)
-                with (request_scope(checkpoint=refresh_checkpoint),
+                with (request_scope(checkpoint=refresh_checkpoint, wait_for_local_read_gate=True),
                       read_deadline_scope(deadline) if deadline is not None else nullcontext(),
                       explicit_gate_wait() if _checkpoint is not None and not return_batch_input else nullcontext(),
                       bookmark_page_scope(page_progress) if page_progress is not None else nullcontext()):

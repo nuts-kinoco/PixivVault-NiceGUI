@@ -264,7 +264,8 @@ class RankingSource:
                             raise VaultError('stale-page')
 
                     with (read_deadline_scope(deadline),
-                          request_scope(checkpoint=read_checkpoint,before_send=check_session,allow_retry=False)):
+                          request_scope(checkpoint=read_checkpoint, before_send=check_session,
+                                        allow_retry=False, wait_for_local_read_gate=True)):
                         if read_checkpoint is not None:
                             read_checkpoint()
                         result = replace(self._borrowed_page(query,page,previous), borrow_epoch=epoch)
@@ -280,7 +281,8 @@ class RankingSource:
             if read_checkpoint is not None:
                 read_checkpoint()
             with (own_read_scope(self.vault,explicit=route=='own-once'),
-                  request_scope(checkpoint=read_checkpoint, before_send=check_own_route)):
+                  request_scope(checkpoint=read_checkpoint, before_send=check_own_route,
+                                wait_for_local_read_gate=True)):
                 return self._own_page(query,page,deadline,route,scoped or route=='own-once')
         except (BorrowedReadUnavailable, RankingUnavailable, ManagedNetworkStopped):
             raise

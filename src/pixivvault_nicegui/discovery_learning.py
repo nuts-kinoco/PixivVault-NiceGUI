@@ -588,7 +588,13 @@ class DiscoveryLearningService(LearningService):
             db=self._database()
             if work_id in self._candidates:return
             if work_id not in self._legacy_history:raise ValueError('unknown history work')
-            raw=self.reader.get_discovery_work(work_id)
+            reader = _Reader(self.reader, current)
+            try:
+                raw = reader.get_discovery_work(work_id)
+            except discovery_engine.DiscoveryAcquisitionStopped:
+                if reader.acquisition_stop is not None:
+                    raise reader.acquisition_stop from None
+                return
             if not current():
                 return
             if str(raw.get('id'))!=work_id:raise ValueError('history metadata identity mismatch')
