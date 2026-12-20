@@ -274,6 +274,8 @@ class NativeSavedArtworks:
 
     def reusable_artwork(self, work_id, author_id, page_count, illustration_type, *, update_date=None,
                          allow_archive_only=True):
+        if type(illustration_type) is not int or illustration_type not in (0, 1):
+            return None
         with self._lock:
             candidate_roots = (self.previous_parents if self._historical_candidates is None
                                else self._historical_candidates.get(work_id, ()))
@@ -293,8 +295,15 @@ class NativeSavedArtworks:
                     external = getattr(storage, 'external', {}).get(work_id)
                     archive_only = (allow_archive_only and saved_date is None and external is not None
                                     and external[0] == relative and reader._generations.current(work_id) is None)
+                    # Imported author ZIPs have only filenames and image bytes:
+                    # their catalog uses 0 as a placeholder, not a confirmed
+                    # distinction between an illustration and a manga.
+                    archive_manga = (archive_only and illustration_type == 1
+                                     and receipt['illustration_type'] == 0
+                                     and receipt.get('work_id') == work_id
+                                     and external == (relative, receipt, digest))
                     if (receipt['page_count'] != page_count or
-                            receipt['illustration_type'] != illustration_type or
+                            (receipt['illustration_type'] != illustration_type and not archive_manga) or
                             receipt['author_id'] != author_id or
                             (update_date is not None and update_date != saved_date and not archive_only)):
                         continue
