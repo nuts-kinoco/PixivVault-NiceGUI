@@ -2931,6 +2931,7 @@ class ApplicationServices:
     async def followed_download_authors(self, *, owner: str):
         """Use a completed account-scoped sync, or explicitly GET an unsynced list."""
         from .author_download import AuthorTarget
+        from .request_policy import request_checkpoint
         owner = self._direct_owner(owner)
         if self.closing or self.managed_downloads is None or self.live_client is None:
             raise RuntimeError('managed downloads unavailable')
@@ -2943,8 +2944,9 @@ class ApplicationServices:
                 require_current_account(self, reader, account)
 
         def fetch():
-            checkpoint()
+            request_checkpoint()
             uid = reader.verify_identity()
+            request_checkpoint()
             checkpoint(uid)
             if self.following_sync is not None:
                 synced = self.following_sync.snapshot(uid)
@@ -2959,8 +2961,10 @@ class ApplicationServices:
             # retain None (unknown), rather than falsely reporting known zero.
             seen = {}
             for visibility in ('show', 'hide'):
+                request_checkpoint()
                 checkpoint(uid)
                 for entry in reader.get_following_users(uid, visibility):
+                    request_checkpoint()
                     checkpoint(uid)
                     if entry['user_id'] not in seen:
                         seen[entry['user_id']] = AuthorTarget(
@@ -2974,6 +2978,7 @@ class ApplicationServices:
                 return fetch()
 
         account, result, owned = await asyncio.to_thread(fetch_scoped)
+        request_checkpoint()
         checkpoint(account)
         with self._managed_target_lock:
             if owned:

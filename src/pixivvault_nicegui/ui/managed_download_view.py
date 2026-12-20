@@ -1045,8 +1045,16 @@ class ManagedDownloadView:
         self._set_author_loading(True)
         issued_epoch = self.epoch
         self.follow_refresh_button.set_enabled(False)
+
+        def checkpoint():
+            if not self._valid(issued_epoch):
+                raise JobCancelled('follow author view changed')
+
         try:
-            authors = await self.services.followed_download_authors(owner=self._owner)
+            from ..request_policy import request_scope
+            with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+                checkpoint()
+                authors = await self.services.followed_download_authors(owner=self._owner)
             if not self._valid(issued_epoch):
                 return False
             self.follow_authors = tuple(authors)

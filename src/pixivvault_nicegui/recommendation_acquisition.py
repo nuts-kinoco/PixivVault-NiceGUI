@@ -8,9 +8,10 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 import json
 from threading import RLock
-from .recommendation_state import (RecommendationError, RecommendationGroup,
+from .recommendation_state import (RecommendationCancelled, RecommendationError, RecommendationGroup,
     RecommendationWork, identifier, text, MAX_RECORDS)
 from .acquisition_stop import stop_code
+from .request_policy import request_checkpoint, request_scope
 
 
 def work(row):
@@ -49,9 +50,11 @@ class PixivRecommendationAdapter:
 
     @staticmethod
     def _read(method, *args, **kwargs):
-        from .request_policy import request_scope
         with request_scope(wait_for_local_read_gate=True):
-            return method(*args, **kwargs)
+            request_checkpoint()
+            value = method(*args, **kwargs)
+            request_checkpoint()
+            return value
 
 
 class RecommendationAcquisition:
@@ -71,6 +74,9 @@ class RecommendationAcquisition:
                 self.errors = {key: value for key, value in self.errors.items()
                                if value not in ('fetch_failed', 'fetch_failed_retry_same_page')}
             raise error
+        if isinstance(error, RecommendationCancelled):
+            raise error
+        request_checkpoint()
 
     def _rows_limit(self, visible_limit):
         if visible_limit is None:
@@ -191,6 +197,7 @@ class RecommendationAcquisition:
         # Never commit a cache that the normal reader will reject.
         for rows in env['cache'].values():
             for row in rows:decode(row)
+        request_checkpoint()
         self.controller.preferences.store_acquisition(env,revision)
         return self.controller.snapshot()
 

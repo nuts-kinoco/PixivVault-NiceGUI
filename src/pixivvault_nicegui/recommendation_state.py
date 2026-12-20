@@ -25,6 +25,10 @@ IDENTITY=b'{"application":"pixivvault-nicegui","purpose":"recommendation-prefere
 class RecommendationError(ValueError):
     def __init__(self):super().__init__('recommendation_state_unavailable_or_changed')
 
+class RecommendationCancelled(RecommendationError):
+    """The view that requested acquisition is no longer current."""
+
+
 def identifier(value):
     if type(value) is not str or re.fullmatch(r'[1-9][0-9]{0,19}',value) is None:raise RecommendationError()
     return value

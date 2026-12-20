@@ -12,7 +12,7 @@ from nicegui import background_tasks, core, ui
 from .image_failure import image_failure_slot, loading_image
 from .management_dialog import bind_menu_open_focus, focus_region, managed_dialog
 from ..learning_service import notify_shadow
-from ..recommendation_state import LABELS, ORDER, RecommendationWork
+from ..recommendation_state import LABELS, ORDER, RecommendationCancelled, RecommendationWork
 from ..recommendation_media import RecommendationDisplayGroup, RecommendationMediaSnapshot, RecommendationVisual
 from ..viewer_metadata import pixiv_url
 from .action_controls import control_tooltip, notify_action, primary_button, secondary_button
@@ -263,8 +263,15 @@ class RecommendView:
             return (self.active and not self.closed and self.epoch == epoch
                     and (is_current is None or is_current()))
 
+        def checkpoint():
+            if not current():
+                raise RecommendationCancelled()
+
         def apply():
-            return callback() if current() else None
+            from ..request_policy import request_scope
+            with request_scope(checkpoint=checkpoint, before_send=checkpoint):
+                checkpoint()
+                return callback()
 
         if not current():
             return False
