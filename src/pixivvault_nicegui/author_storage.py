@@ -6,7 +6,6 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
 from hashlib import sha256, file_digest
-from io import BytesIO
 from threading import Event
 import errno
 import json
@@ -480,6 +479,7 @@ _ZIP_PREFETCH_MEMBER = 16 << 20
 _ZIP_PREFETCH_BUDGET = 32 << 20
 _ZIP_PREFETCH_MIN = 64 << 20
 _ZIP_PREFETCH_WORKERS = 2
+_ZIP_PREFETCH_CHUNK = 8 << 20
 
 
 def _zip_prefetch_entries(archive):
@@ -511,6 +511,61 @@ def _zip_crc_drain(source, check=None, stopped=None):
             check()
 
 
+class _ZipPrefetchedInput:
+    """Owned compressed chunks, detached from the locked disk descriptor."""
+
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.offset = 0
+
+    def read(self, size):
+        # ZipExtFile requests bounded, positive sizes. Return normal contiguous
+        # read semantics; transfer whole blocks directly and join only when a
+        # codec read request happens to cross a staged block boundary.
+        parts = []
+        while size > 0 and self.chunks:
+            head = self.chunks[0]
+            n = min(size, len(head) - self.offset)
+            if self.offset == 0 and n == len(head):
+                parts.append(head)
+            else:
+                parts.append(head[self.offset:self.offset + n])
+            self.offset += n
+            size -= n
+            if self.offset == len(head):
+                self.chunks.popleft()
+                self.offset = 0
+        if len(parts) == 1:
+            return parts[0]
+        return b''.join(parts)
+
+    def close(self):
+        self.chunks.clear()
+
+
+def _zip_prefetch_read(reader, size, check):
+    if check is not None:
+        check()
+    start = reader.read(size)
+    if len(start) == size:
+        return start
+    if not start:
+        raise EOFError('short ZIP member')
+    # One half-filled block only; even repeated short reads cannot build an
+    # unbounded list. This slow path's copy buffer never exceeds 8 MiB.
+    part = bytearray(start)
+    del start
+    while len(part) < size:
+        if check is not None:
+            check()
+        chunk = reader.read(size - len(part))
+        if not chunk:
+            raise EOFError('short ZIP member')
+        part.extend(chunk)
+        del chunk
+    return bytes(part)
+
+
 def _zip_crc_prepare_member(archive, entry, check):
     source = archive.open(entry)
     handed_off = False
@@ -530,21 +585,16 @@ def _zip_crc_prepare_member(archive, entry, check):
         # Recheck cancellation between bounded reads on the file-owner
         # thread. Do not add a full-member uncancellable disk read on an HDD.
         remaining = entry.compress_size
-        compressed = BytesIO()
+        chunks = deque()
         while remaining:
-            if check is not None:
-                check()
-            data = reader.read(min(remaining, 8 << 20))
-            if not data:
-                raise EOFError('short ZIP member')
-            remaining -= len(data)
-            compressed.write(data)
-        compressed.seek(0)
+            amount = min(remaining, _ZIP_PREFETCH_CHUNK)
+            chunks.append(_zip_prefetch_read(reader, amount, check))
+            remaining -= amount
         # This releases the stock shared file reference on the owner thread.
         # Only the independent in-memory compressed stream travels to workers;
         # they never open/seek/read/close the transaction file handle.
         reader.close()
-        source._fileobj = compressed
+        source._fileobj = _ZipPrefetchedInput(chunks)
         handed_off = True
         return source
     finally:
@@ -559,6 +609,16 @@ def _zip_crc_scrub_first(archive, check=None):
     queue = deque()
     staged = 0
     stopped = Event()
+    guard_failed = False
+
+    def owner_check():
+        nonlocal guard_failed
+        if check is not None:
+            try:
+                check()
+            except BaseException:
+                guard_failed = True
+                raise
 
     def consume(source):
         with source:
@@ -570,8 +630,7 @@ def _zip_crc_scrub_first(archive, check=None):
         # Preserve controller-only checks and original first-error ordering
         # for completed validation; workers do no controller/write work.
         while not future.done():
-            if check is not None:
-                check()
+            owner_check()
             wait((future,), timeout=0.01)
         future.result()
         queue.popleft()
@@ -580,13 +639,21 @@ def _zip_crc_scrub_first(archive, check=None):
     with ThreadPoolExecutor(max_workers=_ZIP_PREFETCH_WORKERS) as workers:
         try:
             for entry in entries:
-                if check is not None:
-                    check()
+                owner_check()
                 size = entry.compress_size
                 while (len(queue) >= _ZIP_PREFETCH_WORKERS
                        or staged + size > _ZIP_PREFETCH_BUDGET):
                     finish_oldest()
-                source = _zip_crc_prepare_member(archive, entry, check)
+                try:
+                    source = _zip_crc_prepare_member(archive, entry, owner_check)
+                except Exception:
+                    # Match the original order if both a previously filled
+                    # member and this later header/read are bad. A STOP raised
+                    # by a controller check always cancels immediately.
+                    if not guard_failed:
+                        while queue:
+                            finish_oldest()
+                    raise
                 if source is not None:
                     try:
                         future = workers.submit(consume, source)
@@ -597,8 +664,7 @@ def _zip_crc_scrub_first(archive, check=None):
                     staged += size
             while queue:
                 finish_oldest()
-            if check is not None:
-                check()
+            owner_check()
         finally:
             stopped.set()
             for future, source, _ in queue:
