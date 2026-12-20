@@ -125,10 +125,44 @@ async def test_am_unmovable_source_keeps_choice_and_explains_blocker(tmp_path, m
             async def pick(_):
                 return new
             view._choose = pick
-            await view.choose_folder()
+            view.move_profile_storage = lambda *_args: pytest.fail('failed preview must not copy')
+            await view.choose_storage_move()
             assert plain in view.status.text
             assert detail not in view.status.text
             assert view.draft_parent == old and view.move_dialog is None
+            assert not old.exists() and not new.exists()
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_folder_selection_skips_move_inspection(tmp_path, monkeypatch):
+    from pixivvault_nicegui.ui import native_profile_view as panel
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    old, new = tmp_path / 'old', tmp_path / 'new'
+    monkeypatch.setattr(panel, 'has_existing_storage_data',
+                        lambda *_: pytest.fail('ordinary selection must not inventory the old folder'))
+    monkeypatch.setattr(panel, 'inspect_storage_move',
+                        lambda *_: pytest.fail('ordinary selection must not enter migration preflight'))
+    client = Client(ui.page('/_am_storage_switch'))
+    try:
+        with client:
+            view = panel.NativeProfileView(SimpleNamespace(root=tmp_path))
+            view.snapshot = SimpleNamespace(save_parent=old)
+            view.draft_parent = old
+            view.status = ui.label()
+            view._active = True
+            saved = []
+            async def pick(_):
+                return new
+            async def save():
+                saved.append(view.draft_parent)
+            view._choose = pick
+            view._save_folder = save
+            await view.choose_folder()
+            assert saved == [new]
+            assert view.move_dialog is None
             assert not old.exists() and not new.exists()
     finally:
         client.delete()

@@ -1,5 +1,7 @@
 """Drive the real native settings shell, replacing the window and HTTP wire only."""
 import asyncio
+from hashlib import sha256
+from urllib.parse import urlsplit, urlunsplit
 from threading import Event
 
 import pytest
@@ -20,6 +22,23 @@ from test_managed_download_services import terminal
 from test_p10_first_profile_20261130 import page_client
 from test_stage5_r1_native_first_draft_shared import _stub_native
 from test_stage5_r1_native_storage_binding import _cookie, _profile, bind_new_native_storage
+
+
+NEXT_WORK = str(int(WORK) + 1)
+
+
+class TwoWorkWire(DownloadWire):
+    """Extend the existing offline HTTP fixture with an independent next work."""
+    def response(self, method, url, headers, data):
+        parts = urlsplit(url)
+        path = parts.path
+        if path.startswith(f'/ajax/illust/{NEXT_WORK}') or path.endswith(f'/{NEXT_WORK}_p0.png'):
+            status, mime, body = super().response(method, urlunsplit(parts._replace(
+                path=path.replace(NEXT_WORK, WORK))), headers, data)
+            if mime == 'application/json':
+                body = body.replace(WORK.encode(), NEXT_WORK.encode())
+            return status, mime, body
+        return super().response(method, url, headers, data)
 
 
 async def enqueue(services, work_id=WORK):
@@ -57,7 +76,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
     monkeypatch.setattr(app, '_state', State.STOPPED)
     monkeypatch.setattr(core, 'loop', None)
     monkeypatch.setattr(ui.navigate, 'reload', lambda: pytest.fail('settings should stay open'))
-    wire = DownloadWire()
+    wire = TwoWorkWire()
     monkeypatch.setattr(owned_https.OwnedHTTPSConnection, 'connect', lambda conn: wire.connect(conn))
     cookie = _cookie(tmp_path)
     first, second = tmp_path / 'first', tmp_path / 'second'
@@ -190,7 +209,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert binding.store.snapshot() == before
                         assert not (second / STORAGE_FOLDER).exists()
                         with pytest.raises(JobServiceError):
-                            await enqueue(old, work_id=str(int(WORK) + 1))
+                            await enqueue(old, work_id=NEXT_WORK)
                     finally:
                         admit.set()
                         release.set()
@@ -203,6 +222,18 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     assert not (second / archive.name).exists()
                     assert binding.launch_snapshot.previous_save_parents == (first,)
                     assert [row.work_id for row in (await new.refresh_library_snapshot()).works] == [WORK]
+                    prior = sha256(archive.read_bytes()).hexdigest()
+                    next_job = await enqueue(new, work_id=NEXT_WORK)
+                    next_result = await asyncio.to_thread(terminal, new.static_jobs, next_job.job_id)
+                    assert next_result.state == 'done', next_result.error_code
+                    assert (new.managed_downloads.root / next_result.result).is_file()
+                    new_archive = second / archive.name
+                    from zipfile import ZipFile
+                    with ZipFile(new_archive) as copied:
+                        assert copied.testzip() is None
+                        assert any(NEXT_WORK in name for name in copied.namelist())
+                        assert not any(WORK in name for name in copied.namelist())
+                    assert sha256(archive.read_bytes()).hexdigest() == prior
                     return
 
                 if case == 'foreign':

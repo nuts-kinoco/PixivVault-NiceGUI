@@ -25,7 +25,7 @@ from ..native_profile import (
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError,
 )
 from ..native_storage_move import (
-    MOVE_KEEP_ORIGINAL_NOTICE, StorageMoveError, copy_and_verify_storage,
+    StorageMoveError,
     format_bytes, has_existing_storage_data, inspect_storage_move,
 )
 
@@ -81,6 +81,7 @@ class NativeProfileView:
         self._pending_move_summary = None
         self._move_cancel_event = None
         self._moving = False
+        self._waiting_for_active_save = False
         self.dialog = managed_dialog().props('persistent no-shake data-testid=native-profile-dialog')
 
         @background_tasks.await_on_shutdown
@@ -234,7 +235,7 @@ class NativeProfileView:
                                     await self.clear_folder()
                             secondary_button('選択解除', clear_folder,
                                 outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
-                        if self.active_save_parent is not None:
+                        if self.move_profile_storage is not None:
                             self.move_storage_button = secondary_button(
                                 '保存済みの作品をまとめて移す…', choose_storage_move, icon='drive_file_move',
                                 outline=True, testid='native-profile-move-storage')
@@ -342,14 +343,16 @@ class NativeProfileView:
             if self.active_folder is not None:
                 active = self.active_save_parent()
                 self.active_folder.set_text(str(active) if active is not None else '未設定')
-                # Only the offline repair view saves for a future launch.
-                pending = (self.save_profile_settings is None and self.snapshot is not None
-                           and self.snapshot.save_parent != active)
-                if pending:
+                offline_pending = (self.save_profile_settings is None and self.snapshot is not None
+                                   and self.snapshot.save_parent != active)
+                if self._waiting_for_active_save:
+                    dest = str(self.draft_parent) if self.draft_parent is not None else '未設定'
+                    self.pending_folder.set_text(f'次の保存から: {dest}')
+                elif offline_pending:
                     plan = self.snapshot.save_parent
                     dest = str(plan) if plan is not None else '未設定'
                     self.pending_folder.set_text(f'原画の変更先（未反映）: {dest}')
-                self.pending_folder.set_visibility(pending)
+                self.pending_folder.set_visibility(self._waiting_for_active_save or offline_pending)
         if self.model_value is not None:
             from ..egara_inference import default_model_path
             if self.draft_model:
@@ -431,6 +434,8 @@ class NativeProfileView:
         await self._save_folder()
 
     async def choose_storage_move(self) -> None:
+        if self.move_profile_storage is None:
+            return
         value = await self._choose(self.pick_folder)
         if value is None or self.snapshot is None or not self._active:
             return
@@ -562,7 +567,8 @@ class NativeProfileView:
     async def confirm_storage_move(self) -> bool:
         summary = self._pending_move_summary
         if (summary is None or self._moving or not self._active or self.snapshot is None
-                or summary.destination_exists or summary.free_bytes < summary.required_bytes):
+                or self.move_profile_storage is None or summary.destination_exists
+                or summary.free_bytes < summary.required_bytes):
             return False
 
         epoch = self._epoch
@@ -591,43 +597,18 @@ class NativeProfileView:
                 except RuntimeError:
                     pass
 
-        try:
-            if self.move_profile_storage is not None:
-                def on_saved(saved_snapshot):
-                    self._set_snapshot(saved_snapshot)
-                    self.draft_parent = saved_snapshot.save_parent
+        def on_saved(saved_snapshot):
+            self._set_snapshot(saved_snapshot)
+            self.draft_parent = saved_snapshot.save_parent
 
-                code, message = await self.move_profile_storage(
-                    summary.dest_parent,
-                    self._expected_revision,
-                    on_saved=on_saved,
-                    on_progress=on_progress,
-                    cancel_event=cancel_event,
-                )
-            else:
-                try:
-                    await asyncio.to_thread(
-                        copy_and_verify_storage,
-                        summary.source_parent,
-                        summary.dest_parent,
-                        profile_root=self.store.root,
-                        on_progress=on_progress,
-                        cancel_event=cancel_event,
-                    )
-                except StorageMoveError as exc:
-                    code, message = 'move_failed', str(exc)
-                else:
-                    saved = self._persist({
-                        'save_parent': summary.dest_parent,
-                        'previous_save_parents': previous_save_parents_after_change(
-                            self.snapshot, summary.dest_parent, retain_source=False),
-                    })
-                    if saved is None:
-                        code = 'save_failed'
-                        message = self.status.text or '設定を保存できませんでした。元の保存先の設定のままです。'
-                    else:
-                        self.draft_parent = saved.save_parent
-                        code, message = 'applied', MOVE_KEEP_ORIGINAL_NOTICE
+        try:
+            code, message = await self.move_profile_storage(
+                summary.dest_parent,
+                self._expected_revision,
+                on_saved=on_saved,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
         finally:
             if self._active and self._epoch == epoch:
                 self._moving = False
@@ -664,11 +645,20 @@ class NativeProfileView:
             self._sync_values()
             return saved
         if self.change_save_folder is not None:
-            def on_wait():
-                if self._active:
-                    self.status.set_text('保存中の作品は元の場所に保存し、次の保存から新しい場所を使います。')
+            epoch = self._epoch
 
-            saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
+            def on_wait():
+                if self._active and self._epoch == epoch:
+                    self._waiting_for_active_save = True
+                    self.status.set_text('保存中の作品は元の場所に保存し、次の保存から新しい場所を使います。')
+                    self._sync_values()
+
+            try:
+                saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
+            finally:
+                self._waiting_for_active_save = False
+                if self._active and self._epoch == epoch:
+                    self._sync_values()
         else:
             saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
         if not saved and self._active:
