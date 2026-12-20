@@ -217,6 +217,66 @@ class NativeProfileActivation:
                     binding.managed_network_stop_scope, destination),
                     deadline=startup_lock_deadline())
 
+    async def recover_folder_queue(self, expected_revision):
+        """User-invoked recovery proof only; restored jobs start paused."""
+        from . import native_queue_handoff as queue_plan
+        from .managed_network_stop_gate import ManagedNetworkStopped
+
+        async with self._transition:
+            binding = self.binding
+            services = self.current_services()
+            status = binding.auth_status.status
+            if self._stopping or binding._closed or not status.ok or not status.user_id:
+                return False, '保存待ちを確認できません。現在の認証状態または取得停止を確認してください。'
+            try:
+                snapshot = binding.store.snapshot()
+                if snapshot.revision != expected_revision or snapshot.queued_save_handoff is None:
+                    return False, '設定が変わりました。開き直して確認してください。'
+                token = snapshot.queued_save_handoff
+                destination, rows = await asyncio.to_thread(queue_plan.recovery_plan,
+                    binding.store.root, token, snapshot.save_parent, status.user_id)
+            except (OSError, ValueError, TypeError):
+                return False, '旧先と引継ぎ原票の一致を証明できません。取得は始めず、原票を残しています。'
+            engine = getattr(services, 'batch_runs', None)
+            reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
+            with ExitStack() as lease:
+                if not lease.enter_context(reserve) or services.tray is None or services.static_jobs is None:
+                    return False, JOBS_BUSY
+                owners, active, pending = services.tray.hold_jobs_for_folder_switch(
+                    queued_owner=services.static_jobs, recovery_jobs={row['job'] for row in rows})
+                if not owners:
+                    return False, JOBS_BUSY
+                lease.callback(services.tray.release_idle_jobs, owners)
+                if active is not None or any(job.error_code != 'folder_restored_paused' for job in pending):
+                    return False, JOBS_BUSY
+
+                def restore():
+                    if self._stopping or binding.store.snapshot() != snapshot or binding.auth_status.status != status:
+                        raise NativeProfileConflict('recovery owner changed')
+                    # Existing real STOP owners remain authoritative. Never
+                    # alter them or run a network request for this proof.
+                    binding.shared_network_stop_scope.require_allowed()
+                    binding.managed_network_stop_scope.require_allowed()
+                    with queue_plan.new_queue_has_no_claims(destination, binding.managed_network_stop_scope, rows):
+                        services.restore_native_folder_queue(rows, on_restored=lambda: queue_plan.mark(
+                            binding.store.root, token, 'restored'))
+                        return binding.store.update(expected_revision=snapshot.revision, queued_save_handoff=None)
+
+                try:
+                    restored = await asyncio.to_thread(restore)
+                except ManagedNetworkStopped:
+                    return False, '取得停止中です。保存待ちと原票はそのままです。'
+                except Exception:
+                    return False, '新しい保存先に同じ仕事がないことを確認できません。取得は始めず、原票を残しています。'
+                binding.launch_snapshot = restored
+                binding._auth_profile_revision = restored.revision
+                services._native_handoff_targets = frozenset()
+                services._native_handoff_hold_all = False
+                message = '元の保存先に保存待ちを戻しました。一時停止中です。ジョブ一覧から再開できます。'
+                binding.set_profile_notice(message, tone='positive')
+                self._reload_shells(services)
+                return True, message
+
     async def save_folder(self, persist, *, destination, on_wait=None):
         """Commit the selected path while preserving a sole in-flight writer.
 
@@ -790,8 +850,8 @@ class NativeProfileActivation:
             binding.launch_snapshot = restored
             binding._auth_profile_revision = restored.revision
             if restored.queued_save_handoff is not None:
-                from .native_queue_handoff import unresolved_targets
-                previous._native_handoff_targets = unresolved_targets(
+                from .native_queue_handoff import gate_state
+                previous._native_handoff_targets, previous._native_handoff_hold_all = gate_state(
                     binding.store.root, restored.queued_save_handoff, restored.save_parent)
             if previous.closing:
                 raise RuntimeError('previous services still closing')

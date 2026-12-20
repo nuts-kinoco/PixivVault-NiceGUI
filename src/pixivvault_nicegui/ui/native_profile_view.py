@@ -64,6 +64,7 @@ class NativeProfileView:
         self.on_saved = None
         self.save_profile_settings = None
         self.change_save_folder = None
+        self.recover_folder_queue = None
         self.move_profile_storage = None
         self.consume_profile_notice = None
         self.import_cookie = None
@@ -253,6 +254,27 @@ class NativeProfileView:
                                 outline=True, testid='native-convert-zip')
                             result = ui.label('元データは残ります。同名で内容の異なる作品は保留します。').classes(
                                 'pv-field-hint').props('role=status data-testid=native-convert-zip-status')
+                    if (self.recover_folder_queue is not None and self.snapshot is not None
+                            and self.snapshot.queued_save_handoff is not None):
+                        ui.label('保存待ちの引継ぎを確認できていません。'
+                                 '新しい保存先に同じ仕事がないことを確認できた場合だけ、元の場所へ戻します。').classes('pv-field-hint')
+
+                        async def recover_queue():
+                            if not self._active or self._epoch != epoch or self.editing_busy:
+                                return
+                            self._busy = True
+                            self._sync_values()
+                            try:
+                                _ok, message = await self.recover_folder_queue(self._expected_revision)
+                            finally:
+                                if self._active and self._epoch == epoch:
+                                    self._busy = False
+                                    self._sync_values()
+                            if self._active and self._epoch == epoch:
+                                self.status.set_text(message)
+
+                        secondary_button('保存待ちを確認して元に戻す…', recover_queue, icon='restore',
+                                         outline=True, testid='native-profile-recover-queue')
                 if after_folder is not None:
                     after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(

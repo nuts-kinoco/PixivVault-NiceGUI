@@ -777,9 +777,9 @@ def register_pages(learning_sandbox: Path | None = None,
         raise
     try:
         if native_profile is not None and native_profile.launch_snapshot.queued_save_handoff is not None:
-            from .native_queue_handoff import unresolved_targets
+            from .native_queue_handoff import gate_state
             service_profile = native_profile.launch_snapshot
-            services._native_handoff_targets = unresolved_targets(
+            services._native_handoff_targets, services._native_handoff_hold_all = gate_state(
                 native_profile.store.root, service_profile.queued_save_handoff, service_profile.save_parent)
         if save_export_root is not None:
             services.configure_save_exports(save_export_root,bookmark_account_id)
@@ -846,6 +846,7 @@ def register_pages(learning_sandbox: Path | None = None,
             activation = NativeProfileActivation(app, native_profile, options)
             native_profile.save_profile_settings = activation.save
             native_profile.change_save_folder = activation.save_folder
+            native_profile.recover_folder_queue = activation.recover_folder_queue
             native_profile.move_profile_storage = activation.move_storage
             native_profile.convert_storage = activation.convert_storage
             native_profile.apply_profile_settings = activation.apply
@@ -1166,8 +1167,9 @@ def _run(config, argv, progress, owner_cleanup):
 
                 owner_cleanup.callback(close_native_owner)
                 if not unavailable and snapshot.queued_save_handoff is not None:
-                    from .native_queue_handoff import unresolved_targets
-                    if not unresolved_targets(store.root, snapshot.queued_save_handoff, snapshot.save_parent):
+                    from .native_queue_handoff import gate_state
+                    targets, blocked = gate_state(store.root, snapshot.queued_save_handoff, snapshot.save_parent)
+                    if not blocked and not targets:
                         snapshot = store.update(expected_revision=snapshot.revision, queued_save_handoff=None)
                 if (not unavailable and snapshot.previous_save_writer is not None
                         and snapshot.previous_save_writer.state == 'draining'):

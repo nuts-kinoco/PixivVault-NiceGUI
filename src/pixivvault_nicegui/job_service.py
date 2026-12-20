@@ -47,6 +47,7 @@ class JobRequestPaused(JobServiceError):
 
 FOLDER_FORWARDED = "folder_forwarded"
 FOLDER_UNCONFIRMED = "folder_handoff_unconfirmed"
+FOLDER_RESTORED = "folder_restored_paused"
 
 
 class JobStorageError(JobServiceError):
@@ -393,7 +394,9 @@ class JobService:
                     replace(job, state="stopped", revision=job.revision + 1,
                             control_revision=job.control_revision + 1,
                             paused_from=None, error_code="interrupted")
-                    if job.state in UNFINISHED else job)
+                    if job.state in UNFINISHED and not
+                       (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED)
+                    else job)
                     for key, job in jobs.items()}
                 store.write(recovered, operations)
                 self._jobs, self._operations = recovered, operations
@@ -644,6 +647,41 @@ class JobService:
                 self._condition.notify_all()
                 raise
 
+    def restore_verified_forwarded_as_paused(self, manifest):
+        """Restore exact sealed rows without claiming anything under the old root."""
+        with self._condition:
+            if not self._native_exit_freeze or self._fatal or self._closing or self._store is None:
+                raise JobServiceError('old queue is not exclusively reserved')
+            jobs = dict(self._jobs)
+            for row in manifest:
+                job_id = row['job']
+                job = jobs.get(job_id) or self._store.history.get(job_id)
+                operations = tuple(key for key, (owner, _) in self._operations.items() if owner == job_id)
+                if (job is None or job.target_id != row['target']
+                        or job.kind != 'pixiv-illust' or job.attempt != 1 or job.done or job.total
+                        or job.result is not None or job.revision <= row['revision']
+                        or operations != tuple(row['operations'])
+                        or (job.state, job.error_code) not in (('stopped', FOLDER_FORWARDED),
+                                                              ('paused', FOLDER_RESTORED))):
+                    raise JobServiceError('old forwarded queue match is unconfirmed')
+                if job.error_code == FOLDER_RESTORED:
+                    if jobs.get(job_id) != job or job.paused_from != 'queued':
+                        raise JobServiceError('old restored queue state changed')
+                    continue
+                while len(jobs) >= self._max_jobs and job_id not in jobs:
+                    terminal = next((key for key, item in jobs.items() if item.state not in UNFINISHED), None)
+                    if terminal is None:
+                        raise JobServiceError('old queue is full')
+                    del jobs[terminal]
+                jobs[job_id] = replace(job, state='paused', paused_from='queued', error_code=FOLDER_RESTORED,
+                                       revision=job.revision+1, control_revision=job.control_revision+1)
+            try:
+                self._commit(jobs)
+            except JobStorageError:
+                self._fatal = True
+                self._condition.notify_all()
+                raise
+
     def install_forwarded_jobs(self, rows, *, start=True):
         """Install accepted IDs exactly once; existing IDs never become retried jobs."""
         with self._condition:
@@ -811,7 +849,14 @@ class JobService:
             if action == "pause" and job.state in {"queued", "running"}:
                 self._replace(job, state="paused", paused_from=job.state)
             elif action == "resume" and job.state == "paused":
-                self._replace(job, state=job.paused_from or "queued", paused_from=None)
+                if job.error_code == FOLDER_RESTORED and self._dispatch_admission is not None:
+                    try:
+                        if self._dispatch_admission(job) is not True:
+                            return False  # keep the durable recovery receipt
+                    except (JobAdmissionDeferred, JobStorageError):
+                        return False
+                self._replace(job, state=job.paused_from or "queued", paused_from=None,
+                              error_code="" if job.error_code == FOLDER_RESTORED else job.error_code)
                 if (job.paused_from or 'queued') == 'queued':
                     self.start_forwarded_jobs()
             elif action == "stop" and job.state in {"queued", "running", "paused"}:
@@ -943,7 +988,9 @@ class JobService:
                                  revision=job.revision + 1, control_revision=job.control_revision + 1,
                                  paused_from=None,
                                  error_code=(job.error_code if job.state == "stopping" else "interrupted"))
-                    if job.state in UNFINISHED else job for key, job in self._jobs.items()}
+                    if job.state in UNFINISHED and not
+                       (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED)
+                    else job for key, job in self._jobs.items()}
             try:
                 self._commit(jobs)
             except JobStorageError:

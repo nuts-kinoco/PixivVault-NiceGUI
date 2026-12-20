@@ -3025,6 +3025,20 @@ class ApplicationServices:
                 records.append(selected[0])
             return rows, tuple(records)
 
+    def restore_native_folder_queue(self, manifest, *, on_restored):
+        from .native_queue_handoff import _fingerprint
+        from .managed_network_stop_storage_binding import require_native_storage_binding
+        if self.static_jobs is None or self.managed_downloads is None:
+            raise ValueError('old queue owner unavailable')
+        require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
+        with self._managed_enqueue_lock:
+            for row in manifest:
+                saved = [self._managed_requests.load(operation) for operation in row['operations']]
+                if not saved or any(_fingerprint(record) != row['request'] for record in saved):
+                    raise ValueError('old accepted operation contents changed')
+            self.static_jobs.restore_verified_forwarded_as_paused(manifest)
+            on_restored()
+
     def install_native_folder_queue(self, rows, records, *, on_installed):
         from .managed_network_stop_storage_binding import require_native_storage_binding
         queue = self.static_jobs
@@ -3064,7 +3078,8 @@ class ApplicationServices:
         # Admission must enforce the restart barrier as well as enqueue.
         # Resuming or retrying an already-published row cannot bypass an
         # unresolved folder handoff receipt after a process restart.
-        if job.target_id in getattr(self, '_native_handoff_targets', ()):
+        if (getattr(self, '_native_handoff_hold_all', False)
+                or job.target_id in getattr(self, '_native_handoff_targets', ())):
             return False
         return self._check_managed_admission_gate(job)
 
@@ -3223,7 +3238,8 @@ class ApplicationServices:
         with self._managed_enqueue_lock:
             if self.closing or self.managed_downloads is None or self.static_jobs is None:
                 raise RuntimeError("managed downloads unavailable")
-            if selection.work_id in getattr(self, '_native_handoff_targets', ()):
+            if (getattr(self, '_native_handoff_hold_all', False)
+                    or selection.work_id in getattr(self, '_native_handoff_targets', ())):
                 raise RuntimeError("保存先の切替中に引継ぎを確認できていない作品です。")
             if self.legacy_author_bridge is not None:
                 # A source DB replacement between preview and acceptance must

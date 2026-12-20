@@ -319,6 +319,7 @@ class NativeProfileBinding:
         self._background_tasks = set()
         self.save_profile_settings = None
         self.change_save_folder = None
+        self.recover_folder_queue = None
         self.pending_save_snapshot = None
         self.move_profile_storage = None
         self.import_cookie = None
@@ -523,6 +524,7 @@ class NativeProfileBinding:
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
             view.change_save_folder = self.change_save_folder
+            view.recover_folder_queue = self.recover_folder_queue
             view.move_profile_storage = self.move_profile_storage
             view.convert_storage = getattr(self, 'convert_storage', None)
             view.import_cookie = self.import_cookie

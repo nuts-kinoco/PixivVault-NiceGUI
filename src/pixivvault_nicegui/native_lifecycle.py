@@ -86,13 +86,13 @@ class NativeTrayBridge:
             for owner in owners:owner._native_exit_freeze=True
         return owners
 
-    def hold_jobs_for_folder_switch(self, *, queued_owner=None):
+    def hold_jobs_for_folder_switch(self, *, queued_owner=None, recovery_jobs=()):
         """Fence new work and return the sole running item, if one can finish safely.
 
         Queued jobs may be fenced only for one explicitly supported durable
         owner. Paused or ineligible rows remain with the original generation.
         """
-        from .job_service import STATES, UNFINISHED
+        from .job_service import FOLDER_RESTORED, STATES, UNFINISHED
 
         with self._exit_lock:
             if self.closed or self._native_closed:
@@ -113,6 +113,11 @@ class NativeTrayBridge:
                     running_here = False
                     for job in owner._jobs.values():
                         if job.state not in UNFINISHED:
+                            continue
+                        if (owner is queued_owner and job.job_id in recovery_jobs
+                                and (job.state, job.paused_from, job.error_code) ==
+                                    ('paused', 'queued', FOLDER_RESTORED)):
+                            queued.append(job)
                             continue
                         if (owner is queued_owner
                                 and (job.state, job.paused_from) in (('queued', None), ('paused', 'queued'))
