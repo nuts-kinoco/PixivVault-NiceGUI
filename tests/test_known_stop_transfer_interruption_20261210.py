@@ -36,7 +36,7 @@ def test_reader_transfers_existing_local_stop_despite_interruption(tmp_path, mon
         if detected.is_set() and interrupt is not ReadDeadlineExceeded:
             raise interrupt()
     try:
-        with explicit_gate_wait(), request_scope(checkpoint=checkpoint):
+        with request_scope(checkpoint=checkpoint), explicit_gate_wait():
             with pytest.raises(ManagedNetworkStopped) as caught:
                 deadline = time.monotonic() + (.15 if interrupt is ReadDeadlineExceeded else 5)
                 reader._get_once('artwork', 'https://www.pixiv.net/ajax/illust/1', deadline=deadline)
@@ -54,7 +54,7 @@ def test_known_stop_pre_admission_is_transferred_despite_interruption(tmp_path, 
     def checkpoint():
         raise interrupt()
     stopped = ManagedNetworkStopped(429)
-    with explicit_gate_wait(), request_scope(checkpoint=checkpoint), serial_get_wait(time.monotonic()+5, lambda: None):
+    with request_scope(checkpoint=checkpoint), explicit_gate_wait(), serial_get_wait(time.monotonic()+5, lambda: None):
         _trip_before_admission(shared.trip, stopped)
         with pytest.raises(_SerialGetNotSent):
             serial_get_checkpoint()
@@ -92,7 +92,7 @@ def test_known_stop_transfer_outlives_interruption_while_gate_contended(tmp_path
             if detected.is_set():
                 raise BookmarkRefreshInterrupted()
         try:
-            with explicit_gate_wait(), request_scope(checkpoint=checkpoint):
+            with request_scope(checkpoint=checkpoint), explicit_gate_wait():
                 reader._get_once('artwork', 'https://www.pixiv.net/ajax/illust/1', deadline=time.monotonic()+5)
         except BaseException as error:
             outcome.append(type(error))
