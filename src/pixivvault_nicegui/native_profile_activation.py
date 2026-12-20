@@ -305,9 +305,9 @@ class NativeProfileActivation:
                         sealed = True
                         await asyncio.to_thread(queue_plan.mark, self.binding.store.root, token, 'sealed')
                     except Exception:
-                        if sealed:
-                            await self._restore_uninstalled_queue(previous, handoff)
-                        return await self._rollback_pending_folder(original, snapshot, previous)
+                        source_restored = sealed and await self._restore_uninstalled_queue(previous, handoff)
+                        return await self._rollback_pending_folder(
+                            original, snapshot, previous, queued_restored=source_restored)
                 if active is None and handoff is None:
                     return await self._apply(snapshot, previous, original=original, folder_selected=True)
 
@@ -322,19 +322,39 @@ class NativeProfileActivation:
                     on_wait()
                 return 'folder_pending'
 
-    async def _rollback_pending_folder(self, original, snapshot, previous):
+    async def _rollback_pending_folder(self, original, snapshot, previous, *, queued_restored=False):
         try:
-            return await self._restore_folder(original, snapshot, previous, 'failed')
+            return await self._restore_folder(
+                original, snapshot, previous, 'failed', queued_restored=queued_restored)
         except Exception:
             return 'folder_restore_failed'
 
     async def _restore_uninstalled_queue(self, previous, handoff):
-        if handoff is not None and not previous.closed:
-            try:
-                await asyncio.to_thread(previous.static_jobs.unseal_forwarded_jobs, handoff[1])
-            except Exception:
-                return False
+        if handoff is None:
+            return True
+        if previous.closed or previous.closing:
+            return False
+        try:
+            await asyncio.to_thread(previous.static_jobs.unseal_forwarded_jobs, handoff[1])
+        except Exception:
+            return False
         return True
+
+    async def _clear_exact_queue_rollback(self, original, token, previous):
+        # Only a successful in-place unseal can remove the rollback fence.
+        binding = self.binding
+        try:
+            current = binding.store.snapshot()
+            if (current.save_parent != original.save_parent or current.queued_save_handoff != token
+                    or binding.launch_snapshot != current):
+                return
+            restored = await asyncio.to_thread(binding.store.update,
+                expected_revision=current.revision, queued_save_handoff=original.queued_save_handoff)
+        except Exception:
+            return
+        binding.launch_snapshot = restored
+        binding._auth_profile_revision = restored.revision
+        previous._native_handoff_targets = frozenset()
 
     async def _publish_folder_queue(self, original, selected, handoff):
         from . import native_queue_handoff as queue_plan
@@ -406,15 +426,16 @@ class NativeProfileActivation:
                         except NativeProfileConflict:
                             result = 'conflict'
                         except Exception:
-                            await self._restore_uninstalled_queue(previous, handoff)
-                            result = await self._rollback_pending_folder(original, snapshot, previous)
+                            source_restored = await self._restore_uninstalled_queue(previous, handoff)
+                            result = await self._rollback_pending_folder(
+                                original, snapshot, previous, queued_restored=source_restored)
                         else:
                             result = await self._apply(settled, previous, original=original, folder_selected=True)
                             if handoff is not None:
                                 if result == 'applied':
                                     await self._publish_folder_queue(original, settled, handoff)
-                                else:
-                                    await self._restore_uninstalled_queue(previous, handoff)
+                                elif await self._restore_uninstalled_queue(previous, handoff):
+                                    await self._clear_exact_queue_rollback(original, handoff[0], previous)
                         if result not in ('applied', 'unchanged') and not previous.closed:
                             message = ('別の画面で変更された設定を再読込しました。' if result == 'conflict'
                                        else FOLDER_ERRORS.get(result, JOBS_BUSY))
@@ -424,8 +445,9 @@ class NativeProfileActivation:
                     # A manual pause or an unconfirmed terminal commit must
                     # release the freeze and keep original job ownership.
                     # CAS cannot overwrite a later edit by another actor.
-                    await self._restore_uninstalled_queue(previous, handoff)
-                    rollback = await self._rollback_pending_folder(original, snapshot, previous)
+                    source_restored = await self._restore_uninstalled_queue(previous, handoff)
+                    rollback = await self._rollback_pending_folder(
+                        original, snapshot, previous, queued_restored=source_restored)
                     if not self._stopping and not binding._closed:
                         message = FOLDER_ERRORS.get(rollback, JOBS_BUSY)
                         binding.set_profile_notice(message, tone='warning')
@@ -739,8 +761,8 @@ class NativeProfileActivation:
                     return result, '別の画面で設定が変わりました。再読込してください。'
                 return 'move_failed', FOLDER_ERRORS[result]
 
-    async def _restore_folder(self, original, saved, previous, failure):
-        """Undo only our own revision. Never overwrite a concurrent edit."""
+    async def _restore_folder(self, original, saved, previous, failure, *, queued_restored=False):
+        """Undo our own selection; keep unresolved source/destination authority visible."""
         binding = self.binding
         if failure != 'conflict':
             try:
@@ -749,7 +771,9 @@ class NativeProfileActivation:
                     save_parent=original.save_parent, cookie_file=original.cookie_file,
                     previous_save_parents=original.previous_save_parents,
                     previous_save_writer=original.previous_save_writer,
-                    queued_save_handoff=original.queued_save_handoff,
+                    queued_save_handoff=(saved.queued_save_handoff if
+                                         saved.queued_save_handoff is not None and not queued_restored
+                                         else original.queued_save_handoff),
                     similarity_model_file=original.similarity_model_file,
                     similarity_provider=original.similarity_provider, similarity_auto=original.similarity_auto,
                 )
@@ -763,8 +787,12 @@ class NativeProfileActivation:
             binding.reset_profile_reader()
             await self._reopen_services(restored, previous)
         elif failure != 'conflict':
-            binding.launch_snapshot = replace(binding.launch_snapshot, revision=restored.revision)
+            binding.launch_snapshot = restored
             binding._auth_profile_revision = restored.revision
+            if restored.queued_save_handoff is not None:
+                from .native_queue_handoff import unresolved_targets
+                previous._native_handoff_targets = unresolved_targets(
+                    binding.store.root, restored.queued_save_handoff, restored.save_parent)
             if previous.closing:
                 raise RuntimeError('previous services still closing')
         return failure

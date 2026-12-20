@@ -656,15 +656,30 @@ class JobService:
                         or job.attempt != 1 or job.done or job.total or job.error_code
                         or not identifiers or any(data != fingerprint for _, data in identifiers)):
                     raise JobServiceError('invalid forwarded request')
-                if job.job_id in jobs or job.job_id in self._store.history:
-                    raise JobServiceError('destination already recorded this job')
+                prior = jobs.get(job.job_id) or self._store.history.get(job.job_id)
+                current_ids = {identifier for identifier, (owner, _) in operations.items()
+                               if owner == job.job_id}
+                incoming_ids = {identifier for identifier, _ in identifiers}
+                if prior is not None:
+                    # A paused job may legitimately return A→B→A without
+                    # ever running. Only replace A's sealed tombstone with
+                    # an exact newer generation, never another live/terminal
+                    # attempt, operation identity, or request fingerprint.
+                    if (prior.error_code != FOLDER_FORWARDED or prior.state != 'stopped'
+                            or (prior.kind, prior.target_id, prior.title, prior.attempt) !=
+                               (job.kind, job.target_id, job.title, job.attempt)
+                            or prior.revision >= job.revision or prior.control_revision >= job.control_revision
+                            or current_ids != incoming_ids
+                            or any(operations.get(key) != (job.job_id, fingerprint) for key in incoming_ids)):
+                        raise JobServiceError('destination already recorded this job')
+                    jobs.pop(job.job_id, None)
+                elif current_ids or any(identifier in operations for identifier in incoming_ids):
+                    raise JobServiceError('destination already recorded this operation')
                 if any(value.kind == job.kind and value.target_id == job.target_id
                        and value.state in UNFINISHED for value in jobs.values()):
                     raise JobServiceError('destination already owns a live job for this work')
-                if any(identifier in operations for identifier, _ in identifiers):
-                    raise JobServiceError('destination already recorded this operation')
-                new_ids = {identifier for identifier, _ in identifiers}
-                if len(new_ids) != len(identifiers) or len(operations) + len(new_ids) > MAX_OPERATION_IDS:
+                new_ids = incoming_ids - current_ids
+                if len(incoming_ids) != len(identifiers) or len(operations) + len(new_ids) > MAX_OPERATION_IDS:
                     raise JobServiceError('forwarded operation history capacity exceeded')
                 while len(jobs) >= self._max_jobs:
                     terminal = next((key for key, item in jobs.items() if item.state not in UNFINISHED), None)

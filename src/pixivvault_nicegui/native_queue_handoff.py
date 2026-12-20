@@ -124,10 +124,12 @@ def unresolved_targets(profile_root, token, destination):
         return frozenset()
     plan = _file(profile_root, token, 'plan')
     archive = _read(plan)
-    if archive.get('version') != 1 or Path(archive.get('destination', '')) != destination:
+    new_parent = Path(archive.get('destination', ''))
+    old_parent = Path(archive.get('source', ''))
+    if archive.get('version') != 1 or destination not in (new_parent, old_parent):
         raise NativeQueueHandoffError('queue handoff destination does not match')
     installed = _file(profile_root, token, 'installed')
-    if installed.exists():
+    if installed.exists() and destination == new_parent:
         data = plan.read_bytes()
         if len(data) > _LIMIT or _read(installed) != {'plan_sha256': sha256(data).hexdigest()}:
             raise NativeQueueHandoffError('queue handoff completion proof does not match')

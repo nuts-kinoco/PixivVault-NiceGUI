@@ -100,7 +100,7 @@ rows=source.folder_handoff_snapshot((queued,))
 token='a'*32
 path=journal._file(store.root,token,'plan')
 path.parent.mkdir()
-journal._write_new(path,{'version':1,'destination':str(destination),'jobs':[{'target':'1'}]})
+journal._write_new(path,{'version':1,'source':str(origin),'destination':str(destination),\n                         'jobs':[{'target':'1'}]})
 store.update(expected_revision=initial.revision,save_parent=destination,
              previous_save_parents=(origin,),queued_save_handoff=token)
 if phase in ('source-sealed','destination-installed'):
@@ -190,3 +190,65 @@ async def test_destination_account_mismatch_withholds_before_any_install(tmp_pat
     monkeypatch.setattr(activation, '_reload_shells', lambda *_:None)
     assert not await activation._publish_folder_queue(old, new, ('a'*32, (), (), '1'))
     assert len(repeated) == 1 and repeated[0][1]['tone'] == 'warning'
+
+
+
+def test_exact_paused_roundtrip_is_distinct_from_an_existing_destination_job(tmp_path):
+    claimed = Event()
+    first = JobService(lambda *_: (claimed.set(), 'ledger-only')[1], tmp_path/'A.db')
+    second = JobService(lambda *_: pytest.fail('paused destination acquired log'), tmp_path/'B.db')
+    try:
+        queued, paused = freeze_and_seed(first)
+        rows = first.folder_handoff_snapshot((paused,))
+        first.seal_forwarded_jobs((paused,))
+        second.install_forwarded_jobs(rows, start=False)
+        with second._condition:
+            second._native_exit_freeze = True
+        migrated = second.retained_job(paused.job_id)
+        assert migrated.state == 'paused'
+        back = second.folder_handoff_snapshot((migrated,))
+        second.seal_forwarded_jobs((migrated,))
+        first.install_forwarded_jobs(back, start=False)
+        with pytest.raises(JobServiceError):
+            first.install_forwarded_jobs(back, start=False)
+        assert first.retained_job(paused.job_id).state == 'paused'
+        assert first.operation_ids(paused.job_id) == ('two',)
+        assert second.retained_job(paused.job_id).error_code == FOLDER_FORWARDED
+        # The originally queued opaque row is intentionally still fenced.
+        assert first.retained_job(queued.job_id).state == 'queued' and not claimed.is_set()
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.asyncio
+async def test_reopen_failure_retains_unresolved_handoff_even_when_path_rolls_back(tmp_path, monkeypatch):
+    old, new = tmp_path/'old', tmp_path/'new'
+    old.mkdir()
+    new.mkdir()
+    store = NativeProfileStore(tmp_path/'profile')
+    try:
+        original = store.update(expected_revision=0, save_parent=old)
+        token = 'b'*32
+        plan = journal._file(store.root, token, 'plan')
+        plan.parent.mkdir()
+        journal._write_new(plan, {'version':1, 'source':str(old), 'destination':str(new),
+                                  'jobs':[{'target':'1'}]})
+        journal.mark(store.root, token, 'sealed')
+        selected = store.update(expected_revision=original.revision,save_parent=new,
+                                previous_save_parents=(old,),queued_save_handoff=token)
+        binding = SimpleNamespace(store=store, reset_profile_reader=lambda:None)
+        old_closed = SimpleNamespace(closed=True)
+        activation = NativeProfileActivation(SimpleNamespace(), binding, {})
+        observed = []
+        async def reopened(restored, owner):
+            observed.append((restored, owner))
+        monkeypatch.setattr(activation, '_reopen_services', reopened)
+        assert await activation._restore_folder(original, selected, old_closed, 'failed') == 'folder_failed'
+        restored, owner = observed[0]
+        assert owner is old_closed and restored.save_parent == old
+        assert restored.queued_save_handoff == token
+        assert store.snapshot() == restored
+        assert journal.unresolved_targets(store.root, token, old) == {'1'}
+    finally:
+        store.close()
