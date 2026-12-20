@@ -233,6 +233,7 @@ class ShaftTransport:
     def __init__(self,request,*,oauth_profiles=None,local_constants=None,shaft_user_agent='PixivVault',clock=None):
         from .vault_socket_fence import SocketFence
         self._socket_fence=SocketFence()
+        self._app_shutdown=threading.Event()
         self.request=request;self.shaft_user_agent=shaft_user_agent
         self._oauth_profiles = tuple(oauth_profiles) if oauth_profiles is not None else None
         self._local_constants = local_constants
@@ -498,7 +499,11 @@ class ShaftTransport:
                             if (send_attempted
                                     and error.code!='stale-session'):
                                 error=VaultError('pixiv-outcome-uncertain')
-                            unverified = unverified_reply or (
+                            shutdown_after_send = (owned_wire and paced_get and send_attempted
+                                                   and self._app_shutdown.is_set()
+                                                   and (status_seen is None or not status_complete
+                                                        or status_seen < 200))
+                            unverified = unverified_reply or shutdown_after_send or (
                                 status_seen is not None and (not status_complete or status_seen < 200))
                             raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                         raise
@@ -733,6 +738,10 @@ class ShaftTransport:
         with self._online_lock:
             if generation!=self._online_generation:raise VaultError('stale-session')
             self._online.append({'secret':secret,'payload':payload,'due':now,'attempt':0,'waited':0,'generation':generation})
+    def note_app_shutdown(self):
+        # Session lock/sign-out and ordinary deadlines are not app shutdown.
+        self._app_shutdown.set()
+
     def clear_pending(self):
         with self._online_lock:
             self._online_generation+=1;self._online.clear();self._pending_invalid.clear()

@@ -196,10 +196,21 @@ class _Batch:
                 owner.abort()
         return rejection
 
-    def settle_error(self, error):
+    def settle_error(self, exchange, error):
+        from .job_service import JobCancelled, JobRequestPaused
+        from .request_policy import _SerialGetNotSent
+
         cleanup = _cleanup_unverified(error)
+        # Only the actual owned request can attest that a local checkpoint
+        # stopped it before the socket send boundary. An opaque callback, a
+        # possibly-sent request or any teardown/STOP evidence stays fenced.
+        owner = exchange.owner
+        cause = error.error if isinstance(error, _SerialGetNotSent) else error
+        known_unsent = (self.admission._owned_wire and owner is not None
+                        and not owner.send_started and not owner.response_started
+                        and isinstance(cause, (JobCancelled, JobRequestPaused)))
         unknown = (getattr(error, 'stop_status_unverified', False)
-                   or not isinstance(error, (PixivReadError, TimeoutError)))
+                   or (not known_unsent and not isinstance(error, (PixivReadError, TimeoutError))))
         with self.changed:
             if cleanup or unknown:
                 self.retain = True
@@ -395,7 +406,7 @@ class ParallelCdnRequests:
                         exchange.observe(error.status_code)
                 raise
         except BaseException as error:
-            batch.settle_error(error)
+            batch.settle_error(exchange, error)
             if exchange.observed is None:
                 raise
             with batch.changed:

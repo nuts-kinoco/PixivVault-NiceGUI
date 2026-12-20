@@ -547,6 +547,9 @@ class ExternalVaultService:
         with self._shutdown_condition:
             if self._shutdown_deadline is None:
                 self._shutdown_deadline=time.monotonic()+VAULT_SHUTDOWN_TIMEOUT
+                notify_transport = getattr(getattr(self, 'transport', None), 'note_app_shutdown', None)
+                if callable(notify_transport):
+                    notify_transport()
             self._keeper_stop.set()
             return self._oauth_inflight
     def wait_for_shutdown(self):

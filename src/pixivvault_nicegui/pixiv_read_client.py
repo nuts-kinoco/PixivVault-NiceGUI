@@ -787,8 +787,12 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                         getattr(rejected, 'cleanup_failed', False)
                         or getattr(rejected, 'gate_cleanup_errors', ())):
                     rejected.single_work_denied = False
+                # A clean local teardown does not settle an HTTP request
+                # already handed to the socket. Ordinary timeouts keep their
+                # existing retry classification when the pool is not closing.
+                shutdown_after_send = self.closed and getattr(owner, 'send_started', False)
                 if (fatal_status_seen is None and not response_status_seen
-                        and status_line_unverified(owner)):
+                        and (status_line_unverified(owner) or shutdown_after_send)):
                     rejected.stop_status_unverified = True
                 raise
 
