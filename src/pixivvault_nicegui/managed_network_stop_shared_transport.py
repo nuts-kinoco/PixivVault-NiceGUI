@@ -39,8 +39,15 @@ def _dispatch_dual_stop(local_gate, shared_gate, transport,
                         request, timeout, limit, deadline, *, before_send=None):
     if request.get_method() != "GET" or request.data is not None:
         raise ValueError("managed network transport accepts GET only")
-    from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+    from .native_get_drain import owns_shared_get
+    with owns_shared_get():
+        return _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
+                                         request, timeout, limit, deadline, before_send)
 
+
+def _dispatch_owned_dual_stop(local_gate, shared_gate, transport,
+                              request, timeout, limit, deadline, before_send):
+    from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
     rejected_response = None
     try:
         with _report_stop_authority('local'), local_gate.request():

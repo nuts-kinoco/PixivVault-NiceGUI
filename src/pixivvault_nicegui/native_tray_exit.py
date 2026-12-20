@@ -12,10 +12,12 @@ import re
 from threading import Event, Lock, RLock
 
 from .external_vault import VAULT_SHUTDOWN_TIMEOUT
+from .native_get_drain import NETWORK_DRAIN_TIMEOUT
 
 _METHOD = "_pixivvault_request_tray_exit"
 _RESTORE_METHOD = "_pixivvault_request_tray_restore"
 _VAULT_CLOSE_READY = "_pixivvault_vault_close_ready"
+_NETWORK_CLOSE_READY = "_pixivvault_network_close_ready"
 
 
 def _confirm_exit(window, *, active):
@@ -73,12 +75,27 @@ def install_owned_tray_exit(token, sender=None):
         return None
     window = windows[0]
     if (getattr(window, "uid", None) != "master"
-            or any(hasattr(window, name) for name in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY))):
+            or any(hasattr(window, name) for name in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY, _NETWORK_CLOSE_READY))):
         return None
     gate = Lock()
     send_lock = RLock()
     allow_close = [False]
     vault_close_ready = Event()
+    network_result_event = Event()
+    network_result_lock = Lock()
+    network_result = [None, None]
+    next_serial = 0
+
+    def _network_ready(supplied_token, serial, ready):
+        if (not _valid_token(supplied_token) or not hmac.compare_digest(supplied_token, token)
+                or type(serial) is not int or type(ready) is not bool):
+            return None
+        with network_result_lock:
+            if network_result[0] == serial and network_result[1] is None:
+                network_result[1] = ready
+                network_result_event.set()
+        return None
+
     def _vault_ready(supplied_token):
         if _valid_token(supplied_token) and hmac.compare_digest(supplied_token, token):
             vault_close_ready.set()
@@ -86,14 +103,20 @@ def install_owned_tray_exit(token, sender=None):
     def send(result):
         if sender is not None:
             with send_lock:
-                try: sender.send(result)
-                except Exception: pass
+                try:
+                    sender.send(result)
+                    return True
+                except Exception:
+                    pass
+        return False
     from .native_webview_visibility import install_owned_visibility
     install_owned_visibility(window)
     from .native_restore_size import install_window_restore_size
     install_window_restore_size(window)
 
-    def _close_owned_for_tray(supplied_token, needs_confirmation=True, window_request=False, *, prepare_vault=False):
+    def _close_owned_for_tray(supplied_token, needs_confirmation=True, window_request=False, *,
+                             prepare_vault=False, prepare_network=False):
+        nonlocal next_serial
         # The native executor puts a response only when a method returns a
         # non-None value, or "dialog" occurs in its __name__. Keep BOTH parts
         # of this contract: this name contains no "dialog", and every path
@@ -125,11 +148,30 @@ def install_owned_tray_exit(token, sender=None):
                         if answer is not True:
                             outcome = 'cancelled' if answer is False else 'failed'
                             return None
+                    if prepare_network:
+                        next_serial += 1
+                        serial = next_serial
+                        with network_result_lock:
+                            network_result_event.clear()
+                            network_result[:] = [serial, None]
+                        old_title = window.title
+                        window.set_title('終了しています… 処理中の通信を待っています')
+                        send(('prepare_network_close', serial))
+                        network_result_event.wait(NETWORK_DRAIN_TIMEOUT + 1)
+                        with network_result_lock:
+                            ready = network_result[1]
+                            network_result[:] = [None, None]
+                        if ready is not True:
+                            window.set_title('PixivVault（通信完了後に、もう一度終了してください）')
+                            old_title = None
+                            outcome = 'network_busy'
+                            return None
                     if prepare_vault:
                         vault_close_ready.clear()
                         send('prepare_vault_close')
                         if not vault_close_ready.is_set():
-                            old_title = window.title
+                            if old_title is None:
+                                old_title = window.title
                             window.set_title('終了しています… 借用アカウントの更新結果を保存しています')
                             # Give the parent's 12-second wait time to report
                             # over the native command queue before closing.
@@ -182,38 +224,49 @@ def install_owned_tray_exit(token, sender=None):
     setattr(window, _METHOD, _close_owned_for_tray)
     setattr(window, _RESTORE_METHOD, _restore_owned_for_tray)
     setattr(window, _VAULT_CLOSE_READY, _vault_ready)
+    setattr(window, _NETWORK_CLOSE_READY, _network_ready)
     closing = getattr(window.events, 'closing', None)
     if sender is not None and closing is not None:
         def on_closing():
             if allow_close[0]:
                 return True
-            send('close_request')
+            if not send('close_request'):
+                try:
+                    window.set_title('PixivVault（終了処理に接続できませんでした）')
+                except Exception:
+                    pass
             return False
         window.events.closing += on_closing
     send('ready')
     return None
 
 
-def send_owned_tray_exit(app, token, needs_confirmation=True, *, prepare_vault=False):
-    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation, prepare_vault=prepare_vault)
+def send_owned_tray_exit(app, token, needs_confirmation=True, *, prepare_vault=False, prepare_network=False):
+    return _send_owned_tray_method(app, token, _METHOD, needs_confirmation,
+                                   prepare_vault=prepare_vault, prepare_network=prepare_network)
 
 
 def send_owned_tray_restore(app, token):
     return _send_owned_tray_method(app, token, _RESTORE_METHOD)
 
 
-def send_owned_window_exit(app, token, needs_confirmation, *, prepare_vault=False):
+def send_owned_window_exit(app, token, needs_confirmation, *, prepare_vault=False, prepare_network=False):
     return _send_owned_tray_method(app, token, _METHOD, needs_confirmation,
-                                   window_request=True, prepare_vault=prepare_vault)
+                                   window_request=True, prepare_vault=prepare_vault, prepare_network=prepare_network)
 
 
 def send_owned_vault_close_ready(app, token):
     return _send_owned_tray_method(app, token, _VAULT_CLOSE_READY)
 
 
-def _send_owned_tray_method(app, token, method, needs_confirmation=None, *, window_request=False, prepare_vault=False):
+def send_owned_network_close_ready(app, token, serial, ready):
+    return _send_owned_tray_method(app, token, _NETWORK_CLOSE_READY, network_result=(serial, ready))
+
+
+def _send_owned_tray_method(app, token, method, needs_confirmation=None, *,
+                            window_request=False, prepare_vault=False, prepare_network=False, network_result=()):
     """Queue one allowlisted method to this app's existing native owner."""
-    if not _valid_token(token) or method not in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY):
+    if not _valid_token(token) or method not in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY, _NETWORK_CLOSE_READY):
         return False
     from nicegui import core
     from nicegui.native import native
@@ -232,7 +285,11 @@ def _send_owned_tray_method(app, token, method, needs_confirmation=None, *, wind
         # WindowProxy lacks a public no-response custom-method API in 3.18.
         # Scope this pinned-version dependency to its existing queue protocol.
         args = ((token, needs_confirmation, True) if window_request else (token, needs_confirmation)) if method == _METHOD else (token,)
+        if method == _NETWORK_CLOSE_READY:
+            args += network_result
         kwargs = {'prepare_vault': True} if prepare_vault else {}
+        if prepare_network:
+            kwargs['prepare_network'] = True
         command_queue.put_nowait((method, args, kwargs))
     except Exception:
         return False

@@ -13,7 +13,7 @@ from .desktop_integration import TrayController, PystrayFactory, _tray_failure, 
 from .native_tray_exit import (
     configure_owned_tray_exit, release_owned_tray_exit, send_owned_tray_exit,
     send_owned_tray_restore, send_owned_window_exit,
-    send_owned_vault_close_ready,
+    send_owned_vault_close_ready, send_owned_network_close_ready,
 )
 
 
@@ -27,6 +27,7 @@ class NativeTrayBridge:
         self._exit_lock=RLock()
         self.exit_unconfirmed=False
         self._from_window=False
+        self._network_fence=None
         self.restore_unconfirmed=False
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
         self.controller=TrayController(preferences,show=self.restore,hide=self.hide,
@@ -217,6 +218,8 @@ class NativeTrayBridge:
                 self._idle_lease=self._try_idle_lease()
                 vault=getattr(self.services, 'external_vault', None)
                 options={'prepare_vault': True} if callable(getattr(vault, 'begin_shutdown', None)) else {}
+                if getattr(self.services, 'managed_network_stop', None) is not None:
+                    options['prepare_network'] = True
                 if self._from_window:
                     state = 'idle' if self._idle_lease else self._window_activity()
                     accepted=send_owned_window_exit(self.app,self._exit_token,state,**options) is True
@@ -242,6 +245,23 @@ class NativeTrayBridge:
                         self.failed=True;self.exit_unconfirmed=True
                         self.last_exit_result='unconfirmed'
                 return
+            if (type(result) is tuple and len(result) == 2 and result[0] == 'prepare_network_close'
+                    and type(result[1]) is int and result[1] > 0):
+                from .native_get_drain import freeze_and_drain, release
+                try:
+                    fence = freeze_and_drain()
+                except Exception:
+                    fence = None
+                with self._exit_lock:
+                    if self.closed:
+                        release(fence)
+                        return
+                    if fence is not None:
+                        self._network_fence = fence
+                    if not send_owned_network_close_ready(self.app, self._exit_token, result[1], fence is not None):
+                        release(fence)
+                        self._network_fence = None
+                continue
             if result=='prepare_vault_close':
                 with self._exit_lock:
                     if self.closed:return
@@ -253,7 +273,7 @@ class NativeTrayBridge:
                 finally:
                     send_owned_vault_close_ready(self.app,self._exit_token)
                 continue
-            if result not in ('ready','cancelled','failed','closed','close_request'):continue
+            if result not in ('ready','cancelled','failed','network_busy','closed','close_request'):continue
             with self._exit_lock:
                 if self.closed:return
                 if result=='ready':
@@ -268,9 +288,12 @@ class NativeTrayBridge:
                     finally:self._from_window=False
                     continue
                 self.last_exit_result=result
-                if result in ('cancelled','failed'):
+                if result in ('cancelled','failed','network_busy'):
+                    from .native_get_drain import release
+                    release(self._network_fence)
+                    self._network_fence = None
                     self._release_idle_lease(self._idle_lease);self._idle_lease=()
-                    self.exit_unconfirmed=result=='failed'
+                    self.exit_unconfirmed=result!='cancelled'
                     self.controller.exit_request_unconfirmed()
 
     def _on_closed(self,*_):

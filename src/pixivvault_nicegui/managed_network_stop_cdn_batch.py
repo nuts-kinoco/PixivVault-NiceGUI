@@ -256,6 +256,12 @@ class ParallelCdnRequests:
 
     @contextmanager
     def owner_context(self, batch):
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get(), self._drain_owned_context(batch):
+            yield
+
+    @contextmanager
+    def _drain_owned_context(self, batch):
         from .managed_network_stop_shared_transport import _transfer_known_stop
 
         shared, local = self.shared, self.local
@@ -353,6 +359,11 @@ class ParallelCdnRequests:
                 _attach_gate_cleanup(primary, batch.final_error)
 
     def __call__(self, request, timeout, limit, deadline):
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get():
+            return self._owned_call(request, timeout, limit, deadline)
+
+    def _owned_call(self, request, timeout, limit, deadline):
         _validate_destination(request.full_url, 'image')
         if (request.get_method() != 'GET' or request.data is not None
                 or request.has_header('Cookie') or request.has_header('Authorization')):

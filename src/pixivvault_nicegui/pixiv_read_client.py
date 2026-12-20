@@ -1137,6 +1137,19 @@ class LivePixivReadClient:
 
     def _get_once(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
+        from .native_get_drain import owns_shared_get
+        transport = self._transport if display_transport is None else display_transport
+        gates = getattr(transport, '_notice_gates', None)
+        # The returned transport can still own a deferred 403 intent. Keep
+        # the Native close lease through its settlement and STOP transfer.
+        lifetime = owns_shared_get() if gates is not None and gates[1] is not None else nullcontext()
+        with lifetime:
+            return self._get_once_impl(kind, url, deadline=deadline, capture_cookies=capture_cookies,
+                                       csrf_home=csrf_home, display_cdn=display_cdn,
+                                       display_transport=display_transport)
+
+    def _get_once_impl(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
+                       csrf_home=False, display_cdn=False, display_transport=None):
         from .job_service import JobCancelled, JobRequestPaused
         from .managed_network_stop_gate import (
             ManagedNetworkGateStorageError, ManagedNetworkStopped, _attach_gate_cleanup,

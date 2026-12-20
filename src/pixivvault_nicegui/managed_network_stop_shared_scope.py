@@ -255,6 +255,12 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
 
     @contextmanager
     def _inflight(self, *, confirming=False):
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get(), self._owned_inflight(confirming=confirming) as identity:
+            yield identity
+
+    @contextmanager
+    def _owned_inflight(self, *, confirming=False):
         identity = self._begin_inflight()
         lease = _LIVE_GET_LEASES[self.inflight_path, identity]
 
@@ -355,7 +361,8 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
             if error.status_code == 401 and not _cleanup_unverified(error):
                 self._finish_failed_get(identity, error)
 
-        with super().request(after_stop=settled_stop), self._inflight() as identity:
+        from .native_get_drain import owns_shared_get
+        with owns_shared_get(), super().request(after_stop=settled_stop), self._inflight() as identity:
             lease = _LIVE_GET_LEASES[self.inflight_path, identity]
             breaker = _SINGLE_WORK_403.get()
             try:
