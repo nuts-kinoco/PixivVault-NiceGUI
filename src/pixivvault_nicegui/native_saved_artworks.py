@@ -20,7 +20,7 @@ from .managed_downloads import (
 from .managed_generations import ManagedGenerations
 from .native_profile import (
     ROOT_NAMES, STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER,
-    _absolute, _owned_marker,
+    _absolute, _assert_chain, _owned_marker,
 )
 
 
@@ -46,25 +46,37 @@ class _RetainedArtworks:
     legacy_quarantine = None
     author_storage = None
 
-    def __init__(self, parent: Path):
+    def __init__(self, parent: Path, profile_scope):
         self.parent = _absolute(parent, kind='directory')
+        self._profile_scope = profile_scope
         base = self.parent / STORAGE_FOLDER
-        _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
         root = base / ROOT_NAMES['pixiv_download_root']
-        _safe_path(root)
         self.root = root
         self.outputs = root / 'outputs'
         self.generation_outputs = root / 'generations'
-        if json.loads(_read_bounded(root / MARKER, 4096),
-                      object_pairs_hook=_json_unique) != IDENTITY:
-            raise ManagedDownloadError('historical artwork marker rejected')
+        self.assert_owned()
         self._generations = ManagedGenerations.open_read_only(root)
         if native_io_path(base / LEDGER).is_dir():
             self.author_storage = AuthorStorage(None, self, read_only=True)
             self._generations.author_storage = self.author_storage
 
     def assert_owned(self):
-        _owned_marker(self.parent / STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY)
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
+        from .managed_network_stop_storage_binding import OWNER_MARKER, _expected, _verify
+
+        base = self.parent / STORAGE_FOLDER
+        _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
+        _assert_chain(base / OWNER_MARKER, kind='file')
+        scope = self._profile_scope
+        try:
+            present = _verify(base, _expected(scope))
+            if not present and getattr(scope, 'shared_owner', None) is not None:
+                from .managed_stop_migration_binding import verified_storage
+                present = verified_storage(scope, base)
+            if not present:
+                raise ManagedDownloadError('historical location has no profile binding')
+        except (ManagedNetworkGateStorageError, ManagedNetworkGateBusy):
+            raise ManagedDownloadError('historical location profile binding rejected') from None
         marker = self.root / MARKER
         _safe_path(marker, file=True)
         if json.loads(_read_bounded(marker, 4096), object_pairs_hook=_json_unique) != IDENTITY:
@@ -112,8 +124,9 @@ class _PinnedArtworkRoutes:
 
 
 class NativeSavedArtworks:
-    def __init__(self, active_parent=None, previous_parents=()):
+    def __init__(self, active_parent=None, previous_parents=(), *, profile_scope=None):
         self.active_parent = active_parent
+        self.profile_scope = profile_scope
         self.previous_parents = tuple(p for p in previous_parents if p != active_parent)
         self._readers = {}
         self._lock = RLock()
@@ -124,7 +137,7 @@ class NativeSavedArtworks:
         # Each refresh validates live marker ownership even when using a
         # reader's sound in-memory cache.
         if reader is None:
-            reader = self._readers[parent] = _RetainedArtworks(parent)
+            reader = self._readers[parent] = _RetainedArtworks(parent, self.profile_scope)
         reader.assert_owned()
         return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
 
@@ -164,7 +177,10 @@ class NativeSavedArtworks:
 
     def reusable(self, selection, *, update_date=None):
         """Only unchanged, byte-verified, fully visible old originals can suppress a save."""
-        work_id = selection.work_id
+        return self.reusable_artwork(selection.work_id, selection.author_id, selection.page_count,
+                                     selection.illustration_type, update_date=update_date)
+
+    def reusable_artwork(self, work_id, author_id, page_count, illustration_type, *, update_date=None):
         with self._lock:
             for parent in self.previous_parents:
                 try:
@@ -178,9 +194,9 @@ class NativeSavedArtworks:
                     if result is None:
                         continue
                     relative, receipt, digest, saved_date, _ = result
-                    if (receipt['page_count'] != selection.page_count or
-                            receipt['illustration_type'] != selection.illustration_type or
-                            receipt['author_id'] != selection.author_id or
+                    if (receipt['page_count'] != page_count or
+                            receipt['illustration_type'] != illustration_type or
+                            receipt['author_id'] != author_id or
                             (update_date is not None and update_date != saved_date)):
                         continue
                     for number in range(receipt['page_count']):

@@ -258,6 +258,15 @@ class AuthorMediaService:
         output = []
         bridge = getattr(s,'legacy_author_bridge',None)
         legacy_known = bridge.observe_author(author_id, ()).saved if new_only and bridge is not None else {}
+        retained = getattr(s, '_native_saved_artworks', None)
+
+        def retained_artwork_matches(row, date):
+            if retained is None or not retained.previous_parents or not date:
+                return False
+            return retained.reusable_artwork(
+                identifier(row['id']), author_id, row.get('page_count'), row.get('type'),
+                update_date=date) is not None
+
         def known(row):
             wid = identifier(row['id'])
             date = row.get('update_date')
@@ -271,7 +280,8 @@ class AuthorMediaService:
             current = (getattr(s.managed_downloads, 'saved_receipt_for_diff', None) or s.managed_downloads.verified_saved_receipt)(wid)
             old = legacy_known.get(wid)
             return ((current is not None and (len(current) < 6 or current[5]) and current[3] == date) or
-                    (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date))
+                    (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date) or
+                    (current is None and old is None and retained_artwork_matches(row, date)))
         if target_type in ('both','illust'):
             scope.verify_current(s)
             works = (reader.get_user_works(author_id,early_exit_checker=known) if new_only
@@ -302,8 +312,11 @@ class AuthorMediaService:
                             deleted=old.deleted if old else False,
                             files_present=True if current else old.files_present if old else None)
                     storage = getattr(s.managed_downloads, 'author_storage', None)
-                    if storage and current is None and old is None:
-                        difference = storage.existing(author_id, wid, work.get('title'), work['page_count'])
+                    if current is None and old is None:
+                        if retained_artwork_matches(work, date):
+                            difference = Difference.SKIPPED
+                        elif storage:
+                            difference = storage.existing(author_id, wid, work.get('title'), work['page_count'])
                     payload = dict(work, expected_relative_receipt=current[0] if current else None,
                                    expected_receipt_sha256=prior)
                 elif getattr(s,'ugoira',None) is not None:

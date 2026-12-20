@@ -548,7 +548,8 @@ class ApplicationServices:
         self._native_saved_artworks = None
         if profile_root is not None and (native_save_parent is not None or previous_save_parents):
             from .native_saved_artworks import NativeSavedArtworks
-            self._native_saved_artworks = NativeSavedArtworks(native_save_parent, previous_save_parents)
+            self._native_saved_artworks = NativeSavedArtworks(
+                native_save_parent, previous_save_parents, profile_scope=managed_network_stop_scope)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
         self._managed_job_records = {}

@@ -8,6 +8,11 @@ import pytest
 from pixivvault_nicegui.fs_paths import logical_path
 from pixivvault_nicegui.native_profile import (
     NativeProfileStore, previous_save_parents_after_change,
+    STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER, _create_marker,
+)
+from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
+from pixivvault_nicegui.managed_network_stop_storage_binding import (
+    bind_new_native_storage, prepare_native_storage_binding,
 )
 from pixivvault_nicegui.native_saved_artworks import NativeSavedArtworks
 from pixivvault_nicegui.services import ApplicationServices
@@ -25,6 +30,17 @@ def inventory(folder):
 
 def save(writer, wid):
     return writer.run(Job(wid), Context())
+
+
+def scope_for(profile, *destinations):
+    store = NativeProfileStore(profile)
+    store.close()
+    scope = ManagedProfileNetworkStopScope(profile)
+    for path in destinations:
+        prepare_native_storage_binding(scope, path)
+        _create_marker(path / STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY)
+        bind_new_native_storage(scope, path)
+    return scope
 
 
 def test_profile_cas_history_restart_and_return_to_first(tmp_path):
@@ -49,6 +65,7 @@ def test_retained_zip_readback_exact_roots_and_offline_launch(tmp_path):
     old, middle, current, profile = (tmp_path / name for name in ('old','middle','current','profile'))
     for path in (old, middle, current):
         path.mkdir()
+    scope = scope_for(profile, old, middle, current)
     first, second, latest = map(open_writer, (old, middle, current))
     save(first, '123')
     save(second, '124')
@@ -59,7 +76,7 @@ def test_retained_zip_readback_exact_roots_and_offline_launch(tmp_path):
     first.close()
     second.close()
     before = inventory(old), inventory(middle)
-    history = NativeSavedArtworks(current, (middle, old))
+    history = NativeSavedArtworks(current, (middle, old), profile_scope=scope)
     snapshot, gallery, _ = history.build(latest)
     try:
         assert {entry.work_id for entry in snapshot.works} == {'123','124','125','126'}
@@ -78,7 +95,7 @@ def test_retained_zip_readback_exact_roots_and_offline_launch(tmp_path):
     # Build a brand-new service without cookie/client/writer and load the same
     # current+older works through the normal library and image registry.
     services = ApplicationServices(profile_root=profile, native_save_parent=current,
-                                   previous_save_parents=(middle, old))
+                                   previous_save_parents=(middle, old), managed_network_stop_scope=scope)
     try:
         assert services.managed_downloads is None and services.live_client is None
         assert {entry.work_id for entry in services.library.works} == {'123','124','125','126'}
@@ -94,12 +111,13 @@ def test_unknown_and_corrupt_old_locations_never_become_valid_proofs(tmp_path):
     a, b, c = (tmp_path / name for name in ('a','b','c'))
     a.mkdir()
     b.mkdir()
+    scope = scope_for(tmp_path / 'profile', a, b)
     source = open_writer(a)
     save(source, '123')
     source.close()
     bad_file = a / 'tester(456).zip'
     bad_file.write_bytes(b'unreadable archive')
-    history = NativeSavedArtworks(b, (c, a))
+    history = NativeSavedArtworks(b, (c, a), profile_scope=scope)
     snapshot, gallery, _ = history.build(None)
     try:
         assert snapshot.works == ()
@@ -109,3 +127,25 @@ def test_unknown_and_corrupt_old_locations_never_become_valid_proofs(tmp_path):
         gallery.close()
     assert not c.exists()
     assert bad_file.read_bytes() == b'unreadable archive'
+
+def test_owned_but_different_profile_never_enters_viewer_or_dedupe(tmp_path):
+    own, foreign = tmp_path / 'own', tmp_path / 'foreign'
+    own.mkdir()
+    foreign.mkdir()
+    scope = scope_for(tmp_path / 'profile', own)
+    scope_for(tmp_path / 'different-profile', foreign)
+    first, unrelated = open_writer(own), open_writer(foreign)
+    save(first, '124')
+    save(unrelated, '123')
+    first.close()
+    unrelated.close()
+    before = inventory(foreign)
+    history = NativeSavedArtworks(own, (foreign,), profile_scope=scope)
+    snapshot, gallery, _ = history.build(None)
+    try:
+        assert {entry.work_id for entry in snapshot.works} == {'124'}
+        assert history.unavailable_count == 1
+        assert history.reusable(record()) is None
+    finally:
+        gallery.close()
+    assert inventory(foreign) == before
