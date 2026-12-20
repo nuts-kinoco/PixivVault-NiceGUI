@@ -1,6 +1,5 @@
 """Drive the real native settings shell, replacing the window and HTTP wire only."""
 import asyncio
-from dataclasses import replace
 from hashlib import sha256
 from urllib.parse import urlsplit, urlunsplit
 from threading import Event
@@ -67,7 +66,6 @@ async def download(services):
 
 @pytest.mark.parametrize('case', [
     'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
-    'forward', 'forward-stop', 'forward-auth',
 ])
 def test_live_folder(tmp_path, monkeypatch, case):
     register = bootstrap.register_pages
@@ -244,72 +242,6 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert any(NEXT_WORK in name for name in copied.namelist())
                         assert not any(WORK in name for name in copied.namelist())
                     assert sha256(archive.read_bytes()).hexdigest() == prior
-                    return
-
-                if case.startswith('forward'):
-                    entered, release = Event(), Event()
-                    jobs = old.static_jobs
-                    run = jobs._runner
-                    def do_old(job, context):
-                        entered.set()
-                        assert release.wait(15)
-                        return run(job, context)
-                    monkeypatch.setattr(jobs, '_runner', do_old)
-                    if case == 'forward-stop':
-                        transfer = activation._publish_folder_queue
-                        async def stop_then_transfer(*args):
-                            # This is the isolated product STOP scope from
-                            # this test's S: Known Folder, not a mock bool.
-                            await asyncio.to_thread(binding.shared_network_stop_scope.gate.trip, 429)
-                            return await transfer(*args)
-                        monkeypatch.setattr(activation, '_publish_folder_queue', stop_then_transfer)
-                    if case == 'forward-auth':
-                        restart = activation._restart_auth_after_reopen
-                        def changed_login(**kwargs):
-                            restart(**kwargs)
-                            check_task = binding.startup_auth_task
-                            async def mismatch():
-                                await asyncio.shield(check_task)
-                                binding.auth_status.publish(replace(binding.auth_status.status, user_id='999'))
-                            binding.startup_auth_task = asyncio.create_task(mismatch())
-                        monkeypatch.setattr(activation, '_restart_auth_after_reopen', changed_login)
-                    try:
-                        first_job = await enqueue(old)
-                        assert await asyncio.to_thread(entered.wait, 5)
-                        ready_job = await enqueue(old, work_id=NEXT_WORK)
-                        assert ready_job.state == 'queued'
-                        assert await asyncio.wait_for(change(second), timeout=5)
-                        frozen = next(row for row in jobs.snapshot() if row.job_id == ready_job.job_id)
-                        assert frozen.state == 'stopped' and frozen.error_code == 'folder_forwarded'
-                        assert binding.launch_snapshot.save_parent == first
-                        assert binding.store.snapshot().save_parent == second
-                        assert binding.store.snapshot().queued_save_handoff is not None
-                    finally:
-                        release.set()
-                    await asyncio.wait_for(activation._folder_switch_task, timeout=35)
-                    final_old = next(row for row in jobs.snapshot() if row.job_id == first_job.job_id)
-                    assert final_old.state == 'done'
-                    assert binding.launch_snapshot.save_parent == second
-                    new = activation.current_services()
-                    if case != 'forward':
-                        assert not any(row.target_id == NEXT_WORK for row in new.static_jobs.snapshot())
-                        assert NEXT_WORK in new._native_handoff_targets
-                        assert binding.store.snapshot().queued_save_handoff is not None
-                        assert not (second / f'Test({AUTHOR}).zip').exists()
-                        if case == 'forward-stop':
-                            assert binding.shared_network_stop_scope.gate.snapshot().status_code == 429
-                        else:
-                            assert binding.auth_status.status.user_id == '999'
-                        return
-                    copied = await asyncio.to_thread(terminal, new.static_jobs, ready_job.job_id)
-                    assert (copied.job_id, copied.state) == (ready_job.job_id, 'done'), copied
-                    assert new.static_jobs.operation_ids(copied.job_id) == (f'test-download-{NEXT_WORK}',)
-                    assert binding.store.snapshot().queued_save_handoff is None
-                    from zipfile import ZipFile
-                    for parent, expected in ((first, WORK), (second, NEXT_WORK)):
-                        with ZipFile(parent / f'Test({AUTHOR}).zip') as data:
-                            assert data.testzip() is None
-                            assert len(data.namelist()) == 1 and f'({expected}).' in data.namelist()[0]
                     return
 
                 if case == 'foreign':

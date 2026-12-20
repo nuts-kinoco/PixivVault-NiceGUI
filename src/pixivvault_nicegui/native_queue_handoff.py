@@ -94,7 +94,12 @@ def create(profile_root, origin, destination, rows, records, account):
 
 
 def verify(profile_root, token, origin, destination, rows, records, account):
-    value = _read(_file(profile_root, token, 'plan'))
+    path = _file(profile_root, token, 'plan')
+    sealed = _read(_file(profile_root, token, 'sealed'))
+    raw = path.read_bytes()
+    if len(raw) > _LIMIT or sealed != {'plan_sha256': sha256(raw).hexdigest()}:
+        raise NativeQueueHandoffError('source queue handoff was not durably sealed')
+    value = json.loads(raw)
     jobs = [{'job': job.job_id, 'target': job.target_id, 'revision': job.revision,
              'state': job.state, 'paused_from': job.paused_from,
              'operations': [operation for operation, _ in operations], 'request': _fingerprint(record)}

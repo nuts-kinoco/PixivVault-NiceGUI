@@ -359,17 +359,19 @@ class NativeProfileActivation:
             # the existing gate lock. Retry only this local admission check;
             # a persisted STOP or different authority is never retried.
             from .job_service import JobAdmissionDeferred
-            async with asyncio.timeout(5):
-                while True:
-                    try:
-                        await asyncio.to_thread(services.install_native_folder_queue, rows, records,
-                            on_installed=lambda: queue_plan.mark(binding.store.root, token, 'installed'))
-                        break
-                    except JobAdmissionDeferred:
-                        if (self._stopping or binding.store.snapshot() != selected
-                                or binding.auth_status.status.user_id != account):
-                            raise NativeProfileError('destination authentication context changed') from None
-                        await asyncio.sleep(.1)
+            deadline = asyncio.get_running_loop().time() + 5
+            while True:
+                try:
+                    await asyncio.to_thread(services.install_native_folder_queue, rows, records,
+                        on_installed=lambda: queue_plan.mark(binding.store.root, token, 'installed'))
+                    break
+                except JobAdmissionDeferred:
+                    if (self._stopping or binding.store.snapshot() != selected
+                            or binding.auth_status.status.user_id != account):
+                        raise NativeProfileError('destination authentication context changed') from None
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise
+                    await asyncio.sleep(.1)
             settled = await asyncio.to_thread(binding.store.update, expected_revision=selected.revision,
                                                queued_save_handoff=None)
         except Exception:

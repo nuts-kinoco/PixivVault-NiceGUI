@@ -615,7 +615,12 @@ class JobService:
             for job, _ in rows:
                 jobs[job.job_id] = replace(job, state='stopped', paused_from=None, error_code=FOLDER_FORWARDED,
                                            revision=job.revision + 1, control_revision=job.control_revision + 1)
-            self._commit(jobs)
+            try:
+                self._commit(jobs)
+            except JobStorageError:
+                self._fatal = True
+                self._condition.notify_all()
+                raise
 
     def unseal_forwarded_jobs(self, rows):
         """Abort before destination installation while the original lease is held."""
@@ -632,7 +637,12 @@ class JobService:
                     raise JobServiceError('source restoration proof changed')
                 jobs[source.job_id] = replace(source, revision=existing.revision+1,
                                                control_revision=existing.control_revision+1)
-            self._commit(jobs)
+            try:
+                self._commit(jobs)
+            except JobStorageError:
+                self._fatal = True
+                self._condition.notify_all()
+                raise
 
     def install_forwarded_jobs(self, rows, *, start=True):
         """Install accepted IDs exactly once; existing IDs never become retried jobs."""
@@ -665,7 +675,12 @@ class JobService:
                                            control_revision=job.control_revision + 2)
                 operations.update({identifier: (job.job_id, fingerprint) for identifier, _ in identifiers})
             if rows:
-                self._commit(jobs, operations)
+                try:
+                    self._commit(jobs, operations)
+                except JobStorageError:
+                    self._fatal = True
+                    self._condition.notify_all()
+                    raise
                 if start:
                     self.start_forwarded_jobs()
 
@@ -715,6 +730,7 @@ class JobService:
             for job_id in ids:
                 job = self._jobs.get(job_id) or (self._store.history.get(job_id) if self._store else None)
                 if (job is not None and job.state in ("done", "error", "stopped")
+                        and job.error_code not in (FOLDER_FORWARDED, FOLDER_UNCONFIRMED)
                         and not (self._active and self._active[0] == job_id)):
                     retire.add(job_id)
             if not retire:
