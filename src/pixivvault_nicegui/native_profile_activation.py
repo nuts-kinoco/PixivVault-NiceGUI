@@ -77,6 +77,23 @@ class NativeProfileActivation:
         self._transition = asyncio.Lock()
         self._stopping = False
         self._folder_switch_task = None
+        self._folder_shutdown_cleanup = ExitStack()
+
+    @contextmanager
+    def _folder_switch_lease(self, lease):
+        try:
+            yield lease
+        finally:
+            if self._stopping or self.binding._closed:
+                # A batch reservation can be released only after its owner closes.
+                # Keep it even if closing the owner times out.
+                self._folder_shutdown_cleanup.callback(lease.close)
+            else:
+                lease.close()
+
+    def _release_folder_jobs(self, tray, owners):
+        if not self._stopping and not self.binding._closed:
+            tray.release_idle_jobs(owners)
 
     def current_services(self):
         return getattr(self.app.state, _APP_KEY)
@@ -348,7 +365,7 @@ class NativeProfileActivation:
             previous = self.current_services()
             engine = getattr(previous, 'batch_runs', None)
             reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
-            with ExitStack() as reservation:
+            with self._folder_switch_lease(ExitStack()) as reservation:
                 if not reservation.enter_context(reserve):
                     return 'jobs_busy'
                 active = None
@@ -360,7 +377,7 @@ class NativeProfileActivation:
                     owners, active, queued = tray.hold_jobs_for_folder_switch(queued_owner=previous.static_jobs)
                     if not owners:
                         return 'jobs_busy'
-                    reservation.callback(tray.release_idle_jobs, owners)
+                    reservation.callback(self._release_folder_jobs, tray, owners)
                 try:
                     original = self.binding.store.snapshot()
                 except NativeProfileError:
@@ -411,6 +428,8 @@ class NativeProfileActivation:
                         _owner, job = active
                         writer_args['previous_save_writer'] = NativeSaveWriter(
                             original.save_parent, job.job_id, job.attempt)
+                if self._stopping or self.binding._closed:
+                    return 'closed'
                 snapshot = persist(**writer_args)
                 if snapshot is None:
                     return 'save_failed'
@@ -421,6 +440,8 @@ class NativeProfileActivation:
                         sealed = True
                         await asyncio.to_thread(queue_plan.mark, self.binding.store.root, token, 'sealed')
                     except Exception:
+                        if self._stopping or self.binding._closed:
+                            return 'closed'
                         source_restored = sealed and await self._restore_uninstalled_queue(previous, handoff)
                         return await self._rollback_pending_folder(
                             original, snapshot, previous, queued_restored=source_restored)
@@ -439,6 +460,8 @@ class NativeProfileActivation:
                 return 'folder_pending'
 
     async def _rollback_pending_folder(self, original, snapshot, previous, *, queued_restored=False):
+        if self._stopping or self.binding._closed:
+            return 'closed'
         try:
             return await self._restore_folder(
                 original, snapshot, previous, 'failed', queued_restored=queued_restored)
@@ -448,7 +471,7 @@ class NativeProfileActivation:
     async def _restore_uninstalled_queue(self, previous, handoff):
         if handoff is None:
             return True
-        if previous.closed or previous.closing:
+        if self._stopping or self.binding._closed or previous.closed or previous.closing:
             return False
         try:
             await asyncio.to_thread(previous.static_jobs.unseal_forwarded_jobs, handoff[1])
@@ -523,7 +546,7 @@ class NativeProfileActivation:
     async def _finish_folder_switch(self, previous, original, snapshot, tray, owners, lease, *, handoff):
         """Drain but never cancel the previously admitted item on path change."""
         binding = self.binding
-        with lease:
+        with self._folder_switch_lease(lease):
             try:
                 while not self._stopping and not binding._closed:
                     ready = tray.folder_switch_ready(owners)
@@ -532,7 +555,11 @@ class NativeProfileActivation:
                     await asyncio.sleep(.1)
                 async with self._transition:
                     binding.pending_save_snapshot = None
-                    if not self._stopping and not binding._closed and tray.folder_switch_ready(owners) is True:
+                    if self._stopping or binding._closed:
+                        # Shutdown owns the frozen old queues. Leave the durable
+                        # writer/handoff in place for the next startup to inspect.
+                        return
+                    if tray.folder_switch_ready(owners) is True:
                         # Once the original job is durably terminal, the handoff
                         # record can be cleared in the next owned CAS. A crash
                         # before this point leaves exact old job attribution.
@@ -546,8 +573,10 @@ class NativeProfileActivation:
                             result = await self._rollback_pending_folder(
                                 original, snapshot, previous, queued_restored=source_restored)
                         else:
+                            if self._stopping or binding._closed:
+                                return
                             result = await self._apply(settled, previous, original=original, folder_selected=True)
-                            if handoff is not None:
+                            if handoff is not None and not self._stopping and not binding._closed:
                                 if result == 'applied':
                                     await self._publish_folder_queue(original, settled, handoff)
                                 elif await self._restore_uninstalled_queue(previous, handoff):
@@ -1010,4 +1039,7 @@ class NativeProfileActivation:
                         await asyncio.to_thread(services.close)
                 finally:
                     if services.closed:
-                        self.binding.close()
+                        try:
+                            self._folder_shutdown_cleanup.close()
+                        finally:
+                            self.binding.close()
