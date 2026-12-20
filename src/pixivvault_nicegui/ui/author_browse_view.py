@@ -659,7 +659,13 @@ class AuthorBrowseView:
             return True
 
         try:
-            ok = await asyncio.to_thread(work)
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(lambda: self._usable(epoch)) as checkpoint:
+                def apply():
+                    checkpoint()
+                    return work()
+
+                ok = await asyncio.to_thread(apply)
         except Exception:
             if self._usable(epoch):
                 self._say_action('もっと見るに追加できませんでした。')

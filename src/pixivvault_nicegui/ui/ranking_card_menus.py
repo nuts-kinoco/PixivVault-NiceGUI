@@ -285,7 +285,13 @@ class RankingCardMenus:
             return True
 
         try:
-            ok = await asyncio.to_thread(work)
+            from ..request_policy import read_operation_owner
+            with read_operation_owner(current) as checkpoint:
+                def apply():
+                    checkpoint()
+                    return work()
+
+                ok = await asyncio.to_thread(apply)
         except HideUnavailable:
             if current():
                 self._say_action('もっと見る登録の保存先が未指定のため、追加できません。')
