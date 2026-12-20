@@ -637,7 +637,8 @@ class NativeProfileView:
     async def _save_folder(self) -> bool:
         if self.draft_parent == self.snapshot.save_parent and not self._activation_pending:
             return True
-        persist = lambda **changes: self._persist({'save_parent': self.draft_parent, **changes})
+        destination = self.draft_parent
+        persist = lambda **changes: self._persist({'save_parent': destination, **changes})
         if self.save_profile_settings is None:
             saved = persist() is not None
             self._sync_values()
@@ -650,7 +651,8 @@ class NativeProfileView:
                     self.status.set_text('今後の保存先を変更しました。保存中の作品は元の場所に保存します。')
                     self._sync_values()
 
-            saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
+            saved = await self._apply_settings(lambda: self.change_save_folder(
+                persist, destination=destination, on_wait=on_wait))
         else:
             saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
         if not saved and self._active:

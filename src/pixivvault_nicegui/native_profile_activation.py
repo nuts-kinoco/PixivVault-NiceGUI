@@ -105,7 +105,7 @@ class NativeProfileActivation:
                 with client.pixivvault_profile_page:
                     build_demo_page(track_client=False)
 
-    def _settings_for(self, snapshot, *, verify_folder_only=False):
+    def _settings_for(self, snapshot):
         from .pixiv_read_client import _read_cookies
 
         binding = self.binding
@@ -118,13 +118,11 @@ class NativeProfileActivation:
             values = binding.store.native_kwargs(snapshot)
             validate_profile_boundaries(binding.store.root, snapshot, values)
             shared._check_owner()
-            if snapshot.cookie_file is not None and not verify_folder_only:
+            if snapshot.cookie_file is not None:
                 _read_cookies(snapshot.cookie_file)
             if snapshot.save_parent is not None:
                 retry_startup_lock(lambda: prepare_native_storage_binding(scope, snapshot.save_parent),
                                    deadline=deadline)
-            if verify_folder_only:
-                return values
             provision_storage(snapshot, binding.store.root)
             if snapshot.save_parent is not None:
                 retry_startup_lock(lambda: bind_new_native_storage(scope, snapshot.save_parent),
@@ -204,7 +202,22 @@ class NativeProfileActivation:
                 await services.refresh_library_snapshot()
                 return result
 
-    async def save_folder(self, persist, *, on_wait=None):
+    def _preflight_save_folder(self, original, destination):
+        """Check/adopt the new target's valid setup intent before profile CAS."""
+        binding = self.binding
+        with binding.store.pinned_snapshot() as current:
+            if current != original:
+                raise NativeProfileConflict('別の画面で設定が変更されました。')
+            candidate = replace(current, save_parent=destination)
+            values = binding.store.native_kwargs(candidate)
+            validate_profile_boundaries(binding.store.root, candidate, values)
+            binding.shared_network_stop_scope._check_owner()
+            if destination is not None:
+                retry_startup_lock(lambda: prepare_native_storage_binding(
+                    binding.managed_network_stop_scope, destination),
+                    deadline=startup_lock_deadline())
+
+    async def save_folder(self, persist, *, destination, on_wait=None):
         """Commit the selected path while preserving a sole in-flight writer.
 
         The old generation keeps writing only its single in-flight item.
@@ -235,35 +248,38 @@ class NativeProfileActivation:
                     original = self.binding.store.snapshot()
                 except NativeProfileError:
                     return 'conflict'
+                # Base profile + target verification must precede the CAS.
+                # Killing the process between intent and CAS still leaves the
+                # original settings; an unsafe target can never persist.
+                from .managed_network_stop_gate import ManagedNetworkGateStorageError
+                try:
+                    await asyncio.to_thread(self._preflight_save_folder, original, destination)
+                except NativeProfileConflict:
+                    return 'conflict'
+                except ManagedNetworkGateStorageError:
+                    return 'folder_storage'
+                except Exception:
+                    return 'folder_failed'
+                if self._stopping or self.binding._closed:
+                    return 'closed'
                 writer_args = {}
                 if active is not None:
-                    if original.save_parent is None:
+                    ready = tray.folder_switch_ready(owners)
+                    if ready is None:
                         return 'jobs_busy'
-                    _owner, job = active
-                    writer_args['previous_save_writer'] = NativeSaveWriter(
-                        original.save_parent, job.job_id, job.attempt)
+                    if ready:
+                        active = None
+                    elif original.save_parent is None or original.save_parent == destination:
+                        return 'jobs_busy'
+                    else:
+                        _owner, job = active
+                        writer_args['previous_save_writer'] = NativeSaveWriter(
+                            original.save_parent, job.job_id, job.attempt)
                 snapshot = persist(**writer_args)
                 if snapshot is None:
                     return 'save_failed'
                 if active is None:
                     return await self._apply(snapshot, previous, original=original, folder_selected=True)
-
-                # Validate storage ownership immediately, without rotating the
-                # old generation, waiting on its requests, or opening a writer.
-                from .managed_network_stop_gate import ManagedNetworkGateStorageError
-                try:
-                    await asyncio.to_thread(self._settings_for, snapshot, verify_folder_only=True)
-                    if self._stopping or tray.folder_switch_ready(owners) is None:
-                        return await self._rollback_pending_folder(original, snapshot, previous)
-                except NativeProfileConflict:
-                    return 'conflict'
-                except ManagedNetworkGateStorageError:
-                    try:
-                        return await self._restore_folder(original, snapshot, previous, 'storage')
-                    except Exception:
-                        return 'folder_restore_failed'
-                except Exception:
-                    return await self._rollback_pending_folder(original, snapshot, previous)
 
                 # The new selection is durable, and independent of the lifetime
                 # of the previous job's input, output path and request context.
