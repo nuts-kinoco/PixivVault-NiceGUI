@@ -24,6 +24,29 @@ from .native_profile import (
 )
 
 
+def assert_native_saved_parent(parent, profile_scope):
+    """Profile-qualified old storage; verify only. Never take a writer lock."""
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
+    from .managed_network_stop_storage_binding import OWNER_MARKER, _expected, _verify
+
+    parent = _absolute(parent, kind='directory')
+    if parent is None:
+        raise ManagedDownloadError('historical location is unavailable')
+    base = parent / STORAGE_FOLDER
+    _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
+    _assert_chain(base / OWNER_MARKER, kind='file')
+    try:
+        present = _verify(base, _expected(profile_scope))
+        if not present and getattr(profile_scope, 'shared_owner', None) is not None:
+            from .managed_stop_migration_binding import verified_storage
+            present = verified_storage(profile_scope, base)
+        if not present:
+            raise ManagedDownloadError('historical location has no profile binding')
+    except (ManagedNetworkGateStorageError, ManagedNetworkGateBusy):
+        raise ManagedDownloadError('historical location profile binding rejected') from None
+    return parent
+
+
 class _RetainedArtworks:
     # Expose only the existing reader methods; never publish jobs, receipts,
     # author destinations, or generation state through a historical route.
@@ -61,22 +84,7 @@ class _RetainedArtworks:
             self._generations.author_storage = self.author_storage
 
     def assert_owned(self):
-        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
-        from .managed_network_stop_storage_binding import OWNER_MARKER, _expected, _verify
-
-        base = self.parent / STORAGE_FOLDER
-        _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
-        _assert_chain(base / OWNER_MARKER, kind='file')
-        scope = self._profile_scope
-        try:
-            present = _verify(base, _expected(scope))
-            if not present and getattr(scope, 'shared_owner', None) is not None:
-                from .managed_stop_migration_binding import verified_storage
-                present = verified_storage(scope, base)
-            if not present:
-                raise ManagedDownloadError('historical location has no profile binding')
-        except (ManagedNetworkGateStorageError, ManagedNetworkGateBusy):
-            raise ManagedDownloadError('historical location profile binding rejected') from None
+        assert_native_saved_parent(self.parent, self._profile_scope)
         marker = self.root / MARKER
         _safe_path(marker, file=True)
         if json.loads(_read_bounded(marker, 4096), object_pairs_hook=_json_unique) != IDENTITY:
@@ -132,6 +140,10 @@ class NativeSavedArtworks:
         self._lock = RLock()
         self.unavailable_count = 0
 
+    def readonly_parents(self, *, has_writer):
+        head = (self.active_parent,) if not has_writer and self.active_parent is not None else ()
+        return (*head, *self.previous_parents)
+
     def _snapshot(self, parent, *, verify_pages=True):
         reader = self._readers.get(parent)
         # Each refresh validates live marker ownership even when using a
@@ -149,7 +161,7 @@ class NativeSavedArtworks:
             sources = []
             if active_writer is not None:
                 sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
-            past = ((self.active_parent,) if active_writer is None and self.active_parent else ()) + self.previous_parents
+            past = self.readonly_parents(has_writer=active_writer is not None)
             unavailable = 0
             for parent in past:
                 try:
