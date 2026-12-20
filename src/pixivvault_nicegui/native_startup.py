@@ -672,7 +672,8 @@ class NativeProfileBinding:
             return
         uid, days = identity or (None, None)
         status = replace(status_from_result(result, uid, days), result_code=result.code,
-                         status_code=result.status_code, restart_needed=restart_needed)
+                         status_code=result.status_code, restart_needed=restart_needed,
+                         response_origin=result.response_origin)
         if notice is None and imported and status.ok and result.code != 'recovered_restart':
             notice = NOTICE_UPDATED
         self.auth_status.publish(status, notice if status.ok else None)
@@ -736,7 +737,7 @@ class NativeProfileBinding:
                 try:
                     policy.require_rate_open()
                 except HTTPStatusRejected:
-                    return NativeAuthResult('rate_limited', 429)
+                    return NativeAuthResult('rate_limited', 429, 'process')
                 gates = scope.gate, shared.gate if shared is not None else None
                 if not policy.has_gate_notices():
                     policy.report_preflight_refusal(ManagedNetworkGateBusy('busy'), gates, False)
@@ -744,7 +745,7 @@ class NativeProfileBinding:
                 try:
                     policy.require_rate_open()
                 except HTTPStatusRejected:
-                    return NativeAuthResult('rate_limited', 429)
+                    return NativeAuthResult('rate_limited', 429, 'process')
                 records = [record for record in policy.progress_snapshot() if is_pinned_notice(record)]
                 if any(record.get('gate_problem') == 'uncertain' for record in records):
                     return NativeAuthResult('uncertain')
@@ -753,7 +754,7 @@ class NativeProfileBinding:
                 stopped = next((record for record in records if record.get('stop_cause') == 'durable_gate'), None)
                 if stopped:
                     code = stopped.get('status')
-                    return NativeAuthResult('rate_limited' if code == 429 else 'stopped', code)
+                    return NativeAuthResult('rate_limited', 429, 'persisted') if code == 429 else NativeAuthResult('stopped', code)
                 return None if records else UNCHECKED
             result = await asyncio.to_thread(check)
             if (result is not None and self.auth_status.status is status and not self._closed
@@ -1234,15 +1235,15 @@ class NativeProfileBinding:
         except ManagedNetworkStopped as error:
             if getattr(error, 'process_rate_stopped', False):
                 return NativeAuthResult('process_rate_stopped', error.status_code), None
-            code = ('rate_limited' if error.status_code == 429 else 'remote_denied'
-                    ) if getattr(error, 'observed_response', False) else 'stopped'
-            return NativeAuthResult(code, error.status_code), None
+            observed = getattr(error, 'observed_response', False)
+            code = ('rate_limited' if error.status_code == 429 else 'remote_denied') if observed else 'stopped'
+            return NativeAuthResult(code, error.status_code, 'received' if observed else 'persisted'), None
         except HTTPStatusRejected as error:
             if getattr(error, 'process_rate_stopped', False):
                 return NativeAuthResult('process_rate_stopped', error.status_code), None
             return NativeAuthResult('rate_limited' if error.status_code == 429 else
                                     'remote_denied' if error.status_code in (401, 403) else
-                                    'communication_failed', error.status_code), None
+                                    'communication_failed', error.status_code, 'received'), None
         except (AuthenticationMissing, ApiRejected):
             return NativeAuthResult('identity_unverified'), None
         except Exception:

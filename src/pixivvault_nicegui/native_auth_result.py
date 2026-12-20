@@ -6,6 +6,7 @@ from dataclasses import dataclass
 class NativeAuthResult:
     code: str
     status_code: int | None = None
+    response_origin: str | None = None
 
     @property
     def ok(self):
@@ -15,6 +16,12 @@ class NativeAuthResult:
     def message(self):
         if self.code == 'stopped' and self.status_code == 401:
             return '認証エラーで取得を停止しています。有効なCookieを選び、「選択したCookieの認証を確認」を押してください。'
+        if self.code == 'rate_limited':
+            return {
+                'received': 'Pixivから429が返されました。通信を止めて待機しています。時間を置いて状態を確認してください。',
+                'persisted': '以前のアクセス制限（HTTP 429）の記録があります。取得停止の確認・回復で状態を確認してください。',
+                'process': 'この起動でのアクセス制限に達したため、通信を停止しています。今回の操作では通信していません。',
+            }.get(self.response_origin, 'アクセス制限により取得を停止しています。今回の応答は未確認です。')
         return {
             'recovered': '認証を確認し、Cookieを保存しました。取得を再開できます。',
             'recovered_restart': '認証を確認し、Cookieを保存しました。取得を再開するにはアプリを起動し直してください。',
@@ -29,7 +36,6 @@ class NativeAuthResult:
             'stopped': '既存のSTOP記録により通信を停止しています。停止理由を確認してください。Cookieの再選択では解除されません。',
             'remote_denied': 'Pixivが認証確認の通信を拒否しました。追加通信を止めています。ブラウザーで認証状態を確認してください。',
             'identity_unverified': 'Pixivの応答からログイン状態を確認できません。ブラウザーで認証・ログイン要求を確認してください。',
-            'rate_limited': 'Pixivから429が返されました。通信を止めて待機しています。時間を置いて状態を確認してください。',
             'process_rate_stopped': 'この起動でのアクセス制限に達したため、通信を停止しています。今回の操作では通信していません。',
             'communication_failed': '通信を完了できませんでした。接続状態を確認してください。認証拒否かどうかは未確認です。',
             'closed': '終了処理中のため認証確認を中止しました。',

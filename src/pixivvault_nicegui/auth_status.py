@@ -43,6 +43,7 @@ class AuthHeaderStatus:
     result_code: str | None = None
     status_code: int | None = None
     restart_needed: bool = False
+    response_origin: str | None = None
 
 
 CHECKING = AuthHeaderStatus('checking', CHECKING_TEXT, PRIMARY)
@@ -120,9 +121,11 @@ def present_active_status(status, *, runtime, active_identity=None, observed_sto
     kind, code = status.result_code, status.status_code
     if runtime == 'closing':
         return AuthHeaderStatus('closing', '終了処理中です。', YELLOW)
-    if kind == 'rate_limited':
+    origin = status.response_origin
+    if kind == 'rate_limited' and origin == 'received':
         return AuthHeaderStatus('stopped', '▲ [通信停止中] 今回の認証確認でアクセス制限（HTTP 429）が返されました。時間を置いて状態を確認してください。', YELLOW)
-    if 429 in observed_stops or (kind == 'stopped' and code == 429):
+    if (429 in observed_stops or (kind == 'stopped' and code == 429)
+            or (kind == 'rate_limited' and origin == 'persisted')):
         return AuthHeaderStatus('stopped', '▲ [通信停止中] 以前のアクセス制限（HTTP 429）の記録があります。取得停止の確認・回復で状態を確認してください。', YELLOW)
     if 403 in observed_stops or (kind == 'stopped' and code == 403):
         return AuthHeaderStatus('stopped', '▲ [通信停止中] アクセス拒否（HTTP 403）の記録があります。取得停止の確認・回復で状態を確認してください。', YELLOW)
@@ -130,7 +133,7 @@ def present_active_status(status, *, runtime, active_identity=None, observed_sto
         if kind == 'stopped' and code == 401:
             return status
         return AuthHeaderStatus('stopped', '▲ [通信停止中] 認証エラー（HTTP 401）の記録があります。取得停止の確認・回復で状態を確認してください。', YELLOW)
-    if process_rate_stopped or kind == 'process_rate_stopped':
+    if process_rate_stopped or kind == 'process_rate_stopped' or (kind == 'rate_limited' and origin == 'process'):
         return AuthHeaderStatus('stopped', '▲ [通信停止中] この起動でのアクセス制限に達しました。取得停止の確認・回復で状態を確認してください。', YELLOW)
     if status.restart_needed or kind == 'recovered_restart':
         return AuthHeaderStatus('restart', '認証の確認結果を保存しました。取得にはアプリの再起動が必要です。', YELLOW)

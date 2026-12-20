@@ -12,10 +12,10 @@ from pixivvault_nicegui.native_auth_result import NativeAuthResult
 from pixivvault_nicegui.native_startup import NativeProfileBinding
 
 
-def status(code='verified', http=None, *, principal='17', restart=False):
-    result = NativeAuthResult(code, http)
+def status(code='verified', http=None, *, principal='17', restart=False, origin=None):
+    result = NativeAuthResult(code, http, origin)
     return replace(A.status_from_result(result, principal), result_code=code,
-                   status_code=http, restart_needed=restart)
+                   status_code=http, restart_needed=restart, response_origin=origin)
 
 
 @pytest.mark.parametrize(('runtime','active','raw','snippet','positive'), [
@@ -56,7 +56,8 @@ def test_header_never_promotes_only_a_selected_file(runtime, active, raw, snippe
     ('verified',None,(),True,'この起動でのアクセス制限'),
 ])
 def test_known_stop_wins_and_provenance_is_not_invented(code, http, local, process, snippet):
-    view=A.present_active_status(status(code,http), runtime='active', active_identity='17',
+    source = 'received' if code == 'rate_limited' else None
+    view=A.present_active_status(status(code,http,origin=source), runtime='active', active_identity='17',
                                  observed_stops=local, process_rate_stopped=process)
     assert not view.ok
     assert snippet in view.text
@@ -172,3 +173,83 @@ async def test_saved_extension_selection_does_not_make_old_same_account_reader_r
     assert binding.auth_status.status.ok
     projected=binding.presented_auth_status(services,binding.auth_status.status)
     assert not projected.ok and '未反映' in projected.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('stage', 'source', 'word', 'checks'), [
+    ('local-policy-before', 'process', 'この起動でのアクセス制限', 0),
+    ('local-policy-after', 'process', 'この起動でのアクセス制限', 1),
+    ('durable-gate', 'persisted', '以前のアクセス制限', 1),
+])
+async def test_busy_reconcile_429_never_claims_a_new_response(tmp_path,monkeypatch,stage,source,word,checks):
+    from contextlib import closing
+    from test_fix_notice_round7_20261122 import linked_owners
+    from test_fix_notice_round14_20261122 import native_binding
+    import socket
+
+    local, shared, _credential = linked_owners(tmp_path)
+    calls={'recheck':0, 'wire':0}
+
+    def no_wire(*_args,**_kwargs):
+        calls['wire'] += 1
+        raise UnexpectedIo('source-path local check attempted wire')
+    monkeypatch.setattr(socket.socket,'connect',no_wire)
+    monkeypatch.setattr(socket.socket,'connect_ex',no_wire)
+    monkeypatch.setattr(socket,'getaddrinfo',no_wire)
+
+    with closing(native_binding(local,shared)) as binding:
+        policy=binding.auth_retry_policy
+        monkeypatch.setattr(binding,'_verify_auth_result',no_wire)
+        original=policy.recheck_gate_notices
+        def observe():
+            calls['recheck'] += 1
+            result=original()
+            if stage=='local-policy-after':
+                policy._latch_rate_stop(by_cleanup=False)
+            return result
+        monkeypatch.setattr(policy,'recheck_gate_notices',observe)
+        if stage=='local-policy-before':
+            policy._latch_rate_stop(by_cleanup=False)
+        if stage=='durable-gate':
+            shared.gate.trip(429)
+        binding.auth_status.publish(A.status_from_result(NativeAuthResult('busy')))
+        await binding.reconcile_busy_auth_status()
+        raw=binding.auth_status.status
+        assert raw.result_code=='rate_limited' and raw.response_origin==source
+        visible=A.present_active_status(raw,runtime='active',active_identity='17')
+        assert word in visible.text and '返されました' not in visible.text
+        assert calls == {'recheck':checks, 'wire':0}
+        if stage=='durable-gate':
+            assert shared.gate.snapshot().status_code==429
+
+
+def test_actual_response_path_uses_fresh_429_wording_only_after_mocked_send(tmp_path,monkeypatch):
+    from threading import Event
+    s=SimpleNamespace(revision=1,cookie_file=tmp_path/'unused')
+    binding=NativeProfileBinding(SimpleNamespace(snapshot=lambda:s))
+    fake_requests=[]
+
+    class ExistingProbeTransport:
+        def __init__(self,path):
+            assert path == s.cookie_file
+        def set_retry_policy(self, _policy):
+            pass
+        def require_identity(self):
+            fake_requests.append('mock GET')
+            raise pixiv_read_client.HTTPStatusRejected(429)
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pixiv_read_client,'LivePixivReadClient',ExistingProbeTransport)
+    result,identity=binding._verify_auth_result(s.cookie_file,Event())
+    assert identity is None and result.response_origin=='received' and fake_requests==['mock GET']
+    binding._publish_auth(result,False,identity=None)
+    view=A.present_active_status(binding.auth_status.status,runtime='active',active_identity='17')
+    assert '今回の認証確認' in view.text and '返されました' in view.text
+    assert fake_requests==['mock GET']
+
+
+def test_unproven_rate_label_does_not_invent_wire():
+    raw=status('rate_limited',429)
+    view=A.present_active_status(raw,runtime='active',active_identity='17')
+    assert '今回の応答は未確認' in view.text and '返されました' not in view.text
