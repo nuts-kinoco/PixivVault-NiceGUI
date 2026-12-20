@@ -843,6 +843,7 @@ class AuthorStorage:
         self._blocked_authors = set()
         self._held_watch = {}
         self.warnings = {}
+        self._post_save_zip_check = None
         self.listings = {}
         self._verified_names = {}
         self.external = {}
@@ -857,6 +858,19 @@ class AuthorStorage:
                     continue  # unrelated private files are never replayed
                 self._settle_pending(pending)
             self._reap_stages()
+
+    def enable_post_save_zip_check(self):
+        if self._post_save_zip_check is None:
+            from .post_save_zip_check import PostSaveZipCheck
+            self._post_save_zip_check = PostSaveZipCheck(self)
+
+    def begin_post_save_zip_shutdown(self):
+        if self._post_save_zip_check is not None:
+            self._post_save_zip_check.begin_shutdown()
+
+    def close_post_save_zip_check(self, timeout=5.0):
+        if self._post_save_zip_check is not None:
+            self._post_save_zip_check.close(timeout)
 
     def _pending_paths(self, pending, data):
         aid = pending.stem
@@ -892,6 +906,8 @@ class AuthorStorage:
 
     def _settle_pending(self, pending):
         aid = pending.stem
+        if self._post_save_zip_check is not None:
+            self._post_save_zip_check.invalidate(aid)
         try:
             self._recover(pending)
         except (OSError, ValueError, JobFailure, TypeError, KeyError, RuntimeError, AttributeError,
@@ -1252,7 +1268,7 @@ class AuthorStorage:
                     still_current(old)
                     self._zip_seal(pending.stem, old, stamp)
                     _json(self.ledger / (pending.stem + '.json'), index)
-                    return
+                    return stamp
                 if additions:
                     _assert_appendable_legacy_names(stream)
                 floor = max(0, base - _ZIP_PREAMBLE)
@@ -1355,6 +1371,7 @@ class AuthorStorage:
             if not pending.exists():
                 for part, ident, record_id in temp:
                     self._clear_stage(part, ident, record_id)
+        return after_stamp
 
 
     def _recover(self, pending):
@@ -1760,10 +1777,13 @@ class AuthorStorage:
             if target != old and (target.exists() or target.is_symlink()):
                 self.warnings[aid] = f'作者 {aid} のZIPの保存先に既存ファイルがあるため、変更しません。'
                 raise TargetExistsConflict()
+            post_check = self._post_save_zip_check
+            if post_check is not None:
+                post_check.invalidate(aid)
             try:
                 try:
-                    self._archive(old, target, groups, dict(index), check, pending,
-                                  prior_name=prior_name, legacy=legacy)
+                    saved_stamp = self._archive(old, target, groups, dict(index), check, pending,
+                                                prior_name=prior_name, legacy=legacy)
                 except _AuthorZipRenameFailed as error:
                     # Legacy keeps the current name if rename is unavailable.
                     # Retry only when the prior transaction established that
@@ -1772,10 +1792,13 @@ class AuthorStorage:
                     if pending.exists() or pending.is_symlink() or _identity(old) != expected_id:
                         raise error.__cause__ from None
                     self.warnings[aid] = f'作者 {aid} のZIPを改名できません。現在の名前を使います。'
-                    self._archive(old, old, groups, index, check, pending,
-                                  prior_name=prior_name, legacy=legacy)
+                    saved_stamp = self._archive(old, old, groups, index, check, pending,
+                                                prior_name=prior_name, legacy=legacy)
+                    target = old
             except (BadZipFile, EOFError, zlib.error, NotImplementedError):
                 raise JobFailure(reason_code='author_zip_invalid') from None
+            if post_check is not None:
+                post_check.submit(aid, target, saved_stamp)
 
     def _plan_archive(self, old, target, groups, index, known, pending, *, prior_name, legacy, owned=False):
         if (old and not (legacy or owned)
@@ -1875,11 +1898,13 @@ class AuthorStorage:
                 raise
             if _digest(target) != after:
                 raise BadZipFile('published archive changed')
-            self._zip_seal(pending.stem, target, self._zip_stamped(target))
+            saved_stamp = self._zip_stamped(target)
+            self._zip_seal(pending.stem, target, saved_stamp)
             _json(self.ledger / (pending.stem + '.json'), index)
             pending.unlink()
         finally:
             self._clear_stage(stage, fragment_id, record_id)
+        return saved_stamp
 
     def media(self, kind, entry):
         from .bookmark_projection import novel_snapshot, ugoira_snapshot

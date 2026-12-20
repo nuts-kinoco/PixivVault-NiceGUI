@@ -712,6 +712,7 @@ class ApplicationServices:
                         storage = AuthorStorage(self, self.managed_downloads)
                         self.managed_downloads.author_storage = storage
                         self.managed_downloads._generations.author_storage = storage
+                        storage.enable_post_save_zip_check()
                 if self._legacy_library_snapshot is not None:
                     from .legacy_quarantine import LegacyQuarantine
                     self.legacy_quarantine = LegacyQuarantine(
@@ -4218,6 +4219,9 @@ class ApplicationServices:
                 self._legacy_export_stop.set()
                 self._scheduler_cancel_event.set()
                 self._metadata_cancel_event.set()
+                author_storage = getattr(self.managed_downloads, 'author_storage', None)
+                if author_storage is not None:
+                    author_storage.begin_post_save_zip_shutdown()
                 with self._visual_lock:
                     self._detach_visual_worker()
                 runtime_error = None
@@ -4376,6 +4380,9 @@ class ApplicationServices:
         if self.managed_downloads is not None:
             if self.legacy_zip_exporter is not None:
                 self.legacy_zip_exporter.close()
+            author_storage = getattr(self.managed_downloads, 'author_storage', None)
+            if author_storage is not None:
+                author_storage.close_post_save_zip_check()
             self.managed_downloads.close()
         if self.legacy_author_bridge is not None:
             self.legacy_author_bridge.close()
