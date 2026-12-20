@@ -1,10 +1,13 @@
 """Native artwork destinations. Only the private ledger owns temporary files."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
 from hashlib import sha256, file_digest
+from io import BytesIO
+from threading import Event
 import errno
 import json
 import os
@@ -469,6 +472,140 @@ def _zip_crc_scrub(archive, check=None):
                     check()
 
 
+# Only the saved-byte qualification for a cold append uses this pipeline.
+# Read compressed bytes once, in physical member order, on the owner thread;
+# worker-local ZIP readers retain the standard ZIP structure, decode and CRC
+# checks.  This is a byte budget for staged inputs, not a process memory limit.
+_ZIP_PREFETCH_MEMBER = 16 << 20
+_ZIP_PREFETCH_BUDGET = 32 << 20
+_ZIP_PREFETCH_MIN = 64 << 20
+_ZIP_PREFETCH_WORKERS = 2
+
+
+def _zip_prefetch_entries(archive):
+    if (type(archive) is not ZipFile or archive.mode != 'r' or archive.fp is None
+            or (getattr(os, 'process_cpu_count', os.cpu_count)() or 1) < 2):
+        return ()
+    entries = archive.infolist()
+    if len(entries) < 2 or sum(entry.compress_size for entry in entries) < _ZIP_PREFETCH_MIN:
+        return ()
+    for i, entry in enumerate(entries):
+        next_header = entries[i + 1].header_offset if i + 1 < len(entries) else archive.start_dir
+        # Keep the original validator on unsupported or uncertain layouts:
+        # aliases, overlaps, re-ordered directory entries and large members.
+        if (entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or entry.flag_bits & ~0x80e
+                or not 0 <= entry.compress_size <= _ZIP_PREFETCH_MEMBER
+                or not 0 <= entry.header_offset
+                or entry.header_offset + zipfile.sizeFileHeader + entry.compress_size > next_header
+                or getattr(entry, '_end_offset', None) != next_header):
+            return ()
+    return entries
+
+
+def _zip_crc_drain(source, check=None, stopped=None):
+    while stopped is None or not stopped.is_set():
+        if not source.read(8 << 20):
+            return
+        if check is not None:
+            check()
+
+
+def _zip_crc_prepare_member(archive, entry, check):
+    source = archive.open(entry)
+    handed_off = False
+    try:
+        reader = getattr(source, '_fileobj', None)
+        # Use only the stock reader at the beginning of its compressed input.
+        # If those invariants change in CPython, finish with the current reader
+        # on the owner thread instead of attempting to decode it ourselves.
+        if (type(source) is not zipfile.ZipExtFile
+                or type(reader) is not getattr(zipfile, '_SharedFile', None)
+                or getattr(reader, '_file', None) is not archive.fp
+                or getattr(reader, '_lock', None) is not archive._lock
+                or getattr(source, '_compress_left', None) != entry.compress_size
+                or getattr(source, '_readbuffer', None) != b''):
+            _zip_crc_drain(source, check)
+            return None
+        # Recheck cancellation between bounded reads on the file-owner
+        # thread. Do not add a full-member uncancellable disk read on an HDD.
+        remaining = entry.compress_size
+        compressed = BytesIO()
+        while remaining:
+            if check is not None:
+                check()
+            data = reader.read(min(remaining, 8 << 20))
+            if not data:
+                raise EOFError('short ZIP member')
+            remaining -= len(data)
+            compressed.write(data)
+        compressed.seek(0)
+        # This releases the stock shared file reference on the owner thread.
+        # Only the independent in-memory compressed stream travels to workers;
+        # they never open/seek/read/close the transaction file handle.
+        reader.close()
+        source._fileobj = compressed
+        handed_off = True
+        return source
+    finally:
+        if not handed_off:
+            source.close()
+
+
+def _zip_crc_scrub_first(archive, check=None):
+    entries = _zip_prefetch_entries(archive)
+    if not entries:
+        return _zip_crc_scrub(archive, check)
+    queue = deque()
+    staged = 0
+    stopped = Event()
+
+    def consume(source):
+        with source:
+            _zip_crc_drain(source, stopped=stopped)
+
+    def finish_oldest():
+        nonlocal staged
+        future, _, size = queue[0]
+        # Preserve controller-only checks and original first-error ordering
+        # for completed validation; workers do no controller/write work.
+        while not future.done():
+            if check is not None:
+                check()
+            wait((future,), timeout=0.01)
+        future.result()
+        queue.popleft()
+        staged -= size
+
+    with ThreadPoolExecutor(max_workers=_ZIP_PREFETCH_WORKERS) as workers:
+        try:
+            for entry in entries:
+                if check is not None:
+                    check()
+                size = entry.compress_size
+                while (len(queue) >= _ZIP_PREFETCH_WORKERS
+                       or staged + size > _ZIP_PREFETCH_BUDGET):
+                    finish_oldest()
+                source = _zip_crc_prepare_member(archive, entry, check)
+                if source is not None:
+                    try:
+                        future = workers.submit(consume, source)
+                    except BaseException:
+                        source.close()
+                        raise
+                    queue.append((future, source, size))
+                    staged += size
+            while queue:
+                finish_oldest()
+            if check is not None:
+                check()
+        finally:
+            stopped.set()
+            for future, source, _ in queue:
+                if future.cancel():
+                    source.close()
+
+
 def _verify_recovery_prefix(stream, backup, base, end):
     # Only the exceptional recovery path may re-read old payloads. Never
     # certify bytes outside our write range if something modified them while
@@ -919,7 +1056,10 @@ class AuthorStorage:
         # One cold CRC scrub when the archive has never been witnessed or
         # has externally changed. Metadata alone cannot detect old CRC
         # damage. Do not compute an old member SHA unless its name matches.
-        _zip_crc_scrub(archive, check)
+        if check is None:
+            _zip_crc_scrub(archive)
+        else:
+            _zip_crc_scrub_first(archive, check)
         return False
 
     def _load_zip_listing(self, aid, path, stamp):
