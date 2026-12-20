@@ -76,6 +76,29 @@ class NativeProfileSourceUnavailable(NativeProfileError):
 
 
 @dataclass(frozen=True, slots=True)
+class NativeSaveWriter:
+    """Identity of the sole old writer; retained as evidence after a crash."""
+
+    parent: Path
+    job_id: str
+    attempt: int
+    state: str = 'draining'
+
+
+def _checked_save_writer(writer, previous, current):
+    if writer is None:
+        return None
+    if (type(writer) is not NativeSaveWriter or not isinstance(writer.parent, Path)
+            or writer.parent not in previous
+            or not isinstance(writer.job_id, str) or re.fullmatch(r'[0-9a-f]{32}', writer.job_id) is None
+            or type(writer.attempt) is not int or writer.attempt < 1
+            or writer.state not in ('draining', 'interrupted')
+            or (writer.state == 'draining' and writer.parent == current)):
+        raise NativeProfileError('保存先切替の記録を確認できません。')
+    return writer
+
+
+@dataclass(frozen=True, slots=True)
 class NativeProfileSnapshot:
     revision: int
     cookie_file: Path | None = None
@@ -86,6 +109,7 @@ class NativeProfileSnapshot:
     similarity_provider: str = 'auto'
     similarity_auto: bool = False
     previous_save_parents: tuple[Path, ...] = ()
+    previous_save_writer: NativeSaveWriter | None = None
 
 
 def _previous_save_parents(values, current):
@@ -444,10 +468,17 @@ class NativeProfileStore:
             previous = _previous_save_parents(tuple(path for _, path in rows), Path(parent) if parent else None)
             if len(previous) != len(rows):
                 raise NativeProfileError('Invalid previous save locations')
+        old_writer = None
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_previous_save_writer'").fetchone():
+            writers = connection.execute('SELECT parent,job_id,attempt,state FROM native_previous_save_writer WHERE id=1').fetchall()
+            if writers:
+                path, job_id, attempt, state = writers[0]
+                old_writer = _checked_save_writer(NativeSaveWriter(Path(path), job_id, attempt, state),
+                                                  previous, Path(parent) if parent else None)
         snapshot = NativeProfileSnapshot(revision, *(Path(p) if p is not None else None
                                                        for p in (cookie,parent,old_db,old_image)),
                                          Path(model) if model is not None else None,
-                                         provider, bool(automatic), previous)
+                                         provider, bool(automatic), previous, old_writer)
         _check_config(snapshot, root, live_paths=False)
         return snapshot
 
@@ -514,10 +545,20 @@ class NativeProfileStore:
                 self._connection.execute('ROLLBACK')
                 raise NativeProfileError('profileを読み込めませんでした。旧設定は保持しています。') from None
 
+    def record_interrupted_save_writer(self, snapshot: NativeProfileSnapshot) -> NativeProfileSnapshot:
+        # Caller must already hold the unique Native instance lease, so an
+        # abandoned generation cannot be mistaken for a writer still alive.
+        writer = snapshot.previous_save_writer
+        if writer is None or writer.state != 'draining':
+            return snapshot
+        return self.update(expected_revision=snapshot.revision,
+                           previous_save_writer=replace(writer, state='interrupted'))
+
     def update(self, *, cookie_file=_UNSET, save_parent=_UNSET, expected_revision: int,
                library_readonly_db=_UNSET, library_image_root=_UNSET,
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
-               similarity_auto=_UNSET, previous_save_parents=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
+               similarity_auto=_UNSET, previous_save_parents=_UNSET, previous_save_writer=_UNSET,
+               _cookie_adoptions=()) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -540,9 +581,17 @@ class NativeProfileStore:
                 candidate = replace(candidate, previous_save_parents=_previous_save_parents(
                     previous.previous_save_parents if previous_save_parents is _UNSET else previous_save_parents,
                     candidate.save_parent))
+                writer = previous.previous_save_writer if previous_save_writer is _UNSET else previous_save_writer
+                if (previous_save_writer is _UNSET and writer is not None
+                        and writer.state == 'interrupted' and writer.parent not in candidate.previous_save_parents):
+                    # Selecting the old folder again is an explicit branch, not
+                    # permission to restart the unresolved previous job.
+                    writer = None
+                candidate = replace(candidate, previous_save_writer=_checked_save_writer(
+                    writer, candidate.previous_save_parents, candidate.save_parent))
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
-                     similarity_provider, similarity_auto, previous_save_parents)))
+                     similarity_provider, similarity_auto, previous_save_parents, previous_save_writer)))
                 if candidate.library_readonly_db is not None and candidate.library_image_root is None:
                     from .library_repository import legacy_library_image_root
                     try:
@@ -575,6 +624,16 @@ class NativeProfileStore:
                     self._connection.execute('DELETE FROM native_previous_save_parents')
                     self._connection.executemany('INSERT INTO native_previous_save_parents VALUES(?,?)',
                         ((index, str(value)) for index, value in enumerate(candidate.previous_save_parents)))
+                if candidate.previous_save_writer != previous.previous_save_writer:
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_previous_save_writer
+                        (id INTEGER PRIMARY KEY CHECK(id=1), parent TEXT NOT NULL, job_id TEXT NOT NULL,
+                         attempt INTEGER NOT NULL, state TEXT NOT NULL)''')
+                    if candidate.previous_save_writer is None:
+                        self._connection.execute('DELETE FROM native_previous_save_writer WHERE id=1')
+                    else:
+                        value = candidate.previous_save_writer
+                        self._connection.execute('INSERT OR REPLACE INTO native_previous_save_writer VALUES(1,?,?,?,?)',
+                                                 (str(value.parent), value.job_id, value.attempt, value.state))
                 adoption_table = self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_cookie_adoptions'").fetchone()
                 if adoption_table and previous.cookie_file is not None and previous.cookie_file != candidate.cookie_file:

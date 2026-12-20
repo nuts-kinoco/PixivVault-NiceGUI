@@ -9,7 +9,8 @@ from .managed_network_stop_storage_binding import (
     bind_new_native_storage, prepare_native_storage_binding,
 )
 from .native_profile import (
-    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, ROOT_NAMES, _assert_chain, _existing,
+    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, NativeSaveWriter,
+    ROOT_NAMES, _assert_chain, _existing,
     default_save_parent, previous_save_parents_after_change, provision_storage,
 )
 from .native_startup import validate_profile_boundaries
@@ -234,7 +235,14 @@ class NativeProfileActivation:
                     original = self.binding.store.snapshot()
                 except NativeProfileError:
                     return 'conflict'
-                snapshot = persist()
+                writer_args = {}
+                if active is not None:
+                    if original.save_parent is None:
+                        return 'jobs_busy'
+                    _owner, job = active
+                    writer_args['previous_save_writer'] = NativeSaveWriter(
+                        original.save_parent, job.job_id, job.attempt)
+                snapshot = persist(**writer_args)
                 if snapshot is None:
                     return 'save_failed'
                 if active is None:
@@ -287,7 +295,18 @@ class NativeProfileActivation:
                 async with self._transition:
                     binding.pending_save_snapshot = None
                     if not self._stopping and not binding._closed and tray.folder_switch_ready(owners) is True:
-                        result = await self._apply(snapshot, previous, original=original, folder_selected=True)
+                        # Once the original job is durably terminal, the handoff
+                        # record can be cleared in the next owned CAS. A crash
+                        # before this point leaves exact old job attribution.
+                        try:
+                            settled = await asyncio.to_thread(binding.store.update,
+                                expected_revision=snapshot.revision, previous_save_writer=None)
+                        except NativeProfileConflict:
+                            result = 'conflict'
+                        except Exception:
+                            result = await self._rollback_pending_folder(original, snapshot, previous)
+                        else:
+                            result = await self._apply(settled, previous, original=original, folder_selected=True)
                         if result not in ('applied', 'unchanged') and not previous.closed:
                             message = ('別の画面で変更された設定を再読込しました。' if result == 'conflict'
                                        else FOLDER_ERRORS.get(result, JOBS_BUSY))
@@ -618,6 +637,7 @@ class NativeProfileActivation:
                     binding.store.update, expected_revision=saved.revision,
                     save_parent=original.save_parent, cookie_file=original.cookie_file,
                     previous_save_parents=original.previous_save_parents,
+                    previous_save_writer=original.previous_save_writer,
                     similarity_model_file=original.similarity_model_file,
                     similarity_provider=original.similarity_provider, similarity_auto=original.similarity_auto,
                 )

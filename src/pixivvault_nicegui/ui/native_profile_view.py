@@ -637,7 +637,7 @@ class NativeProfileView:
     async def _save_folder(self) -> bool:
         if self.draft_parent == self.snapshot.save_parent and not self._activation_pending:
             return True
-        persist = lambda: self._persist({'save_parent': self.draft_parent})
+        persist = lambda **changes: self._persist({'save_parent': self.draft_parent, **changes})
         if self.save_profile_settings is None:
             saved = persist() is not None
             self._sync_values()

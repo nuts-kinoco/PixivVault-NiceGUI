@@ -116,7 +116,7 @@ class NativeTrayBridge:
                         job, = unfinished
                         if job.state != 'running' or owner._active != (job.job_id, job.attempt):
                             return (), None
-                        active = owner
+                        active = owner, job
                     elif owner._active is not None:
                         return (), None
                 for owner in owners:

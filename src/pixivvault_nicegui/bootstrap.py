@@ -1133,6 +1133,7 @@ def _run(config, argv, progress, owner_cleanup):
                     any(getattr(config, key) != value for key, value in values.items())):
                 raise ValueError('起動設定が変更されました。もう一度起動してください。')
             validate_profile_boundaries(config.profile_root, snapshot, values)
+            interrupted_save = False
             if config.native and sys.platform == 'win32':
                 from .native_instance import NativeInstanceAlreadyRunning, claim_or_restore
                 try:
@@ -1159,6 +1160,13 @@ def _run(config, argv, progress, owner_cleanup):
                         raise
 
                 owner_cleanup.callback(close_native_owner)
+                if (not unavailable and snapshot.previous_save_writer is not None
+                        and snapshot.previous_save_writer.state == 'draining'):
+                    # This process now owns the only Native window. Reopen the
+                    # chosen folder, keep the old bytes and receipt read-only,
+                    # and never replay a previous owner's incomplete job.
+                    snapshot = store.record_interrupted_save_writer(snapshot)
+                    interrupted_save = True
                 progress.start(layout, app.native)
                 if redirect:
                     from .native_startup import cleanup_native_runtime
@@ -1167,6 +1175,10 @@ def _run(config, argv, progress, owner_cleanup):
                                 if config.implicit_profile and snapshot.save_parent is None else None)
             native_profile = NativeProfileBinding(store, launch_snapshot=snapshot,
                                                   default_parent=preferred_parent)
+            if interrupted_save:
+                native_profile.set_profile_notice(
+                    '前回の終了時に完了を確認できなかった保存があります。元の保存先に残し、自動では再実行しません。',
+                    tone='warning')
             _wire_cookie_store(native_profile, store)
             # All GUI auth checks, including draft Cookie validation, require
             # the same stop fence as the managed application readers.

@@ -206,6 +206,9 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert binding.launch_snapshot == before
                         assert binding.store.snapshot().save_parent == second
                         assert binding.store.snapshot().previous_save_parents == (first,)
+                        pending = binding.store.snapshot().previous_save_writer
+                        assert (pending.parent, pending.job_id, pending.attempt, pending.state) == (
+                            first, job.job_id, job.attempt, 'draining')
                         assert not (second / STORAGE_FOLDER).exists()
                         assert jobs.snapshot()[0].state == 'running' and jobs._native_exit_freeze
                         with pytest.raises(JobServiceError):
@@ -221,6 +224,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     assert new.managed_downloads.root.is_relative_to(second)
                     assert not (second / archive.name).exists()
                     assert binding.launch_snapshot.previous_save_parents == (first,)
+                    assert binding.launch_snapshot.previous_save_writer is None
                     assert [row.work_id for row in (await new.refresh_library_snapshot()).works] == [WORK]
                     prior = sha256(archive.read_bytes()).hexdigest()
                     next_job = await enqueue(new, work_id=NEXT_WORK)

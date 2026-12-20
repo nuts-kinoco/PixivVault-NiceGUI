@@ -30,7 +30,7 @@ def test_solo_running_job_is_not_cancelled_and_next_admission_remains_fenced():
     first, second = _owner(running, active=('running', 1)), _owner(_job('done', 'done'))
     tray = _bridge(first, second)
     owners, active = tray.hold_jobs_for_folder_switch()
-    assert owners == (first, second) and active is first
+    assert owners == (first, second) and active == (first, running)
     try:
         assert all(owner._native_exit_freeze for owner in owners)
         assert first._active == ('running', 1) and running.state == 'running'
@@ -77,7 +77,7 @@ def test_manual_pause_does_not_leave_resume_locked_by_pending_folder_change():
     owner = _owner(running, active=('running', 1))
     tray = _bridge(owner)
     owners, active = tray.hold_jobs_for_folder_switch()
-    assert active is owner
+    assert active == (owner, running)
     try:
         with owner._condition:
             running.state = 'paused'
