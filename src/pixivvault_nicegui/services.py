@@ -293,6 +293,7 @@ class ApplicationServices:
         self.save_exports = None
         self.extension_commands = None
         self.extension_bridge = None
+        self._extension_cookie_adoption = None
         self.extension_bridge_status = "disabled"
         self._startup_discovery_stop = Event()
         self.media_startup = _startup
@@ -1362,11 +1363,15 @@ class ApplicationServices:
                 self.jobs = MediaJobs(*owners, self.extension_commands)
             return self.extension_commands
 
-    def _extension_cookie_received(self):
-        # Bridge thread: only schedule the gated header check on the app loop.
+    def _extension_cookie_received(self, receipt=None):
+        # The bridge has already confirmed its offline write to the extension.
         profile = getattr(self, 'native_profile', None)
-        if profile is not None and not self.closing:
+        if profile is None or self.closing:
+            return
+        if receipt is None or profile.launch_snapshot.cookie_file is None:
             profile.request_cookie_check(imported=True)
+        elif self._extension_cookie_adoption is not None:
+            self._extension_cookie_adoption.submit(getattr(receipt, 'commit', None))
 
     def _extension_cookie_sync(self, rows):
         """POST /api/cookie/sync（元 server.py:631-660）。Bridge thread で呼ばれる。
@@ -1384,12 +1389,12 @@ class ApplicationServices:
         if not candidate.changed:
             store.discard(candidate)
             return SimpleNamespace(state='unchanged', saved=True)
-        store.commit(candidate)
+        committed = store.commit(candidate)
         log = getattr(self, 'queue_log', None)
         if log is not None:
             log.cookie_sync_notice(rows)
         # 保存と利用開始は別。受信通知で初回の接続または認証状態の確認を予約する。
-        return SimpleNamespace(state='pending', saved=True)
+        return SimpleNamespace(state='pending', saved=True, commit=committed)
 
     def start_extension_bridge(self):
         from .extension_bridge import ExtensionBridge
@@ -1404,12 +1409,15 @@ class ApplicationServices:
         else:
             enqueue, work_status, author_status = commands.enqueue, commands.work_status, commands.author_status
         if self.extension_bridge is None:
+            if cookie_capable:
+                from .extension_cookie_adoption import ExtensionCookieAdoption
+                self._extension_cookie_adoption = ExtensionCookieAdoption(self, self.native_profile)
             self.extension_bridge = ExtensionBridge(enqueue=enqueue,
                 work_status=work_status,author_status=author_status,
                 cookie_sync=(self._extension_cookie_sync
                              if getattr(getattr(self, 'native_profile', None), 'cookie_store_factory', None) is not None
                              else None),
-                on_cookie_received=self._extension_cookie_received)
+                on_cookie_receipt=self._extension_cookie_received)
         try:
             self.extension_bridge.start()
             self.extension_bridge_status = 'running'

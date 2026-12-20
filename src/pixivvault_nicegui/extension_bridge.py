@@ -141,7 +141,8 @@ class ExtensionBridge:
                  work_status: Callable[[str], Mapping],
                  author_status: Callable[[str], Mapping], port: int = 25010,
                  cookie_sync: Callable[[list[dict]], object] | None = None,
-                 on_cookie_received: Callable[[], None] | None = None):
+                 on_cookie_received: Callable[[], None] | None = None,
+                 on_cookie_receipt: Callable[[object], None] | None = None):
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValueError("Invalid bridge port")
         if cookie_sync is not None and not callable(cookie_sync):
@@ -154,6 +155,7 @@ class ExtensionBridge:
         # only schedule work (the bridge itself never makes a remote request);
         # its failure never changes the extension's response.
         self.on_cookie_received = on_cookie_received
+        self.on_cookie_receipt = on_cookie_receipt
         self.port = port
         self._server = None
         self._thread = None
@@ -349,12 +351,14 @@ class ExtensionBridge:
                             return
                         self._respond(200, {"status": "ok", "state": state, "saved": True,
                                             "message": "Cookie update received"})
-                        hook = owner.on_cookie_received
-                        if hook is not None:
-                            try:
-                                hook()
-                            except Exception:
-                                pass
+                        hook = owner.on_cookie_receipt
+                        try:
+                            if hook is not None:
+                                hook(receipt)
+                            elif owner.on_cookie_received is not None:
+                                owner.on_cookie_received()
+                        except Exception:
+                            pass
                         return
                     try:
                         job_id = owner.enqueue(command)
