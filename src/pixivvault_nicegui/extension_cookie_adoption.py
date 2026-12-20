@@ -224,15 +224,35 @@ class ExtensionCookieAdoption:
             if not current():
                 return False
             self._rate_open()
-            mark = getattr(self.profile, '_mark_verified_active_cookie_snapshot', None)
-            if callable(mark) and mark(expected) is False:
-                return False
-            if not current():
-                return False
-            self._rate_open()
-            self.profile._auth_profile_revision = expected.revision
-            self.profile._publish_auth(result, True, identity=proof)
-            return True
+            profile = self.profile
+            mark = getattr(profile, '_mark_verified_active_cookie_snapshot', None)
+            restore_pending = getattr(profile, '_mark_extension_cookie_saved_pending', None)
+            was_pending = getattr(profile, '_header_cookie_saved_not_applied', False)
+            launch = profile.launch_snapshot
+            published_revision = profile._auth_profile_revision
+            published = False
+            try:
+                if callable(mark) and mark(expected) is False:
+                    return False
+                if not current():
+                    return False
+                self._rate_open()
+                profile._auth_profile_revision = expected.revision
+                profile._publish_auth(result, True, identity=proof)
+                published = True
+                return True
+            finally:
+                # The presentation hook can clear pending before a late
+                # selection/rate refusal. Undo only our clear, not a newer
+                # receipt's pending bit or a genuinely superseding adoption.
+                if (not published and was_pending and callable(mark) and callable(restore_pending)
+                        and not profile._header_cookie_saved_not_applied
+                        and profile.launch_snapshot is launch
+                        and profile._cookie_expiry_coordinator is coordinator
+                        and self.services.live_client is reader
+                        and coordinator._snapshot == expected
+                        and profile._auth_profile_revision == published_revision):
+                    restore_pending()
 
     @staticmethod
     async def _settled_worker(fn, *args):

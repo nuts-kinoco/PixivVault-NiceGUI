@@ -411,3 +411,48 @@ async def test_late_state_after_install_does_not_publish_saved_proof(tmp_path, m
     await submit(services, adopter, receipt)
     assert profile.probes == 1 and profile.published == notices == []
     assert profile._auth_profile_revision == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["new-selection", "late-rate", "newer-active", "newer-pending"])
+async def test_pending_display_survives_failed_extension_publication(tmp_path, monkeypatch, event):
+    forbid_network(monkeypatch)
+    services, profile, adopter, receipt, _ = make(tmp_path, monkeypatch)
+    coordinator = profile._cookie_expiry_coordinator
+    profile._header_cookie_saved_not_applied = False
+    pending_writes = []
+
+    def pending():
+        profile._header_cookie_saved_not_applied = True
+        pending_writes.append(profile.store.selection.revision)
+
+    def apply_then_race(selected):
+        assert selected == coordinator._snapshot == profile.store.selection
+        assert profile._header_cookie_saved_not_applied
+        profile._header_cookie_saved_not_applied = False
+        if event == "late-rate":
+            services._request_retry.drain = True
+        else:
+            newer = replace(selected, revision=3, cookie_file=tmp_path / "new-opaque")
+            profile.store.selection = newer
+            if event == "newer-active":
+                coordinator._snapshot = newer
+                profile._auth_profile_revision = newer.revision
+                services.live_client.epoch += 1
+            if event == "newer-pending":
+                pending()
+        return True
+
+    profile._mark_extension_cookie_saved_pending = pending
+    profile._mark_verified_active_cookie_snapshot = apply_then_race
+    await submit(services, adopter, receipt)
+
+    assert profile.probes == 1 and profile.published == [] and coordinator.installed == [2]
+    assert profile._auth_profile_revision == (3 if event == "newer-active" else 1)
+    assert profile._header_cookie_saved_not_applied == (event != "newer-active")
+    assert pending_writes == {
+        "new-selection": [2, 3],
+        "late-rate": [2, 2],
+        "newer-active": [2],
+        "newer-pending": [2, 3],
+    }[event]
