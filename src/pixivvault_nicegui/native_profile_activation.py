@@ -607,8 +607,10 @@ class NativeProfileActivation:
                     saved = await asyncio.to_thread(
                         binding.store.update,
                         save_parent=dest,
-                        previous_save_parents=previous_save_parents_after_change(
-                            current, dest, retain_source=False),
+                        # Verified copy only covers owned managed/ledger outputs.
+                        # Keep archive-only originals readable, with the new
+                        # owner winning dedup for copies present in both.
+                        previous_save_parents=previous_save_parents_after_change(current, dest),
                         expected_revision=expected_revision,
                     )
                 except NativeProfileConflict:

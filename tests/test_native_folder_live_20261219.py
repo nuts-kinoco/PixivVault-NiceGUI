@@ -285,7 +285,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     assert binding.launch_snapshot.previous_save_parents == (first,)
                 else:
                     assert (second / f'Test({AUTHOR}).zip').is_file()
-                    assert first not in binding.launch_snapshot.previous_save_parents
+                    assert binding.launch_snapshot.previous_save_parents == (first,)
                 assert await change(first)
                 restored = await check(first)
                 assert [w.work_id for w in restored.library_snapshot().works] == [WORK]
