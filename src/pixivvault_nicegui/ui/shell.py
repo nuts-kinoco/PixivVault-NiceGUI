@@ -429,6 +429,12 @@ class DemoShell:
         self._auth_unsubscribe = holder.subscribe(self._render_auth_status)
         self._render_auth_status(holder.status)
         async def watch_auth():
+            # Render already-observed readiness without waiting on the
+            # credential check that can hold the same reconciliation lock.
+            status = holder.status
+            self._render_auth_status(status)
+            if status.stop_reason != 'busy':
+                return
             await profile.reconcile_busy_auth_status()
             self._render_auth_status(holder.status)
 
