@@ -16,9 +16,10 @@ from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
     ids=['both-dates', 'start-only', 'end-only'],
 )
 def test_personal_clear_removes_search_range(monkeypatch, testid, start, end):
-    services = ApplicationServices(1)
+    services = ApplicationServices(0)
     client = Client(ui.page('/_test_clear_personal_search_range'))
     try:
+        assert services.artworks == ()
         with client:
             view = PersonalRankingView(services)
             view.active = True
