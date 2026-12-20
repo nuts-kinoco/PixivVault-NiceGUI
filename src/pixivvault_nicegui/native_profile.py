@@ -110,6 +110,7 @@ class NativeProfileSnapshot:
     similarity_auto: bool = False
     previous_save_parents: tuple[Path, ...] = ()
     previous_save_writer: NativeSaveWriter | None = None
+    queued_save_handoff: str | None = None
 
 
 def _previous_save_parents(values, current):
@@ -475,10 +476,17 @@ class NativeProfileStore:
                 path, job_id, attempt, state = writers[0]
                 old_writer = _checked_save_writer(NativeSaveWriter(Path(path), job_id, attempt, state),
                                                   previous, Path(parent) if parent else None)
+        handoff = None
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_queued_save_handoff'").fetchone():
+            handoff_row = connection.execute('SELECT token FROM native_queued_save_handoff WHERE id=1').fetchone()
+            if handoff_row is not None:
+                handoff = handoff_row[0]
+                if type(handoff) is not str or re.fullmatch(r'[a-f0-9]{32}', handoff) is None or parent is None:
+                    raise NativeProfileError('保存待ちの引継ぎ記録が不正です。')
         snapshot = NativeProfileSnapshot(revision, *(Path(p) if p is not None else None
                                                        for p in (cookie,parent,old_db,old_image)),
                                          Path(model) if model is not None else None,
-                                         provider, bool(automatic), previous, old_writer)
+                                         provider, bool(automatic), previous, old_writer, handoff)
         _check_config(snapshot, root, live_paths=False)
         return snapshot
 
@@ -558,7 +566,7 @@ class NativeProfileStore:
                library_readonly_db=_UNSET, library_image_root=_UNSET,
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
                similarity_auto=_UNSET, previous_save_parents=_UNSET, previous_save_writer=_UNSET,
-               _cookie_adoptions=()) -> NativeProfileSnapshot:
+               queued_save_handoff=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -589,9 +597,18 @@ class NativeProfileStore:
                     writer = None
                 candidate = replace(candidate, previous_save_writer=_checked_save_writer(
                     writer, candidate.previous_save_parents, candidate.save_parent))
+                token = previous.queued_save_handoff if queued_save_handoff is _UNSET else queued_save_handoff
+                if token is not None and (type(token) is not str or re.fullmatch(r'[a-f0-9]{32}', token) is None
+                                          or candidate.save_parent is None):
+                    raise NativeProfileError('保存待ちの引継ぎ記録が不正です。')
+                if (previous.queued_save_handoff is not None and candidate.save_parent != previous.save_parent
+                        and queued_save_handoff is _UNSET):
+                    raise NativeProfileError('保存待ちの引継ぎの確認が必要です。')
+                candidate = replace(candidate, queued_save_handoff=token)
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
-                     similarity_provider, similarity_auto, previous_save_parents, previous_save_writer)))
+                     similarity_provider, similarity_auto, previous_save_parents, previous_save_writer,
+                     queued_save_handoff)))
                 if candidate.library_readonly_db is not None and candidate.library_image_root is None:
                     from .library_repository import legacy_library_image_root
                     try:
@@ -634,6 +651,14 @@ class NativeProfileStore:
                         value = candidate.previous_save_writer
                         self._connection.execute('INSERT OR REPLACE INTO native_previous_save_writer VALUES(1,?,?,?,?)',
                                                  (str(value.parent), value.job_id, value.attempt, value.state))
+                if candidate.queued_save_handoff != previous.queued_save_handoff:
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_queued_save_handoff
+                        (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL)''')
+                    if token is None:
+                        self._connection.execute('DELETE FROM native_queued_save_handoff WHERE id=1')
+                    else:
+                        self._connection.execute('INSERT OR REPLACE INTO native_queued_save_handoff VALUES(1,?)',
+                                                 (token,))
                 adoption_table = self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_cookie_adoptions'").fetchone()
                 if adoption_table and previous.cookie_file is not None and previous.cookie_file != candidate.cookie_file:

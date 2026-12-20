@@ -29,8 +29,8 @@ def test_solo_running_job_is_not_cancelled_and_next_admission_remains_fenced():
     running = _job('running', 'running')
     first, second = _owner(running, active=('running', 1)), _owner(_job('done', 'done'))
     tray = _bridge(first, second)
-    owners, active = tray.hold_jobs_for_folder_switch()
-    assert owners == (first, second) and active == (first, running)
+    owners, active, queued = tray.hold_jobs_for_folder_switch()
+    assert owners == (first, second) and active == (first, running) and queued == ()
     try:
         assert all(owner._native_exit_freeze for owner in owners)
         assert first._active == ('running', 1) and running.state == 'running'
@@ -52,7 +52,7 @@ def test_unsafe_or_multiple_old_jobs_never_lose_original_state(state):
     first = _owner(running, active=('running', 1))
     second = _owner(other, active=('other', 1) if state == 'running' else None)
     tray = _bridge(first, second)
-    assert tray.hold_jobs_for_folder_switch() == ((), None)
+    assert tray.hold_jobs_for_folder_switch() == ((), None, ())
     assert not first._native_exit_freeze and not second._native_exit_freeze
     assert running.state == 'running' and other.state == state
 
@@ -61,7 +61,7 @@ def test_storage_failure_is_never_mistaken_for_durable_job_completion():
     running = _job('running', 'running')
     owner = _owner(running, active=('running', 1))
     tray = _bridge(owner)
-    owners, _ = tray.hold_jobs_for_folder_switch()
+    owners, _, _ = tray.hold_jobs_for_folder_switch()
     try:
         with owner._condition:
             owner._active = None
@@ -76,7 +76,7 @@ def test_manual_pause_does_not_leave_resume_locked_by_pending_folder_change():
     running = _job('running', 'running')
     owner = _owner(running, active=('running', 1))
     tray = _bridge(owner)
-    owners, active = tray.hold_jobs_for_folder_switch()
+    owners, active, queued = tray.hold_jobs_for_folder_switch()
     assert active == (owner, running)
     try:
         with owner._condition:

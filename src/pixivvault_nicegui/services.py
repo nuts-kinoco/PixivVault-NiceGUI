@@ -3005,6 +3005,61 @@ class ApplicationServices:
         policy = getattr(self, '_request_retry', None)
         return policy is not None and policy._rate_stopped
 
+    def capture_native_folder_queue(self, jobs):
+        from .managed_download_requests import ManagedAuthorIntent
+        from .managed_network_stop_storage_binding import require_native_storage_binding
+        queue = self.static_jobs
+        if queue is None or self.managed_downloads is None or self.managed_network_stop is None:
+            raise ValueError('managed folder queue owner unavailable')
+        native = self.native_profile
+        require_native_storage_binding(native.managed_network_stop_scope, self.managed_downloads.root)
+        with self._managed_enqueue_lock:
+            rows = queue.folder_handoff_snapshot(jobs)
+            records = []
+            for job, operations in rows:
+                selected = [self._managed_requests.load(identifier) for identifier, _ in operations]
+                if (not selected or isinstance(selected[0], ManagedAuthorIntent)
+                        or selected[0].work_id != job.target_id or selected[0].title != job.title
+                        or any(not self._managed_requests.equivalent(selected[0], item) for item in selected)):
+                    raise ValueError('managed folder handoff has a location-bound or divergent request')
+                records.append(selected[0])
+            return rows, tuple(records)
+
+    def install_native_folder_queue(self, rows, records, *, on_installed):
+        from .managed_network_stop_storage_binding import require_native_storage_binding
+        queue = self.static_jobs
+        if queue is None or self.managed_downloads is None or self.managed_network_stop is None:
+            raise ValueError('managed folder queue owner unavailable')
+        require_native_storage_binding(self.native_profile.managed_network_stop_scope, self.managed_downloads.root)
+        with self._managed_enqueue_lock:
+            if any(not self._admit_managed_job(job) for job, _ in rows):
+                raise ValueError('managed folder handoff admission denied')
+            for (job, operations), accepted in zip(rows, records, strict=True):
+                for identifier, _ in operations:
+                    self._managed_requests.store(identifier, accepted)
+            with queue._condition:
+                if queue._native_exit_freeze:
+                    raise ValueError('destination queue is already reserved')
+                queue._native_exit_freeze = True
+                installed = False
+                try:
+                    queue.install_forwarded_jobs(rows, start=False)
+                    installed = True
+                    for (job, _), accepted in zip(rows, records, strict=True):
+                        self._managed_job_records[job.job_id] = accepted
+                    # No worker, including one doing unrelated work, may claim
+                    # a destination row before the durable handoff receipt.
+                    on_installed()
+                    self._native_handoff_targets = frozenset()
+                except BaseException:
+                    if installed:
+                        queue.withhold_unconfirmed_forwarded_jobs(rows)
+                    raise
+                finally:
+                    queue._native_exit_freeze = False
+                    queue._condition.notify_all()
+                queue.start_forwarded_jobs()
+
     def _admit_managed_job(self, job):
         if self.media_startup is not None and not self.media_startup.ready:
             return False
@@ -3160,6 +3215,8 @@ class ApplicationServices:
         with self._managed_enqueue_lock:
             if self.closing or self.managed_downloads is None or self.static_jobs is None:
                 raise RuntimeError("managed downloads unavailable")
+            if selection.work_id in getattr(self, '_native_handoff_targets', ()):
+                raise RuntimeError("保存先の切替中に引継ぎを確認できていない作品です。")
             if self.legacy_author_bridge is not None:
                 # A source DB replacement between preview and acceptance must
                 # never authorize a job under a stale tombstone/ZIP verdict.

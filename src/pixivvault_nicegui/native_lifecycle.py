@@ -86,42 +86,48 @@ class NativeTrayBridge:
             for owner in owners:owner._native_exit_freeze=True
         return owners
 
-    def hold_jobs_for_folder_switch(self):
+    def hold_jobs_for_folder_switch(self, *, queued_owner=None):
         """Fence new work and return the sole running item, if one can finish safely.
 
-        Queued or paused jobs already belong to this generation's durable job DB;
-        a profile switch must never stop or silently discard them.
+        Queued jobs may be fenced only for one explicitly supported durable
+        owner. Paused or ineligible rows remain with the original generation.
         """
         from .job_service import STATES, UNFINISHED
 
         with self._exit_lock:
             if self.closed or self._native_closed:
-                return (), None
+                return (), None, ()
             owners = self._job_owners()
             if not owners:
-                return (), None
+                return (), None, ()
             with ExitStack() as stack:
                 for owner in owners:
                     stack.enter_context(owner._condition)
                 active = None
+                queued = []
                 for owner in owners:
                     if owner._closing or owner._closed or owner._fatal or owner._native_exit_freeze:
-                        return (), None
+                        return (), None, ()
                     if any(job.state not in STATES for job in owner._jobs.values()):
-                        return (), None
-                    unfinished = tuple(job for job in owner._jobs.values() if job.state in UNFINISHED)
-                    if unfinished:
-                        if active is not None or len(unfinished) != 1:
-                            return (), None
-                        job, = unfinished
-                        if job.state != 'running' or owner._active != (job.job_id, job.attempt):
-                            return (), None
+                        return (), None, ()
+                    running_here = False
+                    for job in owner._jobs.values():
+                        if job.state not in UNFINISHED:
+                            continue
+                        if (owner is queued_owner
+                                and (job.state, job.paused_from) in (('queued', None), ('paused', 'queued'))
+                                and job.attempt == 1 and not any((job.done, job.total, job.error_code, job.result))):
+                            queued.append(job)
+                            continue
+                        if active is not None or job.state != 'running' or owner._active != (job.job_id, job.attempt):
+                            return (), None, ()
                         active = owner, job
-                    elif owner._active is not None:
-                        return (), None
+                        running_here = True
+                    if owner._active is not None and not running_here:
+                        return (), None, ()
                 for owner in owners:
                     owner._native_exit_freeze = True
-            return owners, active
+            return owners, active, tuple(queued)
 
     @staticmethod
     def folder_switch_ready(owners):

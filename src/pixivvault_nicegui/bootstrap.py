@@ -776,6 +776,11 @@ def register_pages(learning_sandbox: Path | None = None,
             live_client.close()
         raise
     try:
+        if native_profile is not None and native_profile.launch_snapshot.queued_save_handoff is not None:
+            from .native_queue_handoff import unresolved_targets
+            service_profile = native_profile.launch_snapshot
+            services._native_handoff_targets = unresolved_targets(
+                native_profile.store.root, service_profile.queued_save_handoff, service_profile.save_parent)
         if save_export_root is not None:
             services.configure_save_exports(save_export_root,bookmark_account_id)
             add_startup(services.save_exports.start)
@@ -1160,6 +1165,10 @@ def _run(config, argv, progress, owner_cleanup):
                         raise
 
                 owner_cleanup.callback(close_native_owner)
+                if not unavailable and snapshot.queued_save_handoff is not None:
+                    from .native_queue_handoff import unresolved_targets
+                    if not unresolved_targets(store.root, snapshot.queued_save_handoff, snapshot.save_parent):
+                        snapshot = store.update(expected_revision=snapshot.revision, queued_save_handoff=None)
                 if (not unavailable and snapshot.previous_save_writer is not None
                         and snapshot.previous_save_writer.state == 'draining'):
                     # This process now owns the only Native window. Reopen the
@@ -1175,7 +1184,10 @@ def _run(config, argv, progress, owner_cleanup):
                                 if config.implicit_profile and snapshot.save_parent is None else None)
             native_profile = NativeProfileBinding(store, launch_snapshot=snapshot,
                                                   default_parent=preferred_parent)
-            if interrupted_save:
+            if snapshot.queued_save_handoff is not None:
+                native_profile.set_profile_notice(
+                    '前回の保存待ちの引継ぎは確認できません。該当の作品は自動では再実行しません。', tone='warning')
+            elif interrupted_save:
                 native_profile.set_profile_notice(
                     '前回の終了時に完了を確認できなかった保存があります。元の保存先に残し、自動では再実行しません。',
                     tone='warning')

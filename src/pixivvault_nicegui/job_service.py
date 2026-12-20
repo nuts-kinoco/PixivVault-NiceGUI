@@ -45,6 +45,10 @@ class JobRequestPaused(JobServiceError):
     """Leave the network gate before waiting for this job to resume."""
 
 
+FOLDER_FORWARDED = "folder_forwarded"
+FOLDER_UNCONFIRMED = "folder_handoff_unconfirmed"
+
+
 class JobStorageError(JobServiceError):
     pass
 
@@ -441,7 +445,10 @@ class JobService:
             if self._active and self._active[0]==job_id:raise JobServiceError('job is still active')
             old=self._store.history.get(job_id) if self._store else None
             if old is None:return None  # legacy retirement before history existed
-            if old.state not in ('error','stopped'):return old
+            # A different queue generation owns any transferred job. This
+            # receipt must never create a runnable Retry under the old root.
+            if old.error_code in (FOLDER_FORWARDED, FOLDER_UNCONFIRMED) or old.state not in ('error','stopped'):
+                return old
             jobs=dict(self._jobs)
             while len(jobs)>=self._max_jobs:
                 key=next((k for k,j in jobs.items() if j.state not in UNFINISHED),None)
@@ -582,6 +589,112 @@ class JobService:
             job = self.enqueue(kind, target_id, title, operation_id)
             return job, job.job_id not in existing
 
+    def folder_handoff_snapshot(self, candidates):
+        """Return exact durable operation bindings from a dispatch-fenced owner."""
+        with self._condition:
+            if not self._native_exit_freeze or self._fatal or self._closing or self._store is None:
+                raise JobServiceError('folder handoff requires a durable dispatch reservation')
+            intents = []
+            for job in candidates:
+                if (self._jobs.get(job.job_id) != job
+                        or (job.state, job.paused_from) not in (('queued', None), ('paused', 'queued'))
+                        or job.attempt != 1 or job.done or job.total or job.error_code or job.result is not None):
+                    raise JobServiceError('folder handoff source job is not a fresh queued attempt')
+                operations = tuple((identifier, fingerprint) for identifier, (owner, fingerprint)
+                                   in self._operations.items() if owner == job.job_id)
+                if not operations:
+                    raise JobServiceError('folder handoff source has no accepted operation')
+                intents.append((job, operations))
+            return tuple(intents)
+
+    def seal_forwarded_jobs(self, candidates):
+        """Commit inert source receipts before the separate destination can claim."""
+        with self._condition:
+            rows = self.folder_handoff_snapshot(candidates)
+            jobs = dict(self._jobs)
+            for job, _ in rows:
+                jobs[job.job_id] = replace(job, state='stopped', paused_from=None, error_code=FOLDER_FORWARDED,
+                                           revision=job.revision + 1, control_revision=job.control_revision + 1)
+            self._commit(jobs)
+
+    def unseal_forwarded_jobs(self, rows):
+        """Abort before destination installation while the original lease is held."""
+        with self._condition:
+            if not self._native_exit_freeze or self._closing or self._fatal:
+                raise JobServiceError('source restoration requires original dispatch reservation')
+            jobs = dict(self._jobs)
+            for source, operations in rows:
+                existing = jobs.get(source.job_id)
+                if (existing is None or existing.error_code != FOLDER_FORWARDED
+                        or self._operations is None or any(
+                            self._operations.get(identifier) != (source.job_id, fingerprint)
+                            for identifier, fingerprint in operations)):
+                    raise JobServiceError('source restoration proof changed')
+                jobs[source.job_id] = replace(source, revision=existing.revision+1,
+                                               control_revision=existing.control_revision+1)
+            self._commit(jobs)
+
+    def install_forwarded_jobs(self, rows, *, start=True):
+        """Install accepted IDs exactly once; existing IDs never become retried jobs."""
+        with self._condition:
+            if self._closing or self._closed or self._fatal or self._store is None:
+                raise JobServiceError('destination queue not available')
+            jobs, operations = dict(self._jobs), dict(self._operations)
+            for job, identifiers in rows:
+                fingerprint = json.dumps((job.kind, job.target_id, job.title), ensure_ascii=True)
+                if ((job.state, job.paused_from) not in (('queued', None), ('paused', 'queued'))
+                        or job.attempt != 1 or job.done or job.total or job.error_code
+                        or not identifiers or any(data != fingerprint for _, data in identifiers)):
+                    raise JobServiceError('invalid forwarded request')
+                if job.job_id in jobs or job.job_id in self._store.history:
+                    raise JobServiceError('destination already recorded this job')
+                if any(value.kind == job.kind and value.target_id == job.target_id
+                       and value.state in UNFINISHED for value in jobs.values()):
+                    raise JobServiceError('destination already owns a live job for this work')
+                if any(identifier in operations for identifier, _ in identifiers):
+                    raise JobServiceError('destination already recorded this operation')
+                new_ids = {identifier for identifier, _ in identifiers}
+                if len(new_ids) != len(identifiers) or len(operations) + len(new_ids) > MAX_OPERATION_IDS:
+                    raise JobServiceError('forwarded operation history capacity exceeded')
+                while len(jobs) >= self._max_jobs:
+                    terminal = next((key for key, item in jobs.items() if item.state not in UNFINISHED), None)
+                    if terminal is None:
+                        raise JobServiceError('destination queue is full')
+                    del jobs[terminal]
+                jobs[job.job_id] = replace(job, revision=job.revision + 2,
+                                           control_revision=job.control_revision + 2)
+                operations.update({identifier: (job.job_id, fingerprint) for identifier, _ in identifiers})
+            if rows:
+                self._commit(jobs, operations)
+                if start:
+                    self.start_forwarded_jobs()
+
+    def withhold_unconfirmed_forwarded_jobs(self, rows):
+        with self._condition:
+            if not self._native_exit_freeze:
+                raise JobServiceError('destination must remain fenced')
+            jobs = dict(self._jobs)
+            try:
+                for original, _ in rows:
+                    job = jobs.get(original.job_id)
+                    if job is None or (job.state, job.paused_from) not in (('queued', None), ('paused', 'queued')):
+                        raise JobStorageError('destination forwarded row changed')
+                    jobs[job.job_id] = replace(job, state='stopped', paused_from=None,
+                                               error_code=FOLDER_UNCONFIRMED, revision=job.revision + 1,
+                                               control_revision=job.control_revision + 1)
+                self._commit(jobs)
+            except BaseException:
+                self._fatal = True
+                self._condition.notify_all()
+                raise
+
+    def start_forwarded_jobs(self):
+        with self._condition:
+            if (not self._closing and not self._fatal and not self._native_exit_freeze
+                    and self._thread is None and any(job.state == 'queued' for job in self._jobs.values())):
+                self._thread = Thread(target=self._work, name="pixivvault-jobs", daemon=True)
+                self._thread.start()
+
     def retire_jobs(self, job_ids) -> tuple[str, ...]:
         """Forget finished jobs together with their operation IDs (bulk-run capacity).
 
@@ -648,8 +761,11 @@ class JobService:
                     or (self._native_exit_freeze and action in {"retry", "resume", "move_up", "move_down"})):
                 return False
             job = self._jobs.get(job_id)
-            if job is None or (expected_revision is not None and (
-                    type(expected_revision) is not int or expected_revision != job.revision)):
+            if (job is None or job.error_code in (FOLDER_FORWARDED, FOLDER_UNCONFIRMED)
+                    or (self._native_exit_freeze and (job.state, job.paused_from) in
+                        (('queued', None), ('paused', 'queued')))
+                    or (expected_revision is not None and (
+                        type(expected_revision) is not int or expected_revision != job.revision))):
                 return False
             if (expected_control_revision is not None and
                     (type(expected_control_revision) is not int or expected_control_revision != job.control_revision)):
@@ -665,6 +781,8 @@ class JobService:
                 self._replace(job, state="paused", paused_from=job.state)
             elif action == "resume" and job.state == "paused":
                 self._replace(job, state=job.paused_from or "queued", paused_from=None)
+                if (job.paused_from or 'queued') == 'queued':
+                    self.start_forwarded_jobs()
             elif action == "stop" and job.state in {"queued", "running", "paused"}:
                 self._replace(job, state="stopping", paused_from=None)
             elif action == "retry" and job.state == "error":
@@ -696,7 +814,8 @@ class JobService:
                             self._replace(job, state="stopped")
                     # A queued-origin pause reserves its own job only; it must
                     # not prevent later queued jobs from running serially.
-                    next_job = next((job for job in self._jobs.values() if job.state == "queued"), None)
+                    next_job = None if self._native_exit_freeze else next(
+                        (job for job in self._jobs.values() if job.state == "queued"), None)
                     if next_job is None:
                         deferred_job_id, deferred_since = None, None
                         self._condition.wait()

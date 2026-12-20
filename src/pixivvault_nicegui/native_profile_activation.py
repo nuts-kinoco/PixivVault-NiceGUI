@@ -236,11 +236,12 @@ class NativeProfileActivation:
                 if not reservation.enter_context(reserve):
                     return 'jobs_busy'
                 active = None
+                queued = ()
                 if previous.jobs is not None and not previous.closed:
                     tray = previous.tray
                     if tray is None:
                         return 'jobs_busy'
-                    owners, active = tray.hold_jobs_for_folder_switch()
+                    owners, active, queued = tray.hold_jobs_for_folder_switch(queued_owner=previous.static_jobs)
                     if not owners:
                         return 'jobs_busy'
                     reservation.callback(tray.release_idle_jobs, owners)
@@ -248,6 +249,8 @@ class NativeProfileActivation:
                     original = self.binding.store.snapshot()
                 except NativeProfileError:
                     return 'conflict'
+                if original.queued_save_handoff is not None:
+                    return 'jobs_busy'
                 # Base profile + target verification must precede the CAS.
                 # Killing the process between intent and CAS still leaves the
                 # original settings; an unsafe target can never persist.
@@ -263,22 +266,49 @@ class NativeProfileActivation:
                 if self._stopping or self.binding._closed:
                     return 'closed'
                 writer_args = {}
+                handoff = None
+                if queued:
+                    if original.save_parent is None or destination is None or original.cookie_file is None:
+                        return 'jobs_busy'
+                    status = self.binding.auth_status.status
+                    if not status.ok or not status.user_id:
+                        return 'jobs_busy'
+                    from . import native_queue_handoff as queue_plan
+                    try:
+                        rows, records = await asyncio.to_thread(previous.capture_native_folder_queue, queued)
+                        token = await asyncio.to_thread(queue_plan.create, self.binding.store.root,
+                            original.save_parent, destination, rows, records, status.user_id)
+                    except Exception:
+                        return 'jobs_busy'
+                    handoff = (token, rows, records, status.user_id)
+                    writer_args['queued_save_handoff'] = token
                 if active is not None:
-                    ready = tray.folder_switch_ready(owners)
-                    if ready is None:
-                        return 'jobs_busy'
-                    if ready:
-                        active = None
-                    elif original.save_parent is None or original.save_parent == destination:
-                        return 'jobs_busy'
-                    else:
+                    if not queued:
+                        ready = tray.folder_switch_ready(owners)
+                        if ready is None:
+                            return 'jobs_busy'
+                        if ready:
+                            active = None
+                    if active is not None:
+                        if original.save_parent is None or original.save_parent == destination:
+                            return 'jobs_busy'
                         _owner, job = active
                         writer_args['previous_save_writer'] = NativeSaveWriter(
                             original.save_parent, job.job_id, job.attempt)
                 snapshot = persist(**writer_args)
                 if snapshot is None:
                     return 'save_failed'
-                if active is None:
+                if handoff is not None:
+                    sealed = False
+                    try:
+                        await asyncio.to_thread(previous.static_jobs.seal_forwarded_jobs, queued)
+                        sealed = True
+                        await asyncio.to_thread(queue_plan.mark, self.binding.store.root, token, 'sealed')
+                    except Exception:
+                        if sealed:
+                            await self._restore_uninstalled_queue(previous, handoff)
+                        return await self._rollback_pending_folder(original, snapshot, previous)
+                if active is None and handoff is None:
                     return await self._apply(snapshot, previous, original=original, folder_selected=True)
 
                 # The new selection is durable, and independent of the lifetime
@@ -287,7 +317,7 @@ class NativeProfileActivation:
                 self.binding.pending_save_snapshot = snapshot
                 lease = reservation.pop_all()
                 self._folder_switch_task = asyncio.create_task(self._finish_folder_switch(
-                    previous, original, snapshot, tray, owners, lease))
+                    previous, original, snapshot, tray, owners, lease, handoff=handoff))
                 if on_wait is not None:
                     on_wait()
                 return 'folder_pending'
@@ -298,7 +328,61 @@ class NativeProfileActivation:
         except Exception:
             return 'folder_restore_failed'
 
-    async def _finish_folder_switch(self, previous, original, snapshot, tray, owners, lease):
+    async def _restore_uninstalled_queue(self, previous, handoff):
+        if handoff is not None and not previous.closed:
+            try:
+                await asyncio.to_thread(previous.static_jobs.unseal_forwarded_jobs, handoff[1])
+            except Exception:
+                return False
+        return True
+
+    async def _publish_folder_queue(self, original, selected, handoff):
+        from . import native_queue_handoff as queue_plan
+
+        binding = self.binding
+        token, rows, records, account = handoff
+        try:
+            services = self.current_services()
+            tasks = [binding.startup_auth_task, getattr(services.media_startup, 'task', None)]
+            if tasks[0] is None:
+                raise NativeProfileError('destination authentication unconfirmed')
+            await asyncio.wait_for(asyncio.gather(
+                *(asyncio.shield(task) for task in tasks if task is not None)), timeout=12)
+            status = binding.auth_status.status
+            if (self._stopping or binding._closed or not status.ok or status.user_id != account
+                    or binding.store.snapshot() != selected or selected.cookie_file != original.cookie_file
+                    or selected.queued_save_handoff != token):
+                raise NativeProfileError('destination authentication context changed')
+            await asyncio.to_thread(queue_plan.verify, binding.store.root, token, original.save_parent,
+                                    selected.save_parent, rows, records, account)
+            # A concurrent, already-admitted guarded GET can temporarily hold
+            # the existing gate lock. Retry only this local admission check;
+            # a persisted STOP or different authority is never retried.
+            from .job_service import JobAdmissionDeferred
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        await asyncio.to_thread(services.install_native_folder_queue, rows, records,
+                            on_installed=lambda: queue_plan.mark(binding.store.root, token, 'installed'))
+                        break
+                    except JobAdmissionDeferred:
+                        if (self._stopping or binding.store.snapshot() != selected
+                                or binding.auth_status.status.user_id != account):
+                            raise NativeProfileError('destination authentication context changed') from None
+                        await asyncio.sleep(.1)
+            settled = await asyncio.to_thread(binding.store.update, expected_revision=selected.revision,
+                                               queued_save_handoff=None)
+        except Exception:
+            binding.set_profile_notice(
+                '一部の保存待ちを引き継げませんでした。同じ作品を自動で再実行しません。', tone='warning')
+            self._reload_shells(self.current_services())
+            return False
+        binding.launch_snapshot = settled
+        binding._auth_profile_revision = settled.revision
+        self._reload_shells(self.current_services())
+        return True
+
+    async def _finish_folder_switch(self, previous, original, snapshot, tray, owners, lease, *, handoff):
         """Drain but never cancel the previously admitted item on path change."""
         binding = self.binding
         with lease:
@@ -320,9 +404,15 @@ class NativeProfileActivation:
                         except NativeProfileConflict:
                             result = 'conflict'
                         except Exception:
+                            await self._restore_uninstalled_queue(previous, handoff)
                             result = await self._rollback_pending_folder(original, snapshot, previous)
                         else:
                             result = await self._apply(settled, previous, original=original, folder_selected=True)
+                            if handoff is not None:
+                                if result == 'applied':
+                                    await self._publish_folder_queue(original, settled, handoff)
+                                else:
+                                    await self._restore_uninstalled_queue(previous, handoff)
                         if result not in ('applied', 'unchanged') and not previous.closed:
                             message = ('別の画面で変更された設定を再読込しました。' if result == 'conflict'
                                        else FOLDER_ERRORS.get(result, JOBS_BUSY))
@@ -332,6 +422,7 @@ class NativeProfileActivation:
                     # A manual pause or an unconfirmed terminal commit must
                     # release the freeze and keep original job ownership.
                     # CAS cannot overwrite a later edit by another actor.
+                    await self._restore_uninstalled_queue(previous, handoff)
                     rollback = await self._rollback_pending_folder(original, snapshot, previous)
                     if not self._stopping and not binding._closed:
                         message = FOLDER_ERRORS.get(rollback, JOBS_BUSY)
@@ -656,6 +747,7 @@ class NativeProfileActivation:
                     save_parent=original.save_parent, cookie_file=original.cookie_file,
                     previous_save_parents=original.previous_save_parents,
                     previous_save_writer=original.previous_save_writer,
+                    queued_save_handoff=original.queued_save_handoff,
                     similarity_model_file=original.similarity_model_file,
                     similarity_provider=original.similarity_provider, similarity_auto=original.similarity_auto,
                 )
