@@ -270,8 +270,12 @@ class RecommendView:
             return False
         try:
             self._set_busy(True, text=busy_text)
-            with read_operation_owner(current, cancelled=RecommendationCancelled):
-                data, preparation = await self._read_publication(callback)
+            with read_operation_owner(current, cancelled=RecommendationCancelled) as checkpoint:
+                def apply():
+                    checkpoint()
+                    return callback()
+
+                data, preparation = await self._read_publication(apply)
             if data is not None and current():
                 shelves = None
                 if reveal is not None and not data.get('errors'):
