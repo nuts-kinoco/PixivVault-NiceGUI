@@ -1523,11 +1523,14 @@ class LivePixivReadClient:
 
     def _bookmarks(self, my_user_id: str, rest_type: str, *, novel: bool,
                    start_offset=0, max_results=None, for_save=False):
+        from .bookmark_state import report_bookmark_refresh
         from .request_policy import bookmark_page_is_monitored, bookmark_page_completed
         self._ensure_open()
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
+        report_bookmark_refresh('identity')
         uid = self._assert_identity(my_user_id)
+        report_bookmark_refresh('network')
         deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         category = "novels" if novel else "illusts"
         seen: set[str] = set()

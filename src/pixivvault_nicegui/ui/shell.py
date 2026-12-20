@@ -256,6 +256,10 @@ class DemoShell:
         # 起動直後のタブは元 TAB_INITIAL（ダウンロード）。--tab で変えられる。
         # ランキングは開いたときに初回取得する（元 on_tab_open）ので、先に有効化しない。
         initial = getattr(services, 'startup_tab', None) or shell_tab_key(TAB_INITIAL)
+        # Download alone is available until Native media recovery. Keep the
+        # chosen bookmark landing instead of treating this temporary fence as
+        # an unavailable tab for the rest of the launch.
+        self._deferred_bookmark_landing = initial == 'bookmarks' and self._starting()
         if initial in PROCESSES or not self._tab_available(initial):
             initial = shell_tab_key(TAB_INITIAL)
         if initial != 'ranking':
@@ -293,6 +297,10 @@ class DemoShell:
         for key, button in self.buttons.items():
             button.set_enabled(self._tab_available(key))
         self.job_views['download'].finish_startup()
+        if self._deferred_bookmark_landing:
+            self._deferred_bookmark_landing = False
+            if self.active_tab == shell_tab_key(TAB_INITIAL) and self._tab_available('bookmarks'):
+                self.show('bookmarks')
         self.automation.show_hint()
 
     def _build_db_banner(self):

@@ -4025,6 +4025,7 @@ class ApplicationServices:
 
     async def restore_bookmark_cache(self):
         """Expose durable private data only after matching a verified identity."""
+        from .bookmark_state import report_bookmark_refresh
         store = self._bookmark_cache_store
         if store is None or self.live_client is None or not self.bookmark_auto_refresh_enabled():
             return False
@@ -4061,6 +4062,7 @@ class ApplicationServices:
                     return reader.verify_identity()
             account = getattr(reader, '_verified_identity', None)
             if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
+                report_bookmark_refresh('identity')
                 account = await asyncio.to_thread(verify)
             from .request_policy import request_checkpoint
             request_checkpoint()
@@ -4083,6 +4085,7 @@ class ApplicationServices:
                     except Exception:
                         after = None
                     return value, after if before is not None and before == after else None
+                report_bookmark_refresh('saved')
                 stored, stored_revision = await asyncio.to_thread(read_with_revision)
             except Exception:
                 self.bookmark_cache_persist_failed = True
@@ -4153,7 +4156,9 @@ class ApplicationServices:
                                       return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
                                       _batch_routes=None):
         from .batch_engine import BookmarkRunInput
+        from .bookmark_state import report_bookmark_refresh
         def progress(stage):
+            report_bookmark_refresh(stage)
             if _progress is not None:
                 _LOG.warning('bookmark refresh stage=%s', stage)
                 _progress(stage)

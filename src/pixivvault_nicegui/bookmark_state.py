@@ -6,6 +6,8 @@ remote cache; an empty successful fetch deliberately replaces it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from itertools import count
 from typing import Iterable
@@ -15,6 +17,32 @@ from .library_filters import LibraryFilters
 
 
 _epochs = count(1)
+_bookmark_observer = ContextVar('bookmark_observer', default=None)
+BOOKMARK_WAIT_MESSAGES = {
+    'saved': '保存済みのブックマークを確認しています',
+    'lock': 'ブックマークを読み込む準備をしています',
+    'identity': '現在のログイン状態を確認しています',
+    'network': 'ブックマーク一覧を取得しています',
+    'local': '取得したブックマークを整理しています',
+    'publish': 'ブックマーク一覧を反映しています',
+    'cache': '取得した一覧を保存しています',
+}
+BOOKMARK_TIMEOUT_MESSAGE = '時間内にブックマーク一覧の取得を確かめられませんでした。'
+
+
+@contextmanager
+def observe_bookmark_refresh(observer):
+    token = _bookmark_observer.set(observer)
+    try:
+        yield
+    finally:
+        _bookmark_observer.reset(token)
+
+
+def report_bookmark_refresh(stage):
+    observer = _bookmark_observer.get()
+    if observer is not None:
+        observer(stage)
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +78,7 @@ class BookmarkState:
         self.filters = LibraryFilters()
         self.fetch_failed = False
         self.fetch_refusal_notice: str | None = None
+        self.fetch_stage: str | None = None
         self.loaded_at: str | None = None
         self.loading = False
         self.silent_fetch = False
@@ -179,7 +208,15 @@ class BookmarkState:
         self.silent_fetch = silent
         self.fetch_failed = False
         self.fetch_refusal_notice = None
+        self.fetch_stage = None
         return self.epoch
+
+    def update_fetch_stage(self, epoch: int, stage: str) -> bool:
+        if (self.closed or not self.active or not self.loading or epoch != self._pending
+                or stage not in BOOKMARK_WAIT_MESSAGES or stage == self.fetch_stage):
+            return False
+        self.fetch_stage = stage
+        return True
 
     def complete_fetch(self, epoch: int, remote: Iterable[Artwork], *, ok: bool,
                        refusal_notice: str | None = None) -> bool:

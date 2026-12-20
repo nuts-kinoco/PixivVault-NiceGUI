@@ -8,6 +8,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import replace
 from logging import getLogger
+from time import monotonic
 from uuid import uuid4
 from .view_lifetime import register_view_cleanup
 
@@ -16,7 +17,7 @@ from nicegui import ui
 from .action_controls import notify_action, retry_button, secondary_button
 from .management_dialog import focus_region
 
-from ..bookmark_state import BookmarkState
+from ..bookmark_state import BOOKMARK_TIMEOUT_MESSAGE, BookmarkState, observe_bookmark_refresh
 from ..bookmark_remote_adapter import positive_id
 from ..desktop_integration import ExternalViewerError
 from ..library_filters import LibraryFilters
@@ -1037,30 +1038,39 @@ class LibraryView(ViewerController):
         if self.bookmarks is not None:
             self.bookmarks.refresh()
 
+    _bookmark_view_timeout = 180.0
+
     async def _refresh_bookmarks_async(self, epoch: int, *, automatic=False) -> None:
-        from ..request_policy import read_operation_owner, ReadOperationCancelled
+        from ..pixiv_read_client import ReadDeadlineExceeded, read_deadline_scope
+        from ..request_policy import read_operation_owner, request_scope, ReadOperationCancelled
 
         def current():
             return (not self.closed and self.active and self.subview == 'bookmarks'
                     and not getattr(self.services, 'closing', False)
                     and self.bookmark_state.epoch == epoch)
 
+        loop = asyncio.get_running_loop()
+
+        def update_stage(stage):
+            if (current() and self.bookmark_state.update_fetch_stage(epoch, stage)
+                    and self.bookmarks is not None):
+                self.bookmarks.refresh_fetch_stage()
+
+        def observe(stage):
+            # Service stages may originate on a worker. Do not let a late
+            # callback from a timed-out/hidden view overwrite its next result.
+            loop.call_soon_threadsafe(update_stage, stage)
+
         try:
-            with read_operation_owner(current) as checkpoint:
-                if automatic:
-                    restored = await self.services.restore_bookmark_cache()
+            async with asyncio.timeout(self._bookmark_view_timeout):
+                with (read_operation_owner(current) as checkpoint, request_scope(allow_retry=False),
+                      observe_bookmark_refresh(observe),
+                      read_deadline_scope(monotonic() + self._bookmark_view_timeout)):
+                    remote, local = await self._run_bookmark_view_refresh(automatic, checkpoint, update_stage)
                     checkpoint()
-                    if restored:
-                        self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
-                        self.bookmark_state.adopt_cache(self.services.bookmark_remote_snapshot(),
-                            self.services.bookmark_local_snapshot(), self.services.bookmark_cache_fetched_at)
-                        self.bookmark_state.silent_fetch = True
-                        with self.client:
-                            self._refresh_bookmark_projection()
-                    remote, local = await self.services.refresh_bookmark_cache(automatic=True)
-                else:
-                    remote, local = await self.services.refresh_bookmark_cache()
-                checkpoint()
+        except (TimeoutError, ReadDeadlineExceeded):
+            accepted = self.bookmark_state.complete_fetch(
+                epoch, (), ok=False, refusal_notice=BOOKMARK_TIMEOUT_MESSAGE)
         except ReadOperationCancelled:
             accepted = self.bookmark_state.cancel_fetch(epoch)
         except Exception as error:
@@ -1094,6 +1104,21 @@ class LibraryView(ViewerController):
         if accepted and not self.closed and self.bookmarks is not None:
             with self.client:
                 self.bookmarks.refresh()
+
+    async def _run_bookmark_view_refresh(self, automatic, checkpoint, update_stage):
+        if not automatic:
+            return await self.services.refresh_bookmark_cache()
+        update_stage('saved')
+        restored = await self.services.restore_bookmark_cache()
+        checkpoint()
+        if restored:
+            self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
+            self.bookmark_state.adopt_cache(self.services.bookmark_remote_snapshot(),
+                self.services.bookmark_local_snapshot(), self.services.bookmark_cache_fetched_at)
+            self.bookmark_state.silent_fetch = True
+            with self.client:
+                self._refresh_bookmark_projection()
+        return await self.services.refresh_bookmark_cache(automatic=True)
 
     def _viewer_work_ids(self) -> tuple[str, ...]:
         if self.subview == 'bookmarks':

@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
-from ..bookmark_state import BookmarkState, BookmarkCard
+from ..bookmark_state import BOOKMARK_WAIT_MESSAGES, BookmarkState, BookmarkCard
 from ..retained_save import RetainedAlreadySaved
 from .grid_layout import MAX_COLUMNS
 from .card_size_control import labeled_size_buttons, update_size_buttons
@@ -190,6 +190,13 @@ class BookmarkView:
             elif action == 'similar':
                 await self.search_similar(work_id, session)
 
+    def _loading_message(self):
+        return BOOKMARK_WAIT_MESSAGES.get(self.state.fetch_stage, 'ブックマークを読み込み中です')
+
+    def refresh_fetch_stage(self):
+        if self.root is not None and self.state.status == 'loading':
+            self.message.set_text(self._loading_message())
+
     def refresh(self, *, reset_controls: bool = False) -> None:
         if self.root is None or self.state.closed:
             return
@@ -215,7 +222,7 @@ class BookmarkView:
             self.persistence_status.set_text(
                 'ブックマーク一覧の保存を確認できません。' if persistence_unconfirmed else '')
         messages = {
-            "loading": "ブックマークを読み込み中です",
+            "loading": self._loading_message(),
             "fetch_failed": "ブックマークの取得に失敗しました。再読込できます",
             "empty": "ブックマークはありません",
             "unloaded": "まだブックマーク一覧を取得していません",
