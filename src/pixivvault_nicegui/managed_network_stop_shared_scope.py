@@ -61,7 +61,51 @@ _PENDING_GET_BYTES = b"pixivvault-user-pixiv-get-pending-v2\n"
 # This exact, whole record is written exclusively by the explicitly read-only
 # entrance. It is replaced and flushed before dispatch is possible. The v2
 # pending record can represent a POST or an unrecorded STOP: never auto-retire.
-_PRE_SEND_READ_BYTES = b"pixivvault-v3-read-pre-dispatch-only\n"
+_PRE_SEND_READ_PREFIX = b"pixivvault-v3-read-pre-dispatch-only:"
+_PRE_SEND_READ_MARKER_SIZE = len(_PRE_SEND_READ_PREFIX) + 32 + 1
+_PRE_SEND_RECEIPT_SIZE = 512
+
+
+def _presend_nonce(marker):
+    if (len(marker) != _PRE_SEND_READ_MARKER_SIZE or
+            not marker.startswith(_PRE_SEND_READ_PREFIX) or not marker.endswith(b'\n')):
+        return None
+    nonce = marker[len(_PRE_SEND_READ_PREFIX):-1]
+    if any(c not in b'0123456789abcdef' for c in nonce):
+        return None
+    return nonce.decode('ascii')
+
+
+def _sealed_presend_receipt(gate, nonce, marker_identity, revision):
+    return (json.dumps({
+        'schema': 1, 'phase': 'read-verified-before-dispatch', 'nonce': nonce,
+        'owner': _file_identity_directory(gate.path.parent),
+        'gate': _file_identity(gate.path), 'lock': _file_identity(gate.lock_path),
+        'marker': marker_identity, 'revision': revision,
+    }, sort_keys=True, separators=(',', ':')) + '\n').encode('ascii')
+
+
+def _presend_receipt_path(root, nonce):
+    return root / ('presend-read-receipt-' + nonce + '.v1')
+
+
+def _read_bound_presend_receipt(gate, nonce, marker_identity, revision):
+    path = _presend_receipt_path(gate.path.parent, nonce)
+    _reject_links(path)
+    with _gate_storage_io('pre-dispatch producer receipt unavailable'):
+        try:
+            path.lstat()
+            actual = _file_identity(path)
+            with path.open('rb') as stream:
+                info = os.fstat(stream.fileno())
+                raw = stream.read(_PRE_SEND_RECEIPT_SIZE + 1)
+        except FileNotFoundError:
+            return None
+        if (actual != (info.st_dev, info.st_ino) or _file_identity(path) != actual
+                or path.stat().st_mtime_ns != info.st_mtime_ns
+                or raw != _sealed_presend_receipt(gate, nonce, marker_identity, revision)):
+            return None
+        return actual, info.st_mtime_ns
 _PENDING_CDN_BYTES = b"pixivvault-user-pixiv-cdn-batch-v3\n"
 _UNANSWERED_GET_BYTES = b"pixivvault-user-pixiv-get-unanswered-v2\n"
 # One byte is enough to distinguish all current STOP statuses. A short
@@ -91,7 +135,8 @@ _ACKNOWLEDGEABLE_GET_RECORDS = frozenset((
     *_DEFERRED_STOP_RECORDS,
     *(record for record, status in _OBSERVED_STOP_RECORDS.items() if status == 401),
 ))
-_MAX_GET_RECORD_BYTES = max(map(len, (*_ACKNOWLEDGEABLE_GET_RECORDS, *_OBSERVED_STOP_RECORDS)))
+_MAX_GET_RECORD_BYTES = max(_PRE_SEND_READ_MARKER_SIZE,
+                            max(map(len, (*_ACKNOWLEDGEABLE_GET_RECORDS, *_OBSERVED_STOP_RECORDS))))
 
 
 @dataclass
@@ -127,6 +172,7 @@ class SharedGetRecoveryPlan:
     gate_revision: int
     stop_status: int | None = None
     marker: bytes = b''
+    producer_identity: tuple[tuple[int, int], int] | None = None
 
     @property
     def deferred_status(self):
@@ -190,15 +236,29 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                 # to reopen the intent or compete for its byte lock.
                 _set_stop_byte_lock(stream, lock=True)
                 if recoverable_read:
-                    if stream.write(_PRE_SEND_READ_BYTES) != len(_PRE_SEND_READ_BYTES):
+                    nonce = uuid4().hex
+                    staged = _PRE_SEND_READ_PREFIX + nonce.encode('ascii') + b'\n'
+                    if stream.write(staged) != len(staged):
                         raise OSError('pre-dispatch read intent short write')
                     os.fsync(stream.fileno())
+                    proof = _presend_receipt_path(self.path.parent, nonce)
+                    _reject_links(proof)
+                    revision = self._observed_revision
+                    proof_identity = _publish_presend_record(
+                        proof, _sealed_presend_receipt(self, nonce, identity, revision),
+                    )
                     stream.seek(0)
                 if stream.write(header) != len(header):
                     raise OSError('shared GET intent short write')
                 if recoverable_read:
                     stream.truncate(len(header))
+                # Nothing may be dispatched while a valid pre-dispatch
+                # marker and its producer receipt still coexist.
                 os.fsync(stream.fileno())
+                if recoverable_read:
+                    if _file_identity(proof) != proof_identity:
+                        raise ManagedNetworkGateStorageError('pre-dispatch producer receipt changed')
+                    proof.unlink()
                 _LIVE_GET_LEASES[self.inflight_path, identity] = _InflightLease(stream, header)
                 return identity
             except (OSError, ValueError, ManagedNetworkGateStorageError) as error:
@@ -432,9 +492,35 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
                     breaker.record(200)
 
 
+def _validate_presend_archive(archive, expected):
+    _reject_links(archive)
+    old = _file_identity(archive)
+    with archive.open('r+b', buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        body = stream.read(len(expected) + 1)
+        if (old != (info.st_dev, info.st_ino) or _file_identity(archive) != old
+                or archive.stat().st_mtime_ns != info.st_mtime_ns or body != expected):
+            raise ManagedNetworkGateStorageError('pre-dispatch read archive not verified')
+        os.fsync(stream.fileno())
+    return old
+
+
+def _publish_presend_record(destination, data):
+    # A short write/failed rename leaves only a staging file, not a valid
+    # producer receipt or a reason to remove the active marker.
+    stage = destination.with_name('.presend-stage-' + uuid4().hex)
+    _reject_links(stage)
+    _reject_links(destination)
+    with stage.open('xb', buffering=0) as stream:
+        if stream.write(data) != len(data):
+            raise OSError('pre-dispatch durable record short write')
+        os.fsync(stream.fileno())
+    _archive_presend_atomic(stage, destination)
+    return _validate_presend_archive(destination, data)
+
+
 def _archive_presend_atomic(source, archive):
-    # Same sealed directory, never replace a prior record. The source marker
-    # was fsync'ed before a producer could transition to dispatch.
+    # Same sealed directory, never replace a prior record.
     if os.name == 'nt':
         move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
         move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
@@ -605,18 +691,23 @@ class ManagedUserNetworkStopScope:
                 if (info.st_dev, info.st_ino) != identity:
                     raise ManagedNetworkGateStorageError('shared GET intent changed')
                 observed = _OBSERVED_STOP_RECORDS.get(marker)
+                producer = None
                 if require_presend:
-                    if marker != _PRE_SEND_READ_BYTES:
+                    nonce = _presend_nonce(marker)
+                    if nonce is None:
+                        return None
+                    producer = _read_bound_presend_receipt(self.gate, nonce, identity, state.revision)
+                    if producer is None:
                         return None
                 else:
                     if observed in (403, 429):
                         raise ManagedNetworkStopped(observed, authority='shared')
-                    if marker not in _ACKNOWLEDGEABLE_GET_RECORDS and marker != _PRE_SEND_READ_BYTES:
+                    if marker not in _ACKNOWLEDGEABLE_GET_RECORDS:
                         raise ManagedNetworkGateStorageError('shared GET outcome was not classified')
             if (_file_identity(path) != identity or path.stat().st_mtime_ns != info.st_mtime_ns):
                 raise ManagedNetworkGateStorageError('shared GET intent changed')
             return SharedGetRecoveryPlan(identity, info.st_mtime_ns, state.revision,
-                                         state.status_code or observed, marker)
+                                         state.status_code or observed, marker, producer)
         except OSError:
             raise ManagedNetworkGateStorageError('shared GET intent unavailable') from None
 
@@ -628,18 +719,20 @@ class ManagedUserNetworkStopScope:
             plan = self._recovery_plan_locked(require_presend=True)
             if plan is None:
                 return False
-            archive = self.root / ('abandoned-presend-read-' + uuid4().hex + '.v1')
+            nonce = _presend_nonce(plan.marker)
+            archive = self.root / ('abandoned-presend-read-' + nonce + '.v1')
             _reject_links(archive)
-            if self._recovery_plan_locked(require_presend=True) != plan:
-                raise ManagedNetworkGateStorageError('pre-dispatch read evidence changed')
             with _gate_storage_io('pre-dispatch read archive unavailable'):
-                _archive_presend_atomic(self.gate.inflight_path, archive)
-                if (_file_identity(archive) != plan.marker_identity
-                        or archive.stat().st_mtime_ns != plan.marker_mtime_ns
-                        or archive.read_bytes() != _PRE_SEND_READ_BYTES):
-                    raise ManagedNetworkGateStorageError('pre-dispatch read archive not verified')
-                self._check_owner()
-                self.gate._no_inflight()
+                # Keep the active marker throughout archive publication and
+                # readback, including across a process crash or old startup.
+                if not archive.exists():
+                    _publish_presend_record(archive, plan.marker)
+                _validate_presend_archive(archive, plan.marker)
+                if self._recovery_plan_locked(require_presend=True) != plan:
+                    raise ManagedNetworkGateStorageError('pre-dispatch read evidence changed')
+                # The durable producer receipt and verified archive survive.
+                # This is the only operation that retires the active fence.
+                self.gate.inflight_path.unlink()
             return True
 
     def preview_uncertain_get_recovery(self):
