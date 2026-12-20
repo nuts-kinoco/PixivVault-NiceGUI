@@ -39,7 +39,7 @@ async def wait_until(predicate, timeout=18):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario', ('configured', 'first-open', 'setting-off', 'media-failure', 'unknown-intent', 'fresh-429', 401, 403, 429))
+@pytest.mark.parametrize('scenario', ('configured', 'first-open', 'setting-off', 'media-failure', 'unknown-intent', 'fresh-429', 'transient-503', 401, 403, 429))
 async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(tmp_path, recovery, scenario):
     binding, local, shared, saved, _, _, _, payload = recovery
     routes = []
@@ -54,6 +54,8 @@ async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(t
             return payload(request, *args)
         assert request.get_method() == 'GET' and '/bookmarks?' in request.full_url
         routes.append('route')
+        if scenario == 'transient-503' and len(routes) == 1:
+            raise HTTPStatusRejected(503)
         if scenario == 'fresh-429':
             raise HTTPStatusRejected(429)
         return b'{"error":false,"body":{"works":[],"total":0}}'
@@ -107,6 +109,13 @@ async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(t
             elif scenario == 'fresh-429':
                 assert routes == ['route'] and not view.bookmark_state.has_remote_cache
                 assert view.bookmark_state.fetch_failed and services.process_rate_stopped
+            elif scenario == 'transient-503':
+                # Four unique routes, one failure, no hidden repeat of the failed route.
+                assert routes == ['route'] * 4 and view.bookmark_state.fetch_failed
+                assert not view.bookmark_state.has_remote_cache
+                view.refresh_bookmarks()  # user deliberately retries the normal route
+                await wait_until(lambda: not view._bookmark_refreshing)
+                assert routes == ['route'] * 8 and view.bookmark_state.status == 'empty'
             elif type(scenario) is int:
                 assert not routes and not view.bookmark_state.has_remote_cache
                 assert view.bookmark_state.fetch_failed and shared.gate.snapshot() == held
@@ -126,7 +135,18 @@ async def test_bookmark_wait_reports_stage_times_out_without_publishing_or_sendi
     from pixivvault_nicegui.ui.library_view import LibraryView
 
     entered_identity, release_identity, entered_network, release_network = (Event() for _ in range(4))
+    from pixivvault_nicegui import bookmark_remote_adapter
     completed_network = Event()
+    retired_worker = Event()
+    actual_fetch = bookmark_remote_adapter.fetch_all_bookmarks
+
+    def trace_retirement(*args, **kwargs):
+        try:
+            return actual_fetch(*args, **kwargs)
+        finally:
+            retired_worker.set()
+
+    monkeypatch.setattr(bookmark_remote_adapter, 'fetch_all_bookmarks', trace_retirement)
     calls = []
 
     class EmptyTransport:
@@ -175,7 +195,7 @@ async def test_bookmark_wait_reports_stage_times_out_without_publishing_or_sendi
             assert not view.bookmark_state.loading and not view.bookmark_state.has_remote_cache
             release_network.set()
             assert await asyncio.to_thread(completed_network.wait, 1)
-            await asyncio.sleep(0.05)
+            assert await asyncio.to_thread(retired_worker.wait, 1)
             assert calls == ['identity', 'route'] and services.bookmark_remote_snapshot() is None
     finally:
         release_identity.set()
