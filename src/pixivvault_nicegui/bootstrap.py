@@ -568,7 +568,7 @@ def register_pages(learning_sandbox: Path | None = None,
     if (_runtime_startups is None and desktop_enabled and native_profile is not None
             and managed_network_stop_scope is not None and shared_network_stop_scope is not None
             and pixiv_download_root is not None and library_readonly_db is None
-            and startup_tab == 'download' and startup_automation is None):
+            and startup_tab in ('download', 'bookmarks') and startup_automation is None):
         from .native_profile_activation import NativeMediaStartup
         startup = NativeMediaStartup()
     if _runtime_startups is None:
