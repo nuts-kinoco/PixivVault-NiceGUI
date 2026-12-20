@@ -62,7 +62,7 @@ class _Reader:
             # The transport can translate a checkpoint error. Once stopped,
             # this reader must hand off even if a new view has since attached.
             try:
-                with lane_scope(lane), request_scope(checkpoint=checkpoint):
+                with lane_scope(lane), request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
                     result = target(*args, **kwargs)
             except Exception as exc:
                 if stop_code(exc):

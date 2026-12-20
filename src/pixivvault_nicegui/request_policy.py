@@ -35,6 +35,7 @@ class _Scope:
     allow_retry: bool=True
     sends: tuple=()
     wait_for_save_gate: bool=False
+    wait_for_local_read_gate: bool=False
 
 _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
 # Control exits may use caller-specific exceptions. Compare by identity for
@@ -52,6 +53,7 @@ _EXPLICIT_GATE_WAIT = ContextVar('pixivvault_explicit_gate_wait', default=False)
 _KNOWN_STOP_TRANSFER = ContextVar('pixivvault_known_stop_transfer', default=False)
 _SINGLE_WORK_403 = ContextVar('pixivvault_single_work_403', default=None)
 EXPLICIT_GATE_WAIT_SECONDS = 15.0
+LOCAL_READ_GATE_WAIT_SECONDS = 15.0
 # Give a save several turns through the ordinary 0.5 s lock bound, including
 # time for an in-flight request (10 s wire limit) and brief screen activity.
 SAVE_GATE_WAIT_SECONDS = 15.0
@@ -252,11 +254,12 @@ def durable_stop_status(status, *, error=None):
 
 @contextmanager
 def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_checkpoint=None,
-                  wait_for_save_gate=False):
+                  wait_for_save_gate=False,wait_for_local_read_gate=False):
     """Compose pause/stop guards; a nested scope cannot override no-retry."""
     if checkpoint is not None and not callable(checkpoint):raise TypeError('checkpoint must be callable')
     if before_send is not None and not callable(before_send):raise TypeError('before_send must be callable')
     if type(allow_retry) is not bool:raise TypeError('allow_retry must be boolean')
+    if type(wait_for_local_read_gate) is not bool:raise TypeError('local gate wait must be boolean')
     if wait_checkpoint is not None and (checkpoint is None or not callable(wait_checkpoint)):
         raise TypeError('wait checkpoint requires a normal checkpoint')
     parent=_SCOPE.get()
@@ -265,7 +268,8 @@ def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_check
         checkpoints += ((checkpoint, checkpoint if wait_checkpoint is None else wait_checkpoint),)
     sends=parent.sends+((before_send,) if before_send is not None else ())
     token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends,
-                            parent.wait_for_save_gate or wait_for_save_gate))
+                            parent.wait_for_save_gate or wait_for_save_gate,
+                            parent.wait_for_local_read_gate or wait_for_local_read_gate))
     try:yield
     finally:_SCOPE.reset(token)
 
@@ -583,6 +587,11 @@ def check_read_gate(operation, *, ensure_open=None, explicit=False):
 def serial_get_is_waiting():
     admission = _SERIAL_GET_WAIT.get()
     return admission is not None and admission.waiting
+
+
+def local_read_gate_is_waiting():
+    """Only a managed serial read still before dispatch can extend the local wait."""
+    return _SCOPE.get().wait_for_local_read_gate and serial_get_is_waiting()
 
 
 def save_gate_is_waiting():

@@ -442,7 +442,7 @@ class FollowingSyncStore:
                     raise FollowingSyncTimedOut(stage=stage, error_type='FollowingSyncTimedOut', category='timeout')
 
         try:
-            with (request_scope(checkpoint=checkpoint, allow_retry=False),
+            with (request_scope(checkpoint=checkpoint, allow_retry=False, wait_for_local_read_gate=True),
                   bookmark_page_scope(lambda: mark_progress('page'))):
                 mark_progress('identity')
                 checkpoint()

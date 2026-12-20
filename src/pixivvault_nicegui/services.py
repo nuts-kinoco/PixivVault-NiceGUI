@@ -1897,7 +1897,7 @@ class ApplicationServices:
             if self.closing or self._startup_discovery_stop.is_set() or self.live_client is not reader:
                 raise RuntimeError("discovery context stopped")
         def fetch_scoped():
-            with request_scope(checkpoint=checkpoint):
+            with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
                 return fetch()
         def fetch():
             checkpoint()

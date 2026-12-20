@@ -458,7 +458,8 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
     can enter. Temporary contention never clears or changes the stored latch.
     """
     from .request_policy import (
-        explicit_gate_is_waiting, save_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting,
+        LOCAL_READ_GATE_WAIT_SECONDS, explicit_gate_is_waiting, local_read_gate_is_waiting,
+        save_gate_is_waiting, serial_get_checkpoint, serial_get_is_waiting,
     )
 
     with _serial_stop_turn() if wait_for_cdn else nullcontext():
@@ -476,10 +477,18 @@ def _bounded_thread_lock(*, wait_for_cdn=True):
                     serial_get_checkpoint()
                     if monotonic() >= end:
                         raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
+            elif wait_for_cdn and local_read_gate_is_waiting():
+                # Wait for an ordinary peer in this process before taking
+                # the original OS lock/STOP path. Do not retry a request.
+                end = monotonic() + LOCAL_READ_GATE_WAIT_SECONDS
+                while not _THREAD_LOCK.acquire(timeout=max(0, min(.05, end - monotonic()))):
+                    serial_get_checkpoint()
+                    if monotonic() >= end:
+                        raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
             elif not _THREAD_LOCK.acquire(timeout=timeout):
                 raise ManagedNetworkGateBusy("managed gate thread lock unavailable", lock_contended=True)
         with _gate_cleanup(_THREAD_LOCK.release, 'managed gate thread lock release failed', recheckable=False):
-            if wait_for_cdn and explicit_gate_is_waiting():
+            if wait_for_cdn and (explicit_gate_is_waiting() or local_read_gate_is_waiting()):
                 serial_get_checkpoint()
             yield
 
