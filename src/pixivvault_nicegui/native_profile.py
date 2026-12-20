@@ -51,6 +51,7 @@ ROOT_NAMES = {
     'similarity_index_root': 'similarity-index',
 }
 _UNSET = object()
+_MAX_PREVIOUS_SAVE_PARENTS = 64
 
 
 class NativeProfileError(ValueError):
@@ -84,6 +85,32 @@ class NativeProfileSnapshot:
     similarity_model_file: Path | None = None
     similarity_provider: str = 'auto'
     similarity_auto: bool = False
+    previous_save_parents: tuple[Path, ...] = ()
+
+
+def _previous_save_parents(values, current):
+    # A disconnected old location must not prevent launch or a settings update.
+    # The read-only catalog checks each live path and its owner marker before use.
+    if type(values) is not tuple or len(values) > _MAX_PREVIOUS_SAVE_PARENTS:
+        raise NativeProfileError('Invalid previous save locations')
+    result = []
+    for raw in values:
+        if (not isinstance(raw, (str, Path)) or not str(raw) or chr(0) in str(raw)):
+            raise NativeProfileError('Invalid previous save location')
+        value = Path(raw)
+        if not value.is_absolute() or value == value.parent or '..' in value.parts:
+            raise NativeProfileError('Invalid previous save location')
+        if value != current and value not in result:
+            result.append(value)
+    return tuple(result)
+
+
+def previous_save_parents_after_change(snapshot, destination, *, retain_source=True):
+    """History for the same CAS that changes the active save destination."""
+    history = snapshot.previous_save_parents
+    if retain_source and snapshot.save_parent is not None:
+        history = (snapshot.save_parent, *history)
+    return _previous_save_parents(history, destination)
 
 
 def _absolute(path: Any, *, kind: str) -> Path | None:
@@ -407,10 +434,20 @@ class NativeProfileStore:
             if (model is not None and (type(model) is not str or not model)
                     or type(provider) is not str or automatic not in (0, 1)):
                 raise NativeProfileError('解析設定が不正です。')
+        previous = ()
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_previous_save_parents'").fetchone():
+            rows = connection.execute('SELECT position, path FROM native_previous_save_parents ORDER BY position LIMIT ?',
+                                      (_MAX_PREVIOUS_SAVE_PARENTS + 1,)).fetchall()
+            if any(position != i or type(path) is not str
+                   for i, (position, path) in enumerate(rows)):
+                raise NativeProfileError('Invalid previous save locations')
+            previous = _previous_save_parents(tuple(path for _, path in rows), Path(parent) if parent else None)
+            if len(previous) != len(rows):
+                raise NativeProfileError('Invalid previous save locations')
         snapshot = NativeProfileSnapshot(revision, *(Path(p) if p is not None else None
                                                        for p in (cookie,parent,old_db,old_image)),
                                          Path(model) if model is not None else None,
-                                         provider, bool(automatic))
+                                         provider, bool(automatic), previous)
         _check_config(snapshot, root, live_paths=False)
         return snapshot
 
@@ -480,7 +517,7 @@ class NativeProfileStore:
     def update(self, *, cookie_file=_UNSET, save_parent=_UNSET, expected_revision: int,
                library_readonly_db=_UNSET, library_image_root=_UNSET,
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
-               similarity_auto=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
+               similarity_auto=_UNSET, previous_save_parents=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -500,9 +537,12 @@ class NativeProfileStore:
                     previous.similarity_model_file if similarity_model_file is _UNSET else _absolute(similarity_model_file, kind='file'),
                     previous.similarity_provider if similarity_provider is _UNSET else similarity_provider,
                     previous.similarity_auto if similarity_auto is _UNSET else similarity_auto)
+                candidate = replace(candidate, previous_save_parents=_previous_save_parents(
+                    previous.previous_save_parents if previous_save_parents is _UNSET else previous_save_parents,
+                    candidate.save_parent))
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
-                     similarity_provider, similarity_auto)))
+                     similarity_provider, similarity_auto, previous_save_parents)))
                 if candidate.library_readonly_db is not None and candidate.library_image_root is None:
                     from .library_repository import legacy_library_image_root
                     try:
@@ -529,6 +569,12 @@ class NativeProfileStore:
                 self._connection.execute('INSERT OR REPLACE INTO native_inference_state VALUES(1,?,?,?)',
                     (str(candidate.similarity_model_file) if candidate.similarity_model_file else None,
                      candidate.similarity_provider, int(candidate.similarity_auto)))
+                if candidate.previous_save_parents != previous.previous_save_parents:
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_previous_save_parents
+                        (position INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE)''')
+                    self._connection.execute('DELETE FROM native_previous_save_parents')
+                    self._connection.executemany('INSERT INTO native_previous_save_parents VALUES(?,?)',
+                        ((index, str(value)) for index, value in enumerate(candidate.previous_save_parents)))
                 adoption_table = self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_cookie_adoptions'").fetchone()
                 if adoption_table and previous.cookie_file is not None and previous.cookie_file != candidate.cookie_file:
@@ -562,9 +608,7 @@ class NativeProfileStore:
                         raise NativeProfileError('Cookie adoption rejected')
                 self._connection.execute('COMMIT')
                 self._cookie_selection_configured = candidate.cookie_file is not None
-                return NativeProfileSnapshot(expected_revision+1, candidate.cookie_file,
-                    candidate.save_parent, candidate.library_readonly_db,candidate.library_image_root,
-                    candidate.similarity_model_file,candidate.similarity_provider,candidate.similarity_auto)
+                return replace(candidate, revision=expected_revision+1)
             except NativeProfileConflict:
                 if self._connection.in_transaction:
                     self._connection.execute('ROLLBACK')
