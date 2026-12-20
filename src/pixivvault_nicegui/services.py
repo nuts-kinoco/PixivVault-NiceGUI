@@ -177,7 +177,8 @@ class ApplicationServices:
                  following_sync_root=None, pixiv_actions_mode='readonly',
                  managed_network_stop_scope=None, shared_network_stop_scope=None, legacy_copy_root=None,
                  scheduler_wait_for_auth=False, startup_stop_deadline=None,
-                 profile_root=None, _previous_services=None, _auth_retry_policy=None, _startup=None) -> None:
+                 profile_root=None, _previous_services=None, _auth_retry_policy=None, _startup=None,
+                 native_save_parent=None, previous_save_parents=()) -> None:
         failed_queue_source_db = failed_queue_readonly_db
         if (type(pixiv_actions_mode) is not str or
                 pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -544,6 +545,10 @@ class ApplicationServices:
         self.failed_queue_source_db = failed_queue_source_db
         self._failed_copy_signature = failure_signature
         self.managed_downloads = None
+        self._native_saved_artworks = None
+        if profile_root is not None and (native_save_parent is not None or previous_save_parents):
+            from .native_saved_artworks import NativeSavedArtworks
+            self._native_saved_artworks = NativeSavedArtworks(native_save_parent, previous_save_parents)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
         self._managed_job_records = {}
@@ -562,6 +567,7 @@ class ApplicationServices:
         self._managed_save_revision = 0
         self._managed_library_revision = 0
         self._managed_catalog_snapshot = None
+        self._managed_catalog_reader = None
         self._managed_unreadable_works = ()
         self._last_logged_unreadable_works = ()
         self._managed_library_snapshot = LibrarySnapshot(())
@@ -698,7 +704,6 @@ class ApplicationServices:
         if pixiv_download_root is not None:
             from .managed_downloads import ManagedPixivDownloads
             from .job_service import JobService
-            from .managed_download_catalog import build_managed_library
             from .managed_download_requests import ManagedDownloadRequests
             try:
                 self.managed_downloads = ManagedPixivDownloads(
@@ -783,10 +788,20 @@ class ApplicationServices:
                     self._managed_job_records[job.job_id] = first
                 self._reconcile_interrupted_author_jobs()
                 if _startup is None:
-                    snapshot, catalog, local = build_managed_library(self.managed_downloads)
+                    snapshot, catalog, local = self._build_managed_library()
                     self._publish_managed_library(snapshot, catalog, local,
                         legacy_snapshot=self._legacy_library_snapshot,
                         legacy_local=self._legacy_local_bookmarks, records=self._remote_records)
+            except BaseException:
+                self.close()
+                raise
+
+        elif self._native_saved_artworks is not None and _startup is None:
+            try:
+                snapshot, catalog, local = self._build_managed_library()
+                self._publish_managed_library(snapshot, catalog, local,
+                    legacy_snapshot=self._legacy_library_snapshot,
+                    legacy_local=self._legacy_local_bookmarks, records=self._remote_records)
             except BaseException:
                 self.close()
                 raise
@@ -2536,7 +2551,8 @@ class ApplicationServices:
 
     @property
     def library_refresh_available(self) -> bool:
-        return self.library_repository is not None or self.managed_downloads is not None
+        return (self.library_repository is not None or self.managed_downloads is not None
+                or self._native_saved_artworks is not None)
 
     @property
     def legacy_zip_export_available(self) -> bool:
@@ -2989,6 +3005,15 @@ class ApplicationServices:
         try:
             if isinstance(accepted, ManagedAuthorIntent):
                 return self.managed_downloads.run(job, context, intent=accepted)
+            retained = getattr(self, '_native_saved_artworks', None)
+            if retained is not None and retained.previous_parents:
+                context.checkpoint()
+                if self.managed_downloads._generations.current(record.work_id) is None:
+                    existing = retained.reusable(record)
+                    if existing is not None:
+                        context.progress(record.page_count, record.page_count)
+                        context.checkpoint()
+                        return existing
             return self.managed_downloads.run(job, context)
         finally:
             with self._managed_target_lock:
@@ -3265,10 +3290,16 @@ class ApplicationServices:
                 legacy_catalog.close()
             raise
 
-    def _read_managed_library(self, legacy_snapshot, legacy_local):
+    def _build_managed_library(self):
         from .managed_download_catalog import build_managed_library
 
-        snapshot, catalog, local = build_managed_library(self.managed_downloads)
+        retained = getattr(self, '_native_saved_artworks', None)
+        if retained is not None:
+            return retained.build(self.managed_downloads)
+        return build_managed_library(self.managed_downloads)
+
+    def _read_managed_library(self, legacy_snapshot, legacy_local):
+        snapshot, catalog, local = self._build_managed_library()
         try:
             prepared = self._prepare_managed_library(snapshot, catalog, local, legacy_snapshot, legacy_local)
         except BaseException:
@@ -3311,6 +3342,7 @@ class ApplicationServices:
         self._managed_local_bookmarks = tuple(local)
         self._managed_receipts = receipts
         self._managed_catalog_snapshot = managed_version
+        self._managed_catalog_reader = catalog._writer
         self._cached_local_bookmarks = visible_local
         unreadable = tuple(getattr(catalog, 'unreadable_works', ()))
         self._managed_unreadable_works = unreadable
@@ -3376,11 +3408,12 @@ class ApplicationServices:
 
     def _publish_images(self, snapshot, records, *, reader=_CURRENT_IMAGE_READER, preview_urls=_CURRENT_IMAGE_READER) -> None:
         from .local_media_adapter import ReadonlyLocalMediaCatalog
-        if self.managed_downloads is not None:
+        if getattr(self, '_managed_catalog_reader', self.managed_downloads) is not None:
             # The immutable publication cache was prepared off-loop. Reusing
             # its receipt data must not rescan files in this UI-thread method.
             from .managed_download_catalog import ManagedDownloadCatalog
-            local = ManagedDownloadCatalog(self.managed_downloads, self._managed_receipts,
+            local = ManagedDownloadCatalog(getattr(self, '_managed_catalog_reader', self.managed_downloads),
+                                           self._managed_receipts,
                                            snapshot=self._managed_catalog_snapshot)
             self._publish_managed_library(self._managed_library_snapshot, local,
                 self._managed_local_bookmarks, legacy_snapshot=self._legacy_library_snapshot,
@@ -3737,7 +3770,7 @@ class ApplicationServices:
         async with self._library_refresh_lock:
             if self.closing:
                 raise RuntimeError("application services are closed")
-            if self.managed_downloads is not None:
+            if self.managed_downloads is not None or getattr(self, '_native_saved_artworks', None) is not None:
                 if pending_only:
                     revision = self.settled_managed_save_revision()
                     if revision is None or revision == self._managed_library_revision:
@@ -4128,9 +4161,8 @@ class ApplicationServices:
                         local = await asyncio.to_thread(self._read_legacy_source, 'local_bookmark_snapshot')
                 if self.managed_downloads is not None:
                     progress('catalog')
-                    from .managed_download_catalog import build_managed_library
                     managed_revision = self._managed_save_revision
-                    prepared = await asyncio.to_thread(build_managed_library, self.managed_downloads)
+                    prepared = await asyncio.to_thread(self._build_managed_library)
                     catalog = prepared[1]
                 check_current_read()
                 from contextlib import nullcontext
@@ -5563,7 +5595,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                  managed_network_stop_scope=None, shared_network_stop_scope=None,
                  legacy_copy_root=None, scheduler_wait_for_auth=False,
                  startup_stop_deadline=None, profile_root=None, _previous_services=None,
-                 _auth_retry_policy=None, _startup=None) -> ApplicationServices:
+                 _auth_retry_policy=None, _startup=None,
+                 native_save_parent=None, previous_save_parents=()) -> ApplicationServices:
     """Return resources scoped to the ASGI app; no-argument access is legacy."""
     global _services
     with _lock:
@@ -5590,7 +5623,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
-                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup)
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup,
+                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents)
             services = _services
         else:
             services = getattr(app.state, _APP_KEY, None)
@@ -5616,7 +5650,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
-                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup)
+                    _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup,
+                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents)
                 setattr(app.state, _APP_KEY, services)
         if services.closing:
             raise RuntimeError("application services are closed")

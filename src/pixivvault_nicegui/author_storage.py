@@ -833,7 +833,8 @@ def read_member(parent, container, member, size, digest, *, master=None):
 
 
 class AuthorStorage:
-    def __init__(self, services, writer):
+    def __init__(self, services, writer, *, read_only=False):
+        self.read_only = read_only
         self.services = services
         self.writer = writer
         self.base = native_io_path(writer.root.parent)
@@ -850,6 +851,11 @@ class AuthorStorage:
         self.external_bindings = {}
         self._roots = None
         self._check()
+        if read_only:
+            if not self.ledger.is_dir():
+                raise ValueError('historical author ledger missing')
+            self._roots = self._root_ids()
+            return
         with writer_fence(writer.root):
             self.ledger.mkdir(exist_ok=True)
             self._roots = self._root_ids()
@@ -936,6 +942,10 @@ class AuthorStorage:
                 continue  # a concurrent writer will not block the library refresh
 
     def author_held(self, aid):
+        if self.read_only:
+            pending = self.ledger / (aid + '.pending')
+            _safe_path(pending, file=True)
+            return pending.exists()
         return aid in self._blocked_authors
 
     @staticmethod
@@ -1018,7 +1028,8 @@ class AuthorStorage:
     def discover(self, excluded):
         from .author_zip_catalog import discover
         self._check()
-        self._retry_changed_pending()
+        if not self.read_only:
+            self._retry_changed_pending()
         # Individual page receipts never establish a complete work.
         partial = {wid for _, wid, gif in self._viewer_pages() if not gif}
         entries = discover(self, set(excluded) | partial)

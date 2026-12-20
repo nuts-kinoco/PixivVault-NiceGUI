@@ -476,8 +476,23 @@ class ManagedGenerations:
             probe._load_full()
             raise ManagedDownloadError('managed storage folder missing')
 
-    @bootstrap_fenced_init
-    def __init__(self, root: Path):
+    @classmethod
+    def open_read_only(cls, root: Path):
+        # Do not enter bootstrap_fence: even obtaining that lock may create
+        # a file. Reads share the existing verified generation parser.
+        reader = object.__new__(cls)
+        reader._initialize_paths(root)
+        reader._read_only = True
+        if _identity(reader.index_path) is None:
+            raise ManagedDownloadError('historical active generation index missing')
+        for folder in (reader.output_dir, reader.generation_dir, reader.stage_dir):
+            _safe_path(folder)
+            if not native_io_path(folder).is_dir():
+                raise ManagedDownloadError('historical generation directory missing')
+        reader._initialize_memory()
+        return reader
+
+    def _initialize_paths(self, root):
         self.root = Path(root)
         if not self.root.is_absolute() or not native_io_path(self.root).is_dir():
             raise ManagedDownloadError('generation root rejected')
@@ -490,6 +505,15 @@ class ManagedGenerations:
         self.generation_dir = self.root / 'generations'
         self.stage_dir = self.root / 'generation-incomplete'
         self.index_path = self.root / 'active-generations.json'
+    def _initialize_memory(self):
+        self._lock = RLock()
+        self._visibility_cache = {}
+        self._loaded = None
+        self._unconfirmed_operations = set()
+
+    @bootstrap_fenced_init
+    def __init__(self, root: Path):
+        self._initialize_paths(root)
         folders = (self.output_dir, self.generation_dir, self.stage_dir)
         if _identity(self.index_path) is None:
             folders += (self.root / 'incomplete',)
@@ -505,10 +529,7 @@ class ManagedGenerations:
         else:
             for folder in folders:
                 _safe_path(folder)
-        self._lock = RLock()
-        self._visibility_cache = {}
-        self._loaded = None
-        self._unconfirmed_operations = set()
+        self._initialize_memory()
         self._recover_if_pending()
         if _identity(self.index_path) is None:
             self.prepare_for_publication(_initializing=True)
@@ -592,6 +613,7 @@ class ManagedGenerations:
             raise ManagedDownloadError('active generation index rejected') from None
 
     def _recover_if_pending(self, *, recover=True):
+        recover = recover and not getattr(self, '_read_only', False)
         self._pending_fold = None
         head = self._read_head()
         floor = self._read_floor()

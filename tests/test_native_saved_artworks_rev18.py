@@ -1,0 +1,111 @@
+"""Native profile histories with synthetic receipts and no network/desktop."""
+from hashlib import sha256
+from pathlib import Path
+from zipfile import ZipFile
+
+import pytest
+
+from pixivvault_nicegui.fs_paths import logical_path
+from pixivvault_nicegui.native_profile import (
+    NativeProfileStore, previous_save_parents_after_change,
+)
+from pixivvault_nicegui.native_saved_artworks import NativeSavedArtworks
+from pixivvault_nicegui.services import ApplicationServices
+
+from test_author_storage_20261219 import Job, open_writer
+from test_managed_downloads import Context, png, record
+
+
+def inventory(folder):
+    return {
+        str(path.relative_to(folder)): (path.stat().st_mtime_ns, sha256(path.read_bytes()).hexdigest())
+        for path in folder.rglob('*') if path.is_file()
+    }
+
+
+def save(writer, wid):
+    return writer.run(Job(wid), Context())
+
+
+def test_profile_cas_history_restart_and_return_to_first(tmp_path):
+    profile = tmp_path / 'profile'
+    a, b, c = (tmp_path / letter for letter in 'abc')
+    for path in (a, b, c):
+        path.mkdir()
+    store = NativeProfileStore(profile)
+    state = store.update(expected_revision=0, save_parent=a)
+    for destination, expected in ((b, (a,)), (c, (b, a)), (a, (c, b))):
+        state = store.update(expected_revision=state.revision, save_parent=destination,
+            previous_save_parents=previous_save_parents_after_change(state, destination))
+        assert state.previous_save_parents == expected
+    store.close()
+    assert NativeProfileStore.peek(profile) == state
+    reopened = NativeProfileStore(profile)
+    assert reopened.snapshot() == state
+    reopened.close()
+
+
+def test_retained_zip_readback_exact_roots_and_offline_launch(tmp_path):
+    old, middle, current, profile = (tmp_path / name for name in ('old','middle','current','profile'))
+    for path in (old, middle, current):
+        path.mkdir()
+    first, second, latest = map(open_writer, (old, middle, current))
+    save(first, '123')
+    save(second, '124')
+    save(latest, '125')
+    # Archive-only artwork requires discovery and a checked member path.
+    with ZipFile(old / 'archive(789).zip', 'w') as archive:
+        archive.writestr('fixture(126).png', png())
+    first.close()
+    second.close()
+    before = inventory(old), inventory(middle)
+    history = NativeSavedArtworks(current, (middle, old))
+    snapshot, gallery, _ = history.build(latest)
+    try:
+        assert {entry.work_id for entry in snapshot.works} == {'123','124','125','126'}
+        for wid, parent, name in [('123', old, 'tester(456).zip'), ('124', middle, 'tester(456).zip'),
+                                  ('125', current, 'tester(456).zip'), ('126', old, 'archive(789).zip')]:
+            assert gallery.get(wid, 0, 'thumb').data.startswith(b'\x89PNG')
+            assert gallery.get(wid, 0, 'view').data.startswith(b'\x89PNG')
+            assert gallery.get(wid, 0, 'original').data == png()
+            assert logical_path(gallery.external_target(wid)) == parent / name
+        assert history.reusable(record()) is not None
+        assert latest._generations.current('123') is None
+        assert latest.client.count == 2
+    finally:
+        gallery.close()
+        latest.close()
+    # Build a brand-new service without cookie/client/writer and load the same
+    # current+older works through the normal library and image registry.
+    services = ApplicationServices(profile_root=profile, native_save_parent=current,
+                                   previous_save_parents=(middle, old))
+    try:
+        assert services.managed_downloads is None and services.live_client is None
+        assert {entry.work_id for entry in services.library.works} == {'123','124','125','126'}
+        assert services._managed_catalog_reader is not None
+        services._publish_images(services.library, ())
+        assert {entry.work_id for entry in services.library.works} == {'123','124','125','126'}
+    finally:
+        services.close()
+    assert (inventory(old), inventory(middle)) == before
+
+
+def test_unknown_and_corrupt_old_locations_never_become_valid_proofs(tmp_path):
+    a, b, c = (tmp_path / name for name in ('a','b','c'))
+    a.mkdir()
+    b.mkdir()
+    source = open_writer(a)
+    save(source, '123')
+    source.close()
+    bad_file = a / 'tester(456).zip'
+    bad_file.write_bytes(b'unreadable archive')
+    history = NativeSavedArtworks(b, (c, a))
+    snapshot, gallery, _ = history.build(None)
+    try:
+        assert snapshot.works == ()
+        assert history.unavailable_count == 2
+        assert history.reusable(record()) is None
+    finally:
+        gallery.close()
+    assert not c.exists()
+    assert bad_file.read_bytes() == b'unreadable archive'

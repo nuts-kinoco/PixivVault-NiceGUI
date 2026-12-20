@@ -205,6 +205,10 @@ class ManagedDownloadCatalog:
         with self._lock:
             return not self._closed and work_id in self.works
 
+    def receipt_owner(self, relative, digest):
+        route = getattr(self._writer, 'receipt_owner', None)
+        return route(relative, digest) if route is not None else self._writer
+
     def external_target(self,work_id,page_no=0):
         with self._lock:
             (relative,receipt,digest),source_page=self._entry(work_id,page_no,'view')
@@ -213,11 +217,12 @@ class ManagedDownloadCatalog:
         entry=receipt['files'][source_page]
         if len(raw)!=entry['bytes'] or hashlib.sha256(raw).hexdigest()!=entry['sha256']:
             raise MediaUnavailable('saved image changed')
-        target=Path(self._writer.root)/relative.rsplit('/',1)[0]/entry['name']
-        if getattr(self._writer, 'author_storage', None) is not None:
-            binding = self._writer.author_binding(receipt, digest)
-            if binding:
-                target = self._writer.author_storage.location(binding, source_page)
+        owner = self.receipt_owner(relative, digest)
+        target=Path(owner.root)/relative.rsplit('/',1)[0]/entry['name']
+        if getattr(owner, 'author_storage', None) is not None:
+            binding = owner.author_binding(receipt, digest)
+            if binding and binding[1][source_page] is not None:
+                target = owner.author_storage.checked_location(binding, source_page)
         with self._lock:
             if self._closed:raise MediaUnavailable('catalog closed')
         return target
@@ -379,29 +384,33 @@ class ManagedDownloadCatalog:
             self._cache_bytes = 0
 
 
-def build_managed_library(writer):
+def build_managed_library(writer, *, snapshot=None):
     """Build library listing from verified works; isolate per-work defects when supported."""
-    reader = getattr(writer, 'catalog_snapshot_tolerant', None)
-    if not callable(reader):
-        reader = getattr(writer, 'catalog_snapshot', None)
-    snapshot = reader() if callable(reader) else None
+    if snapshot is None:
+        reader = getattr(writer, 'catalog_snapshot_tolerant', None)
+        if not callable(reader):
+            reader = getattr(writer, 'catalog_snapshot', None)
+        snapshot = reader() if callable(reader) else None
     receipts = snapshot.receipts if snapshot is not None else writer.saved_receipts()
     catalog = ManagedDownloadCatalog(writer, receipts, snapshot=snapshot)
     ordered = tuple(sorted(catalog.works.values(), key=lambda item: item.last_backup or "", reverse=True))
     capacities = {}
-    storage = getattr(writer, 'author_storage', None)
-    if storage:
+    if getattr(writer, 'author_storage', None) or getattr(writer, 'receipt_owner', None):
         archives = set()
         for work in ordered:
             aid = work.author_id
-            _, receipt, digest = catalog._entries[work.work_id]
-            binding = storage.binding(aid, digest)
+            relative, receipt, digest = catalog._entries[work.work_id]
+            owner = catalog.receipt_owner(relative, digest)
+            storage = getattr(owner, 'author_storage', None)
+            binding = storage.binding(aid, digest) if storage else None
             size = work.capacity_bytes
             if binding and binding[0].lower().endswith('.zip'):
-                path = storage.checked_location(binding, 0)
-                if path in archives:
-                    continue
-                archives.add(path)
-                size = path.stat().st_size
+                member = next((i for i, name in enumerate(binding[1]) if name is not None), None)
+                if member is not None:
+                    path = storage.checked_location(binding, member)
+                    if path in archives:
+                        continue
+                    archives.add(path)
+                    size = path.stat().st_size
             capacities[aid] = capacities.get(aid, 0) + size
     return LibrarySnapshot(ordered, author_capacities=capacities), catalog, tuple(item.artwork for item in ordered)

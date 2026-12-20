@@ -128,7 +128,7 @@ def discover(storage, excluded):
                 if storage._zip_stamped(path) != identity:
                     raise ValueError()
                 cache = storage.listings[aid] = (path, identity, excluded, rows, proofs)
-                if proofs != saved:
+                if proofs != saved and not getattr(storage, 'read_only', False):
                     try:
                         with writer_fence(storage.writer.root, blocking=False):
                             storage._check()

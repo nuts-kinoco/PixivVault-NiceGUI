@@ -1,0 +1,191 @@
+"""Verified, read-only views of native save locations from the profile.
+
+Never construct a managed writer at an old location: initialization there
+could recover a journal or create a lock, through no deliberate user choice.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from threading import RLock
+from types import MappingProxyType
+
+from .author_storage import AuthorStorage, LEDGER
+from .fs_paths import native_io_path
+from .managed_downloads import (
+    IDENTITY, MARKER, ManagedDownloadError, ManagedPixivDownloads,
+    ManagedReceiptSnapshot, _json_unique, _read_bounded, _safe_path,
+)
+from .managed_generations import ManagedGenerations
+from .native_profile import (
+    ROOT_NAMES, STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER,
+    _absolute, _owned_marker,
+)
+
+
+class _RetainedArtworks:
+    # Expose only the existing reader methods; never publish jobs, receipts,
+    # author destinations, or generation state through a historical route.
+    author_binding = ManagedPixivDownloads.author_binding
+    assert_page_visible = ManagedPixivDownloads.assert_page_visible
+    catalog_snapshot_tolerant = ManagedPixivDownloads.catalog_snapshot_tolerant
+    _catalog_snapshot_tolerant = ManagedPixivDownloads._catalog_snapshot_tolerant
+    _assert_not_stand_in = ManagedPixivDownloads._assert_not_stand_in
+    _verify_receipt = ManagedPixivDownloads._verify_receipt
+    _receipt = ManagedPixivDownloads._receipt
+    _receipt_signature = staticmethod(ManagedPixivDownloads._receipt_signature)
+    _page_is_purged = ManagedPixivDownloads._page_is_purged
+    _read_saved_page_proof = ManagedPixivDownloads._read_saved_page_proof
+    read_saved_page = ManagedPixivDownloads.read_saved_page
+    saved_page_token = ManagedPixivDownloads.saved_page_token
+    has_decoded_receipt = ManagedPixivDownloads.has_decoded_receipt
+    verified_saved_receipt = ManagedPixivDownloads.verified_saved_receipt
+
+    closed = False
+    legacy_quarantine = None
+    author_storage = None
+
+    def __init__(self, parent: Path):
+        self.parent = _absolute(parent, kind='directory')
+        base = self.parent / STORAGE_FOLDER
+        _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
+        root = base / ROOT_NAMES['pixiv_download_root']
+        _safe_path(root)
+        self.root = root
+        self.outputs = root / 'outputs'
+        self.generation_outputs = root / 'generations'
+        if json.loads(_read_bounded(root / MARKER, 4096),
+                      object_pairs_hook=_json_unique) != IDENTITY:
+            raise ManagedDownloadError('historical artwork marker rejected')
+        self._generations = ManagedGenerations.open_read_only(root)
+        if native_io_path(base / LEDGER).is_dir():
+            self.author_storage = AuthorStorage(None, self, read_only=True)
+            self._generations.author_storage = self.author_storage
+
+    def assert_owned(self):
+        _owned_marker(self.parent / STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY)
+        marker = self.root / MARKER
+        _safe_path(marker, file=True)
+        if json.loads(_read_bounded(marker, 4096), object_pairs_hook=_json_unique) != IDENTITY:
+            raise ManagedDownloadError('historical artwork marker rejected')
+
+
+class _PinnedArtworkRoutes:
+    """Receipt references stay writer-native; ownership is a pinned side table."""
+    def __init__(self, by_work, by_receipt):
+        self._by_work = MappingProxyType(by_work)
+        self._by_receipt = MappingProxyType(by_receipt)
+
+    @staticmethod
+    def _check(owner):
+        check = getattr(owner, 'assert_owned', None)
+        if check is not None:
+            check()
+        return owner
+
+    def receipt_owner(self, relative, digest):
+        if (relative, digest) not in self._by_receipt:
+            raise ManagedDownloadError('retained save receipt is not pinned')
+        return self._check(self._by_receipt[relative, digest])
+
+    def assert_page_visible(self, work_id, page_no):
+        self._check(self._by_work[work_id]).assert_page_visible(work_id, page_no)
+
+    def read_saved_page(self, relative, page_no, digest):
+        return self.receipt_owner(relative, digest).read_saved_page(relative, page_no, digest)
+
+    def saved_page_token(self, relative, page_no, digest):
+        return self.receipt_owner(relative, digest).saved_page_token(relative, page_no, digest)
+
+    def _page_is_purged(self, relative, page_no, entry):
+        # Relative receipts have distinct generation identifiers, including
+        # archive-only metadata receipts. Avoid guessing if there is a clash.
+        readers = [owner for (candidate, _), owner in self._by_receipt.items()
+                   if candidate == relative]
+        if len(readers) != 1:
+            return False
+        return self._check(readers[0])._page_is_purged(relative, page_no, entry)
+
+    def has_decoded_receipt(self, relative, digest):
+        return self.receipt_owner(relative, digest).has_decoded_receipt(relative, digest)
+
+
+class NativeSavedArtworks:
+    def __init__(self, active_parent=None, previous_parents=()):
+        self.active_parent = active_parent
+        self.previous_parents = tuple(p for p in previous_parents if p != active_parent)
+        self._readers = {}
+        self._lock = RLock()
+        self.unavailable_count = 0
+
+    def _snapshot(self, parent, *, verify_pages=True):
+        reader = self._readers.get(parent)
+        # Each refresh validates live marker ownership even when using a
+        # reader's sound in-memory cache.
+        if reader is None:
+            reader = self._readers[parent] = _RetainedArtworks(parent)
+        reader.assert_owned()
+        return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
+
+    def build(self, active_writer):
+        from .managed_download_catalog import build_managed_library
+        if active_writer is not None and not self.previous_parents:
+            return build_managed_library(active_writer)
+        with self._lock:
+            sources = []
+            if active_writer is not None:
+                sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
+            past = ((self.active_parent,) if active_writer is None and self.active_parent else ()) + self.previous_parents
+            unavailable = 0
+            for parent in past:
+                try:
+                    sources.append(self._snapshot(parent))
+                except (OSError, ValueError):
+                    self._readers.pop(parent, None)
+                    unavailable += 1
+            self.unavailable_count = unavailable
+            rows, pages, tokens, by_work, by_receipt, unreadable = [], {}, {}, {}, {}, {}
+            for owner, snapshot in sources:
+                for item in snapshot.unreadable:
+                    unreadable.setdefault(item.work_id, item)
+                for relative, receipt, digest in snapshot.receipts:
+                    wid = receipt['work_id']
+                    if wid in by_work:
+                        continue
+                    by_work[wid] = by_receipt[relative, digest] = owner
+                    pages[wid] = snapshot.source_pages[wid]
+                    tokens[wid] = snapshot.work_tokens[wid]
+                    rows.append((relative, receipt, digest))
+            revision = hashlib.sha256(repr(tuple(s.revision for _, s in sources)).encode()).hexdigest()
+            snapshot = ManagedReceiptSnapshot(tuple(rows), MappingProxyType(pages), MappingProxyType(tokens),
+                                              revision, tuple(item for wid, item in unreadable.items() if wid not in by_work))
+            return build_managed_library(_PinnedArtworkRoutes(by_work, by_receipt), snapshot=snapshot)
+
+    def reusable(self, selection, *, update_date=None):
+        """Only unchanged, byte-verified, fully visible old originals can suppress a save."""
+        work_id = selection.work_id
+        with self._lock:
+            for parent in self.previous_parents:
+                try:
+                    # The normal catalog has already pinned archive-only
+                    # entries. Reopen a reader on first use after startup.
+                    reader = self._readers.get(parent)
+                    if reader is None:
+                        reader, _ = self._snapshot(parent, verify_pages=False)
+                    reader.assert_owned()
+                    result = reader.verified_saved_receipt(work_id, verify_pages=False)
+                    if result is None:
+                        continue
+                    relative, receipt, digest, saved_date, _ = result
+                    if (receipt['page_count'] != selection.page_count or
+                            receipt['illustration_type'] != selection.illustration_type or
+                            receipt['author_id'] != selection.author_id or
+                            (update_date is not None and update_date != saved_date)):
+                        continue
+                    for number in range(receipt['page_count']):
+                        reader.read_saved_page(relative, number, digest)
+                    return f'retained/{relative}'
+                except (OSError, ValueError):
+                    continue
+        return None
