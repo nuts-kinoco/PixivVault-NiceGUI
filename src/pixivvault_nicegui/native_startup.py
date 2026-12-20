@@ -319,6 +319,7 @@ class NativeProfileBinding:
         self._background_tasks = set()
         self.save_profile_settings = None
         self.change_save_folder = None
+        self.pending_save_snapshot = None
         self.move_profile_storage = None
         self.import_cookie = None
         self.apply_profile_settings = None
@@ -534,7 +535,11 @@ class NativeProfileBinding:
         view.consume_profile_notice = self.consume_profile_notice
         view.request_retry_policy = self.auth_retry_policy
         view.default_parent = self.default_parent
-        view.active_save_parent = lambda: self.launch_snapshot.save_parent if self.launch_snapshot else None
+        def selected_save_parent():
+            selected = self.pending_save_snapshot or self.launch_snapshot
+            return selected.save_parent if selected is not None else None
+        view.active_save_parent = selected_save_parent
+        view.folder_switch_pending = lambda: self.pending_save_snapshot is not None
         return view
 
     def create_migration_service(self):

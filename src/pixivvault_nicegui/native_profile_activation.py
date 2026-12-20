@@ -1,7 +1,7 @@
 """Apply a saved first-use profile in the existing application and window."""
 
 import asyncio
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
@@ -75,6 +75,7 @@ class NativeProfileActivation:
         self.options = options
         self._transition = asyncio.Lock()
         self._stopping = False
+        self._folder_switch_task = None
 
     def current_services(self):
         return getattr(self.app.state, _APP_KEY)
@@ -103,7 +104,7 @@ class NativeProfileActivation:
                 with client.pixivvault_profile_page:
                     build_demo_page(track_client=False)
 
-    def _settings_for(self, snapshot):
+    def _settings_for(self, snapshot, *, verify_folder_only=False):
         from .pixiv_read_client import _read_cookies
 
         binding = self.binding
@@ -116,11 +117,13 @@ class NativeProfileActivation:
             values = binding.store.native_kwargs(snapshot)
             validate_profile_boundaries(binding.store.root, snapshot, values)
             shared._check_owner()
-            if snapshot.cookie_file is not None:
+            if snapshot.cookie_file is not None and not verify_folder_only:
                 _read_cookies(snapshot.cookie_file)
             if snapshot.save_parent is not None:
                 retry_startup_lock(lambda: prepare_native_storage_binding(scope, snapshot.save_parent),
                                    deadline=deadline)
+            if verify_folder_only:
+                return values
             provision_storage(snapshot, binding.store.root)
             if snapshot.save_parent is not None:
                 retry_startup_lock(lambda: bind_new_native_storage(scope, snapshot.save_parent),
@@ -201,56 +204,101 @@ class NativeProfileActivation:
                 return result
 
     async def save_folder(self, persist, *, on_wait=None):
-        """Switch paths after the sole in-flight save reaches a durable terminal state.
+        """Commit the selected path while preserving a sole in-flight writer.
 
-        The tray lease fences admission without cancelling the active item. The
-        old owner routes that item to its original path; only the replacement
-        accepts the next enqueue. A batch or queued/paused items may not be
-        torn down merely to apply a path selection.
+        The old generation keeps writing only its single in-flight item.
+        Until it reaches a terminal state, the reservation prevents that
+        generation from accepting any subsequent job under the old path.
         """
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed'
+            if self._folder_switch_task is not None and not self._folder_switch_task.done():
+                return 'jobs_busy'
             previous = self.current_services()
             engine = getattr(previous, 'batch_runs', None)
             reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
-            with reserve as batch_idle:
-                if not batch_idle:
+            with ExitStack() as reservation:
+                if not reservation.enter_context(reserve):
                     return 'jobs_busy'
-                if previous.jobs is None or previous.closed:
-                    return await self._save_reserved_folder(persist, previous)
-                tray = previous.tray
-                if tray is None:
-                    return 'jobs_busy'
-                owners, active = tray.hold_jobs_for_folder_switch()
-                if not owners:
-                    return 'jobs_busy'
+                active = None
+                if previous.jobs is not None and not previous.closed:
+                    tray = previous.tray
+                    if tray is None:
+                        return 'jobs_busy'
+                    owners, active = tray.hold_jobs_for_folder_switch()
+                    if not owners:
+                        return 'jobs_busy'
+                    reservation.callback(tray.release_idle_jobs, owners)
                 try:
-                    if active is not None:
-                        if on_wait is not None:
-                            on_wait()
-                        while not self._stopping and not self.binding._closed:
-                            ready = tray.folder_switch_ready(owners)
-                            if ready is None:
-                                return 'jobs_busy'
-                            if ready:
-                                break
-                            await asyncio.sleep(.1)
-                        else:
-                            return 'closed'
-                    return await self._save_reserved_folder(persist, previous)
-                finally:
-                    tray.release_idle_jobs(owners)
+                    original = self.binding.store.snapshot()
+                except NativeProfileError:
+                    return 'conflict'
+                snapshot = persist()
+                if snapshot is None:
+                    return 'save_failed'
+                if active is None:
+                    return await self._apply(snapshot, previous, original=original, folder_selected=True)
 
-    async def _save_reserved_folder(self, persist, previous):
+                # Validate storage ownership immediately, without rotating the
+                # old generation, waiting on its requests, or opening a writer.
+                from .managed_network_stop_gate import ManagedNetworkGateStorageError
+                try:
+                    await asyncio.to_thread(self._settings_for, snapshot, verify_folder_only=True)
+                    if self._stopping or tray.folder_switch_ready(owners) is None:
+                        return await self._rollback_pending_folder(original, snapshot, previous)
+                except NativeProfileConflict:
+                    return 'conflict'
+                except ManagedNetworkGateStorageError:
+                    try:
+                        return await self._restore_folder(original, snapshot, previous, 'storage')
+                    except Exception:
+                        return 'folder_restore_failed'
+                except Exception:
+                    return await self._rollback_pending_folder(original, snapshot, previous)
+
+                # The new selection is durable, and independent of the lifetime
+                # of the previous job's input, output path and request context.
+                # Final owner validation is performed before opening any new writer.
+                self.binding.pending_save_snapshot = snapshot
+                lease = reservation.pop_all()
+                self._folder_switch_task = asyncio.create_task(self._finish_folder_switch(
+                    previous, original, snapshot, tray, owners, lease))
+                if on_wait is not None:
+                    on_wait()
+                return 'folder_pending'
+
+    async def _rollback_pending_folder(self, original, snapshot, previous):
         try:
-            original = self.binding.store.snapshot()
-        except NativeProfileError:
-            return 'conflict'
-        snapshot = persist()
-        if snapshot is None:
-            return 'save_failed'
-        return await self._apply(snapshot, previous, original=original, folder_selected=True)
+            return await self._restore_folder(original, snapshot, previous, 'failed')
+        except Exception:
+            return 'folder_restore_failed'
+
+    async def _finish_folder_switch(self, previous, original, snapshot, tray, owners, lease):
+        """Drain but never cancel the previously admitted item on path change."""
+        binding = self.binding
+        with lease:
+            try:
+                while not self._stopping and not binding._closed:
+                    ready = tray.folder_switch_ready(owners)
+                    if ready is not False:
+                        break
+                    await asyncio.sleep(.1)
+                async with self._transition:
+                    binding.pending_save_snapshot = None
+                    if not self._stopping and not binding._closed and tray.folder_switch_ready(owners) is True:
+                        await self._apply(snapshot, previous, original=original, folder_selected=True)
+                        return
+                    # A manual pause or an unconfirmed terminal commit must
+                    # release the freeze and keep original job ownership.
+                    # CAS cannot overwrite a later edit by another actor.
+                    rollback = await self._rollback_pending_folder(original, snapshot, previous)
+                    if not self._stopping and not binding._closed:
+                        message = FOLDER_ERRORS.get(rollback, JOBS_BUSY)
+                        binding.set_profile_notice(message, tone='warning')
+                        self._reload_shells(previous)
+            finally:
+                binding.pending_save_snapshot = None
 
     async def save(self, persist):
         """Reserve the running queues before persisting a changed profile."""
@@ -663,6 +711,9 @@ class NativeProfileActivation:
 
     async def shutdown(self):
         self._stopping = True
+        pending = self._folder_switch_task
+        if pending is not None and not pending.done():
+            await asyncio.shield(pending)
         self.current_services().begin_vault_shutdown()
         async with self._transition:
             services = self.current_services()

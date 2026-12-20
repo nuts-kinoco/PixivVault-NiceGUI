@@ -80,7 +80,7 @@ class NativeProfileView:
         self._pending_move_summary = None
         self._move_cancel_event = None
         self._moving = False
-        self._waiting_for_active_save = False
+        self.folder_switch_pending = None
         self.dialog = managed_dialog().props('persistent no-shake data-testid=native-profile-dialog')
 
         @background_tasks.await_on_shutdown
@@ -344,14 +344,14 @@ class NativeProfileView:
                 self.active_folder.set_text(str(active) if active is not None else '未設定')
                 offline_pending = (self.save_profile_settings is None and self.snapshot is not None
                                    and self.snapshot.save_parent != active)
-                if self._waiting_for_active_save:
-                    dest = str(self.draft_parent) if self.draft_parent is not None else '未設定'
-                    self.pending_folder.set_text(f'次の保存から: {dest}')
+                waiting = self.folder_switch_pending is not None and self.folder_switch_pending()
+                if waiting:
+                    self.pending_folder.set_text('保存中の1件は変更前の場所に保存されます。')
                 elif offline_pending:
                     plan = self.snapshot.save_parent
                     dest = str(plan) if plan is not None else '未設定'
                     self.pending_folder.set_text(f'原画の変更先（未反映）: {dest}')
-                self.pending_folder.set_visibility(self._waiting_for_active_save or offline_pending)
+                self.pending_folder.set_visibility(waiting or offline_pending)
         if self.model_value is not None:
             from ..egara_inference import default_model_path
             if self.draft_model:
@@ -647,16 +647,10 @@ class NativeProfileView:
 
             def on_wait():
                 if self._active and self._epoch == epoch:
-                    self._waiting_for_active_save = True
-                    self.status.set_text('保存中の作品は元の場所に保存し、次の保存から新しい場所を使います。')
+                    self.status.set_text('今後の保存先を変更しました。保存中の作品は元の場所に保存します。')
                     self._sync_values()
 
-            try:
-                saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
-            finally:
-                self._waiting_for_active_save = False
-                if self._active and self._epoch == epoch:
-                    self._sync_values()
+            saved = await self._apply_settings(lambda: self.change_save_folder(persist, on_wait=on_wait))
         else:
             saved = await self._apply_settings(lambda: self.save_profile_settings(persist))
         if not saved and self._active:
@@ -798,7 +792,7 @@ class NativeProfileView:
             if self._active and self._epoch == epoch:
                 self._busy = False
                 self._sync_values()
-        succeeded = result in ('applied', 'unchanged')
+        succeeded = result in ('applied', 'unchanged', 'folder_pending')
         if not self._active or self._epoch != epoch:
             return succeeded
         if succeeded:
@@ -807,6 +801,8 @@ class NativeProfileView:
             self._activation_pending = True
         if result == 'applied':
             ui.navigate.reload()
+        elif result == 'folder_pending':
+            return True
         elif result == 'conflict':
             self._show_conflict()
         elif result in FOLDER_ERRORS:

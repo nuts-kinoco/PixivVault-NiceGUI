@@ -121,7 +121,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
             if not move:
                 await view.choose_folder()
                 assert view.move_dialog is None or not view.move_dialog.value
-                return binding.launch_snapshot.save_parent == parent
+                return binding.store.snapshot().save_parent == parent
             original = binding.store.snapshot()
             await view.choose_storage_move()
             assert view.move_dialog.value, view.status.text
@@ -200,20 +200,20 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert await asyncio.to_thread(entered.wait, 5)
                         assert jobs.snapshot()[0].state == 'running'
                         view = panel()
-                        transition = asyncio.create_task(change(second))
-                        async with asyncio.timeout(5):
-                            while not jobs._native_exit_freeze:
-                                await asyncio.sleep(.01)
+                        assert await asyncio.wait_for(change(second), timeout=5)
                         assert '保存中の作品は元の場所' in view.status.text
-                        assert not transition.done()
-                        assert binding.store.snapshot() == before
+                        assert view.active_folder.text == str(second) and view.pending_folder.visible
+                        assert binding.launch_snapshot == before
+                        assert binding.store.snapshot().save_parent == second
+                        assert binding.store.snapshot().previous_save_parents == (first,)
                         assert not (second / STORAGE_FOLDER).exists()
+                        assert jobs.snapshot()[0].state == 'running' and jobs._native_exit_freeze
                         with pytest.raises(JobServiceError):
                             await enqueue(old, work_id=NEXT_WORK)
                     finally:
                         admit.set()
                         release.set()
-                    assert await transition
+                    await asyncio.wait_for(activation._folder_switch_task, timeout=15)
                     result = next(row for row in jobs.snapshot() if row.job_id == job.job_id)
                     archive = first / f'Test({AUTHOR}).zip'
                     assert result.state == 'done' and archive.is_file()
