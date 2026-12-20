@@ -259,10 +259,10 @@ class AuthorMediaService:
         output = []
         bridge = getattr(s,'legacy_author_bridge',None)
         legacy_known = bridge.observe_author(author_id, ()).saved if new_only and bridge is not None else {}
-        def retained_artwork_matches(row, date):
+        def retained_artwork_matches(row, date, *, allow_archive_only=True):
             return retained_save(s, 'illustration', identifier(row['id']), author_id,
                                  page_count=row.get('page_count'), illustration_type=row.get('type'),
-                                 update_date=date) is not None
+                                 update_date=date, allow_archive_only=allow_archive_only) is not None
 
         def known(row):
             wid = identifier(row['id'])
@@ -270,9 +270,9 @@ class AuthorMediaService:
             if not date:return False
             if row.get('type') == 'novel':
                 proof = self._proof('novel',wid,novel_format)
-                return ((proof is not None and self._date(media_key('novel',wid),proof) == date)
-                        or (proof is None and retained_save(s, 'novel', wid, author_id,
-                                                            output_format=novel_format) is not None))
+                # A historical novel can suppress its own duplicate, but absent
+                # historical revision must not end the remote inventory scan.
+                return proof is not None and self._date(media_key('novel',wid),proof) == date
             if row.get('type') == 2:
                 proof = self._proof('ugoira',wid,ugoira_format)
                 return ((proof is not None and self._date(media_key('ugoira',wid),proof) == date)
@@ -282,7 +282,7 @@ class AuthorMediaService:
             old = legacy_known.get(wid)
             return ((current is not None and (len(current) < 6 or current[5]) and current[3] == date) or
                     (current is None and old is not None and not old.deleted and old.files_present is True and old.update_date == date) or
-                    (current is None and old is None and retained_artwork_matches(row, date)))
+                    (current is None and old is None and retained_artwork_matches(row, date, allow_archive_only=False)))
         if target_type in ('both','illust'):
             scope.verify_current(s)
             works = (reader.get_user_works(author_id,early_exit_checker=known) if new_only

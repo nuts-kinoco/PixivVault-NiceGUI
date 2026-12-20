@@ -10,7 +10,7 @@ class RetainedAlreadySaved(ValueError):
 
 def retained_save(services, kind, work_id, author_id, *, page_count=None,
                   illustration_type=None, output_format=None, update_date=None,
-                  chapter_ids=()):
+                  chapter_ids=(), allow_archive_only=True):
     if kind == 'illustration':
         history = getattr(services, '_native_saved_artworks', None)
         if (history is None or not history.previous_parents
@@ -18,7 +18,8 @@ def retained_save(services, kind, work_id, author_id, *, page_count=None,
                 or type(illustration_type) is not int or illustration_type not in (0, 1)):
             return None
         return history.reusable_artwork(work_id, author_id, page_count, illustration_type,
-                                        update_date=update_date or None)
+                                        update_date=update_date or None,
+                                        allow_archive_only=allow_archive_only)
     if kind == 'novel':
         history = getattr(services, '_retained_novels', None)
         if history is None or not output_format:

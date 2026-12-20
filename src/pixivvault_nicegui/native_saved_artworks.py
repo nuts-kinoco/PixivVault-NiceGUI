@@ -272,7 +272,8 @@ class NativeSavedArtworks:
         return self.reusable_artwork(selection.work_id, selection.author_id, selection.page_count,
                                      selection.illustration_type, update_date=update_date)
 
-    def reusable_artwork(self, work_id, author_id, page_count, illustration_type, *, update_date=None):
+    def reusable_artwork(self, work_id, author_id, page_count, illustration_type, *, update_date=None,
+                         allow_archive_only=True):
         with self._lock:
             candidate_roots = (self.previous_parents if self._historical_candidates is None
                                else self._historical_candidates.get(work_id, ()))
@@ -290,7 +291,7 @@ class NativeSavedArtworks:
                     relative, receipt, digest, saved_date, _ = result
                     storage = getattr(reader, 'author_storage', None)
                     external = getattr(storage, 'external', {}).get(work_id)
-                    archive_only = (saved_date is None and external is not None
+                    archive_only = (allow_archive_only and saved_date is None and external is not None
                                     and external[0] == relative and reader._generations.current(work_id) is None)
                     if (receipt['page_count'] != page_count or
                             receipt['illustration_type'] != illustration_type or
