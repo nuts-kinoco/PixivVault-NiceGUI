@@ -34,9 +34,14 @@ class TwoWorkWire(DownloadWire):
     batch_author = False
     unexpected = ()
 
+    def __init__(self):
+        super().__init__()
+        self.paths = []
+
     def response(self, method, url, headers, data):
         parts = urlsplit(url)
         path = parts.path
+        self.paths.append(path)
         if self.batch_author and path == f'/ajax/user/{AUTHOR}/profile/all':
             return 200, 'application/json', json.dumps(dict(error=False, body={'illusts': {WORK: None}, 'manga': {}})).encode()
         if self.batch_author and path == f'/ajax/user/{AUTHOR}/profile/illusts':
@@ -170,6 +175,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert {row.work_id for row in initial.library_snapshot().works} == {WORK}
                         new_job = await enqueue(initial, AFTER_WORK)
                         assert (await asyncio.to_thread(terminal, initial.static_jobs, new_job.job_id)).state == 'done'
+                        assert f'/ajax/illust/{NEXT_WORK}' not in wire.paths
                     else:
                         assert binding.store.snapshot().save_drain is None
                         expected = {WORK, NEXT_WORK} if case == 'd3-restart-batch' else {WORK}
