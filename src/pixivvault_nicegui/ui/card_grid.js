@@ -224,6 +224,7 @@ export default {
                :data-testid="'recommend-open-' + card.kind + '-' + card.work_id"
                @click="openCard(card)" @keydown="onKey($event, card)">
             <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
+                               :data-testid="card.src ? 'recommend-thumb-' + card.kind + '-' + card.work_id : undefined"
                                :overlay="card.visual_src?.startsWith('data:image/png;base64,') ? card.visual_src : null"
                                :hide_original="card.hide_original"
                                :missing_label="card.missing_label" missing_icon="image_not_supported"

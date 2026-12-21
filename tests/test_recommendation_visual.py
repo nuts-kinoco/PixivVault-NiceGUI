@@ -49,9 +49,8 @@ async def test_twelve_initial_cards_and_only_changed_shelf_rebuilt(tmp_path):
             view = await open_view(services)
 
             def cards(kind):
-                prefix = f'recommend-open-{kind}-'
-                return [el.id for el in view.body.descendants()
-                        if (el.props.get('data-testid') or '').startswith(prefix)]
+                return [(binding.grid.id, card['key']) for binding in view._action_bindings[kind]
+                        for card in binding.grid.props['cards']]
 
             certain, superlike = cards('certain'), cards('superlike')
             assert len(certain) == len(superlike) == 12
@@ -802,8 +801,8 @@ async def test_view_exposure_record_failure_stays_off_ui_thread(tmp_path, monkey
     try:
         with client:
             view = await open_view(services)
-            assert any(node.props.get('data-testid') == 'recommend-work-certain-12'
-                       for node in view.body.descendants())
+            assert any(card['work_id'] == '12' for binding in view._action_bindings['certain']
+                       for card in binding.grid.props['cards'])
             assert await asyncio.to_thread(started.wait, 5)
             assert all(tid != get_ident() for tid in threads)
             await asyncio.to_thread(worker.flush_events, require_complete=False)

@@ -214,6 +214,34 @@ def test_anonymous_recommend_slot_keyboard_menu_and_focus(page):
     expect(page.get_by_test_id('slot-event')).to_have_text('bookmark:slot-token')
 
 
+@pytest.mark.parametrize('kind', ['superlike', 'certain'])
+def test_recommend_trigger_is_overlaid_on_each_actual_shelf_card(page, kind):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf?kind=' + kind)
+    tile = page.get_by_test_id(f'recommend-work-{kind}-slot-a')
+    card = tile.get_by_test_id(f'recommend-open-{kind}-slot-a')
+    trigger = tile.get_by_test_id(f'recommend-pixiv-context-{kind}-slot-a-open')
+    expect(card).to_be_visible()
+    anchor = trigger.locator('..')
+    assert anchor.evaluate('''e => {
+        const css = getComputedStyle(e);
+        return css.position === 'absolute' && css.top === '4px' && css.right === '4px';
+    }''')
+    card.focus()
+    card.press('Shift+F10')
+    expect(page.get_by_test_id(f'recommend-pixiv-context-{kind}-slot-a')).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(card).to_be_focused()
+
+
+def test_available_thumbnail_keeps_card_test_identifier(page):
+    page, expect = page
+    # The anonymous URL is intentionally absent; no image is created or read.
+    thumb = page.get_by_test_id('recommend-thumb-test-slot-b')
+    expect(thumb).to_have_count(1)
+    expect(page.get_by_test_id('recommend-thumb-test-slot-a')).to_have_count(0)
+
+
 def test_actual_shelf_opens_menu_and_blocks_unavailable_pixiv_actions(page):
     page, expect = page
     page.goto(ORIGIN + '/shelf')
