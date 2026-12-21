@@ -79,6 +79,7 @@ class DemoShell:
         self._startup_bookmarks_host = None
         self._startup_bookmarks_timer = None
         self._startup_bookmarks_version = None
+        self._startup_bookmarks_partial = False
         self._startup_bookmark_restore_scope = None
         self.failed_records = None
         self.duplicate_view = None
@@ -823,8 +824,12 @@ class DemoShell:
                                        self.services.bookmark_local_snapshot(),
                                        self.services.bookmark_cache_fetched_at)
             self._startup_bookmarks_version = token
+            self._startup_bookmarks_partial = token is not None and bool(
+                getattr(self.services, 'bookmark_snapshot_is_partial', False))
             view.refresh()
-        if view.state.has_remote_cache:
+        if view.state.has_remote_cache and self._startup_bookmarks_partial:
+            message = '保存作品を確認中です。保存済みの表示分のみです。全件の更新は確認完了後に行えます。'
+        elif view.state.has_remote_cache:
             message = '保存作品を確認中です。保存済みの一覧だけ表示しています。'
         elif self._startup.failed:
             message = '保存作品を確認できませんでした。ブックマーク一覧の読み込みを保留しています。'
@@ -857,6 +862,17 @@ class DemoShell:
         if view is self._startup_bookmarks_host:
             self._refresh_startup_bookmarks()
 
+    def _persist_startup_displayed_bookmarks(self, work_ids):
+        # The visible page may retain metadata, not open images or send requests.
+        # Never persist an old view after ownership/epoch was superseded.
+        token = self._startup_bookmarks_version
+        if (self.closed or self.services.closing or self._startup_bookmarks_partial
+                or token is None or token is not self._startup_bookmark_token()):
+            return
+        save_rows = getattr(self.services, 'persist_displayed_bookmark_rows', None)
+        if save_rows is not None:
+            save_rows(token, work_ids)
+
     def _ensure_startup_bookmarks(self):
         if self._startup_bookmarks_host is None:
             from ..bookmark_state import BookmarkState
@@ -865,6 +881,9 @@ class DemoShell:
             # Existing bookmark surface, but no image, open, refresh, author,
             # download, or other callbacks that could do native work.
             view = BookmarkView(BookmarkState(), standalone=True, can_open=lambda _: False)
+            if hasattr(view, 'partial_snapshot'):
+                view.partial_snapshot = lambda: self._startup_bookmarks_partial
+                view.on_displayed_rows = self._persist_startup_displayed_bookmarks
             with self.content:
                 view.apply_card_size(self.card_size)
                 view.render()
@@ -882,6 +901,7 @@ class DemoShell:
             self._startup_bookmarks_host.root.delete()
             self._startup_bookmarks_host = None
         self._startup_bookmarks_version = None
+        self._startup_bookmarks_partial = False
         self._startup_bookmark_restore_scope = None
 
     def _ensure_bookmarks_host(self):
