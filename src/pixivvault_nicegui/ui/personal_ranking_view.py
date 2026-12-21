@@ -46,7 +46,7 @@ def _wire_tag_input(control, submit):
         }''')
 
 
-def _sync_tag_chips(row, chips, tags, remove, testid):
+def _sync_tag_chips(row, chips, tags, remove, testid, entry):
     for tag in chips.keys() - set(tags):
         chips.pop(tag).delete()
     with row:
@@ -54,9 +54,14 @@ def _sync_tag_chips(row, chips, tags, remove, testid):
             if tag not in chips:
                 with ui.row().classes('pv-chip items-center no-wrap gap-1') as chip:
                     ui.label(tag)
-                    button = ui.button(icon='close', on_click=lambda _, value=tag: remove(value))
+                    button = ui.button(icon='close')
                     button.props(f'flat dense round size=xs data-testid={testid}').classes('pv-hit28')
                     button.props['aria-label'] = f'{tag} を解除'
+                    def remove_chip(event, value=tag):
+                        remove(value)
+                        if event.args and entry.client.has_socket_connection:
+                            entry.run_method('focus')
+                    button.on('click', remove_chip, js_handler='event => emit(event.detail === 0)')
                 chips[tag] = chip
             chip = chips[tag]
             if row.default_slot.children[index] is not chip:
@@ -82,7 +87,7 @@ class _ConditionTags:
         tags = tuple(dict.fromkeys(tag for line in text.splitlines() if (tag := line.strip())))
         if tags != self._tags:
             self._tags = tags
-            _sync_tag_chips(self.row, self._chips, tags, self.remove, 'personal-remove-condition-tag')
+            _sync_tag_chips(self.row, self._chips, tags, self.remove, 'personal-remove-condition-tag', self.input)
             if notify:
                 self._on_change()
 
@@ -380,7 +385,7 @@ class PersonalRankingView(RankingView):
 
     def _render_selected_tags(self):
         _sync_tag_chips(self.tag_chips, self._tag_chip_nodes, self._selected_tags,
-                        self.remove_tag, 'personal-remove-tag')
+                        self.remove_tag, 'personal-remove-tag', self.tags)
 
     def selected_tags(self):
         return self._selected_tags

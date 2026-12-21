@@ -54,6 +54,18 @@ def serve():
     def ready():
         return 'ready'
 
+    @ui.page('/fixture/ranking')
+    def ranking():
+        from pixivvault_nicegui.ui.personal_ranking_view import PersonalRankingView
+        from test_y_ranking_personal_20261118 import make
+
+        ui.add_css(CSS)
+        ui.dark_mode()
+        services, _ = make()
+        ui.context.client.on_delete(services.close)
+        view = PersonalRankingView(services, initially_active=True)
+        view.open_with_tag('fixture')
+
     @ui.page('/')
     def page(transition_ms: int = 300, native: bool = False, delay_heading: bool = False,
              early_choice: bool = False, startup_pending: bool = False):
@@ -281,6 +293,38 @@ def test_d3_startup_promotion_preserves_dialog_focus_scroll_and_disclosure(page)
     after = _sample(page, 'preferences-dialog')
     assert after['scroll'] == before['scroll'] and after['count'] == before['count'] == 1
     _record('d3-startup-promotion', before=before, after=after)
+
+
+@pytest.mark.parametrize('theme', ['dark', 'light'])
+def test_d3_ranking_condition_keyboard_and_borrowed_r18(page, theme):
+    from playwright.sync_api import expect
+
+    page.emulate_media(color_scheme=theme)
+    page.goto(ORIGIN + '/fixture/ranking')
+    page.wait_for_function('window.did_handshake === true')
+    page.get_by_test_id('personal-filter-toggle').click()
+    field = page.get_by_role('textbox', name='含むタグ')
+    field.fill('混在')
+    field.dispatch_event('keydown', dict(key='Enter', code='Enter', isComposing=True))
+    expect(field).to_have_value('混在')
+    field.press('Enter')
+    expect(field).to_have_value('')
+    field.evaluate('''(node, text) => {
+        const payload = new DataTransfer();
+        payload.setData('text/plain', text);
+        node.dispatchEvent(new ClipboardEvent('paste', {bubbles: true, cancelable: true, clipboardData: payload}));
+    }''', '混在\nTag\ntag')
+    expect(page.get_by_test_id('personal-remove-condition-tag')).to_have_count(3)
+    remove = page.get_by_role('button', name='Tag を解除', exact=True)
+    remove.focus()
+    remove.press('Enter')
+    expect(field).to_be_focused()
+    expect(page.get_by_test_id('personal-remove-condition-tag')).to_have_count(2)
+    field.press('Escape')
+    expect(field).to_be_visible()
+    r18 = page.get_by_role('switch', name='R-18')
+    expect(r18).to_be_disabled()
+    expect(r18).to_have_accessible_description('借用検索（原 API）では R-18 絞り込みが適用されません')
 
 
 @pytest.mark.parametrize('method,close_action', [('pointer', 'button'), ('keyboard', 'escape')])
