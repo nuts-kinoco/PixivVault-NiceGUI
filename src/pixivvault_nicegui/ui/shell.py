@@ -258,6 +258,10 @@ class DemoShell:
                 self.client.on_connect(self._finish_startup)
             else:
                 self._build_view_history()
+                if self._startup is not None and not getattr(self._startup, 'background_done', True):
+                    self._startup_notice = ui.label('保存作品とうごイラを確認中です。').props(
+                        'role=status data-testid=startup-check')
+                    self.client.on_connect(self._watch_startup_background)
         self._attach_auth_status()
         self._visual_timer = (ui.timer(1.0, self._sync_visual_preference)
                               if getattr(services, 'visual_preference_available', False) else None)
@@ -297,11 +301,14 @@ class DemoShell:
             return
         if not self._startup.ready:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
-            view = self._startup_preferences_view
+            view = getattr(self, '_startup_preferences_view', None)
             if view is not None and view.opened:
                 view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
             return
-        self._startup_notice.delete()
+        if getattr(self._startup, 'background_done', True):
+            self._startup_notice.delete()
+        else:
+            self._startup_notice.set_text('保存作品とうごイラを確認中です。')
         self._cookie_help.set_text(self._cookie_banner_text())
         with self.root:
             self._build_view_history()
@@ -317,7 +324,10 @@ class DemoShell:
         if getattr(self, '_startup_preferences_view', None) is not None:
             view = self._startup_preferences_view
             if view.opened:
-                view.readonly_reason_label.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
+                view.readonly_reason_label.set_text(
+                    '保存作品の確認が終わりました。変更するには設定を開き直してください。'
+                    if getattr(self._startup, 'background_done', True)
+                    else '保存作品を確認中のため、今は設定を見るだけです。')
         if getattr(self, '_startup_bookmarks_host', None) is not None:
             query = self._startup_bookmarks_host.state.query
             self._close_startup_bookmarks()
@@ -333,6 +343,46 @@ class DemoShell:
                 and self._tab_available(deferred_tab)):
             self._show_startup_tab(deferred_tab)
         self.automation.show_hint()
+        if not getattr(self._startup, 'background_done', True):
+            await self._watch_startup_background()
+
+    async def _watch_startup_background(self):
+        try:
+            await self._startup.drain(include_background=True)
+        except asyncio.CancelledError:
+            if not self._startup.background_cancelled or self.services.closing:
+                raise
+        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+            return
+        if not self._startup.ready:
+            self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
+            self.view_history_button.disable()
+            self.automation.button.disable()
+            self.automation.settings_button.disable()
+            history = getattr(self, 'view_history', None)
+            if history is not None:
+                history.forget_resume()
+                history.viewer.close_viewer(restore_focus=False)
+                history.dialog.close()
+            dialog = getattr(self.automation, 'dialog', None)
+            if dialog is not None:
+                dialog.close()
+            for key, button in self.buttons.items():
+                button.set_enabled(self._tab_available(key))
+            view = self._startup_preferences_view
+            if view is not None and view.opened:
+                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
+            if self.active_tab != 'download':
+                self._show_startup_tab('download')
+            return
+        self._startup_notice.delete()
+        view = getattr(self, '_startup_preferences_view', None)
+        if view is not None and view.opened:
+            view.readonly_reason_label.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
+        for view in (getattr(self, 'library', None), getattr(self, 'bookmarks_host', None)):
+            refresh = getattr(view, 'reload', None)
+            if callable(refresh) and getattr(view, 'active', False):
+                refresh(preserve=True, after_viewer=True)
 
     def _build_db_banner(self):
         production, text = db_status(self.services)

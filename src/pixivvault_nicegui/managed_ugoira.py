@@ -1159,6 +1159,7 @@ class ManagedUgoiraJobs:
         self._deferred_recover_job_ids = ()
         if not pending:
             return ()
+        failures = []
 
         def make_step(job_id: str):
             def step(stop_check):
@@ -1172,12 +1173,22 @@ class ManagedUgoiraJobs:
                     return
                 try:
                     self._recover_one_job(job, checkpoint)
-                except JobCancelled:
-                    return
+                except JobCancelled as error:
+                    if self._closed or self._closing or stop_check():
+                        return
+                    if not failures:
+                        failures.append(error)
+                except Exception as error:
+                    if not failures:
+                        failures.append(error)
             return step
 
         steps = [make_step(jid) for jid in pending]
-        steps.append(lambda _stop: self.flush_verify_cache())
+        def finish(_stop):
+            self.flush_verify_cache()
+            if failures:
+                raise ManagedUgoiraError('background verification failed') from failures[0]
+        steps.append(finish)
         return tuple(steps)
 
     def close(self, *, timeout=10.0):

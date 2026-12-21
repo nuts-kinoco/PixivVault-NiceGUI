@@ -16,6 +16,7 @@ from .image_concurrency import DisplayImageConcurrency
 from .media import DemoImageCatalog
 from .library_fixtures import build_library_fixture
 from .library_models import LibrarySnapshot
+from .saved_media_guard import require_verified_startup
 from .library_media_registry import LibraryImageRegistry
 from contextlib import asynccontextmanager, contextmanager
 
@@ -1081,11 +1082,13 @@ class ApplicationServices:
         return tuple(values)
 
     def saved_ugoira_library(self):
+        require_verified_startup(self)
         retained = getattr(self, '_retained_ugoira', None)
         return (retained.library(self.ugoira) if retained is not None
                 else self.ugoira.library() if self.ugoira is not None else ())
 
     def play_saved_ugoira(self, entry):
+        require_verified_startup(self)
         retained = getattr(self, '_retained_ugoira', None)
         if retained is not None:
             return retained.playback(self.ugoira, entry)
@@ -2090,6 +2093,7 @@ class ApplicationServices:
         admitted, the save drains even if the viewer leaves.
         Shutdown joins the barrier before closing the owner/HTTP client.
         """
+        require_verified_startup(self)
         from .managed_viewer_page import selection
         selection(work_id, page_no, page_count, author_id)
         if source_identity is not None:
@@ -2106,6 +2110,7 @@ class ApplicationServices:
 
         def save():
             with self._viewer_page_lock:
+                require_verified_startup(self)
                 if self.closing:raise RuntimeError('application closing')
                 if (self.live_client is not reader or self.managed_downloads is not owner
                         or (is_current is not None and not is_current())):
@@ -2133,6 +2138,7 @@ class ApplicationServices:
             if len(urls)!=saved.source_page_count:raise ValueError('original page metadata changed')
             return urlsplit(urls[saved.page_no]).path.rsplit('/',1)[-1]
         try:
+            require_verified_startup(self)
             name=publish(self.save_exports,saved,
                 use_work_folder=self.preferences.get_setting('use_work_folder','0')=='1',original_loader=original)
             return replace(saved,export_manifest=name)
@@ -2142,6 +2148,7 @@ class ApplicationServices:
             return replace(saved,export_error=True)
 
     async def save_viewer_gif(self,display,*,is_current=None):
+        require_verified_startup(self)
         from .viewer_gif import save_gif,DisplayedGif
         if type(display) is not DisplayedGif or self.closing or self.managed_downloads is None:
             raise RuntimeError('displayed GIF unavailable')
@@ -2150,6 +2157,7 @@ class ApplicationServices:
 
         def save():
             with self._viewer_page_lock:
+                require_verified_startup(self)
                 if self.closing:raise RuntimeError('application closing')
                 if (self.live_client is not reader or self.managed_downloads is not owner
                         or (is_current is not None and not is_current())):
@@ -3391,6 +3399,7 @@ class ApplicationServices:
 
     def library_snapshot(self) -> LibrarySnapshot:
         """Return the last successful immutable snapshot; never read SQLite on the UI loop."""
+        require_verified_startup(self)
         if self.closing:
             raise RuntimeError("application services are closed")
         history = getattr(self, 'discovery', None) or getattr(self, 'learning', None)
@@ -3598,6 +3607,15 @@ class ApplicationServices:
         self._cached_local_bookmarks = visible_local
         unreadable = tuple(getattr(catalog, 'unreadable_works', ()))
         self._managed_unreadable_works = unreadable
+        startup = getattr(self, 'media_startup', None)
+        if startup is None or getattr(startup, 'background_done', True):
+            self._log_managed_unreadable()
+        discovery = getattr(self, 'discovery', None)
+        if discovery is not None and self.local_tag_view is not None and not self.closing:
+            discovery.refresh_saved_seeds()
+
+    def _log_managed_unreadable(self):
+        unreadable = self._managed_unreadable_works
         if unreadable:
             if unreadable != self._last_logged_unreadable_works:
                 from .shared_events import emit_shared
@@ -3605,9 +3623,6 @@ class ApplicationServices:
                 self._last_logged_unreadable_works = unreadable
         else:
             self._last_logged_unreadable_works = ()
-        discovery = getattr(self, 'discovery', None)
-        if discovery is not None and self.local_tag_view is not None and not self.closing:
-            discovery.refresh_saved_seeds()
 
     def _observe_managed_unreadable(self, unreadable, verify_pages):
         if not verify_pages:
@@ -3630,6 +3645,10 @@ class ApplicationServices:
 
     def managed_unreadable_notice(self) -> str:
         """Fixed-format status text for managed works excluded from the library list."""
+        startup = getattr(self, 'media_startup', None)
+        if startup is not None and not getattr(startup, 'background_done', True):
+            return ('保存データを確認できませんでした。保存先を確認して再起動してください。'
+                    if getattr(startup, 'failed', False) else '保存作品を確認中です。')
         from .managed_downloads import format_unreadable_managed_works_notice
         return format_unreadable_managed_works_notice(self._managed_unreadable_works)
 

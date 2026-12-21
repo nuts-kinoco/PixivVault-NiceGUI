@@ -53,6 +53,15 @@ class NativeMediaStartup:
     def cancel_background(self):
         self._stop_background.set()
 
+    def _fail_background(self, services):
+        if services.closing:
+            return
+        self.ready = False
+        if not self.failed:
+            self.failed = True
+            from .shared_events import emit_shared
+            emit_shared(services, '保存データを確認できませんでした。保存先を確認して再起動してください。', level='error')
+
     async def _recover(self, services):
         bg_factories = ()
         deferred_ids = ()
@@ -86,8 +95,12 @@ class NativeMediaStartup:
                     self._run_background(services, deferred_ids, bg_factories))
             elif self._stop_background.is_set() or services.closing:
                 self.background_cancelled = True
+                self._fail_background(services)
             else:
                 self.background_done = True
+                notify = getattr(services, '_log_managed_unreadable', None)
+                if callable(notify):
+                    notify()
         except Exception:
             # Never promote a partially verified library or enable dependent actions.
             self.failed = True
@@ -98,7 +111,6 @@ class NativeMediaStartup:
 
     async def _run_background(self, services, deferred_ids, bg_factories):
         stop_check = lambda: self._stop_background.is_set() or services.closing
-        found_unreadable = False
         try:
             if deferred_ids:
                 chunk_size = max(1, int(self.chunk_size))
@@ -114,8 +126,6 @@ class NativeMediaStartup:
                         verified, unreadable, interrupted = await asyncio.to_thread(
                             verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
                         self.background_verified_count += verified
-                        if unreadable:
-                            found_unreadable = True
                         if interrupted or stop_check():
                             self.background_cancelled = True
                             return
@@ -136,7 +146,7 @@ class NativeMediaStartup:
                         return
                     if self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
-            if found_unreadable and not stop_check():
+            if deferred_ids and not stop_check():
                 try:
                     await services.refresh_library_snapshot()
                 except RuntimeError:
@@ -148,12 +158,21 @@ class NativeMediaStartup:
                 self.background_cancelled = True
                 return
             self.background_done = True
+            notify = getattr(services, '_log_managed_unreadable', None)
+            if callable(notify):
+                notify()
+        except asyncio.CancelledError:
+            self._stop_background.set()
+            self.background_cancelled = True
+            raise
         except Exception:
             if stop_check():
                 self.background_cancelled = True
             else:
                 self.background_failed = True
         finally:
+            if self.background_failed or self.background_cancelled:
+                self._fail_background(services)
             writer = getattr(services, 'managed_downloads', None)
             flush = getattr(writer, 'flush_verify_cache', None)
             if callable(flush) and not getattr(writer, 'closed', False):

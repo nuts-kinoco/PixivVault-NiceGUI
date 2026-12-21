@@ -12,6 +12,7 @@ from .legacy_zip_export import (LegacyZipExporter,author_zip_candidates,largest_
 from .managed_downloads import _safe_path,_write as _raw_write,_read_bounded as _raw_read,_json_unique,_fsync_dir
 from .job_service import JobService,UNFINISHED
 from .job_failure import job_failure_code, job_failure_text, TargetExistsConflict
+from .saved_media_guard import SavedMediaCheckpoint, require_verified_startup
 
 
 def _write(path,data):return _raw_write(native_io_path(path),data)
@@ -127,6 +128,7 @@ class SaveExports:
         return [row for row in rows if pages[row[1]['work_id']]]
 
     def _author_page_snapshot(self,aid):
+        require_verified_startup(self.s)
         snapshot=self.s.managed_downloads.catalog_snapshot()
         rows=sorted([(rel,row,sha) for rel,row,sha in snapshot.receipts
                      if row['author_id']==aid],key=lambda r:r[1]['work_id'])
@@ -141,6 +143,7 @@ class SaveExports:
                         and tuple(pages)==actual[wid] for wid,pages in value.items()))
 
     def _static_page_state(self,identity,*,validate_filter=True):
+        require_verified_startup(self.s)
         owner=self.s.managed_downloads;wid=identity['work_id']
         current=owner.verified_saved_receipt(wid)
         if (current is None or (current[0],current[2])!=(identity['relative'],identity['sha256'])
@@ -479,6 +482,7 @@ class SaveExports:
                 and getattr(self._dependency_local,'batch',None) is value)
 
     def enqueue(self,kind,identity,*,dependencies=...):
+        require_verified_startup(self.s)
         identity=self._pin_page_selection(kind,identity)
         with self.lock:
             if kind=='auto-zip':
@@ -553,6 +557,7 @@ class SaveExports:
                 return job
 
     def scan(self):
+        require_verified_startup(self.s)
         if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
             return
         self._cycle_errors={};self._cycle_warnings={}
@@ -670,6 +675,7 @@ class SaveExports:
         return self._publication_completed(job)
 
     def scan_authors(self,author_id=None):
+        require_verified_startup(self.s)
         if getattr(self.s.managed_downloads, 'author_storage', None) is not None:
             return set()
         source=getattr(self.s.author_media,'completed_projection_sources',None)
@@ -739,6 +745,7 @@ class SaveExports:
             publish_bytes(path,packet(identity),verify)
 
     def enqueue_media(self,kind,wid,fmt,expected_author_id=None,*,dependencies=...):
+        require_verified_startup(self.s)
         from .bookmark_projection import snapshot
         account=self.account
         if not account:raise ValueError('bookmark account required')
@@ -752,6 +759,7 @@ class SaveExports:
         return self.enqueue('bookmark-projection',identity,dependencies=dependencies)
 
     def scan_media(self,*,dependencies=...):
+        require_verified_startup(self.s)
         if self.account is None:return
         if self._valid_dependencies(dependencies):return self._scan_media_batch(dependencies)
         pending=self._author_dependencies()
@@ -1223,9 +1231,10 @@ class SaveExports:
         return True
 
     def run(self,job,context):
+        require_verified_startup(self.s)
         from .job_service import JobCancelled
         self._io_operation='verify_export_intent'
-        try:return self._run(job,context)
+        try:return self._run(job,SavedMediaCheckpoint(self.s,context))
         except JobCancelled:raise
         except Exception as error:
             record_io_failure(native_io_path(self.root),job,error,self._io_operation)

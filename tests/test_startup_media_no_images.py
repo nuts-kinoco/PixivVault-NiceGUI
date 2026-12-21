@@ -22,8 +22,12 @@ async def test_priority_finishes_before_deferred_chunks():
         calls.append(('chunk', tuple(chunk), flush))
         return len(chunk), False, False
 
+    async def refresh_all():
+        calls.append(('publish',))
+
     services = SimpleNamespace(closing=False, native_profile=SimpleNamespace(start_startup_auth_check=lambda: None),
-                               refresh_library_snapshot_startup=refresh, verify_managed_works_chunk=verify)
+                               refresh_library_snapshot_startup=refresh, verify_managed_works_chunk=verify,
+                               refresh_library_snapshot=refresh_all)
     startup = NativeMediaStartup(priority_limit=1, chunk_size=2, yield_seconds=0)
     startup.start(services)
     await startup.drain(include_background=True)
@@ -31,7 +35,7 @@ async def test_priority_finishes_before_deferred_chunks():
     assert startup.priority_verified_ids == (priority,)
     assert startup.background_verified_count == 5
     assert calls == [('priority', 1), ('chunk', items[:2], False),
-                     ('chunk', items[2:4], False), ('chunk', items[4:], True)]
+                     ('chunk', items[2:4], False), ('chunk', items[4:], True), ('publish',)]
 
 
 @pytest.mark.asyncio
@@ -48,7 +52,7 @@ async def test_cancelled_background_does_not_run_deferred_chunks():
     startup.cancel_background()
     startup.start(services)
     await startup.drain(include_background=True)
-    assert startup.ready and startup.background_cancelled and not startup.background_done
+    assert startup.failed and not startup.ready and startup.background_cancelled and not startup.background_done
 
 
 @pytest.mark.parametrize('changed', ['digest', 'folder', 'files', 'bound', 'missing'])

@@ -1096,7 +1096,6 @@ class ManagedPixivDownloads:
                         continue
                     rows.append((relative, verified_receipt, verified_digest))
                 else:
-                    rows.append((relative, receipt, digest))
                     deferred_ids.append(wid)
             after = self._generations.state_snapshot()
             if self.closed:
