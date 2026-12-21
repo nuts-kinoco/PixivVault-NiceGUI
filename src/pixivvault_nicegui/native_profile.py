@@ -31,6 +31,7 @@ PROFILE_DB = 'profile.sqlite3'
 STORAGE_FOLDER = 'PixivVault-NiceGUI'
 JOBS_BUSY = '処理中または待機中のジョブがあります。完了するか、ジョブ一覧で停止してからもう一度お試しください。'
 FOLDER_ERRORS = {
+    'folder_stopped': '保存先を変更できませんでした。元の保存先を使います（取得停止中）',
     'folder_cookie': 'Cookieを読み込めないため保存先を変更できません。Cookieファイルを選び直してください。',
     'folder_storage': '取得停止履歴または保存先の所有を確認できません。元の設定を維持しました。別のフォルダを選んでください。',
     'folder_failed': '新しい保存先を開けないため元の設定に戻しました。フォルダの場所と書き込み権限を確認してください。',

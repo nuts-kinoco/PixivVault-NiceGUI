@@ -395,6 +395,10 @@ class NativeProfileActivation:
             values = binding.store.native_kwargs(candidate)
             validate_profile_boundaries(binding.store.root, candidate, values)
             binding.shared_network_stop_scope._check_owner()
+            if original.save_parent is not None and destination != original.save_parent:
+                # A folder change cannot create a new admission path around a
+                # STOP or an unconfirmed shared request.
+                binding.managed_network_stop_scope.require_allowed()
             if destination is not None:
                 retry_startup_lock(lambda: prepare_native_storage_binding(
                     binding.managed_network_stop_scope, destination),
@@ -553,11 +557,13 @@ class NativeProfileActivation:
                 # Base profile + target verification must precede the CAS.
                 # Killing the process between intent and CAS still leaves the
                 # original settings; an unsafe target can never persist.
-                from .managed_network_stop_gate import ManagedNetworkGateStorageError
+                from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
                 try:
                     await asyncio.to_thread(self._preflight_save_folder, original, destination)
                 except NativeProfileConflict:
                     return 'conflict'
+                except ManagedNetworkStopped:
+                    return 'folder_stopped'
                 except ManagedNetworkGateStorageError:
                     return 'folder_storage'
                 except Exception:
@@ -1169,7 +1175,8 @@ class NativeProfileActivation:
             binding.set_profile_notice(MOVE_KEEP_ORIGINAL_NOTICE, tone='positive')
         elif folder_selected and changing_folder and snapshot.save_parent is not None:
             binding.set_profile_notice(
-                '今後の保存先を変更しました。保存済みの作品はそのまま開けます。', tone='positive')
+                '保存先を変更しました。実行中のジョブは元の保存先へ完走します（既存作品は移動しません）',
+                tone='positive')
         self._restart_auth_after_reopen(imported=imported and not failure)
         self._reload_shells(previous)
         return failure or 'applied'

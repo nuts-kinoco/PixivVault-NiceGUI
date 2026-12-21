@@ -66,6 +66,7 @@ async def download(services):
 
 @pytest.mark.parametrize('case', [
     'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
+    'd3-stopped',
 ])
 def test_live_folder(tmp_path, monkeypatch, case):
     register = bootstrap.register_pages
@@ -146,6 +147,21 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 panel().pick_file = lambda: cookie
                 await panel().choose_cookie()
                 old = await check(first)
+                if case == 'd3-stopped':
+                    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+
+                    before = binding.store.snapshot()
+
+                    def stopped():
+                        raise ManagedNetworkStopped(429)
+
+                    with monkeypatch.context() as override:
+                        override.setattr(binding.managed_network_stop_scope, 'require_allowed', stopped)
+                        assert not await change(second)
+                    assert '取得停止中' in panel().status.text
+                    assert binding.store.snapshot() == before and activation.current_services() is old
+                    assert not (second / STORAGE_FOLDER).exists()
+                    return
                 if case == 'convert':
                     assert [row.work_id for row in old.library_snapshot().works] == ['123']
                     assert not list(first.glob('*.zip'))
