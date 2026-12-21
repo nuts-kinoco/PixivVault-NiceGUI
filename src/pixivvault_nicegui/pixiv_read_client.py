@@ -2603,6 +2603,7 @@ class PublicImageReadClient:
     _confirm_gate_admission=LivePixivReadClient._confirm_gate_admission
     _retry_policy=LivePixivReadClient._retry_policy
     _get_once=LivePixivReadClient._get_once
+    _get_once_impl=LivePixivReadClient._get_once_impl
     get_display_image_bytes=LivePixivReadClient.get_display_image_bytes
     set_display_image_concurrency=LivePixivReadClient.set_display_image_concurrency
     get_image_bytes=LivePixivReadClient.get_image_bytes
