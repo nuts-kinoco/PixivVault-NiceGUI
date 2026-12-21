@@ -655,7 +655,7 @@ class UnifiedDownloadView:
         self._details_hidden()
         opener = self._details_opener or self.details_button
         if not self.closed and self.active and opener is not None:
-            focus_after_dialog(self.client, f'#{opener.html_id}')
+            focus_after_dialog(self.client, f'#{opener.html_id}', dialog=self.dialog)
 
     def _set_legacy_active(self):
         if self.legacy is not None:

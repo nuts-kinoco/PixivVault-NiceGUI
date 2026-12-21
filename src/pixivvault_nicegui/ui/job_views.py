@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import math
 import re
 from threading import Event
@@ -746,7 +747,7 @@ class QueueView:
             # The opener was disabled while confirming. If clearing removed
             # the final error, return to the still-available refresh control.
             focus_after_dialog(self.client, f'#{self.failure_clear.html_id}',
-                               f'#{self.refresh_button.html_id}')
+                               f'#{self.refresh_button.html_id}', dialog=dialog)
 
     async def apply_failure_action(self, action, targets):
         service = self._visible_jobs
@@ -835,7 +836,8 @@ class QueueView:
             await self.bulk("delete", event.args.get("epoch"), selection_revision, frozen)
         if not self.closed and self.active:
             focus_after_dialog(self.client, f'#{self.bulk_delete_button.html_id}',
-                               f'#{self.select_mode_button.html_id}')
+                               f'#{self.select_mode_button.html_id}',
+                               f'#{self.queue_heading.html_id}', dialog=dialog)
 
     async def bulk(self, action, epoch=None, selection_revision=None, frozen=None):
         service = self._visible_jobs
@@ -906,6 +908,7 @@ class QueueView:
                         }}""")
                     checkbox = ui.checkbox(value=job.job_id in self.selected).props(
                         f"data-testid=job-select data-job-id={job.job_id} data-selection-revision={self.selection_revision}")
+                    checkbox.props["data-pv-focus-key"] = f"job:{self.prefix}:{job.job_id}:select"
                     checkbox.on("update:model-value", lambda e, jid=job.job_id: self._select_job_event(e, jid),
                         js_handler=f"""value => {{const d=document.getElementById('{self.root.html_id}').dataset;
                             emit({{value,epoch:d.epoch,selectionRevision:d.selectionRevision,
@@ -945,6 +948,7 @@ class QueueView:
                                         button = ui.button("", icon=ORDER_ICONS[action], color=None).classes('pv-hit28').props(
                                             f"flat dense data-testid=job-{action.replace('_', '-')} data-action={action} data-job-id={job.job_id}")
                                         button.props["aria-label"] = label
+                                        button.props["data-pv-focus-key"] = f"job:{self.prefix}:{job.job_id}:{action}"
                                         button.on("click", self._action_event, js_handler=f"""event => {{
                                             const button = event.currentTarget;
                                             emit({{id:button.dataset.jobId, action:button.dataset.action,
@@ -965,6 +969,7 @@ class QueueView:
                                 button = ui.button(text, icon=icon, color=None).classes('pv-hit28').props(
                                     f"flat dense data-testid=job-{action} data-action={action} data-job-id={job.job_id}")
                                 button.props["aria-label"] = label
+                                button.props["data-pv-focus-key"] = f"job:{self.prefix}:{job.job_id}:{action}"
                                 with button:
                                     ui.tooltip(label)
                                 button.on("click", self._action_event, js_handler=f"""event => {{
@@ -1232,6 +1237,22 @@ class QueueView:
         finally:
             self.busy.discard(job_id);self.refresh()
 
+    def _row_action_selector(self, job_id, action='delete'):
+        return (f'#{self.root.html_id} '
+                f'[data-testid="job-{action}"][data-job-id={json.dumps(str(job_id))}]')
+
+    def _neighbor_job_ids(self, job_id):
+        order = list(self.rows.keys())
+        if job_id not in order:
+            return ()
+        idx = order.index(job_id)
+        neighbors = []
+        if idx + 1 < len(order):
+            neighbors.append(order[idx + 1])
+        if idx - 1 >= 0:
+            neighbors.append(order[idx - 1])
+        return tuple(neighbors)
+
     async def _action_event(self, event):
         if not self._valid() or not _browser_event(event, epoch=self.epoch,
                 view_generation=self.view_generation):
@@ -1250,10 +1271,12 @@ class QueueView:
             job = next((item for item in self._visible_jobs.snapshot() if item.job_id == job_id), None) if self._visible_jobs else None
             if job is None:
                 return
+            neighbors = self._neighbor_job_ids(job_id)
             with self.root:
                 host = ui.element("div").classes("pv-job-dialog-anchor").style("display:none")
             with host:
                 with managed_dialog(focus_after_update=True).props("transition-duration=150") as dialog, dialog_card():
+                    dialog.props["data-pv-focus-origin-key"] = f"job:{self.prefix}:{job_id}:delete"
                     heading = ui.label(f"この履歴を一覧から削除しますか？ {job.title or job.target_id}").classes('pv-dialog-title')
                     dialog.props["aria-labelledby"] = heading.html_id
                     if job.state in UNFINISHED:
@@ -1273,10 +1296,15 @@ class QueueView:
             if confirmed and self._valid(data.get("epoch")):
                 await self.command(job_id, action, revision, data.get("epoch"), control_revision)
             if not self.closed and self.active:
-                row = self.rows.get(job_id)
-                opener = (f'#{row["buttons"]["delete"].html_id}',) if row is not None else ()
-                fallback = f'#{self.search_input.html_id} input' if self.failed_only else f'#{self.select_mode_button.html_id}'
-                focus_after_dialog(self.client, *opener, fallback, f'#{self.search_input.html_id} input')
+                selectors = [self._row_action_selector(job_id, 'delete')]
+                selectors.extend(self._row_action_selector(other_id, 'delete') for other_id in neighbors)
+                selectors.append(f'#{self.root.html_id} [data-testid="job-delete"]')
+                if self.failed_only:
+                    selectors.extend((f'#{self.search_input.html_id} input', f'#{self.refresh_button.html_id}'))
+                else:
+                    selectors.extend((f'#{self.select_mode_button.html_id}', f'#{self.queue_heading.html_id}',
+                                      f'#{self.search_input.html_id} input'))
+                focus_after_dialog(self.client, *selectors, dialog=dialog)
             return
         await self.command(job_id, action, revision, data.get("epoch"), control_revision)
 

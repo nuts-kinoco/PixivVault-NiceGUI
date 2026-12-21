@@ -567,7 +567,7 @@ class DemoShell:
             ).classes('pv-subtitle')
             with dialog_actions():
                 ui.button('キャンセル', on_click=self._followup.cancel_account_switch).props(
-                    'flat no-caps data-testid=account-switch-cancel')
+                    'flat no-caps autofocus data-testid=account-switch-cancel')
                 ui.button('削除して再取得する', on_click=self._followup.confirm_account_switch).props(
                     'color=negative no-caps data-testid=account-switch-confirm')
         dialog.on('hide', dialog.delete)

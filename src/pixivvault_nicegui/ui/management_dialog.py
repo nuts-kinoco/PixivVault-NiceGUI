@@ -19,26 +19,36 @@ def install_focus_recovery(client):
             ui.add_head_html(f'<script>{_RECOVERY}</script>')
 
 
-def focus_region(surface, return_focus=None):
+def focus_region(surface, return_focus=None, *, return_focus_key=None):
     """Identify a disappearing region and, when known, its explicit opener."""
     install_focus_recovery(surface.client)
     surface.props['data-pv-focus-region'] = 'true'
     if return_focus is not None:
         surface.props['data-pv-focus-origin'] = return_focus.html_id
+        if return_focus_key is None:
+            props = getattr(return_focus, 'props', None)
+            if isinstance(props, dict) and props.get('data-pv-focus-key'):
+                return_focus_key = props['data-pv-focus-key']
+    if return_focus_key is not None:
+        surface.props['data-pv-focus-origin-key'] = return_focus_key
 
 
 def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_update=False):
     """Keep the real QDialog's Tab order contained and retain its opener."""
     focus_region(dialog, return_focus)
     element_id = json.dumps(dialog.html_id)
-    origin = f"document.getElementById({json.dumps(return_focus.html_id)})" if return_focus is not None else 'null'
+    explicit_id = json.dumps(return_focus.html_id) if return_focus is not None else 'null'
     if return_focus is not None or focus_after_update:
         dialog.props('no-refocus')
     if focus_after_update:
         dialog.props['data-pv-focus-after-update'] = 'true'
     dialog.on('before-show', js_handler=f'''() => {{
         document.activeElement?.closest('button, [role="switch"]')?.focus({{preventScroll:true}});
-        window.pvFocus.focusOnOpen(() => document.getElementById({element_id})?.querySelector('.q-dialog__inner'));
+        window.pvFocus.captureDialogOrigin({element_id}, {{explicitId: {explicit_id}}});
+        window.pvFocus.focusOnOpen(
+            () => document.getElementById({element_id})?.querySelector('.q-dialog__inner'),
+            {{dialogId: {element_id}}}
+        );
     }}''')
     dialog.on('keydown', js_handler=f'''event => {{
         if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
@@ -51,15 +61,17 @@ def bind_dialog_keys(dialog, *, cancel=None, return_focus=None, focus_after_upda
             (event.shiftKey ? last ?? scope : first ?? scope).focus();
         }}
     }}''')
-    # Quasar handles the implicit opener. The shared recovery can supply
-    # a fallback or use the explicit opener if focus is still unclaimed.
+    # Quasar removes the portal DOM before emitting hide. Restore through the
+    # shared dialog-origin registry so implicit, explicit, and recreated openers survive.
     if not focus_after_update:
         dialog.on('hide', js_handler=f'''() => {{
             const closing = document.getElementById({element_id});
             const atViewport = window.pvFocus.viewportVersion();
-            requestAnimationFrame(() => {{
-                window.pvFocus.restore({{origin: {origin} ?? window.pvFocus.originOf(closing),
-                                        excluded: closing, atViewport}});
+            window.pvFocus.restoreAfterDialog({{
+                dialogId: {element_id},
+                explicitOriginId: {explicit_id},
+                excluded: closing,
+                atViewport,
             }});
         }}''')
     if cancel is not None:
@@ -81,16 +93,22 @@ def bind_menu_open_focus(menu):
         const active = document.activeElement;
         const origin = active?.closest('button, [role="switch"]') ?? active;
         if (origin instanceof HTMLElement) origin.focus({{preventScroll:true}});
-        window.pvMenuOrigin = origin instanceof HTMLElement ? {{id: {menu_id}, ref: new WeakRef(origin)}} : null;
+        window.pvMenuOrigin = origin instanceof HTMLElement
+            ? {{id: {menu_id}, ref: new WeakRef(origin), key: origin.dataset?.pvFocusKey || null}}
+            : null;
         window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}));
     }}''')
     menu.on('hide', js_handler=f'''() => {{
         const closing = document.getElementById({menu_id});
         const session = window.pvMenuOrigin;
-        const origin = session?.id === {menu_id} ? session.ref.deref() : null;
+        const raw = session?.id === {menu_id} ? session.ref.deref() : null;
+        const key = session?.id === {menu_id} ? session.key : null;
         if (session?.id === {menu_id}) window.pvMenuOrigin = null;
         const atViewport = window.pvFocus.viewportVersion();
-        requestAnimationFrame(() => window.pvFocus.restore({{origin, excluded: closing, retiring: true, atViewport}}));
+        requestAnimationFrame(() => {{
+            const origin = window.pvFocus.valid(raw) ? raw : window.pvFocus.resolveByKey(key);
+            window.pvFocus.restore({{origin, excluded: closing, retiring: true, atViewport}});
+        }});
     }}''')
     return menu
 
@@ -141,14 +159,17 @@ def toast_dismiss_action(return_focus=None):
     }})()'''
 
 
-def focus_after_dialog(client, *selectors):
+def focus_after_dialog(client, *selectors, dialog=None):
     if core.loop is None:
         return
     install_focus_recovery(client)
+    dialog_id = dialog if isinstance(dialog, str) else getattr(dialog, 'html_id', None)
+    clean_selectors = [selector for selector in selectors if selector]
     client.run_javascript(f'''(() => {{
         const atViewport = window.pvFocus.viewportVersion();
-        requestAnimationFrame(() => {{
-            const alternatives = {json.dumps(selectors)}.flatMap(selector => [...document.querySelectorAll(selector)]);
-            window.pvFocus.restore({{alternatives, atViewport}});
+        window.pvFocus.restoreAfterDialog({{
+            dialogId: {json.dumps(dialog_id)},
+            selectors: {json.dumps(clean_selectors)},
+            atViewport,
         }});
     }})()''')

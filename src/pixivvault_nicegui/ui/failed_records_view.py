@@ -92,6 +92,7 @@ class FailedRecordsView:
         self._remove_token = None
         self._remove_dialog = None
         self._pending_removals = set()
+        self._pending_remove_focus = None
         self._loaded = (services.data_mode == "synthetic"
                         and not getattr(services, 'failed_record_removal_available', False))
         initial = build_failed_records_fixture() if self._loaded else ()
@@ -347,6 +348,7 @@ class FailedRecordsView:
                         else:
                             retry.disable()
                         remove = ui.button(icon="close", color=None).props("flat dense aria-label=キューから削除 data-testid=failed-row-delete")
+                        remove.props["data-pv-focus-key"] = f"failed-record:{record.work_id}:delete"
                         if can_remove:
                             self._wire(remove, 'click', lambda row=record: self.request_remove((row,)))
                         else:
@@ -483,14 +485,28 @@ class FailedRecordsView:
         token = self._remove_token = uuid4().hex
         self._remove_busy = True
         return_work_id = selected[0].work_id if rows is not None and len(selected) == 1 else None
+        neighbor_work_ids = ()
+        if return_work_id is not None:
+            visible_ids = [item.work_id for item in self.state.matched_records]
+            if return_work_id in visible_ids:
+                idx = visible_ids.index(return_work_id)
+                neighbors = []
+                if idx + 1 < len(visible_ids):
+                    neighbors.append(visible_ids[idx + 1])
+                if idx - 1 >= 0:
+                    neighbors.append(visible_ids[idx - 1])
+                neighbor_work_ids = tuple(neighbors)
         self.clear_all_item.menu.close()
         self.render()
         background_tasks.create(self._remove_records(
-            self._failure_snapshot, selected, epoch, revision, token, return_work_id=return_work_id))
+            self._failure_snapshot, selected, epoch, revision, token,
+            return_work_id=return_work_id, neighbor_work_ids=neighbor_work_ids))
 
-    async def _confirm_remove(self, count):
+    async def _confirm_remove(self, count, *, return_work_id=None):
         with self.client:
             with managed_dialog(focus_after_update=True).props('transition-duration=150') as dialog, ui.card().props('data-testid=failed-remove-dialog') as card:
+                if return_work_id is not None:
+                    dialog.props['data-pv-focus-origin-key'] = f'failed-record:{return_work_id}:delete'
                 heading = ui.label(f'{count} 件の失敗記録を一覧から削除しますか？').props(
                     'data-testid=failed-remove-confirm-count')
                 dialog.props['aria-labelledby'] = heading.html_id
@@ -502,20 +518,38 @@ class FailedRecordsView:
 
             self._remove_dialog = dialog
         try:
-            return await dialog is True
+            return await dialog is True, dialog.html_id
         finally:
             if self._remove_dialog is dialog:
                 self._remove_dialog = None
             if not dialog.is_deleted:
                 dialog.delete()
 
-    async def _remove_records(self, snapshot, selected, epoch, revision, token, *, return_work_id=None):
+    def _remove_focus_selectors(self, return_work_id, neighbor_work_ids=()):
+        root = f'#{self.root.html_id}'
+        selectors = []
+        if return_work_id is not None:
+            selectors.append(
+                f'{root} [data-testid=failed-record][data-work-id={json.dumps(return_work_id)}] [data-testid=failed-row-delete]'
+            )
+            for other_id in neighbor_work_ids:
+                selectors.append(
+                    f'{root} [data-testid=failed-record][data-work-id={json.dumps(other_id)}] [data-testid=failed-row-delete]'
+                )
+            selectors.append(f'{root} [data-testid=failed-row-delete]')
+        selectors.extend((f'{root} [data-testid=failed-menu]', f'{root} .pv-failure-heading'))
+        return tuple(selectors)
+
+    async def _remove_records(self, snapshot, selected, epoch, revision, token, *,
+                              return_work_id=None, neighbor_work_ids=()):
         def current():
             return (self._allowed() and self._remove_token == token
                     and self._epoch == epoch and self._read_revision == revision
                     and self._failure_snapshot is snapshot)
+        dialog_id = None
+        refresh_started = False
         try:
-            confirmed = await self._confirm_remove(len(selected))
+            confirmed, dialog_id = await self._confirm_remove(len(selected), return_work_id=return_work_id)
             if not confirmed:
                 if current():
                     self.remove_notice.set_text('削除をキャンセルしました。記録は変更していません。')
@@ -536,6 +570,8 @@ class FailedRecordsView:
             if not self.closed:
                 self.remove_notice.set_text(f'{len(selected)} 件を一覧から削除しました。元DB・作品は変更していません。')
                 if self.active:
+                    self._pending_remove_focus = (dialog_id, self._remove_focus_selectors(return_work_id, neighbor_work_ids))
+                    refresh_started = True
                     self.request_refresh()
                 else:
                     self._loaded = False
@@ -550,11 +586,9 @@ class FailedRecordsView:
                 self._remove_busy = False
             if not self.closed:
                 self.render()
-                if self.active:
-                    root = f'#{self.root.html_id}'
-                    row = f'{root} [data-testid=failed-record][data-work-id={json.dumps(return_work_id)}]'
-                    focus_after_dialog(self.client, f'{row} [data-testid=failed-row-delete]',
-                                       f'{root} [data-testid=failed-menu]')
+                if self.active and not refresh_started:
+                    selectors = self._remove_focus_selectors(return_work_id, neighbor_work_ids)
+                    focus_after_dialog(self.client, *selectors, dialog=dialog_id)
 
     def _release_retry_owner(self) -> None:
         if (self.closed and not self._pending_accepts and not self._retry_busy
@@ -836,6 +870,10 @@ class FailedRecordsView:
             with self.client:
                 self._invalidate()
                 self.render()
+                pending_focus, self._pending_remove_focus = self._pending_remove_focus, None
+                if pending_focus is not None and self.active:
+                    dialog_id, selectors = pending_focus
+                    focus_after_dialog(self.client, *selectors, dialog=dialog_id)
                 if self._on_refreshed is not None:
                     self._on_refreshed(self)
 
