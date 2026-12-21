@@ -1,14 +1,15 @@
 const MiB = 1024 * 1024;
 const localReservations = new Map();
+const reservedBytes = () => [...localReservations.values()].reduce((sum, value) => sum + value, 0);
 let localDecode;
 
 const LoadingStatus = {
-  props: {elapsed: Number},
+  props: {elapsed: Number, page: Number},
   template: `
     <div class="pv-image-loading-status">
       <div role="status">
         <span ref="ring" class="pv-image-ring" style="animation:none" aria-hidden="true"></span>
-        <span>画像を読み込んでいます</span>
+        <span>{{ page ? 'ページ ' + page + ' を読み込み中…' : '画像を読み込んでいます' }}</span>
       </div>
       <span v-if="elapsed" class="pv-image-loading-elapsed" aria-live="off">
         時間がかかっています（{{ elapsed }} 秒）
@@ -59,7 +60,8 @@ export default {
     <div v-bind="$attrs" :aria-busy="state === 'loading' || pairState === 'loading' ? 'true' : 'false'"
          :data-pv-spread="showPair ? 'true' : null" :data-pv-binding="spread_rtl ? 'right' : 'left'"
          style="position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center;">
-      <svg v-if="state === 'empty'" role="img" aria-label="画像未表示"
+      <div v-if="state === 'empty' && spread_enabled" role="status">表示できるページがありません</div>
+      <svg v-if="state === 'empty' && !spread_enabled" role="img" aria-label="画像未表示"
            data-testid="viewer-image-placeholder" viewBox="0 0 24 24" width="48" height="48"
            style="fill:currentColor;opacity:.55;flex-shrink:0;transform:translateY(-56px)" focusable="false">
         <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM5 5h14v14H5V5zm8.5 6.5-3 3.51-2-2.5L6 17h12l-4.5-5.5z" />
@@ -79,14 +81,14 @@ export default {
            :style="{order:paneOrder(pair_page)}">
         {{ pairState === 'failed' ? 'ページ ' + pair_page + ' を表示できません' : 'ページ ' + pair_page + ' を読み込み中…' }}
       </div>
-      <loading-status v-if="state === 'loading'" :elapsed="elapsed"
+      <loading-status v-if="state === 'loading'" :elapsed="elapsed" :page="pair_page ? main_page : 0"
                       :class="{'pv-image-loading-retained': displayVersion}" />
       <div v-if="state === 'failed'" role="status" class="pv-image-failed">画像を取得できませんでした</div>
       <Teleport v-if="floatingTarget && state === 'loading'" :to="floatingTarget">
         <div :id="viewerOverlay.id + '-loading'" ref="loadingDialog" class="pv-image-loading-float"
              role="dialog" aria-modal="true" aria-label="画集ビューアの読み込み"
              data-pv-focus-region data-pv-focus-after-update @pointerdown.self.prevent>
-          <loading-status :elapsed="elapsed" />
+          <loading-status :elapsed="elapsed" :page="pair_page ? main_page : 0" />
           <q-btn flat round dense icon="close" aria-label="閉じる" class="pv-image-loading-close pv-hit28"
                  data-testid="viewer-loading-close" @click="cancelPendingViewer" />
         </div>
@@ -148,22 +150,30 @@ export default {
     state: { flush: 'post', handler() { this.focusPendingViewer(); } },
     preloadRequest: { flush: 'post', handler() { this.preload(); } },
     pairRequest: { flush: 'post', handler() { this.syncPair(); } },
+    spread_enabled: {flush:'post', handler(enabled) {
+      if (!enabled || this.state !== 'ready') return;
+      const image = this.imageNodes.get(this.displayVersion);
+      if (image) this.reportSpread(this.event_source || this.src, this.mainWide ? 'wide' : 'ready', image);
+    }},
   },
   mounted() {
     this.viewerOverlay = this.$el.closest('.pv-viewer-overlay');
     if (this.auto_reveal) this.floatingTarget = this.viewerOverlay?.parentElement;
     this.viewerOverlay?.addEventListener('pointerover', this.preloadForNavigation, true);
     this.viewerOverlay?.addEventListener('keydown', this.preloadForNavigation, true);
+    this.viewerOverlay?.addEventListener('click', this.preloadForNavigation, true);
     this.verify();
     this.preload();
   },
   beforeUnmount() {
     this.viewerOverlay?.removeEventListener('pointerover', this.preloadForNavigation, true);
     this.viewerOverlay?.removeEventListener('keydown', this.preloadForNavigation, true);
+    this.viewerOverlay?.removeEventListener('click', this.preloadForNavigation, true);
     this.version += 1;
     clearTimeout(this.elapsedTimer);
     this.frames = [];
     this.pairFrame = null;
+    this.retireParkedFrame();
     this.preloadFrame = null;
     this.retireLocalFrames();
     this.imageNodes.clear();
@@ -184,8 +194,9 @@ export default {
       event.stopPropagation();
       this.$emit('spread-select', {owner:this.request_id, page:this.pageOf(frame)});
     },
-    reportSpread(source, status) {
-      this.$emit('spread-result', {owner:this.request_id, source, status});
+    reportSpread(source, status, image) {
+      const size = image ? [image.naturalWidth, image.naturalHeight] : null;
+      this.$emit('spread-result', {owner:this.request_id, source, status, size});
     },
     async checkedPreload(frame) {
       const image = frame.ready ? this.imageNodes.get(frame.id) : await frame.decoded;
@@ -212,8 +223,8 @@ export default {
       this.retireLocalFrames();
       const current = () => owner === this.version && source === this.pair_src;
       let frame = this.pairFrame;
+      let image;
       try {
-        let image;
         if (frame?.ready && frame.url.split('#', 1)[0].replace(/&verified_view=1$/, '') ===
             this.imageUrl(source).split('#', 1)[0]) {
           try {
@@ -221,6 +232,8 @@ export default {
           } catch (_) { /* Foreground may still use its normal URL. */ }
         }
         if (!current()) return;
+        if (image && (image !== this.imageNodes.get(frame.id) || !this.resourceMatches(image, frame.url) ||
+                      !image.complete || !image.naturalWidth || !image.naturalHeight)) image = null;
         if (!image) {
           frame = {id: --this.preloadSerial, url:this.imageUrl(source)};
           this.pairFrame = frame;
@@ -241,7 +254,7 @@ export default {
       await this.$nextTick();
       await new Promise(resolve => requestAnimationFrame(resolve));
       if (current()) {
-        this.reportSpread(source, this.pairState);
+        this.reportSpread(source, this.pairState, image);
         this.scheduleLocalPreload();
       }
     },
@@ -295,11 +308,12 @@ export default {
         step = button.matches('.pv-viewer-page-prev') ? -1 : 1;
       }
       if (!step) return;
-      if (this.local_preload && event.type === 'keydown' && this.navigationHint?.step !== step) {
-        clearTimeout(this.localTimer);
-        // Keep a verified hit for this turn. A running decode belongs to the old queue.
-        this.retireLocalFrames(this.localFrames.filter(frame => frame.ready));
+      if (this.local_preload) {
+        // Keep completed hits while the next foreground selection is issued.
+        if (event.type !== 'pointerover') this.retireLocalFrames(this.localFrames.filter(frame => frame.ready));
+        return;
       }
+      if (event.type === 'click') return;
       this.navigationHint = {owner: this.request_id, step};
       if (this.alternate_preload_step) this.preload();
     },
@@ -317,6 +331,8 @@ export default {
     },
     async preload() {
       if (this.local_preload) {
+        this.retireLocalFrames(this.localFrames.filter(frame =>
+          frame.ready && this.local_preload_sources.some(source => this.imageUrl(source) === frame.url)));
         this.scheduleLocalPreload();
         return;
       }
@@ -359,6 +375,9 @@ export default {
       }
       this.localFrames = keep;
     },
+    retireParkedFrame() {
+      if (this.preloadFrame?.parked) localReservations.delete(this.preloadFrame.reservation);
+    },
     scheduleLocalPreload() {
       clearTimeout(this.localTimer);
       if (this.state !== 'ready' || this.pairState === 'loading' || !this.local_preload_sources.length) return;
@@ -390,8 +409,7 @@ export default {
           if (!proof.ok || !size) continue;
           const bytes = Number(size[1]) * Number(size[2]) * 4;
           const viewerBytes = this.localFrames.reduce((sum, item) => sum + item.bytes, 0);
-          const appBytes = [...localReservations.values()].reduce((sum, value) => sum + value, 0);
-          if (!bytes || viewerBytes + bytes > 48 * MiB || appBytes + bytes > 64 * MiB) continue;
+          if (!bytes || viewerBytes + bytes > 48 * MiB || reservedBytes() + bytes > 64 * MiB) continue;
           frame = {id: --this.preloadSerial, url, owner, bytes, reservation: Symbol(), speculative: true};
           localReservations.set(frame.reservation, bytes);
           this.localFrames.push(frame);
@@ -434,14 +452,17 @@ export default {
       // Bound the parked RGBA surface to 16 MiB without changing the server
       // budget or the number of active/next visual frames.
       const parkedUrl = parkedFrame && new URL(parkedFrame.url, document.baseURI);
+      const parkedBytes = parkedImage && parkedImage.naturalWidth * parkedImage.naturalHeight * 4;
+      this.retireParkedFrame();
       const canPark = parkedImage && parkedImage.complete &&
         parkedImage.naturalWidth && parkedImage.naturalHeight &&
-        parkedImage.naturalWidth * parkedImage.naturalHeight * 4 <= 16 * 1024 * 1024 &&
+        parkedBytes <= 16 * MiB && reservedBytes() + parkedBytes <= 64 * MiB &&
         parkedUrl.origin === new URL(document.baseURI).origin && parkedUrl.pathname.includes('/media/') &&
         this.resourceMatches(parkedImage, parkedFrame.url);
       this.preloadFrame = canPark
-        ? {...parkedFrame, owner: this.request_id, ready: true, parked: true}
+        ? {...parkedFrame, owner: this.request_id, ready: true, parked: true, reservation: Symbol()}
         : null;
+      if (this.preloadFrame) localReservations.set(this.preloadFrame.reservation, parkedBytes);
       // Only the accepted front image is retained. A superseded pending request
       // must never become the next request's rollback image.
       const front = this.retain_previous
@@ -504,7 +525,7 @@ export default {
         clearTimeout(this.elapsedTimer);
         this.state = 'ready';
         this.mainWide = image.naturalWidth / image.naturalHeight >= 1.20;
-        if (this.spread_enabled && this.mainWide) this.reportSpread(reportedSource, 'wide');
+        if (this.spread_enabled) this.reportSpread(reportedSource, this.mainWide ? 'wide' : 'ready', image);
         this.syncPair();
         let revealed = false;
         if (this.auto_reveal) {

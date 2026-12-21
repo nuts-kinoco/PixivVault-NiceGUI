@@ -647,6 +647,10 @@ class ArtworkViewer:
         self._detail_numbers['saved'] = saved
         self._render_detail_numbers()
 
+    def set_detail_resolution(self, width, height):
+        self._detail_numbers.update(width=width, height=height)
+        self._render_detail_numbers()
+
     def set_detail_values(self, description, tags, date=None, bookmarks=None, views=None, width=None, height=None, saved=None):
         self.description.set_text(description)
         tags = tuple(tags)

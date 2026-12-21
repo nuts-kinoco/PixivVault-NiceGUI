@@ -58,19 +58,21 @@ def viewer_page(tmp_path):
                     '--disable-gpu', '--disable-background-networking', '--proxy-server=http://127.0.0.1:1',
                     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']) as browser:
                 with browser.new_context(viewport={'width': 1280, 'height': 800}, service_workers='block') as context:
-                    failed = set()
+                    failures, landscape = set(), set()
 
                     def route(handler):
                         url = handler.request.url
                         if not url.startswith(origin + '/'):
                             handler.abort()
                         elif '/media/' in url:
-                            if any(url.split('?')[0].endswith(path) for path in failed):
+                            path = url.split('?')[0].split(origin, 1)[1]
+                            if path in failures:
                                 handler.fulfill(status=404)
                             else:
+                                width = 120 if path in landscape else 60
                                 handler.fulfill(content_type='image/svg+xml', body=(
-                                    '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="90">'
-                                    '<rect width="60" height="90" fill="black"/></svg>'))
+                                    f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="90">'
+                                    f'<rect width="{width}" height="90" fill="black"/></svg>'))
                         else:
                             handler.continue_()
 
@@ -79,18 +81,23 @@ def viewer_page(tmp_path):
                                              if route.url.startswith('ws' + origin[4:] + '/') else route.close())
                     page = context.new_page()
                     page.goto(origin, wait_until='domcontentloaded')
-                    page.locator(OPENER).press('Enter')
-                    yield page, failed
+                    yield page, failures, landscape
         finally:
             if server.poll() is None:
                 server.terminate()
                 server.wait(timeout=10)
 
 
-def test_spread_binding_zoom_focus_and_navigation(viewer_page):
+@pytest.mark.parametrize('dark', [False, True])
+def test_spread_binding_zoom_focus_and_navigation(viewer_page, dark):
     from playwright.sync_api import expect
 
-    page, _ = viewer_page
+    page, _, _ = viewer_page
+    page.evaluate('''dark => {
+        document.body.classList.toggle('body--dark', dark);
+        document.body.classList.toggle('body--light', !dark);
+    }''', dark)
+    page.locator(OPENER).press('Enter')
     toggle = page.get_by_test_id('viewer-spread')
     toggle.click()
     frames = page.locator('[data-testid=library-viewer-image] img[data-pv-displayed=true]')
@@ -132,13 +139,28 @@ def test_spread_binding_zoom_focus_and_navigation(viewer_page):
 def test_failed_secondary_keeps_the_confirmed_page(viewer_page):
     from playwright.sync_api import expect
 
-    page, failed = viewer_page
-    failed.add('/demo-0060/2/view.png')
+    page, failed, _ = viewer_page
+    failed.add('/media/demo-0060/2/view.png')
+    page.locator(OPENER).press('Enter')
     page.get_by_test_id('viewer-spread').click()
     expect(page.get_by_text('ページ 3 を表示できません', exact=True)).to_be_visible()
     frames = page.locator('img[data-pv-displayed=true]')
     expect(frames).to_have_count(1)
     expect(frames.first).to_have_attribute('data-pv-page', '2')
+
+
+def test_spread_toggle_after_wide_page_load_keeps_navigation(viewer_page):
+    from playwright.sync_api import expect
+
+    page, _, landscape = viewer_page
+    landscape.add('/media/demo-0060/1/view.png')
+    page.locator(OPENER).press('Enter')
+    frames = page.locator('img[data-pv-displayed=true]')
+    expect(frames.first).to_have_attribute('data-pv-page', '2')
+    page.get_by_test_id('viewer-spread').click()
+    expect(page.get_by_text('この画像は単ページで表示しています')).to_be_visible()
+    page.keyboard.press('ArrowRight')
+    expect(frames.first).to_have_attribute('data-pv-page', '3')
 
 
 if __name__ == '__main__':

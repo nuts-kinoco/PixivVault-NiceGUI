@@ -38,8 +38,9 @@ async def test_normal_local_viewer_admits_two_verified_pages(tmp_path, monkeypat
         cache.close()
 
 
-@pytest.mark.parametrize('sizes,expected', [([19, 19], 2), ([32, 32], 1), ([49, 49], 0)])
-def test_local_renderer_admits_only_budgeted_frames(tmp_path, sizes, expected):
+@pytest.mark.parametrize('sizes,expected,viewers', [([19, 19], 2, 1), ([32, 32], 1, 1),
+                                                   ([49, 49], 0, 1), ([40, 40], 1, 2)])
+def test_local_renderer_admits_only_budgeted_frames(tmp_path, sizes, expected, viewers):
     import nicegui
     from playwright.sync_api import sync_playwright
     from pixivvault_nicegui.ui import verified_image
@@ -75,17 +76,27 @@ def test_local_renderer_admits_only_budgeted_frames(tmp_path, sizes, expected):
             }''', vue.read_text(encoding='utf8'))
             page.add_script_tag(content=component.read_text(encoding='utf8').replace(
                 'export default {', 'window.component = {', 1))
-            page.evaluate('''() => {
+            page.evaluate('''viewers => {
                 const path = n => `/media/work/${n}/view.png?catalog=a&shelf_media=b`;
-                window.props = Vue.reactive({src:path(0), request_id:1, local_preload:true,
-                    preload_src:path(1) + '&verified_view=1',
-                    local_preload_sources:[1, 2].map(n => path(n) + '&verified_view=1')});
+                const local = n => path(n) + '&verified_view=1';
+                const settings = (n, sources) => Vue.reactive({src:path(n), request_id:1, local_preload:true,
+                    preload_src:local(sources[0]), local_preload_sources:sources.map(local)});
+                window.props = settings(0, viewers === 1 ? [1, 2] : [1]);
+                const instances = viewers === 1 ? [props] : [props, settings(3, [2])];
                 window.loads = [];
-                Vue.createApp({render: () => Vue.h(component, {...props,
-                    onLoad: source => loads.push(source)})}).mount('#mount');
-            }''')
-            page.wait_for_function('loads.length === 1')
-            page.wait_for_timeout(280)
+                window.checked = 0;
+                const fetchLocal = window.fetch;
+                window.fetch = async (...args) => {
+                    const response = await fetchLocal(...args);
+                    if (args[1]?.method === 'HEAD') checked++;
+                    return response;
+                };
+                Vue.createApp({render: () => instances.map(options => Vue.h(component, {...options,
+                    onLoad: source => loads.push(source)}))}).mount('#mount');
+            }''', viewers)
+            page.wait_for_function('checked === 2')
+            page.wait_for_function('count => loads.length === count', arg=viewers)
+            page.wait_for_timeout(100)
             assert len([url for url in requests if 'verified_view=1' in url]) == expected
             if expected == 2:
                 page.evaluate('''() => Object.assign(props, {src:props.local_preload_sources[1].replace(

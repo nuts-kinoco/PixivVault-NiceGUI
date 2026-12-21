@@ -357,7 +357,7 @@ class SavedAuthorGallery(GalleryView):
                     self.positions[wid] = position
         except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
             self.status('このページの読書位置を保存できませんでした。')
-        if not self._local_preload_enabled():
+        if not self._local_preload_enabled() or self._quality != 'view':
             return
         page_counts = {a.work_id: a.page_count for a in state.visible_items}
         candidates = shelf_neighbors(wid, page, page_counts,

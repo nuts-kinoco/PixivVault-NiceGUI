@@ -52,6 +52,8 @@ class ViewerController:
         self._spread_animation = False
         self._spread_wide_pages = set()
         self._spread_choice = None
+        self._spread_turn = self._spread_effective_page = None
+        self._spread_sizes = {}
         self._spread_peer = None
         self._spread_peer_result = None
         self._local_warm_task = self._local_warm_pending = None
@@ -93,7 +95,12 @@ class ViewerController:
                 if (root) emit(root.dataset.saveGeneration);
             }}"""
         )
-        self.viewer.download_button.on('click', self._save_visible_work, js_handler=click_generation)
+        self.viewer.download_button.on('click', self._save_visible_work,
+            js_handler=f"""() => {{
+                const root = document.getElementById('{self.viewer.root.html_id}');
+                if (root) emit(root.dataset.spreadActionPage ?
+                    {{serial:root.dataset.saveGeneration, page:root.dataset.spreadActionPage}} : root.dataset.saveGeneration);
+            }}""")
         self.viewer.context_items['folder'].on('click', self._viewer_open_folder, js_handler=click_generation)
         self.viewer.context_items['hide'].on('click', self._viewer_hide, js_handler=click_generation)
         # Capture the browser's request identity at click time. A queued click
@@ -103,7 +110,7 @@ class ViewerController:
                 const root = document.getElementById('{self.viewer.root.html_id}');
                 if (!root) return;
                 emit({{open: root.dataset.openSerial, serial: root.dataset.qualitySerial,
-                       work: root.dataset.qualityWork, page: root.dataset.qualityPage}});
+                       work: root.dataset.qualityWork, page: root.dataset.spreadActionPage || root.dataset.qualityPage}});
             }}""")
         self._recovery = {}
         for area, (_, retry, own, _) in (('page', self.viewer.page_recovery),
@@ -264,7 +271,8 @@ class ViewerController:
         settings = self._spread_settings
         enabled = settings['viewer_layout'] == 'spread'
         group = self._spread_group()
-        peer = next((page for page in group if page != anchor), None) if self._image_url else None
+        peer = (next((page for page in group if page != anchor), None)
+                if self._image_url and state.image_status != 'error' else None)
         if peer != self._spread_peer:
             self._spread_peer, self._spread_peer_result = peer, None
             self.viewer_image.props['pair_src'] = ''
@@ -278,7 +286,17 @@ class ViewerController:
                     self._spread_peer_result = 'failed'
             self.viewer_image.props['local_preload_sources'] = []
         rtl = settings['viewer_binding'] == 'right'
-        target = self._spread_target() if self._spread_peer_result == 'ready' else None
+        target = self._spread_target() if (self._spread_peer_result == 'ready'
+                                          and self._decoded_generation == self._request_serial) else None
+        self.viewer.root.props['data-spread-action-page'] = str(target) if target is not None else ''
+        effective_page = anchor if target is None else target
+        if self._spread_effective_page != effective_page:
+            self._spread_effective_page = effective_page
+            self._set_page_saved(None)
+            self.viewer.context_items['folder'].disable()
+            self._prepare_viewer_folder(state, art, effective_page)
+        if enabled and effective_page in self._spread_sizes:
+            self.viewer.set_detail_resolution(*self._spread_sizes[effective_page])
         self.viewer_image.props.update(spread_enabled=enabled, spread_rtl=rtl, main_page=anchor + 1,
                                        pair_page=peer + 1 if peer is not None else 0,
                                        pair_unavailable=peer is not None and not self.viewer_image.props.get('pair_src'),
@@ -294,7 +312,11 @@ class ViewerController:
         self.viewer.set_spread_controls(enabled=enabled, rtl=rtl, cover=settings['viewer_cover'] == '1',
                                         pair=peer is not None, target=target + 1 if target is not None else None,
                                         reason=reason)
+        if self._spread_peer_result == 'failed' and state.image_status == 'ready':
+            self.viewer.retry_button.set_visibility(True)
+        self._sync_page_navigation()
         self._sync_page_position()
+        self._flush_spread_turn()
 
     def _spread_result(self, event):
         result = event.args
@@ -302,15 +324,19 @@ class ViewerController:
             return
         if not self._viewer_state.viewer_open:
             return
-        if result.get('source') == self._image_url and result.get('status') == 'wide':
-            self._spread_wide_pages.add(self._viewer_state.selected_page)
+        if result.get('source') == self._image_url and result.get('status') in ('wide', 'ready'):
+            page = self._viewer_state.selected_page
         elif (self._spread_peer is not None and result.get('source') == self.viewer_image.props.get('pair_src')
               and result.get('status') in ('wide', 'ready', 'failed')):
+            page = self._spread_peer
             self._spread_peer_result = result['status']
-            if self._spread_peer_result == 'wide':
-                self._spread_wide_pages.add(self._spread_peer)
         else:
             return
+        if result['status'] == 'wide':
+            self._spread_wide_pages.add(page)
+        size = result.get('size')
+        if isinstance(size, list) and len(size) == 2 and all(type(v) is int and v > 0 for v in size):
+            self._spread_sizes[page] = tuple(size)
         self._sync_spread()
 
     def _spread_target(self):
@@ -340,6 +366,25 @@ class ViewerController:
         edge = group[0] if delta < 0 else group[-1]
         return edge + delta - self._viewer_state.selected_page
 
+    def _defer_spread_turn(self, delta):
+        if delta in (-1, 1) and self._spread_peer is not None and self._spread_peer_result is None:
+            self._spread_turn = (self._request_serial, delta)
+            return True
+        return False
+
+    def _flush_spread_turn(self):
+        if self._spread_turn is None or self._viewer_state.image_status == 'loading' or (
+                self._spread_peer is not None and self._spread_peer_result is None):
+            return
+        serial, delta = self._spread_turn
+        self._spread_turn = None
+
+        def turn():
+            if self._viewer_state.viewer_open and self._request_serial == serial:
+                self.move_page(delta)
+
+        asyncio.get_running_loop().call_soon(turn)
+
     def _sync_page_position(self):
         art = self._viewer_state.selected_artwork
         if art is not None:
@@ -348,8 +393,21 @@ class ViewerController:
     def _viewer_reading_position(self):
         return None
 
+    def _page_navigation_edges(self, group):
+        count = self._viewer_state.selected_artwork.page_count
+        return count > 1, group[0] > 0, group[-1] + 1 < count
+
+    def _sync_page_navigation(self):
+        visible, previous, following = self._page_navigation_edges(self._shown_spread())
+        self.previous_page.set_visibility(visible)
+        self.next_page.set_visibility(visible)
+        self.previous_page.set_enabled(previous)
+        self.next_page.set_enabled(following)
+
     def move_page(self, delta: int) -> None:
         if self._stage2_failure is not None or self._stage2_pin is None and self._stage2_task is not None:
+            return
+        if self._defer_spread_turn(delta):
             return
         if self._viewer_active and self._viewer_state.viewer_open and self._viewer_state.move_page(self._spread_step(delta)):
             self._local_step = 1 if delta > 0 else -1
@@ -672,6 +730,9 @@ class ViewerController:
         self._image_url = ''
         self._request_serial += 1
         self._spread_peer = self._spread_peer_result = None
+        self._spread_turn = None
+        self._spread_effective_page = state.selected_page
+        self._spread_sizes.clear()
         self._original_failed = False
         # Zoom/pan belong to the decoded page, never to a retained previous frame
         # or a pending GIF/HTTP request.
@@ -1010,6 +1071,8 @@ class ViewerController:
                 self.viewer_image.props["aria-busy"] = "false"
                 self.viewer.root.props["data-viewer-pending"] = "false"
                 self.dialog.open()
+                if self._spread_settings['viewer_layout'] == 'spread':
+                    self._sync_spread()
 
     def _quality_clicked(self, event) -> bool:
         """Accept only the page/request on which this browser click occurred."""
@@ -1020,7 +1083,7 @@ class ViewerController:
                 payload.get('open') != str(self._open_serial) or
                 payload.get('serial') != str(self._request_serial) or
                 payload.get('work') != art.work_id or
-                payload.get('page') != str(state.selected_page)):
+                payload.get('page') != str(self._spread_target())):
             return False
         return self.toggle_quality()
 
@@ -1054,7 +1117,10 @@ class ViewerController:
         art=self._viewer_state.selected_artwork
         anchor=self._viewer_state.selected_page
         page=self._spread_target()
-        if (art is None or event.args != str(generation) or self._viewer_save.busy
+        click = event.args
+        matches = (click.get('serial') == str(generation) and click.get('page') == str(page)
+                   if isinstance(click, dict) else click == str(generation) and self._spread_peer_result != 'ready')
+        if (art is None or not matches or self._viewer_save.busy
                 or self.viewer_image.props.get('aria-busy')!='false'
                 or self._decoded_generation!=generation):return
         def current():
@@ -1147,10 +1213,11 @@ class ViewerController:
         description = data['description']
         if description is None:
             description = '説明は不明'
+        size = self._spread_sizes.get(self._spread_target(), (data['width'], data['height']))
         self.viewer.set_detail_values(
             description or '説明文はありません。',
             ('タグは不明',) if data['tags'] is None else data['tags'], data['create_date'],
-            data['bookmarkCount'],data['viewCount'],data['width'],data['height'],saved=self._page_saved)
+            data['bookmarkCount'],data['viewCount'],*size,saved=self._page_saved)
 
     async def _load_detail(self, art, reader, request):
         from ..viewer_metadata import read_details
