@@ -8,6 +8,7 @@ are not promised bit-identical. No optional numpy dependency is loaded.
 from __future__ import annotations
 from collections import Counter
 import hashlib
+import heapq
 import math
 from pathlib import Path
 import sqlite3
@@ -57,6 +58,28 @@ def decode_embeddings(rows):
 def decode_embeddings_pages(rows):
     return decode_embeddings([((wid,page),dim,blob) for wid,page,dim,blob in rows])
 
+
+def encoded_page_keys(rows):
+    """Validate page identities without retaining their decoded vectors."""
+    counts = Counter(dim for _, _, dim, _ in rows if type(dim) is int and dim > 0)
+    if not counts:
+        return set()
+    target = max(counts, key=counts.get)
+    keys = set()
+    for wid, page, dim, blob in rows:
+        if dim != target or not isinstance(blob, bytes) or len(blob) != 4 * target:
+            continue
+        if not all(math.isfinite(value[0]) for value in struct.iter_unpack('<f', blob)):
+            continue
+        try:
+            key = normalize_key((wid, page))
+        except (TypeError, ValueError):
+            continue
+        if key in keys:
+            raise ValueError('duplicate embedding identity')
+        keys.add(key)
+    return keys
+
 def search_similar(keys,matrix,query_work_id,top_k=TOP_K,min_similarity=MIN_SIMILARITY, *, candidate_work_ids=None, allowed_page_keys=None):
     if type(top_k) is not int or top_k<1 or not math.isfinite(min_similarity):raise ValueError('invalid similarity request')
     if allowed_page_keys is not None and matrix is not None:
@@ -98,6 +121,108 @@ def search_similar(keys,matrix,query_work_id,top_k=TOP_K,min_similarity=MIN_SIMI
         if len(results)>=top_k:break
     return dict(status=STATUS_OK,results=results,pool_size=len(keys),excluded_same_work=excluded)
 
+
+def search_similar_encoded(rows, query_work_id, top_k=TOP_K, min_similarity=MIN_SIMILARITY,
+                           *, candidate_work_ids=None, allowed_page_keys=None):
+    """Rank a repeatable sequence of encoded pages without retaining decoded vectors."""
+    if type(top_k) is not int or top_k < 1 or not math.isfinite(min_similarity):
+        raise ValueError('invalid similarity request')
+    query = normalize_key(query_work_id)
+    if not isinstance(query, tuple):
+        raise ValueError('page query required')
+    allowed = None if allowed_page_keys is None else frozenset(normalize_key(k) for k in allowed_page_keys)
+    candidates = None if candidate_work_ids is None else frozenset(str(wid) for wid in candidate_work_ids)
+    counts = Counter(dim for _, _, dim, _ in rows if type(dim) is int and dim > 0)
+    target = max(counts, key=counts.get) if counts else None
+
+    def decoded(row):
+        wid, page, dim, blob = row
+        if dim != target or not isinstance(blob, bytes) or len(blob) != 4 * dim:
+            return None
+        values = struct.unpack('<' + 'f' * dim, blob)
+        if not all(math.isfinite(v) for v in values):
+            return None
+        try:
+            key = normalize_key((wid, page))
+        except (TypeError, ValueError):
+            return None
+        return key, values
+
+    origin = None
+    if target is not None:
+        for row in rows:
+            if str(row[0]) == query[0] and row[1] == query[1]:
+                item = decoded(row)
+                if item is not None and (allowed is None or item[0] in allowed):
+                    origin = item[1]
+                    break
+    pool = omitted = 0
+    seen = set()
+    same_work = []
+    below = None
+    best = {}
+    heap = []
+
+    def clean_heap():
+        while heap and best.get(heap[0][2]) != heap[0]:
+            heapq.heappop(heap)
+
+    for index, row in enumerate(rows):
+        item = decoded(row) if target is not None else None
+        if item is None:
+            continue
+        key, values = item
+        if key in seen:
+            raise ValueError('duplicate embedding identity')
+        seen.add(key)
+        if allowed is not None and key not in allowed:
+            omitted += 1
+            continue
+        pool += 1
+        if origin is None or key == query:
+            continue
+        score = math.fsum(a * b for a, b in zip(values, origin))
+        try:
+            score = struct.unpack('<f', struct.pack('<f', score))[0]
+        except OverflowError:
+            raise ValueError('invalid embedding score') from None
+        if not math.isfinite(score):
+            raise ValueError('invalid embedding score')
+        rank = (score, -index)
+        if isinstance(query, tuple) and key[0] == query[0]:
+            same_work.append(rank)
+            continue
+        if score < min_similarity:
+            if below is None or rank > below:
+                below = rank
+            continue
+        group = key[0] if candidates is not None else key
+        if candidates is not None and group not in candidates:
+            continue
+        entry = (score, -index, group, key)
+        previous = best.get(group)
+        if previous is not None and entry[:2] <= previous[:2]:
+            continue
+        best[group] = entry
+        heapq.heappush(heap, entry)
+        clean_heap()
+        if len(best) > top_k:
+            removed = heapq.heappop(heap)
+            del best[removed[2]]
+        if len(heap) > 3 * top_k:
+            heap = list(best.values())
+            heapq.heapify(heap)
+
+    selected = sorted(best.values(), key=lambda item: (-item[0], -item[1]))
+    boundary = selected[-1][:2] if len(selected) == top_k else below
+    excluded = sum(boundary is None or rank > boundary for rank in same_work)
+    status = STATUS_EMPTY_POOL if not pool else STATUS_NO_QUERY_EMBEDDING if origin is None else STATUS_OK
+    result = dict(status=status, results=[(item[3], item[0]) for item in selected],
+                  pool_size=pool, excluded_same_work=excluded)
+    if allowed is not None:
+        result['omitted_unverified'] = omitted
+    return result
+
 class SavedSimilaritySource:
     """Explicit standalone copied SQLite, fingerprinted; no original DB writer.
 
@@ -126,7 +251,7 @@ class SavedSimilaritySource:
     def search(self,work_id,page=1,*,candidate_work_ids=None,allowed_page_keys=None,verified_only=False):
         if verified_only and allowed_page_keys is None:raise SimilaritySourceError()
         return self._search(normalize_key((work_id,page)),candidate_work_ids=candidate_work_ids,
-                            allowed_page_keys=allowed_page_keys)
+                            allowed_page_keys=allowed_page_keys,verified_only=verified_only)
 
     def search_author(self,work_ids,representative_id,*,candidate_work_ids=None,allowed_page_keys=None,verified_only=False):
         """Original author-card query: prefer an embedded first page, not p2."""
@@ -136,9 +261,10 @@ class SavedSimilaritySource:
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
         return self._search((representative_id,1),author_ids=work_ids,
-                            candidate_work_ids=candidate_work_ids,allowed_page_keys=allowed_page_keys)
+                            candidate_work_ids=candidate_work_ids,allowed_page_keys=allowed_page_keys,
+                            verified_only=verified_only)
 
-    def _search(self,origin,*,author_ids=None,candidate_work_ids=None,allowed_page_keys=None):
+    def _search(self,origin,*,author_ids=None,candidate_work_ids=None,allowed_page_keys=None,verified_only=False):
         if allowed_page_keys is not None:
             allowed_page_keys=frozenset(normalize_key(key) for key in allowed_page_keys)
         if candidate_work_ids is not None:
@@ -165,6 +291,14 @@ class SavedSimilaritySource:
                             next((wid for wid in author_ids if wid in embedded),origin[0]))
                     origin=(chosen,1)
                 def find(kind):
+                    if verified_only:
+                        class Rows:
+                            def __iter__(self):
+                                return iter(connection.execute(
+                                    'SELECT work_id,page,dim,vec FROM work_embeddings WHERE kind=? AND model=? ORDER BY work_id,page',
+                                    (kind,MODEL)))
+                        return search_similar_encoded(Rows(),origin,candidate_work_ids=candidate_work_ids,
+                                                      allowed_page_keys=allowed_page_keys)
                     rows=connection.execute('SELECT work_id,page,dim,vec FROM work_embeddings WHERE kind=? AND model=? ORDER BY work_id,page',(kind,MODEL)).fetchall()
                     keys,matrix=decode_embeddings_pages(rows)
                     return search_similar(keys,matrix,origin,candidate_work_ids=candidate_work_ids,

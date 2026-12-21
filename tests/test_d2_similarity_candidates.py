@@ -211,6 +211,8 @@ def test_catalog_verified_subset_skips_pending_and_untracked_without_reading():
 def test_combined_verified_search_uses_verified_subset_snapshot():
     import struct
     from types import SimpleNamespace
+    from unittest.mock import patch
+    from pixivvault_nicegui import managed_similarity
     from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, COMPOSITION, STYLE
 
     rows = [(key[0], key[1], 2, struct.pack('<2f', *vector))
@@ -227,7 +229,8 @@ def test_combined_verified_search_uses_verified_subset_snapshot():
         return snapshot
     writer = SimpleNamespace(catalog_snapshot_tolerant=tolerant)
     source = CombinedSimilaritySource(None, Index(), writer=writer)
-    result = source.search('q', allowed_page_keys={('q', 1), ('a', 2)}, verified_only=True)
+    with patch.object(managed_similarity, 'decode_embeddings_pages', side_effect=AssertionError('full matrix')):
+        result = source.search('q', allowed_page_keys={('q', 1), ('a', 2)}, verified_only=True)
     assert [key for key, _ in result['results']] == [('a', 2)]
     assert calls == [{'verify_pages': False, 'verified_only': True}] * 2
 
@@ -250,3 +253,72 @@ def test_search_coordinator_shows_only_verified_tag_options():
     assert search.available_tags() == ['Cat']
     assert search.page_available('1', 1)
     assert not search.page_available('2', 1)
+
+
+def test_block_search_matches_legacy_page_ranking_and_filtered_ranking():
+    import struct
+    from pixivvault_nicegui.similar_saved import search_similar_encoded
+    rows = [(key[0], key[1], 2, struct.pack('<2f', *vector))
+            for key, vector in zip(KEYS, VECTORS)]
+    allowed = {('q', 1), ('q', 2), ('a', 1), ('a', 2), ('b', 1), ('c', 1)}
+    for candidates in (None, {'a', 'b', 'c'}, set()):
+        expected = search_similar(KEYS, VECTORS, ('q', 1), top_k=2,
+                                  candidate_work_ids=candidates, allowed_page_keys=allowed)
+        assert search_similar_encoded(rows, ('q', 1), top_k=2,
+                                      candidate_work_ids=candidates, allowed_page_keys=allowed) == expected
+
+
+def test_block_search_rejects_duplicate_valid_page_keys():
+    import struct
+    import pytest
+    from pixivvault_nicegui.similar_saved import search_similar_encoded
+    blob = struct.pack('<2f', 1., 0.)
+    with pytest.raises(ValueError, match='duplicate embedding identity'):
+        search_similar_encoded([('q', 1, 2, blob), ('q', 1, 2, blob)], ('q', 1))
+
+
+def test_verified_saved_source_ranks_without_materializing_vector_matrix():
+    import sqlite3
+    import struct
+    from pathlib import Path
+    from threading import RLock
+    from unittest.mock import patch
+    from pixivvault_nicegui import similar_saved
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE work_embeddings (work_id TEXT, page INTEGER, kind TEXT, model TEXT, dim INTEGER, vec BLOB)')
+    conn.executemany('INSERT INTO work_embeddings VALUES (?, ?, ?, ?, ?, ?)',
+                     [(key[0], key[1], 'composition', similar_saved.MODEL, 2, struct.pack('<2f', *vector))
+                      for key, vector in zip(KEYS, VECTORS)])
+    source = object.__new__(similar_saved.SavedSimilaritySource)
+    source.path = Path('C:/unused.sqlite')
+    source._lock = RLock()
+    source._closed = False
+    source._signature = 1
+    source._fingerprint = lambda: 1
+    with (patch.object(similar_saved.sqlite3, 'connect', return_value=conn),
+          patch.object(similar_saved, 'decode_embeddings_pages', side_effect=AssertionError('full matrix'))):
+        result = source.search('q', verified_only=True,
+                               allowed_page_keys={('q', 1), ('a', 1), ('a', 2), ('b', 1)})
+    assert [key for key, _ in result['results']] == [('a', 1), ('a', 2), ('b', 1)]
+
+
+def test_block_search_ties_cutoffs_and_same_work_match_existing_order():
+    import random
+    import struct
+    from pixivvault_nicegui.similar_saved import search_similar_encoded
+    rng = random.Random(12)
+    for _ in range(100):
+        keys = list(dict.fromkeys([('q', 1)] + [
+            ('q' if i < 3 else str(i // 3), 1 + i % 3) for i in range(1, 30)]))
+        vectors = [(1., 0.)] + [(rng.choice([.3, .5, .7, .9, 1.]), 0.) for _ in keys[1:]]
+        rows = [(wid, page, 2, struct.pack('<2f', *vector))
+                for (wid, page), vector in zip(keys, vectors)]
+        vectors = [struct.unpack('<2f', row[3]) for row in rows]
+        candidates = rng.choice([None, set(), {str(i) for i in range(rng.randint(0, 10))}])
+        allowed = rng.choice([None, set(keys[::2]), set(keys)])
+        top_k = rng.randint(1, 7)
+        assert search_similar_encoded(rows, ('q', 1), top_k=top_k,
+                                      candidate_work_ids=candidates, allowed_page_keys=allowed) == (
+            search_similar(keys, vectors, ('q', 1), top_k=top_k,
+                           candidate_work_ids=candidates, allowed_page_keys=allowed))

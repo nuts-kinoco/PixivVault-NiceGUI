@@ -22,7 +22,7 @@ from .egara_inference import EGARA_BB_SHA256, MODEL, STYLE, COMPOSITION
 from .fs_paths import native_io_path, sqlite_readonly_uri
 from .managed_downloads import _safe_path, _write, _read_bounded
 from .similar_saved import (SavedSimilaritySource, SimilaritySourceError,
-                            decode_embeddings_pages, search_similar,
+                            decode_embeddings_pages, search_similar, search_similar_encoded, encoded_page_keys,
                             STATUS_NO_QUERY_EMBEDDING, normalize_key)
 
 MARKER = '.pixivvault-egara-index-v1'
@@ -690,7 +690,7 @@ class CombinedSimilaritySource:
             # potentially missing legacy original unnecessarily.
             suppressed = (self.new.accepted_legacy_keys(self.legacy, new_rows, tokens=tokens)
                           if self.legacy is not None else self.new.owned_keys())
-            def decoded(kind):
+            def combined_rows(kind):
                 current_keys = {(str(wid), int(page)) for wid, page, _, _ in new_rows[kind]}
                 combined = {(str(wid), int(page)): (wid, page, dim, blob)
                             for wid, page, dim, blob in old_rows[kind]
@@ -700,9 +700,15 @@ class CombinedSimilaritySource:
                 for wid, page, dim, blob in new_rows[kind]:
                     combined[(str(wid), int(page))] = (wid, page, dim, blob)
                 ordered = sorted(combined.values(), key=lambda r: (str(r[0]), r[1]))
-                return decode_embeddings_pages(ordered)
-            comp_keys, comp_matrix = decoded(COMPOSITION)
-            style_keys, style_matrix = decoded(STYLE)
+                return ordered
+            comp_rows = combined_rows(COMPOSITION)
+            style_rows = combined_rows(STYLE)
+            if verified_only:
+                comp_keys = encoded_page_keys(comp_rows) if candidates is not None else ()
+                style_keys = encoded_page_keys(style_rows) if candidates is not None else ()
+            else:
+                comp_keys, comp_matrix = decode_embeddings_pages(comp_rows)
+                style_keys, style_matrix = decode_embeddings_pages(style_rows)
             if candidates is not None:
                 all_keys = set(comp_keys) | set(style_keys)
                 if allowed_page_keys is not None:
@@ -710,12 +716,16 @@ class CombinedSimilaritySource:
                 chosen = next((wid for wid in (origin[0], *candidates)
                                if (wid,1) in all_keys), origin[0])
                 origin = (chosen,1)
-            result = search_similar(comp_keys, comp_matrix, origin, candidate_work_ids=candidate_work_ids,
-                                    allowed_page_keys=allowed_page_keys)
+            result = (search_similar_encoded(comp_rows, origin, candidate_work_ids=candidate_work_ids,
+                                             allowed_page_keys=allowed_page_keys) if verified_only else
+                      search_similar(comp_keys, comp_matrix, origin, candidate_work_ids=candidate_work_ids,
+                                     allowed_page_keys=allowed_page_keys))
             kind = COMPOSITION
             if result['status'] == STATUS_NO_QUERY_EMBEDDING:
-                result = search_similar(style_keys, style_matrix, origin, candidate_work_ids=candidate_work_ids,
-                                        allowed_page_keys=allowed_page_keys)
+                result = (search_similar_encoded(style_rows, origin, candidate_work_ids=candidate_work_ids,
+                                                 allowed_page_keys=allowed_page_keys) if verified_only else
+                          search_similar(style_keys, style_matrix, origin, candidate_work_ids=candidate_work_ids,
+                                         allowed_page_keys=allowed_page_keys))
                 kind = STYLE
             result = dict(result, kind=kind)
             if self.writer is not None and catalog().revision != current.revision:
