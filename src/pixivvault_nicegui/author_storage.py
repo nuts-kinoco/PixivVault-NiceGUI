@@ -1917,18 +1917,19 @@ class AuthorStorage:
             self._clear_stage(stage, fragment_id, record_id)
         return saved_stamp
 
-    def media(self, kind, entry):
+    def media(self, kind, entry, *, _producing=False):
         from .bookmark_projection import novel_snapshot, ugoira_snapshot
         if kind == 'novel':
             source = novel_snapshot(self.services, entry.work_id, entry.output_format, saved=entry)
         else:
             spec = entry['spec']
-            source = ugoira_snapshot(self.services, spec['work_id'], spec['output'], entry=entry)
+            source = ugoira_snapshot(self.services, spec['work_id'], spec['output'], entry=entry,
+                                     _producing=_producing)
         return source, [Source(row['path'], row['relative'], row['bytes'], row['sha256'])
                         for row in source['files']]
 
     def publish_media(self, job, kind, entry, check):
-        source, rows = self.media(kind, entry)
+        source, rows = self.media(kind, entry, _producing=True)
         aid = source['author_id']
         wid = entry.work_id if kind == 'novel' else entry['spec']['work_id']
         bookmark = self.bookmark_for(job, kind, wid, aid)

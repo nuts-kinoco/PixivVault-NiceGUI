@@ -120,10 +120,14 @@ def novel_snapshot(services,wid,fmt,*,saved=None):
     return dict(proof=saved.receipt_sha256,author_id=receipt['author_id'],title=title,author=author,files=files)
 
 
-def ugoira_snapshot(services,wid,fmt,use_work_folder=False,*,entry=None):
+def ugoira_snapshot(services,wid,fmt,use_work_folder=False,*,entry=None,_producing=False):
     owner=services.ugoira
     if entry is None:entry=owner.current(wid,fmt)
     if entry is None:raise ValueError('saved ugoira unavailable')
+    from .saved_media_guard import require_ugoira_generation, UNTRACKED
+    status = require_ugoira_generation(owner, entry['job_id'], entry['proof']['receipt'], producing=_producing)
+    if status == UNTRACKED and not _producing and owner.current(wid, fmt) != entry:
+        raise ValueError('saved ugoira generation changed')
     spec=entry['spec'];proof=entry['proof'];receipt_path=owner.root/proof['receipt']
     folder=receipt_path.parent
     title=spec['title'];safe=_INVALID_FILENAME.sub('_',title)+'('+wid+')';files=[]

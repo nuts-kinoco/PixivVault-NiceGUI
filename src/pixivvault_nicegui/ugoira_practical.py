@@ -185,13 +185,17 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             storage_owner = getattr(self, 'author_storage', None)
             if storage_owner is not None:
                 from dataclasses import replace
-                entry = self.entry(replace(job, state='done', result=result))
+                entry = self.entry(replace(job, state='done', result=result), _producing=True)
                 storage_owner.publish_media(job, 'ugoira', entry, context.cancel_checkpoint)
+            from .saved_media_guard import published_verified
+            published_verified(self, 'ugoira', job.job_id, result)
             return result
         finally:
             self._fetch_state.allowed=False
-    def entry(self,job):
+    def entry(self,job, *, _producing=False):
         if job.state!='done': return None
+        from .saved_media_guard import require_ugoira_generation
+        require_ugoira_generation(self, job.job_id, job.result, producing=_producing)
         spec=self._spec(job.target_id)
         allowed=getattr(self._fetch_state,'allowed',False)
         self._fetch_state.allowed=False
@@ -206,6 +210,11 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             packet = json.loads(_read_bounded(self.root / receipt, MAX_INTENT_BYTES), object_pairs_hook=_json_unique)
             if packet.get('version') == 4:
                 result['gif_receipt'] = packet['gif_receipt']
+        from .saved_media_guard import verification_state, UNTRACKED
+        status = require_ugoira_generation(self, job.job_id, job.result, producing=_producing)
+        verification = verification_state(self)
+        if status == UNTRACKED and verification is not None:
+            verification.admit_checked('ugoira', job.job_id, job.result)
         return result
     def _completed_jobs(self):
         # Durable accepted operation order identifies jobs after the display
@@ -216,7 +225,10 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 seen.add(jid);ordered.append(jid)
         for jid in reversed(ordered):
             job=self.jobs.retained_job(jid)
-            if job is not None and job.state=='done':yield job
+            if job is not None and job.state=='done':
+                from .saved_media_guard import media_status, PENDING, CORRUPT
+                if media_status(self, 'ugoira', job.job_id, generation=job.result) not in (PENDING, CORRUPT):
+                    yield job
     def current(self,wid,output):
         for job in self._completed_jobs():
             if job.state!='done': continue
@@ -260,6 +272,9 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                 key = spec['work_id'], spec['output']
                 if key in seen:
                     continue
+                from .saved_media_guard import media_status, UNTRACKED
+                if media_status(self, 'ugoira', job.job_id, generation=job.result) == UNTRACKED:
+                    self.entry(job)
                 self._verify_count_receipt(job, spec)
             except (OSError, ValueError, TypeError):
                 # An unavailable or invalid generation affects only this work.
@@ -350,6 +365,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             _safe_path(folder / 'decoded_frames.zip', file=True)
 
     def playback(self,entry):
+        from .saved_media_guard import require_ugoira_generation
+        require_ugoira_generation(self, entry['job_id'], entry['proof']['receipt'])
         spec=entry['spec']
         if self.current(spec['work_id'],spec['output'])!=entry: raise ManagedUgoiraError()
         job=self.jobs.retained_job(entry['job_id'])

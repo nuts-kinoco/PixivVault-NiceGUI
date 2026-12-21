@@ -786,6 +786,10 @@ class UnifiedDownloadView:
         if await self._read_saved_counts(after_save=True) and self.active:
             self.render_list()
 
+    async def refresh_counts_after_verification(self):
+        if not self.closed and await self._read_saved_counts(force=True) and self.active:
+            self.render_list()
+
     def apply_authors(self, rows):
         self._replace_authors(rows, None)
         self._loaded = True

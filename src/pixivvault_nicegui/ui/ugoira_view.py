@@ -146,6 +146,9 @@ class UgoiraLibraryView:
             entries=await asyncio.to_thread(library)
             if not self.active or self.epoch!=epoch:return
             self.entries=entries
+            from ..saved_media_guard import verification_state
+            verification = verification_state(getattr(self.services, 'ugoira', None))
+            pending = verification is not None and verification.has_pending('ugoira')
             unavailable = getattr(self.services, 'saved_ugoira_unavailable_count', 0)
             if callable(unavailable):
                 unavailable = unavailable()
@@ -166,11 +169,12 @@ class UgoiraLibraryView:
                         if (spec['work_id'], spec['output']) == self._playback_origin:
                             self.root.props['data-trigger'] = button.html_id
                 if not entries:
-                    empty = ('表示できる保存済みのうごイラはありません' if unavailable
+                    empty = ('保存済みのうごイラを確認中です' if pending else
+                             '表示できる保存済みのうごイラはありません' if unavailable
                              else '保存済みのうごイラはありません')
                     ui.label(empty).classes('pv-empty')
             suffix = '。以前の保存先の一部を確認できません。' if unavailable else ''
-            self.notice.set_text(f'保存済み {len(entries)} 件{suffix}')
+            self.notice.set_text(f'保存済み {len(entries)} 件' + ('（確認中）' if pending else '') + suffix)
         except Exception:
             if self.active and self.epoch==epoch:self.notice.set_text('保存結果の整合性を確認できません。')
         finally:

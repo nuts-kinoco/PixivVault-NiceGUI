@@ -1075,6 +1075,8 @@ class QueueView:
                     last_queued.add(queued_ids[-1])
         for job in visible:
             row = self.rows[job.job_id]
+            from ..saved_media_guard import saved_job_verification, PENDING, CORRUPT, FAILED
+            verification = saved_job_verification(self.services, job)
             display_title, display_target = _novel_identity(job)
             display_title = self._managed_job_author_names.get(job.job_id) or display_title
             if job.kind.startswith("ugoira-"):
@@ -1089,7 +1091,7 @@ class QueueView:
             is_last_queued = job.job_id in last_queued
             rendering = (job.revision, job.job_id in self.busy, service.faulted,
                          self.selection_mode, job.job_id in self.selected,
-                         display_title, display_target, is_first_queued, is_last_queued)
+                         display_title, display_target, is_first_queued, is_last_queued, verification)
             if row["rendered"] == rendering:
                 continue
             row["rendered"] = rendering
@@ -1105,7 +1107,10 @@ class QueueView:
             row["root"].update()
             row["status_icon"].props["name"] = JOB_ICONS.get(job.state, "help_outline")
             row["status_icon"].update()
-            row["state"].set_text("状態未確定" if service.faulted and job.state in UNFINISHED else LABELS[job.state])
+            row["state"].set_text(
+                '確認中' if verification == PENDING else '破損' if verification == CORRUPT else
+                '確認できません' if verification == FAILED else
+                "状態未確定" if service.faulted and job.state in UNFINISHED else LABELS[job.state])
             tooltip_text = job_failure_text(job.error_code) or ("状態保存失敗" if job.error_code == "storage_unavailable" else
                             "保存失敗。再試行または形式を選び直してください。MP4は既存OpenCV環境が必要です。"
                             if job.error_code and job.kind.startswith("ugoira-") else
@@ -1117,14 +1122,18 @@ class QueueView:
             row["tooltip"].set_visibility(bool(tooltip_text))
             fallback_message = ''
             owner = getattr(self.services, 'ugoira', None)
-            if owner is not None and callable(getattr(owner, 'fallback_message', None)):
+            if (verification not in (PENDING, CORRUPT, FAILED) and owner is not None
+                    and callable(getattr(owner, 'fallback_message', None))):
                 fallback_message = owner.fallback_message(job)
             row["result"].set_text(
                 (tooltip_text or "処理に失敗しました。状態を確認してから再試行してください。")
                 if job.state == "error" else
                 (tooltip_text or "停止しました。保存結果を確認してください。")
                 if job.state == "stopped" else
-                (fallback_message or "保存済み · ライブラリで確認できます")
+                ('保存データを確認中です。' if verification == PENDING else
+                 '保存データが破損しています。' if verification == CORRUPT else
+                 '保存データを確認できません。' if verification == FAILED else
+                 fallback_message or "保存済み · ライブラリで確認できます")
                 if job.state == "done" and (job.kind == "novel-export" or job.kind.startswith("ugoira-"))
                 else "")
             row["result"].set_visibility(bool(row["result"].text))

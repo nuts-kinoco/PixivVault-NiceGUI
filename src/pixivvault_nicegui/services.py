@@ -1068,6 +1068,10 @@ class ApplicationServices:
             except BaseException:
                 self.close()
                 raise
+        if self.managed_downloads is not None and _startup is not None:
+            verification = getattr(_startup, 'media_verification', None)
+            if verification is not None:
+                self.managed_downloads._media_verification = verification
 
     def saved_library_media(self):
         """Kinds that may be browsed; this never enables download authority."""
@@ -5273,9 +5277,13 @@ class ApplicationServices:
     def saved_author_counts(self):
         """Count saved works from the active read-only DB and managed receipts."""
         from .batch_runs import saved_counts_by_author
+        from .saved_media_guard import verification_state, MediaVerificationPending
 
         if self.closing:
             return {}
+        verification = verification_state(self.ugoira)
+        if verification is not None and verification.has_pending('ugoira'):
+            raise MediaVerificationPending('保存データを確認中です。')
         repository = self.library_repository
         legacy_works = repository.saved_work_keys() if repository is not None else ()
         with_dates = getattr(self.managed_downloads, 'saved_receipts_with_dates_tolerant', None) or getattr(self.managed_downloads, 'saved_receipts_with_dates', None)

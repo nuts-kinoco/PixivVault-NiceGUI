@@ -526,7 +526,25 @@ class ManagedPixivDownloads:
         return bool(cached[5]) if len(cached) >= 6 else bool(cached[3])
 
     def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True,
-                 use_cache: bool = True, persist_cache: bool = False):
+                 use_cache: bool = True, persist_cache: bool = False, _startup_scan: bool = False):
+        from .saved_media_guard import require_media_ready, verification_state, VERIFIED
+        verification = verification_state(self)
+        if verification is not None:
+            verification.require_available()
+        match_work = (re.fullmatch(r'(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt[.]json', relative)
+                      if isinstance(relative, str) else None)
+        wid = match_work[1] if match_work else None
+        if wid is not None and not verify_pages and not _startup_scan:
+            require_media_ready(self, 'image', wid)
+
+        def checked(receipt, digest):
+            state = verification_state(self)
+            if not verify_pages and wid is not None and not _startup_scan:
+                require_media_ready(self, 'image', wid, generation=(relative, digest))
+            if verify_pages and state is not None and wid is not None and receipt.get('work_id') == wid:
+                state.finish_pending('image', wid, (relative, digest), VERIFIED)
+            return receipt, digest
+
         if self.author_storage and relative.startswith('author-zip/'):
             match = re.fullmatch(r'author-zip/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json', relative)
             if not match:
@@ -542,12 +560,12 @@ class ManagedPixivDownloads:
             if verify_pages:
                 for index, item in enumerate(receipt['files']):
                     self.author_storage.read(binding, index, item)
-            return deepcopy(receipt), digest
+            return checked(deepcopy(receipt), digest)
         receipt, digest, _, _ = self._verify_receipt(
             relative, verify_pages=verify_pages, progress=progress, recover=recover,
             allow_missing_pages=False, use_cache=use_cache, persist_cache=persist_cache,
         )
-        return receipt, digest
+        return checked(receipt, digest)
 
     def _verify_receipt(self, relative: str, *, verify_pages: bool = True, progress=None,
                         recover=True, allow_missing_pages: bool = False,
@@ -1046,7 +1064,7 @@ class ManagedPixivDownloads:
                 relative = entry.get('relative_receipt')
                 rel_text = relative if type(relative) is str else None
                 try:
-                    receipt, digest = self._receipt(relative, verify_pages=False, use_cache=True)
+                    receipt, digest = self._receipt(relative, verify_pages=False, use_cache=True, _startup_scan=True)
                 except ManagedDownloadError as error:
                     if not getattr(error, 'failure_reason', None) and str(error) not in (
                             'managed storage link rejected', 'managed storage reparse point rejected',
@@ -1105,6 +1123,15 @@ class ManagedPixivDownloads:
             if (legacy_before is not None and
                     self.legacy_quarantine.state(verify_outputs=False)['revision'] != legacy_before['revision']):
                 continue
+            from .saved_media_guard import verification_state, PENDING, VERIFIED, CORRUPT
+            verification = verification_state(self)
+            if verification is not None:
+                unreadable_ids = {item.work_id for item in unreadable}
+                for wid in set(priority_ids) | set(deferred_ids) | unreadable_ids:
+                    entry = active[wid]
+                    status = CORRUPT if wid in unreadable_ids else PENDING if wid in deferred_ids else VERIFIED
+                    verification.mark('image', wid, status,
+                                      generation=(entry.get('relative_receipt'), entry.get('sha256')))
             self.flush_verify_cache()
             if self.author_storage:
                 rows.extend(self.author_storage.discover(active))
@@ -1174,11 +1201,19 @@ class ManagedPixivDownloads:
                 if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
                     raise
                 self._invalidate_disk_verify_entry(relative)
+                from .saved_media_guard import verification_state, CORRUPT
+                verification = verification_state(self)
+                if verification is not None:
+                    verification.finish_pending('image', wid, (relative, entry.get('sha256')), CORRUPT)
                 unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
                 verified += 1
                 continue
             if receipt['work_id'] != wid or digest != entry.get('sha256'):
                 self._invalidate_disk_verify_entry(relative)
+                from .saved_media_guard import verification_state, CORRUPT
+                verification = verification_state(self)
+                if verification is not None:
+                    verification.finish_pending('image', wid, (relative, entry.get('sha256')), CORRUPT)
                 unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
             verified += 1
         if flush:
@@ -1623,6 +1658,8 @@ class ManagedPixivDownloads:
                             intent.expected_receipt_sha256 if intent is not None else (previous[2] if previous else None),
                             intent.expected_relative_receipt if intent is not None else (previous[0] if previous else None), fingerprint,
                             expected_work_state_token=token)
+                        from .saved_media_guard import published_verified
+                        published_verified(self, 'image', record.remote_id, (relative, digest))
                         self._remove_recovery_witness(path, proof_bytes)
                     return relative
                 except JobRequestPaused:
@@ -1956,6 +1993,8 @@ class ManagedPixivDownloads:
                             expected_previous_sha256,
                             expected_previous_relative_receipt, fingerprint,
                             expected_work_state_token=work_state_token)
+                        from .saved_media_guard import published_verified
+                        published_verified(self, 'image', record.remote_id, (relative, digest))
                         if proof_path is not None:
                             self._remove_recovery_witness(proof_path, proof_bytes)
                     break

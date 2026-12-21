@@ -135,6 +135,8 @@ class ManagedUgoiraJobs:
 
     def __init__(self, root: Path, *, codec_python=None, startup_checks=None):
         from .ugoira_mp4 import default_codec_python
+        from .saved_media_guard import MediaVerificationState
+        self._media_verification = getattr(startup_checks, 'media_verification', None) or MediaVerificationState()
         self.codec_python = default_codec_python(codec_python)
         self.jobs = None
         self._owner = None
@@ -740,6 +742,12 @@ class ManagedUgoiraJobs:
         """Show a fallback only after the durable generation and job are done."""
         if job.kind != 'ugoira-mp4' or job.state != 'done':
             return ''
+        from .saved_media_guard import media_status, PENDING, CORRUPT, UNTRACKED
+        try:
+            if media_status(self, 'ugoira', job.job_id, generation=job.result) in (PENDING, CORRUPT, UNTRACKED):
+                return ''
+        except RuntimeError:
+            return ''
         match = re.fullmatch(r'gifs/([a-f0-9]{32})/receipt\.json', job.result or '')
         if match is None or match.group(1) != _candidate(job):
             return ''
@@ -1090,7 +1098,7 @@ class ManagedUgoiraJobs:
             raise ManagedUgoiraError()
         if job.state == 'done' and self._try_cached_recover_done(job):
             self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=True)
-            return
+            return True
         if job.state == 'done' or (job.state == 'stopped' and job.error_code == 'interrupted'):
             try:
                 result = self._verified_result(job, self._load(job.target_id, checkpoint), checkpoint)
@@ -1098,7 +1106,7 @@ class ManagedUgoiraJobs:
                 author_storage = getattr(self, 'author_storage', None)
                 if valid and job.state == 'stopped' and author_storage is not None:
                     from dataclasses import replace
-                    entry = self.entry(replace(job, state='done', result=result))
+                    entry = self.entry(replace(job, state='done', result=result), _producing=True)
                     valid = bool(author_storage.binding(entry['spec']['author_id'], entry['proof']['sha256']))
             except JobCancelled:
                 raise
@@ -1122,17 +1130,28 @@ class ManagedUgoiraJobs:
             else:
                 self.jobs.reconcile_interrupted(job.job_id, receipt=result if valid else None,
                                                 page_count=1 if valid else None)
+            return valid
 
     def _recover(self, checkpoint=lambda: None):
+        from .saved_media_guard import VERIFIED, CORRUPT
         for job in self.jobs.snapshot():
-            self._recover_one_job(job, checkpoint)
+            valid = self._recover_one_job(job, checkpoint)
+            if job.state == 'done':
+                current = self.jobs.retained_job(job.job_id)
+                self._media_verification.mark(
+                    'ugoira', job.job_id,
+                    VERIFIED if valid is True and current is not None and current.state == 'done'
+                    and current.result == job.result and current.target_id == job.target_id else CORRUPT,
+                    generation=job.result)
         self.flush_verify_cache()
 
     def _recover_priority(self, checkpoint=lambda: None):
         """Fast startup pass: validate kinds, recover interrupted jobs, defer bulk completed checks."""
+        from .saved_media_guard import PENDING, VERIFIED, CORRUPT
         snapshot = self.jobs.snapshot()
         deferred: list[str] = []
         done_jobs = []
+        retired_jobs = []
         for job in snapshot:
             checkpoint()
             if job.kind not in {'ugoira-frames', 'ugoira-gif', 'ugoira-mp4'}:
@@ -1141,16 +1160,40 @@ class ManagedUgoiraJobs:
                 self._recover_one_job(job, checkpoint)
             elif job.state == 'done':
                 done_jobs.append(job)
+        # The visible snapshot is bounded. Durable accepted history can still
+        # contain completed jobs used by the library and saved-work counts.
+        seen = {job.job_id for job in snapshot}
+        operations = getattr(self.jobs, 'accepted_operations', None)
+        if callable(operations):
+            for _, job_id, kind, _, _ in reversed(operations()):
+                checkpoint()
+                if job_id in seen or kind not in {'ugoira-frames', 'ugoira-gif', 'ugoira-mp4'}:
+                    continue
+                seen.add(job_id)
+                job = self.jobs.retained_job(job_id)
+                if job is not None and job.state == 'done':
+                    retired_jobs.append(job)
         # Prioritize at most the single newest completed job (or cached hits); verify the rest in background.
         if done_jobs:
             newest = done_jobs[-1]
-            self._recover_one_job(newest, checkpoint)
+            valid = self._recover_one_job(newest, checkpoint)
+            current = self.jobs.retained_job(newest.job_id)
+            self._media_verification.mark(
+                'ugoira', newest.job_id,
+                VERIFIED if valid is True and current is not None and current.state == 'done' and current.result == newest.result
+                and current.target_id == newest.target_id else CORRUPT, generation=newest.result)
             for job in reversed(done_jobs[:-1]):
                 if self._try_cached_recover_done(job):
                     self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=True)
+                    self._media_verification.mark('ugoira', job.job_id, VERIFIED, generation=job.result)
                 else:
                     deferred.append(job.job_id)
+        deferred.extend(job.job_id for job in retired_jobs)
         self._deferred_recover_job_ids = tuple(deferred)
+        deferred_set = set(deferred)
+        for job in (*done_jobs, *retired_jobs):
+            if job.job_id in deferred_set:
+                self._media_verification.mark('ugoira', job.job_id, PENDING, generation=job.result)
         self.flush_verify_cache()
 
     def _background_recover_steps(self):
@@ -1159,6 +1202,13 @@ class ManagedUgoiraJobs:
         self._deferred_recover_job_ids = ()
         if not pending:
             return ()
+        from .saved_media_guard import MediaVerificationState, PENDING, VERIFIED, CORRUPT
+        state = getattr(self, '_media_verification', None)
+        if state is None:
+            state = self._media_verification = MediaVerificationState()
+            for job_id in pending:
+                job = self.jobs.retained_job(job_id)
+                state.mark('ugoira', job_id, PENDING, generation=getattr(job, 'result', None))
         failures = []
 
         def make_step(job_id: str):
@@ -1170,9 +1220,15 @@ class ManagedUgoiraJobs:
                         raise JobCancelled('ugoira background verification stopped')
                 job = self.jobs.retained_job(job_id)
                 if job is None or job.state != 'done':
+                    state.mark('ugoira', job_id, CORRUPT, generation=getattr(job, 'result', None))
                     return
                 try:
-                    self._recover_one_job(job, checkpoint)
+                    valid = self._recover_one_job(job, checkpoint)
+                    current = self.jobs.retained_job(job_id)
+                    state.mark('ugoira', job_id, VERIFIED if valid is True and current is not None
+                               and current.state == 'done' and getattr(current, 'result', None) == getattr(job, 'result', None)
+                               and getattr(current, 'target_id', None) == getattr(job, 'target_id', None) else CORRUPT,
+                               generation=getattr(job, 'result', None))
                 except JobCancelled as error:
                     if self._closed or self._closing or stop_check():
                         return

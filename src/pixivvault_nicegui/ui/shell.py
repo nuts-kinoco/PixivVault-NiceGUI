@@ -383,6 +383,13 @@ class DemoShell:
             refresh = getattr(view, 'reload', None)
             if callable(refresh) and getattr(view, 'active', False):
                 refresh(preserve=True, after_viewer=True)
+        from .ugoira_view import UgoiraLibraryView
+        if isinstance(getattr(self, 'library', None), UgoiraLibraryView):
+            self.library.explicit_save_refreshed()
+        download = getattr(self, 'job_views', {}).get('download')
+        refresh_counts = getattr(download, 'refresh_counts_after_verification', None)
+        if callable(refresh_counts):
+            await refresh_counts()
 
     def _build_db_banner(self):
         production, text = db_status(self.services)

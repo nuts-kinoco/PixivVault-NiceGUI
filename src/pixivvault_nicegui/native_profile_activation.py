@@ -4,6 +4,7 @@ import asyncio
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from threading import Event
+from .saved_media_guard import MediaVerificationState
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
 from .managed_network_stop_storage_binding import (
@@ -43,6 +44,7 @@ class NativeMediaStartup:
         self.priority_verified_ids = ()
         self.deferred_work_ids = ()
         self.background_verified_count = 0
+        self.media_verification = MediaVerificationState(initializing=True)
 
     def start(self, services):
         if self.task is None and not services.closing:
@@ -57,6 +59,7 @@ class NativeMediaStartup:
         if services.closing:
             return
         self.ready = False
+        self.media_verification.fail()
         if not self.failed:
             self.failed = True
             from .shared_events import emit_shared
@@ -68,6 +71,9 @@ class NativeMediaStartup:
         try:
             if services.closing:
                 return
+            writer = getattr(services, 'managed_downloads', None)
+            if writer is not None:
+                writer._media_verification = self.media_verification
             # These owners have disjoint roots. Drain every thread even if
             # another check fails, before allowing shutdown to close owners.
             results = await asyncio.gather(*(asyncio.to_thread(check) for check in self.checks),
@@ -86,6 +92,7 @@ class NativeMediaStartup:
                 await services.refresh_library_snapshot()
             if services.closing:
                 return
+            self.media_verification.finish_initialization()
             for start in self.starts:
                 start()
             self.ready = True
@@ -103,6 +110,7 @@ class NativeMediaStartup:
                     notify()
         except Exception:
             # Never promote a partially verified library or enable dependent actions.
+            self.media_verification.fail()
             self.failed = True
         finally:
             self.checks.clear()

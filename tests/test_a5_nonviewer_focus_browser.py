@@ -32,12 +32,26 @@ def _serve():
     from pixivvault_nicegui.ui.view_history_view import ViewHistoryView
     from pixivvault_nicegui.ui.job_views import QueueView
     from pixivvault_nicegui.ui.management_dialog import install_focus_recovery
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, PENDING, VERIFIED
 
     @app.get('/ready')
     def ready():
         return 'ready'
 
     delete_release = Event()
+    pending_queue = {}
+    pending_ugoira = {}
+
+    @app.post('/finish-queue-verification')
+    def finish_queue_verification():
+        state, job = pending_queue['current']
+        state.finish_pending('ugoira', job.job_id, job.result, VERIFIED)
+
+    @app.post('/finish-ugoira-verification')
+    async def finish_ugoira_verification():
+        state, view = pending_ugoira['current']
+        state.finish_pending('ugoira', 'job', 'receipt', VERIFIED)
+        view.explicit_save_refreshed()
 
     @app.post('/release-delete')
     def release_delete():
@@ -48,6 +62,40 @@ def _serve():
             if action == 'delete' and not delete_release.wait(timeout=5):
                 raise RuntimeError('test did not release the in-memory job')
             return super().control(job_id, action, **kwargs)
+
+    @ui.page('/verification-queue')
+    async def verification_queue():
+        def complete(_job, context):
+            context.progress(1, 1)
+            return 'test receipt'
+        jobs = JobService(complete)
+        app.on_shutdown(jobs.close)
+        jobs.enqueue('ugoira-gif', '1', title='text-only test job')
+        async with asyncio.timeout(5):
+            while jobs.snapshot()[0].state != 'done':
+                await asyncio.sleep(0.01)
+        job = jobs.snapshot()[0]
+        state = MediaVerificationState()
+        state.mark('ugoira', job.job_id, PENDING, generation=job.result)
+        pending_queue['current'] = state, job
+        owner = SimpleNamespace(_media_verification=state)
+        with ui.column().classes('pv-shell'):
+            with ui.column().classes('pv-content'):
+                QueueView(SimpleNamespace(jobs=jobs, artworks=(), queue_log=None, ugoira=owner))
+
+    @ui.page('/verification-ugoira')
+    def verification_ugoira():
+        state = MediaVerificationState()
+        state.mark('ugoira', 'job', PENDING, generation='receipt')
+        entry = {'spec': {'title': '保存結果', 'work_id': '1', 'output': 'gif'},
+                 'actual_output': 'gif'}
+        owner = SimpleNamespace(_media_verification=state,
+                                library=lambda: () if state.has_pending('ugoira') else (entry,))
+        with ui.column().classes('pv-shell'):
+            with ui.column().classes('pv-content'):
+                view = UgoiraLibraryView(SimpleNamespace(ugoira=owner))
+                pending_ugoira['current'] = state, view
+                view.set_active(True)
 
     @ui.page('/queue')
     async def queue(block: bool = False, regular: bool = False):
@@ -232,6 +280,28 @@ def widget_page(browser):
         page = context.new_page()
         page.set_default_timeout(4000)
         yield page, expect
+
+
+def test_queue_shows_pending_until_saved_ugoira_is_verified(widget_page):
+    page, expect = widget_page
+    page.goto(ORIGIN + '/verification-queue')
+    row = page.get_by_test_id('job-row')
+    expect(row.get_by_test_id('job-state')).to_have_text('確認中')
+    expect(row).not_to_contain_text('ライブラリで確認できます')
+    assert page.request.post(ORIGIN + '/finish-queue-verification').ok
+    expect(row.get_by_test_id('job-state')).to_have_text('完了', timeout=6000)
+    expect(row).to_contain_text('ライブラリで確認できます')
+
+
+def test_ugoira_library_shows_pending_until_verification_finishes(widget_page):
+    page, expect = widget_page
+    page.goto(ORIGIN + '/verification-ugoira')
+    notice = page.get_by_test_id('ugoira-library-notice')
+    expect(notice).to_contain_text('確認中')
+    expect(page.get_by_test_id('ugoira-read-1-gif')).to_have_count(0)
+    assert page.request.post(ORIGIN + '/finish-ugoira-verification').ok
+    expect(notice).not_to_contain_text('確認中')
+    expect(page.get_by_test_id('ugoira-read-1-gif')).to_be_visible()
 
 
 @pytest.mark.parametrize('open_method, close_method, next_focus', [
