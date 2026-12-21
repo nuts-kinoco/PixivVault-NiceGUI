@@ -844,8 +844,6 @@ class RecommendView:
         if (any(previous.get(field) != data.get(field) for field in shell)
                 or not self._has_material(previous) or not self._has_material(data)):
             return None
-        if any(self._shelf_populated(previous, k) != self._shelf_populated(data, k) for k in data['order']):
-            return None
         changed = []
         for kind in data['order']:
             extras = {'trend': ('trends', 'added_tags'), 'trend_added': ('added_tags',),
