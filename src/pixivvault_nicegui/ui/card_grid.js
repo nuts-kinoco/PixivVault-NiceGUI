@@ -228,7 +228,7 @@ export default {
                                :overlay="card.visual_src?.startsWith('data:image/png;base64,') ? card.visual_src : null"
                                :hide_original="card.hide_original"
                                :missing_label="card.missing_label" missing_icon="image_not_supported"
-                               :eager="index < columns * 3" :retry="retry_epoch" />
+                               :retry="retry_epoch" />
             <div class="pv-card-meta">
               <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
               <div class="pv-card-author" :title="card.author">{{ card.author }}</div>

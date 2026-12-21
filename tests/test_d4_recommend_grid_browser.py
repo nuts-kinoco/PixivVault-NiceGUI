@@ -76,6 +76,16 @@ def _serve():
             view._shelf_boxes[kind] = ui.column()
         view._render_shelf(kind, {})
 
+    @ui.page('/offscreen-shelf')
+    def offscreen_shelf():
+        with ui.column().style('height:200px;overflow:auto;width:600px'):
+            ui.element('div').style('height:4000px;min-height:4000px')
+            grid = CardGrid(lambda _event: None).classes('pv-grid')
+            grid.props['layout'] = 'recommend'
+            grid.publish([dict(work_id='slot', kind='test', title='Frame', author='',
+                               src='/media/tracked-thumb', open_without_image=True, disabled=False,
+                               menu_id='offscreen-menu', menu=[])])
+
     @ui.page('/shelf-actions')
     def shelf_actions(observed: bool = False, extras: bool = False):
         from pixivvault_nicegui.services import ApplicationServices
@@ -240,6 +250,20 @@ def test_available_thumbnail_keeps_card_test_identifier(page):
     thumb = page.get_by_test_id('recommend-thumb-test-slot-b')
     expect(thumb).to_have_count(1)
     expect(page.get_by_test_id('recommend-thumb-test-slot-a')).to_have_count(0)
+
+
+def test_offscreen_recommendation_does_not_request_thumbnail_until_near(page):
+    page, expect = page
+    requests = []
+    page.on('request', lambda request: requests.append(request.url)
+            if request.url.endswith('/media/tracked-thumb') else None)
+    page.goto(ORIGIN + '/offscreen-shelf')
+    page.wait_for_timeout(2000)
+    assert requests == []
+    page.get_by_test_id('recommend-work-test-slot').scroll_into_view_if_needed()
+    expect(page.get_by_test_id('recommend-thumb-test-slot')).to_have_count(1)
+    page.wait_for_timeout(500)
+    assert len(requests) == 1
 
 
 def test_actual_shelf_opens_menu_and_blocks_unavailable_pixiv_actions(page):
