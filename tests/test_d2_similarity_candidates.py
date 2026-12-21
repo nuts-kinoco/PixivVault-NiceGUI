@@ -161,6 +161,7 @@ def test_search_coordinator_uses_verified_pages_and_rejects_stale_results():
     service = VerifiedSimilaritySearch(Source(), writer, lambda: library)
     result = service.search('q', 1, LibraryFilters(include=frozenset({'blue'})))
     assert result['results'] == [(('a', 1), .8)]
+    assert result['query_verified'] is True
 
     class ChangedSource(Source):
         def search(self, work, page, **kwargs):
@@ -229,3 +230,23 @@ def test_combined_verified_search_uses_verified_subset_snapshot():
     result = source.search('q', allowed_page_keys={('q', 1), ('a', 2)}, verified_only=True)
     assert [key for key, _ in result['results']] == [('a', 2)]
     assert calls == [{'verify_pages': False, 'verified_only': True}] * 2
+
+
+def test_search_coordinator_shows_only_verified_tag_options():
+    from types import SimpleNamespace
+    from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
+    from pixivvault_nicegui.models import Artwork
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING
+
+    state = MediaVerificationState()
+    state.mark('image', '1', VERIFIED, generation=('r1', 's1'))
+    state.mark('image', '2', PENDING, generation=('r2', 's2'))
+    catalog = SimpleNamespace(receipts=(('r1', {'work_id': '1'}, 's1'), ('r2', {'work_id': '2'}, 's2')),
+                              source_pages={'1': (0,), '2': (0,)}, revision='v1')
+    library = SimpleNamespace(works=(SimpleNamespace(artwork=Artwork('1', '', '', tags=('Cat',))),
+                                     SimpleNamespace(artwork=Artwork('2', '', '', tags=('secret',)))))
+    writer = SimpleNamespace(_media_verification=state, catalog_snapshot_tolerant=lambda **kwargs: catalog)
+    search = VerifiedSimilaritySearch(None, writer, lambda: library)
+    assert search.available_tags() == ['Cat']
+    assert search.page_available('1', 1)
+    assert not search.page_available('2', 1)

@@ -66,6 +66,35 @@ class VerifiedSimilaritySearch:
                              if receipt['work_id'] in work_ids)
         return snapshot.revision, frozenset(pages), receipts
 
+    def available_tags(self):
+        if self.writer is None:
+            raise SimilaritySourceError()
+        state = verification_state(self.writer)
+        if state is None:
+            raise SimilaritySourceError()
+        library = self.library_snapshot()
+        proof = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
+        verified_ids = {wid for wid, _ in proof[1]}
+        labels = {}
+        for work in library.works:
+            if work.artwork.work_id in verified_ids:
+                for tag in work.artwork.tags:
+                    normalized = normalize_tag(tag)
+                    if normalized:
+                        labels.setdefault(normalized, str(tag).strip())
+        if (self.library_snapshot() is not library or verification_state(self.writer) is not state
+                or self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state) != proof):
+            raise SimilaritySourceError()
+        return [labels[key] for key in sorted(labels)]
+
+    def page_available(self, work_id, page):
+        if self.writer is None or verification_state(self.writer) is None:
+            return False
+        state = verification_state(self.writer)
+        snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+        return (verification_state(self.writer) is state
+                and (work_id, page) in verified_pages(snapshot, state))
+
     def search(self, work_id, page, filters, *, author_ids=None):
         if self.writer is None:
             raise SimilaritySourceError()
@@ -96,4 +125,7 @@ class VerifiedSimilaritySearch:
         if (self.library_snapshot() is not library or verification_state(self.writer) is not state
                 or self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state) != proof):
             raise SimilaritySourceError()
-        return result
+        if author_ids is not None:
+            chosen, payload = result
+            return chosen, dict(payload, query_verified=(chosen, 1) in allowed)
+        return dict(result, query_verified=(str(work_id), page) in allowed)

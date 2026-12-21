@@ -6,9 +6,10 @@ import secrets
 from nicegui import Client, ui
 
 from .view_lifetime import register_view_cleanup
-from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from .action_controls import retry_button, secondary_button
+from .card_grid import CardGrid
+from ..library_filters import LibraryFilters
 from ..similar_saved import SimilaritySourceError
 
 class SimilarView:
@@ -36,9 +37,12 @@ class SimilarView:
 
     def __init__(self,source,on_select,*,image_url=None,work_title=None,analyze=None,
                  analysis_status=None,start_analysis=None,pause_analysis=None,
-                 resume_analysis=None,reset_analysis=None,rescan_analysis=None):
+                 resume_analysis=None,reset_analysis=None,rescan_analysis=None,verified_search=None):
         self.source=source;self.on_select=on_select;self.image_url=image_url
         self.work_title = work_title
+        self.verified_search=verified_search
+        self._result_pages={}
+        self._setting_filters=False
         self.analyze=analyze
         self.analysis_status=analysis_status
         self._analysis_controls={'start':start_analysis,'pause':pause_analysis,
@@ -60,7 +64,16 @@ class SimilarView:
                 with close_btn:
                     ui.tooltip('閉じる')
             self.notice=ui.label().props('role=status data-testid=similar-status')
-            self.results=ui.column().classes('w-full').props('data-testid=similar-results')
+            ui.label('このページを基準').classes('pv-subtitle')
+            with ui.expansion('絞り込み').classes('w-full'):
+                self.filter_include=ui.select([],label='含むタグ',multiple=True,on_change=self._filter_changed).props('use-chips use-input')
+                self.filter_exclude=ui.select([],label='除外タグ',multiple=True,on_change=self._filter_changed).props('use-chips use-input')
+                self.filter_unread=ui.checkbox('未読のみ（閲覧済み除外）',on_change=self._filter_changed)
+                self.filter_ai=ui.checkbox('AIタグも検索に含める',on_change=self._filter_changed)
+                self.filter_ai.disable()  # Enabled when the derived-tag store is connected.
+            self.clear_filters=ui.button('条件をクリア',on_click=self._clear_filters).props('flat no-caps')
+            self.clear_filters.set_visibility(False)
+            self.results=CardGrid(self._grid_event).classes('pv-grid w-full').props('layout=library-page data-testid=similar-results')
             with ui.row():
                 self.retry=retry_button(self.retry_search,testid='similar-retry')
                 self.analyze_button=ui.button('保存済み画像を解析して検索').props(
@@ -114,6 +127,30 @@ class SimilarView:
         self._stop_status_timer()
     def _hide(self,*_):
         self._revoke()
+
+    async def _filter_changed(self, _event):
+        if not self._setting_filters and self.origin and self._valid():
+            await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+
+    async def _clear_filters(self):
+        self._setting_filters=True
+        try:
+            self.filter_include.set_value([])
+            self.filter_exclude.set_value([])
+            self.filter_unread.set_value(False)
+            self.filter_ai.set_value(False)
+        finally:
+            self._setting_filters=False
+        if self.origin and self._valid():
+            await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+
+    async def _grid_event(self, event):
+        args=event.args
+        if (not isinstance(args,dict) or args.get('action')!='open'
+                or args.get('epoch')!=self.results.render_epoch):return
+        page=self._result_pages.get(args.get('work_id'))
+        if page is not None:
+            await self.select(*page,generation=self.generation)
     def invalidate(self):
         self._revoke()
         self.dialog.close()
@@ -286,42 +323,66 @@ class SimilarView:
         self._analysis_token=None
         self._analysis_available=False
         self._control_tokens.clear()
+        fresh=self.origin!=(work_id,title,page) or not self.dialog.value
         self.origin=(work_id,title,page);self._query_candidates=candidates;self._is_current=is_current
         self.generation+=1;generation=self.generation
         self.title.set_text(f'「{title or work_id}」に似た絵')
-        self.results.clear();self.notice.classes(remove='pv-alert-banner');self.notice.set_text('似た絵を探しています…');self.retry.set_visibility(False)
+        self._result_pages={};self.results.publish([]);self.clear_filters.set_visibility(False)
+        self.notice.classes(remove='pv-alert-banner');self.notice.set_text('保存済み作品を絞り込み中…');self.retry.set_visibility(False)
         self.analyze_button.set_visibility(False)
         self.dialog.open()
         await self.refresh_analysis_status()
         if self._valid(generation):self._ensure_status_timer()
-        def search():
+        def search(filters):
+            if self.verified_search is not None:
+                if candidates:
+                    return self.verified_search.search(work_id,page,filters,
+                        author_ids=tuple(wid for wid,_ in candidates))
+                return work_id,self.verified_search.search(work_id,page,filters)
             if candidates:
                 return self.source.search_author(tuple(wid for wid,_ in candidates),work_id)
             return work_id,self.source.search(work_id,page)
         try:
-            chosen,result=await asyncio.to_thread(search)
+            if fresh and self.verified_search is not None:
+                tags=await asyncio.to_thread(self.verified_search.available_tags)
+                if not self._valid(generation):return
+                self._setting_filters=True
+                try:
+                    self.filter_include.set_options(tags,value=[])
+                    self.filter_exclude.set_options(tags,value=[])
+                    self.filter_unread.set_value(False)
+                    self.filter_ai.set_value(False)
+                finally:
+                    self._setting_filters=False
+            filters=LibraryFilters(include=frozenset(self.filter_include.value or ()),
+                                   exclude=frozenset(self.filter_exclude.value or ()),
+                                   unread_only=bool(self.filter_unread.value))
+            chosen,result=await asyncio.to_thread(search,filters)
             if not self._valid(generation):
                 if not self.closed and generation==self.generation:self.invalidate()
                 return
             if candidates:self.title.set_text(f'「{dict(candidates).get(chosen) or chosen}」に似た絵')
             if result['status']=='empty_pool':
                 self.notice.set_text('保存済みの解析データがありません。')
-                self._offer_analysis()
+                if result.get('query_verified',True):self._offer_analysis()
             elif result['status']=='no_query_embedding':
-                self.notice.set_text('このページの保存済み解析データがありません。')
-                self._offer_analysis()
-            elif not result['results']:self.notice.set_text(f"似た絵は見つかりませんでした（解析済み{result['pool_size']}枚・類似度0.50以上）。")
-            else:self.notice.set_text(f"{len(result['results'])}枚（解析済み{result['pool_size']}枚・類似度0.50以上）")
-            with self.results:
-                for (wid,pageno),score in result['results']:
-                    with ui.row().classes('items-center'):
-                        if self.image_url is not None:
-                            url=self.image_url(wid,pageno)
-                            if url:loading_image(url).style('width:96px;height:96px;object-fit:contain')
-                        title = self.work_title(wid) if self.work_title is not None else ''
-                        ui.button(f'{title or wid} p.{pageno}・類似度 {score:.2f}',
-                                  on_click=lambda _,wid=wid,pageno=pageno,generation=generation:self.select(wid,pageno,generation)
-                                  ).props('flat no-caps data-testid=similar-result')
+                self.notice.set_text('このページの絵柄データは未作成です')
+                if result.get('query_verified',True):self._offer_analysis()
+            elif not result['results']:
+                self.notice.set_text('条件に合う保存作品がありません')
+                self.clear_filters.set_visibility(bool(self.filter_include.value or self.filter_exclude.value or self.filter_unread.value))
+            else:self.notice.set_text(f"絵柄順・保存済み・確認済み {len(result['results'])}枚（確認できない解析 {result.get('omitted_unverified',0)}枚を除外）")
+            cards=[]
+            for (wid,pageno),score in result['results']:
+                url=self.image_url(wid,pageno) if self.image_url is not None else None
+                title=self.work_title(wid) if self.work_title is not None else ''
+                key=f'{wid}/{pageno}'
+                self._result_pages[key]=(wid,pageno)
+                cards.append(dict(work_id=key,artwork_id=wid,page_no=pageno-1,title=title or wid,
+                                  src=url,saved_thumb=bool(url),disabled=not url and self.image_url is not None,
+                                  open_without_image=self.image_url is None,info=f'p.{pageno}・類似度 {score:.2f}',
+                                  downloaded=True,count=None,external=False,similar=False,menu=[]))
+            self.results.publish(cards,action_fields=('src','disabled'))
         except Exception as exc:
             if self._valid(generation):
                 if isinstance(exc, SimilaritySourceError):
@@ -378,6 +439,10 @@ class SimilarView:
         return False
     async def select(self,work_id,page,generation=None):
         if not self._valid(generation):return
+        if self.verified_search is not None:
+            try: available=await asyncio.to_thread(self.verified_search.page_available,work_id,page)
+            except Exception: available=False
+            if not available or not self._valid(generation):return
         self.invalidate()
         result=self.on_select(work_id,page)
         if inspect.isawaitable(result):await result

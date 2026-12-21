@@ -527,8 +527,11 @@ class LibraryView(ViewerController):
                           image_test_id='bookmark-viewer-image' if navigation_view == 'bookmarks' else 'library-viewer-image')
         if getattr(services,'similarity_source',None) is not None:
             from .similar_view import SimilarView
+            from ..discovery_similarity import VerifiedSimilaritySearch
             self.similarity=SimilarView(
                 services.similarity_source,self._open_similar,
+                verified_search=VerifiedSimilaritySearch(services.similarity_source,
+                    services.managed_downloads,lambda:self.state.snapshot),
                 image_url=self._similar_image_url,
                 work_title=self._similar_title,
                 analyze=(services.analyze_saved_for_similarity
