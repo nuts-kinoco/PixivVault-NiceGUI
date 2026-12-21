@@ -223,6 +223,7 @@ class PreferencesView:
         self.learning_reset = None
         self._visual_timer = None
         self._visual_confirm = None
+        self.uri_button = None
         self._visual_clear_target = None
         self._visual_busy = False
         self._visual_action_error = None
@@ -559,7 +560,7 @@ class PreferencesView:
                         labels={'framing':'形式不正','invalid_cookie':'Cookie形式不正','invalid_command':'コマンド不正','status_unavailable':'状態取得不可','queue_unavailable':'キュー利用不可','cookie_unavailable':'Cookie受付未確認','cookie_received':'Cookie受付','accepted':'正常応答','unknown':'理由不明'}
                         ui.label('内訳: ' + (' / '.join(f'{status} {labels.get(reason, "理由不明")} {count}' for (status,reason),count in sorted(reasons.items())) or '応答なし')).props('data-testid=extension-reasons')
             if protocol_available:
-                secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, outline=True, testid='preferences-uri')
+                self.uri_button = secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, outline=True, testid='preferences-uri')
 
         self._build_preference_group('キャッシュ', groups.pop('キャッシュ', ()))
         for title, specs in groups.items():
@@ -761,7 +762,7 @@ class PreferencesView:
         if expected is None:
             return
         epoch = self._epoch
-        with managed_dialog() as dialog, dialog_card('画像の解析データだけを削除', size='sm'):
+        with managed_dialog(return_focus=self.visual_clear) as dialog, dialog_card('画像の解析データだけを削除', size='sm'):
             dialog.props['data-testid'] = 'preferences-visual-clear-dialog'
             dialog.props['aria-label'] = '画像の解析データだけを削除'
             ui.label('保存した作品・判定履歴・「似た絵を探す」の解析台帳は削除しません。').classes('pv-subtitle')
@@ -1218,7 +1219,7 @@ class PreferencesView:
     def _uri_prompt(self):
         if self.closed or not self.opened or self.desktop is None: return
         epoch=self._epoch
-        with managed_dialog().props('data-testid=preferences-uri-dialog aria-label=ブラウザ拡張機能の自動連携') as dialog, dialog_card(
+        with managed_dialog(return_focus=self.uri_button).props('data-testid=preferences-uri-dialog aria-label=ブラウザ拡張機能の自動連携') as dialog, dialog_card(
                 'ブラウザ拡張機能の自動連携', classes='pv-settings-modal',
                 subtitle='Windowsのユーザー設定にpixivvault URLスキームを登録します。解除すると登録前の状態に戻ります。'):
 
@@ -1234,6 +1235,7 @@ class PreferencesView:
                 secondary_button('キャンセル', dialog.close).props('data-autofocus')
                 secondary_button('無効にする', lambda:apply(False))
                 primary_button('有効にする', lambda:apply(True))
+        dialog.on('hide', dialog.delete)
         dialog.open()
 
     def capture_draft(self):

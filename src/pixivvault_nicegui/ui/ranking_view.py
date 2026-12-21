@@ -268,10 +268,11 @@ class RankingView(RankingCardMenus):
         self.calendar_dialog=self.calendar_picker=None
         if dialog is not None and not dialog.is_deleted:
             dialog.close();dialog.delete()
+        return dialog
     def _dismiss_calendar(self,token):
         if token==self._calendar_token:
-            self._close_calendar()
-            focus_after_dialog(self.client, f'#{self.date_button.html_id}')
+            dialog = self._close_calendar()
+            focus_after_dialog(self.client, f'#{self.date_button.html_id}', dialog=dialog)
     def open_calendar(self):
         if self.closed or not self.active:return
         self._close_calendar()
@@ -372,8 +373,8 @@ class RankingView(RankingCardMenus):
         if not self._date_before_apply:
             self._date_before_apply = (self._ranking_date,)
         self._ranking_date = selected
-        self._close_calendar()
-        focus_after_dialog(self.client, f'#{self.date_button.html_id}')
+        dialog = self._close_calendar()
+        focus_after_dialog(self.client, f'#{self.date_button.html_id}', dialog=dialog)
         self.changed(refresh=True)
 
     def query(self):

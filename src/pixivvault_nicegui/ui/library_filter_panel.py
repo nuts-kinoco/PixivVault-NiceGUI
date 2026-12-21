@@ -275,7 +275,7 @@ class LibraryFilterPanel:
             dialog.delete()
             if restore_focus and token is not None and self.root.client.has_socket_connection:
                 opener = self.date_from_button if token[0] == 'date_from' else self.date_to_button
-                focus_after_dialog(self.root.client, f'#{opener.html_id}')
+                focus_after_dialog(self.root.client, f'#{opener.html_id}', dialog=dialog)
 
     def _dismiss_calendar(self, token):
         if self._calendar_token == token:

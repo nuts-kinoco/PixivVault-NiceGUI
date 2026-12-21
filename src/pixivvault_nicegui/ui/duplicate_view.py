@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import inspect
+import json
 from functools import cached_property
 from uuid import uuid4
 from .view_lifetime import register_view_cleanup
@@ -55,6 +56,8 @@ class DuplicateView:
         self.group_low_buttons={}
         self.selection_boxes={};self._updating_selection_boxes=False
         self._confirm_opener=None;self._restore_opener=None
+        self._confirm_focus_target=None;self._restore_focus_target=None
+        self._pending_restore_focus=None;self._pending_confirm_focus=None
         self._pending_quarantines=set()
         self._open_trash_callback=open_trash
         self._trash_epoch=0;self._trash_state='unloaded';self._trash_snapshot=None
@@ -459,6 +462,8 @@ class DuplicateView:
                             ui.label(f'{state} · 操作 {unit[:8]}').classes('pv-field-hint')
                         button=ui.button('元に戻す…',on_click=lambda e,v=record:self.confirm_restore(v,e.sender)).props(
                             'flat data-testid=duplicate-restore-choice')
+                        button.props['data-operation-id'] = str(operation_id)
+                        button.props['data-pv-focus-key'] = f'duplicate-restore:{operation_id}'
                         button.props['aria-label'] = f'{index}. {label}の{count}ページを元に戻す…'
                         self._trash_restore_buttons.append(button)
 
@@ -735,6 +740,13 @@ class DuplicateView:
         dialog = self.restore_dialog
         self._restore_candidate=record
         self._restore_opener=opener
+        op_ids = [item[0] for item in self._trash_moves]
+        neighbors = ()
+        if record[0] in op_ids:
+            idx = op_ids.index(record[0])
+            neighbors = tuple(op_ids[i] for i in (idx + 1, idx - 1) if 0 <= i < len(op_ids))
+        self._restore_focus_target = (record[0], neighbors)
+        dialog.props['data-pv-focus-origin-key'] = f'duplicate-restore:{record[0]}'
         label = '旧ライブラリ' if record[0].startswith(LEGACY_RESTORE_PREFIX) else '管理領域'
         self.restore_title.set_text(f'{record[2]}ページを{label}のごみ箱から復元しますか？')
         dialog.open()
@@ -746,16 +758,34 @@ class DuplicateView:
             self.restore_dialog.close()
         if not self.closed:self.sync()
 
+    def _restore_focus_selectors(self, target, opener=None):
+        selectors = []
+        if target is not None:
+            op_id, neighbors = target
+            selectors.append(f'[data-testid="duplicate-restore-choice"][data-operation-id={json.dumps(str(op_id))}]')
+            for other_id in neighbors:
+                selectors.append(f'[data-testid="duplicate-restore-choice"][data-operation-id={json.dumps(str(other_id))}]')
+            selectors.append('[data-testid="duplicate-restore-choice"]')
+        if opener is not None:
+            selectors.append(f'#{opener.html_id}')
+        selectors.append('[data-testid=duplicate-trash-close]')
+        return tuple(selectors)
+
     def _focus_after_restore(self):
         opener,self._restore_opener=self._restore_opener,None
-        if opener is not None and self.active and not self.closed and self.trash_dialog.value:
-            focus_after_dialog(self.client,f'#{opener.html_id}','[data-testid=duplicate-trash-close]')
+        target,self._restore_focus_target=self._restore_focus_target,None
+        if self._pending_restore_focus is not None:
+            return
+        if (opener is not None or target is not None) and self.active and not self.closed and self.trash_dialog.value:
+            focus_after_dialog(self.client, *self._restore_focus_selectors(target, opener),
+                               dialog=self.restore_dialog)
 
     async def execute_restore(self):
         record=self._restore_candidate
         if (record is None or self.closed or not self.active or self.busy
                 or record not in self._trash_moves):return
         self._restore_candidate=None
+        self._pending_restore_focus = self._restore_focus_selectors(self._restore_focus_target, self._restore_opener)
         self.restore_dialog.close()
         self.busy=True;self.sync()
         completed=False;refresh_warning=False
@@ -789,9 +819,13 @@ class DuplicateView:
                     self.notice.set_text('復元を確定できませんでした。ごみ箱を再読込して状態を確認してください。')
         finally:
             self.busy=False
+            pending_focus, self._pending_restore_focus = self._pending_restore_focus, None
             if not self.closed:
                 self.sync()
-                if self.trash_dialog.value:await self.refresh_trash()
+                if self.trash_dialog.value:
+                    await self.refresh_trash()
+                    if pending_focus is not None and self.active and not self.closed and self.trash_dialog.value:
+                        focus_after_dialog(self.client, *pending_focus, dialog=self.restore_dialog)
 
     async def open_original_trash_location(self):
         await self.open_trash_location(original=True)
@@ -1000,10 +1034,13 @@ class DuplicateView:
                                 ui.label(f'{item.width}×{item.height} · {item.file_size} bytes').classes('pv-subtitle')
                         if len(group.items)>5:ui.label(f'+{len(group.items)-5}枚（非表示の画像は選択しません）')
                     with ui.column().classes('pv-dedup-card-actions gap-1'):
-                        self.group_move_buttons[group.group_id]=ui.button(
+                        group_btn = ui.button(
                             'この組の選択画像をごみ箱へ移す…',
                             on_click=lambda _,gid=group.group_id,rev=revision:self.confirm(gid,rev),
                         ).props('outline dense no-caps data-testid=duplicate-group-move')
+                        group_btn.props['data-group-id'] = str(group.group_id)
+                        group_btn.props['data-pv-focus-key'] = f'duplicate-group-move:{group.group_id}'
+                        self.group_move_buttons[group.group_id] = group_btn
                         self.group_low_buttons[group.group_id]=ui.button('この組の画質の低い方を選ぶ',
                             on_click=lambda _,gid=group.group_id,rev=revision:self.select_group_low(gid,rev)).props('flat dense no-caps data-testid=duplicate-group-low')
             total=len(visible_groups(self.scan_result,self.query,limit=None)) if self.scan_result is not None else 0
@@ -1096,10 +1133,31 @@ class DuplicateView:
             self.relocation_choice.set_value(False)
         if not self.closed:self.sync()
 
+    def _confirm_focus_selectors(self, target, opener=None):
+        selectors = []
+        root = f'#{self.root.html_id}'
+        if target is not None:
+            group_id, neighbors = target
+            if group_id is not None:
+                selectors.append(f'{root} [data-testid="duplicate-group-move"][data-group-id={json.dumps(str(group_id))}]')
+                for other_id in neighbors:
+                    selectors.append(f'{root} [data-testid="duplicate-group-move"][data-group-id={json.dumps(str(other_id))}]')
+                selectors.append(f'{root} [data-testid="duplicate-group-move"]')
+            else:
+                selectors.append(f'#{self.move_button.html_id}')
+        if opener is not None:
+            selectors.append(f'#{opener.html_id}')
+        selectors.extend((f'#{self.search.html_id} input', f'{root} .pv-library-heading'))
+        return tuple(selectors)
+
     def _focus_after_quarantine(self):
         opener,self._confirm_opener=self._confirm_opener,None
-        if opener is not None and self.active and not self.closed:
-            focus_after_dialog(self.client,f'#{opener.html_id}',f'#{self.search.html_id} input')
+        target,self._confirm_focus_target=self._confirm_focus_target,None
+        if self._pending_confirm_focus is not None:
+            return
+        if (opener is not None or target is not None) and self.active and not self.closed:
+            focus_after_dialog(self.client, *self._confirm_focus_selectors(target, opener),
+                               dialog=self.confirm_dialog)
     def _sync_relocation_choice(self):
         move=self.relocation_choice.value is True
         if move:
@@ -1156,6 +1214,16 @@ class DuplicateView:
                                 ui.label(f'{item.filename or item.work_id} · 元の{item.page}ページ · {item.file_size} bytes')
                                 if item.store_name:ui.label(f'対象の保存ファイル: {item.store_name}')
             self._confirm_opener=self.move_button if group_id is None else self.group_move_buttons.get(group_id)
+            group_order = list(self.group_move_buttons.keys())
+            neighbors = ()
+            if group_id is not None and group_id in group_order:
+                idx = group_order.index(group_id)
+                neighbors = tuple(group_order[i] for i in (idx + 1, idx - 1) if 0 <= i < len(group_order))
+            self._confirm_focus_target = (group_id, neighbors)
+            if group_id is not None:
+                dialog.props['data-pv-focus-origin-key'] = f'duplicate-group-move:{group_id}'
+            else:
+                dialog.props.pop('data-pv-focus-origin-key', None)
             dialog.open()
         except Exception:
             if not self.closed and self.active and generation==self.generation:
@@ -1214,6 +1282,7 @@ class DuplicateView:
             self.cancel_confirmation()
             self.notice.set_text('選択が変わりました。確認を開き直してください。')
             return
+        self._pending_confirm_focus = self._confirm_focus_selectors(self._confirm_focus_target, self._confirm_opener)
         self._confirmation=None;self.confirm_dialog.close();self.busy=True
         self.summary.set_text('隔離処理中です。結果を確認してください。')
         self.sync()
@@ -1280,9 +1349,12 @@ class DuplicateView:
                         self.notice.set_text('隔離対象の状態を確認できません。再スキャンし、ごみ箱の詳細・復元も確認してください。')
         finally:
             self.busy=False
+            pending_focus, self._pending_confirm_focus = self._pending_confirm_focus, None
             if not self.closed:
                 if self.active and generation!=self.generation:self.render()
                 self.sync()
+                if pending_focus is not None and self.active:
+                    focus_after_dialog(self.client, *pending_focus, dialog=self.confirm_dialog)
     def set_active(self,active):
         next_active=bool(active) and not self.closed
         if self.active!=next_active:
