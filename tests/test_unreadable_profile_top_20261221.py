@@ -85,6 +85,18 @@ def test_unowned_profile_is_never_adopted(tmp_path, monkeypatch):
     assert list(root.iterdir()) == []
 
 
+def test_unsafe_parent_reference_is_not_adopted(tmp_path, monkeypatch):
+    root = tmp_path / 'profile'
+    store = NativeProfileStore(root)
+    store.close()
+    (tmp_path / 'other').mkdir()
+    unsafe = tmp_path / 'other' / '..' / 'profile'
+    monkeypatch.setattr(bootstrap, '_run_unavailable_profile',
+                        lambda *a, **kw: pytest.fail('unsafe profile entered'))
+    with pytest.raises(SystemExit):
+        bootstrap.main(['--native', '--profile-root', str(unsafe)])
+
+
 def test_unreadable_profile_restores_existing_owner_without_second_window(tmp_path, monkeypatch):
     (tmp_path / '.pixivvault-isolated-test-workspace').write_bytes(
         b'PixivVault isolated source test workspace v1\n')

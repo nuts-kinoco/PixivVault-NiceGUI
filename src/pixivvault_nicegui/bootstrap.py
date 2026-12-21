@@ -166,14 +166,14 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
         try:
             from .native_profile import (NativeProfileStore, NativeProfileError, NativeProfileReferenceUnavailable,
                                          NativeProfileSourceUnavailable, native_kwargs, _owned_marker,
-                                         PROFILE_MARKER, PROFILE_IDENTITY)
+                                         _absolute, PROFILE_MARKER, PROFILE_IDENTITY)
             from .native_startup import validate_profile_boundaries
             try:
                 snapshot = NativeProfileStore.peek(args.profile_root)
             except (NativeProfileError, OSError):
                 # Only an already-owned directory may host an offline shell.
                 # Never adopt an unknown directory or initialize its profile.
-                _owned_marker(args.profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
+                _owned_marker(_absolute(args.profile_root, kind='directory'), PROFILE_MARKER, PROFILE_IDENTITY)
                 if args.check:
                     raise
                 snapshot = None
@@ -1064,11 +1064,11 @@ def _configure_window(config, progress, webview, owner_cleanup):
 def _run_unavailable_profile(config, progress, owner_cleanup, *, prepared=None):
     """Open an owned but unreadable profile without accessing its database."""
     from types import SimpleNamespace
-    from .native_profile import NativeProfileError, PROFILE_IDENTITY, PROFILE_MARKER, _owned_marker
+    from .native_profile import NativeProfileError, PROFILE_IDENTITY, PROFILE_MARKER, _absolute, _owned_marker
     from .native_startup import NativeProfileBinding, native_runtime, register_profile_recovery
     from .native_auth_result import NativeAuthResult
 
-    root = config.profile_root
+    root = _absolute(config.profile_root, kind='directory')
     _owned_marker(root, PROFILE_MARKER, PROFILE_IDENTITY)
     if prepared is None:
         webview = None
