@@ -56,6 +56,7 @@ class RunConfig:
     legacy_copy_root: Path | None = None
     implicit_profile: bool = False
     no_extension_bridge: bool = False
+    profile_unavailable: bool = False
 
 
 def _port(value: str) -> int:
@@ -148,6 +149,7 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
     validate_config(args)
     profile_revision = None
     profile_reference_unavailable = False
+    profile_unavailable = False
     if args.profile_root is not None:
         if not args.native:
             parser.error('起動設定は専用ウィンドウで使用してください。')
@@ -162,21 +164,35 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
         if any(getattr(args, key) is not None for key in source_options):
             parser.error('起動設定と個別の保存先・入力元オプションは併用できません。')
         try:
-            from .native_profile import (NativeProfileStore, NativeProfileReferenceUnavailable,
-                                         NativeProfileSourceUnavailable, native_kwargs)
+            from .native_profile import (NativeProfileStore, NativeProfileError, NativeProfileReferenceUnavailable,
+                                         NativeProfileSourceUnavailable, native_kwargs, _owned_marker,
+                                         PROFILE_MARKER, PROFILE_IDENTITY)
             from .native_startup import validate_profile_boundaries
-            snapshot = NativeProfileStore.peek(args.profile_root)
             try:
-                values = native_kwargs(snapshot, args.profile_root, defer_default_model=defer_default_model)
-            except (NativeProfileReferenceUnavailable, NativeProfileSourceUnavailable):
-                values = {}
+                snapshot = NativeProfileStore.peek(args.profile_root)
+            except (NativeProfileError, OSError):
+                # Only an already-owned directory may host an offline shell.
+                # Never adopt an unknown directory or initialize its profile.
+                _owned_marker(args.profile_root, PROFILE_MARKER, PROFILE_IDENTITY)
+                if args.check:
+                    raise
+                snapshot = None
+                profile_unavailable = True
                 profile_reference_unavailable = True
-            validate_profile_boundaries(args.profile_root, snapshot, values)
+            if snapshot is None:
+                values = {}
+            else:
+                try:
+                    values = native_kwargs(snapshot, args.profile_root, defer_default_model=defer_default_model)
+                except (NativeProfileReferenceUnavailable, NativeProfileSourceUnavailable):
+                    values = {}
+                    profile_reference_unavailable = True
+                validate_profile_boundaries(args.profile_root, snapshot, values)
+                profile_revision = snapshot.revision
             for key, value in values.items():
                 if key not in source_options:
                     raise ValueError('起動設定に未知の項目があります。')
                 setattr(args, key, value)
-            profile_revision = snapshot.revision
         except Exception:
             parser.error('起動設定を読み込めません。設定フォルダーと保存先を確認してください。')
     elif args.library_readonly_db is not None and args.library_image_root is None:
@@ -375,7 +391,7 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
                      args.legacy_diff_image_root, args.novel_fixture_root, args.novel_download_root,args.ugoira_root,args.ugoira_fixture_root,args.ugoira_codec_python,args.recommendation_preferences_root,args.preferences_root,args.discovery_root,args.external_vault_root,args.image_cache_root,args.startup_uri,args.extension_bridge,args.save_export_root,args.bookmark_account_id,args.profile_root,profile_revision,profile_reference_unavailable,args.following_sync_root,args.enable_pixiv_actions,
                      args.similarity_index_root,args.similarity_model_file,args.similarity_provider,args.similarity_auto,
                      extension_bridge_auto, args.tab, args.legacy_copy_root,
-                     no_extension_bridge=args.no_extension_bridge)
+                     no_extension_bridge=args.no_extension_bridge, profile_unavailable=profile_unavailable)
 
 
 _registered = False
@@ -1045,10 +1061,83 @@ def _configure_window(config, progress, webview, owner_cleanup):
     return ui, app, layout, window_size
 
 
+def _run_unavailable_profile(config, progress, owner_cleanup, *, prepared=None):
+    """Open an owned but unreadable profile without accessing its database."""
+    from types import SimpleNamespace
+    from .native_profile import NativeProfileError, PROFILE_IDENTITY, PROFILE_MARKER, _owned_marker
+    from .native_startup import NativeProfileBinding, native_runtime, register_profile_recovery
+    from .native_auth_result import NativeAuthResult
+
+    root = config.profile_root
+    _owned_marker(root, PROFILE_MARKER, PROFILE_IDENTITY)
+    if prepared is None:
+        webview = None
+        if config.native and root.drive.upper() == 'S:':
+            # A URI in this mode is not dispatched; it has no usable profile or reader.
+            webview = owner_cleanup.enter_context(native_runtime(root, uri=False))
+        ui, app, layout, window_size = _configure_window(config, progress, webview, owner_cleanup)
+    else:
+        ui, app, layout, window_size = prepared
+    if config.native and sys.platform == 'win32':
+        from .native_instance import NativeInstanceAlreadyRunning, claim_or_restore
+        try:
+            owner = claim_or_restore(root)
+        except NativeInstanceAlreadyRunning as error:
+            from .native_startup import show_profile_location_error
+            show_profile_location_error(error)
+            return 2
+        if owner is None:
+            return 0
+        owner_cleanup.callback(owner.close)
+        progress.start(layout, app.native)
+
+    class UnavailableStore:
+        cookie_selection_configured = False
+        def __init__(self, path):
+            self.root = path
+        def snapshot(self):
+            raise NativeProfileError('起動設定を読み取れません。元の記録を保持してください。')
+        def close(self):
+            pass
+
+    # This placeholder supplies only non-authoritative UI defaults. No saved
+    # settings, service readers, automatic actions or writes are installed.
+    placeholder = SimpleNamespace(revision=None, cookie_file=None, save_parent=None)
+    binding = NativeProfileBinding(UnavailableStore(root), launch_snapshot=placeholder)
+    binding.auth_stop_required = binding.auth_shared_stop_required = True
+    binding.auth_startup_result = NativeAuthResult('local_unavailable')
+    binding._publish_auth(binding.auth_startup_result, False, identity=None)
+    services = None
+    entered_ui_run = False
+    try:
+        services = register_profile_recovery(binding, stop_migration_required=True)
+        progress.enter_window_loop()
+        entered_ui_run = True
+        ui.run(host=config.host, port=config.port, native=config.native, show=False,
+               reload=False, title='PixivVault', window_size=window_size,
+               favicon=Path(__file__).parent / 'assets' / 'icon.ico',
+               binding_refresh_interval=None)
+    except (ValueError, OSError):
+        if entered_ui_run and config.native and sys.platform == 'win32' and getattr(sys, 'frozen', False):
+            from .native_instance import NativeAppRuntimeError
+            raise NativeAppRuntimeError() from None
+        raise
+    finally:
+        try:
+            if services is not None:
+                services.close()
+        finally:
+            binding.close()
+    return 0
+
+
 def _run(config, argv, progress, owner_cleanup):
     multiprocessing.freeze_support()
     from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkGateBusy
     from .native_startup import native_runtime
+
+    if config.profile_unavailable:
+        return _run_unavailable_profile(config, progress, owner_cleanup)
 
     root = config.profile_root
     redirect = config.native and root is not None and root.drive.upper() == 'S:'
@@ -1097,7 +1186,7 @@ def _run(config, argv, progress, owner_cleanup):
             previous_scope=observed_shared_stop, on_open=remember, validate_profile=validate_profile)
 
     if config.profile_root is not None:
-        from .native_profile import (NativeProfileStore, NativeProfileReferenceUnavailable,
+        from .native_profile import (NativeProfileStore, NativeProfileError, NativeProfileReferenceUnavailable,
                                      NativeProfileSourceUnavailable, native_kwargs, provision_storage)
         from .native_startup import (
             NativeProfileBinding, native_default_save_parent, validate_profile_boundaries,
@@ -1105,6 +1194,8 @@ def _run(config, argv, progress, owner_cleanup):
         new_profile = argv is None and not config.profile_root.exists()
         try:
             store = NativeProfileStore(config.profile_root)
+        except (NativeProfileError, OSError):
+            return _run_unavailable_profile(config, progress, owner_cleanup)
         except Exception:
             if new_profile:
                 from .crash_evidence import warn_unavailable
@@ -1124,7 +1215,12 @@ def _run(config, argv, progress, owner_cleanup):
             if new_profile or config.implicit_profile:
                 from .crash_evidence import install
                 install(profile_root=store.root)
-            snapshot = store.snapshot()
+            try:
+                snapshot = store.snapshot()
+            except (NativeProfileError, OSError):
+                store.close()
+                return _run_unavailable_profile(
+                    config, progress, owner_cleanup, prepared=(ui, app, layout, window_size))
             unavailable = False
             try:
                 values = native_kwargs(snapshot, config.profile_root, defer_default_model=config.implicit_profile)

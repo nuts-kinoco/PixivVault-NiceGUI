@@ -1612,3 +1612,4 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
         app.on_shutdown(close_busy_recovery)
     else:
         app.on_shutdown(binding.close)
+    return services
