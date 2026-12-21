@@ -76,7 +76,7 @@ def _serve():
         view._render_shelf('superlike', {})
 
     @ui.page('/shelf-actions')
-    def shelf_actions():
+    def shelf_actions(observed: bool = False):
         from pixivvault_nicegui.services import ApplicationServices
         from pixivvault_nicegui.ui.recommend_view import RecommendView
         from test_x_ctx_ranking_20261118 import FakeActions
@@ -90,7 +90,7 @@ def _serve():
                 return answer
 
         services = ApplicationServices(1)
-        services.pixiv_actions = InMemoryActions(False)
+        services.pixiv_actions = InMemoryActions(observed)
         view = RecommendView(services)
         view.active = True
         view._render_generation = 1
@@ -218,6 +218,40 @@ def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
     expect(bookmark).to_be_enabled()
     bookmark.click()
     expect(page.get_by_test_id('fake-action-result')).to_have_text('bookmark_add:1002:92')
+
+
+def test_actual_shelf_preserves_menu_order_and_link(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions')
+    page.get_by_test_id('recommend-pixiv-context-superlike-1002-open').click()
+    menu = page.get_by_test_id('recommend-pixiv-context-superlike-1002')
+    expect(menu).to_be_visible()
+    bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
+    expect(bookmark).to_have_accessible_name('ブックマークする')
+    labels = menu.locator('[role=menuitem] .q-item__label:first-child').all_text_contents()
+    assert labels == ['ブックマークする', '好み（保存してSuperLikeから取り下げる）', '取り下げる',
+                      '出さない', '出さない（理由をつける）', 'ダウンロードキューへ積む',
+                      'この作者をもっと見る', 'この作者を出さない', 'このタグで検索',
+                      '作者の作品一覧へ飛ぶ', 'pixivでフォローする', 'pixivで作品ページを開く']
+    link = page.get_by_test_id('recommend-pixiv-link-superlike-1002')
+    assert link.get_attribute('href') == 'https://www.pixiv.net/artworks/1002'
+    assert link.get_attribute('rel') == 'noopener noreferrer'
+
+
+def test_actual_shelf_preserves_remove_and_unfollow_actions(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions?observed=true')
+    trigger = page.get_by_test_id('recommend-pixiv-context-superlike-1002-open')
+    trigger.click()
+    bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
+    expect(bookmark).to_have_accessible_name('ブックマークを解除する')
+    bookmark.click()
+    expect(page.get_by_test_id('fake-action-result')).to_have_text('bookmark_delete:1002:92')
+    trigger.click()
+    follow = page.get_by_test_id('recommend-action-superlike-1002-follow')
+    expect(follow).to_have_accessible_name('pixivでフォローを解除する')
+    follow.click()
+    expect(page.get_by_test_id('fake-action-result')).to_have_text('unfollow:92:92')
 
 
 def test_actual_shelf_reason_dialog_returns_focus_to_menu_trigger(page):
