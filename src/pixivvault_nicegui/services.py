@@ -261,6 +261,9 @@ class ApplicationServices:
         self._bookmark_restore_attempted = False
         self._bookmark_restored_identity = None
         self._bookmark_restored_reader = None
+        self._bookmark_restored_scope = None
+        self._bookmark_restored_token = None
+        self._bookmark_early_miss_key = None
         self._viewer_bookmark_sync = None
         self.bookmark_cache_persist_failed = False
         self.preferences_root = preferences_root
@@ -4028,54 +4031,102 @@ class ApplicationServices:
             raise RuntimeError("application services are closed")
         return self._cached_local_bookmarks
 
-    async def restore_bookmark_cache(self):
-        """Expose durable private data only after matching a verified identity."""
+    async def restore_bookmark_cache(self, *, verified_only=False):
+        """Restore same-owner disk data; startup may only use an existing verified account."""
         from .bookmark_state import report_bookmark_refresh
+        from .request_policy import request_checkpoint
+
         store = self._bookmark_cache_store
-        if store is None or self.live_client is None or not self.bookmark_auto_refresh_enabled():
+        reader = self.live_client
+        if store is None or reader is None or self.closing:
             return False
-        if (self._bookmark_restored_reader is self.live_client and self._bookmark_restored_identity is not None
-                and getattr(self.live_client, '_verified_identity', None) == self._bookmark_restored_identity):
+        scope = None
+        if verified_only:
+            try:
+                scope = AccountScope(getattr(reader, '_verified_identity', None), reader)
+                scope.verify_current(self)
+            except AccountMismatch:
+                return False
+
+        def current():
+            if (self.closing or self.live_client is not reader
+                    or self._bookmark_cache_store is not store or not self.bookmark_auto_refresh_enabled()):
+                return False
+            if scope is not None:
+                try:
+                    scope.verify_current(self)
+                except AccountMismatch:
+                    return False
+                if self.save_exports is not None and self.save_exports.account not in (None, scope.account_id):
+                    return False
+            return True
+
+        def already_restored():
+            if (self._bookmark_restored_reader is not reader or self._bookmark_restored_identity is None
+                    or getattr(reader, '_verified_identity', None) != self._bookmark_restored_identity):
+                return False
+            if not verified_only:
+                return True
+            prior = self._bookmark_restored_scope
+            return (prior is not None and prior.epoch == scope.epoch
+                    and self._bookmark_restored_token is self._bookmark_snapshot_token)
+
+        def retire_failed_store():
+            self.bookmark_cache_persist_failed = True
+            self._bookmark_restore_attempted = True
+            store.close()
+            self._bookmark_cache_store = None
+            return False
+
+        if not current():
+            return False
+        if already_restored():
             return True
         async with self._library_refresh_lock:
-            if self.closing or not self.bookmark_auto_refresh_enabled():
+            if not current():
                 return False
-            if self._bookmark_restore_attempted:
-                return (self._bookmark_restored_reader is self.live_client and self._bookmark_restored_identity is not None
-                        and getattr(self.live_client, '_verified_identity', None) == self._bookmark_restored_identity)
-            try:
-                has_snapshot = store.has_snapshot()
-            except Exception:
-                self.bookmark_cache_persist_failed = True
-                self._bookmark_restore_attempted = True
-                store.close()
-                self._bookmark_cache_store = None
+            if already_restored():
+                return True
+            if verified_only:
+                early_key = (id(store), id(reader), scope.account_id, scope.epoch)
+                if self._bookmark_early_miss_key == early_key or self._bookmark_refresh_publication is not None:
+                    return False
+            elif self._bookmark_restore_attempted:
                 return False
-            if not has_snapshot:
-                self._bookmark_restore_attempted = True
-                return False
-            reader = self.live_client
-            def checkpoint():
-                if self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled():
-                    raise RuntimeError('bookmark reader changed or cache restore disabled')
 
-            def verify():
-                with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
-                    checkpoint()
-                    if self.managed_network_stop is not None:
-                        check_read_gate(self.managed_network_stop.require_allowed, ensure_open=checkpoint)
-                    return reader.verify_identity()
-            account = getattr(reader, '_verified_identity', None)
-            if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
-                report_bookmark_refresh('identity')
-                account = await asyncio.to_thread(verify)
-            from .request_policy import request_checkpoint
+            if not verified_only:
+                try:
+                    has_snapshot = store.has_snapshot()
+                except Exception:
+                    return retire_failed_store()
+                if not has_snapshot:
+                    self._bookmark_restore_attempted = True
+                    return False
+
+                def checkpoint():
+                    if not current():
+                        raise RuntimeError('bookmark reader changed or cache restore disabled')
+
+                def verify():
+                    with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
+                        checkpoint()
+                        if self.managed_network_stop is not None:
+                            check_read_gate(self.managed_network_stop.require_allowed, ensure_open=checkpoint)
+                        return reader.verify_identity()
+
+                account = getattr(reader, '_verified_identity', None)
+                if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
+                    report_bookmark_refresh('identity')
+                    account = await asyncio.to_thread(verify)
+                scope = AccountScope(account, reader)
+            account = scope.account_id
             request_checkpoint()
-            if (self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled() or
-                    getattr(reader, '_verified_identity', None) != account):
+            if not current():
+                if verified_only:
+                    return False
+                if self.save_exports is not None and self.save_exports.account not in (None, account):
+                    raise RuntimeError('bookmark export account differs')
                 raise RuntimeError('bookmark reader changed')
-            if (self.save_exports is not None and self.save_exports.account not in (None, account)):
-                raise RuntimeError('bookmark export account differs')
             try:
                 def read_with_revision():
                     try:
@@ -4091,14 +4142,25 @@ class ApplicationServices:
                 report_bookmark_refresh('saved')
                 stored, stored_revision = await asyncio.to_thread(read_with_revision)
             except Exception:
-                self.bookmark_cache_persist_failed = True
-                self._bookmark_restore_attempted = True
-                store.close()
-                self._bookmark_cache_store = None
-                return False
-            if self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled() or getattr(reader, '_verified_identity', None) != account:
-                raise RuntimeError('bookmark reader changed')
+                if not current():
+                    return False
+                if verified_only:
+                    self._bookmark_early_miss_key = early_key
+                    return False
+                return retire_failed_store()
             request_checkpoint()
+            if not current():
+                if verified_only:
+                    return False
+                raise RuntimeError('bookmark reader changed')
+            if verified_only and stored is not None and stored_revision is None:
+                # Startup may only publish a stable durable snapshot.
+                return False
+            if stored is None and verified_only:
+                # Do not consume a ready-path restore or a future verified
+                # identity/epoch merely because this startup cache did not match.
+                self._bookmark_early_miss_key = early_key
+                return False
             self._bookmark_restore_attempted = True
             if stored is None:
                 return False
@@ -4115,6 +4177,8 @@ class ApplicationServices:
             self.bookmark_cache_failed = False
             self._bookmark_restored_reader = reader
             self._bookmark_restored_identity = account
+            self._bookmark_restored_scope = scope
+            self._bookmark_restored_token = self._bookmark_snapshot_token
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,

@@ -8,6 +8,7 @@ from nicegui import app, ui
 
 from .management_dialog import dismiss_focus_js, install_focus_recovery, managed_dialog
 
+from ..account_scope import observed_account
 from ..services import ApplicationServices, get_services
 from .action_controls import control_tooltip, dialog_actions, dialog_card, notify_action, secondary_button
 from .gallery import GalleryView
@@ -78,6 +79,7 @@ class DemoShell:
         self._startup_bookmarks_host = None
         self._startup_bookmarks_timer = None
         self._startup_bookmarks_version = None
+        self._startup_bookmark_restore_scope = None
         self.failed_records = None
         self.duplicate_view = None
         self.recommend_view = None
@@ -784,20 +786,26 @@ class DemoShell:
         # verified live reader. This never opens a disk cache or verifies a Cookie.
         services = self.services
         reader = getattr(services, 'live_client', None)
-        identity = getattr(reader, '_verified_identity', None)
+        identity = observed_account(reader)
         if reader is None or identity is None:
             return None
         token = services.bookmark_snapshot_token()
         if token is None:
             return None
         publication = getattr(services, '_bookmark_refresh_publication', None)
+        epoch = getattr(reader, '_auth_epoch', 0)
         if publication is not None and publication[2] is token:
             scope = publication[1]
-            if scope is not None and scope.reader is reader and scope.account_id == identity:
+            if (scope is not None and scope.reader is reader and scope.account_id == identity
+                    and getattr(scope, 'epoch', 0) == epoch):
                 return token
         elif (getattr(services, '_bookmark_restored_reader', None) is reader
               and getattr(services, '_bookmark_restored_identity', None) == identity):
-            return token
+            scope = getattr(services, '_bookmark_restored_scope', None)
+            if (scope is None or (scope.reader is reader and scope.account_id == identity
+                                  and scope.epoch == epoch
+                                  and getattr(services, '_bookmark_restored_token', None) is token)):
+                return token
         return None
 
     def _refresh_startup_bookmarks(self):
@@ -825,6 +833,31 @@ class DemoShell:
             message = '保存作品を確認中です。ブックマーク一覧を読み込む準備をしています。'
         view.persistence_status.set_text(message)
 
+    async def _watch_startup_bookmarks(self):
+        self._refresh_startup_bookmarks()
+        view = self._startup_bookmarks_host
+        if (self.closed or self.services.closing or view is None or not view.state.active
+                or not self._starting() or self._startup.failed or view.state.has_remote_cache):
+            return
+        reader = getattr(self.services, 'live_client', None)
+        identity = observed_account(reader)
+        if not identity:
+            return
+        epoch = getattr(reader, '_auth_epoch', 0)
+        scope = self._startup_bookmark_restore_scope
+        if scope is not None and scope[0] is reader and scope[1:] == (identity, epoch):
+            return
+        self._startup_bookmark_restore_scope = (reader, identity, epoch)
+        # A normal identity check, if required, belongs to its existing owner.
+        # This can only rehydrate the local cache for an already verified reader.
+        try:
+            await self.services.restore_bookmark_cache(verified_only=True)
+        except RuntimeError:
+            # A switch or shutdown can supersede the local read.
+            pass
+        if view is self._startup_bookmarks_host:
+            self._refresh_startup_bookmarks()
+
     def _ensure_startup_bookmarks(self):
         if self._startup_bookmarks_host is None:
             from ..bookmark_state import BookmarkState
@@ -837,7 +870,7 @@ class DemoShell:
                 view.apply_card_size(self.card_size)
                 view.render()
                 view.retry.disable()
-                self._startup_bookmarks_timer = ui.timer(1.0, self._refresh_startup_bookmarks)
+                self._startup_bookmarks_timer = ui.timer(1.0, self._watch_startup_bookmarks)
             self._startup_bookmarks_host = view
         self._refresh_startup_bookmarks()
 
@@ -850,6 +883,7 @@ class DemoShell:
             self._startup_bookmarks_host.root.delete()
             self._startup_bookmarks_host = None
         self._startup_bookmarks_version = None
+        self._startup_bookmark_restore_scope = None
 
     def _ensure_bookmarks_host(self):
         if self.bookmarks_host is None:
