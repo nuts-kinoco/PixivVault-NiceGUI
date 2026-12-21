@@ -249,6 +249,21 @@ async def test_pass_is_capped_so_one_pass_cannot_run_away(tmp_path):
 
 # --- 自動実行ループ（スケジューラ相当） ---
 
+class FakeMetadataClock:
+    def __init__(self):
+        self.current = 0.0
+        self.started = Event()
+
+    def __call__(self):
+        value = self.current
+        self.started.set()
+        return value
+
+    def advance(self, runner, seconds):
+        self.current += seconds
+        runner.wake()
+
+
 def test_auto_runner_backs_off_after_global_failure_and_resets_after_success():
     from pixivvault_nicegui.metadata_auto import next_delay
     from pixivvault_nicegui.metadata_runner import MetadataRunSummary as S
@@ -257,9 +272,9 @@ def test_auto_runner_backs_off_after_global_failure_and_resets_after_success():
     assert next_delay(S(stopped="global_failure"), 21600)[0] == 21600
     assert next_delay(S(stopped="authentication_unverified"), 0)[0] == 900
     assert next_delay(S(stopped="five_consecutive_unknown_failures"), 0)[0] == 900
-    assert next_delay(S(stopped="download_busy"), 1800) == (60, 1800)
-    assert next_delay(S(stopped="network_stopped"), 0)[0] == 300
-    assert next_delay(S(filled=3, target=3), 1800) == (300, 0)
+    assert next_delay(S(stopped="download_busy"), 1800) == (600, 1800)
+    assert next_delay(S(stopped="network_stopped"), 0)[0] == 600
+    assert next_delay(S(filled=3, target=3), 1800) == (600, 0)
     assert next_delay(S(), 900) == (1800, 0)
 
 
@@ -274,12 +289,15 @@ def test_auto_runner_runs_only_while_enabled_and_stops_promptly():
         passes.append(1)
         ran.set()
         return S()
-    runner = MetadataAutoRunner(run_pass, lambda: enabled[0], initial_delay=0.01,
+    clock = FakeMetadataClock()
+    runner = MetadataAutoRunner(run_pass, lambda: enabled[0], initial_delay=0.01, clock=clock,
                                 intervals=dict(idle=0.05, busy=0.05, stopped=0.05,
                                                backoff_start=0.05, backoff_max=0.2))
     runner.start()
     try:
-        assert not ran.wait(0.4) and passes == []
+        assert clock.started.wait(1)
+        clock.advance(runner, 600)
+        assert not ran.wait(0.1) and passes == []
         enabled[0] = True
         runner.wake()
         assert ran.wait(2)
@@ -299,10 +317,13 @@ async def test_services_auto_thread_fills_when_on_and_not_when_off(tmp_path):
         transport = Transport()
         snap = services.preferences.snapshot()
         services.preferences.update({"meta_backfill_enabled": "0"}, expected_revision=snap.revision)
-        services.start_metadata_auto(transport=transport, initial_delay=0.01,
+        clock = FakeMetadataClock()
+        services.start_metadata_auto(transport=transport, initial_delay=0.01, clock=clock,
                                      intervals=dict(idle=0.05, busy=0.05, stopped=0.05,
                                                     backoff_start=0.05, backoff_max=0.2))
-        await asyncio.sleep(0.5)
+        assert await asyncio.to_thread(clock.started.wait, 1)
+        clock.advance(services._metadata_auto, 600)
+        await asyncio.sleep(0.1)
         assert transport.calls == [], "OFF のときは一切通信しない"
         snap = services.preferences.snapshot()
         services.preferences.update({"meta_backfill_enabled": "1"}, expected_revision=snap.revision)
@@ -366,33 +387,6 @@ async def test_auto_rechecks_off_after_timer_admission(tmp_path):
         assert manual.filled == len(WORKS)
     finally:
         await asyncio.to_thread(services.close)
-
-
-def test_metadata_backoff_checks_wall_deadline_after_resume(monkeypatch):
-    from pixivvault_nicegui import metadata_auto
-
-    now = 0.0
-
-    class Wait:
-        def __init__(self):
-            self.delays = []
-
-        def wait(self, seconds):
-            nonlocal now
-            self.delays.append(seconds)
-            now += 7200
-            return False
-
-        def clear(self):
-            pass
-
-    monkeypatch.setattr(metadata_auto, 'wall_time', lambda: now, raising=False)
-    runner = metadata_auto.MetadataAutoRunner(lambda: None, lambda: True)
-    timer = Wait()
-    runner._wake = timer
-    runner._sleep(1800)
-    assert timer.delays == [60]
-    assert runner.next_run_display is None
 
 
 @pytest.mark.asyncio

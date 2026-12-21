@@ -30,10 +30,17 @@ import os
 from pathlib import Path
 import secrets
 import sys
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import unquote, urlsplit
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_metadata_process_latch(monkeypatch):
+    # Tests are isolated process simulations; production never clears the latch.
+    from pixivvault_nicegui import request_policy
+    monkeypatch.setattr(request_policy, '_METADATA_AUTO_RATE_OBSERVED', Event())
 
 
 class RealLocalAppDataAccessError(BaseException):

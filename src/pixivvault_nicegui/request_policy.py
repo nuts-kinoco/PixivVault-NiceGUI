@@ -64,6 +64,18 @@ MAX_BACKGROUND_DEFER_SECONDS=2.0
 NOTICE_LIFETIME_SECONDS = 10 * 60
 _GATE_NOTICE_CAUSES = {'gate_busy', 'gate_unverified', 'durable_gate'}
 _RATE_STOP_CAUSES = {'own_limit', 'shared_limit', 'cleanup_429', 'shared_cleanup_429'}
+# Any observed 429 disables only automatic metadata for this process. This
+# observer does not authorize, reset, retry, or replace the shared STOP owners.
+_METADATA_AUTO_RATE_OBSERVED = Event()
+
+
+def metadata_auto_rate_stopped():
+    return _METADATA_AUTO_RATE_OBSERVED.is_set()
+
+
+def observe_metadata_auto_rate_stop(status):
+    if status == 429:
+        _METADATA_AUTO_RATE_OBSERVED.set()
 
 
 def is_pinned_notice(record):
@@ -682,6 +694,7 @@ def serial_get_checkpoint(deadline=None):
 
 def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
     """Record confirmed stops at the protected response or cleanup boundary."""
+    observe_metadata_auto_rate_stop(status)
     active = _SEND_ATTEMPT.get()
     terminal_rate = (status == 429 and active is not None and _BOUNDED_GET_RETRY.get()
                      and (active.attempt >= active.limit or cleanup_failed))

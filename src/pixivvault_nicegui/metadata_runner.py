@@ -13,6 +13,7 @@ import time
 from threading import Event
 from typing import Callable
 
+from .job_service import JobCancelled
 from .metadata_ledger import ManagedMetadataLedger, MetadataLedgerError
 from .metadata_policy import (
     FailureEvidence, MetadataCandidate, MetadataFailureClass, classify_failure,
@@ -35,6 +36,14 @@ class _ActiveUnavailable(MetadataLedgerError):
 
 class _MetadataCancelled(Exception):
     pass
+
+
+class MetadataAutoInterrupted(JobCancelled):
+    """A local guard refused automated dispatch, not an HTTP result."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__('automatic metadata dispatch interrupted')
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +158,8 @@ class ManagedMetadataBackfillRunner:
                 return self._stopped(summary, 'authentication_unverified')
         except _MetadataCancelled:
             return self._stopped(summary, 'cancelled')
+        except MetadataAutoInterrupted as exc:
+            return self._stopped(summary, exc.reason)
         except Exception:
             return self._stopped(summary, 'authentication_or_state_unavailable')
 
@@ -219,12 +230,13 @@ class ManagedMetadataBackfillRunner:
                     verified_active_receipt_sha256=active_after)
                 summary['filled'] += 1
                 consecutive_unknown = 0
-            except _MetadataCancelled:
+            except (_MetadataCancelled, MetadataAutoInterrupted) as exc:
                 try:
                     self._ledger.release_unpublished(candidate.work_id, digest, lease)
                 except MetadataLedgerError:
                     return self._stopped(summary, 'managed_state_changed')
-                return self._stopped(summary, 'cancelled')
+                reason = exc.reason if isinstance(exc, MetadataAutoInterrupted) else 'cancelled'
+                return self._stopped(summary, reason)
             except Exception as exc:
                 # No exception text or response content is displayed or persisted.
                 try:

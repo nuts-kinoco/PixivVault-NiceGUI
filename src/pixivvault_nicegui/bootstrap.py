@@ -806,7 +806,7 @@ def register_pages(learning_sandbox: Path | None = None,
             else:
                 add_startup(services.start_similarity_auto)
         # 元 scheduler.py:104-123 相当の自動後埋め。設定（既定 ON）に従い、取得停止ゲートと
-        # ダウンロード優先を通すループを 1 本だけ立てる。通信は最初の周（60 秒後）まで起きない。
+        # ダウンロード優先を通すループを 1 本だけ立てる。通信は最初の周（少なくとも起動 600 秒後）まで起きない。
         from .pixiv_read_client import LivePixivReadClient
         if (services.managed_downloads is not None and services.preferences is not None
                 and isinstance(services.live_client, LivePixivReadClient)):

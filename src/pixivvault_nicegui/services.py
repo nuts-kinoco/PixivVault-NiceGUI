@@ -533,8 +533,8 @@ class ApplicationServices:
         self._batch_listeners = []
         self._batch_listener_lock = Lock()
         self._favourite_book = None
-        # Phase10: metadata settings are explicit, OFF by default and do not
-        # start any HTTP/backfill worker. Owned by the app, never by a tab.
+        # The managed ledger is provisioned on demand. The automatic preference
+        # is ON by default, but only the app's startup runner can schedule it.
         self.managed_metadata = None
         self._managed_metadata_lock = RLock()
         self._metadata_run_lock = Lock()
@@ -5618,12 +5618,18 @@ class ApplicationServices:
 
     def _metadata_network_blocked(self) -> bool:
         """「取得・更新」と同じ取得停止ゲート。読めないときは止まっている側に倒す。"""
+        from .managed_network_stop_gate import ManagedNetworkStopped
+        from .request_policy import observe_metadata_auto_rate_stop
+
         integration = getattr(self, 'managed_network_stop', None)
         if integration is None:
             return False
         try:
             integration.require_allowed()
             return False
+        except ManagedNetworkStopped as exc:
+            observe_metadata_auto_rate_stop(exc.status_code)
+            return True
         except Exception:
             return True
 
@@ -5651,14 +5657,16 @@ class ApplicationServices:
         認証確認も送らない。1 周の件数は上限つきで、全体障害・5 連続の不明失敗で止まる。
         """
         from dataclasses import replace
-        from .metadata_auto import FencedTransport
-        from .metadata_runner import ManagedMetadataBackfillRunner, MetadataRunSummary
+        from .metadata_auto import AUTO_DETAIL_LIMIT, FencedTransport
+        from .metadata_runner import ManagedMetadataBackfillRunner, MetadataAutoInterrupted, MetadataRunSummary
         from .metadata_transport import LivePixivMetadataTransport
-        from .job_service import UNFINISHED
+        from .request_policy import metadata_auto_rate_stopped
 
         limit = self.METADATA_PASS_LIMIT if limit is None else limit
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError('invalid metadata pass limit')
+        if automatic:
+            limit = min(limit, AUTO_DETAIL_LIMIT)
         if not self._metadata_run_lock.acquire(blocking=False):
             return MetadataRunSummary(stopped='already_running')
         reader = self.live_client
@@ -5670,6 +5678,8 @@ class ApplicationServices:
                 return MetadataRunSummary(stopped='cancelled')
             if automatic and not self.metadata_auto_enabled():
                 return MetadataRunSummary(stopped='disabled')
+            if automatic and metadata_auto_rate_stopped():
+                return MetadataRunSummary(stopped='network_stopped')
             ledger = self._provision_metadata_for_run()
             current = ledger.settings()
             if not current.enabled:
@@ -5677,14 +5687,15 @@ class ApplicationServices:
 
             def busy():
                 return (self.closing or self.jobs is None
-                        or (automatic and not self.metadata_auto_enabled())
+                        or (automatic and (not self.metadata_auto_enabled() or metadata_auto_rate_stopped()))
                         or self._download_busy()
                         or self._metadata_network_blocked())
             if busy():
                 if automatic and not self.metadata_auto_enabled():
                     return MetadataRunSummary(stopped='disabled')
                 return MetadataRunSummary(
-                    stopped='network_stopped' if self._metadata_network_blocked() else 'download_busy')
+                    stopped='network_stopped' if self._metadata_network_blocked()
+                    or (automatic and metadata_auto_rate_stopped()) else 'download_busy')
             ledger.resume_all_blocked()
             candidates = self._metadata_candidates(ledger, limit)
             if not candidates:
@@ -5699,13 +5710,26 @@ class ApplicationServices:
                 current_receipt = self.managed_downloads.verified_saved_receipt(work_id)
                 return current_receipt[2] if current_receipt is not None else None
 
+            def automatic_checkpoint():
+                if metadata_auto_rate_stopped():
+                    raise MetadataAutoInterrupted('network_stopped')
+
+            def automatic_send_checkpoint():
+                automatic_checkpoint()
+                if not self.metadata_auto_enabled():
+                    raise MetadataAutoInterrupted('disabled')
+
             runner = ManagedMetadataBackfillRunner(
                 ledger, FencedTransport(inner, self._managed_enqueue_lock),
                 active_receipt_sha256=active, is_download_busy=busy)
-            with request_scope(allow_retry=False):
+            with request_scope(
+                    allow_retry=False, checkpoint=automatic_checkpoint if automatic else None,
+                    before_send=automatic_send_checkpoint if automatic else None):
                 summary = runner.run_once(candidates, stop_event=self._metadata_cancel_event,
                                           wait_for_idle=False)
-            if summary.stopped == 'download_busy':
+            if automatic and metadata_auto_rate_stopped():
+                summary = replace(summary, stopped='network_stopped')
+            elif summary.stopped == 'download_busy':
                 if self._metadata_network_blocked():
                     summary = replace(summary, stopped='network_stopped')
                 elif automatic and not self.metadata_auto_enabled():
@@ -5774,9 +5798,14 @@ class ApplicationServices:
             emit_shared(self, 'メタデータ自動処理を完了できませんでした。', level='error')
         return summary
 
-    def start_metadata_auto(self, *, transport=None, initial_delay: float = 60.0, intervals=None):
+    def start_metadata_auto(self, *, transport=None, initial_delay: float | None = None,
+                            intervals=None, clock=None):
         """起動時の 1 回。設定が OFF でもスレッドだけは待機で持ち、ON にしたとき起こす。"""
-        from .metadata_auto import MetadataAutoRunner
+        from time import monotonic
+
+        from .metadata_auto import MIN_AUTO_SPACING_SECONDS, MetadataAutoRunner
+        from .request_policy import metadata_auto_rate_stopped
+
         with self._metadata_auto_lock:
             if (self.closing or self.managed_downloads is None or self.preferences is None
                     or self._metadata_auto is not None):
@@ -5785,7 +5814,9 @@ class ApplicationServices:
                 return False
             runner = MetadataAutoRunner(
                 lambda: self._run_metadata_auto_logged(transport=transport),
-                self.metadata_auto_enabled, initial_delay=initial_delay, intervals=intervals)
+                self.metadata_auto_enabled, intervals=intervals,
+                initial_delay=MIN_AUTO_SPACING_SECONDS if initial_delay is None else initial_delay,
+                clock=monotonic if clock is None else clock, halted=metadata_auto_rate_stopped)
             self._metadata_auto_seen = self.metadata_auto_enabled()
             runner.start()
             self._metadata_auto = runner

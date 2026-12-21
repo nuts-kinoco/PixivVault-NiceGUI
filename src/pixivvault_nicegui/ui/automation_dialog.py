@@ -37,7 +37,7 @@ class Summary:
 
 
 def summaries(services):
-    from ..request_policy import is_rate_stop_notice
+    from ..request_policy import is_rate_stop_notice, metadata_auto_rate_stopped
     policy = getattr(services, '_request_retry', None)
     rate_stopped = bool(getattr(policy, '_rate_stopped', False))
     blocked = rate_stopped or policy is not None and any(
@@ -79,6 +79,7 @@ def summaries(services):
         enabled = getattr(services, '_metadata_auto_seen', None)
         running = services._metadata_run_lock.locked()
         cancelling = running and services._metadata_cancel_event.is_set()
+        auto_rate_stopped = metadata_auto_rate_stopped()
         auto = getattr(services, '_metadata_auto', None)
         current = getattr(services, '_automation_metadata_result', None)
         reader = services.live_client
@@ -92,14 +93,17 @@ def summaries(services):
             state = '停止（設定 OFF）'
         elif enabled is None:
             state = '状態を確認できません'
+        elif auto_rate_stopped:
+            state = '停止（アクセス制限・再起動まで）'
         elif blocked:
             state = PROCESS_RATE_STOP_MESSAGE if rate_stopped else '取得停止中'
         elif stopped == 'cancelled':
             state = '停止しました'
         else:
             state = '要確認' if failure else '予定待ち'
-        metadata = Summary(state, last, None if state == '停止（設定 OFF）' else getattr(auto, 'next_run_display', None), failure,
-                           blocked and enabled is True, running)
+        next_display = None if enabled is False or auto_rate_stopped else getattr(auto, 'next_run_display', None)
+        metadata = Summary(state, last, next_display, failure,
+                           (blocked or auto_rate_stopped) and enabled is True, running)
     return {'scheduler': periodic, 'metadata': metadata}
 
 
