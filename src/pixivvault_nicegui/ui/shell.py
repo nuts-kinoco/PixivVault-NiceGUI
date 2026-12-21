@@ -8,7 +8,7 @@ from nicegui import app, ui
 
 from .management_dialog import dismiss_focus_js, install_focus_recovery, managed_dialog
 
-from ..account_scope import observed_account
+from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..services import ApplicationServices, get_services
 from .action_controls import control_tooltip, dialog_actions, dialog_card, notify_action, secondary_button
 from .gallery import GalleryView
@@ -415,6 +415,10 @@ class DemoShell:
     def _render_auth_status(self, status, notice=None):
         if self.closed or self.auth_label is None:
             return
+        # A header event can retire stale rows before the next periodic tick.
+        # Its draft-reader status is never authority for the bookmarked account.
+        if self._startup_bookmarks_host is not None:
+            self._refresh_startup_bookmarks()
         profile = getattr(self.services, 'native_profile', None)
         present = getattr(profile, 'presented_auth_status', None)
         if present is not None:
@@ -782,31 +786,26 @@ class DemoShell:
             managed.refresh()
 
     def _startup_bookmark_token(self):
-        # Only accept an already published snapshot belonging to the current,
-        # verified live reader. This never opens a disk cache or verifies a Cookie.
+        # Only accept the exact published token and its currently verified
+        # live-reader scope. A prior-owner marker alone cannot authorize rows.
         services = self.services
-        reader = getattr(services, 'live_client', None)
-        identity = observed_account(reader)
-        if reader is None or identity is None:
-            return None
         token = services.bookmark_snapshot_token()
         if token is None:
             return None
         publication = getattr(services, '_bookmark_refresh_publication', None)
-        epoch = getattr(reader, '_auth_epoch', 0)
         if publication is not None and publication[2] is token:
             scope = publication[1]
-            if (scope is not None and scope.reader is reader and scope.account_id == identity
-                    and getattr(scope, 'epoch', 0) == epoch):
-                return token
-        elif (getattr(services, '_bookmark_restored_reader', None) is reader
-              and getattr(services, '_bookmark_restored_identity', None) == identity):
+        elif getattr(services, '_bookmark_restored_token', None) is token:
             scope = getattr(services, '_bookmark_restored_scope', None)
-            if (scope is None or (scope.reader is reader and scope.account_id == identity
-                                  and scope.epoch == epoch
-                                  and getattr(services, '_bookmark_restored_token', None) is token)):
-                return token
-        return None
+        else:
+            return None
+        if type(scope) is not AccountScope:
+            return None
+        try:
+            scope.verify_current(services)
+        except AccountMismatch:
+            return None
+        return token
 
     def _refresh_startup_bookmarks(self):
         view = self._startup_bookmarks_host
