@@ -25,12 +25,18 @@ def serve():
     def page(kind: str):
         opener = ui.button('確認を開く').props('data-testid=opening-origin')
         ui.element('input').props('type=text aria-label=他の操作 data-testid=elsewhere')
-        with managed_dialog(return_focus=opener).props('data-testid=opening-dialog') as dialog, ui.card():
+        overlay = (managed_dialog() if kind in ('plain', 'no-refocus')
+                   else managed_dialog(return_focus=opener))
+        if kind == 'no-refocus':
+            overlay.props('no-refocus')
+        with overlay.props('data-testid=opening-dialog') as dialog, ui.card():
             ui.label('確認')
             if kind == 'explicit':
                 ui.button('キャンセル', on_click=dialog.close).props('autofocus data-testid=opening-cancel')
             else:
                 ui.button('閉じる', on_click=dialog.close).props('data-testid=opening-cancel')
+            if kind in ('plain', 'no-refocus'):
+                ui.button('確定', on_click=dialog.close).props('data-testid=opening-confirm')
         opener.on_click(dialog.open)
 
     ui.run(host='127.0.0.1', port=PORT, reload=False, show=False, favicon='data:,')
@@ -151,6 +157,25 @@ def test_pending_opening_never_overrides_later_focus(browser, cancel_by):
         }''')
         page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         assert page.evaluate("document.activeElement.dataset.testid") == 'elsewhere'
+
+
+@pytest.mark.parametrize('kind', ['plain', 'no-refocus'])
+@pytest.mark.parametrize('dismiss', ['button', 'confirm', 'escape', 'outside'])
+def test_shared_dialog_dismissal_returns_to_the_opening_control(browser, kind, dismiss):
+    with page_for(browser, '/' + kind) as page:
+        opener = page.get_by_test_id('opening-origin')
+        opener.click()
+        scope = page.locator('[data-testid=opening-dialog] .q-dialog__inner')
+        scope.wait_for(state='visible')
+        page.wait_for_function("document.querySelector('[data-testid=opening-dialog] .q-dialog__inner')?.contains(document.activeElement)")
+        if dismiss in ('button', 'confirm'):
+            page.get_by_test_id('opening-cancel' if dismiss == 'button' else 'opening-confirm').click()
+        elif dismiss == 'escape':
+            page.keyboard.press('Escape')
+        else:
+            page.mouse.click(1200, 700)
+        scope.wait_for(state='hidden')
+        page.wait_for_function("document.activeElement.dataset.testid === 'opening-origin'")
 
 
 if __name__ == '__main__':

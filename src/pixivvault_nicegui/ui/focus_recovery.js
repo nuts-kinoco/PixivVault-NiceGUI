@@ -90,6 +90,8 @@
         function tryFocus() {
             const surface = findSurface();
             if (!valid(surface) || !document.hasFocus()) return;
+            const region = surface.closest('[data-pv-focus-region]');
+            if (region) region.pvOpeningFocus = valid(opener) && !region.contains(opener) ? new WeakRef(opener) : null;
             const active = document.activeElement;
             // Never override a focus choice already made by the widget,
             // keyboard or pointer. The only fallback target is the surface.
@@ -137,7 +139,8 @@
 
     function unclaimed(excluded, retiring = false) {
         const active = document.activeElement;
-        return !valid(active) || (retiring && excluded?.contains(active));
+        return !valid(active) || active.matches('.q-layout[tabindex="-1"]') ||
+            (retiring && excluded?.contains(active));
     }
 
     function restore({origin, excluded, near, alternatives = [], retiring = false,
@@ -189,7 +192,8 @@
     }
 
     function originOf(surface) {
-        return document.getElementById(surface?.dataset.pvFocusOrigin ?? '') ?? surface?.pvFocusOrigin;
+        return document.getElementById(surface?.dataset.pvFocusOrigin ?? '') ?? surface?.pvFocusOrigin
+            ?? surface?.pvOpeningFocus?.deref();
     }
 
     let tracked = null;
@@ -229,9 +233,11 @@
         if (changes && element.isConnected && !changes.some(change => change.target.contains(element))) return;
         if (valid(element)) return;
         tracked = null;
-        // Quasar can keep the outer dialog visible after removing its contents.
+        // A caller may be waiting for an update to re-enable or replace its
+        // opener. Do not place a fallback that would preempt that update.
         const dialogContent = regions.find(region => region.matches('.q-dialog__inner'));
-        if (surface?.hasAttribute('data-pv-focus-after-update') && !valid(dialogContent ?? surface)) return;
+        if (surface?.hasAttribute('data-pv-focus-after-update') &&
+            !valid(dialogContent ?? surface) && !valid(origin ?? originOf(surface))) return;
         const near = regions.find(region => valid(region)) ?? null;
         // A continuing surface can nominate the successor to a disabled
         // control. When that surface closes, use its recorded page opener.

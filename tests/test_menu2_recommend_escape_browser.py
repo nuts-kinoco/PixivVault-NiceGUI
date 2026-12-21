@@ -189,6 +189,9 @@ def exercise(browser, surface, opening, *, isolated_window_keys=False):
         if surface.startswith('viewer_'):
             page.get_by_test_id('menu-viewer-show').click()
             expect(page.get_by_test_id('gallery-viewer')).to_be_visible()
+            # Opening the viewer schedules its own focus. Wait for that real
+            # transition before establishing the menu's requested opener.
+            expect(page.get_by_test_id('viewer-close')).to_be_focused()
         opener = page.locator(opener_selector)
         expect(opener).to_be_visible()
         opener.focus()
@@ -258,7 +261,7 @@ def test_other_shared_menus_escape(browser,surface,opening):
     d=exercise(browser,surface,opening)
     assert not d['page_errors']
     assert d['open']['inMenu'] and d['open']['visible']
-    assert not d['after_escape']['visible'], d['after_escape']
+    assert not d['after_escape']['visible'] and d['after_escape']['originFocus'], d['after_escape']
 
 
 if __name__=='__main__':

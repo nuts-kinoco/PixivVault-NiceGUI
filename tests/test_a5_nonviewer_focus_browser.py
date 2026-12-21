@@ -50,21 +50,26 @@ def _serve():
             return super().control(job_id, action, **kwargs)
 
     @ui.page('/queue')
-    async def queue(block: bool = False):
+    async def queue(block: bool = False, regular: bool = False):
         def fail(*_):
             raise RuntimeError('test-only runner failure')
 
-        service = TakingTime(fail) if block else JobService(fail)
+        def complete(_job, context):
+            context.progress(7, 7)
+            return 'test receipt'
+
+        runner = complete if regular else fail
+        service = TakingTime(runner) if block else JobService(runner)
         app.on_shutdown(service.close)
         service.enqueue('demo', '1', title='text-only test job')
         async with asyncio.timeout(5):
-            while service.snapshot()[0].state != 'error':
+            while service.snapshot()[0].state != ('done' if regular else 'error'):
                 await asyncio.sleep(0.01)
 
         install_focus_recovery(ui.context.client)
         with ui.column().classes('pv-shell'):
             with ui.column().classes('pv-content'):
-                QueueView(SimpleNamespace(jobs=service, artworks=(), queue_log=None), failed_only=True)
+                QueueView(SimpleNamespace(jobs=service, artworks=(), queue_log=None), failed_only=not regular)
 
     @ui.page('/overlays')
     def overlays():
@@ -124,7 +129,7 @@ def _serve():
                     output_format='txt', saved=SimpleNamespace(output_names=('text.txt',),
                         relative_receipt='test', metadata=None))
                 original_presentation = novel_save_view.NovelSavePresentation
-                novel_save_view.NovelSavePresentation = lambda _: SimpleNamespace(practical=False,
+                novel_save_view.NovelSavePresentation = lambda _, **_kwargs: SimpleNamespace(practical=False,
                     library=lambda: (text_entry,), read_saved=lambda _: '画面テストの本文', read_images=lambda _: ())
                 try:
                     novel = novel_save_view.NovelLibraryView(SimpleNamespace())
@@ -179,7 +184,8 @@ def browser(tmp_path_factory):
     playwright = pytest.importorskip('playwright.sync_api')
     scratch = tmp_path_factory.mktemp('overlay-harness')
     src = Path(__file__).resolve().parents[1] / 'src'
-    env = dict(os.environ, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE='1',
+    pythonpath = os.pathsep.join(filter(None, (os.environ.get('PV_OFFLINE_GUARD'), str(src))))
+    env = dict(os.environ, PYTHONPATH=pythonpath, PYTHONDONTWRITEBYTECODE='1',
                NICEGUI_STORAGE_PATH=str(scratch / 'nicegui'), NICEGUI_SCREEN_TEST_PORT='22455',
                HOME=str(scratch), APPDATA=str(scratch / 'roaming'),
                LOCALAPPDATA=str(scratch / 'local'), TEMP=str(scratch), TMP=str(scratch))
@@ -257,6 +263,65 @@ def test_managed_failure_clear_restores_focus_after_dialog(
     else:
         expect(opener).to_be_enabled()
     expect(page.get_by_test_id(next_focus)).to_be_focused(timeout=1500)
+
+
+@pytest.mark.parametrize('close_method', ['cancel', 'escape'])
+def test_queue_row_cancel_returns_focus(widget_page, close_method):
+    page, expect = widget_page
+    page.goto(ORIGIN + '/queue?regular=true')
+    page.wait_for_function('window.did_handshake === true')
+    opener = page.get_by_test_id('job-delete').first
+    expect(page.get_by_test_id('queue-view')).to_contain_text('7/7')
+    opener.click()
+    cancel = page.get_by_role('button', name='キャンセル', exact=True)
+    expect(cancel).to_be_focused()
+    page.evaluate('''() => {
+        window.closedFrameFocus = null;
+        const observer = new MutationObserver(() => {
+            if (document.querySelector('.q-dialog__inner')) return;
+            observer.disconnect();
+            requestAnimationFrame(() => window.closedFrameFocus =
+                document.activeElement?.getAttribute('data-testid') || document.activeElement?.tagName);
+        });
+        observer.observe(document.body, {childList: true, subtree: true});
+    }''')
+    if close_method == 'cancel':
+        cancel.click()
+    else:
+        page.keyboard.press('Escape')
+    expect(cancel).to_be_hidden()
+    expect(opener).to_be_visible()
+    expect(opener).to_be_focused(timeout=1500)
+    page.wait_for_function('window.closedFrameFocus !== null')
+    assert page.evaluate('window.closedFrameFocus') == 'job-delete'
+
+
+def test_queue_dialog_handles_removed_opener(widget_page):
+    page, expect = widget_page
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    page.goto(ORIGIN + '/queue?regular=true')
+    page.wait_for_function('window.did_handshake === true')
+    opener = page.get_by_test_id('job-delete').first
+    opener.click()
+    cancel = page.get_by_role('button', name='キャンセル', exact=True)
+    expect(cancel).to_be_focused()
+    opener.evaluate('(element) => element.remove()')
+    cancel.click()
+    expect(cancel).to_be_hidden()
+    expect(page.get_by_test_id('queue-select-mode')).to_be_focused()
+    assert not errors
+
+
+def test_queue_confirmation_returns_to_surviving_control(widget_page):
+    page, expect = widget_page
+    page.goto(ORIGIN + '/queue?regular=true')
+    page.wait_for_function('window.did_handshake === true')
+    opener = page.get_by_test_id('job-delete').first
+    opener.click()
+    page.get_by_test_id('job-delete-confirm').click()
+    expect(opener).to_have_count(0)
+    expect(page.get_by_test_id('queue-select-mode')).to_be_focused()
 
 
 def test_managed_failure_clear_does_not_reclaim_focus_after_user_moves(widget_page):

@@ -10,6 +10,7 @@ def serve():
     from pixivvault_nicegui.ui.card_grid import CardGrid
     from pixivvault_nicegui.ui.ranking_card_menus import RankingCardMenus
     from pixivvault_nicegui.ui.saved_folder_button import SavedFolderButton
+    from pixivvault_nicegui.ui.management_dialog import bind_menu_open_focus
     from pixivvault_nicegui.ui.theme import CSS
 
     @app.get('/ready')
@@ -23,7 +24,12 @@ def serve():
     def page(kind: str):
         ui.add_head_html('<style>' + CSS + '</style>')
         with ui.column().classes('pv-shell'), ui.column().classes('pv-content'):
-            if kind == 'ranking':
+            if kind == 'plain':
+                with ui.button('メニュー').props('data-testid=plain-menu-opener'):
+                    with bind_menu_open_focus(ui.menu()).props('data-testid=plain-menu'):
+                        ui.menu_item('選択').props('data-testid=plain-menu-item')
+                ui.input('別の操作').props('data-testid=plain-elsewhere')
+            elif kind == 'ranking':
                 view = RankingCardMenus()
                 view.active = True
                 view.closed = False
@@ -81,6 +87,29 @@ def test_menu_has_focus_at_first_paint_without_activating_an_option(browser, kin
                               (mouse && el.contains(document.activeElement) &&
                                document.activeElement.classList.contains('q-focus-helper'))''',
                                by == 'mouse')
+
+
+@pytest.mark.parametrize('dismiss', ['escape', 'outside', 'outside-control', 'select'])
+def test_shared_menu_restores_opener_unless_user_focuses_another_control(browser, dismiss):
+    with page_for(browser, '/plain') as page:
+        opener = page.get_by_test_id('plain-menu-opener')
+        opener.click()
+        menu = page.get_by_test_id('plain-menu')
+        menu.wait_for(state='visible')
+        if dismiss == 'escape':
+            page.keyboard.press('Escape')
+        elif dismiss == 'outside':
+            page.mouse.click(1200, 700)
+        elif dismiss == 'outside-control':
+            page.get_by_test_id('plain-elsewhere').click()
+        else:
+            page.get_by_test_id('plain-menu-item').click()
+        menu.wait_for(state='hidden')
+        if dismiss == 'outside-control':
+            page.get_by_test_id('plain-elsewhere').wait_for(state='visible')
+            page.wait_for_function("document.activeElement?.closest('[data-testid=plain-elsewhere]')")
+        else:
+            page.wait_for_function("document.activeElement?.dataset.testid === 'plain-menu-opener'")
 
 
 if __name__ == '__main__':

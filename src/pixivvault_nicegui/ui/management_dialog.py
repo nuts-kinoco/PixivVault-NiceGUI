@@ -73,10 +73,25 @@ def managed_dialog(*, cancel=None, return_focus=None, focus_after_update=False):
 
 
 def bind_menu_open_focus(menu):
-    """Enter an explicit application menu without waiting for its animation."""
+    """Enter an application menu and return to its invoking control."""
     install_focus_recovery(menu.client)
     menu_id = json.dumps(menu.html_id)
-    menu.on('before-show', js_handler=f'''() => window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}))''')
+    menu.props('no-refocus')
+    menu.on('before-show', js_handler=f'''() => {{
+        const active = document.activeElement;
+        const origin = active?.closest('button, [role="switch"]') ?? active;
+        if (origin instanceof HTMLElement) origin.focus({{preventScroll:true}});
+        window.pvMenuOrigin = origin instanceof HTMLElement ? {{id: {menu_id}, ref: new WeakRef(origin)}} : null;
+        window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}));
+    }}''')
+    menu.on('hide', js_handler=f'''() => {{
+        const closing = document.getElementById({menu_id});
+        const session = window.pvMenuOrigin;
+        const origin = session?.id === {menu_id} ? session.ref.deref() : null;
+        if (session?.id === {menu_id}) window.pvMenuOrigin = null;
+        const atViewport = window.pvFocus.viewportVersion();
+        requestAnimationFrame(() => window.pvFocus.restore({{origin, excluded: closing, retiring: true, atViewport}}));
+    }}''')
     return menu
 
 
