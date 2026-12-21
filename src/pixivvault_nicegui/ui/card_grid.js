@@ -210,6 +210,35 @@ export default {
           </div>
         </div>
       </template>
+      <template v-else-if="layout === 'recommend'">
+        <div v-for="(card, index) in cards" :key="card.key || card.work_id"
+             class="pv-recommend-tile w-full min-w-0"
+             :data-testid="'recommend-work-' + card.kind + '-' + card.work_id"
+             @contextmenu="contextMenu($event, card)">
+          <div class="pv-card pv-focus-ring w-full" role="button"
+               :tabindex="grid_active && !card.disabled ? 0 : -1"
+               :aria-disabled="!grid_active || card.disabled || undefined"
+               :aria-label="card.disabled ? '表示できません: ' + card.title : '画集ビューアで開く: ' + card.title"
+               :aria-haspopup="card.menu?.length ? 'menu' : undefined"
+               :data-testid="'recommend-open-' + card.kind + '-' + card.work_id"
+               @click="openCard(card)" @keydown="onKey($event, card)">
+            <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
+                               :eager="index < columns * 3" :retry="retry_epoch" />
+            <div class="pv-card-meta">
+              <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
+              <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
+              <div v-if="card.disabled" class="pv-subtitle"
+                   :data-testid="'recommend-unavailable-' + card.work_id">⚠ 表示できません</div>
+            </div>
+          </div>
+          <div class="pv-recommend-menu-anchor" style="position:absolute;top:4px;right:4px;z-index:1">
+            <q-btn icon="more_vert" flat dense round class="pv-hit28 pv-focus-ring pv-recommend-menu-trigger"
+                   aria-haspopup="menu" :aria-expanded="String(menuSession?.card === card)"
+                   :aria-label="'「' + card.title + '」の操作'" :data-testid="card.menu_id + '-open'"
+                   :disable="!grid_active || !card.menu?.length" @click.stop="contextMenu($event, card)" />
+          </div>
+        </div>
+      </template>
       <template v-else>
       <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card"
            :data-work-id="card.work_id" :data-testid="layout === 'history' ? 'view-history-row' : undefined"
@@ -462,7 +491,9 @@ export default {
       if (!this.grid_active || !card.menu?.length) return;
       event.preventDefault();
       event.stopPropagation();
-      const target = event.currentTarget.querySelector('[data-testid=library-author-open], [data-testid=bookmark-open]') ||
+      const trigger = this.layout === 'recommend' ? event.target?.closest?.('.pv-recommend-menu-trigger') : null;
+      const target = trigger || (this.layout === 'recommend' && event.currentTarget.querySelector('.pv-card[role=button]')) ||
+                     event.currentTarget.querySelector('[data-testid=library-author-open], [data-testid=bookmark-open]') ||
                      event.currentTarget;
       const previous = document.activeElement;
       const previousOpener = this.menuSession && previous?.closest('.q-menu')
@@ -484,7 +515,12 @@ export default {
       window.pvFocus.focusOnOpen(() => {
         if (this.menuSession?.sequence !== session.sequence || !this.grid_active ||
             session.epoch !== this.render_epoch) return null;
-        return document.getElementById(session.focusId);
+        const menu = document.getElementById(session.focusId);
+        if (this.layout === 'recommend' && menu) {
+          menu.dataset.pvFocusRegion = 'true';
+          menu.pvFocusOrigin = session.opener;
+        }
+        return menu;
       });
     },
     hideMenu() {
