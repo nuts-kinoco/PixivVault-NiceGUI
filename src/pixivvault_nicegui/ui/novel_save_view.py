@@ -17,6 +17,7 @@ from ..managed_novel_jobs import novel_lookup_reason, valid_novel_id
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
 from .job_views import _accepted_call, _browser_event
 from .pixiv_action_buttons import PixivActionButtons
+from .network_stop_message import PROCESS_RATE_STOP_MESSAGE, refusal_kind, refusal_message, stop_message
 
 
 def catalog_failure_reason(error):
@@ -38,7 +39,7 @@ _LOOKUP_FAILURE_MESSAGES = {
     "http_404": "指定の小説が見つかりません（HTTP 404）。作品IDを確認してください。",
     "http_429": "アクセス制限（HTTP 429）で作品を取得できませんでした。",
     "network_stopped": "取得停止中です。「取得停止の確認・回復」で現在の状態を確認してください。",
-    "process_rate_stopped": "取得停止中です（HTTP 429）。取得停止の状態を確認してください。",
+    "process_rate_stopped": "取得停止中です（HTTP 429）。" + PROCESS_RATE_STOP_MESSAGE,
     "network_gate_busy": "別の処理が通信記録を使用中のため、作品を確認できません。",
     "network_gate_unavailable": "取得停止の記録を確認できないため、作品を取得できません。",
 }
@@ -156,7 +157,8 @@ class NovelDownloadView:
                 if not offset:
                     self._catalog_next = None
                     self.catalog_next_button.set_visibility(False)
-                self.notice.set_text({'auth': '一覧を取得できません。認証状態を確認してください。',
+                self.notice.set_text(refusal_message(error) if refusal_kind(error) else
+                                     {'auth': '一覧を取得できません。認証状態を確認してください。',
                                       'limit': '一覧の取得上限に達しました。条件を見直してください。',
                                       'stopped': '取得が停止されています。停止状態を確認してください。',
                                       'other': '一覧を取得できません。通信または作者の指定を確認してください。'}[reason])
@@ -306,9 +308,11 @@ class NovelDownloadView:
                     self.pixiv_actions.clear()
                 self.preview_root.set_visibility(False)
                 if self.presentation.practical:
-                    self.notice.set_text(_LOOKUP_FAILURE_MESSAGES.get(
-                        novel_lookup_reason(error),
-                        "作品を取得できませんでした。小説ID・作者ID・形式と通信状態を確認してください。"))
+                    code = novel_lookup_reason(error)
+                    self.notice.set_text(
+                        stop_message(code, 403) if code == 'network_stopped' and getattr(error, 'lookup_status', None) == 403 else
+                        _LOOKUP_FAILURE_MESSAGES.get(code,
+                            "作品を取得できませんでした。小説ID・作者ID・形式と通信状態を確認してください。"))
                 else:
                     self.notice.set_text("作品を確認できません。合成ID・形式・保存状態を確認して再度お試しください。")
             return False

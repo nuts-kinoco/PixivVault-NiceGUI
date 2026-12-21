@@ -12,6 +12,7 @@ import re
 from nicegui import ui
 
 from .action_controls import outlined_input, primary_button, secondary_button
+from .network_stop_message import stop_message
 
 
 def _feedback(label, text, *, error=False):
@@ -34,7 +35,7 @@ class MetadataView:
 
     STOP_TEXTS = {
         'download_busy': 'ダウンロード中のため、いまは走れません。',
-        'network_stopped': '取得停止中のため、通信しませんでした。',
+        'network_stopped': stop_message('network_stopped'),
         'global_failure': '通信の問題があったため止めました。しばらくしてからもう一度お試しください。',
         'authentication_unverified': 'ログインを確認できなかったため止めました。',
         'authentication_or_state_unavailable': 'ログインまたは状態を確認できなかったため止めました。',
@@ -365,7 +366,7 @@ class MetadataView:
             # Stop reasons and counts contain no artwork titles, URLs, or credentials.
             _feedback(self.run_status,
                 f'取得結果: 完了 {summary.filled} / 対象 {summary.target} / '
-                f'保留理由 {summary.stopped or "なし"}'
+                f'保留理由 {self._summary_text(summary) if summary.stopped else "なし"}'
                 + (f' / 失敗 {summary.work_error} 件' if summary.work_error else ''), error=_run_failed(summary))
             counts = await asyncio.to_thread(self.services.managed_metadata_progress)
             if not self.closed:

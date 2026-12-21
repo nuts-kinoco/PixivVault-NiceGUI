@@ -9,6 +9,8 @@ import pytest
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
 from pixivvault_nicegui.ui.managed_download_view import ManagedDownloadView
+from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
 
 
 def record(index, illustration_type=0, kind="illustration"):
@@ -82,6 +84,31 @@ async def test_d3_estimate_tracks_latest_selection_without_fetching():
             view.close()
     finally:
         release.set()
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error, expected', [
+    (ManagedNetworkStopped(403), 'アプリから解除できません'),
+    (RemoteRateStopped(), '再起動が必要'),
+    (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
+])
+async def test_refresh_stop_keeps_current_view_without_suggesting_update(error, expected):
+    services = FakeServices([])
+    calls = []
+    async def stopped_refresh():
+        calls.append(1)
+        raise error
+    services.refresh_bookmark_cache = stopped_refresh
+    client = Client(ui.page('/_d4_managed_refresh_stop'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            assert not await view.refresh_bookmarks()
+            assert expected in view.notice.text
+            assert '更新してください' not in view.notice.text
+            assert len(calls) == 1 and not view.records
+    finally:
         client.delete()
 
 

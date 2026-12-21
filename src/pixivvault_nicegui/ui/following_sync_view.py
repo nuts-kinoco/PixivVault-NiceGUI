@@ -27,18 +27,26 @@ _SYNC_STAGE_LABELS = {
 }
 
 
-def _sync_failure_message(error, fallback_stage):
+def _sync_failure_message(error, fallback_stage, *, snapshot=None):
     stage = getattr(error, 'stage', None) or fallback_stage or 'following'
     stage_label = _SYNC_STAGE_LABELS.get(stage, '処理中')
     category = getattr(error, 'category', None)
+    if snapshot is None:
+        retained = '保存済みの一覧の状態を確認できません。'
+    elif snapshot.last_synced_at is not None:
+        retained = '前回取得した一覧をそのまま閲覧できます。'
+    elif snapshot.following:
+        retained = '保存済みの一覧を表示しています。'
+    else:
+        retained = '手元のキャッシュがないため一覧を表示できません。'
     if isinstance(error, FollowingSyncTimedOut) or category == 'timeout':
         return f'同期が時間内に完了しませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'stopped':
-        return f'取得停止中のため同期できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止中のため同期できませんでした（{stage_label}）。{retained}「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'gate_busy':
         return f'他の通信との競合により同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'gate_storage':
-        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}）。「取得停止の確認・回復」で状態を確認してください。保存済みの一覧と最終同期日時は保持されています。'
+        return f'取得停止の状態を確認できず同期できませんでした（{stage_label}）。{retained}「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if category == 'auth':
         return f'認証を確認できないため同期できませんでした（{stage_label}）。保存済みの一覧と最終同期日時は保持されています。'
     if category == 'limit':
@@ -416,7 +424,7 @@ class FollowingSyncView:
                                                     stalled_stage, 'TimeoutError', None)
                 message = _sync_failure_message(
                     FollowingSyncTimedOut(stage=stalled_stage, error_type='TimeoutError', category='timeout'),
-                    stalled_stage)
+                    stalled_stage, snapshot=self.snapshot)
                 return False
             result = await asyncio.shield(task)
             if not self._current(epoch, store, reader, result.account_id):
@@ -441,14 +449,14 @@ class FollowingSyncView:
         except FollowingSyncTimedOut as error:
             with activity_lock:
                 stalled_stage = current_stage
-            message = _sync_failure_message(error, stalled_stage)
+            message = _sync_failure_message(error, stalled_stage, snapshot=self.snapshot)
         except Exception as error:
             with activity_lock:
                 stalled_stage = current_stage
             if not isinstance(error, FollowingSyncError):
                 logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
                                                     stalled_stage, type(error).__name__, None)
-            message = _sync_failure_message(error, stalled_stage)
+            message = _sync_failure_message(error, stalled_stage, snapshot=self.snapshot)
         finally:
             activity_waiter.cancel()
             try:

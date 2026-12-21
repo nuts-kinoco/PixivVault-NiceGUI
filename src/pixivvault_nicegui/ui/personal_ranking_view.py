@@ -640,8 +640,10 @@ class PersonalRankingView(RankingView):
                 self.notice.set_text('タグを選び、取得してください。')
             elif self.page is None:
                 self.notice.set_text('取得で検索します。まだ結果はありません。')
-        self.notice.props.set_bool('data-error', self._search_failure_notice is not None or (
-            self.page is not None and bool(self.page.remote_error) and self._current_page()))
+        has_error = self._search_failure_notice is not None or (
+            self.page is not None and bool(self.page.remote_error) and self._current_page())
+        if bool(self.notice.props.get('data-error')) != bool(has_error):
+            self.notice.props.set_bool('data-error', has_error)
         self._update_exclusion_controls()
         return observation
 

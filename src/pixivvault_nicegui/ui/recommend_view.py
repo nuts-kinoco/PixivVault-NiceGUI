@@ -1,10 +1,12 @@
 """Recommendation shelves with explicit refresh, paging and sidecar preferences."""
 from __future__ import annotations
 import asyncio
+import inspect
 import logging
 from base64 import b64encode
 from dataclasses import replace
 from uuid import uuid4
+from types import SimpleNamespace
 from .view_lifetime import register_view_cleanup
 
 from nicegui import background_tasks, core, ui
@@ -24,6 +26,7 @@ from .artwork_status import RETAINED_SAVE_NOTICE
 from ..retained_save import RetainedAlreadySaved
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
 from .pixiv_action_buttons import PixivActionButtons
+from .card_grid import CardGrid
 
 _TREND_TIERS=((16,2.0),(13.5,1.5),(12,1),(11,1))
 _LOG=logging.getLogger(__name__)
@@ -58,6 +61,154 @@ class _CardActionMenuItem(ui.menu_item):
         self.text = text
         label = self.default_slot.children[0]
         label.set_text(self._labels.get(text, text))
+
+
+class _GridActionButtons(PixivActionButtons):
+    """One active menu borrows the existing Pixiv action state machine."""
+
+    def __init__(self, *args, **kwargs):
+        self.on_state = None
+        super().__init__(*args, **kwargs)
+
+    def refresh(self):
+        super().refresh()
+        if self.on_state is not None:
+            self.on_state(self)
+
+
+class _RecommendGridBinding:
+    """Fence menu actions to a grid generation, card key and menu session."""
+
+    def __init__(self, view, generation, work_ids, records, notice):
+        self.view = view
+        self.generation = generation
+        self.work_ids = work_ids
+        self.records = records
+        self.notice = notice
+        self.grid = None
+        self.sessions = {}
+        self.latest = 0
+        self.closed = False
+
+    def card_current(self):
+        return (not self.closed and self.view.active and not self.view.closed
+                and self.view._card_generation_current(self.generation))
+
+    def current(self):
+        return self.card_current() and not self.view.busy
+
+    def refresh(self):
+        if self.grid is not None and not self.grid.is_deleted:
+            self.grid.set_active(self.current())
+        if not self.current():
+            for sequence, session in tuple(self.sessions.items()):
+                session['open'] = False
+                if not session['claimed']:
+                    self._dispose(sequence)
+        for session in tuple(self.sessions.values()):
+            session['buttons'].refresh()
+
+    def _dispose(self, sequence):
+        session = self.sessions.pop(sequence, None)
+        if session is None:
+            return
+        session['buttons'].on_state = None
+        session['buttons'].close()
+        if not session['host'].is_deleted:
+            session['host'].delete()
+        if (not session['claimed'] or not session['notice'].text) and not session['notice'].is_deleted:
+            session['notice'].delete()
+
+    def close(self):
+        self.closed = True
+        for sequence in tuple(self.sessions):
+            self._dispose(sequence)
+
+    def _publish(self, sequence, buttons):
+        session = self.sessions.get(sequence)
+        if session is None or not session['open'] or not self.current() or self.grid.is_deleted:
+            return
+        def value(button):
+            return dict(enabled=button.enabled, label=_CardActionMenuItem._labels.get(button.text, button.text),
+                        token=button.props.get('data-action-token', ''), icon=button.props.get('icon'),
+                        disabled_reason=button.props.get('data-disabled-reason', ''))
+        state = dict(work_id=session['work'].work_id, epoch=session['epoch'], sequence=sequence,
+                     bookmark=value(buttons.bookmark), follow=value(buttons.follow))
+        if self.grid.props.get('recommend_menu_state') != state:
+            self.grid.props['recommend_menu_state'] = state
+
+    def handle(self, event):
+        args = event.args
+        if (not self.current() or type(args) is not dict or type(args.get('epoch')) is not int
+                or args['epoch'] != self.grid.render_epoch):
+            return
+        key = args.get('card_key')
+        record = self.records.get(key) if type(key) is str else None
+        if record is None or args.get('work_id') != record[0].work_id:
+            return
+        work, entries = record
+        action, value = args.get('action'), args.get('value')
+        if action == 'open':
+            if not work.deleted:
+                background_tasks.create(self.view.open_work(work.work_id, generation=self.generation,
+                                                            work_ids=self.work_ids), context=self.view.client)
+            return
+        if action == 'menu-open':
+            if type(value) is not int or value <= self.latest:
+                return
+            self.latest = value
+            for seq, session in tuple(self.sessions.items()):
+                session['open'] = False
+                if not session['claimed']:
+                    self._dispose(seq)
+            with self.notice:
+                notice = ui.label().classes('pv-subtitle w-full').style('overflow-wrap:anywhere')
+            with self.grid.parent_slot:
+                with ui.element('div').classes('hidden') as host:
+                    buttons = _GridActionButtons(self.view.services, notice=notice)
+            notice.props['data-testid'] = f'recommend-action-{self.generation[0]}-{work.work_id}-status'
+            session = dict(work=work, entries=entries, epoch=args['epoch'], key=key,
+                           host=host, buttons=buttons, notice=notice, open=True, claimed=False)
+            self.sessions[value] = session
+            buttons.on_state = lambda current, seq=value: self._publish(seq, current)
+            buttons.bind(work.work_id, work.author_id, author_name=work.author_name,
+                         is_current=self.current)
+            return
+        if action == 'menu-close':
+            if (type(value) is int and (session := self.sessions.get(value)) is not None
+                    and session['key'] == key and session['epoch'] == args['epoch']):
+                session['open'] = False
+                if not session['claimed']:
+                    self._dispose(value)
+            return
+        if type(value) is not dict or type(value.get('sequence')) is not int:
+            return
+        sequence = value['sequence']
+        session = self.sessions.get(sequence)
+        if (session is None or not session['open'] or session['claimed'] or session['key'] != key
+                or session['epoch'] != args['epoch']):
+            return
+        entry = entries.get(action)
+        if entry is None or (action not in ('bookmark', 'follow') and not entry.enabled) or entry.href is not None:
+            return
+        session['claimed'] = True
+
+        async def run():
+            try:
+                if action in ('bookmark', 'follow'):
+                    await session['buttons'].click(action, value.get('token'))
+                elif action == 'hide-reason':
+                    origin = value.get('origin')
+                    expected = f'{self.grid.html_id}-recommend-origin-{sequence}'
+                    focus = SimpleNamespace(html_id=origin) if origin == expected else None
+                    self.view.ask_hide_reason(work.work_id, card_current=self.card_current, return_focus=focus)
+                elif entry.on_click is not None:
+                    result = entry.on_click()
+                    if inspect.isawaitable(result):
+                        await result
+            finally:
+                self._dispose(sequence)
+        background_tasks.create(run(), context=self.view.client)
 
 
 class RecommendView:
@@ -218,6 +369,10 @@ class RecommendView:
         active=bool(active) and not self.closed
         if active==self.active:return
         self.active=active;self.epoch+=1
+        for bindings in self._action_bindings.values():
+            for binding in bindings:
+                if isinstance(binding, _RecommendGridBinding):
+                    binding.refresh()
         if active and self._acquisition_refusal:
             self._acquisition_refusal = None
             self._set_notice('')
@@ -844,8 +999,6 @@ class RecommendView:
         if (any(previous.get(field) != data.get(field) for field in shell)
                 or not self._has_material(previous) or not self._has_material(data)):
             return None
-        if any(self._shelf_populated(previous, k) != self._shelf_populated(data, k) for k in data['order']):
-            return None
         changed = []
         for kind in data['order']:
             extras = {'trend': ('trends', 'added_tags'), 'trend_added': ('added_tags',),
@@ -908,6 +1061,9 @@ class RecommendView:
             # An unavailable catalog must not authorize remote fallback for an
             # identity whose saved/excluded state could not be inspected.
             self._media=None
+            # A partial repaint would leave other shelves backed by the old
+            # snapshot after the new catalog could not be checked.
+            shelves=None
         if self._media is not None and (visual is not None or self._visual_display is not None):
             media=self._media
             observer=(lambda wid,page,image: visual.observe_view(media,wid,page,image)
@@ -1084,6 +1240,53 @@ class RecommendView:
                     ui.button(action, on_click=callback).props(
                         'flat data-testid=recommend-management-restore').set_enabled(data['writable'])
 
+    def _render_shared_grid(self, kind, generation, work_ids, visible_works, unit, data):
+        notice = ui.column().classes('w-full gap-0')
+        records = {}
+        cards = []
+        for rank, base in enumerate(visible_works):
+            slot = unit[rank] if unit is not None else None
+            work = slot.work if slot is not None else base
+            card_key = f'{generation[1]}:{kind}:{rank}:{work.work_id}'
+            testid, entries = self._card_menu_entries(kind, work, generation, data)
+            records[card_key] = (work, {entry.key: entry for entry in entries})
+            thumbnail = None
+            visual_src = None
+            missing_label = 'サムネイル未取得'
+            try:
+                if self._media is not None:
+                    thumbnail = self._media.thumbnail_url(base.work_id)
+                if thumbnail and work != base:
+                    if self._media.saved_display_current(work.work_id):
+                        visual_src = 'data:image/png;base64,' + b64encode(slot.image.data).decode('ascii')
+                    else:
+                        self._visual_display = None
+            except Exception:
+                thumbnail = None
+                missing_label = '画像を表示できません'
+            menu = [dict(key=entry.key, label=entry.label, icon=entry.icon, enabled=entry.enabled,
+                         href=entry.href, disabled_reason=entry.disabled_reason,
+                         testid=(f'recommend-action-{kind}-{work.work_id}-{entry.key}'
+                                 if entry.key in ('bookmark', 'follow') else
+                                 entry.testid or f'{testid}-{entry.key}')) for entry in entries]
+            cards.append(dict(key=card_key, work_id=work.work_id, kind=kind,
+                              title=work.title or 'ID ' + work.work_id,
+                              author=work.author_name or work.author_id, src=thumbnail,
+                              visual_src=visual_src, hide_original=bool(thumbnail and work != base),
+                              missing_label=missing_label,
+                              disabled=work.deleted, open_without_image=True,
+                              menu_id=testid, menu=menu))
+        binding = _RecommendGridBinding(self, generation, work_ids, records, notice)
+        grid = CardGrid(binding.handle).classes('pv-grid w-full').style(
+            f'--pv-max-cols:{MAX_COLUMNS[self.card_size]}')
+        binding.grid = grid
+        grid.props['layout'] = 'recommend'
+        # Recommendation cards already expose their own loading/error state.
+        # Do not introduce the grid's aggregate progress wording here.
+        grid.props.pop('progress_slot', None)
+        grid.publish(cards, context=generation)
+        self._action_bindings[kind].append(binding)
+
     def _render_shelf(self, kind, slots):
         data = self.data
         groups = data['sections'].get(kind, ())
@@ -1177,57 +1380,7 @@ class RecommendView:
                 displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
                 work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
                 self._viewer_lists[key] = work_ids
-                with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
-                    for rank,base in enumerate(visible_works):
-                        slot=unit[rank] if unit is not None else None
-                        work=slot.work if slot is not None else base
-                        with ui.column().classes('pv-recommend-tile w-full min-w-0 gap-1').props(
-                                f'data-testid=recommend-work-{kind}-{work.work_id}'):
-                            with ui.element('div').classes('pv-card pv-focus-ring w-full').props(
-                                    f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
-                                if not work.deleted:
-                                    preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                    def open_card(e, w=work.work_id, g=generation, ids=work_ids):
-                                        return self.open_work(w, generation=g, work_ids=ids)
-                                    preview.on('click', open_card)
-                                    preview.on('keydown.enter', open_card,
-                                        js_handler='event => {event.preventDefault();emit();}')
-                                else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
-                                thumbnail=None
-                                caption='サムネイル未取得'
-                                try:
-                                    if self._media is not None:
-                                        thumbnail=self._media.thumbnail_url(base.work_id)
-                                except Exception:
-                                    caption='画像を表示できません'
-                                if thumbnail:
-                                    image_factory = loading_image if work == base else ui.image
-                                    image=image_factory(thumbnail).props(
-                                        f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
-                                    image_failure_slot(image)
-                                    if work!=base:
-                                        # Keep the original lazy URL in its original box so
-                                        # image demand and shared LRU recency stay equivalent.
-                                        image.props['img-style']={'opacity':0}
-                                        image.props('no-spinner draggable=false')
-                                        image.on('dragstart', js_handler='event => event.preventDefault()')
-                                        if self._media.saved_display_current(work.work_id):
-                                            data_url=b64encode(slot.image.data).decode('ascii')
-                                            image.style('background-size:contain;background-position:center;background-repeat:no-repeat')
-                                            image.style['background-image']=f'url(data:image/png;base64,{data_url})'
-                                        else:
-                                            self._visual_display=None
-                                else:
-                                    with ui.element('div').classes('pv-thumb pv-recommend-thumb-empty'):
-                                        ui.icon('image_not_supported')
-                                        ui.label(caption).classes('pv-subtitle')
-                                with ui.element('div').classes('pv-card-meta'):
-                                    title = work.title or 'ID '+work.work_id
-                                    author = work.author_name or work.author_id
-                                    ui.label(title).classes('pv-card-title').props['title'] = title
-                                    ui.label(author).classes('pv-card-author').props['title'] = author
-                                    if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
-                            self._card_menu(kind,work,generation,preview,data)
+                self._render_shared_grid(kind, generation, work_ids, visible_works, unit, data)
                 if count>self.step:
                     ui.button('畳む',on_click=lambda e,k=key:self.fold(k)).props(
                         'flat dense no-caps data-testid=recommend-collapse')

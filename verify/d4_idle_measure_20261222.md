@@ -1,0 +1,6 @@
+﻿# D4 idle DOM measurement (limited harness)
+
+- Candidate product source was commit `7c74414a` during measurement; subsequent commits modify recommendation cards and their tests, which were not rendered on the idle queue page. `r6-32`: after initial settling, actual empty DemoShell, QueueView and RequestStatusView were observed headlessly for 600 real seconds; MutationObserver recorded 0 changes. Pytest: 1 passed, 12 deselected, 608.52 s.
+- `r6-34`: the same harness and empty data, with only `shell.py` and `job_views.py` loaded read-only in memory from `0f28c9b1`, recorded 300 changes in 600 seconds; its zero-update assertion intentionally failed. Other modules remained at candidate versions. This is a controlled comparison of timer modules, not a complete checkout of the fixed baseline. Reduction in this particular scenario: 100%.
+- Preliminary `r6-31` and `r6-33` were 4-second smoke runs, candidate 0 and baseline 2 mutations. No real profile, saved media, generated artwork or external network was used. The long tests ran in separate local-only headless browsers and their server owners terminated on fixture teardown.
+- The borrowed-API timer, all other tabs, active/hidden transitions, CPU median, get/write counts and Windows Native were not covered by this measurement. Do not claim the design-wide timer or product acceptance from this result.

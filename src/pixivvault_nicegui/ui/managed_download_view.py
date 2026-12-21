@@ -24,7 +24,6 @@ from ..job_service import JobCancelled
 from ..pixiv_read_client import (ReadDeadlineExceeded, AuthenticationMissing, CookieSourceRejected,
                                  ArtworkNotFound, ArtworkUnavailable, ArtworkUnsupported,
                                  ArtworkDetailUnconfirmed)
-from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
 from .download_estimate import DownloadEstimatePanel
@@ -680,12 +679,14 @@ class ManagedDownloadView:
             logging.getLogger(__name__).warning('bookmark refresh stage=%s type=%s',
                                                self._refresh_stage, type(error).__name__)
             if not self.closed:
-                reason = ('取得停止中です' if isinstance(error, ManagedNetworkStopped) else
-                          '取得停止の状態を確認できません' if isinstance(error, ManagedNetworkGateStorageError) else
-                          '認証を確認してください' if isinstance(error, (AuthenticationMissing, CookieSourceRejected)) else
-                          '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
-                          '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
-                self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}）。以前の一覧を保持しています。状態を確認してから更新してください。')
+                refusal = refusal_kind(error)
+                if refusal:
+                    self.notice.set_text(refusal_message(error) + ' 現在の表示は保持しています。')
+                else:
+                    reason = ('認証を確認してください' if isinstance(error, (AuthenticationMissing, CookieSourceRejected)) else
+                              '更新を中断しました' if isinstance(error, BookmarkRefreshInterrupted) else
+                              '更新の制限時間に達しました' if isinstance(error, ReadDeadlineExceeded) else '更新に失敗しました')
+                    self.notice.set_text(f'{reason}（{_REFRESH_LABELS.get(self._refresh_stage, "処理中")}）。以前の一覧を保持しています。状態を確認してから更新してください。')
             return False
         finally:
             waiter.cancel()

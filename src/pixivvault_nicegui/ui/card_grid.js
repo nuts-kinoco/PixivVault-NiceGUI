@@ -1,8 +1,9 @@
 const CardThumbnail = {
   template: `
     <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
+         :style="overlay ? {backgroundImage: 'url(' + overlay + ')', backgroundSize: 'contain', backgroundPosition: 'center', backgroundRepeat: 'no-repeat'} : undefined"
          :aria-busy="loading ? 'true' : undefined">
-      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="saved ? admitted : src" alt="" :loading="eager ? 'eager' : 'lazy'"
+      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="saved ? admitted : src" :style="hide_original || overlay ? {opacity: 0} : undefined" alt="" :loading="eager ? 'eager' : 'lazy'"
            :fetchpriority="first ? 'high' : undefined" decoding="async" />
       <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
            data-testid="thumbnail-loading">
@@ -10,9 +11,9 @@ const CardThumbnail = {
         <span class="pv-image-skeleton-label">読込中</span>
       </div>
       <div v-else-if="missing || (src === null && placeholder)" class="pv-grid-image-empty">
-        <q-icon v-if="placeholder" :name="placeholder" role="img" aria-label="画像未表示"
+        <q-icon v-if="placeholder || missing_icon" :name="placeholder || missing_icon" role="img" aria-label="画像未表示"
                 aria-hidden="false" data-testid="library-image-placeholder" />
-        <span>画像なし</span>
+        <span>{{ missing_label || '画像なし' }}</span>
       </div>
       <div v-else-if="failed || src === null" class="pv-grid-image-error column flex-center q-pa-sm"
            role="status" data-testid="thumbnail-unavailable">
@@ -22,7 +23,7 @@ const CardThumbnail = {
       </div>
     </div>
   `,
-  props: {src: String, saved: Boolean, active: Boolean, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean},
+  props: {src: String, saved: Boolean, active: Boolean, eager: Boolean, first: Boolean, placeholder: String, retry: Number, missing: Boolean, overlay: String, hide_original: Boolean, missing_label: String, missing_icon: String},
   inject: ['observeThumbnail'],
   data() {
     return {failed: false, loading: false, attempt: 0, admitted: undefined};
@@ -210,6 +211,39 @@ export default {
           </div>
         </div>
       </template>
+      <template v-else-if="layout === 'recommend'">
+        <div v-for="(card, index) in cards" :key="card.key || card.work_id"
+             class="pv-recommend-tile w-full min-w-0"
+             :data-testid="'recommend-work-' + card.kind + '-' + card.work_id"
+             @contextmenu="contextMenu($event, card)">
+          <div class="pv-card pv-focus-ring w-full" role="button"
+               :tabindex="grid_active && !card.disabled ? 0 : -1"
+               :aria-disabled="!grid_active || card.disabled || undefined"
+               :aria-label="card.disabled ? '表示できません: ' + card.title : '画集ビューアで開く: ' + card.title"
+               :aria-haspopup="card.menu?.length ? 'menu' : undefined"
+               :data-testid="'recommend-open-' + card.kind + '-' + card.work_id"
+               @click="openCard(card)" @keydown="onKey($event, card)">
+            <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)" :missing="!card.src"
+                               :data-testid="card.src ? 'recommend-thumb-' + card.kind + '-' + card.work_id : undefined"
+                               :overlay="card.visual_src?.startsWith('data:image/png;base64,') ? card.visual_src : null"
+                               :hide_original="card.hide_original"
+                               :missing_label="card.missing_label" missing_icon="image_not_supported"
+                               :retry="retry_epoch" />
+            <div class="pv-card-meta">
+              <div class="pv-card-title" :title="card.title">{{ card.title }}</div>
+              <div class="pv-card-author" :title="card.author">{{ card.author }}</div>
+              <div v-if="card.disabled" class="pv-subtitle"
+                   :data-testid="'recommend-unavailable-' + card.work_id">⚠ 表示できません</div>
+            </div>
+          </div>
+          <div class="pv-recommend-menu-anchor" style="position:absolute;top:4px;right:4px;z-index:1">
+            <q-btn icon="more_vert" flat dense round class="pv-hit28 pv-focus-ring pv-recommend-menu-trigger"
+                   aria-haspopup="menu" :aria-expanded="String(menuSession?.card === card)"
+                   :aria-label="'「' + card.title + '」の操作'" :data-testid="card.menu_id + '-open'"
+                   :disable="!grid_active || !card.menu?.length" @click.stop="contextMenu($event, card)" />
+          </div>
+        </div>
+      </template>
       <template v-else>
       <div v-for="(card, index) in cards" :key="card.work_id" class="pv-card"
            :data-work-id="card.work_id" :data-testid="layout === 'history' ? 'view-history-row' : undefined"
@@ -254,17 +288,17 @@ export default {
                 :id="session.focusId" :data-testid="session.card.menu_id"
                 @before-show="onMenuBeforeShow(session)" @hide="onMenuHide(session)">
           <q-item v-for="entry in session.card.menu" :key="entry.key" clickable
-                  :data-testid="entry.testid" :disable="!entry.enabled || !grid_active" role="menuitem"
-                  :title="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
-                  :data-disabled-reason="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
+                  :data-testid="entry.testid" :disable="!menuEntryEnabled(entry, session) || !grid_active" role="menuitem"
+                  :title="!menuEntryEnabled(entry, session) ? (menuEntryState(entry, session)?.disabled_reason || entry.disabled_reason) : undefined"
+                  :data-disabled-reason="!menuEntryEnabled(entry, session) ? (menuEntryState(entry, session)?.disabled_reason || entry.disabled_reason) : undefined"
                   :href="entry.enabled && grid_active && session.epoch === render_epoch ? entry.href : undefined"
                   :target="entry.href ? '_blank' : undefined" :rel="entry.href ? 'noopener noreferrer' : undefined"
                   @click="menuAction($event, entry, session)">
-            <q-icon v-if="entry.icon" :name="entry.icon" class="pv-menu-icon" aria-hidden="true" />
+            <q-icon v-if="menuEntryState(entry, session)?.icon || entry.icon" :name="menuEntryState(entry, session)?.icon || entry.icon" class="pv-menu-icon" aria-hidden="true" />
             <span v-else class="pv-menu-icon" aria-hidden="true"></span>
             <q-item-section>
-              <q-item-label>{{ entry.label }}</q-item-label>
-              <q-item-label v-if="!entry.enabled && entry.disabled_reason" caption>{{ entry.disabled_reason }}</q-item-label>
+              <q-item-label>{{ menuEntryState(entry, session)?.label || entry.label }}</q-item-label>
+              <q-item-label v-if="!menuEntryEnabled(entry, session) && (menuEntryState(entry, session)?.disabled_reason || entry.disabled_reason)" caption>{{ menuEntryState(entry, session)?.disabled_reason || entry.disabled_reason }}</q-item-label>
             </q-item-section>
           </q-item>
         </q-menu>
@@ -278,6 +312,7 @@ export default {
     grid_active: Boolean,
     render_epoch: Number,
     retry_epoch: Number,
+    recommend_menu_state: Object,
     progress_slot: String,
   },
   emits: ['card-action'],
@@ -435,7 +470,11 @@ export default {
       return src?.startsWith('data:image/') ? src : null;
     },
     send(card, action, epoch = this.render_epoch, value) {
-      if (this.grid_active) this.$emit('card-action', {work_id: card?.work_id ?? null, action, epoch, value});
+      if (this.grid_active) {
+        const args = {work_id: card?.work_id ?? null, action, epoch, value};
+        if (this.layout === 'recommend') args.card_key = card?.key ?? null;
+        this.$emit('card-action', args);
+      }
     },
     openCard(card) {
       if (!card.disabled && (card.src || card.open_without_image || this.layout === 'bookmark')) {
@@ -462,7 +501,9 @@ export default {
       if (!this.grid_active || !card.menu?.length) return;
       event.preventDefault();
       event.stopPropagation();
-      const target = event.currentTarget.querySelector('[data-testid=library-author-open], [data-testid=bookmark-open]') ||
+      const trigger = this.layout === 'recommend' ? event.target?.closest?.('.pv-recommend-menu-trigger') : null;
+      const target = trigger || (this.layout === 'recommend' && event.currentTarget.querySelector('.pv-card[role=button]')) ||
+                     event.currentTarget.querySelector('[data-testid=library-author-open], [data-testid=bookmark-open]') ||
                      event.currentTarget;
       const previous = document.activeElement;
       const previousOpener = this.menuSession && previous?.closest('.q-menu')
@@ -474,7 +515,9 @@ export default {
       const sequence = ++this.menuSequence;
       const epoch = this.render_epoch;
       const focusId = this.$el.id + '-card-menu-' + sequence;
+      if (this.layout === 'recommend' && opener) opener.id = this.$el.id + '-recommend-origin-' + sequence;
       this.menuSession = {sequence, epoch, card, opener, x, y, focusId};
+      if (this.layout === 'recommend') this.send(card, 'menu-open', epoch, sequence);
       await this.$nextTick();
       if (this.menuSession?.sequence === sequence && epoch === this.render_epoch && this.grid_active) {
         this.$refs.menu?.[0]?.show();
@@ -484,7 +527,12 @@ export default {
       window.pvFocus.focusOnOpen(() => {
         if (this.menuSession?.sequence !== session.sequence || !this.grid_active ||
             session.epoch !== this.render_epoch) return null;
-        return document.getElementById(session.focusId);
+        const menu = document.getElementById(session.focusId);
+        if (this.layout === 'recommend' && menu) {
+          menu.dataset.pvFocusRegion = 'true';
+          menu.pvFocusOrigin = session.opener;
+        }
+        return menu;
       });
     },
     hideMenu() {
@@ -492,17 +540,32 @@ export default {
       if (menu?.$el && this.menuSession) menu.hide();
       else this.menuSession = null;
     },
+    menuEntryState(entry, session) {
+      if (this.layout !== 'recommend' || !['bookmark', 'follow'].includes(entry.key)) return null;
+      const state = this.recommend_menu_state;
+      if (!state || state.work_id !== session.card.work_id || state.epoch !== session.epoch ||
+          state.sequence !== session.sequence) return {enabled: false};
+      return state[entry.key] || {enabled: false};
+    },
+    menuEntryEnabled(entry, session) {
+      const state = this.menuEntryState(entry, session);
+      return state === null ? !!entry.enabled : !!state.enabled;
+    },
     menuAction(event, entry, session) {
-      if (!entry.enabled || session.sequence !== this.menuSession?.sequence ||
+      if (!this.menuEntryEnabled(entry, session) || session.sequence !== this.menuSession?.sequence ||
           session.epoch !== this.render_epoch || !this.grid_active) {
         event.preventDefault();
         return;
       }
-      if (!entry.href) this.send(session.card, entry.key, session.epoch);
+      const state = this.menuEntryState(entry, session);
+      const value = this.layout === 'recommend' ? {sequence: session.sequence, token: state?.token,
+                                                     origin: session.opener?.id} : undefined;
+      if (!entry.href) this.send(session.card, entry.key, session.epoch, value);
       this.hideMenu();
     },
     onMenuHide(session) {
       if (session.sequence !== this.menuSession?.sequence) return;
+      if (this.layout === 'recommend') this.send(session.card, 'menu-close', session.epoch, session.sequence);
       if (this.grid_active && session.epoch === this.render_epoch &&
           (document.activeElement === document.body || document.activeElement === session.opener)) {
         window.pvFocus.focusVisible(session.opener);
