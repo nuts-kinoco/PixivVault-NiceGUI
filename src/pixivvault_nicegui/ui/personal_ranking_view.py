@@ -9,8 +9,9 @@ from .navigation_labels import PERSONAL_RANKING_LABEL
 from nicegui import ui
 from ..personal_ranking import (PersonalRankingSource,normalize_personal_filters,apply_personal_filters,
     active_filter_descriptors,_DATE_PRESETS,_SORT_PRESETS,_BOOKMARK_PRESETS)
-from ..external_vault import RANKING_CANDIDATES_OPEN_KEY
-from ..premium_read import BorrowedReadUnavailable, PremiumSearch, borrowed_ready, pool_retry_wait, unavailable_message
+from ..external_vault import RANKING_CANDIDATES_OPEN_KEY, VaultError
+from ..premium_read import (BorrowedReadUnavailable, PremiumSearch, borrow_enabled, borrowed_ready,
+                            pool_retry_wait, unavailable_message)
 from .network_stop_message import PROCESS_RATE_STOP_MESSAGE, is_network_stop, network_stop_message
 from .action_controls import control_tooltip, primary_button, refresh_button, secondary_button
 from .library_filter_panel import LibraryFilterPanel
@@ -20,6 +21,74 @@ from .ranking_view import RankingView,_ViewServices,_RankingGallery
 EXCLUSION_CONTEXT=(('exclude_hated','hated_ids'),('exclude_downloaded','downloaded_ids'),('exclude_hidden_authors','hidden_author_ids'),('exclude_hidden_works','hidden_work_ids'))
 _CANDIDATE_TAGS = Path(__file__).with_name('candidate_tags.js').read_text(encoding='utf-8')
 EXCLUSION_WARNING='　⚠️一部の除外条件を適用できませんでした'
+BORROWED_R18_REASON = '借用検索（原 API）では R-18 絞り込みが適用されません'
+
+
+def _wire_tag_input(control, submit):
+    def accept(event):
+        if control.enabled and isinstance(event.args, str):
+            submit(tuple(dict.fromkeys(tag for line in event.args.splitlines() if (tag := line.strip()))))
+            control.set_value('')
+
+    control.on('keydown.enter', accept, js_handler='''
+        event => {
+            if (event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            emit(event.target.value);
+        }''')
+    control.on('paste', accept, js_handler=r'''
+        event => {
+            const text = event.clipboardData?.getData('text/plain') ?? '';
+            if (!/[\r\n]/.test(text)) return;
+            event.preventDefault();
+            const input = event.target;
+            emit(input.value.slice(0, input.selectionStart) + text + input.value.slice(input.selectionEnd));
+        }''')
+
+
+def _sync_tag_chips(row, chips, tags, remove, testid):
+    for tag in chips.keys() - set(tags):
+        chips.pop(tag).delete()
+    with row:
+        for index, tag in enumerate(tags):
+            if tag not in chips:
+                with ui.row().classes('pv-chip items-center no-wrap gap-1') as chip:
+                    ui.label(tag)
+                    button = ui.button(icon='close', on_click=lambda _, value=tag: remove(value))
+                    button.props(f'flat dense round size=xs data-testid={testid}').classes('pv-hit28')
+                    button.props['aria-label'] = f'{tag} を解除'
+                chips[tag] = chip
+            chip = chips[tag]
+            if row.default_slot.children[index] is not chip:
+                chip.move(target_index=index)
+
+
+class _ConditionTags:
+    def __init__(self, label, testid, values, on_change):
+        self._tags = ()
+        self._chips = {}
+        self._on_change = on_change
+        with ui.row().classes('pv-personal-tag-entry items-center gap-1'):
+            self.row = ui.row().classes('items-center gap-1')
+            self.input = ui.input(label).classes('pv-personal-tag-input').props(f'outlined dense data-testid={testid}')
+        self.set_value('\n'.join(values), notify=False)
+        _wire_tag_input(self.input, lambda added: self.set_value('\n'.join((*self._tags, *added))))
+
+    @property
+    def value(self):
+        return '\n'.join(self._tags)
+
+    def set_value(self, text, *, notify=True):
+        tags = tuple(dict.fromkeys(tag for line in text.splitlines() if (tag := line.strip())))
+        if tags != self._tags:
+            self._tags = tags
+            _sync_tag_chips(self.row, self._chips, tags, self.remove, 'personal-remove-condition-tag')
+            if notify:
+                self._on_change()
+
+    def remove(self, tag):
+        self.set_value('\n'.join(value for value in self._tags if tag != value))
+
 
 class PersonalRankingView(RankingView):
     def _build_borrow_choice(self):
@@ -119,7 +188,10 @@ class PersonalRankingView(RankingView):
         self._context_refresh_pending = False
         saved=self.vault.ranking_preferences() if self.vault else {}
         self.saved_filters=normalize_personal_filters(saved.get('filters'));self.filters=dict(self.saved_filters)
-        self._selected_tags = tuple(saved.get('tags', ()))
+        self._selected_tags = tuple(dict.fromkeys(saved.get('tags', ())))
+        self._tag_chip_nodes = {}
+        self._filter_chip_nodes = {}
+        self._r18_value = True
         with ui.column().classes('pv-gallery pv-ranking-view pv-personal-ranking w-full').props('data-testid=personal-ranking-view') as self.root:
             with ui.row().classes('pv-nav-fixed-tools w-full') as fixed:
                 ui.label(PERSONAL_RANKING_LABEL).classes('pv-library-heading pv-serif-heading')
@@ -132,13 +204,12 @@ class PersonalRankingView(RankingView):
                     self.tag_chips = ui.row().classes('items-center no-wrap gap-1')
                     self.tags = ui.input('選択タグ', placeholder='タグを追加してEnter（AND 検索）').classes('pv-personal-tag-input').props(
                         'outlined dense data-testid=personal-tags aria-label="追加するタグ"')
-                    self.tags.on('keydown.enter', self._submit_tag, js_handler=(
-                        '(event) => { if (!event.isComposing && event.keyCode !== 229) emit(event.target.value); }'))
+                    _wire_tag_input(self.tags, self.add_tags)
                 self._render_selected_tags()
-                # 元 ranking_tab.py:2135: 既定 ON。借用検索が使えるときだけ操作できる（availability）。
-                # 元の借用検索は R-18 を API にも結果の絞り込みにも使わないので、切替で結果は変わらない。
-                self.r18=ui.switch('R-18',value=True).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-r18')
-                control_tooltip(self.r18, 'R-18を含める')
+                with ui.row().classes('items-center') as r18_control:
+                    self.r18=ui.switch('R-18',value=True).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-r18')
+                self.r18_reason = ui.label(BORROWED_R18_REASON).props('hidden')
+                self.r18_tooltip = control_tooltip(r18_control, BORROWED_R18_REASON)
                 self.ai=ui.switch('AI を除外',value=False).classes('pv-filter-switch pv-focus-ring').props('data-testid=personal-ai')
                 self.filter_toggle=ui.button('絞り込み',icon='filter_list',on_click=self._toggle_filters).props(
                     'flat dense no-caps aria-expanded=false data-testid=personal-filter-toggle')
@@ -180,8 +251,8 @@ class PersonalRankingView(RankingView):
                 self.gallery.empty.set_text('検索結果はまだありません。')
                 self.gallery.empty.set_visibility(True)
                 self.gallery.counter.set_text('未取得')
-        for control in (self.r18, self.ai):
-            control.on_value_change(lambda _: self.server_changed())
+        self.r18.on_value_change(self._r18_changed)
+        self.ai.on_value_change(lambda _: self.server_changed())
         self._local_revision_timer=ui.timer(1.0, self._sync_local_context) if getattr(services, 'local_tag_view', None) is not None else None
         register_view_cleanup(self.client, self.close)
         self._refresh_chips()
@@ -200,8 +271,8 @@ class PersonalRankingView(RankingView):
             self.start_date=ui.input('検索開始日 YYYY-MM-DD').props('outlined dense data-testid=personal-start-date')
             self.end_date=ui.input('検索終了日 YYYY-MM-DD').props('outlined dense data-testid=personal-end-date')
             self.date=ui.select({k:label for k,label,_ in _DATE_PRESETS},value=self.filters['date_preset'],label='投稿日').props('outlined dense data-testid=personal-date-preset')
-            self.include=ui.textarea('含むタグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_include'])).props('outlined dense data-testid=personal-tags-include')
-            self.exclude=ui.textarea('除外タグ（1 件ずつ改行）',value='\n'.join(self.filters['tags_exclude'])).props('outlined dense data-testid=personal-tags-exclude')
+            self.include = _ConditionTags('含むタグ', 'personal-tags-include', self.filters['tags_include'], self.local_changed)
+            self.exclude = _ConditionTags('除外タグ', 'personal-tags-exclude', self.filters['tags_exclude'], self.local_changed)
             self.author_max=ui.number('1 作者の上限（0 は無制限）',value=self.filters['per_author_max'],min=0,precision=0).props('outlined dense data-testid=personal-author-max')
             ui.label('タグ・投稿日・作者上限は取得済み結果に反映します。ブクマ数と並び順を変えると再検索します。').classes('pv-subtitle')
             for key,label in (('exclude_downloaded','保存済みを除外'),('exclude_hidden_authors','非表示作者を除外'),('exclude_hidden_works','非表示作品を除外'),('exclude_hated','嫌いな作品を除外')):
@@ -213,7 +284,7 @@ class PersonalRankingView(RankingView):
         for control in (self.start_date,self.end_date):control.on_value_change(lambda _:self.changed())
         # 元 ranking_tab.py:1935-1947, 2012-2022, 2036-2038: サーバー側条件（ブクマ数下限・並び順・R-18）と条件クリアは再検索する。
         for control in (self.bookmarks,self.sort):control.on_value_change(lambda _:self.server_changed())
-        for control in (self.date,self.include,self.exclude,self.author_max,*self.exclusions.values()):control.on_value_change(lambda _:self.local_changed())
+        for control in (self.date,self.author_max,*self.exclusions.values()):control.on_value_change(lambda _:self.local_changed())
         self._update_exclusion_controls()
 
     def _toggle_filters(self):
@@ -280,16 +351,15 @@ class PersonalRankingView(RankingView):
                     button.props['aria-label'] = f'{label_text} — タグへ追加'
         self._apply_candidates_open()
 
-    def _submit_tag(self, event):
-        if self.closed or not self.tags.enabled or not isinstance(event.args, str):
-            return
-        self.add_tag(event.args)
-        self.tags.set_value('')
-
     def add_tag(self, tag):
         tag = str(tag or '').strip()
-        if tag and tag not in self._selected_tags:
-            self._commit_tags((*self._selected_tags, tag))
+        if tag:
+            self.add_tags((tag,))
+
+    def add_tags(self, tags):
+        combined = tuple(dict.fromkeys((*self._selected_tags, *tags)))
+        if not self.closed and combined != self._selected_tags:
+            self._commit_tags(combined)
 
     def remove_tag(self, tag):
         if tag in self._selected_tags:
@@ -309,15 +379,8 @@ class PersonalRankingView(RankingView):
         self.server_changed()
 
     def _render_selected_tags(self):
-        self.tag_chips.clear()
-        with self.tag_chips:
-            for tag in self._selected_tags:
-                with ui.row().classes('pv-chip items-center no-wrap gap-1'):
-                    ui.label(tag)
-                    button = ui.button(icon='close', on_click=lambda _, value=tag: self.remove_tag(value))
-                    button.props('flat dense round size=xs data-testid=personal-remove-tag')
-                    button.classes('pv-hit28')
-                    button._props['aria-label'] = f'{tag} を解除'
+        _sync_tag_chips(self.tag_chips, self._tag_chip_nodes, self._selected_tags,
+                        self.remove_tag, 'personal-remove-tag')
 
     def selected_tags(self):
         return self._selected_tags
@@ -545,7 +608,13 @@ class PersonalRankingView(RankingView):
                 self._search_failure_notice = '前回の検索では借用アカウントを利用できませんでした。'
             retry_button.set_enabled(requestable)
         self.tags.set_enabled(self._failed_vault_epoch is None)
-        self.r18.set_enabled(requestable)  # 元 ranking_tab.py:2062: 借用検索が使えるときだけ操作できる
+        self.r18.set_enabled(self._r18_route_supported() and not self._stop_guidance())
+        if self.r18.enabled:
+            self.r18.props.pop('aria-describedby', None)
+            self.r18_tooltip.set_text('R-18を含める')
+        else:
+            self.r18.props['aria-describedby'] = self.r18_reason.html_id
+            self.r18_tooltip.set_text(BORROWED_R18_REASON)
         has_tags = bool(self.selected_tags())
         availability_changed = self.access_panel.visible != bool(guidance)
         self.access_notice.set_text(guidance or '')
@@ -590,6 +659,22 @@ class PersonalRankingView(RankingView):
         self.notice.set_text('検索条件が変わりました。「取得・更新」で新しい条件を反映します。' if self.selected_tags() else 'タグを選択してください。')
     def server_changed(self):
         self.changed();self._research()
+
+    def _r18_route_supported(self):
+        adapter = getattr(self.source, 'vault', None)
+        if not isinstance(adapter, PremiumSearch) or adapter.reader is None or any(self._server_dates()):
+            return False
+        try:
+            return not borrow_enabled(adapter.vault)
+        except VaultError:
+            return False
+
+    def _r18_changed(self, event):
+        if not self.r18.enabled or not self._r18_route_supported():
+            self.r18.set_value(self._r18_value)
+        elif event.value != self._r18_value:
+            self._r18_value = event.value
+            self.server_changed()
     def _research(self):
         """サーバー側条件が変わったら、取得ボタンと同じ load() で検索し直す（元 _ensure_personal_loaded）。
 
@@ -603,16 +688,31 @@ class PersonalRankingView(RankingView):
             try:self._condition_task=asyncio.get_running_loop().create_task(self._load_changed_conditions())
             except RuntimeError:self._condition_pending=False
     def _refresh_chips(self):
-        row=self.chips_row;row.clear()
-        found=active_filter_descriptors(self.current_filters())
+        row = self.chips_row
+        found = active_filter_descriptors(self.current_filters())
+        nodes = self._filter_chip_nodes
+        if 'clear' not in nodes:
+            with row:
+                nodes['clear'] = ui.button('すべて解除', on_click=self.clear_filters).props(
+                    'flat dense no-caps data-testid=personal-chips-clear')
+        for key in nodes.keys() - {'clear', *(key for key, _ in found)}:
+            nodes.pop(key).delete()
         self.filter_toggle.set_text(f'絞り込み（{len(found)}）' if found else '絞り込み')
         with row:
-            for key,label in found:
-                with ui.element('div').classes('pv-chip pv-focus-ring').props('role=button tabindex=0') as chip:
-                    ui.label(label);ui.label('✕').classes('pv-chip-x')
-                chip._props['data-chip-key']=key;chip._props['aria-label']=f'{label} を解除'
-                chip.on('click',lambda _,k=key:self.remove_condition(k));chip.on('keydown.enter',lambda _,k=key:self.remove_condition(k))
-            if found:ui.button('すべて解除',on_click=self.clear_filters).props('flat dense no-caps data-testid=personal-chips-clear')
+            for index, (key, label) in enumerate(found):
+                if key not in nodes:
+                    with ui.element('div').classes('pv-chip pv-focus-ring').props('role=button tabindex=0') as chip:
+                        ui.label(label)
+                        ui.label('✕').classes('pv-chip-x')
+                    chip.props['data-chip-key'] = key
+                    chip.on('click', lambda _, k=key: self.remove_condition(k))
+                    chip.on('keydown.enter', lambda _, k=key: self.remove_condition(k))
+                    nodes[key] = chip
+                chip = nodes[key]
+                chip.default_slot.children[0].set_text(label)
+                chip.props['aria-label'] = f'{label} を解除'
+                if row.default_slot.children[index] is not chip:
+                    chip.move(target_index=index)
         row.set_visibility(bool(found))
     def remove_condition(self,key):
         """チップ 1 つぶんの条件だけを既定へ戻す（元 ranking_tab.py:2323-2354）。"""
@@ -623,7 +723,7 @@ class PersonalRankingView(RankingView):
         elif key=='per_author_max':self.author_max.set_value(0)
         elif key.startswith(('tags_include:','tags_exclude:')):
             which,tag=key.split(':',1);control=self.include if which=='tags_include' else self.exclude
-            control.set_value('\n'.join(t for t in str(control.value or '').splitlines() if t.strip() and t.strip()!=tag))
+            control.remove(tag)
         elif key in self.exclusions:self.exclusions[key].set_value(False)
     def local_changed(self):
         self._refresh_chips()
