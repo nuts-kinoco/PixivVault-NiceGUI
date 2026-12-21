@@ -231,6 +231,15 @@ class LibraryView(ViewerController):
         self._history_refresh_task = None
         self._history_only_after_viewer = False
         self._viewer_focus_page = None
+        self._new_unread_ids = None
+        self._new_unread_owner = None
+        self._new_unread_enabled = False
+        self._new_unread_seen_revision = -1
+        self._new_unread_seen_verification = None
+        self._new_unread_request = 0
+        self._unread_tour = None
+        self._unread_tour_owner = None
+        self._unread_tour_epoch = 0
         self._remote_retired = False
         self._pixiv_records = ()
         self._pixiv_works = ()
@@ -384,6 +393,13 @@ class LibraryView(ViewerController):
                     self.capacity_status = ui.label("").props("role=status data-testid=library-capacity-status")
                     self.legacy_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-status')
                     self.legacy_auto_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-auto-status')
+                    self.new_unread_filter = ui.checkbox('新着未読', on_change=self._new_unread_changed).props('data-testid=library-new-unread')
+                    self.new_unread_filter.disable()
+                    self.new_unread_button = ui.button('新着未読を巡回', on_click=self.start_new_unread_tour).classes('pv-hit28').props('flat dense no-caps data-testid=library-new-unread-tour')
+                    self.new_unread_button.disable()
+                    with self.new_unread_button:
+                        self.new_unread_tooltip = ui.tooltip('新しい未読保存作品はありません')
+                        self.new_unread_tooltip.set_visibility(False)
                     ui.space()
                     self.author_counter = ui.label().classes("pv-counter").props(
                         "data-testid=library-author-count")
@@ -552,6 +568,9 @@ class LibraryView(ViewerController):
             self.reload()
         self._managed_refresh_timer = (ui.timer(1.0, self._refresh_after_managed_save)
                                        if services.managed_downloads is not None else None)
+        if navigation_view != 'bookmarks':
+            schedule = getattr(services, 'schedule_unread_initialization', None)
+            if schedule is not None:schedule()
 
     @staticmethod
     def _unavailable(label: str, reason: str):
@@ -999,6 +1018,88 @@ class LibraryView(ViewerController):
         return (not self.closed and self.active and
                 not (viewer_state is not None and viewer_state.viewer_open))
 
+    async def _new_unread_changed(self, event):
+        enabled = bool(event.value)
+        if enabled:
+            await self._refresh_new_unread()
+            if not self.new_unread_filter.value:
+                return
+        if (self._new_unread_ids is None or self._new_unread_owner != self.services._unread_account()
+                or not self._filters_editable()):
+            self._new_unread_enabled = False
+            self.new_unread_filter.set_value(False)
+            if self.state.set_new_unread((), enabled=False):
+                self.render_authors()
+            return
+        self._new_unread_enabled = enabled
+        self.state.set_new_unread(self._new_unread_ids, enabled=enabled)
+        self._clear_pages()
+        self.render_authors()
+        self._sync_panels()
+
+    async def _refresh_new_unread(self):
+        self._new_unread_request += 1
+        request = self._new_unread_request
+        owner = self.services._unread_account()
+        try:
+            values = await asyncio.to_thread(self.services.new_unread_snapshot)
+        except Exception:
+            values = None
+        if (self.closed or request != self._new_unread_request or
+                owner != self.services._unread_account()):
+            return
+        if values is None:
+            self._new_unread_ids = self._new_unread_owner = None
+            self._new_unread_enabled = False
+            self.new_unread_filter.set_value(False)
+            self.new_unread_filter.set_text('新着未読')
+            self.new_unread_filter.disable()
+            self.new_unread_button.disable()
+            self.new_unread_tooltip.set_visibility(False)
+            if self.state.set_new_unread((), enabled=False):
+                self.render_authors()
+            if owner is not None:
+                self.services.schedule_unread_initialization()
+            return
+        self._new_unread_owner = owner
+        self._new_unread_ids = tuple(values)
+        count = len(values)
+        self.new_unread_filter.set_text(f'新着未読（{count}件）')
+        self.new_unread_filter.enable()
+        self.new_unread_button.set_enabled(count > 0)
+        self.new_unread_tooltip.set_visibility(count == 0)
+        if self._new_unread_enabled and not self._viewer_state.viewer_open:
+            if self.state.set_new_unread(values, enabled=True):
+                self.render_authors()
+
+    async def start_new_unread_tour(self):
+        if self.closed or not self.active or self.subview != 'downloaded':
+            return
+        owner = self.services._unread_account()
+        values = await asyncio.to_thread(self.services.new_unread_snapshot)
+        if (not values or self.closed or not self.active or owner is None or
+                owner != self.services._unread_account()):
+            return
+        values = tuple(wid for wid in values if self.state.snapshot.work_for_id(wid) is not None)
+        if not values:
+            return
+        self._unread_tour = values
+        self._unread_tour_owner = owner
+        self._unread_tour_epoch += 1
+        self._build_viewer_state()
+        await self._open_unread_tour_work(values[0], self._unread_tour_epoch, first=True)
+
+    async def _open_unread_tour_work(self, work_id, epoch, *, first=False):
+        page = await asyncio.to_thread(self.services.verified_saved_first_page, work_id)
+        if (page is None or self.closed or not self.active or epoch != self._unread_tour_epoch
+                or self._unread_tour is None or work_id not in self._unread_tour
+                or self._unread_tour_owner != self.services._unread_account()
+                or (not first and not self._viewer_state.viewer_open)):
+            return
+        if self._saved_display_identity(work_id, page) is None:
+            return
+        super().open(work_id, page)
+
     def apply_filters(self, filters: LibraryFilters) -> bool:
         if not isinstance(filters, LibraryFilters):
             raise TypeError("filters must be LibraryFilters")
@@ -1091,6 +1192,10 @@ class LibraryView(ViewerController):
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
         self._bookmark_open_epoch += 1
+        unread_tour = self._unread_tour is not None
+        self._unread_tour = None
+        self._unread_tour_owner = None
+        self._unread_tour_epoch += 1
         was_open = self._viewer_state.viewer_open
         returns_to_redraw = (was_open and restore_focus and self.active and not self.closed
                              and (self._bookmark_projection_pending
@@ -1110,6 +1215,8 @@ class LibraryView(ViewerController):
                 self.reload(preserve=True, history_only=self._history_only_after_viewer)
         if returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
+        if unread_tour and restore_focus and not self.closed and self.active:
+            self.viewer.focus_after_close(self.new_unread_button)
 
     def _focus_rebuilt_opener(self, page_key, author, bookmark_id):
         if self.closed or not self.active:
@@ -1236,6 +1343,8 @@ class LibraryView(ViewerController):
                 self.bookmarks.refresh()
 
     def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self._unread_tour is not None:
+            return self._unread_tour
         if self.subview == 'bookmarks':
             return tuple(wid for wid, card in self.bookmarks.cards.items() if not card['disabled'])
         if self._viewer_focus_page is not None:
@@ -1243,7 +1352,22 @@ class LibraryView(ViewerController):
                                        if not card['disabled']))
         return ()
 
+    def _saved_display_identity(self, work_id, page):
+        provider = self._image_provider
+        try:
+            if (self._stage2_pin is not None or not provider.shelf_is_current()
+                    or not provider.shelf_can_open(work_id) or provider.is_remote_view(work_id)):
+                return None
+            identity = provider.source_page_identity(work_id, page)
+            return identity if identity is not None and identity.work_id == work_id else None
+        except (AttributeError, KeyError, OSError, ValueError, RuntimeError):
+            return None
+
     def _open_viewer_work(self, work_id: str) -> None:
+        if self._unread_tour is not None:
+            self._unread_tour_epoch += 1
+            asyncio.create_task(self._open_unread_tour_work(work_id, self._unread_tour_epoch))
+            return
         if self.subview == 'bookmarks':
             self.open_bookmark(work_id)
         else:
@@ -1379,6 +1503,7 @@ class LibraryView(ViewerController):
                     author_capacities=snapshot.author_capacities, author_names=snapshot.author_names)
             state = LibraryState(snapshot)
             state.set_filters(self.filters)
+            state.set_new_unread(self._new_unread_ids or (), enabled=self._new_unread_enabled)
             if preserve:
                 state.query = saved_query
                 state.sort_key = saved_sort
@@ -1486,6 +1611,20 @@ class LibraryView(ViewerController):
     async def _refresh_after_managed_save(self):
         if self.closed or not self.active or self._refreshing:
             return
+        unread_revision = getattr(self.services, '_unread_revision', 0)
+        from ..saved_media_guard import verification_state
+        verification = verification_state(self.services.managed_downloads)
+        try:
+            verification_revision = verification.coverage('image')[0] if verification is not None else None
+        except RuntimeError:
+            verification_revision = None
+        if (not self._viewer_state.viewer_open and
+                (unread_revision != self._new_unread_seen_revision or
+                 verification_revision != self._new_unread_seen_verification or
+                 self._new_unread_owner != self.services._unread_account())):
+            self._new_unread_seen_revision = unread_revision
+            self._new_unread_seen_verification = verification_revision
+            await self._refresh_new_unread()
         revision = self.services.settled_managed_save_revision()
         if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
             deferred = self._bookmark_projection_pending or (
@@ -1547,12 +1686,17 @@ class LibraryView(ViewerController):
 
     def _author_card_target(self, author: AuthorSummary) -> tuple[LibraryWork, str]:
         representative = author.representative
+        if self._new_unread_enabled:
+            by_id = {work.work_id: work for work in author.works}
+            representative = next((by_id[wid] for wid in self._new_unread_ids or () if wid in by_id), representative)
         source = self._image_provider.url(representative.work_id, 0, 'thumb')
         if source:
             return representative, source
         can_open = getattr(self._image_provider, 'can_open', None)
         fallback = None
         for work in sorted(author.works, key=lambda item: item.last_backup or '', reverse=True):
+            if self._new_unread_enabled and work.work_id not in (self._new_unread_ids or ()):
+                continue
             if work.work_id == representative.work_id:
                 continue
             try:
@@ -1599,7 +1743,8 @@ class LibraryView(ViewerController):
                     src=source, open_without_image=True,
                     saved_thumb=bool(source) and self._saved_thumbnail(target.work_id),
                     profile=pixiv_url(author_id, author=True),
-                    work_count=author.work_count, view_count=author.view_count,
+                    work_count=(sum(work.work_id in (self._new_unread_ids or ()) for work in author.works)
+                                if self._new_unread_enabled else author.work_count), view_count=author.view_count,
                     capacity=format_capacity(author.capacity_bytes),
                     managed=(('管理保存 ' + format_capacity(self._managed_capacities[author_id]) +
                               ('（前回値）' if author_id in self._managed_capacity_failed else ''))
@@ -1730,7 +1875,7 @@ class LibraryView(ViewerController):
             self._author_session = object()
         total = self.state.total_author_count
         matched = self.state.matched_author_count
-        filtered = bool(self.state.query) or self.filters != LibraryFilters()
+        filtered = bool(self.state.query) or self.filters != LibraryFilters() or self._new_unread_enabled
         count = f"該当{matched} / 全{total}作者" if filtered else f"全{total}作者"
         if self.state.has_more_authors:
             count += f"（{self.state.shown_author_count}作者表示）"
@@ -1739,6 +1884,8 @@ class LibraryView(ViewerController):
             self.empty.set_text('pixiv本体を検索中…')
         elif self.search_scope == 'pixiv' and self.pixiv_error:
             self.empty.set_text('pixiv本体の検索に失敗しました。再検索してください。')
+        elif self._new_unread_enabled and self._new_unread_ids == ():
+            self.empty.set_text('新着未読はありません（この機能を有効にした後に新しく保存した作品が表示されます）')
         else:
             self.empty.set_text("ダウンロード済みの作品がまだありません。"
                                 "ダウンロードタブから作品を保存すると、ここに作者ごとに並びます。"
@@ -1752,6 +1899,8 @@ class LibraryView(ViewerController):
         if not self._filters_editable():
             return
         self.filter_panel.clear()
+        if self._new_unread_enabled:
+            self.new_unread_filter.set_value(False)
         self.search_input.set_value("")
         self.search("")
 
@@ -2007,8 +2156,10 @@ class LibraryView(ViewerController):
             self._page_session = self._more_session = object()
         self.more_cell.set_visibility(self.state.has_more_pages)
         detail_heading = (
-            f"{author.name} の作品 {author.work_count} 件・画像 {self.state.total_page_count} 枚"
-            "（絞り込みは作者一覧にのみ効きます）"
+            f"{author.name} の作品 "
+            f"{sum(work.work_id in (self._new_unread_ids or ()) for work in author.works) if self._new_unread_enabled else author.work_count} 件"
+            f"・画像 {self.state.total_page_count} 枚"
+            + ('' if self._new_unread_enabled else '（絞り込みは作者一覧にのみ効きます）')
         )
         self.detail_title.set_text(detail_heading)
         self.detail_title.props['title'] = detail_heading

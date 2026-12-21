@@ -20,6 +20,8 @@ class LibraryState:
             raise ValueError("page_size must be a positive integer")
         self.snapshot = snapshot
         self._ai_tags = {}
+        self._new_unread_ids = frozenset()
+        self._new_unread_only = False
         self.page_size = page_size
         self.query = ""
         self.filters = LibraryFilters()
@@ -100,6 +102,8 @@ class LibraryState:
         if needle and type(author.name) is str:
             author_match = needle in author.name.casefold()
             for work in author.works:
+                if self._new_unread_only and work.work_id not in self._new_unread_ids:
+                    continue
                 artwork = work.artwork
                 ai_tags = tuple(name for name, _ in self._ai_tags.get(work.work_id, ())) if self.filters.include_ai_tags else ()
                 tags = (*artwork.tags, *ai_tags) if ai_tags else artwork.tags
@@ -118,6 +122,7 @@ class LibraryState:
                     return True
             return False
         return any(
+            (not self._new_unread_only or work.work_id in self._new_unread_ids) and
             self.filters.matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False,
                 ai_tags=tuple(name for name, _ in self._ai_tags.get(work.work_id, ()))) and (
                 not needle or needle in author.name.casefold() or
@@ -138,6 +143,19 @@ class LibraryState:
         if self.filters.include_ai_tags:
             self._refresh_matches()
             self._invalidate()
+        return True
+
+    def set_new_unread(self, work_ids, *, enabled):
+        if type(enabled) is not bool:
+            raise ValueError('invalid new-unread filter')
+        current = frozenset(str(wid) for wid in work_ids)
+        if self.closed or (current == self._new_unread_ids and enabled == self._new_unread_only):
+            return False
+        self._new_unread_ids, self._new_unread_only = current, enabled
+        self._author_limit = self.page_size
+        self._leave_detail()
+        self._refresh_matches()
+        self._invalidate()
         return True
 
     def _refresh_matches(self) -> None:
@@ -202,6 +220,8 @@ class LibraryState:
         author = self._by_author[author_id]
         # 代表と作者数は検索前の全作品。詳細も検索条件を引き継がない。
         ordered = sorted(author.works, key=lambda work: work.last_backup or "", reverse=True)
+        if self._new_unread_only:
+            ordered = [work for work in ordered if work.work_id in self._new_unread_ids]
         self.selected_author_id = author_id
         self._pages = tuple(PageRef(work, page_no)
                             for work in ordered for page_no in range(work.page_count))

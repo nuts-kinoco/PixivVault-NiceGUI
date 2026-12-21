@@ -293,6 +293,12 @@ class ApplicationServices:
         self._saved_tag_backfill = None
         self._saved_tag_store = None
         self._saved_tag_error = False
+        self._unread_lock = RLock()
+        self._unread_executor = None
+        self._unread_init_future = None
+        self._unread_ledger = None
+        self._unread_coordinator = None
+        self._unread_revision = 0
         self.local_tag_view = None
         self._failure_actions_lock = RLock()
         self._failure_record_actions = None
@@ -1682,6 +1688,99 @@ class ApplicationServices:
                 return '再確認が必要'
             completed, total, paused = self._saved_tag_backfill.progress()
             return '一時停止中' if paused else f'AIタグ補完：{completed}／{total}件'
+
+    def _unread_account(self):
+        binding = self._verified_visual_account()
+        return binding[1] if binding is not None else None
+
+    def _schedule_unread(self, action, work_id=None, identity=None):
+        if self.closing or self.discovery_root is None or self.managed_downloads is None:
+            return False
+        binding = self._verified_visual_account()
+        if binding is None:
+            return False
+        from datetime import datetime, timezone
+        stamp = datetime.now(timezone.utc).isoformat()
+        from concurrent.futures import ThreadPoolExecutor
+        with self._unread_lock:
+            if self.closing:
+                return False
+            if self._unread_executor is None:
+                self._unread_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-unread')
+            pending = getattr(self, '_unread_init_future', None)
+            if action == 'initialize' and pending is not None and not pending.done():
+                return False
+            future = self._unread_executor.submit(self._run_unread_action, binding, action, work_id, stamp, identity)
+            if action == 'initialize':
+                self._unread_init_future = future
+        return True
+
+    def _run_unread_action(self, binding, action, work_id, stamp, identity):
+        if self.closing or self._verified_visual_account() != binding:
+            return
+        try:
+            if self._unread_coordinator is None:
+                from .unread_ledger import UnreadCoordinator, UnreadLedger
+                ledger = UnreadLedger(Path(self.discovery_root) / 'd2-new-unread')
+                self._unread_ledger = ledger
+                self._unread_coordinator = UnreadCoordinator(ledger, self.managed_downloads, self._unread_account)
+            coordinator = self._unread_coordinator
+            initialized = (False if self._unread_ledger.initialized(binding[1])
+                           else coordinator.initialize())
+            if self.closing or self._verified_visual_account() != binding:
+                return
+            changed = (coordinator.saved_completion(work_id, stamp) if action == 'completion' else
+                       coordinator.displayed(work_id, stamp, identity=identity) if action == 'display' else False)
+            if changed or initialized:
+                with self._unread_lock:
+                    self._unread_revision += 1
+        except Exception:
+            logging.getLogger(__name__).warning('New unread state could not be confirmed')
+
+    def schedule_unread_initialization(self):
+        return self._schedule_unread('initialize')
+
+    def record_saved_display(self, identity):
+        from .managed_downloads import ManagedPageIdentity
+        if not isinstance(identity, ManagedPageIdentity):
+            return False
+        return self._schedule_unread('display', identity.work_id, identity)
+
+    def new_unread_snapshot(self):
+        if self.closing:
+            return None
+        with self._unread_lock:
+            coordinator, ledger = self._unread_coordinator, self._unread_ledger
+            account = self._unread_account()
+            if coordinator is None or ledger is None or account is None:
+                return None
+            try:
+                if not ledger.initialized(account):
+                    return None
+                return coordinator.unread()
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                return None
+
+    def verified_saved_first_page(self, work_id):
+        """Return a currently verified, visible saved page, or None."""
+        from .saved_media_guard import verification_state
+        writer = self.managed_downloads
+        state = verification_state(writer) if writer is not None else None
+        if state is None or self.closing:
+            return None
+        try:
+            catalog = writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+            for relative, receipt, digest in catalog.receipts:
+                if receipt['work_id'] != str(work_id):
+                    continue
+                pages = catalog.source_pages.get(str(work_id), ())
+                if pages and state.is_verified_generation('image', str(work_id), (relative, digest)):
+                    writer.assert_page_visible(str(work_id), pages[0])
+                    if state.is_verified_generation('image', str(work_id), (relative, digest)):
+                        return 0  # The viewer uses visible-page indices.
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            return None
+        return None
 
     @property
     def visual_preference_available(self):
@@ -3265,6 +3364,8 @@ class ApplicationServices:
         if job.state == 'done':
             self._managed_save_revision += 1
             self.sync_saved_tag_backfill()
+            if getattr(job, 'kind', None) == 'pixiv-illust':
+                self._schedule_unread('completion', str(job.target_id))
 
     def settled_managed_save_revision(self):
         """Return a revision ready for local reads after queue/batch activity settles."""
@@ -3687,6 +3788,8 @@ class ApplicationServices:
             discovery.refresh_saved_seeds()
         if getattr(self, 'preferences', None) is not None and not self.closing:
             self.sync_saved_tag_backfill()
+        if not self.closing:
+            self.schedule_unread_initialization()
 
     def _log_managed_unreadable(self):
         unreadable = self._managed_unreadable_works
@@ -4883,6 +4986,12 @@ class ApplicationServices:
             self._bookmark_cache_store.close()
             self._bookmark_cache_store = None
         if self.save_exports is not None:self.save_exports.close()
+        if self._unread_executor is not None:
+            self._unread_executor.shutdown(wait=True, cancel_futures=False)
+            self._unread_executor = None
+        if self._unread_ledger is not None:
+            self._unread_ledger.close()
+            self._unread_ledger = self._unread_coordinator = None
         with self._saved_tag_lock:
             if self._saved_tag_backfill is not None:
                 self._saved_tag_backfill.close()

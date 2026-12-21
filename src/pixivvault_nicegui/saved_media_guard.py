@@ -23,14 +23,19 @@ class MediaVerificationState:
         self._states = {}
         self._failed = False
         self._initializing = initializing
+        self._revision = 0
 
     def finish_initialization(self):
         with self._lock:
-            self._initializing = False
+            if self._initializing:
+                self._initializing = False
+                self._revision += 1
 
     def fail(self):
         with self._lock:
-            self._failed = True
+            if not self._failed:
+                self._failed = True
+                self._revision += 1
 
     def require_available(self):
         with self._lock:
@@ -43,11 +48,22 @@ class MediaVerificationState:
             return any(item_kind == kind and status == PENDING
                        for (item_kind, _), (status, _) in self._states.items())
 
+    def coverage(self, kind):
+        """Monotonic observation of completion for a verified baseline."""
+        with self._lock:
+            self.require_available()
+            complete = not self._initializing and not any(
+                item_kind == kind and status == PENDING
+                for (item_kind, _), (status, _) in self._states.items())
+            return self._revision, complete
+
     def mark(self, kind, key, state, *, generation=None):
         if state not in (PENDING, VERIFIED, CORRUPT):
             raise ValueError('invalid media verification state')
         with self._lock:
-            self._states[kind, key] = (state, generation)
+            if self._states.get((kind, key)) != (state, generation):
+                self._states[kind, key] = (state, generation)
+                self._revision += 1
 
     def status(self, kind, key, *, generation=None, ignore_initializing=False):
         with self._lock:
@@ -68,6 +84,14 @@ class MediaVerificationState:
             self.require_available()
             return self._states.get((kind, key)) == (VERIFIED, generation)
 
+    def is_checked_generation(self, kind, key, generation):
+        """A complete baseline requires a terminal proof for this generation."""
+        if generation is None:
+            return False
+        with self._lock:
+            self.require_available()
+            return self._states.get((kind, key)) in ((VERIFIED, generation), (CORRUPT, generation))
+
     def finish_pending(self, kind, key, generation, state):
         """Complete only the generation that was actually checked."""
         if state not in (VERIFIED, CORRUPT):
@@ -75,12 +99,14 @@ class MediaVerificationState:
         with self._lock:
             if self._states.get((kind, key)) == (PENDING, generation):
                 self._states[kind, key] = (state, generation)
+                self._revision += 1
 
     def admit_checked(self, kind, key, generation):
         """Publish a verified, previously untracked generation without overwriting startup state."""
         with self._lock:
             if not self._failed and not self._initializing and (kind, key) not in self._states:
                 self._states[kind, key] = (VERIFIED, generation)
+                self._revision += 1
 
 
 def verification_state(owner):

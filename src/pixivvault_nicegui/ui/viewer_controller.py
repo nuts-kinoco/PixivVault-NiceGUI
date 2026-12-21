@@ -661,6 +661,16 @@ class ViewerController:
                 self.viewer.download_button.set_enabled(getattr(self.services, 'managed_downloads', None) is not None and not self._viewer_save.busy)
                 self.dialog.open()
                 self._record_displayed_work()
+                record_unread = getattr(self.services, 'record_saved_display', None)
+                saved_identity = getattr(self, '_saved_display_identity', None)
+                if record_unread is not None and saved_identity is not None:
+                    try:
+                        identity = saved_identity(self._viewer_state.selected_artwork.work_id,
+                                                  self._viewer_state.selected_page)
+                        if identity is not None:
+                            record_unread(identity)
+                    except Exception as error:
+                        getLogger(__name__).warning('New unread display update failed (%s)', type(error).__name__)
                 if (self._stage2_pin is not None and self._stage2_read.first_page is not None
                         and self._stage2_current(self._stage2_selection)):
                     self._warm_stage2_pages()
