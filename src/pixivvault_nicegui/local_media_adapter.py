@@ -33,7 +33,8 @@ _MAX_MEMBERS = 100_000
 _MAX_RATIO = 200
 _MAX_FILES = 250_000
 _MAX_STORES = 20_000
-_DECODE_SLOTS = BoundedSemaphore(2)
+_DECODE_SLOTS = BoundedSemaphore(min(8, max(4, os.cpu_count() or 4)))
+_THUMB_SAMPLE_BYTES = 4096
 _INVALID_FILENAME = re.compile(r'[\\/:*?"<>|]+')
 _PAGE_SUFFIX = re.compile(r'^(.*)_(\d{1,5})$')
 _STORE_AUTHOR_ID = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)\Z")
@@ -42,6 +43,22 @@ _DIRECT_AUTHOR_MARKER = re.compile(r"\(([A-Za-z0-9_-]{1,128})\)_")
 
 def _safe_stat(info: os.stat_result) -> bool:
     return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _sample_file_digest(source, size: int) -> str:
+    """Bounded head+mid+tail digest to catch same-size/same-mtime edits without full read."""
+    hasher = hashlib.blake2b(digest_size=16)
+    if size <= _THUMB_SAMPLE_BYTES * 3:
+        source.seek(0)
+        hasher.update(source.read(size))
+    else:
+        source.seek(0)
+        hasher.update(source.read(_THUMB_SAMPLE_BYTES))
+        source.seek((size - _THUMB_SAMPLE_BYTES) // 2)
+        hasher.update(source.read(_THUMB_SAMPLE_BYTES))
+        source.seek(size - _THUMB_SAMPLE_BYTES)
+        hasher.update(source.read(_THUMB_SAMPLE_BYTES))
+    return hasher.hexdigest()
 
 
 class MediaMissing(ValueError):
@@ -168,21 +185,21 @@ class ReadonlyLocalMediaCatalog:
             raise MediaUnavailable("media path changed")
         with path.open("rb") as source:
             before = os.fstat(source.fileno())
+            before_key = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
 
             def unchanged() -> bool:
-                if not _safe_file(path, self.root):
+                current = _safe_path_stat(path, self.root)
+                if current is None:
                     return False
                 resolved = path.resolve(strict=True)
                 if not resolved.is_relative_to(self.root):
                     return False
-                current = path.stat()
                 opened = os.fstat(source.fileno())
                 return ((current.st_dev, current.st_ino, current.st_size,
                          current.st_mtime_ns) ==
                         (opened.st_dev, opened.st_ino, opened.st_size,
                          opened.st_mtime_ns) ==
-                        (before.st_dev, before.st_ino, before.st_size,
-                         before.st_mtime_ns))
+                        before_key)
 
             if not unchanged():
                 raise MediaUnavailable("media path changed")
@@ -734,15 +751,84 @@ class ReadonlyLocalMediaCatalog:
             return (not self._closed and work is not None and
                     work.work_type not in {'novel','ugoira'})
 
+    @staticmethod
+    def _regular_thumb_disk_key(work_id: str, page_no: int, source, info: os.stat_result) -> str:
+        sample = _sample_file_digest(source, info.st_size)
+        return (
+            f"local-thumbnail-v2:{work_id}:{page_no}:file:"
+            f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}:{sample}"
+        )
+
+    @staticmethod
+    def _zip_thumb_disk_key(work_id: str, page_no: int, source, info) -> str:
+        st = os.fstat(source.fileno())
+        return (
+            f"local-thumbnail-v2:{work_id}:{page_no}:zip:"
+            f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:"
+            f"{info.CRC}:{info.file_size}:{info.compress_size}:{info.header_offset}"
+        )
+
+    def _read_thumbnail_source(
+        self, work_id: str, page_no: int, path: Path, member: str | None,
+        key: tuple[str, int, str], request_cache, cache_generation,
+        generation: int, *, disk_enabled: bool,
+    ) -> tuple[bytes | None, ImageBlob | None, str | None]:
+        with self._checked_open(path) as source:
+            if member is None:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+                    raise MediaUnavailable("media source unavailable")
+                if info.st_size > _MAX_FILE:
+                    raise MediaUnavailable("image exceeds limits")
+                if disk_enabled:
+                    disk_key = self._regular_thumb_disk_key(work_id, page_no, source, info)
+                    cached = request_cache.get(key, disk_key=disk_key, generation=cache_generation)
+                    if cached is not None:
+                        return None, cached, disk_key
+                    with self._lock:
+                        if self._closed or generation != self._generation:
+                            raise MediaUnavailable("obsolete image request")
+                else:
+                    disk_key = None
+                source.seek(0)
+                data = source.read(info.st_size + 1)
+            else:
+                with ZipFile(source) as archive:
+                    info = archive.getinfo(member)
+                    if (not _safe_entry(info.filename) or info.is_dir() or
+                            info.file_size <= 0 or info.file_size > _MAX_FILE or
+                            (info.file_size and info.compress_size == 0) or
+                            (info.compress_size and info.file_size / info.compress_size > _MAX_RATIO) or
+                            stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
+                        raise MediaUnavailable("unsafe archive member")
+                    if disk_enabled:
+                        disk_key = self._zip_thumb_disk_key(work_id, page_no, source, info)
+                        cached = request_cache.get(key, disk_key=disk_key, generation=cache_generation)
+                        if cached is not None:
+                            return None, cached, disk_key
+                        with self._lock:
+                            if self._closed or generation != self._generation:
+                                raise MediaUnavailable("obsolete image request")
+                    else:
+                        disk_key = None
+                    with archive.open(info) as stream:
+                        data = stream.read(info.file_size + 1)
+                    if len(data) > info.file_size:
+                        raise MediaUnavailable("archive entry exceeds limits")
+        if len(data) > _MAX_FILE:
+            raise MediaUnavailable("image exceeds limits")
+        return data, None, disk_key
+
     def _read_source_bytes(self, path, member, *, with_token=True):
         with self._checked_open(path) as source:
             source_token = (self._open_image_token(source, path, member)
                             if with_token else None)
             if member is None:
-                if source.seek(0, 2) > _MAX_FILE:
+                size = source.seek(0, 2)
+                if size > _MAX_FILE:
                     raise MediaUnavailable("image exceeds limits")
                 source.seek(0)
-                data = source.read(_MAX_FILE + 1)
+                data = source.read(size + 1)
             else:
                 with ZipFile(source) as archive:
                     info = archive.getinfo(member)
@@ -753,7 +839,9 @@ class ReadonlyLocalMediaCatalog:
                             stat.S_IFMT(info.external_attr >> 16) == stat.S_IFLNK):
                         raise MediaUnavailable("unsafe archive member")
                     with archive.open(info) as stream:
-                        data = stream.read(_MAX_FILE + 1)
+                        data = stream.read(info.file_size + 1)
+                    if len(data) > info.file_size:
+                        raise MediaUnavailable("archive entry exceeds limits")
         if len(data) > _MAX_FILE:
             raise MediaUnavailable("image exceeds limits")
         return data, source_token
@@ -826,21 +914,41 @@ class ReadonlyLocalMediaCatalog:
             generation = self._generation
         # I/O and decoding are deliberately outside the catalog lock: concurrent
         # requests for different pages must not serialize behind a large image.
+        from_disk = False
         try:
             with self._lock:
                 if self._closed or generation != self._generation:
                     raise MediaUnavailable("obsolete image request")
-            data, source_token = self._read_source_bytes(
-                path, member, with_token=variant in ('view', 'original'))
-            if copy_path is not None:
-                with self._checked_open(copy_path) as copy:
-                    if copy.read(len(data) + 1) != data:
-                        raise MediaAmbiguous("multiple images for same work/page")
-            disk_key=("local-thumbnail-v1:"+work_id+":"+str(page_no)+":"+hashlib.sha256(data).hexdigest()) if variant in {"thumb", "cover"} else None
-            cached=request_cache.get(key,disk_key=disk_key,generation=cache_generation) if request_cache is not None and disk_key is not None else None
+            is_thumb = variant in {"thumb", "cover"}
+            disk_enabled = (
+                is_thumb and not _fresh and request_cache is not None
+                and (not hasattr(request_cache, "owner") or request_cache.owner.disk is not None)
+            )
+            if is_thumb and copy_path is None:
+                data, cached, disk_key = self._read_thumbnail_source(
+                    work_id, page_no, path, member, key, request_cache,
+                    cache_generation, generation, disk_enabled=disk_enabled,
+                )
+                source_token = None
+            else:
+                data, source_token = self._read_source_bytes(
+                    path, member, with_token=variant in ('view', 'original'))
+                if copy_path is not None:
+                    with self._checked_open(copy_path) as copy:
+                        if copy.read(len(data) + 1) != data:
+                            raise MediaAmbiguous("multiple images for same work/page")
+                disk_key = (
+                    f"local-thumbnail-v2:{work_id}:{page_no}:dup:"
+                    f"{hashlib.blake2b(data, digest_size=16).hexdigest()}"
+                ) if disk_enabled else None
+                cached = (
+                    request_cache.get(key, disk_key=disk_key, generation=cache_generation)
+                    if disk_enabled and disk_key is not None else None
+                )
             if cached is not None:
-                blob=cached
-                png=cached.data
+                from_disk = True
+                blob = cached
+                png = cached.data
             elif variant in ('view', 'original'):
                 # Serve verified browser-safe source bytes directly (BMP is
                 # losslessly converted to PNG) without destructive downscaling
@@ -888,7 +996,7 @@ class ReadonlyLocalMediaCatalog:
         with self._lock:
             if self._closed or generation != self._generation:
                 raise MediaUnavailable("obsolete image request")
-            if _fresh:
+            if _fresh or from_disk:
                 return blob
             # Two requests may have decoded the same key while the lock was
             # released. Reuse the winner and account for its bytes only once.
