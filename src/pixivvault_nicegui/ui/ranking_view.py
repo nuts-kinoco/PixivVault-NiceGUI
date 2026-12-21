@@ -167,7 +167,7 @@ class RankingView(RankingCardMenus):
                 self.content=ui.select(CONTENTS,value='illust',label='作品種別').props(
                     'outlined dense data-testid=ranking-content').style('min-width:165px')
                 self.date_button=ui.button('今日…',icon='calendar_month',on_click=self.open_calendar).props(
-                    'flat no-caps data-testid=ranking-date-calendar aria-label=ランキングの日付を選ぶ… aria-haspopup=dialog').classes('pv-hit28').style('flex:none;min-width:max-content')
+                    'flat no-caps data-testid=ranking-date-calendar aria-label="ランキングの日付を選ぶ…" aria-haspopup=dialog').classes('pv-hit28').style('flex:none;min-width:max-content')
                 self.r18=ui.switch('R-18',value=False).props('data-testid=ranking-r18').classes('pv-filter-switch pv-focus-ring')
                 self.ai=ui.switch('AIを除外',value=False).props('data-testid=ranking-exclude-ai').classes('pv-filter-switch pv-focus-ring')
                 self.tag=ui.input('Pixivタグ検索', placeholder='タグを入力してEnter').props(
@@ -285,7 +285,7 @@ class RankingView(RankingCardMenus):
         with dialog,ui.card():
             ui.label('ランキングの日付を選択').classes('pv-dialog-title')
             picker=ui.date(initial.isoformat() if initial else None,mask='YYYY-MM-DD').props(
-                'minimal data-testid=ranking-date-picker')
+                'minimal role=group aria-label=ランキングの日付を選択 data-testid=ranking-date-picker')
             self.calendar_picker=picker
             picker.props['locale'] = _CALENDAR_LOCALE
             picker.props['navigation-min-year-month']='2007/01'

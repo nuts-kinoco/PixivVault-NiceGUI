@@ -154,11 +154,11 @@ class LibraryFilterPanel:
                             with ui.row().classes('items-end w-full no-wrap'):
                                 self.date_from=_FilterInput(self,'date_from','開始日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-from')
                                 self.date_from_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
-                                    'flat round dense aria-label=開始日のカレンダーを開く… data-testid=library-date-from-calendar')
+                                    'flat round dense aria-label="開始日のカレンダーを開く…" data-testid=library-date-from-calendar')
                             with ui.row().classes('items-end w-full no-wrap'):
                                 self.date_to=_FilterInput(self,'date_to','終了日',placeholder='YYYY-MM-DD').classes('flex-1 min-w-0').props('outlined dense data-testid=library-date-to')
                                 self.date_to_button=ui.button(icon='calendar_month').classes('pv-hit28').props(
-                                    'flat round dense aria-label=終了日のカレンダーを開く… data-testid=library-date-to-calendar')
+                                    'flat round dense aria-label="終了日のカレンダーを開く…" data-testid=library-date-to-calendar')
                         elif key == "bookmark":
                             self.bookmark_min=_FilterNumber(self,'bookmark_min','ブクマ数の下限',value=0,min=0,precision=0).props('outlined dense data-testid=library-bookmark-min')
                             self.bookmark_slider=_BookmarkSlider(self).classes('w-full').props(
@@ -260,7 +260,8 @@ class LibraryFilterPanel:
         with dialog, ui.card() as card:
             ui.label('開始日を選択' if field == 'date_from' else '終了日を選択').classes('text-subtitle1')
             picker = ui.date(initial.isoformat() if initial is not None else None,
-                             mask='YYYY-MM-DD').props('data-testid=library-date-picker')
+                             mask='YYYY-MM-DD').props('role=group data-testid=library-date-picker')
+            picker.props['aria-label'] = dialog.props['aria-label']
             self.calendar_picker = picker
             picker.props['navigation-min-year-month'] = '2007/01'
             picker.props['navigation-max-year-month'] = today.strftime('%Y/%m')

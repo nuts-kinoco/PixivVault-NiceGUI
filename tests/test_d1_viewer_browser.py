@@ -95,6 +95,7 @@ def test_spread_binding_zoom_focus_and_navigation(viewer_page):
     toggle.click()
     frames = page.locator('[data-testid=library-viewer-image] img[data-pv-displayed=true]')
     expect(frames).to_have_count(2)
+    expect(page.get_by_test_id('viewer-position-announcement')).to_have_text('ページ 2–3 / 3 · 作品 1 / 60')
     assert frames.evaluate_all('nodes => nodes.map(node => node.dataset.pvPage)') == ['2', '3']
     assert frames.nth(0).bounding_box()['x'] > frames.nth(1).bounding_box()['x']
     menu = page.get_by_test_id('viewer-work-menu')
@@ -116,6 +117,8 @@ def test_spread_binding_zoom_focus_and_navigation(viewer_page):
     page.set_viewport_size({'width': 700, 'height': 800})
     expect(frames).to_have_count(1)
     expect(menu).to_be_focused()
+    expect(page.locator('.pv-viewer-work-position')).to_be_hidden()
+    expect(page.get_by_test_id('viewer-position')).to_have_attribute('title', 'ページ 2 / 3 · 作品 1 / 60')
     menu.press('Enter')
     expect(page.get_by_test_id('viewer-spread-menu')).to_be_visible()
     page.keyboard.press('Escape')

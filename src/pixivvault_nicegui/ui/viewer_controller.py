@@ -338,7 +338,10 @@ class ViewerController:
     def _sync_page_position(self):
         art = self._viewer_state.selected_artwork
         if art is not None:
-            self.viewer.set_page_position(self._shown_spread(), art.page_count)
+            self.viewer.set_page_position(self._shown_spread(), art.page_count, self._viewer_reading_position())
+
+    def _viewer_reading_position(self):
+        return None
 
     def move_page(self, delta: int) -> None:
         if self._stage2_failure is not None or self._stage2_pin is None and self._stage2_task is not None:

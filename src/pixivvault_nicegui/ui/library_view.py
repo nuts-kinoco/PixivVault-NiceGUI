@@ -93,6 +93,13 @@ class LibraryView(ViewerController):
         key = (self._viewer_state.selected_id, self._viewer_state.selected_page)
         return pages, next((i for i, page in enumerate(pages) if page.key == key), None)
 
+    def _viewer_reading_position(self):
+        pages, index = self._author_viewer_position()
+        if index is None:
+            return None
+        works = tuple(dict.fromkeys(page.work.work_id for page in pages))
+        return (works.index(pages[index].work.work_id) + 1, len(works)) if len(works) > 1 else None
+
     def _replace_author_viewer_work(self, artwork):
         pages = self.state._pages
         old = next((p.work for p in pages if p.work.work_id == artwork.work_id), None)

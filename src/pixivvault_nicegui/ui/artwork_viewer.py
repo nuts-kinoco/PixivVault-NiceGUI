@@ -62,7 +62,11 @@ class ArtworkViewer:
                     self.next_work.set_visibility(False)
                     self.next_work.set_enabled(False)
                     ui.space()
-                    self.counter = PageLabel().classes("pv-counter")
+                    with ui.row().classes('items-center gap-1 no-wrap pv-viewer-position'):
+                        self.counter = PageLabel().classes('pv-counter').props('data-testid=viewer-position')
+                        self.work_position = PageLabel().classes('pv-counter pv-viewer-work-position').props('aria-hidden=true')
+                        ui.element('span').classes('sr-only').props(
+                            'role=status aria-live=polite aria-atomic=true data-testid=viewer-position-announcement')
                     self.spread_button = self.spread_menu = self.binding_right = self.binding_left = None
                     self.cover_item = self.target_item = None
                     if on_spread is not None:
@@ -200,7 +204,7 @@ class ArtworkViewer:
     def bind_transport(self) -> None:
         """Start ordered updates once the controller has wired the initial elements."""
         self.page.bind(
-            self.root, self.counter, self.quality_button, self.download_button,
+            self.root, self.counter, self.work_position, self.quality_button, self.download_button,
             self.bookmark_button, self.follow_button, self.image, self.image_status,
             self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
@@ -491,7 +495,27 @@ class ArtworkViewer:
                 paint();
             });
             resize.observe(viewport);
-            viewport.__pvZoomController = {reset, dispose() { observer.disconnect(); resize.disconnect(); }};
+            const position = viewer.querySelector('[data-testid=viewer-position]');
+            const announcement = viewer.querySelector('[data-testid=viewer-position-announcement]');
+            let announceTimer;
+            const announce = () => {
+                clearTimeout(announceTimer);
+                if (viewer.getAttribute('aria-hidden') === 'true') {
+                    announcement.textContent = '';
+                    return;
+                }
+                announceTimer = setTimeout(() => {
+                    const value = position.getAttribute('aria-label') || '';
+                    if (announcement.textContent !== value) announcement.textContent = value;
+                }, 180);
+            };
+            const positionObserver = new MutationObserver(announce);
+            positionObserver.observe(position, {attributes:true, attributeFilter:['aria-label']});
+            positionObserver.observe(viewer, {attributes:true, attributeFilter:['aria-hidden']});
+            viewport.__pvZoomController = {reset, dispose() {
+                observer.disconnect(); resize.disconnect(); positionObserver.disconnect(); clearTimeout(announceTimer);
+            }};
+            announce();
             reset();
         })();
         """.replace("__ROOT_ID__", self.root.html_id)
@@ -586,9 +610,7 @@ class ArtworkViewer:
         self.pixiv_link.set_visibility(url is not None)
         if self.pixiv_link.props.get('href') != (url or ''):
             self.pixiv_link.props['href'] = url or ''
-        self.counter.set_text(f"{page_no + 1}/{artwork.page_count}")
-        self.counter._props["aria-label"] = f"ページ {page_no + 1} / {artwork.page_count}"
-        self.counter.update()
+        self.set_page_position((page_no,), artwork.page_count)
         self.previous_page.set_visibility(artwork.page_count > 1)
         self.next_page.set_visibility(artwork.page_count > 1)
         self.previous_page.set_enabled(page_no > 0)
@@ -600,10 +622,15 @@ class ArtworkViewer:
         self.previous_work.set_enabled(visible and has_previous)
         self.next_work.set_enabled(visible and has_next)
 
-    def set_page_position(self, pages, count):
+    def set_page_position(self, pages, count, work_position=None):
         span = str(pages[0] + 1) if len(pages) == 1 else f'{pages[0] + 1}–{pages[-1] + 1}'
-        self.counter.set_text(f'{span}/{count}')
-        self.counter.props['aria-label'] = f'ページ {span} / {count}'
+        work = f'· 作品 {work_position[0]} / {work_position[1]}' if work_position else ''
+        label = f'ページ {span} / {count}'
+        if work:
+            label += ' ' + work
+        self.counter.set_text(f'ページ {span} / {count}' if len(pages) > 1 else f'{span}/{count}')
+        self.counter.props.update({'aria-label': label, 'title': label})
+        self.work_position.set_text(work)
 
     def _render_detail_numbers(self) -> None:
         info = self._detail_numbers

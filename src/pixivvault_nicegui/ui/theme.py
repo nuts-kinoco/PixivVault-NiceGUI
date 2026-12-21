@@ -271,6 +271,7 @@ body.body--light .pv-grid .pv-card-heart { color:var(--pv-fill); }
 .pv-viewer-header-action .q-icon { font-size:14px; }
 .pv-viewer-header .pv-counter { color:var(--pv-text); font-size:12px; }
 .pv-viewer[data-pv-narrow=true] .pv-spread-toggle { display:none; }
+.pv-viewer[data-pv-narrow=true] .pv-viewer-work-position { display:none; }
 @media (min-width:960px) { .pv-spread-menu { display:none !important; } }
 .pv-viewer .pv-view-art[data-pv-spread=true] img[data-pv-displayed=true],
 .pv-spread-pane-status { flex:0 0 50%; width:50% !important; min-width:0; }
