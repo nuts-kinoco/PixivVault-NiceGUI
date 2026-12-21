@@ -13,15 +13,17 @@ def test_encoded_filtered_search_avoids_scoring_other_works(monkeypatch):
 
     rows = [('q', 1, 2, struct.pack('<2f', 1., 0.))]
     rows += [(str(i), 1, 2, struct.pack('<2f', .8, 0.)) for i in range(100)]
-    calls = []
-    original = similar_saved.math.fsum
-    def counted(values):
-        calls.append(1)
-        return original(values)
-    monkeypatch.setattr(similar_saved.math, 'fsum', counted)
+    scored_rows = []
+    original = similar_saved._score_block
+    def counted(block_vecs, query_vec, dim, *, indices=None, np_mod=None):
+        count = len(indices) if indices is not None else (
+            block_vecs.shape[0] if np_mod is not None else len(block_vecs) // dim)
+        scored_rows.append(count)
+        return original(block_vecs, query_vec, dim, indices=indices, np_mod=np_mod)
+    monkeypatch.setattr(similar_saved, '_score_block', counted)
     result = similar_saved.search_similar_encoded(rows, ('q', 1), candidate_work_ids={'1'})
     assert [key for key, _ in result['results']] == [('1', 1)]
-    assert len(calls) == 1
+    assert sum(scored_rows) == 1
 
 
 def test_encoded_filtered_search_matches_original_order_and_exclusion():
@@ -357,3 +359,474 @@ def test_block_search_ties_cutoffs_and_same_work_match_existing_order():
                                       candidate_work_ids=candidates, allowed_page_keys=allowed) == (
             search_similar(keys, vectors, ('q', 1), top_k=top_k,
                            candidate_work_ids=candidates, allowed_page_keys=allowed))
+
+
+def _unit_blob_1024(rng, *, base=None, weight=0.0):
+    import math
+    import struct
+    raw = [rng.gauss(0.0, 1.0) for _ in range(1024)]
+    raw_norm = math.sqrt(sum(v * v for v in raw))
+    vec = [v / raw_norm for v in raw]
+    if base is not None and weight > 0.0:
+        orth = math.sqrt(max(0.0, 1.0 - weight * weight))
+        vec = [weight * b + orth * v for b, v in zip(base, vec)]
+        norm = math.sqrt(sum(v * v for v in vec))
+        vec = [v / norm for v in vec]
+    blob = struct.pack('<1024f', *vec)
+    return blob, struct.unpack('<1024f', blob)
+
+
+def _make_memory_managed_index(entries):
+    """Numeric-only in-memory ManagedSimilarityIndex stub (no images/media)."""
+    import sqlite3
+    from threading import RLock
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        ManagedSimilarityIndex, MODEL, EGARA_BB_SHA256,
+    )
+    con = sqlite3.connect(':memory:', isolation_level=None, check_same_thread=False)
+    con.executescript(
+        'CREATE TABLE pages(work_id TEXT,page INTEGER,model TEXT,source_sha256 TEXT,'
+        'receipt_sha256 TEXT,model_sha256 TEXT,PRIMARY KEY(work_id,page,model));'
+        'CREATE TABLE work_embeddings(work_id TEXT,kind TEXT,model TEXT,page INTEGER,'
+        'dim INTEGER,vec BLOB,PRIMARY KEY(work_id,kind,model,page));'
+        'CREATE TABLE legacy_provenance(work_id TEXT,page INTEGER,model TEXT,'
+        'db_sha256 TEXT,PRIMARY KEY(work_id,page,model));'
+        'CREATE TABLE legacy_cpu_adoption(work_id TEXT,page INTEGER,model TEXT,'
+        'db_sha256 TEXT,media_token TEXT,PRIMARY KEY(work_id,page,model));'
+    )
+    con.execute('BEGIN')
+    pages_by_work = {}
+    for wid, page, kind, blob in entries:
+        pages_by_work.setdefault(wid, set()).add(page - 1)
+        con.execute('INSERT OR REPLACE INTO pages VALUES(?,?,?,?,?,?)',
+                    (wid, page, MODEL, 'img-' + wid, 'rec-' + wid, EGARA_BB_SHA256))
+        con.execute('INSERT OR REPLACE INTO work_embeddings VALUES(?,?,?,?,?,?)',
+                    (wid, kind, MODEL, page, 1024, blob))
+    con.execute('COMMIT')
+    receipts = []
+    source_pages = {}
+    for wid, pset in sorted(pages_by_work.items()):
+        max_p = max(pset)
+        files = [{'sha256': 'img-' + wid} for _ in range(max_p + 1)]
+        receipts.append(('r-' + wid, {'work_id': wid, 'files': files}, 'rec-' + wid))
+        source_pages[wid] = tuple(sorted(pset))
+    snapshot = SimpleNamespace(receipts=tuple(receipts), source_pages=source_pages, revision='rev1')
+    index = object.__new__(ManagedSimilarityIndex)
+    index._conn = con
+    index._lock = RLock()
+    index._check = lambda: None
+    index._mutation_version = 0
+    return index, snapshot, con
+
+
+def test_random_1024d_unit_vectors_equivalence_cold_warm_and_streaming():
+    import random
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, COMPOSITION, STYLE,
+    )
+    rng = random.Random(20261222)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    entries = []
+    comp_keys, comp_vecs = [], []
+    # Mix of strongly correlated (>0.50), boundary, duplicate-work pages, and uncorrelated unit vectors.
+    spec = [('1', 1, 1.0), ('1', 2, 0.85), ('1', 3, 0.25)]
+    for i in range(2, 60):
+        w = 0.8 if i % 4 == 0 else (0.6 if i % 4 == 1 else 0.0)
+        spec.append((str(i), 1, w))
+        if i % 3 == 0:
+            spec.append((str(i), 2, max(0.0, w - 0.1)))
+    for wid, page, weight in spec:
+        if (wid, page) == ('1', 1):
+            blob, vec = q_blob, q_vec
+        else:
+            blob, vec = _unit_blob_1024(rng, base=q_vec, weight=weight)
+        entries.append((wid, page, COMPOSITION, blob))
+        entries.append((wid, page, STYLE, blob))
+        comp_keys.append((wid, page))
+        comp_vecs.append(vec)
+    # Sort reference keys/vecs in canonical (str(wid), page) SQL order.
+    order = sorted(range(len(comp_keys)), key=lambda i: comp_keys[i])
+    ref_keys = [comp_keys[i] for i in order]
+    ref_vecs = [comp_vecs[i] for i in order]
+
+    index, snapshot, con = _make_memory_managed_index(entries)
+    try:
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+        cached_source = CombinedSimilaritySource(None, index, writer=writer)
+        streaming_source = CombinedSimilaritySource(None, index, writer=writer, cache_max_bytes=1)
+        all_allowed = set(ref_keys)
+        partial_allowed = {k for idx, k in enumerate(ref_keys) if k == ('1', 1) or idx % 5 != 0}
+        for allowed in (all_allowed, partial_allowed):
+            for candidates in (None, set(), {str(i) for i in range(2, 40, 2)}, {'2', '4', '8'}):
+                expected = dict(search_similar(ref_keys, ref_vecs, ('1', 1),
+                                               candidate_work_ids=candidates,
+                                               allowed_page_keys=allowed),
+                                kind=COMPOSITION)
+                cold = CombinedSimilaritySource(None, index, writer=writer).search(
+                    '1', candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+                warm1 = cached_source.search(
+                    '1', candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+                warm2 = cached_source.search(
+                    '1', candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+                streamed = streaming_source.search(
+                    '1', candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+                assert cold == expected
+                assert warm1 == expected
+                assert warm2 == expected
+                assert streamed == expected
+        assert streaming_source._cache is None
+        assert cached_source._cache is not None
+    finally:
+        con.close()
+
+
+def test_generation_cache_reuses_and_invalidates_on_generation_or_commit(monkeypatch):
+    import random
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, COMPOSITION, STYLE,
+    )
+    rng = random.Random(99)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    a_blob, _ = _unit_blob_1024(rng, base=q_vec, weight=0.9)
+    b_blob, _ = _unit_blob_1024(rng, base=q_vec, weight=0.8)
+    entries = [
+        ('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob),
+        ('2', 1, COMPOSITION, a_blob), ('2', 1, STYLE, a_blob),
+        ('3', 1, COMPOSITION, b_blob), ('3', 1, STYLE, b_blob),
+    ]
+    index, snapshot, con = _make_memory_managed_index(entries)
+    try:
+        state = {'snapshot': snapshot}
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: state['snapshot'])
+        source = CombinedSimilaritySource(None, index, writer=writer)
+        allowed = {('1', 1), ('2', 1), ('3', 1)}
+        scan_calls = []
+        original_iter = index.iter_validated_blocks
+        def counted_iter(*args, **kwargs):
+            scan_calls.append(1)
+            return original_iter(*args, **kwargs)
+        monkeypatch.setattr(index, 'iter_validated_blocks', counted_iter)
+
+        first = source.search('1', allowed_page_keys=allowed, verified_only=True)
+        second = source.search('1', allowed_page_keys=allowed, verified_only=True)
+        assert len(scan_calls) == 1
+        assert first == second
+        assert [k for k, _ in first['results']] == [('2', 1), ('3', 1)]
+
+        # Narrowing verified allowlist excludes ('2', 1) even on warm cache hit.
+        narrowed = source.search('1', allowed_page_keys={('1', 1), ('3', 1)}, verified_only=True)
+        assert [k for k, _ in narrowed['results']] == [('3', 1)]
+        assert narrowed['omitted_unverified'] == 1
+        assert len(scan_calls) == 1
+
+        # Generation change invalidates cache and triggers a fresh validated scan.
+        state['snapshot'] = SimpleNamespace(
+            receipts=tuple(r for r in snapshot.receipts if r[1]['work_id'] != '2'),
+            source_pages={k: v for k, v in snapshot.source_pages.items() if k != '2'},
+            revision='rev2',
+        )
+        after_rev = source.search('1', allowed_page_keys={('1', 1), ('3', 1)}, verified_only=True)
+        assert len(scan_calls) == 2
+        assert [k for k, _ in after_rev['results']] == [('3', 1)]
+        assert after_rev['omitted_unverified'] == 0
+
+        # Managed index mutation invalidates cache too.
+        index._mutation_version += 1
+        source.search('1', allowed_page_keys={('1', 1), ('3', 1)}, verified_only=True)
+        assert len(scan_calls) == 3
+    finally:
+        con.close()
+
+
+def test_cancellation_aborts_inflight_and_superseded_searches(monkeypatch):
+    import random
+    import threading
+    import pytest
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, COMPOSITION, STYLE,
+    )
+    from pixivvault_nicegui.similar_saved import SearchCancelled
+
+    rng = random.Random(101)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    entries = [('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob)]
+    for i in range(2, 20):
+        b, _ = _unit_blob_1024(rng, base=q_vec, weight=0.8)
+        entries.extend([(str(i), 1, COMPOSITION, b), (str(i), 1, STYLE, b)])
+    index, snapshot, con = _make_memory_managed_index(entries)
+    try:
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+        allowed = {(str(i), 1) for i in range(1, 20)}
+
+        # 1. Explicit cancellation callback aborts immediately.
+        source = CombinedSimilaritySource(None, index, writer=writer)
+        with pytest.raises(SearchCancelled):
+            source.search('1', allowed_page_keys=allowed, verified_only=True, cancelled=lambda: True)
+
+        # 2. A newer search supersedes an older in-flight search.
+        entered = threading.Event()
+        release = threading.Event()
+        original_iter = index.iter_validated_blocks
+
+        def paused_first_chunk(*args, **kwargs):
+            gen = original_iter(*args, **kwargs)
+            first_yield = True
+            for item in gen:
+                if first_yield and not entered.is_set():
+                    first_yield = False
+                    entered.set()
+                    release.wait(timeout=5.0)
+                yield item
+
+        monkeypatch.setattr(index, 'iter_validated_blocks', paused_first_chunk)
+        source2 = CombinedSimilaritySource(None, index, writer=writer, cache_max_bytes=1)
+        errors = []
+        def old_search():
+            try:
+                source2.search('1', allowed_page_keys=allowed, verified_only=True)
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=old_search)
+        thread.start()
+        assert entered.wait(timeout=5.0)
+        # Start newer search which increments _search_seq; release older thread.
+        new_result_holder = []
+        def new_search():
+            new_result_holder.append(source2.search('1', allowed_page_keys=allowed, verified_only=True))
+        t2 = threading.Thread(target=new_search)
+        t2.start()
+        # Wait until _search_seq advances, then release older thread.
+        deadline = 0
+        while source2._search_seq < 2 and deadline < 500:
+            threading.Event().wait(0.005)
+            deadline += 1
+        release.set()
+        thread.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert len(errors) == 1 and isinstance(errors[0], SearchCancelled)
+        assert len(new_result_holder) == 1 and new_result_holder[0]['status'] == 'ok'
+    finally:
+        con.close()
+
+
+def test_corrupt_managed_vector_still_rejected_in_chunked_scan():
+    import random
+    import struct
+    import pytest
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, ManagedSimilarityError, COMPOSITION, STYLE,
+    )
+    rng = random.Random(7)
+    q_blob, _ = _unit_blob_1024(rng)
+    for bad_blob in (
+        struct.pack('<1024f', *([2.0] + [0.0] * 1023)),       # norm = 4.0 (invalid)
+        struct.pack('<1024f', *([float('nan')] + [0.0] * 1023)),  # NaN
+        struct.pack('<1024f', *([float('inf')] + [0.0] * 1023)),  # Inf
+        b'\x00' * 16,                                             # wrong byte length
+    ):
+        entries = [
+            ('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob),
+            ('2', 1, COMPOSITION, bad_blob), ('2', 1, STYLE, q_blob),
+        ]
+        index, snapshot, con = _make_memory_managed_index(entries)
+        try:
+            writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+            source = CombinedSimilaritySource(None, index, writer=writer)
+            with pytest.raises(ManagedSimilarityError):
+                source.search('1', allowed_page_keys={('1', 1), ('2', 1)}, verified_only=True)
+        finally:
+            con.close()
+
+
+def test_combined_frozen_and_managed_streaming_matches_reference(tmp_path):
+    import random
+    import sqlite3
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, COMPOSITION, STYLE, MODEL,
+    )
+    rng = random.Random(314)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    m_blob, m_vec = _unit_blob_1024(rng, base=q_vec, weight=0.9)
+    old_only_blob, old_only_vec = _unit_blob_1024(rng, base=q_vec, weight=0.8)
+    replaced_blob, _ = _unit_blob_1024(rng, base=q_vec, weight=0.99)
+
+    frozen = tmp_path / 'frozen.sqlite'
+    fcon = sqlite3.connect(frozen)
+    fcon.execute('CREATE TABLE work_embeddings(work_id TEXT,kind TEXT,model TEXT,page INTEGER,dim INTEGER,vec BLOB)')
+    fcon.executemany('INSERT INTO work_embeddings VALUES(?,?,?,?,?,?)', [
+        ('2', COMPOSITION, MODEL, 1, 1024, replaced_blob),  # replaced by managed work '2'
+        ('2', STYLE, MODEL, 1, 1024, replaced_blob),
+        ('3', COMPOSITION, MODEL, 1, 1024, old_only_blob),  # kept from frozen DB
+        ('3', STYLE, MODEL, 1, 1024, old_only_blob),
+    ])
+    fcon.commit()
+    fcon.close()
+
+    index, snapshot, con = _make_memory_managed_index([
+        ('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob),
+        ('2', 1, COMPOSITION, m_blob), ('2', 1, STYLE, m_blob),
+    ])
+    try:
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+        allowed = {('1', 1), ('2', 1), ('3', 1)}
+        expected = dict(search_similar(
+            [('1', 1), ('2', 1), ('3', 1)], [q_vec, m_vec, old_only_vec],
+            ('1', 1), allowed_page_keys=allowed), kind=COMPOSITION)
+        source = CombinedSimilaritySource(frozen, index, writer=writer)
+        try:
+            cold = source.search('1', allowed_page_keys=allowed, verified_only=True)
+            warm = source.search('1', allowed_page_keys=allowed, verified_only=True)
+            assert cold == expected
+            assert warm == expected
+        finally:
+            source.close()
+        stream = CombinedSimilaritySource(frozen, index, writer=writer, cache_max_bytes=1)
+        try:
+            assert stream.search('1', allowed_page_keys=allowed, verified_only=True) == expected
+            assert stream._cache is None
+        finally:
+            stream.close()
+    finally:
+        con.close()
+
+
+def test_author_search_and_style_fallback_equivalence():
+    import random
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import (
+        CombinedSimilaritySource, COMPOSITION, STYLE,
+    )
+    rng = random.Random(2026)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    a_blob, a_vec = _unit_blob_1024(rng, base=q_vec, weight=0.9)
+    b_blob, b_vec = _unit_blob_1024(rng, base=q_vec, weight=0.7)
+    # Work '1' only has STYLE embedding; '2' and '3' have both.
+    entries = [
+        ('1', 1, STYLE, q_blob),
+        ('2', 1, COMPOSITION, a_blob), ('2', 1, STYLE, a_blob),
+        ('3', 1, COMPOSITION, b_blob), ('3', 1, STYLE, b_blob),
+    ]
+    index, snapshot, con = _make_memory_managed_index(entries)
+    try:
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+        allowed = {('1', 1), ('2', 1), ('3', 1)}
+        expected_style = dict(search_similar(
+            [('1', 1), ('2', 1), ('3', 1)], [q_vec, a_vec, b_vec],
+            ('1', 1), allowed_page_keys=allowed), kind=STYLE)
+        source = CombinedSimilaritySource(None, index, writer=writer)
+        cold = source.search('1', allowed_page_keys=allowed, verified_only=True)
+        warm = source.search('1', allowed_page_keys=allowed, verified_only=True)
+        assert cold == expected_style
+        assert warm == expected_style
+
+        # Author search: representative '999' has no embedding, falls back to '1' (STYLE).
+        chosen, res = source.search_author(('999', '1', '2'), '999',
+                                           allowed_page_keys=allowed, verified_only=True)
+        assert chosen == '1'
+        assert res == expected_style
+    finally:
+        con.close()
+
+
+def test_saved_similarity_source_cache_streaming_and_cancellation(tmp_path):
+    import random
+    import sqlite3
+    import pytest
+    from pixivvault_nicegui.similar_saved import SavedSimilaritySource, SearchCancelled, MODEL
+
+    rng = random.Random(555)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    a_blob, a_vec = _unit_blob_1024(rng, base=q_vec, weight=0.9)
+    b_blob, b_vec = _unit_blob_1024(rng, base=q_vec, weight=0.75)
+
+    db_path = tmp_path / 'saved.sqlite'
+    con = sqlite3.connect(db_path)
+    con.execute('CREATE TABLE work_embeddings(work_id TEXT,kind TEXT,model TEXT,page INTEGER,dim INTEGER,vec BLOB)')
+    con.executemany('INSERT INTO work_embeddings VALUES(?,?,?,?,?,?)', [
+        ('1', 'composition', MODEL, 1, 1024, q_blob),
+        ('2', 'composition', MODEL, 1, 1024, a_blob),
+        ('3', 'composition', MODEL, 1, 1024, b_blob),
+    ])
+    con.commit()
+    con.close()
+
+    allowed = {('1', 1), ('2', 1), ('3', 1)}
+    expected = dict(search_similar(
+        [('1', 1), ('2', 1), ('3', 1)], [q_vec, a_vec, b_vec],
+        ('1', 1), allowed_page_keys=allowed), kind='composition')
+
+    src = SavedSimilaritySource(db_path)
+    try:
+        assert src.search('1', allowed_page_keys=allowed, verified_only=True) == expected
+        assert src._cache is not None
+        assert src.search('1', allowed_page_keys=allowed, verified_only=True) == expected
+        with pytest.raises(SearchCancelled):
+            src.search('1', allowed_page_keys=allowed, verified_only=True, cancelled=lambda: True)
+        src._cache = None
+        src._cache_max_bytes = 1
+        assert src.search('1', allowed_page_keys=allowed, verified_only=True) == expected
+        assert src._cache is None
+    finally:
+        src.close()
+        assert src._cache is None
+
+
+def test_verified_similarity_search_early_tag_unread_filter_and_cancel(monkeypatch):
+    import random
+    import pytest
+    from types import SimpleNamespace
+    from pixivvault_nicegui import similar_saved
+    from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, COMPOSITION, STYLE
+    from pixivvault_nicegui.models import Artwork
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+
+    rng = random.Random(888)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    entries = [('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob)]
+    artworks = [Artwork('1', '', '', tags=('blue',), viewed=False)]
+    for i in range(2, 50):
+        b, _ = _unit_blob_1024(rng, base=q_vec, weight=0.85)
+        entries.extend([(str(i), 1, COMPOSITION, b), (str(i), 1, STYLE, b)])
+        tags = ('blue',) if i in (2, 3) else ('red',)
+        viewed = (i == 3)  # '3' is viewed, so only '2' survives tag='blue' + unread_only=True.
+        artworks.append(Artwork(str(i), '', '', tags=tags, viewed=viewed))
+
+    index, snapshot, con = _make_memory_managed_index(entries)
+    try:
+        state = MediaVerificationState()
+        for relative, receipt, digest in snapshot.receipts:
+            state.mark('image', receipt['work_id'], VERIFIED, generation=(relative, digest))
+        library = SimpleNamespace(works=tuple(SimpleNamespace(artwork=art) for art in artworks))
+        writer = SimpleNamespace(_media_verification=state,
+                                 catalog_snapshot_tolerant=lambda **_: snapshot)
+        source = CombinedSimilaritySource(None, index, writer=writer)
+        service = VerifiedSimilaritySearch(source, writer, lambda: library)
+        # Warm cache once so we can verify early candidate scoring count on warm search.
+        unfiltered = service.search('1', 1, LibraryFilters())
+        assert unfiltered['status'] == 'ok' and len(unfiltered['results']) == 30
+
+        scored = []
+        orig_score = similar_saved._score_block
+        def count_score(block_vecs, query_vec, dim, *, indices=None, np_mod=None):
+            scored.append(len(indices) if indices is not None else len(block_vecs) // dim)
+            return orig_score(block_vecs, query_vec, dim, indices=indices, np_mod=np_mod)
+        monkeypatch.setattr(similar_saved, '_score_block', count_score)
+
+        filters = LibraryFilters(include=frozenset({'blue'}), unread_only=True)
+        filtered = service.search('1', 1, filters)
+        assert [k for k, _ in filtered['results']] == [('2', 1)]
+        assert sum(scored) == 1
+
+        with pytest.raises(similar_saved.SearchCancelled):
+            service.search('1', 1, filters, cancelled=lambda: True)
+    finally:
+        con.close()

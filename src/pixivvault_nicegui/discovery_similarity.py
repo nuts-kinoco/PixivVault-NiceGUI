@@ -2,7 +2,7 @@
 
 from .library_filters import normalize_tag
 from .saved_media_guard import verification_state
-from .similar_saved import SimilaritySourceError
+from .similar_saved import SimilaritySourceError, SearchCancelled
 def verified_pages(snapshot, verification):
     """Select only pages whose current receipt has a shared verification proof."""
     if verification is None:
@@ -115,9 +115,11 @@ class VerifiedSimilaritySearch:
         return (verification_state(self.writer) is state
                 and (work_id, page) in verified_pages(snapshot, state))
 
-    def search(self, work_id, page, filters, *, author_ids=None, include_ai=False):
+    def search(self, work_id, page, filters, *, author_ids=None, include_ai=False, cancelled=None):
         if self.writer is None:
             raise SimilaritySourceError()
+        if cancelled is not None and cancelled():
+            raise SearchCancelled()
         state = verification_state(self.writer)
         if state is None:
             raise SimilaritySourceError()
@@ -139,11 +141,17 @@ class VerifiedSimilaritySearch:
             else:
                 index = cached[3]
             candidates = index.candidates(filters)
+        if cancelled is not None and cancelled():
+            raise SearchCancelled()
         options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+        if cancelled is not None:
+            options['cancelled'] = cancelled
         if author_ids is None:
             result = self.source.search(work_id, page, **options)
         else:
             result = self.source.search_author(author_ids, work_id, **options)
+        if cancelled is not None and cancelled():
+            raise SearchCancelled()
         if (self.library_snapshot() is not library or verification_state(self.writer) is not state
                 or self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state) != proof):
             raise SimilaritySourceError()

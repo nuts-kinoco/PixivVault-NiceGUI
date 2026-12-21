@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import secrets
+from threading import Event
 from nicegui import Client, ui
 
 from .view_lifetime import register_view_cleanup
@@ -10,7 +11,7 @@ from .management_dialog import managed_dialog
 from .action_controls import retry_button, secondary_button
 from .card_grid import CardGrid
 from ..library_filters import LibraryFilters
-from ..similar_saved import SimilaritySourceError
+from ..similar_saved import SimilaritySourceError, SearchCancelled
 
 class SimilarView:
     PHASE_LABELS = {'idle':'待機中', 'running':'実行中', 'paused':'一時停止中',
@@ -51,6 +52,7 @@ class SimilarView:
                                  'rescan':rescan_analysis}
         self.active=True;self.closed=False;self.generation=0;self.origin=None
         self._query_candidates=();self._is_current=None
+        self._search_cancel=None
         self._analysis_token=None;self._analysis_busy=False;self._analysis_run=None
         self._analysis_available=False
         self._control_tokens={};self._control_busy=False
@@ -119,8 +121,13 @@ class SimilarView:
             if not timer.is_deleted and slot is not None and timer in slot.children:
                 timer.delete()
             self._status_timer=None
+    def _cancel_inflight_search(self):
+        if self._search_cancel is not None:
+            self._search_cancel.set()
+            self._search_cancel=None
     def _revoke(self):
         self.generation+=1
+        self._cancel_inflight_search()
         self._analysis_token=None
         self._control_tokens.clear()
         self._analysis_available=False
@@ -326,6 +333,8 @@ class SimilarView:
         self._control_tokens.clear()
         fresh=self.origin!=(work_id,title,page) or not self.dialog.value
         self.origin=(work_id,title,page);self._query_candidates=candidates;self._is_current=is_current
+        self._cancel_inflight_search()
+        cancel_event=Event();self._search_cancel=cancel_event
         self.generation+=1;generation=self.generation
         self.title.set_text(f'「{title or work_id}」に似た絵')
         self._result_pages={};self.results.publish([]);self.clear_filters.set_visibility(False)
@@ -334,15 +343,26 @@ class SimilarView:
         self.dialog.open()
         await self.refresh_analysis_status()
         if self._valid(generation):self._ensure_status_timer()
+        def _accepts_cancelled(fn):
+            try:
+                params=inspect.signature(fn).parameters
+            except (TypeError,ValueError):
+                return False
+            return 'cancelled' in params or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in params.values())
         def search(filters,include_ai):
             if self.verified_search is not None:
+                kw={'include_ai':include_ai}
+                if _accepts_cancelled(self.verified_search.search):
+                    kw['cancelled']=cancel_event.is_set
                 if candidates:
                     return self.verified_search.search(work_id,page,filters,
-                        author_ids=tuple(wid for wid,_ in candidates),include_ai=include_ai)
-                return work_id,self.verified_search.search(work_id,page,filters,include_ai=include_ai)
+                        author_ids=tuple(wid for wid,_ in candidates),**kw)
+                return work_id,self.verified_search.search(work_id,page,filters,**kw)
             if candidates:
-                return self.source.search_author(tuple(wid for wid,_ in candidates),work_id)
-            return work_id,self.source.search(work_id,page)
+                kw={'cancelled':cancel_event.is_set} if _accepts_cancelled(self.source.search_author) else {}
+                return self.source.search_author(tuple(wid for wid,_ in candidates),work_id,**kw)
+            kw={'cancelled':cancel_event.is_set} if _accepts_cancelled(self.source.search) else {}
+            return work_id,self.source.search(work_id,page,**kw)
         try:
             ai_mode=False if fresh else bool(self.filter_ai.value)
             if self.verified_search is not None and (fresh or ai_mode != self._tag_ai_mode):
@@ -388,6 +408,8 @@ class SimilarView:
                                   open_without_image=self.image_url is None,info=f'p.{pageno}・類似度 {score:.2f}',
                                   downloaded=True,count=None,external=False,similar=False,menu=[]))
             self.results.publish(cards,action_fields=('src','disabled'))
+        except SearchCancelled:
+            return
         except Exception as exc:
             if self._valid(generation):
                 if isinstance(exc, SimilaritySourceError):

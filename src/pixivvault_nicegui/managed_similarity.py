@@ -7,6 +7,7 @@ with the original 1-based page identity, not the GUI's zero-based index.
 """
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from hashlib import sha256
 import math
@@ -21,9 +22,13 @@ from typing import NamedTuple
 from .egara_inference import EGARA_BB_SHA256, MODEL, STYLE, COMPOSITION
 from .fs_paths import native_io_path, sqlite_readonly_uri
 from .managed_downloads import _safe_path, _write, _read_bounded
-from .similar_saved import (SavedSimilaritySource, SimilaritySourceError,
+from .similar_saved import (SavedSimilaritySource, SimilaritySourceError, SearchCancelled,
                             decode_embeddings_pages, search_similar, search_similar_encoded, encoded_page_keys,
-                            STATUS_NO_QUERY_EMBEDDING, normalize_key)
+                            STATUS_NO_QUERY_EMBEDDING, STATUS_EMPTY_POOL, STATUS_OK,
+                            TOP_K, MIN_SIMILARITY, DEFAULT_CHUNK_ROWS, DEFAULT_CACHE_MAX_BYTES,
+                            normalize_key, _normalize_allowed, _numpy, _float32_array,
+                            decode_vector_block, _prepare_query_vector, _score_block,
+                            _TopKRanker, _CachedKindIndex)
 
 MARKER = '.pixivvault-egara-index-v1'
 IDENTITY = b'PixivVault NiceGUI EgaraNet managed embeddings v1\n'
@@ -59,12 +64,25 @@ class LegacyCpuPreparation(NamedTuple):
 def _validate_embedding(data):
     if type(data) is not bytes or len(data) != 4096:
         raise ManagedSimilarityError('解析結果の次元が不正です。')
-    vec = struct.unpack('<1024f', data)
-    if not all(math.isfinite(v) for v in vec):
+    arr = _float32_array(data)
+    norm = math.sumprod(arr, arr)
+    if not math.isfinite(norm):
         raise ManagedSimilarityError('解析結果が不正です。')
-    norm = math.fsum(v * v for v in vec)
     if not 0.99 <= norm <= 1.01:
         raise ManagedSimilarityError('解析結果の正規化が不正です。')
+
+
+def _validate_managed_chunk(blobs, *, np_mod=None):
+    try:
+        return decode_vector_block(blobs, 1024, check_unit_norm=True,
+                                   skip_invalid=False, np_mod=np_mod)
+    except ValueError as error:
+        reason = str(error)
+        if reason == 'dim':
+            raise ManagedSimilarityError('解析結果の次元が不正です。') from None
+        if reason == 'non-finite':
+            raise ManagedSimilarityError('解析結果が不正です。') from None
+        raise ManagedSimilarityError('解析結果の正規化が不正です。') from None
 
 
 class ManagedSimilarityIndex:
@@ -77,6 +95,7 @@ class ManagedSimilarityIndex:
         self.root = native_io_path(self.root)
         self._lock = RLock()
         self._closed = False
+        self._mutation_version = 0
         _safe_path(self.root)
         marker = self.root / MARKER
         if self.root.exists():
@@ -232,6 +251,7 @@ class ManagedSimilarityIndex:
                 self._conn.execute('DELETE FROM legacy_cpu_adoption WHERE work_id=? AND page=? AND model=?',
                                    (work_id,page,MODEL))
                 self._conn.execute('COMMIT')
+                self._mutation_version = getattr(self, '_mutation_version', 0) + 1
             except BaseException:
                 self._conn.execute('ROLLBACK')
                 raise
@@ -430,10 +450,25 @@ class ManagedSimilarityIndex:
         return LegacyCpuPreparation(frozenset(item[:2] for item in prepared),
                                     frozenset(ineligible), frozenset(retry))
 
+    @staticmethod
+    def _live_map(current):
+        if current is None:
+            return None
+        live = {}
+        for _, receipt, checksum in current.receipts:
+            wid = receipt['work_id']
+            files = receipt['files']
+            for page in current.source_pages[wid]:
+                live[(wid, page + 1)] = (files[page]['sha256'], checksum)
+        return live
+
     def accepted_legacy_keys(self, legacy, rows, *, tokens=None):
         """Use a single ledger snapshot to decide which frozen CPU rows survive."""
         accepted = {(str(wid), int(page)) for kind in (STYLE, COMPOSITION)
                     for wid, page, _, _ in rows[kind]}
+        return self._suppressed_legacy_keys(legacy, accepted, tokens=tokens)
+
+    def _suppressed_legacy_keys(self, legacy, accepted, *, tokens=None):
         db_sha = legacy.source._signature[-1].hex()
         with self._lock:
             self._check()
@@ -452,38 +487,92 @@ class ManagedSimilarityIndex:
                 if (str(wid), page) not in accepted and
                 not (source_sha == db_sha and tokens.matches(str(wid), page, token))}
 
-    def snapshot_rows(self, current=None, legacy=None, *, tokens=None):
-        live = None
-        if current is not None:
-            live = {}
-            for _, receipt, checksum in current.receipts:
-                wid = receipt['work_id']
-                for page in current.source_pages[wid]:
-                    live[(wid, page + 1)] = (receipt['files'][page]['sha256'], checksum)
-        # Both kinds come from one read transaction; file/ZIP identity is
-        # checked after the SQL lock is released.
+    def accepted_live_keys(self, current=None, legacy=None, *, live=None, tokens=None, cancelled=None):
+        """Return accepted (work_id, page) identities across both kinds without loading BLOBs."""
+        if live is None and current is not None:
+            live = self._live_map(current)
         with self._lock:
             self._check()
-            self._conn.execute('BEGIN')
-            try:
-                found = {kind: self._conn.execute(
-                    'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 FROM work_embeddings e JOIN pages p '
-                    'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
-                    'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
-                    'ORDER BY e.work_id,e.page', (MODEL, kind, EGARA_BB_SHA256)).fetchall()
-                    for kind in (STYLE, COMPOSITION)}
-            finally:
-                self._conn.execute('ROLLBACK')
-        # Each complete page has two kinds. Its original ZIP/file identity is
-        # opened once per (work_id,page) for the search, not once per kind.
+            rows = self._conn.execute(
+                'SELECT DISTINCT e.work_id,e.page,p.source_sha256,p.receipt_sha256 '
+                'FROM work_embeddings e JOIN pages p '
+                'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                'WHERE e.model=? AND e.kind IN (?,?) AND p.model_sha256=?',
+                (MODEL, STYLE, COMPOSITION, EGARA_BB_SHA256)).fetchall()
         if legacy is not None and tokens is None:
-            tokens = legacy.search_tokens()
-        rows = {}
-        for kind in (STYLE, COMPOSITION):
-            accepted = []
-            for wid, page, dim, data, image_sha, receipt_sha in found[kind]:
+            tokens = legacy.search_tokens(cancelled=cancelled)
+        accepted = set()
+        for wid, page, image_sha, receipt_sha in rows:
+            if cancelled is not None and cancelled():
+                raise SearchCancelled()
+            if live is not None or legacy is not None:
+                managed_current = live is not None and live.get((wid, page)) == (image_sha, receipt_sha)
+                managed_work = current is not None and wid in current.source_pages
+                legacy_current = (not managed_work and legacy is not None
+                                  and tokens.matches(wid, page, receipt_sha))
+                if not managed_current and not legacy_current:
+                    continue
+            accepted.add((str(wid), int(page)))
+        return accepted
+
+    def count_kind_rows(self, kind):
+        with self._lock:
+            self._check()
+            return int(self._conn.execute(
+                'SELECT COUNT(*) FROM work_embeddings e JOIN pages p '
+                'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                'WHERE e.model=? AND e.kind=? AND p.model_sha256=?',
+                (MODEL, kind, EGARA_BB_SHA256)).fetchone()[0])
+
+    def point_lookup(self, kind, work_id, page, current=None, legacy=None, *, live=None, tokens=None):
+        """O(1) verified lookup for a single query page embedding."""
+        if live is None and current is not None:
+            live = self._live_map(current)
+        with self._lock:
+            self._check()
+            row = self._conn.execute(
+                'SELECT e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                'FROM work_embeddings e JOIN pages p '
+                'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                'WHERE e.work_id=? AND e.page=? AND e.model=? AND e.kind=? AND p.model_sha256=?',
+                (str(work_id), int(page), MODEL, kind, EGARA_BB_SHA256)).fetchone()
+        if row is None:
+            return None
+        dim, data, image_sha, receipt_sha = row
+        wid = str(work_id)
+        pg = int(page)
+        if live is not None or legacy is not None:
+            managed_current = live is not None and live.get((wid, pg)) == (image_sha, receipt_sha)
+            managed_work = current is not None and wid in current.source_pages
+            legacy_current = (not managed_work and legacy is not None
+                              and (tokens or legacy.search_tokens()).matches(wid, pg, receipt_sha))
+            if not managed_current and not legacy_current:
+                return None
+        if dim != 1024:
+            raise ManagedSimilarityError('解析台帳の次元が不正です。')
+        _validate_embedding(data)
+        return data
+
+    def iter_validated_blocks(self, kind, current=None, legacy=None, *,
+                              live=None, tokens=None, chunk_size=DEFAULT_CHUNK_ROWS,
+                              cancelled=None, np_mod=None):
+        """Stream validated float32 vector blocks in fixed-size chunks.
+
+        Preserves exact generation/receipt verification and unit-norm checks
+        without materializing full row lists or both kinds simultaneously.
+        """
+        if live is None and current is not None:
+            live = self._live_map(current)
+        if np_mod is None:
+            np_mod = _numpy()
+        start_version = getattr(self, '_mutation_version', 0)
+
+        def _filter_and_validate(batch):
+            keys = []
+            blobs = []
+            for wid, page, dim, data, image_sha, receipt_sha in batch:
                 if live is not None or legacy is not None:
-                    managed_current = live is not None and live.get((wid,page)) == (image_sha,receipt_sha)
+                    managed_current = live is not None and live.get((wid, page)) == (image_sha, receipt_sha)
                     managed_work = current is not None and wid in current.source_pages
                     legacy_current = (not managed_work and legacy is not None
                                       and tokens.matches(wid, page, receipt_sha))
@@ -491,9 +580,144 @@ class ManagedSimilarityIndex:
                         continue
                 if dim != 1024:
                     raise ManagedSimilarityError('解析台帳の次元が不正です。')
-                _validate_embedding(data)
-                accepted.append((wid, page, dim, data))
-            rows[kind] = tuple(accepted)
+                keys.append((str(wid), int(page)))
+                blobs.append(data)
+            if not blobs:
+                return None
+            vec_block = _validate_managed_chunk(blobs, np_mod=np_mod)
+            return tuple(keys), vec_block
+
+        if legacy is None:
+            # No external file/ZIP I/O per row: stream in one read transaction.
+            with self._lock:
+                self._check()
+                self._conn.execute('BEGIN')
+                try:
+                    cursor = self._conn.execute(
+                        'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                        'FROM work_embeddings e JOIN pages p '
+                        'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                        'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
+                        'ORDER BY e.work_id,e.page', (MODEL, kind, EGARA_BB_SHA256))
+                    while True:
+                        if cancelled is not None and cancelled():
+                            raise SearchCancelled()
+                        batch = cursor.fetchmany(chunk_size)
+                        if not batch:
+                            break
+                        result = _filter_and_validate(batch)
+                        if result is not None:
+                            yield result
+                finally:
+                    self._conn.execute('ROLLBACK')
+            return
+
+        # Legacy file/ZIP identity I/O runs outside self._lock via keyset chunks.
+        if tokens is None:
+            tokens = legacy.search_tokens(cancelled=cancelled)
+        last_key = None
+        while True:
+            if cancelled is not None and cancelled():
+                raise SearchCancelled()
+            with self._lock:
+                self._check()
+                if getattr(self, '_mutation_version', 0) != start_version:
+                    raise SimilaritySourceError()
+                if last_key is None:
+                    batch = self._conn.execute(
+                        'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                        'FROM work_embeddings e JOIN pages p '
+                        'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                        'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
+                        'ORDER BY e.work_id,e.page LIMIT ?',
+                        (MODEL, kind, EGARA_BB_SHA256, chunk_size)).fetchall()
+                else:
+                    batch = self._conn.execute(
+                        'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                        'FROM work_embeddings e JOIN pages p '
+                        'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                        'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
+                        'AND (e.work_id>? OR (e.work_id=? AND e.page>?)) '
+                        'ORDER BY e.work_id,e.page LIMIT ?',
+                        (MODEL, kind, EGARA_BB_SHA256, last_key[0], last_key[0], last_key[1], chunk_size)).fetchall()
+            if not batch:
+                break
+            last_key = (batch[-1][0], batch[-1][1])
+            result = _filter_and_validate(batch)
+            if result is not None:
+                yield result
+
+    def snapshot_rows(self, current=None, legacy=None, *, tokens=None):
+        live = self._live_map(current)
+        if legacy is not None and tokens is None:
+            tokens = legacy.search_tokens()
+        np_mod = _numpy()
+        rows = {}
+        # Validate in fixed-size chunks instead of per-row struct.unpack loops.
+        with self._lock:
+            self._check()
+            self._conn.execute('BEGIN')
+            try:
+                raw_found = {}
+                for kind in (STYLE, COMPOSITION):
+                    if legacy is None:
+                        accepted = []
+                        cursor = self._conn.execute(
+                            'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                            'FROM work_embeddings e JOIN pages p '
+                            'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                            'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
+                            'ORDER BY e.work_id,e.page', (MODEL, kind, EGARA_BB_SHA256))
+                        while True:
+                            batch = cursor.fetchmany(DEFAULT_CHUNK_ROWS)
+                            if not batch:
+                                break
+                            chunk_rows = []
+                            chunk_blobs = []
+                            for wid, page, dim, data, image_sha, receipt_sha in batch:
+                                if live is not None and live.get((wid, page)) != (image_sha, receipt_sha):
+                                    continue
+                                if dim != 1024:
+                                    raise ManagedSimilarityError('解析台帳の次元が不正です。')
+                                chunk_rows.append((wid, page, dim, data))
+                                chunk_blobs.append(data)
+                            if chunk_blobs:
+                                _validate_managed_chunk(chunk_blobs, np_mod=np_mod)
+                                accepted.extend(chunk_rows)
+                        rows[kind] = tuple(accepted)
+                    else:
+                        raw_found[kind] = self._conn.execute(
+                            'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
+                            'FROM work_embeddings e JOIN pages p '
+                            'ON p.work_id=e.work_id AND p.page=e.page AND p.model=e.model '
+                            'WHERE e.model=? AND e.kind=? AND p.model_sha256=? '
+                            'ORDER BY e.work_id,e.page', (MODEL, kind, EGARA_BB_SHA256)).fetchall()
+            finally:
+                self._conn.execute('ROLLBACK')
+        if legacy is not None:
+            for kind in (STYLE, COMPOSITION):
+                accepted = []
+                chunk_rows = []
+                chunk_blobs = []
+                for wid, page, dim, data, image_sha, receipt_sha in raw_found[kind]:
+                    managed_current = live is not None and live.get((wid, page)) == (image_sha, receipt_sha)
+                    managed_work = current is not None and wid in current.source_pages
+                    legacy_current = (not managed_work and tokens.matches(wid, page, receipt_sha))
+                    if not managed_current and not legacy_current:
+                        continue
+                    if dim != 1024:
+                        raise ManagedSimilarityError('解析台帳の次元が不正です。')
+                    chunk_rows.append((wid, page, dim, data))
+                    chunk_blobs.append(data)
+                    if len(chunk_blobs) >= DEFAULT_CHUNK_ROWS:
+                        _validate_managed_chunk(chunk_blobs, np_mod=np_mod)
+                        accepted.extend(chunk_rows)
+                        chunk_rows.clear()
+                        chunk_blobs.clear()
+                if chunk_blobs:
+                    _validate_managed_chunk(chunk_blobs, np_mod=np_mod)
+                    accepted.extend(chunk_rows)
+                rows[kind] = tuple(accepted)
         return rows
 
     def analyze_saved_page(self, writer, inference, work_id, zero_page, *, is_current=None):
@@ -545,7 +769,8 @@ class ManagedSimilarityIndex:
 
 class CombinedSimilaritySource:
     """Read immutable legacy vectors and owned newly generated vectors together."""
-    def __init__(self, frozen_db, managed_index, *, writer=None, legacy=None):
+    def __init__(self, frozen_db, managed_index, *, writer=None, legacy=None,
+                 cache_max_bytes=DEFAULT_CACHE_MAX_BYTES):
         self.old = (frozen_db if isinstance(frozen_db, SavedSimilaritySource)
                     else SavedSimilaritySource(frozen_db) if frozen_db is not None else None)
         self.new = managed_index
@@ -556,6 +781,10 @@ class CombinedSimilaritySource:
         self._condition = Condition(self._lock)
         self._closing = Event()
         self._active = 0
+        self._search_seq = 0
+        self._cache_lock = Lock()
+        self._cache = None
+        self._cache_max_bytes = cache_max_bytes
         self._prepare_lock = Lock()
         self._legacy_cpu_prepared = False
         self._legacy_cpu_ineligible = frozenset()
@@ -622,28 +851,494 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
-    def search(self, work_id, page=1, *, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
+    def search(self, work_id, page=1, *, candidate_work_ids=None,
+               allowed_page_keys=None, verified_only=False, cancelled=None):
         return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
-                            allowed_page_keys=allowed_page_keys, verified_only=verified_only)
+                            allowed_page_keys=allowed_page_keys, verified_only=verified_only,
+                            cancelled=cancelled)
 
-    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
+    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
+                      allowed_page_keys=None, verified_only=False, cancelled=None):
         work_ids = tuple(str(value) for value in work_ids)
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
         return self._search((representative_id, 1), candidates=work_ids,
                             candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                            verified_only=verified_only)
+                            verified_only=verified_only, cancelled=cancelled)
 
-    def _search(self, origin, *, candidates=None, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
+    @staticmethod
+    def _snapshot_signature(current):
+        if current is None:
+            return None
+        digest = sha256()
+        digest.update(str(current.revision).encode('utf-8'))
+        for _, receipt, checksum in current.receipts:
+            wid = receipt['work_id']
+            pages = current.source_pages[wid]
+            digest.update(b'\0')
+            digest.update(str(wid).encode('utf-8'))
+            digest.update(b':')
+            digest.update(str(checksum).encode('utf-8'))
+            digest.update(b':')
+            digest.update(','.join(str(p) for p in pages).encode('ascii'))
+        return current.revision, len(current.receipts), digest.digest()
+
+    def _get_cached_kind(self, kind, base_key, current):
+        with self._cache_lock:
+            entry = self._cache
+            if entry is None:
+                return None, None
+            cached_kind, cached_base, cached_obj, cached_sig, cached_index = entry
+            if cached_kind != kind or cached_base != base_key:
+                return None, None
+            if current is cached_obj:
+                if (current is None or (current.revision == cached_sig[0]
+                                        and len(current.receipts) == cached_sig[1])):
+                    return cached_index, cached_sig
+            sig = self._snapshot_signature(current)
+            if sig == cached_sig:
+                return cached_index, sig
+            return None, sig
+
+    def _set_cached_kind(self, kind, base_key, current, current_sig, cached_index):
+        with self._cache_lock:
+            if not self._closed and not self._closing.is_set():
+                self._cache = (kind, base_key, current, current_sig, cached_index)
+
+    def _clear_cache(self):
+        with self._cache_lock:
+            self._cache = None
+
+    def _search_managed_kind(self, kind, origin, *, current, live, tokens,
+                             candidate_work_ids, allowed_page_keys, verified_only,
+                             base_key, is_cancelled):
+        """Verified-generation-pinned chunked scan and cache for pure managed index."""
+        np_mod = _numpy()
+        can_cache = self.legacy is None
+        current_sig = None
+        if can_cache:
+            cached_index, current_sig = self._get_cached_kind(kind, base_key, current)
+            if cached_index is not None:
+                self.new._check()
+                return cached_index.search(
+                    origin, candidate_work_ids=candidate_work_ids,
+                    allowed_page_keys=allowed_page_keys, cancelled=is_cancelled)
+
+        if is_cancelled():
+            raise SearchCancelled()
+
+        # O(1) origin lookup before streaming so scoring happens in one pass.
+        origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
+                                            self.legacy, live=live, tokens=tokens)
+        origin_allowed = (origin_blob is not None
+                          and (allowed_page_keys is None or origin in allowed_page_keys))
+        origin_vec = (_prepare_query_vector(origin_blob, 1024, np_mod=np_mod)
+                      if origin_allowed else None)
+
+        max_bytes = self._cache_max_bytes
+        if can_cache:
+            est_rows = self.new.count_kind_rows(kind)
+            if est_rows * 1024 * 4 > max_bytes:
+                can_cache = False
+            else:
+                # Evict previous kind/generation BEFORE allocating new blocks.
+                self._clear_cache()
+
+        ranker = _TopKRanker(origin, TOP_K, MIN_SIMILARITY, candidate_work_ids)
+        pool = omitted = 0
+        seen = set()
+        cache_blocks = [] if can_cache else None
+        cached_bytes = 0
+        base_index = 0
+
+        for chunk_keys, vec_block in self.new.iter_validated_blocks(
+                kind, current, self.legacy, live=live, tokens=tokens,
+                cancelled=is_cancelled, np_mod=np_mod):
+            if is_cancelled():
+                raise SearchCancelled()
+            n_chunk = len(chunk_keys)
+            if cache_blocks is not None:
+                cached_bytes += n_chunk * 1024 * 4
+                if cached_bytes <= max_bytes:
+                    cache_blocks.append((chunk_keys, vec_block, base_index))
+                else:
+                    cache_blocks.clear()
+                    cache_blocks = None
+                    can_cache = False
+
+            all_chunk_allowed = (allowed_page_keys is None)
+            if not all_chunk_allowed:
+                # Fast check for common case where all chunk keys are allowed.
+                allowed_flags = [k in allowed_page_keys for k in chunk_keys]
+                all_chunk_allowed = all(allowed_flags)
+            else:
+                allowed_flags = None
+
+            score_local = []
+            score_keys = []
+            score_gidx = []
+            for l_idx, key in enumerate(chunk_keys):
+                if key in seen:
+                    raise ValueError('duplicate embedding identity')
+                seen.add(key)
+                if not all_chunk_allowed and not allowed_flags[l_idx]:
+                    omitted += 1
+                    continue
+                pool += 1
+                if origin_vec is None or key == origin:
+                    continue
+                same_origin_work = key[0] == origin[0]
+                if candidate_work_ids is not None and not same_origin_work and key[0] not in candidate_work_ids:
+                    continue
+                score_local.append(l_idx)
+                score_keys.append(key)
+                score_gidx.append(base_index + l_idx)
+
+            if score_local:
+                indices_arg = None if len(score_local) == n_chunk else score_local
+                scores = _score_block(vec_block, origin_vec, 1024, indices=indices_arg, np_mod=np_mod)
+                ranker.add_scored_block(score_keys, score_gidx, scores, np_mod=np_mod)
+            base_index += n_chunk
+
+        if origin_vec is not None and ranker.needs_below_revisit():
+            if cache_blocks is not None:
+                for chunk_keys, vec_block, b_idx in cache_blocks:
+                    if is_cancelled():
+                        raise SearchCancelled()
+                    sel_idx = []
+                    sel_gidx = []
+                    for l_idx, key in enumerate(chunk_keys):
+                        if ((allowed_page_keys is not None and key not in allowed_page_keys)
+                                or key[0] == origin[0] or key[0] in candidate_work_ids):
+                            continue
+                        sel_idx.append(l_idx)
+                        sel_gidx.append(b_idx + l_idx)
+                    if not sel_idx:
+                        continue
+                    scores = _score_block(vec_block, origin_vec, 1024, indices=sel_idx, np_mod=np_mod)
+                    if np_mod is not None and hasattr(scores, 'dtype'):
+                        below_mask = scores < MIN_SIMILARITY
+                        if bool(np_mod.any(below_mask)):
+                            max_below = scores[below_mask].max()
+                            pos = int(np_mod.flatnonzero(below_mask & (scores == max_below))[0])
+                            ranker.update_below(float(max_below), sel_gidx[pos])
+                    else:
+                        for pos, score in enumerate(scores):
+                            if score < MIN_SIMILARITY:
+                                ranker.update_below(score, sel_gidx[pos])
+            else:
+                b_idx = 0
+                for chunk_keys, vec_block in self.new.iter_validated_blocks(
+                        kind, current, self.legacy, live=live, tokens=tokens,
+                        cancelled=is_cancelled, np_mod=np_mod):
+                    if is_cancelled():
+                        raise SearchCancelled()
+                    sel_idx = []
+                    sel_gidx = []
+                    for l_idx, key in enumerate(chunk_keys):
+                        if ((allowed_page_keys is not None and key not in allowed_page_keys)
+                                or key[0] == origin[0] or key[0] in candidate_work_ids):
+                            continue
+                        sel_idx.append(l_idx)
+                        sel_gidx.append(b_idx + l_idx)
+                    if sel_idx:
+                        scores = _score_block(vec_block, origin_vec, 1024, indices=sel_idx, np_mod=np_mod)
+                        if np_mod is not None and hasattr(scores, 'dtype'):
+                            below_mask = scores < MIN_SIMILARITY
+                            if bool(np_mod.any(below_mask)):
+                                max_below = scores[below_mask].max()
+                                pos = int(np_mod.flatnonzero(below_mask & (scores == max_below))[0])
+                                ranker.update_below(float(max_below), sel_gidx[pos])
+                        else:
+                            for pos, score in enumerate(scores):
+                                if score < MIN_SIMILARITY:
+                                    ranker.update_below(score, sel_gidx[pos])
+                    b_idx += len(chunk_keys)
+
+        result = ranker.finalize(pool, origin_vec is not None,
+                                 omitted=omitted if allowed_page_keys is not None else None)
+        if can_cache and cache_blocks is not None and not is_cancelled():
+            if current_sig is None:
+                current_sig = self._snapshot_signature(current)
+            built = _CachedKindIndex(1024, cache_blocks, np_mod=np_mod)
+            return result, (kind, base_key, current, current_sig, built)
+        return result, None
+
+    def _choose_managed_author_origin(self, origin, candidates, *, current, live,
+                                      tokens, allowed_page_keys, base_key, is_cancelled):
+        for wid in (origin[0], *candidates):
+            if is_cancelled():
+                raise SearchCancelled()
+            key = (wid, 1)
+            if allowed_page_keys is not None and key not in allowed_page_keys:
+                continue
+            for kind in (COMPOSITION, STYLE):
+                if self.legacy is None:
+                    cached_index, _ = self._get_cached_kind(kind, base_key, current)
+                    if cached_index is not None:
+                        if cached_index.has_key(key):
+                            return key
+                        continue
+                if self.new.point_lookup(kind, wid, 1, current, self.legacy,
+                                         live=live, tokens=tokens) is not None:
+                    return key
+        return origin
+
+    def _search_combined_streaming(self, origin, *, candidates, candidate_work_ids,
+                                   allowed_page_keys, verified_only, current, live,
+                                   tokens, shared_source, start_version, is_cancelled):
+        """Bounded chunked search combining frozen legacy DB and managed index."""
+        replaced = ({receipt['work_id'] for _, receipt, _ in current.receipts}
+                    if current is not None else set())
+        if self.legacy is not None:
+            accepted_keys = self.new.accepted_live_keys(
+                current, self.legacy, live=live, tokens=tokens, cancelled=is_cancelled)
+            suppressed = self.new._suppressed_legacy_keys(
+                self.legacy, accepted_keys, tokens=tokens)
+        else:
+            suppressed = self.new.owned_keys()
+
+        old_sig = self.old._signature
+        base_key = (start_version, getattr(self.new, '_db_identity', None), old_sig, verified_only)
+        np_mod = _numpy()
+
+        with self.old._lock:
+            if (self.old._closed or
+                    (not shared_source and
+                     self.old._check_fingerprint(cancelled=is_cancelled) != self.old._signature)):
+                raise SimilaritySourceError()
+            connection = None
+            try:
+                connection = sqlite3.connect(sqlite_readonly_uri(self.old.path, immutable=True), uri=True)
+                connection.execute('PRAGMA query_only=ON')
+                columns = {r[1] for r in connection.execute('PRAGMA table_info(work_embeddings)')}
+                if not {'work_id', 'page', 'kind', 'model', 'dim', 'vec'} <= columns:
+                    raise SimilaritySourceError()
+
+                def iter_merged_raw(kind):
+                    """Yield (wid, page, dim, blob) in sorted (str(wid), int(page)) order in chunks."""
+                    new_iter = self.new.iter_validated_blocks(
+                        kind, current, self.legacy, live=live, tokens=tokens,
+                        cancelled=is_cancelled, np_mod=np_mod)
+                    # Convert validated blocks back to sorted key+vec items without loading all rows.
+                    def new_items():
+                        for chunk_keys, vec_block in new_iter:
+                            for l_idx, key in enumerate(chunk_keys):
+                                if np_mod is not None:
+                                    blob = vec_block[l_idx].astype('<f4', copy=False).tobytes()
+                                else:
+                                    start = l_idx * 1024
+                                    blob = vec_block[start:start + 1024].tobytes()
+                                yield key, (key[0], key[1], 1024, blob)
+
+                    def old_items():
+                        cursor = connection.execute(
+                            'SELECT work_id,page,dim,vec FROM work_embeddings '
+                            'WHERE model=? AND kind=? ORDER BY CAST(work_id AS TEXT),page',
+                            (MODEL, kind))
+                        while True:
+                            if is_cancelled():
+                                raise SearchCancelled()
+                            batch = cursor.fetchmany(DEFAULT_CHUNK_ROWS)
+                            if not batch:
+                                break
+                            for wid, page, dim, blob in batch:
+                                swid = str(wid)
+                                if swid in replaced:
+                                    continue
+                                if type(page) is int and page >= 1 and (swid, page) in suppressed:
+                                    continue
+                                yield (swid, page), (wid, page, dim, blob)
+
+                    n_gen = new_items()
+                    o_gen = old_items()
+                    n_cur = next(n_gen, None)
+                    o_cur = next(o_gen, None)
+                    while n_cur is not None or o_cur is not None:
+                        if n_cur is None:
+                            yield o_cur[1]
+                            o_cur = next(o_gen, None)
+                        elif o_cur is None:
+                            yield n_cur[1]
+                            n_cur = next(n_gen, None)
+                        else:
+                            nk, nv = n_cur
+                            ok, ov = o_cur
+                            if nk == ok:
+                                yield nv
+                                n_cur = next(n_gen, None)
+                                o_cur = next(o_gen, None)
+                            elif nk < ok:
+                                yield nv
+                                n_cur = next(n_gen, None)
+                            else:
+                                yield ov
+                                o_cur = next(o_gen, None)
+
+                class MergedRows:
+                    def __init__(self, kind):
+                        self._kind = kind
+                    def __iter__(self):
+                        return iter_merged_raw(self._kind)
+
+                if candidates is not None:
+                    chosen = origin[0]
+                    for wid in (origin[0], *candidates):
+                        if is_cancelled():
+                            raise SearchCancelled()
+                        if allowed_page_keys is not None and (wid, 1) not in allowed_page_keys:
+                            continue
+                        found_p1 = False
+                        for kind in (COMPOSITION, STYLE):
+                            if self.new.point_lookup(kind, wid, 1, current, self.legacy,
+                                                     live=live, tokens=tokens) is not None:
+                                found_p1 = True
+                                break
+                            if wid not in replaced and (wid, 1) not in suppressed:
+                                row = connection.execute(
+                                    'SELECT dim,vec FROM work_embeddings '
+                                    'WHERE CAST(work_id AS TEXT)=? AND page=1 AND model=? AND kind=? LIMIT 1',
+                                    (wid, MODEL, kind)).fetchone()
+                                if row is not None and type(row[0]) is int and row[0] > 0:
+                                    _, valid = decode_vector_block(
+                                        (row[1],), row[0], skip_invalid=True, np_mod=np_mod)
+                                    if valid:
+                                        found_p1 = True
+                                        break
+                        if found_p1:
+                            chosen = wid
+                            break
+                    origin = (chosen, 1)
+
+                def run_kind(kind):
+                    if self.legacy is None:
+                        cached_index, current_sig = self._get_cached_kind(kind, base_key, current)
+                        if cached_index is not None:
+                            return cached_index.search(
+                                origin, candidate_work_ids=candidate_work_ids,
+                                allowed_page_keys=allowed_page_keys, cancelled=is_cancelled), None
+                    else:
+                        current_sig = None
+
+                    # Determine target dimension cleanly via grouped SQL + managed count.
+                    dim_counts = Counter()
+                    for dim, cnt in connection.execute(
+                            'SELECT dim, COUNT(*) FROM work_embeddings WHERE model=? AND kind=? '
+                            'GROUP BY dim ORDER BY MIN(rowid)', (MODEL, kind)):
+                        if type(dim) is int and dim > 0:
+                            dim_counts[dim] += cnt
+                    managed_cnt = self.new.count_kind_rows(kind)
+                    if managed_cnt:
+                        dim_counts[1024] += managed_cnt
+                    target = max(dim_counts, key=dim_counts.get) if dim_counts else None
+                    can_cache = (self.legacy is None and target is not None
+                                 and dim_counts[target] * target * 4 <= self._cache_max_bytes)
+
+                    if can_cache:
+                        self._clear_cache()
+                        expected_bytes = 4 * target
+                        blocks = []
+                        seen = set()
+                        base_index = 0
+                        chunk_keys = []
+                        chunk_blobs = []
+                        cached_bytes = 0
+                        for wid, page, dim, blob in iter_merged_raw(kind):
+                            if is_cancelled():
+                                raise SearchCancelled()
+                            if dim != target or not isinstance(blob, bytes) or len(blob) != expected_bytes:
+                                continue
+                            try:
+                                key = normalize_key((wid, page))
+                            except (TypeError, ValueError):
+                                continue
+                            chunk_keys.append(key)
+                            chunk_blobs.append(blob)
+                            if len(chunk_blobs) >= DEFAULT_CHUNK_ROWS:
+                                vec_block, valid_idx = decode_vector_block(
+                                    chunk_blobs, target, skip_invalid=True, np_mod=np_mod)
+                                if valid_idx:
+                                    kept = tuple(chunk_keys[i] for i in valid_idx)
+                                    for k in kept:
+                                        if k in seen:
+                                            raise ValueError('duplicate embedding identity')
+                                        seen.add(k)
+                                    cached_bytes += len(kept) * target * 4
+                                    if cached_bytes > self._cache_max_bytes:
+                                        can_cache = False
+                                        blocks.clear()
+                                        break
+                                    blocks.append((kept, vec_block, base_index))
+                                    base_index += len(kept)
+                                chunk_keys.clear()
+                                chunk_blobs.clear()
+                        if can_cache and chunk_blobs:
+                            vec_block, valid_idx = decode_vector_block(
+                                chunk_blobs, target, skip_invalid=True, np_mod=np_mod)
+                            if valid_idx:
+                                kept = tuple(chunk_keys[i] for i in valid_idx)
+                                for k in kept:
+                                    if k in seen:
+                                        raise ValueError('duplicate embedding identity')
+                                    seen.add(k)
+                                cached_bytes += len(kept) * target * 4
+                                if cached_bytes > self._cache_max_bytes:
+                                    can_cache = False
+                                    blocks.clear()
+                                else:
+                                    blocks.append((kept, vec_block, base_index))
+                                    base_index += len(kept)
+                        if can_cache:
+                            built = _CachedKindIndex(target, blocks, np_mod=np_mod)
+                            res = built.search(
+                                origin, candidate_work_ids=candidate_work_ids,
+                                allowed_page_keys=allowed_page_keys, cancelled=is_cancelled)
+                            if current_sig is None:
+                                current_sig = self._snapshot_signature(current)
+                            return res, (kind, base_key, current, current_sig, built)
+
+                    res = search_similar_encoded(
+                        MergedRows(kind), origin, candidate_work_ids=candidate_work_ids,
+                        allowed_page_keys=allowed_page_keys, cancelled=is_cancelled)
+                    return res, None
+
+                result, cache_payload = run_kind(COMPOSITION)
+                kind = COMPOSITION
+                if result['status'] == STATUS_NO_QUERY_EMBEDDING:
+                    result, cache_payload = run_kind(STYLE)
+                    kind = STYLE
+                if not shared_source and self.old._check_fingerprint(cancelled=is_cancelled) != self.old._signature:
+                    raise SimilaritySourceError()
+                return origin, dict(result, kind=kind), cache_payload
+            except (SearchCancelled, ManagedSimilarityError, SimilaritySourceError):
+                raise
+            except (sqlite3.Error, OSError):
+                raise SimilaritySourceError() from None
+            finally:
+                if connection is not None:
+                    connection.close()
+
+    def _search(self, origin, *, candidates=None, candidate_work_ids=None,
+                allowed_page_keys=None, verified_only=False, cancelled=None):
         if verified_only and (allowed_page_keys is None or self.writer is None):
             raise SimilaritySourceError()
         if allowed_page_keys is not None:
-            allowed_page_keys = frozenset(normalize_key(key) for key in allowed_page_keys)
+            allowed_page_keys = _normalize_allowed(allowed_page_keys)
         if candidate_work_ids is not None:
             candidate_work_ids = frozenset(str(wid) for wid in candidate_work_ids)
+        with self._lock:
+            self._search_seq += 1
+            my_seq = self._search_seq
+
+        def is_cancelled():
+            return (self._closing.is_set() or self._search_seq != my_seq
+                    or (cancelled is not None and cancelled()))
+
         with self._operation():
-            tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
+            if is_cancelled():
+                raise SearchCancelled()
+            tokens = self.legacy.search_tokens(cancelled=is_cancelled) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
             def catalog():
                 return (self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
@@ -652,19 +1347,73 @@ class CombinedSimilaritySource:
             shared_source = (self.old is not None and self.legacy is not None
                              and self.old is self.legacy.source)
             if self.legacy is not None:
-                self.legacy.check(cancelled=self._closing.is_set)
+                self.legacy.check(cancelled=is_cancelled)
+
+            # Real ManagedSimilarityIndex with verified_only=True uses bounded
+            # chunked loading, bulk decode, early filtering and generation cache.
+            if verified_only and hasattr(self.new, 'iter_validated_blocks'):
+                start_version = getattr(self.new, '_mutation_version', 0)
+                live = ManagedSimilarityIndex._live_map(current)
+                cache_payload = None
+                if self.old is None:
+                    base_key = (start_version, getattr(self.new, '_db_identity', None), None, True)
+                    if candidates is not None:
+                        origin = self._choose_managed_author_origin(
+                            origin, candidates, current=current, live=live,
+                            tokens=tokens, allowed_page_keys=allowed_page_keys,
+                            base_key=base_key, is_cancelled=is_cancelled)
+                    outcome = self._search_managed_kind(
+                        COMPOSITION, origin, current=current, live=live, tokens=tokens,
+                        candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+                        verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
+                    if isinstance(outcome, tuple):
+                        result, cache_payload = outcome
+                    else:
+                        result = outcome
+                    kind = COMPOSITION
+                    if result['status'] == STATUS_NO_QUERY_EMBEDDING:
+                        outcome = self._search_managed_kind(
+                            STYLE, origin, current=current, live=live, tokens=tokens,
+                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+                            verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
+                        if isinstance(outcome, tuple):
+                            result, cache_payload = outcome
+                        else:
+                            result = outcome
+                        kind = STYLE
+                    result = dict(result, kind=kind)
+                else:
+                    origin, result, cache_payload = self._search_combined_streaming(
+                        origin, candidates=candidates, candidate_work_ids=candidate_work_ids,
+                        allowed_page_keys=allowed_page_keys, verified_only=True,
+                        current=current, live=live, tokens=tokens,
+                        shared_source=shared_source, start_version=start_version,
+                        is_cancelled=is_cancelled)
+
+                if self.writer is not None and catalog().revision != current.revision:
+                    self._clear_cache()
+                    raise SimilaritySourceError()
+                if getattr(self.new, '_mutation_version', 0) != start_version:
+                    self._clear_cache()
+                    raise SimilaritySourceError()
+                if self.legacy is not None:
+                    self.legacy.check(cancelled=is_cancelled)
+                if is_cancelled():
+                    raise SearchCancelled()
+                if cache_payload is not None:
+                    self._set_cached_kind(*cache_payload)
+                return (origin[0], result) if candidates is not None else result
+
+            # Compatibility path for test stubs or non-verified_only callers.
             new_rows = self.new.snapshot_rows(current, self.legacy, tokens=tokens)
             replaced = ({receipt['work_id'] for _, receipt, _ in current.receipts}
                         if current is not None else set())
             old_rows = {STYLE: (), COMPOSITION: ()}
             if self.old is not None:
                 with self.old._lock:
-                    # An identical old/legacy guard was already SHA-checked
-                    # at search entry. Keep two SHA boundaries total, rather
-                    # than verifying the same frozen DB four times.
                     if (self.old._closed or
                             (not shared_source and
-                             self.old._fingerprint(cancelled=self._closing.is_set) != self.old._signature)):
+                             self.old._check_fingerprint(cancelled=is_cancelled) != self.old._signature)):
                         raise SimilaritySourceError()
                     connection = None
                     try:
@@ -683,14 +1432,14 @@ class CombinedSimilaritySource:
                     finally:
                         if connection is not None:
                             connection.close()
-                    if not shared_source and self.old._fingerprint(cancelled=self._closing.is_set) != self.old._signature:
+                    if not shared_source and self.old._check_fingerprint(cancelled=is_cancelled) != self.old._signature:
                         raise SimilaritySourceError()
-            # Suppression is independent of kind. Search must never execute
-            # an adoption write, and evaluating it twice would recheck each
-            # potentially missing legacy original unnecessarily.
             suppressed = (self.new.accepted_legacy_keys(self.legacy, new_rows, tokens=tokens)
-                          if self.legacy is not None else self.new.owned_keys())
+                          if self.legacy is not None
+                          else (self.new.owned_keys() if self.old is not None else frozenset()))
             def combined_rows(kind):
+                if self.old is None:
+                    return sorted(new_rows[kind], key=lambda r: (str(r[0]), r[1]))
                 current_keys = {(str(wid), int(page)) for wid, page, _, _ in new_rows[kind]}
                 combined = {(str(wid), int(page)): (wid, page, dim, blob)
                             for wid, page, dim, blob in old_rows[kind]
@@ -699,8 +1448,7 @@ class CombinedSimilaritySource:
                             ((str(wid),page) not in suppressed)}
                 for wid, page, dim, blob in new_rows[kind]:
                     combined[(str(wid), int(page))] = (wid, page, dim, blob)
-                ordered = sorted(combined.values(), key=lambda r: (str(r[0]), r[1]))
-                return ordered
+                return sorted(combined.values(), key=lambda r: (str(r[0]), r[1]))
             comp_rows = combined_rows(COMPOSITION)
             style_rows = combined_rows(STYLE)
             if verified_only:
@@ -717,13 +1465,13 @@ class CombinedSimilaritySource:
                                if (wid,1) in all_keys), origin[0])
                 origin = (chosen,1)
             result = (search_similar_encoded(comp_rows, origin, candidate_work_ids=candidate_work_ids,
-                                             allowed_page_keys=allowed_page_keys) if verified_only else
+                                             allowed_page_keys=allowed_page_keys, cancelled=is_cancelled) if verified_only else
                       search_similar(comp_keys, comp_matrix, origin, candidate_work_ids=candidate_work_ids,
                                      allowed_page_keys=allowed_page_keys))
             kind = COMPOSITION
             if result['status'] == STATUS_NO_QUERY_EMBEDDING:
                 result = (search_similar_encoded(style_rows, origin, candidate_work_ids=candidate_work_ids,
-                                                 allowed_page_keys=allowed_page_keys) if verified_only else
+                                                 allowed_page_keys=allowed_page_keys, cancelled=is_cancelled) if verified_only else
                           search_similar(style_keys, style_matrix, origin, candidate_work_ids=candidate_work_ids,
                                          allowed_page_keys=allowed_page_keys))
                 kind = STYLE
@@ -731,9 +1479,9 @@ class CombinedSimilaritySource:
             if self.writer is not None and catalog().revision != current.revision:
                 raise SimilaritySourceError()
             if self.legacy is not None:
-                self.legacy.check(cancelled=self._closing.is_set)
-            if self._closing.is_set():
-                raise SimilaritySourceError()
+                self.legacy.check(cancelled=is_cancelled)
+            if is_cancelled():
+                raise SearchCancelled()
             return (origin[0], result) if candidates is not None else result
 
     def close(self):
@@ -750,5 +1498,6 @@ class CombinedSimilaritySource:
                     raise TimeoutError('similarity search shutdown not confirmed')
                 self._condition.wait(min(.1, remaining))
             self._closed = True
+            self._clear_cache()
             if self.old is not None:
                 self.old.close()

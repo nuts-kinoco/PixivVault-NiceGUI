@@ -122,3 +122,45 @@ def test_similar_ai_filter_uses_derived_tags_only_when_enabled():
             asyncio.run(exercise())
     finally:
         client.delete()
+
+
+def test_similar_view_cancels_previous_search_when_superseded():
+    import threading
+    from pixivvault_nicegui.similar_saved import SearchCancelled
+
+    started = threading.Event()
+    cancelled_seen = threading.Event()
+
+    class SlowSearch:
+        def available_tags(self):
+            return []
+
+        def search(self, work, page, _filters, *, cancelled=None, **_kwargs):
+            if work == '1':
+                started.set()
+                while not (cancelled is not None and cancelled()):
+                    threading.Event().wait(0.005)
+                cancelled_seen.set()
+                raise SearchCancelled()
+            return {'status': 'ok', 'pool_size': 2, 'omitted_unverified': 0,
+                    'results': [(('9', 1), .9)]}
+
+    client = Client(ui.page('/_d2_similar_cancel'))
+    try:
+        with client:
+            view = SimilarView(SimpleNamespace(), lambda *_: None, verified_search=SlowSearch())
+
+            async def exercise():
+                first = asyncio.create_task(view.show('1', 'Old', 1))
+                while not started.is_set():
+                    await asyncio.sleep(0.005)
+                await view.show('2', 'New', 1)
+                await first
+                assert cancelled_seen.is_set()
+                assert not view.retry.visible
+                assert [card['artwork_id'] for card in view.results.props['cards']] == ['9']
+                view.close()
+
+            asyncio.run(exercise())
+    finally:
+        client.delete()
