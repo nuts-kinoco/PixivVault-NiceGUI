@@ -14,7 +14,7 @@ from pixivvault_nicegui.recommendation_state import (
     RecommendationSnapshot, RecommendationWork)
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.ui.recommend_view import RecommendView
-from test_x_ctx_ranking_20261118 import FakeActions, click, label_of
+from test_x_ctx_ranking_20261118 import FakeActions, click as legacy_click, label_of as legacy_label_of
 
 FULL = ['ブックマークする', '好み（保存する）', '取り下げる', '出さない', '出さない（理由をつける）',
         'ダウンロードキューへ積む', 'この作者をもっと見る', 'この作者を出さない', 'このタグで検索',
@@ -54,7 +54,52 @@ def make(tmp_path, writable=True):
     return services
 
 
+class GridMenuItem:
+    """Drive the real CardGrid event boundary used by the browser menu."""
+
+    def __init__(self, binding, card, entry, sequence, state):
+        self.binding, self.card, self.entry, self.sequence = binding, card, entry, sequence
+        dynamic = state.get(entry['key']) if entry['key'] in ('bookmark', 'follow') else None
+        self.label = (dynamic or {}).get('label') or entry['label']
+        self.enabled = bool((dynamic or {}).get('enabled')) if dynamic is not None else bool(entry['enabled'])
+        self.props = {'data-testid': entry['testid'], 'href': entry['href'],
+                      'data-action-token': (dynamic or {}).get('token', '')}
+
+
+def label_of(menu_item):
+    return menu_item.label if isinstance(menu_item, GridMenuItem) else legacy_label_of(menu_item)
+
+
+async def click(menu_item, *, args=None):
+    if not isinstance(menu_item, GridMenuItem):
+        return await legacy_click(menu_item, args=args)
+    binding, card = menu_item.binding, menu_item.card
+    token = args if isinstance(args, str) else menu_item.props['data-action-token']
+    event = dict(action=menu_item.entry['key'], epoch=binding.grid.render_epoch,
+                 card_key=card['key'], work_id=card['work_id'],
+                 value=dict(sequence=menu_item.sequence, token=token,
+                            origin=f'{binding.grid.html_id}-recommend-origin-{menu_item.sequence}'))
+    before = set(background_tasks.running_tasks)
+    binding.handle(NS(args=event))
+    pending = set(background_tasks.running_tasks) - before
+    if pending:
+        await asyncio.gather(*pending)
+    await asyncio.sleep(0)
+
+
 def ctx_items(view, kind, work_id):
+    for binding in view._action_bindings.get(kind, ()):
+        grid = getattr(binding, 'grid', None)
+        if grid is None:
+            continue
+        card = next((row for row in grid.props['cards'] if row['work_id'] == work_id), None)
+        if card is None:
+            continue
+        sequence = binding.latest + 1
+        binding.handle(NS(args=dict(action='menu-open', epoch=grid.render_epoch,
+                                    card_key=card['key'], work_id=work_id, value=sequence)))
+        state = grid.props['recommend_menu_state']
+        return [GridMenuItem(binding, card, entry, sequence, state) for entry in card['menu']]
     menu = next(n for n in view.body.descendants()
                 if n.props.get('data-testid') == f'recommend-pixiv-context-{kind}-{work_id}')
     return [n for n in menu.descendants() if isinstance(n, ui.menu_item)]
@@ -107,6 +152,12 @@ async def test_former_inline_actions_are_reachable_on_the_same_menu(tmp_path, mo
                              'この作者をもっと見る', 'ブックマークする', 'pixivでフォローする'):
                 assert expected in entries and expected not in texts, expected
             ids = {n.props.get('data-testid') for n in view.body.descendants()}
+            for binding in view._action_bindings['superlike']:
+                grid = getattr(binding, 'grid', None)
+                if grid is not None:
+                    for card in grid.props['cards']:
+                        ids.add(f"recommend-open-{card['kind']}-{card['work_id']}")
+                        ids.update(entry['testid'] for entry in card['menu'])
             assert {'recommend-open-superlike-11', 'recommend-ctx-dismiss-superlike-11',
                     'recommend-action-superlike-11-bookmark'} <= ids
             view.close()

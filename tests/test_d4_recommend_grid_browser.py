@@ -76,7 +76,7 @@ def _serve():
         view._render_shelf('superlike', {})
 
     @ui.page('/shelf-actions')
-    def shelf_actions(observed: bool = False):
+    def shelf_actions(observed: bool = False, extras: bool = False):
         from pixivvault_nicegui.services import ApplicationServices
         from pixivvault_nicegui.ui.recommend_view import RecommendView
         from test_x_ctx_ranking_20261118 import FakeActions
@@ -91,7 +91,8 @@ def _serve():
 
         services = ApplicationServices(1)
         services.pixiv_actions = InMemoryActions(observed)
-        view = RecommendView(services)
+        view = RecommendView(services, on_enqueue=(lambda *_args, **_kwargs: None) if extras else None,
+                             on_open=(lambda *_args: None) if extras else None)
         view.active = True
         view._render_generation = 1
         group = SimpleNamespace(key='frames', title='Frames', works=(
@@ -223,6 +224,9 @@ def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
 def test_actual_shelf_preserves_menu_order_and_link(page):
     page, expect = page
     page.goto(ORIGIN + '/shelf-actions')
+    tile = page.get_by_test_id('recommend-work-superlike-1002')
+    expect(tile).to_be_visible()
+    assert tile.locator('.pv-recommend-card-actions').count() == 0
     page.get_by_test_id('recommend-pixiv-context-superlike-1002-open').click()
     menu = page.get_by_test_id('recommend-pixiv-context-superlike-1002')
     expect(menu).to_be_visible()
@@ -236,6 +240,24 @@ def test_actual_shelf_preserves_menu_order_and_link(page):
     link = page.get_by_test_id('recommend-pixiv-link-superlike-1002')
     assert link.get_attribute('href') == 'https://www.pixiv.net/artworks/1002'
     assert link.get_attribute('rel') == 'noopener noreferrer'
+
+
+def test_actual_shelf_displays_optional_save_and_open_entries(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions?extras=true')
+    card = page.get_by_test_id('recommend-open-superlike-1002')
+    expect(card).to_be_visible()
+    page.get_by_test_id('recommend-pixiv-context-superlike-1002-open').click()
+    menu = page.get_by_test_id('recommend-pixiv-context-superlike-1002')
+    expect(menu).to_be_visible()
+    labels = menu.locator('[role=menuitem] .q-item__label:first-child').all_text_contents()
+    assert labels == ['ブックマークする', '好み（保存してSuperLikeから取り下げる）', '保存済みを開く',
+                      '保存する', '取り下げる', '出さない', '出さない（理由をつける）',
+                      'ダウンロードキューへ積む', 'この作者をもっと見る', 'この作者を出さない',
+                      'このタグで検索', '作者の作品一覧へ飛ぶ', 'pixivでフォローする',
+                      'pixivで作品ページを開く']
+    expect(page.get_by_test_id('recommend-ctx-dismiss-superlike-1002')).to_be_visible()
+    expect(page.get_by_test_id('recommend-action-superlike-1002-bookmark')).to_be_visible()
 
 
 def test_actual_shelf_preserves_remove_and_unfollow_actions(page):
