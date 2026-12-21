@@ -13,7 +13,11 @@ from itertools import count
 from typing import Iterable
 
 from .models import Artwork
-from .library_filters import LibraryFilters
+from .library_filters import LibraryFilters, normalize_tag
+
+
+_DEFAULT_FILTERS = LibraryFilters()
+_EMPTY_FROZENSET: frozenset[str] = frozenset()
 
 
 _epochs = count(1)
@@ -86,7 +90,18 @@ class BookmarkState:
         self.closed = False
         self.epoch = next(_epochs)
         self._pending: int | None = None
-        self._items_cache: tuple[tuple, tuple[BookmarkCard, ...]] | None = None
+        self._items_cache: tuple[
+            tuple[Artwork, ...],
+            tuple[Artwork, ...] | None,
+            tuple[Artwork, ...],
+            tuple[BookmarkCard, ...],
+            frozenset[str],
+        ] | None = None
+        self._search_texts_cache: tuple[tuple[BookmarkCard, ...], tuple[str, ...]] | None = None
+        self._normalized_tags_cache: tuple[tuple[BookmarkCard, ...], tuple[frozenset[str], ...]] | None = None
+        self._matched_cache: tuple[
+            tuple[BookmarkCard, ...], str, LibraryFilters, tuple[BookmarkCard, ...]
+        ] | None = None
 
     @staticmethod
     def _unique(items: Iterable[Artwork]) -> tuple[Artwork, ...]:
@@ -105,30 +120,82 @@ class BookmarkState:
     def remote_cache(self) -> tuple[Artwork, ...] | None:
         return self._remote
 
+    def _items_and_ids(self) -> tuple[tuple[BookmarkCard, ...], frozenset[str]]:
+        cache = self._items_cache
+        if (cache is not None and cache[0] is self._local
+                and cache[1] is self._remote and cache[2] is self._known):
+            return cache[3], cache[4]
+        # Original _merge_bookmarks iterates remote only; local marks downloaded.
+        remote = self._remote or ()
+        if not remote:
+            result: tuple[BookmarkCard, ...] = ()
+            item_ids: frozenset[str] = _EMPTY_FROZENSET
+        else:
+            local = {item.work_id: item for item in self._local} if self._local else {}
+            known = {item.work_id: item for item in self._known} if self._known else {}
+            cards = []
+            ids = []
+            for item in remote:
+                wid = item.work_id
+                ids.append(wid)
+                local_item = local.get(wid)
+                downloaded = local_item is not None
+                artwork = local_item if downloaded else item
+                # UI IDs already namespace novels as novel:<id>. This enriches
+                # metadata only; remote membership and the local DL flag stay put.
+                if artwork.bookmark_count is None:
+                    source = known.get(wid) if known else None
+                    count = source.bookmark_count if source is not None else None
+                    if count is None:
+                        count = item.bookmark_count
+                    if count is not None:
+                        artwork = replace(artwork, bookmark_count=count)
+                cards.append(BookmarkCard(artwork, downloaded))
+            result = tuple(cards)
+            item_ids = frozenset(ids)
+        self._items_cache = (self._local, self._remote, self._known, result, item_ids)
+        self._search_texts_cache = None
+        self._normalized_tags_cache = None
+        self._matched_cache = None
+        return result, item_ids
+
     @property
     def items(self) -> tuple[BookmarkCard, ...]:
-        cache_key = (self._local, self._remote, self._known)
-        if self._items_cache is not None and self._items_cache[0] == cache_key:
-            return self._items_cache[1]
-        # Original _merge_bookmarks iterates remote only; local marks downloaded.
-        local = {item.work_id: item for item in self._local}
-        known = {item.work_id: item for item in self._known}
-        remote = self._remote or ()
-        cards = []
-        for item in remote:
-            artwork = local.get(item.work_id, item)
-            # UI IDs already namespace novels as novel:<id>. This enriches
-            # metadata only; remote membership and the local DL flag stay put.
-            if artwork.bookmark_count is None:
-                source = known.get(item.work_id)
-                count = source.bookmark_count if source is not None else None
-                if count is None:
-                    count = item.bookmark_count
-                if count is not None:
-                    artwork = replace(artwork, bookmark_count=count)
-            cards.append(BookmarkCard(artwork, item.work_id in local))
-        result = tuple(cards)
-        self._items_cache = (cache_key, result)
+        return self._items_and_ids()[0]
+
+    def _search_texts(self, items: tuple[BookmarkCard, ...]) -> tuple[str, ...]:
+        cache = self._search_texts_cache
+        if cache is not None and cache[0] is items:
+            return cache[1]
+        texts = tuple(
+            " ".join((card.work_id, card.artwork.title, card.artwork.author, *card.artwork.tags)).lower()
+            for card in items
+        )
+        self._search_texts_cache = (items, texts)
+        return texts
+
+    def _normalized_tags(self, items: tuple[BookmarkCard, ...]) -> tuple[frozenset[str], ...]:
+        cache = self._normalized_tags_cache
+        if cache is not None and cache[0] is items:
+            return cache[1]
+        tag_memo: dict[object, str | None] = {}
+        out: list[frozenset[str]] = []
+        for card in items:
+            tags = card.artwork.tags
+            if not tags:
+                out.append(_EMPTY_FROZENSET)
+                continue
+            normalized = []
+            for tag in tags:
+                value = tag_memo.get(tag)
+                if value is None and tag not in tag_memo:
+                    value = normalize_tag(tag)
+                    tag_memo[tag] = value
+                if value:
+                    normalized.append(value)
+            out.append(frozenset(normalized) if normalized else _EMPTY_FROZENSET)
+        result = tuple(out)
+        self._normalized_tags_cache = (items, result)
         return result
 
     @property
@@ -137,12 +204,89 @@ class BookmarkState:
 
     @property
     def matched_items(self) -> tuple[BookmarkCard, ...]:
-        needle = self.query.lower()
-        return tuple(card for card in self.items
-                     if self.filters.matches_artwork(card.artwork, downloaded=card.downloaded)
-                     and (not needle or needle in " ".join((
-                         card.work_id, card.artwork.title, card.artwork.author,
-                         *card.artwork.tags)).lower()))
+        items = self.items
+        query = self.query
+        filters = self.filters
+        cache = self._matched_cache
+        if (cache is not None and cache[0] is items
+                and (cache[1] is query or cache[1] == query)
+                and (cache[2] is filters or cache[2] == filters)):
+            return cache[3]
+        if not items:
+            result: tuple[BookmarkCard, ...] = ()
+        elif type(filters) is LibraryFilters:
+            is_default = filters == _DEFAULT_FILTERS
+            needle = query.lower()
+            if not needle and is_default:
+                result = items
+            elif is_default:
+                texts = self._search_texts(items)
+                result = tuple(card for card, text in zip(items, texts) if needle in text)
+            else:
+                include = filters.include
+                exclude = filters.exclude
+                mode_and = filters.mode == "and"
+                authors = filters.authors
+                date_from = filters.date_from
+                date_to = filters.date_to
+                bookmark_min = filters.bookmark_min
+                exclude_r18 = not filters.include_r18
+                exclude_ai = filters.exclude_ai
+                unread_only = filters.unread_only
+                unfetched_only = filters.unfetched_only
+                norm_tags = self._normalized_tags(items) if (include or exclude) else None
+                texts = self._search_texts(items) if needle else None
+                matched: list[BookmarkCard] = []
+                for idx, card in enumerate(items):
+                    if texts is not None and needle not in texts[idx]:
+                        continue
+                    artwork = card.artwork
+                    if unfetched_only and card.downloaded is True:
+                        continue
+                    if authors and artwork.author_id not in authors:
+                        continue
+                    if bookmark_min and (artwork.bookmark_count is None or artwork.bookmark_count < bookmark_min):
+                        continue
+                    if exclude_r18 and (artwork.x_restrict or 0) != 0:
+                        continue
+                    if exclude_ai and (artwork.ai_type or 0) == 2:
+                        continue
+                    if unread_only and artwork.viewed is True:
+                        continue
+                    if date_from or date_to:
+                        created = (artwork.create_date or "")[:10]
+                        if date_from and created < date_from:
+                            continue
+                        if date_to and created > date_to:
+                            continue
+                    if norm_tags is not None:
+                        actual = norm_tags[idx]
+                        if include:
+                            if mode_and:
+                                if not include.issubset(actual):
+                                    continue
+                            elif not (include & actual):
+                                continue
+                        if exclude and (exclude & actual):
+                            continue
+                    matched.append(card)
+                result = tuple(matched)
+        else:
+            needle = query.lower()
+            if needle:
+                texts = self._search_texts(items)
+                result = tuple(
+                    card for card, text in zip(items, texts)
+                    if filters.matches_artwork(card.artwork, downloaded=card.downloaded)
+                    and needle in text
+                )
+            else:
+                result = tuple(
+                    card for card in items
+                    if filters.matches_artwork(card.artwork, downloaded=card.downloaded)
+                )
+        self._matched_cache = (items, query, filters, result)
+        return result
 
     def set_filters(self, filters: LibraryFilters) -> bool:
         if not isinstance(filters, LibraryFilters):
@@ -162,7 +306,10 @@ class BookmarkState:
 
     @property
     def has_more(self) -> bool:
-        return len(self.visible_items) < len(self.matched_items)
+        matched = self.matched_items
+        if self.shown_count >= 0:
+            return self.shown_count < len(matched)
+        return len(matched[:self.shown_count]) < len(matched)
 
     @property
     def status(self) -> str:
@@ -170,24 +317,31 @@ class BookmarkState:
             return "fetch_failed"
         if self.loading and not self.silent_fetch:
             return "loading"
-        if not self.items and self.has_remote_cache:
+        items = self.items
+        if not items and self.has_remote_cache:
             return "empty"
-        if not self.items and not self.has_remote_cache:
+        if not items and not self.has_remote_cache:
             return "unloaded"
-        if self.items and not self.matched_items:
+        if items and not self.matched_items:
             return "no_match"
         return "ready"
 
     def load_more(self) -> bool:
-        if self.closed or not self.active or not self.has_more:
+        if self.closed or not self.active:
             return False
-        self.shown_count = min(self.shown_count + self.page_size, len(self.matched_items))
+        matched = self.matched_items
+        total = len(matched)
+        has_more = self.shown_count < total if self.shown_count >= 0 else len(matched[:self.shown_count]) < total
+        if not has_more:
+            return False
+        self.shown_count = min(self.shown_count + self.page_size, total)
         return True
 
     def select(self, work_id: str) -> bool:
-        if self.closed or not self.active or work_id not in {x.work_id for x in self.items}:
+        if self.closed or not self.active or work_id in self.selected_ids:
             return False
-        if work_id in self.selected_ids:
+        _, item_ids = self._items_and_ids()
+        if work_id not in item_ids:
             return False
         self.selected_ids.add(work_id)
         return True
@@ -235,7 +389,8 @@ class BookmarkState:
         if ok:
             self._remote = new_remote
             self.shown_count = self.page_size
-            self.selected_ids.intersection_update(card.work_id for card in self.items)
+            if self.selected_ids:
+                self.selected_ids.intersection_update(self._items_and_ids()[1])
         return True
 
     def cancel_fetch(self, epoch: int) -> bool:
@@ -250,7 +405,8 @@ class BookmarkState:
         if self.closed:
             return False
         self._local = self._unique(local)
-        self.selected_ids.intersection_update(card.work_id for card in self.items)
+        if self.selected_ids:
+            self.selected_ids.intersection_update(self._items_and_ids()[1])
         return True
 
     def adopt_cache(self, remote: Iterable[Artwork], local: Iterable[Artwork], loaded_at: str | None) -> None:
@@ -260,7 +416,8 @@ class BookmarkState:
         self.loaded_at = loaded_at
         self.fetch_failed = False
         self.fetch_refusal_notice = None
-        self.selected_ids.intersection_update(card.work_id for card in self.items)
+        if self.selected_ids:
+            self.selected_ids.intersection_update(self._items_and_ids()[1])
 
     def replace_known(self, known_artworks: Iterable[Artwork]) -> bool:
         if self.closed:
