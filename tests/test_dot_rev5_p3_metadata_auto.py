@@ -285,8 +285,12 @@ async def test_off_on_during_one_in_flight_get_does_not_resume_the_pass(tmp_path
         services._metadata_auto_seen = True
         with fake_wire(services, tmp_path, on_get=on_get) as calls:
             summary = await asyncio.to_thread(services.run_managed_metadata_all, automatic=True)
-            assert summary.filled == 1 and summary.stopped == 'cancelled'
+            # The one admitted GET returns; the existing after-read
+            # cancellation checkpoint withholds its result and stops the pass.
+            assert summary.filled == 0 and summary.stopped == 'cancelled'
             assert calls == ['/', '/ajax/user/extra', '/ajax/illust/100']
+            entry = services.managed_metadata_entry('100')
+            assert entry.state == 'pending' and entry.attempts == 0
     finally:
         services._metadata_auto = None
         await asyncio.to_thread(services.close)
