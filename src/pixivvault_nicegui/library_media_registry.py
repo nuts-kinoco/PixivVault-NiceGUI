@@ -560,8 +560,9 @@ class LibraryImageRegistry:
                 cache = self.shared_cache
                 if cache is None or not warm():
                     return False
-                if source.peek(work_id, page_no, 'view', promote=False) is not None:
-                    return warm()
+                blob = source.peek(work_id, page_no, 'view', promote=False)
+                if blob is not None:
+                    return self._cached_source_current(source, work_id, page_no, blob) and warm()
                 if cached_only:
                     return False
                 stats = cache.stats()
@@ -569,12 +570,22 @@ class LibraryImageRegistry:
                     return False
                 with shelf_cache_warm(warm):
                     source.get(work_id, page_no, 'view')
-                return warm() and source.peek(work_id, page_no, 'view', promote=False) is not None
+                blob = source.peek(work_id, page_no, 'view', promote=False)
+                return (blob is not None and self._cached_source_current(source, work_id, page_no, blob)
+                        and warm())
             identity = shelf_identity(
                 type(source).__name__, source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
         finally:
             self.release(token)
+
+    @staticmethod
+    def _cached_source_current(source, work_id, page_no, blob):
+        # Legacy local view blobs bind the bytes to a checked file/ZIP handle.
+        # Managed blobs use their own receipt checks and do not carry this token.
+        if blob.source_token is None:
+            return True
+        return source.image_token(work_id, page_no, 'view') == blob.source_token
 
     def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None, match_identity=None):
         """Identify verified page content independently of its storage location."""
@@ -929,7 +940,8 @@ class LibraryImageRegistry:
                 if provider is version.local:
                     if self.shelf_is_current(key):
                         blob = provider.peek(work_id, page_no, 'view', promote=False)
-                        if blob is not None and self.shelf_is_current(key):
+                        if (blob is not None and self._cached_source_current(provider, work_id, page_no, blob)
+                                and self.shelf_is_current(key)):
                             return blob
                     raise ValueError('no prefetched saved page')
                 read = getattr(provider, 'get_verified_view_page', None)
