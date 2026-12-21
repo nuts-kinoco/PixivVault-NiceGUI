@@ -12,10 +12,21 @@ from urllib.request import urlopen
 import pytest
 
 
-ORIGIN = 'http://127.0.0.1:22468'
+PORT = int(os.environ.get('PV_D4_LOOPBACK_PORT', '22468'))
+ORIGIN = f'http://127.0.0.1:{PORT}'
 
 
 def _serve():
+    if os.environ.get('PV_D4_IDLE_BASELINE'):
+        # Read only the baseline versions of the two changed timer modules;
+        # all supporting code and the empty data set remain identical.
+        import importlib
+        repository = Path(__file__).resolve().parents[1]
+        for name in ('job_views', 'shell'):
+            module = importlib.import_module('pixivvault_nicegui.ui.' + name)
+            source = subprocess.check_output(['git', 'show',
+                f'0f28c9b1:src/pixivvault_nicegui/ui/{name}.py'], cwd=repository)
+            exec(compile(source, f'<baseline-{name}>', 'exec'), module.__dict__)
     from nicegui import app, ui
     from pixivvault_nicegui.ui.card_grid import CardGrid
     from pixivvault_nicegui.ui.theme import CSS
@@ -148,7 +159,17 @@ def _serve():
             with ui.column().classes('pv-content'):
                 QueueView(SimpleNamespace(jobs=jobs, artworks=(), queue_log=None))
 
-    ui.run(host='127.0.0.1', port=22468, reload=False, show=False, favicon='data:,')
+    @ui.page('/idle-measure')
+    def idle_measure():
+        from pixivvault_nicegui.services import ApplicationServices
+        from pixivvault_nicegui.ui.shell import DemoShell
+        services = ApplicationServices(0)
+        services._request_retry = SimpleNamespace(progress_snapshot=lambda: [])
+        app.on_shutdown(services.close)
+        shell = DemoShell(services)
+        shell.show('queue')
+
+    ui.run(host='127.0.0.1', port=PORT, reload=False, show=False, favicon='data:,')
 
 
 @pytest.fixture
@@ -157,7 +178,7 @@ def page(tmp_path):
     src = Path(__file__).resolve().parents[1] / 'src'
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (os.environ.get('PV_OFFLINE_GUARD'), str(src)))),
                PYTHONDONTWRITEBYTECODE='1', NICEGUI_STORAGE_PATH=str(tmp_path / 'nicegui'),
-               NICEGUI_SCREEN_TEST_PORT='22468',
+               NICEGUI_SCREEN_TEST_PORT=str(PORT),
                USERPROFILE=str(tmp_path), APPDATA=str(tmp_path / 'roaming'), LOCALAPPDATA=str(tmp_path / 'local'),
                TEMP=str(tmp_path), TMP=str(tmp_path))
     env.pop('HOME', None)
@@ -307,6 +328,26 @@ def test_queue_stop_reason_can_be_scrolled_fully_into_view(page, viewport):
         return r.top >= list.top - 1 && r.bottom <= list.bottom + 1 &&
                r.top >= 0 && r.bottom <= innerHeight;
     }''')
+
+
+@pytest.mark.skipif(not os.environ.get('PV_D4_IDLE_SECONDS'), reason='explicit long idle measurement only')
+def test_idle_shell_queue_dom_mutations_over_real_time(page):
+    page, expect = page
+    page.goto(ORIGIN + '/idle-measure')
+    expect(page.get_by_test_id('queue-view')).to_be_visible()
+    page.wait_for_timeout(3000)
+    page.evaluate('''() => {
+        window.pvIdleMutations = 0;
+        window.pvIdleObserver = new MutationObserver(records => window.pvIdleMutations += records.length);
+        window.pvIdleObserver.observe(document.body, {subtree:true, childList:true, attributes:true, characterData:true});
+    }''')
+    page.wait_for_timeout(int(os.environ['PV_D4_IDLE_SECONDS']) * 1000)
+    mutations = page.evaluate('''() => {
+        window.pvIdleMutations += window.pvIdleObserver.takeRecords().length;
+        window.pvIdleObserver.disconnect();
+        return window.pvIdleMutations;
+    }''')
+    assert mutations == 0, f'idle DOM mutations: {mutations}'
 
 
 def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
