@@ -915,25 +915,13 @@ class LibraryView(ViewerController):
         self._sync_panels()
         self._schedule_legacy_capacity_restore()
         if subview == "bookmarks":
-            self._maybe_auto_refresh_bookmarks()
+            self._show_saved_bookmarks()
         elif self.search_scope == 'pixiv' and self.state.query and (self.pixiv_query is None or self._pixiv_ai_dirty):
             self._schedule_pixiv_search()
 
-    @staticmethod
-    def _bookmark_refresh_due(value, now=None):
-        from datetime import datetime
-        now = now or datetime.now()
-        try:
-            age = (now - datetime.fromisoformat(value)).total_seconds()
-        except (TypeError, ValueError):
-            return True
-        return age >= 120
-
-    def _maybe_auto_refresh_bookmarks(self):
+    def _show_saved_bookmarks(self):
         self._adopt_service_bookmarks()
-        if (self.services.bookmark_auto_refresh_enabled()
-                and (not self.bookmark_state.has_remote_cache
-                     or self._bookmark_refresh_due(self.bookmark_state.loaded_at))):
+        if not self.bookmark_state.has_remote_cache and self.services.bookmark_auto_refresh_enabled():
             self.refresh_bookmarks(automatic=True)
 
     def _adopt_service_bookmarks(self):
@@ -1012,7 +1000,7 @@ class LibraryView(ViewerController):
         self.viewer.focus_after_close(target)
 
     def refresh_bookmarks(self, *, automatic=False) -> None:
-        """Keep demo refresh immediate; real DB/network work is off the UI loop."""
+        """Restore saved bookmarks automatically; fetch from Pixiv on request."""
         if self.closed or not self.active or self.subview != "bookmarks" or self._bookmark_refreshing:
             return
         if (self.services.live_client is None and self.services.library_repository is None
@@ -1066,7 +1054,11 @@ class LibraryView(ViewerController):
                 with (read_operation_owner(current) as checkpoint, request_scope(allow_retry=False),
                       observe_bookmark_refresh(observe),
                       read_deadline_scope(monotonic() + self._bookmark_view_timeout)):
-                    remote, local = await self._run_bookmark_view_refresh(automatic, checkpoint, update_stage)
+                    if automatic:
+                        update_stage('saved')
+                        remote, local = await self.services.refresh_bookmark_cache(automatic=True)
+                    else:
+                        remote, local = await self.services.refresh_bookmark_cache()
                     checkpoint()
         except (TimeoutError, ReadDeadlineExceeded):
             accepted = self.bookmark_state.complete_fetch(
@@ -1104,21 +1096,6 @@ class LibraryView(ViewerController):
         if accepted and not self.closed and self.bookmarks is not None:
             with self.client:
                 self.bookmarks.refresh()
-
-    async def _run_bookmark_view_refresh(self, automatic, checkpoint, update_stage):
-        if not automatic:
-            return await self.services.refresh_bookmark_cache()
-        update_stage('saved')
-        restored = await self.services.restore_bookmark_cache()
-        checkpoint()
-        if restored:
-            self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
-            self.bookmark_state.adopt_cache(self.services.bookmark_remote_snapshot(),
-                self.services.bookmark_local_snapshot(), self.services.bookmark_cache_fetched_at)
-            self.bookmark_state.silent_fetch = True
-            with self.client:
-                self._refresh_bookmark_projection()
-        return await self.services.refresh_bookmark_cache(automatic=True)
 
     def _viewer_work_ids(self) -> tuple[str, ...]:
         if self.subview == 'bookmarks':
@@ -2368,7 +2345,7 @@ class LibraryView(ViewerController):
                 if self.navigation_view == 'bookmarks' and changed:
                     self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
                     self._refresh_bookmark_projection()
-                self._maybe_auto_refresh_bookmarks()
+                self._show_saved_bookmarks()
             elif (self.search_scope == 'pixiv' and self.state.query
                   and (self.navigation_view is None or self.state.query.strip() == self._requested_pixiv_query)
                   and (self.pixiv_query is None or self._pixiv_ai_dirty)):

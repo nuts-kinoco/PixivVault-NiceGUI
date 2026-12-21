@@ -61,7 +61,7 @@ SPECS = (
     PreferenceSpec('ugoira_save_format', 'うごイラの保存形式', 'gif', ('gif','mp4','folder'), '保存'),
     PreferenceSpec('zip_all_after_download', '全作者の作品をZIPに保存する', '1', ('0','1'), '保存'),
     PreferenceSpec('bookmark_download_mode', 'ブックマークの保存方法', 'direct', ('direct','link'), '保存'),
-    PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開いた時に自動更新', '1', ('0','1'), '通信'),
+    PreferenceSpec('bookmark_auto_refresh', 'マイブックマークを開くときに保存済み一覧を読み込む', '1', ('0','1'), '通信'),
     PreferenceSpec('auto_following_sync', '認証確認後にフォロー中リストを自動同期', '1', ('0','1'), '通信'),
     PreferenceSpec('legacy_novel_thumbnail_auto', '旧ライブラリの小説サムネイルを自動取得', '1', ('0','1'), '通信'),
     PreferenceSpec('pixiv_actions_enabled', 'Pixiv操作（ブクマ・フォロー）', '1', ('0','1'), '通信'),

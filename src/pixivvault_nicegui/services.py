@@ -262,8 +262,6 @@ class ApplicationServices:
         self._bookmark_restored_identity = None
         self._bookmark_restored_reader = None
         self._viewer_bookmark_sync = None
-        self._bookmark_verified_identity = None
-        self._bookmark_verified_reader = None
         self.bookmark_cache_persist_failed = False
         self.preferences_root = preferences_root
         self.discovery_root = discovery_root
@@ -612,7 +610,6 @@ class ApplicationServices:
         self._library_refresh_lock = asyncio.Lock()
         self._bookmark_refresh_sequence = 0
         self._bookmark_refresh_publication = None
-        self._bookmark_automatic_refresh = None
         if library_readonly_db is not None:
             from .library_repository import ReadonlyLibraryRepository
             from .local_media_adapter import ReadonlyLocalMediaCatalog
@@ -3997,7 +3994,7 @@ class ApplicationServices:
         return (kind, target) in ids
 
     def bookmark_remote_snapshot(self):
-        """Offline SQLite cache if opted in; otherwise synthetic demo entries."""
+        """Return the published bookmark list, without initiating a refresh."""
         if self.closing:
             raise RuntimeError("application services are closed")
         return self._cached_remote_bookmarks
@@ -4060,7 +4057,7 @@ class ApplicationServices:
             reader = self.live_client
             def checkpoint():
                 if self.closing or self.live_client is not reader or not self.bookmark_auto_refresh_enabled():
-                    raise RuntimeError('bookmark reader changed or automatic refresh disabled')
+                    raise RuntimeError('bookmark reader changed or cache restore disabled')
 
             def verify():
                 with request_scope(checkpoint=checkpoint, wait_for_local_read_gate=True):
@@ -4079,8 +4076,6 @@ class ApplicationServices:
                 raise RuntimeError('bookmark reader changed')
             if (self.save_exports is not None and self.save_exports.account not in (None, account)):
                 raise RuntimeError('bookmark export account differs')
-            self._bookmark_verified_reader = reader
-            self._bookmark_verified_identity = account
             try:
                 def read_with_revision():
                     try:
@@ -4125,42 +4120,24 @@ class ApplicationServices:
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
                                      return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
                                      _batch_routes=None):
-        """Publish complete bookmark routes and their verified export account."""
+        """Restore the saved list on open, or fetch complete routes on request."""
         if _batch_routes and not return_batch_input:
             raise ValueError('scoped bookmark read requires a batch')
-        if (not automatic or expected_account is not None or return_account or return_batch_input
-                or _verified_scope is not None or _checkpoint is not None or _progress is not None):
-            return await self._refresh_bookmark_cache(
-                automatic=automatic, expected_account=expected_account, return_account=return_account,
-                return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint,
-                _progress=_progress, _batch_routes=_batch_routes)
+        if automatic:
+            if (expected_account is not None or return_account or return_batch_input
+                    or _verified_scope is not None or _checkpoint is not None or _progress is not None):
+                raise ValueError('automatic bookmark restore only accepts a view snapshot')
+            # A stale or missing list is not permission to enumerate every
+            # remote route. Restoring durable data still checks its owner.
+            if self.bookmark_remote_snapshot() is None:
+                await self.restore_bookmark_cache()
+            return self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
+        return await self._refresh_bookmark_cache(
+            expected_account=expected_account, return_account=return_account,
+            return_batch_input=return_batch_input, _verified_scope=_verified_scope, _checkpoint=_checkpoint,
+            _progress=_progress, _batch_routes=_batch_routes)
 
-        # Automatic views share a result, without serializing the library or
-        # making a caller with explicit execution/stop ownership join it.
-        reader = self.live_client
-        active = self._bookmark_automatic_refresh
-        if active is not None and active[0] is reader:
-            return await asyncio.shield(active[1])
-        future = asyncio.get_running_loop().create_future()
-        active = (reader, future)
-        self._bookmark_automatic_refresh = active
-        try:
-            result = await self._refresh_bookmark_cache(automatic=True)
-        except asyncio.CancelledError:
-            future.cancel()
-            raise
-        except Exception as error:
-            future.set_exception(error)
-            future.exception()  # The owner propagates the error even with no followers.
-            raise
-        else:
-            future.set_result(result)
-            return result
-        finally:
-            if self._bookmark_automatic_refresh is active:
-                self._bookmark_automatic_refresh = None
-
-    async def _refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
+    async def _refresh_bookmark_cache(self, *, expected_account=None, return_account=False,
                                       return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
                                       _batch_routes=None):
         from .batch_engine import BookmarkRunInput
@@ -4200,15 +4177,6 @@ class ApplicationServices:
                 _checkpoint()
             if self.closing:
                 raise RuntimeError('application services are closed')
-            if automatic:
-                from datetime import datetime
-                try:
-                    age = (datetime.now() - datetime.fromisoformat(self.bookmark_cache_fetched_at)).total_seconds()
-                except (TypeError, ValueError):
-                    age = None
-                if (not self.bookmark_auto_refresh_enabled() or
-                        (self._cached_remote_bookmarks is not None and age is not None and age < 120)):
-                    return self.bookmark_remote_snapshot(), self.bookmark_local_snapshot()
             self._bookmark_refresh_sequence += 1
             sequence = self._bookmark_refresh_sequence
             reader = self.live_client
@@ -4251,10 +4219,7 @@ class ApplicationServices:
         if reader is not None:
             from .bookmark_remote_adapter import fetch_all_bookmarks
 
-            verified_account = (self._bookmark_verified_identity if automatic
-                and self._bookmark_verified_reader is reader
-                and getattr(reader, '_verified_identity', None) == self._bookmark_verified_identity
-                else None)
+            verified_account = None
             if _verified_scope is not None:
                 require_same_account(expected_account, _verified_scope.verify_current(self))
                 verified_account = _verified_scope.account_id

@@ -49,7 +49,7 @@ EXTENSION_STATUS_LABELS = {
 }
 
 UNAVAILABLE_REASONS = {
-    'bookmark_auto_refresh': 'この起動では自動更新の設定を保存できません。',
+    'bookmark_auto_refresh': 'この起動では保存済みブックマーク一覧の読み込み設定を保存できません。',
     'extension_bridge_enabled': 'この起動では拡張機能から受け取った作品を保存できません。作品の保存先フォルダを確認してください。',
     'pixiv_actions_enabled': 'この起動ではPixiv操作の設定を変更できません。',
     'api_retry_count': 'この保存経路は停止して確認後に再試行します。通信の自動再送は未対応です。',

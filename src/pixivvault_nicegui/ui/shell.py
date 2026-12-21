@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 
 from nicegui import app, ui
 
@@ -74,11 +75,15 @@ class DemoShell:
         self.learning = None
         self.library = None
         self.bookmarks_host = None
+        self._startup_bookmarks_host = None
+        self._startup_bookmarks_timer = None
+        self._startup_bookmarks_version = None
         self.failed_records = None
         self.duplicate_view = None
         self.recommend_view = None
         self.personal_view = None
         self.preferences_view = None
+        self._startup_preferences_view = None
         self.profile_view = None
         self.get_recovery_view = None
         self.request_status_view = None
@@ -204,8 +209,7 @@ class DemoShell:
                         settings = ui.button(icon='settings', color=None, on_click=self.open_preferences).classes(
                             'pv-hbtn').props('flat round data-testid=preferences-open aria-label=設定')
                         control_tooltip(settings, '設定')
-                        settings.set_enabled(getattr(services, 'preferences', None) is not None
-                                             or getattr(services, 'native_profile', None) is not None)
+                        settings.set_enabled(self._preferences_available())
                         automation = ui.button(icon='autorenew', color=None,
                                                on_click=lambda: self.automation.open()).classes(
                             'pv-hbtn pv-hit28').props(
@@ -244,7 +248,6 @@ class DemoShell:
             # 閲覧履歴（元 gui.py の閲覧履歴ボタン）は学習タブを開かずに、起動時から件数を出してダイアログを開く。
             if self._starting():
                 self.view_history_button.disable()
-                settings.disable()
                 automation.disable()
                 self._startup_notice = ui.label('保存作品とうごイラを確認中です。作者の検索・選択ができます。').props(
                     'role=status data-testid=startup-check')
@@ -257,12 +260,12 @@ class DemoShell:
         # 起動直後のタブは元 TAB_INITIAL（ダウンロード）。--tab で変えられる。
         # ランキングは開いたときに初回取得する（元 on_tab_open）ので、先に有効化しない。
         initial = getattr(services, 'startup_tab', None) or shell_tab_key(TAB_INITIAL)
-        # Download alone is available until Native media recovery. Preserve
-        # the old startup destinations and the existing bookmark destination.
+        # Download and read-only bookmarks are responsive during Native
+        # media recovery. Preserve the other configured destinations.
         default_tab = shell_tab_key(TAB_INITIAL)
         self._deferred_startup_tab = (
             initial if self._starting() and initial != default_tab
-            and initial in _DEFERRED_STARTUP_TABS else None
+            and initial in _DEFERRED_STARTUP_TABS and not self._tab_available(initial) else None
         )
         if initial in PROCESSES or not self._tab_available(initial):
             initial = shell_tab_key(TAB_INITIAL)
@@ -296,11 +299,27 @@ class DemoShell:
         with self.root:
             self._build_view_history()
         self.view_history_button.enable()
-        self.automation.settings_button.enable()
+        if self._preferences_available():
+            self.automation.settings_button.enable()
         self.automation.button.enable()
         for key, button in self.buttons.items():
             button.set_enabled(self._tab_available(key))
-        self.job_views['download'].finish_startup()
+        download = self.job_views.get('download')
+        if download is not None:
+            download.finish_startup()
+        if getattr(self, '_startup_preferences_view', None) is not None:
+            view = self._startup_preferences_view
+            if view.opened:
+                view.status.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
+        if getattr(self, '_startup_bookmarks_host', None) is not None:
+            query = self._startup_bookmarks_host.state.query
+            self._close_startup_bookmarks()
+            if self.active_tab == 'bookmarks':
+                with self.content:
+                    self._ensure_bookmarks_host()
+                    self.bookmarks_host.set_active(True)
+                    if query:
+                        self.bookmarks_host.bookmarks.search_input.set_value(query)
         deferred_tab = self._deferred_startup_tab
         self._deferred_startup_tab = None
         if (deferred_tab is not None and self.active_tab == shell_tab_key(TAB_INITIAL)
@@ -500,8 +519,27 @@ class DemoShell:
             else:
                 dialog.delete()
 
+    def _preferences_available(self):
+        return (getattr(self.services, 'preferences', None) is not None
+                or (not self._starting() and getattr(self.services, 'native_profile', None) is not None))
+
     def open_preferences(self, *, focus_key=None):
-        if self.closed or self._starting():
+        if self.closed or not self._preferences_available():
+            return
+        if self._starting():
+            from .preferences_view import PreferencesView, SPEC_BY_KEY
+
+            if self._startup_preferences_view is None:
+                # Use the same Settings view with a single read capability.
+                # No profile, action callbacks, or backing-store write API.
+                snapshot_only = SimpleNamespace(snapshot=self.services.preferences.snapshot)
+                reason = '保存作品の確認中は変更できません。'
+                self._startup_preferences_view = PreferencesView(
+                    snapshot_only, unavailable_reasons=dict.fromkeys(SPEC_BY_KEY, reason))
+            view = self._startup_preferences_view
+            view.open(focus_key=focus_key)
+            if view.snapshot is not None:
+                view.status.set_text('保存作品を確認中です。設定の確認だけできます。')
             return
         profile = getattr(self.services, 'native_profile', None)
         if profile is not None and self.profile_view is None:
@@ -709,7 +747,7 @@ class DemoShell:
         dialog.reflect_uid_file_at_startup()
 
     def _tab_available(self, tab: str) -> bool:
-        if self._starting() and tab != 'download':
+        if self._starting() and tab not in ('download', 'bookmarks'):
             return False
         services = self.services
         profile = getattr(services, 'profile_root', None) is not None
@@ -741,6 +779,86 @@ class DemoShell:
         if managed is not None:
             managed.refresh()
 
+    def _startup_bookmark_token(self):
+        # Only accept an already published snapshot belonging to the current,
+        # verified live reader. This never opens a disk cache or verifies a Cookie.
+        services = self.services
+        reader = getattr(services, 'live_client', None)
+        identity = getattr(reader, '_verified_identity', None)
+        if reader is None or identity is None:
+            return None
+        token = services.bookmark_snapshot_token()
+        if token is None:
+            return None
+        publication = getattr(services, '_bookmark_refresh_publication', None)
+        if publication is not None and publication[2] is token:
+            scope = publication[1]
+            if scope is not None and scope.reader is reader and scope.account_id == identity:
+                return token
+        elif (getattr(services, '_bookmark_restored_reader', None) is reader
+              and getattr(services, '_bookmark_restored_identity', None) == identity):
+            return token
+        return None
+
+    def _refresh_startup_bookmarks(self):
+        view = self._startup_bookmarks_host
+        if self.closed or self.services.closing or view is None:
+            return
+        token = self._startup_bookmark_token()
+        if token is not self._startup_bookmarks_version:
+            if token is None:
+                from ..bookmark_state import BookmarkState
+
+                view.state.close()
+                view.state = BookmarkState()
+            else:
+                view.state.adopt_cache(self.services.bookmark_remote_snapshot(),
+                                       self.services.bookmark_local_snapshot(),
+                                       self.services.bookmark_cache_fetched_at)
+            self._startup_bookmarks_version = token
+            view.refresh()
+        if view.state.has_remote_cache:
+            message = '保存作品を確認中です。保存済みの一覧だけ表示しています。'
+        elif self._startup.failed:
+            message = '保存作品を確認できませんでした。ブックマーク一覧の読み込みを保留しています。'
+        else:
+            message = '保存作品を確認中です。ブックマーク一覧を読み込む準備をしています。'
+        view.persistence_status.set_text(message)
+
+    def _ensure_startup_bookmarks(self):
+        if self._startup_bookmarks_host is None:
+            from ..bookmark_state import BookmarkState
+            from .bookmark_view import BookmarkView
+
+            # Existing bookmark surface, but no image, open, refresh, author,
+            # download, or other callbacks that could do native work.
+            view = BookmarkView(BookmarkState(), standalone=True, can_open=lambda _: False)
+            with self.content:
+                view.apply_card_size(self.card_size)
+                view.render()
+                view.retry.disable()
+                self._startup_bookmarks_timer = ui.timer(1.0, self._refresh_startup_bookmarks)
+            self._startup_bookmarks_host = view
+        self._refresh_startup_bookmarks()
+
+    def _close_startup_bookmarks(self):
+        if self._startup_bookmarks_timer is not None:
+            self._startup_bookmarks_timer.cancel()
+            self._startup_bookmarks_timer = None
+        if self._startup_bookmarks_host is not None:
+            self._startup_bookmarks_host.close()
+            self._startup_bookmarks_host.root.delete()
+            self._startup_bookmarks_host = None
+        self._startup_bookmarks_version = None
+
+    def _ensure_bookmarks_host(self):
+        if self.bookmarks_host is None:
+            from .library_view import LibraryView
+            with self.content:
+                self.bookmarks_host = LibraryView(
+                    self.services, card_size=self.card_size, on_size_change=self.change_card_size,
+                    navigation_view='bookmarks', opening_bookmarks=True)
+
     def show(self, tab: str) -> None:
         if self.closed or tab == self.active_tab or not self._tab_available(tab):
             return
@@ -755,8 +873,11 @@ class DemoShell:
             self.gallery.set_viewer_active(False)
         if previous == 'library' and self.library is not None:
             self.library.set_active(False)
-        if previous == 'bookmarks' and self.bookmarks_host is not None:
-            self.bookmarks_host.set_active(False)
+        if previous == 'bookmarks':
+            if self.bookmarks_host is not None:
+                self.bookmarks_host.set_active(False)
+            if self._startup_bookmarks_host is not None:
+                self._startup_bookmarks_host.set_active(False)
         if previous == 'failed' and self.failed_records is not None:
             self.failed_records.set_active(False)
         if previous in self.job_views:
@@ -786,12 +907,12 @@ class DemoShell:
                     self.library = LibraryView(self.services, card_size=self.card_size,
                                            on_size_change=self.change_card_size,on_premium_search=self.open_premium_search, navigation_view="downloaded",
                                            on_open_preferences=self.open_preferences)
-        if tab == 'bookmarks' and self.bookmarks_host is None:
-            from .library_view import LibraryView
-            with self.content:
-                self.bookmarks_host = LibraryView(
-                    self.services, card_size=self.card_size, on_size_change=self.change_card_size,
-                    navigation_view='bookmarks', opening_bookmarks=True)
+        if tab == 'bookmarks':
+            if self._starting():
+                self._ensure_startup_bookmarks()
+            else:
+                self._close_startup_bookmarks()
+                self._ensure_bookmarks_host()
         if tab == 'recommend' and self.recommend_view is None:
             from .recommend_view import RecommendView
             with self.content:
@@ -868,6 +989,12 @@ class DemoShell:
             self.library.root.set_visibility(tab == "library")
             if tab == "library":
                 self.library.set_active(True)
+        if self._startup_bookmarks_host is not None:
+            view = self._startup_bookmarks_host
+            if tab == 'bookmarks':
+                self._refresh_startup_bookmarks()
+                view.set_active(True)
+            view.root.set_visibility(tab == 'bookmarks')
         if self.bookmarks_host is not None:
             self.bookmarks_host.root.set_visibility(tab == "bookmarks")
             if tab == "bookmarks":
@@ -993,6 +1120,7 @@ class DemoShell:
             self.library.close()
         if self.bookmarks_host is not None:
             self.bookmarks_host.close()
+        self._close_startup_bookmarks()
         if self.learning is not None:
             self.learning.close()
         if self.failed_records is not None:
@@ -1002,7 +1130,8 @@ class DemoShell:
             self.duplicate_view.close()
         if self.recommend_view is not None:
             self.recommend_view.close()
-        for view in (self.personal_view, self.preferences_view, self.profile_view, self.following_view):
+        for view in (self.personal_view, self.preferences_view, self._startup_preferences_view,
+                     self.profile_view, self.following_view):
             if view is not None:
                 view.close()
         for view in self.job_views.values():

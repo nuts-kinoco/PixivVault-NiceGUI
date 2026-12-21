@@ -1,6 +1,5 @@
 import pytest
 import asyncio
-from threading import Event
 from nicegui import Client, core, ui
 
 from pixivvault_nicegui.services import ApplicationServices
@@ -99,45 +98,51 @@ async def test_failed_refresh_preserves_durable_snapshot_and_empty_success_repla
 
 
 @pytest.mark.asyncio
-async def test_ui_restores_verified_stale_cache_before_network_listing(tmp_path, monkeypatch):
+@pytest.mark.parametrize(('empty', 'already_verified'), [(False, False), (False, True), (True, False)])
+async def test_ui_cold_start_restores_stale_cache_without_network_listing(
+        tmp_path, monkeypatch, empty, already_verified):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     root = tmp_path / 'preferences'
+    timestamp = '2020-01-01T00:00:00'
     first = ApplicationServices(live_client=FakeSource(), preferences_root=root)
     try:
         await first.refresh_bookmark_cache()
         store = first._bookmark_cache_store
-        assert store.write('12', '2020-01-01T00:00:00', first._remote_records,
+        assert store.write('12', timestamp, () if empty else first._remote_records,
                            expected_revision=store.revision())
     finally:
         first.close()
-    class Slow(FakeSource):
-        def __init__(self):
-            super().__init__()
-            self.entered, self.release = Event(), Event()
-        def get_bookmarked_works(self, identity, rest_type):
-            self.entered.set()
-            assert self.release.wait(5)
-            yield from super().get_bookmarked_works(identity, rest_type)
-    source = Slow()
+    source = FakeSource()
+    if already_verified:
+        source._verified_identity = '12'
     services = ApplicationServices(live_client=source, preferences_root=root)
     client = Client(ui.page('/_ac_persist_restore'))
     view = None
-    async def wait_for(predicate):
-        async def poll():
-            while not predicate(): await asyncio.sleep(.01)
-        await asyncio.wait_for(poll(), 5)
+
+    async def wait_for_refresh():
+        async with asyncio.timeout(5):
+            while view._bookmark_refreshing:
+                await asyncio.sleep(.005)
+
     try:
         with client:
-            view = LibraryView(services)
-            view.show_subview('bookmarks')
-            await wait_for(source.entered.is_set)
-            assert {c.work_id for c in view.bookmark_state.items} == {'202', '203'}
+            view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
+            view.set_active(True)
+            await wait_for_refresh()
+            assert view.bookmark_state.has_remote_cache
+            assert view.bookmark_state.status == ('empty' if empty else 'ready')
+            assert {c.work_id for c in view.bookmark_state.items} == (set() if empty else {'202', '203'})
             assert view.bookmarks.freshness.text == '最終更新: 2020-01-01 00:00'
-            source.release.set()
-            await wait_for(lambda: not view._bookmark_refreshing)
+            assert source.calls == ([] if already_verified else ['identity'])
+
+            view.set_active(False)
+            view.set_active(True)
+            await wait_for_refresh()
+            assert view.bookmark_state.loaded_at == timestamp
+            assert source.calls == ([] if already_verified else ['identity'])
     finally:
-        source.release.set()
-        if view: view.close()
+        if view:
+            view.close()
         client.delete()
         services.close()
 
@@ -190,4 +195,60 @@ async def test_unowned_cache_is_not_modified_and_does_not_block_refresh(tmp_path
         assert services.bookmark_remote_snapshot()
         assert path.read_bytes() == original
     finally:
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_two_cold_views_share_durable_restore_and_dont_list(tmp_path, monkeypatch):
+    from threading import Event
+
+    class HeldSource(FakeSource):
+        def __init__(self):
+            super().__init__()
+            self.waiting, self.resume = Event(), Event()
+
+        def verify_identity(self):
+            self.waiting.set()
+            assert self.resume.wait(5)
+            return super().verify_identity()
+
+    async def wait_until(predicate):
+        async with asyncio.timeout(5):
+            while not predicate():
+                await asyncio.sleep(.005)
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    root = tmp_path / 'preferences'
+    initial = ApplicationServices(live_client=FakeSource(), preferences_root=root)
+    try:
+        await initial.refresh_bookmark_cache()
+        store = initial._bookmark_cache_store
+        stamp = '2020-01-01T00:00:00'
+        assert store.write('12', stamp, initial._remote_records, expected_revision=store.revision())
+    finally:
+        initial.close()
+    source = HeldSource()
+    services = ApplicationServices(live_client=source, preferences_root=root)
+    clients = [Client(ui.page(f'/_ac_cold_views_{i}')) for i in range(2)]
+    views = []
+    try:
+        for client in clients:
+            with client:
+                view = LibraryView(services, navigation_view='bookmarks', opening_bookmarks=True)
+                views.append(view)
+                view.set_active(True)
+        await wait_until(source.waiting.is_set)
+        assert all(view._bookmark_refreshing for view in views)
+        source.resume.set()
+        await wait_until(lambda: all(not view._bookmark_refreshing for view in views))
+        assert source.calls == ['identity']
+        for view in views:
+            assert view.bookmark_state.loaded_at == stamp
+            assert {card.work_id for card in view.bookmark_state.items} == {'202', '203'}
+    finally:
+        source.resume.set()
+        for view in views:
+            view.close()
+        for client in clients:
+            client.delete()
         services.close()

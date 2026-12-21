@@ -40,7 +40,7 @@ async def wait_until(predicate, timeout=18):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', ('configured', 'first-open', 'setting-off', 'media-failure', 'unknown-intent', 'fresh-429', 'transient-503', 401, 403, 429))
-async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(tmp_path, recovery, scenario):
+async def test_native_bookmark_open_local_only_and_explicit_refresh_uses_normal_saved_reader(tmp_path, recovery, scenario):
     binding, local, shared, saved, _, _, _, payload = recovery
     routes = []
     if type(scenario) is int:
@@ -90,10 +90,10 @@ async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(t
     try:
         with client:
             shell = DemoShell(services)
-            assert shell.active_tab == 'download' and not routes
+            assert shell.active_tab == services.startup_tab and not routes
             await shell._finish_startup()
             if scenario == 'media-failure':
-                assert not services.media_startup.ready and shell.active_tab == 'download' and not routes
+                assert not services.media_startup.ready and shell.active_tab == services.startup_tab and not routes
                 return
             if scenario == 'first-open':
                 assert shell.active_tab == 'download' and shell.bookmarks_host is None and not routes
@@ -101,19 +101,28 @@ async def test_native_bookmark_first_open_and_landing_uses_normal_saved_reader(t
             assert shell.active_tab == 'bookmarks'
             view = shell.bookmarks_host
             await wait_until(lambda: not view._bookmark_refreshing)
-            if scenario == 'setting-off':
-                assert not routes and not view.bookmark_state.has_remote_cache
-            elif scenario == 'unknown-intent':
+            # Landing and ordinary tab navigation are cache-only. Test the
+            # existing stop/refusal behavior on the deliberate Update action.
+            assert not routes and not view.bookmark_state.has_remote_cache
+            assert not view.bookmark_state.fetch_failed
+            if scenario == 'unknown-intent':
+                assert shared.gate.inflight_path.read_bytes() == _INFLIGHT_BYTES
+            view.bookmarks.request_refresh()
+            await wait_until(lambda: not view._bookmark_refreshing)
+            if scenario == 'unknown-intent':
                 assert not routes and not view.bookmark_state.has_remote_cache
                 assert view.bookmark_state.fetch_failed and shared.gate.inflight_path.read_bytes() == _INFLIGHT_BYTES
             elif scenario == 'fresh-429':
                 assert routes == ['route'] and not view.bookmark_state.has_remote_cache
                 assert view.bookmark_state.fetch_failed and services.process_rate_stopped
+                view.bookmarks.request_refresh()
+                await wait_until(lambda: not view._bookmark_refreshing)
+                assert routes == ['route']  # latched 429 cannot send again
             elif scenario == 'transient-503':
                 # Four unique routes, one failure, no hidden repeat of the failed route.
                 assert routes == ['route'] * 4 and view.bookmark_state.fetch_failed
                 assert not view.bookmark_state.has_remote_cache
-                view.refresh_bookmarks()  # user deliberately retries the normal route
+                view.bookmarks.request_refresh()  # deliberate retry, never tab open
                 await wait_until(lambda: not view._bookmark_refreshing)
                 assert routes == ['route'] * 8 and view.bookmark_state.status == 'empty'
             elif type(scenario) is int:
@@ -182,6 +191,9 @@ async def test_bookmark_wait_reports_stage_times_out_without_publishing_or_sendi
             monkeypatch.setattr(LibraryView, '_bookmark_view_timeout', 0.75)
             view = LibraryView(services)
             view.show_subview('bookmarks')
+            await wait_until(lambda: not view._bookmark_refreshing)
+            assert not calls and not view.bookmark_state.has_remote_cache
+            view.bookmarks.request_refresh()  # timeout contract on deliberate Update
             assert await asyncio.to_thread(entered_identity.wait, 1)
             await wait_until(lambda: view.bookmark_state.fetch_stage == 'identity')
             assert view.bookmarks.message.text == BOOKMARK_WAIT_MESSAGES['identity']
