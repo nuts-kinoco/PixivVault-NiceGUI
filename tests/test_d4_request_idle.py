@@ -34,6 +34,34 @@ def test_request_idle_poll_does_not_update_elements(monkeypatch):
         client.delete()
 
 
+def test_unchanged_stop_is_not_announced_again(monkeypatch):
+    class Policy:
+        def progress_snapshot(self):
+            return [dict(phase='stopped', attempt=1, limit=1, status=403,
+                         stop_cause='durable_gate', notice_id='stop', gate_owners=('shared',))]
+
+    client = Client(ui.page('/_d4_request_stop_idle'))
+    try:
+        with client:
+            view = RequestStatusView(Policy(), compact=True)
+            try:
+                updates = []
+                original = Element.update
+
+                def record_update(element):
+                    updates.append(element)
+                    return original(element)
+
+                monkeypatch.setattr(Element, 'update', record_update)
+                view.refresh()
+                view.refresh()
+                assert updates == []
+            finally:
+                view.close()
+    finally:
+        client.delete()
+
+
 @pytest.mark.parametrize('failed_only', [False, True])
 def test_queue_idle_poll_does_not_update_elements(monkeypatch, failed_only):
     class Jobs:
