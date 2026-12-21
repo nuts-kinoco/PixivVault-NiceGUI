@@ -21,6 +21,7 @@ from pixivvault_nicegui.ui.novel_save_view import NovelDownloadView
     ("403", "123", "456", "HTTP 403"),
     ("429", "123", "456", "HTTP 429"),
     ("stopped", "123", "456", "取得停止中です"),
+    ("stopped_403", "123", "456", "アプリから解除できません"),
     ("stopped_429", "123", "456", "取得停止中です"),
     ("policy_429", "123", "456", "取得停止中です（HTTP 429）"),
     ("gate_unavailable", "123", "456", "取得停止の記録を確認できない"),
@@ -40,8 +41,8 @@ async def test_novel_lookup_distinguishes_actual_failure_paths(monkeypatch, case
         calls.append(args)
         if case in {"401", "404", "403", "429"}:
             raise HTTPStatusRejected(int(case))
-        if case in {"stopped", "stopped_429"}:
-            raise ManagedNetworkStopped(401 if case == "stopped" else 429)
+        if case in {"stopped", "stopped_403", "stopped_429"}:
+            raise ManagedNetworkStopped(401 if case == "stopped" else 403 if case == "stopped_403" else 429)
         if case == "policy_429":
             error = HTTPStatusRejected(429)
             error.process_rate_stopped = True
@@ -69,9 +70,34 @@ async def test_novel_lookup_distinguishes_actual_failure_paths(monkeypatch, case
             view.author_input.set_value(author)
             assert await view.lookup() is False
             assert (expected in view.notice.text, "private-marker" not in view.notice.text) == (True, True)
+            if case == "policy_429":
+                assert "再起動が必要" in view.notice.text
             assert calls == ([] if case.endswith(("empty", "invalid")) else [(work, author)])
             assert view.selection is None
             assert not view.submit_button.enabled
+        finally:
+            view.close()
+            client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error, expected", [
+    (ManagedNetworkStopped(403), "アプリから解除できません"),
+    (ManagedNetworkGateStorageError(), "確認できません"),
+])
+async def test_catalog_reports_stopped_or_unknown_without_retry(monkeypatch, error, expected):
+    monkeypatch.setattr(socket.socket, "connect", lambda *_args: pytest.fail("unexpected network"))
+    def fail_catalog(*_args, **_kwargs):
+        raise error
+    services = SimpleNamespace(novel_jobs=object(), novel_fixture_source=PinnedNovelSource(SimpleNamespace(), {}),
+                               novel_catalog_page=fail_catalog, closing=False)
+    client = Client(ui.page("/_d4_novel_catalog_stop"))
+    with client:
+        view = NovelDownloadView(services, navigate=lambda _: None)
+        try:
+            await view.load_catalog('show')
+            assert expected in view.notice.text
+            assert '再試行' not in view.notice.text
         finally:
             view.close()
             client.delete()

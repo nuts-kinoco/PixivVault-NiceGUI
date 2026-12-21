@@ -45,10 +45,11 @@ def valid_novel_id(value):
 
 
 class ManagedNovelError(JobFailure, ValueError):
-    def __init__(self, *, reason_code="runner_failed", lookup_reason=None):
+    def __init__(self, *, reason_code="runner_failed", lookup_reason=None, lookup_status=None):
         super().__init__("managed novel operation failed", reason_code=reason_code)
         # Transient UI reason only; the durable job code stays unchanged.
         self.lookup_reason = lookup_reason
+        self.lookup_status = lookup_status if lookup_status in (401, 403, 429) else None
 
 
 def novel_lookup_reason(error):
@@ -195,7 +196,8 @@ class PinnedNovelSource:
             lookup_reason = novel_lookup_reason(error)
             if isinstance(error, HTTPStatusRejected) or stop_code(error):
                 raise ManagedNovelError(reason_code=job_failure_code(error),
-                                        lookup_reason=lookup_reason) from None
+                                        lookup_reason=lookup_reason,
+                                        lookup_status=getattr(error, 'status_code', None)) from None
             raise ManagedNovelError(lookup_reason=lookup_reason) from None
 
 

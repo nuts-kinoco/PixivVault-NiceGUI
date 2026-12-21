@@ -1,0 +1,6 @@
+﻿# D4 stop notice: novel and existing header evidence
+
+- `r6-10`: 3 failures reproduced: process 429 omitted restart, catalog durable 403 looked like ordinary authentication, and unknown gate state looked like an ordinary failure.
+- `r6-14`: 33 passed across novel lookup/catalog and existing D4 bookmark, stop, ranking and recommendation checks. The 403 status passes through a transient lookup field; durable job codes and stop records are unchanged.
+- `r6-12`: 28 passed, 4 failed in `test_dots_learning_stop.py`. Those four expect HTTP codes in the compact heading; `test_d001_d002_ui_20261127.py` and `test_db_banner_context_20261214.py` assert exact compact headings without the codes, while the codes appear in `stop_reason`. This conflict has not been resolved or accepted; no existing assertion has been removed.
+- Remaining: inventory and verify other stop screens and 10-tab combinations; these checks do not establish Native acceptance.
