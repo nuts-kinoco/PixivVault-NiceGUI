@@ -5,6 +5,7 @@ from pixivvault_nicegui.recommendation_state import (
 import pytest
 from pixivvault_nicegui.recommendation_acquisition import PixivRecommendationAdapter
 from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient
+from pixivvault_nicegui.request_policy import read_operation_owner
 
 
 class Source:
@@ -58,7 +59,13 @@ def test_adapter_distinguishes_empty_body_from_reader_failure():
         get_recommendation_work = LivePixivReadClient.get_recommendation_work
         def require_identity(self): return '1'
         def _json(self, kind, url, *, deadline): return None
-    assert PixivRecommendationAdapter(Reader()).detail('11') is None
+    with read_operation_owner(lambda: True):
+        assert PixivRecommendationAdapter(Reader()).detail('11') is None
+        class FailingReader(Reader):
+            def _json(self, kind, url, *, deadline):
+                raise OSError('reader failure')
+        with pytest.raises(OSError):
+            PixivRecommendationAdapter(FailingReader()).detail('11')
 
 
 def test_missing_cached_cards_obey_display_limit(tmp_path):
