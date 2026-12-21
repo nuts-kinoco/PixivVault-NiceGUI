@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import os
 import sqlite3
-from threading import RLock
+from threading import Event, RLock
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,8 +106,10 @@ class DerivedTagStore:
 class DerivedTagWorker:
     """One explicitly enabled worker; a stop invalidates any in-flight result."""
 
-    def __init__(self, store, predict, is_current):
+    def __init__(self, store, predict, is_current, *, can_run=lambda: True):
         self.store, self.predict, self.is_current = store, predict, is_current
+        self.can_run = can_run
+        self._wake = Event()
         self._lock = RLock()
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-derived-tags')
         self._epoch = 0
@@ -141,9 +143,7 @@ class DerivedTagWorker:
         """Create the work list on the worker, never on the UI thread."""
         with self._lock:
             if self._closed or self._paused or (self._future is not None and not self._future.done()):
-                result = Future()
-                result.set_result(0)
-                return result
+                return None
             epoch = self._epoch
             self._future = self._executor.submit(self._run_plan, build, epoch)
             return self._future
@@ -168,10 +168,17 @@ class DerivedTagWorker:
         with self._lock:
             self._completed, self._total = 0, len(identities)
         for identity in identities:
-            with self._lock:
-                if self._closed or self._paused or epoch != self._epoch:
+            while True:
+                with self._lock:
+                    if self._closed or self._paused or epoch != self._epoch:
+                        return completed
+                if not self.can_run():
+                    self._wake.wait(.25)
+                    self._wake.clear()
+                    continue
+                completed += bool(self._run(identity, epoch))
+                if self.can_run():
                     break
-            completed += bool(self._run(identity, epoch))
             with self._lock:
                 self._completed = completed
         return completed
@@ -182,7 +189,7 @@ class DerivedTagWorker:
 
     def _run(self, identity, epoch):
         try:
-            if not self.is_current(identity):
+            if not self.can_run() or not self.is_current(identity):
                 return False
             if self.store.read(identity) is not None:
                 return False
@@ -200,16 +207,22 @@ class DerivedTagWorker:
         with self._lock:
             self._paused = True
             self._epoch += 1
+            self._wake.set()
 
     def resume(self):
         with self._lock:
             if not self._closed:
                 self._paused = False
+                self._wake.set()
+
+    def wake(self):
+        self._wake.set()
 
     def close(self):
         with self._lock:
             self._closed = True
             self._epoch += 1
+            self._wake.set()
         self._executor.shutdown(wait=True, cancel_futures=False)
 
 
@@ -219,7 +232,7 @@ class SavedTagBackfill:
     def __init__(self, store, writer, tagger, library_snapshot, enabled, *, idle=lambda: True):
         self.store, self.writer, self.tagger = store, writer, tagger
         self.library_snapshot, self.enabled, self.idle = library_snapshot, enabled, idle
-        self.worker = DerivedTagWorker(store, self._predict, self._current)
+        self.worker = DerivedTagWorker(store, self._predict, self._current, can_run=idle)
 
     @staticmethod
     def _model_generation(fingerprint):
@@ -227,10 +240,12 @@ class SavedTagBackfill:
         # those rules change so old predictions immediately become stale.
         return json.dumps([fingerprint, 'wd-general-035-character-085-v1']) if fingerprint else None
 
-    def _identities(self):
+    def _identities(self, *, for_display=False):
         from .saved_media_guard import verification_state
         state = verification_state(self.writer)
-        fingerprint = self._model_generation(self.tagger.metadata_fingerprint())
+        fingerprint_reader = (getattr(self.tagger, 'try_current_fingerprint', None)
+                              if for_display else None) or self.tagger.metadata_fingerprint
+        fingerprint = self._model_generation(fingerprint_reader())
         if state is None or fingerprint is None:
             return ()
         catalog = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
@@ -248,9 +263,9 @@ class SavedTagBackfill:
                                               image_fingerprint, fingerprint))
         return tuple(identities)
 
-    def _current(self, identity, *, require_idle=True):
+    def _current(self, identity, *, require_idle=True, require_enabled=True):
         from .saved_media_guard import verification_state
-        if not self.enabled() or (require_idle and not self.idle()):
+        if (require_enabled and not self.enabled()) or (require_idle and not self.idle()):
             return False
         state = verification_state(self.writer)
         if state is None or self._model_generation(self.tagger.metadata_fingerprint()) != identity.model_fingerprint:
@@ -284,25 +299,21 @@ class SavedTagBackfill:
         return prediction[1]
 
     def start(self):
-        if not self.enabled() or not self.idle():
+        if not self.enabled():
             return None
         return self.worker.submit_plan(self._identities)
 
     def tags_for(self, work_id):
-        if not self.enabled():
-            return None
-        for identity in self._identities():
-            if identity.work_id == str(work_id) and self._current(identity, require_idle=False):
+        for identity in self._identities(for_display=True):
+            if identity.work_id == str(work_id) and self._current(identity, require_idle=False, require_enabled=False):
                 result = self.store.read(identity)
-                return result if self._current(identity, require_idle=False) else None
+                return result if self._current(identity, require_idle=False, require_enabled=False) else None
         return None
 
     def snapshot(self):
-        if not self.enabled():
-            return {}
-        identities = self._identities()
+        identities = self._identities(for_display=True)
         result = self.store.read_many(identities)
-        if not self.enabled() or self._identities() != identities:
+        if self._identities(for_display=True) != identities:
             return {}
         return result
 

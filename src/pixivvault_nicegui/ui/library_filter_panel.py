@@ -190,6 +190,7 @@ class LibraryFilterPanel:
                         ui.label("タグ").classes("pv-library-heading")
                         self.mode_button = ui.button("すべて含む").classes('pv-hit28').props(
                             "flat dense no-caps data-testid=library-filter-mode")
+                    self.include_ai_tags=_FilterCheckbox(self,'include_ai_tags','AIタグも検索に含める').props('data-testid=library-include-ai-tags')
                     self.tag_input = ui.input(placeholder="タグを追加").props(
                         "outlined dense data-testid=library-filter-tag-input maxlength=256")
                     self.tag_input.props["aria-label"] = "絞り込むタグを入力"
@@ -339,7 +340,7 @@ class LibraryFilterPanel:
                 if not number.is_integer() or number<0:return
                 value=int(number)
             except (TypeError,ValueError,OverflowError):return
-        elif name in ('include_r18','exclude_ai','unread_only','unfetched_only'):
+        elif name in ('include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
             if type(value) is not bool:return
             if name=='unfetched_only' and self.subview!='bookmarks':return
         else:return
@@ -410,7 +411,7 @@ class LibraryFilterPanel:
 
     def _sync_toggles(self) -> None:
         filters = self.get_filters()
-        count = len(filters.include) + len(filters.exclude) + len(filters.authors) + sum(bool(v) for v in (filters.date_from,filters.date_to,filters.bookmark_min,not filters.include_r18,filters.exclude_ai,filters.unread_only,filters.unfetched_only))
+        count = len(filters.include) + len(filters.exclude) + len(filters.authors) + sum(bool(v) for v in (filters.date_from,filters.date_to,filters.bookmark_min,not filters.include_r18,filters.exclude_ai,filters.unread_only,filters.unfetched_only,filters.include_ai_tags))
         label = "絞り込み ‹ 閉じる" if self.opened else "絞り込み ›"
         if count:
             label += f" ({count})"
@@ -504,7 +505,7 @@ class LibraryFilterPanel:
         self.tags.clear()
         self.now.clear()
         self.author_chips.clear()
-        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only'):
+        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
             getattr(self,name).set_value(getattr(filters,name))
         # Preserve the exact numeric threshold, including manual values outside
         # the original slider's range; only the visible thumb is clamped.
@@ -525,6 +526,7 @@ class LibraryFilterPanel:
             button.props['aria-pressed'] = str(selected).lower()
             button.props['flat'] = not selected
         self.unfetched_only.set_visibility(self.subview=='bookmarks')
+        self.include_ai_tags.set_visibility(self.subview=='downloaded')
         names=self.get_authors()
         for author in sorted(filters.authors):
             with self.author_chips:
@@ -534,7 +536,8 @@ class LibraryFilterPanel:
         with self.now:
             for active,label in [(bool(filters.date_from or filters.date_to),f'投稿日: {filters.date_from or "…"}〜{filters.date_to or "…"}'),
                 (bool(filters.bookmark_min),f'ブクマ: {filters.bookmark_min}+'),(not filters.include_r18,'R-18除外'),
-                (filters.exclude_ai,'AI除外'),(filters.unread_only,'未読のみ'),(filters.unfetched_only and self.subview=='bookmarks','未取得のみ')]:
+                (filters.exclude_ai,'AI除外'),(filters.unread_only,'未読のみ'),(filters.unfetched_only and self.subview=='bookmarks','未取得のみ'),
+                (filters.include_ai_tags,'AIタグも検索に含める')]:
                 if active:ui.label(label).classes('pv-subtitle')
         for excluded, values in ((False, filters.include), (True, filters.exclude)):
             for tag in sorted(values):

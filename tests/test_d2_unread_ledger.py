@@ -125,6 +125,7 @@ def test_viewer_records_unread_only_after_current_image_load():
     from pixivvault_nicegui.ui.viewer_controller import ViewerController
 
     events = []
+    ai_events = []
     accepted = [False]
     def finish(_token):
         if accepted[0]:
@@ -146,6 +147,7 @@ def test_viewer_records_unread_only_after_current_image_load():
         download_button=SimpleNamespace(set_enabled=lambda *_: None))
     controller.services = SimpleNamespace(managed_downloads=None, record_saved_display=lambda identity: events.append(identity.work_id))
     controller._saved_display_identity = lambda wid, _page: SimpleNamespace(work_id=wid)
+    controller._load_displayed_ai_tags = lambda identity: ai_events.append(identity.work_id)
     controller._viewer_save = SimpleNamespace(busy=False)
     controller.dialog = SimpleNamespace(open=lambda: None)
     controller._record_displayed_work = lambda: None
@@ -156,6 +158,7 @@ def test_viewer_records_unread_only_after_current_image_load():
     controller._image_loaded(SimpleNamespace(args='/media/current'))
     controller._image_loaded(SimpleNamespace(args='/media/current'))
     assert events == ['1']
+    assert ai_events == ['1']
 
 
 def test_unread_write_rolls_back_when_verification_changes_before_commit(tmp_path):

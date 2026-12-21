@@ -399,6 +399,13 @@ class PreferencesView:
             if self.native_profile is not None:
                 self.native_profile.on_conflict = lambda: self.reload_button.set_visibility(True)
         self.dialog.open()
+        if focus_key == 'local_saved_tag_backfill_enabled' and hasattr(self, 'saved_tag_backfill'):
+            self.tagger_group.open()
+            if self.dialog.client.has_socket_connection:
+                target = self.saved_tag_backfill
+                ui.run_javascript(
+                    f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
+                    "el?.scrollIntoView({block:'center'}); el?.querySelector('input')?.focus({preventScroll:true}); })")
         if focus_key in NETWORK_DETAIL_KEYS and self.network_details is not None:
             self.network_details.open()
         if focus_key is not None and focus_key in self.controls and self.dialog.client.has_socket_connection:

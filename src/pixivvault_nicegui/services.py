@@ -293,6 +293,11 @@ class ApplicationServices:
         self._saved_tag_backfill = None
         self._saved_tag_store = None
         self._saved_tag_error = False
+        self._saved_tag_revision = 0
+        self._saved_tag_enabled_state = False
+        self._saved_tag_manual_paused = False
+        self._foreground_lock = RLock()
+        self._foreground_viewers = WeakSet()
         self._unread_lock = RLock()
         self._unread_executor = None
         self._unread_init_future = None
@@ -1637,22 +1642,24 @@ class ApplicationServices:
             return
         enabled = self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'
         with self._saved_tag_lock:
-            if not enabled:
-                if self._saved_tag_backfill is not None:
-                    self._saved_tag_backfill.pause()
-                return
+            if enabled != getattr(self, '_saved_tag_enabled_state', False):
+                self._saved_tag_enabled_state = enabled
+                self._saved_tag_revision = getattr(self, '_saved_tag_revision', 0) + 1
             if self.discovery_root is None or self.managed_downloads is None or self.local_tagger is None:
+                return
+            root = Path(self.discovery_root) / 'd2-tag-backfill'
+            if not enabled and self._saved_tag_backfill is None and not (root / 'd2-derived-tags-v1.sqlite3').exists():
                 return
             if self._saved_tag_backfill is None:
                 from .derived_tags import DerivedTagStore, SavedTagBackfill
                 store = None
                 try:
-                    store = DerivedTagStore(Path(self.discovery_root) / 'd2-tag-backfill')
+                    store = DerivedTagStore(root)
                     backfill = SavedTagBackfill(store, self.managed_downloads, self.local_tagger,
                         self.library_snapshot,
                         lambda: (not self.closing and self.preferences is not None and
                                  self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'),
-                        idle=lambda: self.settled_managed_save_revision() is not None)
+                        idle=self._saved_tag_idle)
                 except Exception:
                     if store is not None:
                         store.close()
@@ -1660,8 +1667,54 @@ class ApplicationServices:
                     return
                 self._saved_tag_store, self._saved_tag_backfill = store, backfill
                 self._saved_tag_error = False
+            if not enabled:
+                self._saved_tag_backfill.pause()
+                return
+            if getattr(self, '_saved_tag_manual_paused', False):
+                return
             self._saved_tag_backfill.resume()
-            self._saved_tag_backfill.start()
+            future = self._saved_tag_backfill.start()
+            if future is not None:
+                future.add_done_callback(self._saved_tag_finished)
+
+    def _saved_tag_finished(self, _future):
+        with self._saved_tag_lock:
+            if not self.closing:
+                self._saved_tag_revision += 1
+
+    def register_foreground_view(self, owner):
+        with self._foreground_lock:
+            self._foreground_viewers.add(owner)
+
+    def unregister_foreground_view(self, owner):
+        with self._foreground_lock:
+            self._foreground_viewers.discard(owner)
+
+    def _saved_tag_idle(self):
+        if self.closing or self.settled_managed_save_revision() is None:
+            return False
+        with self._foreground_lock:
+            if self._foreground_viewers:
+                return False
+        worker = self._similarity_worker
+        if worker is not None and worker.status().get('phase') in ('running', 'stopping'):
+            return False
+        if self.local_tag_view is not None and getattr(self.local_tag_view, '_running', False):
+            return False
+        return not getattr(self._display_image_concurrency, 'sending', 0)
+
+    def pause_saved_tag_backfill(self):
+        with self._saved_tag_lock:
+            if self._saved_tag_backfill is not None:
+                self._saved_tag_manual_paused = True
+                self._saved_tag_backfill.pause()
+                self._saved_tag_revision = getattr(self, '_saved_tag_revision', 0) + 1
+
+    def resume_saved_tag_backfill(self):
+        with self._saved_tag_lock:
+            self._saved_tag_manual_paused = False
+            self._saved_tag_revision = getattr(self, '_saved_tag_revision', 0) + 1
+        self.sync_saved_tag_backfill()
 
     def saved_tag_snapshot(self):
         """Return only current verified derived tags; failure preserves base tags."""
@@ -1675,6 +1728,25 @@ class ApplicationServices:
             except (OSError, ValueError, RuntimeError, sqlite3.Error):
                 self._saved_tag_error = True
                 return {}
+
+    def saved_tag_epoch(self):
+        from .saved_media_guard import verification_state
+        state = verification_state(self.managed_downloads) if self.managed_downloads is not None else None
+        try:
+            media_revision = state.coverage('image')[0] if state is not None else None
+            model_revision = ((self.local_tagger.published_epoch(), self.local_tagger.try_current_fingerprint())
+                              if self.local_tagger is not None else None)
+            return self._saved_tag_revision, media_revision, model_revision
+        except RuntimeError:
+            return None
+
+    def saved_tag_snapshot_with_epoch(self):
+        before = self.saved_tag_epoch()
+        if before is None:
+            return None, None
+        values = self.saved_tag_snapshot()
+        after = self.saved_tag_epoch()
+        return (values, after) if before == after else (None, None)
 
     def saved_tag_status(self):
         if self.preferences is None or self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') != '1':

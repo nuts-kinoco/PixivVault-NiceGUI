@@ -105,6 +105,52 @@ def test_worker_admits_at_most_one_prediction(tmp_path):
         store.close()
 
 
+def test_backfill_waits_for_foreground_work_and_then_resumes(tmp_path):
+    from pixivvault_nicegui.derived_tags import DerivedIdentity, DerivedTagStore, DerivedTagWorker
+
+    store = DerivedTagStore(tmp_path)
+    identity = DerivedIdentity('1', 0, 'g1', 'i1', 'm1')
+    idle = [False]
+    called = Event()
+    worker = DerivedTagWorker(store, lambda _identity: (called.set() or []),
+                              lambda _identity: True, can_run=lambda: idle[0])
+    try:
+        future = worker.submit_batch((identity,))
+        assert not called.wait(.1)
+        idle[0] = True
+        worker.wake()
+        assert future.result(timeout=5) == 1
+        assert called.is_set()
+    finally:
+        worker.close()
+        store.close()
+
+
+def test_service_backfill_yields_to_viewer_and_other_analysis():
+    from threading import RLock
+    from types import SimpleNamespace
+    from weakref import WeakSet
+    from pixivvault_nicegui.services import ApplicationServices
+
+    class Owner:
+        pass
+    services = object.__new__(ApplicationServices)
+    services.closing = False
+    services.settled_managed_save_revision = lambda: 1
+    services._foreground_lock = RLock()
+    services._foreground_viewers = WeakSet()
+    services._similarity_worker = None
+    services.local_tag_view = None
+    services._display_image_concurrency = SimpleNamespace(sending=0)
+    assert services._saved_tag_idle()
+    owner = Owner()
+    services.register_foreground_view(owner)
+    assert not services._saved_tag_idle()
+    services.unregister_foreground_view(owner)
+    services._similarity_worker = SimpleNamespace(status=lambda: {'phase': 'running'})
+    assert not services._saved_tag_idle()
+
+
 def test_derived_store_refuses_unmarked_database(tmp_path):
     import sqlite3
     import pytest
@@ -175,6 +221,13 @@ def test_backfill_uses_only_verified_tagless_saved_work_and_rechecks(tmp_path):
         assert len(reads) == len(predictions) == 1
         assert backfill.tags_for('1') == (('blue', .9),)
         assert backfill.snapshot() == {'1': (('blue', .9),)}
+        enabled[0] = False
+        assert backfill.snapshot() == {'1': (('blue', .9),)}
+        enabled[0] = True
+        tagger.try_current_fingerprint = lambda: None
+        assert backfill.snapshot() == {}
+        tagger.try_current_fingerprint = lambda: 'model-1'
+        assert backfill.snapshot() == {'1': (('blue', .9),)}
         assert backfill.tags_for('2') is None
         state.mark('image', '1', PENDING, generation=('receipt-1', 'generation-1'))
         assert backfill.tags_for('1') is None
@@ -223,6 +276,13 @@ def test_services_only_construct_backfill_after_explicit_enable(tmp_path, monkey
     settings['local_saved_tag_backfill_enabled'] = '1'
     services.sync_saved_tag_backfill()
     assert [item[0] for item in created] == ['store', 'backfill', 'resume', 'start']
+    services.pause_saved_tag_backfill()
+    assert created[-1] == ('pause',)
+    count = len(created)
+    services.sync_saved_tag_backfill()
+    assert len(created) == count
+    services.resume_saved_tag_backfill()
+    assert [item[0] for item in created[-2:]] == ['resume', 'start']
     settings['local_saved_tag_backfill_enabled'] = '0'
     services.sync_saved_tag_backfill()
     assert created[-1] == ('pause',)
@@ -314,3 +374,69 @@ def test_library_tag_filter_includes_predictions_only_when_selected():
     state.set_filters(LibraryFilters(include=frozenset({'sky'}), include_ai_tags=True))
     assert state.matched_author_count == 1
     assert art.tags == ()
+
+
+async def test_library_filter_panel_has_opt_in_ai_switch():
+    from nicegui import Client, ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    services = ApplicationServices(0)
+    client = Client(ui.page('/_d2_library_ai_filter'))
+    try:
+        with client:
+            view = LibraryView(services)
+            view.filter_panel.toggle()
+            assert view.filter_panel.include_ai_tags.text == 'AIタグも検索に含める'
+            assert not view.filters.include_ai_tags
+            view.filter_panel.change_setting('include_ai_tags', True)
+            assert view.filters.include_ai_tags
+    finally:
+        client.delete()
+        services.close()
+
+
+async def test_library_ai_filter_loads_verified_projection_without_changing_artwork():
+    import asyncio
+    from nicegui import Client, ui
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    services = ApplicationServices(3)
+    artwork = services.library_snapshot().works[0].artwork
+    original = artwork.tags
+    epoch = (1, 1, 1)
+    services.saved_tag_epoch = lambda: epoch
+    services.saved_tag_snapshot_with_epoch = lambda: ({artwork.work_id: (('d2only', .9),)}, epoch)
+    client = Client(ui.page('/_d2_library_ai_projection'))
+    try:
+        with client:
+            view = LibraryView(services)
+            assert view.apply_filters(LibraryFilters(include=frozenset({'d2only'}), include_ai_tags=True))
+            await asyncio.sleep(.1)
+            assert view.state.matched_author_count == 1
+            assert artwork.tags == original
+            assert next(iter(view.author_cards.values()))['ai_match'] is True
+    finally:
+        client.delete()
+        services.close()
+
+
+def test_viewer_separates_original_tags_from_ai_predictions():
+    from nicegui import Client, ui
+    from pixivvault_nicegui.models import Artwork
+    from pixivvault_nicegui.ui.artwork_viewer import ArtworkViewer
+
+    client = Client(ui.page('/_d2_viewer_tag_sources'))
+    try:
+        with client:
+            view = ArtworkViewer(*([lambda: None] * 5))
+            view.set_metadata(Artwork('1', 'title', 'author', tags=('Blue',)), 0)
+            view.set_ai_predictions((('BLUE', .9), ('sky', .8)))
+            assert view.tags.props['tags'] == ['Blue']
+            assert view.ai_tags.props['tags'] == ['sky']
+            assert view.tags_heading.text == '作品のタグ'
+            assert view.ai_tags_heading.text == 'AI予測'
+    finally:
+        client.delete()

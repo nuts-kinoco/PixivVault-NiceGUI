@@ -139,6 +139,7 @@ export default {
             <div v-if="card.managed" class="pv-library-card-info" :title="card.managed" data-testid="library-managed-capacity">
               {{ card.managed }}
             </div>
+            <div v-if="card.ai_match" class="pv-library-card-info" data-testid="library-ai-match">AI予測</div>
           </div>
           <q-btn icon="open_in_new" flat dense round class="pv-library-profile"
                  :href="grid_active ? card.profile : undefined" :target="card.profile ? '_blank' : undefined"
