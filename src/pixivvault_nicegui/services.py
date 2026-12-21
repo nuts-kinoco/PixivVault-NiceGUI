@@ -3567,10 +3567,19 @@ class ApplicationServices:
         return snapshot, catalog, local, prepared, priority_ids, deferred_ids
 
     def verify_managed_works_chunk(self, work_ids, *, stop_check=None, flush: bool = False):
-        if self.closing or self.managed_downloads is None or self.managed_downloads.closed:
+        if self.closing:
+            return 0, (), True
+        retained = getattr(self, '_native_saved_artworks', None)
+        if retained is not None and retained.has_startup_snapshot:
+            return retained.verify_startup_chunk(work_ids, stop_check=stop_check, flush=flush)
+        if self.managed_downloads is None or self.managed_downloads.closed:
             return 0, (), True
         return self.managed_downloads.verify_works_batch(
             work_ids, stop_check=stop_check, flush=flush)
+
+    def finish_retained_artwork_startup(self):
+        retained = getattr(self, '_native_saved_artworks', None)
+        return retained is not None and retained.finish_startup()
 
     def _publish_managed_library(self, snapshot, catalog, local, *,
                                  legacy_snapshot, legacy_local, records,

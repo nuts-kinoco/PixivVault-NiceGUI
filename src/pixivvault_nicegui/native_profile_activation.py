@@ -98,7 +98,9 @@ class NativeMediaStartup:
                 start()
             self.ready = True
             bg_factories = tuple(self.background_steps)
-            if (deferred_ids or bg_factories) and not self._stop_background.is_set() and not services.closing:
+            retained = getattr(services, '_native_saved_artworks', None)
+            retained_pending = retained is not None and retained.has_startup_snapshot
+            if (deferred_ids or bg_factories or retained_pending) and not self._stop_background.is_set() and not services.closing:
                 self.background_task = asyncio.create_task(
                     self._run_background(services, deferred_ids, bg_factories))
             elif self._stop_background.is_set() or services.closing:
@@ -124,23 +126,26 @@ class NativeMediaStartup:
             if deferred_ids:
                 chunk_size = max(1, int(self.chunk_size))
                 verify_chunk = getattr(services, 'verify_managed_works_chunk', None)
-                if callable(verify_chunk):
-                    for idx in range(0, len(deferred_ids), chunk_size):
-                        if stop_check():
-                            self.background_cancelled = True
-                            return
-                        chunk = deferred_ids[idx:idx + chunk_size]
-                        is_last = idx + chunk_size >= len(deferred_ids)
-                        flush_now = is_last or ((idx // chunk_size) % 4 == 3)
-                        verified, unreadable, interrupted = await asyncio.to_thread(
-                            verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
-                        self.background_verified_count += verified
-                        self.background_unreadable += tuple(unreadable)
-                        if interrupted or stop_check():
-                            self.background_cancelled = True
-                            return
-                        if not is_last and self.yield_seconds > 0:
-                            await asyncio.sleep(self.yield_seconds)
+                if not callable(verify_chunk):
+                    raise RuntimeError('startup media verifier is unavailable')
+                for idx in range(0, len(deferred_ids), chunk_size):
+                    if stop_check():
+                        self.background_cancelled = True
+                        return
+                    chunk = deferred_ids[idx:idx + chunk_size]
+                    is_last = idx + chunk_size >= len(deferred_ids)
+                    flush_now = is_last or ((idx // chunk_size) % 4 == 3)
+                    verified, unreadable, interrupted = await asyncio.to_thread(
+                        verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
+                    self.background_verified_count += verified
+                    self.background_unreadable += tuple(unreadable)
+                    if interrupted or stop_check():
+                        self.background_cancelled = True
+                        return
+                    if verified != len(chunk):
+                        raise RuntimeError('startup media result is incomplete')
+                    if not is_last and self.yield_seconds > 0:
+                        await asyncio.sleep(self.yield_seconds)
             for factory in bg_factories:
                 if stop_check():
                     self.background_cancelled = True
@@ -156,7 +161,9 @@ class NativeMediaStartup:
                         return
                     if self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
-            if deferred_ids and not stop_check():
+            finish_retained = getattr(services, 'finish_retained_artwork_startup', None)
+            retained_finished = not stop_check() and callable(finish_retained) and finish_retained()
+            if (deferred_ids or retained_finished) and not stop_check():
                 try:
                     await services.refresh_library_snapshot()
                 except RuntimeError:
