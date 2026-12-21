@@ -906,6 +906,9 @@ class RecommendView:
             # An unavailable catalog must not authorize remote fallback for an
             # identity whose saved/excluded state could not be inspected.
             self._media=None
+            # A partial repaint would leave other shelves backed by the old
+            # snapshot after the new catalog could not be checked.
+            shelves=None
         if self._media is not None and (visual is not None or self._visual_display is not None):
             media=self._media
             observer=(lambda wid,page,image: visual.observe_view(media,wid,page,image)
