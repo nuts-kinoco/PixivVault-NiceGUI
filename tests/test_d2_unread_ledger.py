@@ -357,6 +357,34 @@ def test_two_ledger_connections_preserve_read_state_across_restart(tmp_path):
         reopened.close()
 
 
+def test_concurrent_display_and_new_save_preserve_both_updates(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from pixivvault_nicegui.unread_ledger import UnreadLedger
+
+    a, b = UnreadLedger(tmp_path), UnreadLedger(tmp_path)
+    try:
+        assert a.initialize('user-a', set(), set(), fully_verified=True)
+        assert a.saved_completion('user-a', 'first', verified=True, available_at='2026-12-22T00:00:00Z')
+        ready = Barrier(2)
+        def mark_read():
+            ready.wait(timeout=5)
+            return a.displayed('user-a', 'first', verified=True, displayed_at='2026-12-22T00:01:00Z')
+        def save_second():
+            ready.wait(timeout=5)
+            return b.saved_completion('user-a', 'second', verified=True, available_at='2026-12-22T00:02:00Z')
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            read = executor.submit(mark_read)
+            save = executor.submit(save_second)
+            assert read.result(timeout=10)
+            assert save.result(timeout=10)
+        assert a.unread('user-a', {'first', 'second'}) == ('second',)
+        assert b.unread('user-a', {'first', 'second'}) == ('second',)
+    finally:
+        b.close()
+        a.close()
+
+
 def test_service_connects_completion_and_verified_display_events(tmp_path):
     from threading import RLock
     from types import SimpleNamespace
