@@ -26,13 +26,21 @@ def _serve():
     def page():
         ui.add_css(CSS)
         result = ui.label('').props('data-testid=slot-event')
-        grid = CardGrid(lambda event: result.set_text(event.args['action'])).classes('pv-grid')
+        def action(event):
+            args = event.args
+            if args['action'] == 'menu-open':
+                grid.props['recommend_menu_state'] = dict(work_id=args['work_id'], epoch=args['epoch'],
+                    sequence=args['value'], bookmark=dict(enabled=True, label='状態を確認', token='slot-token'))
+            else:
+                result.set_text(args['action'] + (':' + args['value']['token']
+                    if args['action'] == 'bookmark' else ''))
+        grid = CardGrid(action).classes('pv-grid')
         grid.props['layout'] = 'recommend'
         grid.publish([dict(work_id='slot-a', title='A', author='', src=None,
                            open_without_image=True, disabled=False,
                            menu_id='recommend-pixiv-context-test-slot-a',
-                           menu=[dict(key='inspect', label='確認', enabled=True,
-                                      testid='slot-inspect')], kind='test')])
+                           menu=[dict(key='inspect', label='確認', enabled=True, testid='slot-inspect'),
+                                 dict(key='bookmark', label='未準備', enabled=True, testid='slot-bookmark')], kind='test')])
 
     ui.run(host='127.0.0.1', port=22468, reload=False, show=False, favicon='data:,')
 
@@ -44,8 +52,9 @@ def page(tmp_path):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (os.environ.get('PV_OFFLINE_GUARD'), str(src)))),
                PYTHONDONTWRITEBYTECODE='1', NICEGUI_STORAGE_PATH=str(tmp_path / 'nicegui'),
                NICEGUI_SCREEN_TEST_PORT='22468',
-               HOME=str(tmp_path), APPDATA=str(tmp_path / 'roaming'), LOCALAPPDATA=str(tmp_path / 'local'),
+               USERPROFILE=str(tmp_path), APPDATA=str(tmp_path / 'roaming'), LOCALAPPDATA=str(tmp_path / 'local'),
                TEMP=str(tmp_path), TMP=str(tmp_path))
+    env.pop('HOME', None)
     with playwright.sync_playwright() as runner:
         with (tmp_path / 'server.log').open('w+', encoding='utf-8') as log:
             server = subprocess.Popen([sys.executable, '-B', str(Path(__file__).resolve())],
@@ -101,6 +110,10 @@ def test_anonymous_recommend_slot_keyboard_menu_and_focus(page):
     expect(page.get_by_test_id('slot-inspect')).to_be_visible()
     page.get_by_test_id('slot-inspect').click()
     expect(page.get_by_test_id('slot-event')).to_have_text('inspect')
+    trigger.click()
+    expect(page.get_by_test_id('slot-bookmark')).to_have_text('状態を確認')
+    page.get_by_test_id('slot-bookmark').click()
+    expect(page.get_by_test_id('slot-event')).to_have_text('bookmark:slot-token')
 
 
 if __name__ == '__main__':

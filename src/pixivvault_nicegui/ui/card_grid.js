@@ -283,7 +283,7 @@ export default {
                 :id="session.focusId" :data-testid="session.card.menu_id"
                 @before-show="onMenuBeforeShow(session)" @hide="onMenuHide(session)">
           <q-item v-for="entry in session.card.menu" :key="entry.key" clickable
-                  :data-testid="entry.testid" :disable="!entry.enabled || !grid_active" role="menuitem"
+                  :data-testid="entry.testid" :disable="!menuEntryEnabled(entry, session) || !grid_active" role="menuitem"
                   :title="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
                   :data-disabled-reason="!entry.enabled && entry.disabled_reason ? entry.disabled_reason : undefined"
                   :href="entry.enabled && grid_active && session.epoch === render_epoch ? entry.href : undefined"
@@ -292,7 +292,7 @@ export default {
             <q-icon v-if="entry.icon" :name="entry.icon" class="pv-menu-icon" aria-hidden="true" />
             <span v-else class="pv-menu-icon" aria-hidden="true"></span>
             <q-item-section>
-              <q-item-label>{{ entry.label }}</q-item-label>
+              <q-item-label>{{ menuEntryState(entry, session)?.label || entry.label }}</q-item-label>
               <q-item-label v-if="!entry.enabled && entry.disabled_reason" caption>{{ entry.disabled_reason }}</q-item-label>
             </q-item-section>
           </q-item>
@@ -307,6 +307,7 @@ export default {
     grid_active: Boolean,
     render_epoch: Number,
     retry_epoch: Number,
+    recommend_menu_state: Object,
     progress_slot: String,
   },
   emits: ['card-action'],
@@ -506,6 +507,7 @@ export default {
       const epoch = this.render_epoch;
       const focusId = this.$el.id + '-card-menu-' + sequence;
       this.menuSession = {sequence, epoch, card, opener, x, y, focusId};
+      if (this.layout === 'recommend') this.send(card, 'menu-open', epoch, sequence);
       await this.$nextTick();
       if (this.menuSession?.sequence === sequence && epoch === this.render_epoch && this.grid_active) {
         this.$refs.menu?.[0]?.show();
@@ -528,13 +530,26 @@ export default {
       if (menu?.$el && this.menuSession) menu.hide();
       else this.menuSession = null;
     },
+    menuEntryState(entry, session) {
+      if (this.layout !== 'recommend' || !['bookmark', 'follow'].includes(entry.key)) return null;
+      const state = this.recommend_menu_state;
+      if (!state || state.work_id !== session.card.work_id || state.epoch !== session.epoch ||
+          state.sequence !== session.sequence) return {enabled: false};
+      return state[entry.key] || {enabled: false};
+    },
+    menuEntryEnabled(entry, session) {
+      const state = this.menuEntryState(entry, session);
+      return !!entry.enabled && (state === null || !!state.enabled);
+    },
     menuAction(event, entry, session) {
-      if (!entry.enabled || session.sequence !== this.menuSession?.sequence ||
+      if (!this.menuEntryEnabled(entry, session) || session.sequence !== this.menuSession?.sequence ||
           session.epoch !== this.render_epoch || !this.grid_active) {
         event.preventDefault();
         return;
       }
-      if (!entry.href) this.send(session.card, entry.key, session.epoch);
+      const state = this.menuEntryState(entry, session);
+      const value = this.layout === 'recommend' ? {sequence: session.sequence, token: state?.token} : undefined;
+      if (!entry.href) this.send(session.card, entry.key, session.epoch, value);
       this.hideMenu();
     },
     onMenuHide(session) {
