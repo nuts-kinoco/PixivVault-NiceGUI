@@ -293,11 +293,14 @@ class DemoShell:
         return self._startup is not None and not self._startup.ready
 
     async def _finish_startup(self):
-        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+        startup = self._startup
+        if (self.closed or self.services.closing or self._startup_notice.is_deleted
+                or getattr(self.services, 'media_startup', startup) is not startup):
             return
-        self._startup.start(self.services)
-        await self._startup.drain()
-        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+        startup.start(self.services)
+        await startup.drain()
+        if (self.closed or self.services.closing or self._startup_notice.is_deleted
+                or getattr(self.services, 'media_startup', startup) is not startup):
             return
         if not self._startup.ready:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
@@ -339,12 +342,14 @@ class DemoShell:
             await self._watch_startup_background()
 
     async def _watch_startup_background(self):
+        startup = self._startup
         try:
-            await self._startup.drain(include_background=True)
+            await startup.drain(include_background=True)
         except asyncio.CancelledError:
-            if not self._startup.background_cancelled or self.services.closing:
+            if not startup.background_cancelled or self.services.closing:
                 raise
-        if self.closed or self.services.closing or self._startup_notice.is_deleted:
+        if (self.closed or self.services.closing or self._startup_notice.is_deleted
+                or getattr(self.services, 'media_startup', startup) is not startup):
             return
         if not self._startup.ready:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')

@@ -341,7 +341,8 @@ async def test_shell_reports_background_failure_and_disables_dependent_navigatio
 
 
 @pytest.mark.asyncio
-async def test_shell_keeps_pending_notice_until_background_finishes():
+@pytest.mark.parametrize('stale', (False, True))
+async def test_shell_keeps_pending_notice_until_background_finishes(stale):
     from pixivvault_nicegui.ui.shell import DemoShell
     class Control:
         is_deleted = False
@@ -380,7 +381,13 @@ async def test_shell_keeps_pending_notice_until_background_finishes():
     await asyncio.sleep(0)
     assert not notice.is_deleted and '確認中' in notice.text
     assert '確認中' in reason.text
+    if stale:
+        shell.services.media_startup = Startup()
     completed.set()
     await task
+    if stale:
+        assert not notice.is_deleted and not reloads
+        assert '確認中' in reason.text
+        return
     assert notice.is_deleted and '確認が終わりました' in reason.text
     assert reloads == [{'preserve': True, 'after_viewer': True}]
