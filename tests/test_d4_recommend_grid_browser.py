@@ -122,6 +122,22 @@ def _serve():
         view.active = True
         await view.refresh()
 
+    @ui.page('/queue-layout')
+    def queue_layout():
+        from pixivvault_nicegui.job_service import JobSnapshot
+        from pixivvault_nicegui.job_failure import _MESSAGES
+        from pixivvault_nicegui.ui.job_views import QueueView
+        from pixivvault_nicegui.ui.network_stop_message import FORBIDDEN_NOTICE
+        ui.add_css(CSS)
+        # Exercise the designed long 403 guidance through the actual row renderer.
+        _MESSAGES['network_stopped'] = FORBIDDEN_NOTICE
+        job = JobSnapshot(job_id='slot', kind='demo', target_id='1', title='Queue frame',
+                          state='stopped', error_code='network_stopped')
+        jobs = SimpleNamespace(snapshot=lambda: (job,), faulted=False)
+        with ui.column().classes('pv-shell'):
+            with ui.column().classes('pv-content'):
+                QueueView(SimpleNamespace(jobs=jobs, artworks=(), queue_log=None))
+
     ui.run(host='127.0.0.1', port=22468, reload=False, show=False, favicon='data:,')
 
 
@@ -222,6 +238,23 @@ def test_certain_shelf_shift_f10_menu_and_focus(page):
     expect(page.get_by_test_id('recommend-action-certain-slot-a-bookmark')).to_have_attribute('aria-disabled', 'true')
     page.keyboard.press('Escape')
     expect(card).to_be_focused()
+
+
+@pytest.mark.parametrize('viewport', [(1280, 800), (640, 400)])
+def test_queue_stop_reason_can_be_scrolled_fully_into_view(page, viewport):
+    page, expect = page
+    page.set_viewport_size({'width': viewport[0], 'height': viewport[1]})
+    page.goto(ORIGIN + '/queue-layout')
+    row = page.locator('.pv-job-row').filter(has_text='Queue frame')
+    reason = row.locator('.pv-job-result')
+    expect(reason).to_contain_text('取得停止')
+    reason.scroll_into_view_if_needed()
+    assert reason.evaluate('''e => {
+        const r = e.getBoundingClientRect();
+        const list = e.closest('.pv-jobs-scroll').getBoundingClientRect();
+        return r.top >= list.top - 1 && r.bottom <= list.bottom + 1 &&
+               r.top >= 0 && r.bottom <= innerHeight;
+    }''')
 
 
 def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
