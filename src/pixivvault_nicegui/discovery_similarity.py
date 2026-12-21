@@ -1,6 +1,8 @@
 """In-memory tag and history index for a pinned saved-library snapshot."""
 
 from .library_filters import normalize_tag
+from .saved_media_guard import verification_state
+from .similar_saved import SimilaritySourceError
 def verified_pages(snapshot, verification):
     """Select only pages whose current receipt has a shared verification proof."""
     if verification is None:
@@ -43,4 +45,55 @@ class SimilarityFilterIndex:
             result.difference_update(self._tags.get(tag, ()))
         if filters.unread_only:
             result.difference_update(self._viewed)
+        return result
+
+
+class VerifiedSimilaritySearch:
+    """Bind one local search to both its library and verified media generation."""
+
+    def __init__(self, source, writer, library_snapshot):
+        self.source = source
+        self.writer = writer
+        self.library_snapshot = library_snapshot
+        self._index_cache = None
+
+    @staticmethod
+    def _proof(snapshot, state):
+        pages = verified_pages(snapshot, state)
+        work_ids = {wid for wid, _ in pages}
+        receipts = frozenset((receipt['work_id'], relative, digest)
+                             for relative, receipt, digest in snapshot.receipts
+                             if receipt['work_id'] in work_ids)
+        return snapshot.revision, frozenset(pages), receipts
+
+    def search(self, work_id, page, filters, *, author_ids=None):
+        if self.writer is None:
+            raise SimilaritySourceError()
+        state = verification_state(self.writer)
+        if state is None:
+            raise SimilaritySourceError()
+        library = self.library_snapshot()
+        catalog = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+        proof = self._proof(catalog, state)
+        allowed = proof[1]
+        verified_ids = {wid for wid, _ in allowed}
+        filtered = bool(filters.include or filters.exclude or filters.unread_only)
+        candidates = None
+        if filtered:
+            cached = self._index_cache
+            if cached is None or cached[0] is not library or cached[1] != proof:
+                index = SimilarityFilterIndex(work.artwork for work in library.works
+                                              if work.artwork.work_id in verified_ids)
+                self._index_cache = (library, proof, index)
+            else:
+                index = cached[2]
+            candidates = index.candidates(filters)
+        options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+        if author_ids is None:
+            result = self.source.search(work_id, page, **options)
+        else:
+            result = self.source.search_author(author_ids, work_id, **options)
+        if (self.library_snapshot() is not library or verification_state(self.writer) is not state
+                or self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state) != proof):
+            raise SimilaritySourceError()
         return result

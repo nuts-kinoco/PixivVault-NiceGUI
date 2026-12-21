@@ -128,3 +128,104 @@ def test_page_allowlist_requires_current_verified_generation():
     snapshot = SimpleNamespace(receipts=receipts, source_pages={wid: (0, 2) for wid in 'abcde'})
     assert verified_pages(snapshot, state) == {('a', 1), ('a', 3)}
     assert verified_pages(snapshot, None) == set()
+
+
+def test_search_coordinator_uses_verified_pages_and_rejects_stale_results():
+    from types import SimpleNamespace
+    import pytest
+    from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.models import Artwork
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING
+    from pixivvault_nicegui.similar_saved import SimilaritySourceError
+
+    verification = MediaVerificationState()
+    verification.mark('image', 'q', VERIFIED, generation=('q-receipt', 'q-sha'))
+    verification.mark('image', 'a', VERIFIED, generation=('a-receipt', 'a-sha'))
+    verification.mark('image', 'b', PENDING, generation=('b-receipt', 'b-sha'))
+    snapshot = SimpleNamespace(receipts=tuple((wid + '-receipt', {'work_id': wid}, wid + '-sha')
+                                              for wid in 'qab'),
+                               source_pages={wid: (0,) for wid in 'qab'}, revision='1')
+    artworks = (Artwork('q', '', '', tags=('blue',)), Artwork('a', '', '', tags=('blue',)),
+                Artwork('b', '', '', tags=('blue',)))
+    library = SimpleNamespace(works=tuple(SimpleNamespace(artwork=art) for art in artworks))
+    writer = SimpleNamespace(_media_verification=verification,
+                             catalog_snapshot_tolerant=lambda **kwargs: snapshot)
+
+    class Source:
+        def search(self, work, page, **kwargs):
+            assert kwargs['allowed_page_keys'] == {('q', 1), ('a', 1)}
+            assert kwargs['candidate_work_ids'] == {'q', 'a'}
+            return {'status': 'ok', 'results': [(('a', 1), .8)]}
+
+    service = VerifiedSimilaritySearch(Source(), writer, lambda: library)
+    result = service.search('q', 1, LibraryFilters(include=frozenset({'blue'})))
+    assert result['results'] == [(('a', 1), .8)]
+
+    class ChangedSource(Source):
+        def search(self, work, page, **kwargs):
+            result = super().search(work, page, **kwargs)
+            verification.mark('image', 'a', PENDING, generation=('a-receipt', 'a-sha'))
+            return result
+
+    with pytest.raises(SimilaritySourceError):
+        VerifiedSimilaritySearch(ChangedSource(), writer, lambda: library).search(
+            'q', 1, LibraryFilters(include=frozenset({'blue'})))
+
+
+def test_catalog_verified_subset_skips_pending_and_untracked_without_reading():
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from pixivvault_nicegui import managed_downloads
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING
+
+    state = MediaVerificationState()
+    state.mark('image', '1', VERIFIED, generation=('receipt-1', 'sha-1'))
+    state.mark('image', '2', PENDING, generation=('receipt-2', 'sha-2'))
+    entries = {wid: {'work_id': wid, 'relative_receipt': 'receipt-' + wid, 'sha256': 'sha-' + wid}
+               for wid in ('1', '2', '3')}
+    catalog = {'entries': entries, 'exclusions': {}, 'revision': '1'}
+    owner = object.__new__(managed_downloads.ManagedPixivDownloads)
+    owner.closed = False
+    owner.root = owner.outputs = owner.generation_outputs = Path('S:/unused')
+    owner.legacy_quarantine = None
+    owner.author_storage = None
+    owner._media_verification = state
+    owner._generations = SimpleNamespace(state_snapshot=lambda: catalog,
+                                         _work_token=lambda _state, wid: wid)
+    seen = []
+    def receipt(relative, **_kwargs):
+        seen.append(relative)
+        wid = relative[-1]
+        return {'work_id': wid, 'page_count': 1, 'files': [{'sha256': 'x'}]}, 'sha-' + wid
+    owner._receipt = receipt
+    with patch.object(managed_downloads, '_safe_path', lambda *_args, **_kwargs: None):
+        snapshot = owner.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    assert seen == ['receipt-1']
+    assert [receipt['work_id'] for _, receipt, _ in snapshot.receipts] == ['1']
+    assert snapshot.source_pages['1'] == (0,)
+
+
+def test_combined_verified_search_uses_verified_subset_snapshot():
+    import struct
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, COMPOSITION, STYLE
+
+    rows = [(key[0], key[1], 2, struct.pack('<2f', *vector))
+            for key, vector in zip(KEYS, VECTORS)]
+    class Index:
+        def snapshot_rows(self, *_args, **_kwargs):
+            return {COMPOSITION: rows, STYLE: ()}
+        def owned_keys(self):
+            return set()
+    snapshot = SimpleNamespace(receipts=(), revision=1)
+    calls = []
+    def tolerant(**kwargs):
+        calls.append(kwargs)
+        return snapshot
+    writer = SimpleNamespace(catalog_snapshot_tolerant=tolerant)
+    source = CombinedSimilaritySource(None, Index(), writer=writer)
+    result = source.search('q', allowed_page_keys={('q', 1), ('a', 2)}, verified_only=True)
+    assert [key for key, _ in result['results']] == [('a', 2)]
+    assert calls == [{'verify_pages': False, 'verified_only': True}] * 2

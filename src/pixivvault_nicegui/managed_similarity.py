@@ -622,19 +622,22 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
-    def search(self, work_id, page=1, *, candidate_work_ids=None, allowed_page_keys=None):
+    def search(self, work_id, page=1, *, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
         return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
-                            allowed_page_keys=allowed_page_keys)
+                            allowed_page_keys=allowed_page_keys, verified_only=verified_only)
 
-    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None, allowed_page_keys=None):
+    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
         work_ids = tuple(str(value) for value in work_ids)
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
         return self._search((representative_id, 1), candidates=work_ids,
-                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys)
+                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+                            verified_only=verified_only)
 
-    def _search(self, origin, *, candidates=None, candidate_work_ids=None, allowed_page_keys=None):
+    def _search(self, origin, *, candidates=None, candidate_work_ids=None, allowed_page_keys=None, verified_only=False):
+        if verified_only and (allowed_page_keys is None or self.writer is None):
+            raise SimilaritySourceError()
         if allowed_page_keys is not None:
             allowed_page_keys = frozenset(normalize_key(key) for key in allowed_page_keys)
         if candidate_work_ids is not None:
@@ -642,7 +645,10 @@ class CombinedSimilaritySource:
         with self._operation():
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
-            current = self.writer.catalog_snapshot(verify_pages=False) if self.writer is not None else None
+            def catalog():
+                return (self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+                        if verified_only else self.writer.catalog_snapshot(verify_pages=False))
+            current = catalog() if self.writer is not None else None
             shared_source = (self.old is not None and self.legacy is not None
                              and self.old is self.legacy.source)
             if self.legacy is not None:
@@ -712,7 +718,7 @@ class CombinedSimilaritySource:
                                         allowed_page_keys=allowed_page_keys)
                 kind = STYLE
             result = dict(result, kind=kind)
-            if self.writer is not None and self.writer.catalog_snapshot(verify_pages=False).revision != current.revision:
+            if self.writer is not None and catalog().revision != current.revision:
                 raise SimilaritySourceError()
             if self.legacy is not None:
                 self.legacy.check(cancelled=self._closing.is_set)

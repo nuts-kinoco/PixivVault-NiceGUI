@@ -123,12 +123,14 @@ class SavedSimilaritySource:
         after=self.path.stat()
         if (before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns):raise SimilaritySourceError()
         return after.st_ino,after.st_size,after.st_mtime_ns,digest.digest()
-    def search(self,work_id,page=1,*,candidate_work_ids=None,allowed_page_keys=None):
+    def search(self,work_id,page=1,*,candidate_work_ids=None,allowed_page_keys=None,verified_only=False):
+        if verified_only and allowed_page_keys is None:raise SimilaritySourceError()
         return self._search(normalize_key((work_id,page)),candidate_work_ids=candidate_work_ids,
                             allowed_page_keys=allowed_page_keys)
 
-    def search_author(self,work_ids,representative_id,*,candidate_work_ids=None,allowed_page_keys=None):
+    def search_author(self,work_ids,representative_id,*,candidate_work_ids=None,allowed_page_keys=None,verified_only=False):
         """Original author-card query: prefer an embedded first page, not p2."""
+        if verified_only and allowed_page_keys is None:raise SimilaritySourceError()
         work_ids=tuple(str(value) for value in work_ids)
         representative_id=str(representative_id)
         if not work_ids or representative_id not in work_ids:
