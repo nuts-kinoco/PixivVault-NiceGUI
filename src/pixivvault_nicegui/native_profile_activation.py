@@ -52,11 +52,6 @@ class NativeMediaStartup:
             for start in self.starts:
                 start()
             self.ready = True
-            auth = services.native_profile.startup_auth_task
-            if auth is None or auth.done():
-                services.start_discovery_initial_load()
-            else:
-                auth.add_done_callback(lambda _: services.start_discovery_initial_load())
         except Exception:
             # Never promote a partially verified library or enable dependent actions.
             self.failed = True

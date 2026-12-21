@@ -837,7 +837,6 @@ def register_pages(learning_sandbox: Path | None = None,
             services.native_profile = native_profile
             _wire_followup(native_profile, services)
         if _runtime_startups is not None:
-            add_startup(services.start_discovery_initial_load)
             return services
 
         activation = None
@@ -874,8 +873,6 @@ def register_pages(learning_sandbox: Path | None = None,
                     if native_profile is not None and services.closed:
                         native_profile.close()
 
-        if startup is None:
-            add_startup(services.start_discovery_initial_load)
         app.on_shutdown(close_services)
         from .ui.tailwind_candidates import register_tailwind_asset
         from .ui.element_update_handlers import reuse_update_signatures

@@ -72,6 +72,7 @@ class DemoShell:
             if owner is not None)
         self.client = ui.context.client
         self.active_tab = "ranking"
+        self._startup_navigation = False
         self.backup_view = None
         self.learning = None
         self.library = None
@@ -274,7 +275,7 @@ class DemoShell:
             initial = shell_tab_key(TAB_INITIAL)
         if initial != 'ranking':
             self._update_tabs()
-            self.show(initial)
+            self._show_startup_tab(initial)
         else:
             self.gallery.set_viewer_active(True)
             self._update_tabs()
@@ -327,7 +328,7 @@ class DemoShell:
         self._deferred_startup_tab = None
         if (deferred_tab is not None and self.active_tab == shell_tab_key(TAB_INITIAL)
                 and self._tab_available(deferred_tab)):
-            self.show(deferred_tab)
+            self._show_startup_tab(deferred_tab)
         self.automation.show_hint()
 
     def _build_db_banner(self):
@@ -420,6 +421,8 @@ class DemoShell:
         # Its draft-reader status is never authority for the bookmarked account.
         if self._startup_bookmarks_host is not None:
             self._refresh_startup_bookmarks()
+        if self.active_tab == 'learning' and self.learning is not None:
+            self.learning.discovery_auth_changed()
         profile = getattr(self.services, 'native_profile', None)
         present = getattr(profile, 'presented_auth_status', None)
         if present is not None:
@@ -912,8 +915,19 @@ class DemoShell:
                     self.services, card_size=self.card_size, on_size_change=self.change_card_size,
                     navigation_view='bookmarks', opening_bookmarks=True)
 
+    def _show_startup_tab(self, tab):
+        self._startup_navigation = True
+        try:
+            self.show(tab)
+        finally:
+            self._startup_navigation = False
+
     def show(self, tab: str) -> None:
-        if self.closed or tab == self.active_tab or not self._tab_available(tab):
+        if self.closed or not self._tab_available(tab):
+            return
+        if tab == self.active_tab:
+            if tab == 'learning' and self.learning is not None and not self._startup_navigation:
+                self.learning.request_discovery_on_open()
             return
         if tab in PROCESSES:
             self.automation.open(tab)
@@ -1054,7 +1068,7 @@ class DemoShell:
                 self.bookmarks_host.set_active(True)
         if self.learning is not None:
             self.learning.root.set_visibility(tab == "learning")
-            self.learning.set_active(tab == "learning")
+            self.learning.set_active(tab == "learning", discovery_requested=not self._startup_navigation)
         if self.failed_records is not None:
             legacy = self.failed_records
             self.failed_records.root.set_visibility(tab == "failed")

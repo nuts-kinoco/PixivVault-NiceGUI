@@ -11,6 +11,7 @@ from concurrent.futures import Future
 from datetime import datetime
 from uuid import uuid4
 from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
+from ..account_scope import AccountMismatch, AccountScope, observed_account
 from ..retained_save import RetainedAlreadySaved
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from .view_lifetime import register_view_cleanup
@@ -103,6 +104,7 @@ class LearningView:
         self._initial_epoch = 0
         self._initial_task = None
         self._initial_done = False
+        self._discovery_open_requested = False
         self._managed_busy = False
         self._managed_operations = {}
         self._discovery_frames = {}
@@ -1316,9 +1318,10 @@ class LearningView:
         self._render_review()
         self._start_initial_load()
 
-    def set_active(self, active: bool) -> None:
+    def set_active(self, active: bool, *, discovery_requested=True) -> None:
         was_active = self.active
         self.active = bool(active) and not self.state.closed
+        self._discovery_open_requested = self.active and discovery_requested
         self.root.props(f"data-active={'true' if self.active else 'false'}")
         self.root.set_visibility(self.active)
         if not self.active:
@@ -1342,9 +1345,8 @@ class LearningView:
         self._update_buttons()
         self._summary_buttons()
         if self.active and self.discovery is not None:
-            self.request_image()
+            self.refresh()
             self._start_initial_load()
-            self._kick_candidate_refill()
         if self.active and self.client.has_socket_connection:
             self.client.run_javascript(
                 f"""requestAnimationFrame(() => {{
@@ -1598,7 +1600,8 @@ class LearningView:
             self._sync_pixiv_link(item)
             self._render_candidate_status()
         self.title.props['title'] = item.title if item else None
-        self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else "初回候補を読み込んでいます") if self.discovery is not None else "判定が完了しました")
+        self.title.set_text(item.title if item else ("現在の候補がありません" if self._refill.armed else
+                            self._initial_discovery_title()) if self.discovery is not None else "判定が完了しました")
         for label, text in ((self.candidate_author, item.author if item else ''),
                             (self.candidate_tags, '・'.join(item.tags[:4]) if item else '')):
             label.set_text(text or '')
@@ -1609,7 +1612,8 @@ class LearningView:
             self._image_token = None
             self._image_url = ""
             self.picture.set_visibility(False)
-            message = (("現在の候補が尽きました。" if self._refill.armed else "設定された取得元から初回候補を読み込みます。") if self.discovery is not None else "すべての判定が完了しました。")
+            message = (("現在の候補が尽きました。" if self._refill.armed else self._initial_discovery_notice())
+                       if self.discovery is not None else "すべての判定が完了しました。")
             if self.state.can_undo:
                 message += "Undo で戻せます。"
             if self._empty_state_shown():
@@ -1617,8 +1621,12 @@ class LearningView:
             else:
                 self.status.set_text(self._notice or message)
         else:
-            self.picture.set_visibility(True)
-            self.request_image()
+            allowed = self.discovery is None or self._discovery_open_requested
+            self.picture.set_visibility(allowed)
+            if allowed:
+                self.request_image()
+            else:
+                self.status.set_text(self._initial_discovery_notice())
         self._update_buttons()
         self._kick_candidate_refill()
         if self._offline_profile():
@@ -1643,6 +1651,7 @@ class LearningView:
         preferences=getattr(self.services,'preferences',None)
         pin=self._discovery_pin
         if (self.discovery is None or preferences is None or pin is None or self._stop_notice
+                or not self._discovery_open_requested or self._verified_discovery_scope() is None
                 or getattr(self.services.images,'shared_cache',None) is None
                 or not self.active or self.state.closed or self.services.closing):return
         if self._prefetch is None or self._prefetch_pin is not pin:
@@ -1684,7 +1693,9 @@ class LearningView:
             self.request_image()  # browser decode is still required before judging
 
     def request_image(self) -> None:
-        if self.discovery is not None and not self.active: return
+        if self.discovery is not None and (not self.active or not self._discovery_open_requested
+                                           or self._verified_discovery_scope() is None):
+            return
         item = self.state.current_artwork
         if item is None or self.state.closed or self.services.closing or self.state.saving or not self._storage_ready or self._storage_busy:
             return
@@ -2523,9 +2534,50 @@ class LearningView:
                         ui.linear_progress(value=ratio,show_value=False).classes('pv-trend-bar flex-1')
                         ui.label(f"いいね{row['like_count']}・表示{row['shown_count']}").classes('pv-subtitle pv-trend-count')
 
-    def _initial_current(self,epoch):
-        return (self.discovery is not None and self.active and not self.state.closed
-                and not self.services.closing and epoch==self._initial_epoch)
+    def _verified_discovery_scope(self):
+        reader = getattr(self.services, 'live_client', None)
+        try:
+            scope = AccountScope(observed_account(reader), reader)
+            scope.verify_current(self.services)
+        except AccountMismatch:
+            return None
+        return scope
+
+    def _initial_discovery_title(self):
+        if not self._discovery_open_requested:
+            return '候補の取得はまだ始めていません'
+        if self._verified_discovery_scope() is None:
+            return 'ログイン状態の確認待ち'
+        return '初回候補を読み込んでいます'
+
+    def _initial_discovery_notice(self):
+        if not self._discovery_open_requested:
+            return '「候補を取得」で始められます。'
+        if self._verified_discovery_scope() is None:
+            return 'ログイン状態が確認できるまで自動取得は行いません。'
+        return '設定された取得元から初回候補を読み込みます。'
+
+    def request_discovery_on_open(self):
+        if not self._discovery_open_requested:
+            self.set_active(True, discovery_requested=True)
+
+    def discovery_auth_changed(self):
+        # A header update can wake an intentional open but is not itself
+        # authority: the existing application reader must be verified.
+        if self.active and self.discovery is not None and self._discovery_open_requested:
+            if self._image_token is None and self.state.current_artwork is not None:
+                self.request_image()
+            self._start_initial_load()
+
+    def _initial_current(self,epoch,scope):
+        if (self.discovery is None or not self.active or not self._discovery_open_requested
+                or self.state.closed or self.services.closing or epoch != self._initial_epoch):
+            return False
+        try:
+            scope.verify_current(self.services)
+        except AccountMismatch:
+            return False
+        return True
 
     def _stop_initial_load(self):
         self._initial_epoch+=1
@@ -2534,24 +2586,33 @@ class LearningView:
         self._initial_task=None
 
     def _start_initial_load(self):
-        if (self.discovery is None or self._initial_done or not self.active or self.state.closed
-                or self.services.closing or self._storage_busy or not self._storage_ready):return
+        if (self.discovery is None or self._initial_done or not self.active or not self._discovery_open_requested
+                or self.state.closed or self.services.closing or self._storage_busy or not self._storage_ready):
+            return
         if self._initial_task is not None and not self._initial_task.done():return
+        scope = self._verified_discovery_scope()
+        if scope is None:
+            return
         epoch=self._initial_epoch
-        self._initial_task=background_tasks.create(self._load_initial_candidates(epoch),name='discovery initial load')
+        self._initial_task=background_tasks.create(self._load_initial_candidates(epoch,scope),name='discovery initial load')
+        if self.state.current_artwork is None:
+            self.title.set_text(self._initial_discovery_title())
+            self.status.set_text(self._initial_discovery_notice())
         self._update_buttons()
 
-    async def _load_initial_candidates(self,epoch):
+    async def _load_initial_candidates(self,epoch,scope):
         try:
+            if not self._initial_current(epoch,scope):
+                return
             result=await self.discovery.initialize_once(getattr(self.services,'refresh_discovery_context',None),
-                    is_current=lambda:self._initial_current(epoch))
-            if not self._initial_current(epoch) or result is None:return
+                    is_current=lambda:self._initial_current(epoch,scope))
+            if not self._initial_current(epoch,scope) or result is None:return
             self._initial_done=True
             self._refill.arm(self._refill_clock())
             self._refill.active=self.active
             self._refill.last_failed=bool(result.failed)
             batch,records=await self.discovery.refill_snapshot()
-            if not self._initial_current(epoch):return
+            if not self._initial_current(epoch,scope):return
             self._append_refill(batch,records,self._refill_epoch)
             if self.state.current_artwork is None:
                 self.refresh()
@@ -2559,7 +2620,7 @@ class LearningView:
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            if self._initial_current(epoch):
+            if self._initial_current(epoch,scope):
                 self._remember_stop(error)
                 self._initial_done=True
                 self._refill.arm(self._refill_clock())
@@ -2599,7 +2660,8 @@ class LearningView:
 
     def _kick_candidate_refill(self):
         self._refill_wake.set()
-        if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active or self.state.closed
+        if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active
+                or not self._discovery_open_requested or self.state.closed
                 or self.services.closing or self._storage_busy or not self._storage_ready):return
         self._render_refill_status()
         if self._remaining_candidates()>0 and not self._topup_has_room():return
@@ -2629,7 +2691,7 @@ class LearningView:
         if self._stop_notice:
             policy.gave_up = True
             text = self._stop_notice
-        elif not policy.armed:text='設定された取得元から初回候補を読み込んでいます。'
+        elif not policy.armed:text=self._initial_discovery_notice()
         elif not self.active:text=''
         elif policy.gave_up:
             text=('候補の取得に失敗しました。' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした。')+' 自動補充は停止しています。「候補を取得」で再開できます。'
@@ -2767,6 +2829,7 @@ class LearningView:
             return
         if self._initial_task is not None and not self._initial_task.done():return
         if not self.active or self.state.closed or self._storage_busy or self.state.saving or self._managed_busy:return
+        self._discovery_open_requested = True
         self._stop_candidate_refill()
         # Manual action only. The reader still enforces its existing stop gate.
         self._discovery_stop = ''
@@ -2782,7 +2845,11 @@ class LearningView:
                     await refresh_context()
             if not self._refill_current(epoch):return
             batch=await self.discovery.fetch_candidates(is_current=lambda:self._refill_current(epoch))
-            if not self._refill_current(epoch) or batch is None:return
+            if not self._refill_current(epoch):return
+            # A still-owned manual attempt takes the place of this view's
+            # first automatic batch. An abandoned attempt cannot do so.
+            self._initial_done = True
+            if batch is None:return
             self._refill.last_failed=bool(batch.failed)
             notice=('候補を取得できませんでした。再試行できます。' if batch.nothing_and_failed else
                     '一部の候補ソースを取得できませんでした。' if batch.failed else
@@ -2791,6 +2858,7 @@ class LearningView:
                 notice=''
         except Exception as error:
             if not self._refill_current(epoch):return
+            self._initial_done = True
             self._remember_stop(error)
             self._refill.last_failed=True
             notice='候補を取得できませんでした。再試行できます。' if self.state.current_artwork is not None else ''

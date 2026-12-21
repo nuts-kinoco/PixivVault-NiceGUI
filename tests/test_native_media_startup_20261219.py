@@ -78,7 +78,7 @@ async def test_header_precedes_recovery_but_consumers_wait(tmp_path, monkeypatch
         await asyncio.sleep(0)
         assert startup.failed == (outcome == 'damaged')
         assert startup.ready == (outcome == 'success')
-        assert calls == (['publish', 'worker', 'followup', 'discovery'] if startup.ready else [])
+        assert calls == (['publish', 'worker', 'followup'] if startup.ready else [])
     finally:
         release.set()
         await startup.drain()

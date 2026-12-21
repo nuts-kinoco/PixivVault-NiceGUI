@@ -15,6 +15,7 @@ from pixivvault_nicegui.ui.learning_view import LearningView
 class FakeReader:
     def __init__(self):
         self.calls = []
+        self._verified_identity = "99"
 
     def require_identity(self):
         self.calls.append('require_identity')
@@ -48,6 +49,7 @@ class FakeServices:
 
     def __init__(self, discovery):
         self.discovery = discovery
+        self.live_client = discovery.reader
         self.learning = None
         self.artworks = ()
         self.images = FakeImages()
