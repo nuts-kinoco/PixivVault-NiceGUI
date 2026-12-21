@@ -60,7 +60,7 @@ async def test_player_toggle_uses_actual_browser_state():
 
 def test_reader_pager_renders_and_resets_scroll(monkeypatch):
     monkeypatch.setattr('pixivvault_nicegui.ui.novel_save_view.NovelSavePresentation',
-                        lambda services: SimpleNamespace(practical=False))
+                        lambda services, **kwargs: SimpleNamespace(practical=False))
     client = Client(ui.page('/_wp1g_reader'))
     try:
         with client:

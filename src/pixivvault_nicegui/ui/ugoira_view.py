@@ -9,6 +9,7 @@ from .action_controls import primary_button, secondary_button
 from ..ugoira_practical import FORMATS
 from ..retained_save import RetainedAlreadySaved
 from .artwork_status import RETAINED_SAVE_NOTICE
+from .network_stop_message import refusal_kind, refusal_message
 
 TIMING='GIFは10ms単位へ切捨て。MP4は原版どおり平均FPS（1〜60）、色はmp4v圧縮・アルファ除去。元のdelayと色を保つ保存はフォルダーを選択。'
 
@@ -59,8 +60,10 @@ class UgoiraDownloadView:
             spec=selection.spec
             self.preview.set_text(f"{spec['title']} · {spec['author']} · ID {wid} · {FORMATS[fmt]} · {len(spec['frames'])} コマ · {sum(f['delay'] for f in spec['frames'])} ms")
             self.notice.set_text('保存済み。ライブラリから確認できます。' if selection.saved else '確認済み。追加後にZIP取得・保存します。')
-        except Exception:
-            if self.valid(captured[0]): self.notice.set_text('確認できません。ID・作者・認証・MP4用OpenCV環境を確認してください。')
+        except Exception as error:
+            if self.valid(captured[0]) and self.revision == captured[1]:
+                self.notice.set_text(refusal_message(error) if refusal_kind(error) else
+                                     '確認できません。ID・作者・認証・MP4用OpenCV環境を確認してください。')
         finally:
             self.busy=False; self.sync()
     async def submit(self):
