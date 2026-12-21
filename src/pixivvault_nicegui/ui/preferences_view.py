@@ -201,11 +201,12 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
         self.store=store
+        self.readonly_reason=readonly_reason
         self.tagger=tagger
         self.on_tagger_change=on_tagger_change
         self.similarity_status=similarity_status
@@ -355,6 +356,9 @@ class PreferencesView:
                 self.dialog.props['aria-labelledby'] = title.html_id
             message = ''
             with ui.column().classes('w-full pv-preferences-content'):
+                if self.readonly_reason:
+                    self.readonly_reason_label = ui.label(self.readonly_reason).classes('pv-field-hint').props(
+                        'data-testid=preferences-readonly-reason role=status')
                 try:
                     self.snapshot = self.store.snapshot()
                     self._expected_revision = self.snapshot.revision
@@ -404,7 +408,8 @@ class PreferencesView:
                 "el?.scrollIntoView({block:'center'}); input?.focus({preventScroll:true}); })")
 
     def _build_settings(self, epoch):
-        ui.label('変更は次の操作から反映されます。実行中の処理には影響しません。').classes('pv-field-hint')
+        if not self.readonly_reason:
+            ui.label('変更は次の操作から反映されます。実行中の処理には影響しません。').classes('pv-field-hint')
         groups = {}
         for spec in SPECS:
             if spec.group in {'local_tagger_internal', 'ui_internal'} or spec.key == 'grid_card_size_mode':
@@ -635,6 +640,8 @@ class PreferencesView:
                             self._similarity_timer=ui.timer(1.0, self._refresh_similarity_status)
                         if spec.key == 'visual_preference_thumb_prefetch':
                             ui.label('解析中に、まだ表示していない候補のサムネイルを追加取得します。').classes('pv-field-hint')
+                        if self.readonly_reason:
+                            continue  # One explanation above the read-only fields.
                         if spec.key == 'pixiv_actions_enabled':
                             notice=('変更は保存直後から適用されます。Cookieの参照先が必要です。'
                                     if spec.key in self.enabled_keys else self.reasons[spec.key])

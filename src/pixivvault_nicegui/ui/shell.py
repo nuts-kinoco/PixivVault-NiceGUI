@@ -297,6 +297,9 @@ class DemoShell:
             return
         if not self._startup.ready:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
+            view = self._startup_preferences_view
+            if view is not None and view.opened:
+                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
             return
         self._startup_notice.delete()
         self._cookie_help.set_text(self._cookie_banner_text())
@@ -314,7 +317,7 @@ class DemoShell:
         if getattr(self, '_startup_preferences_view', None) is not None:
             view = self._startup_preferences_view
             if view.opened:
-                view.status.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
+                view.readonly_reason_label.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
         if getattr(self, '_startup_bookmarks_host', None) is not None:
             query = self._startup_bookmarks_host.state.query
             self._close_startup_bookmarks()
@@ -537,19 +540,18 @@ class DemoShell:
         if self.closed or not self._preferences_available():
             return
         if self._starting():
-            from .preferences_view import PreferencesView, SPEC_BY_KEY
+            from .preferences_view import PreferencesView
 
             if self._startup_preferences_view is None:
                 # Use the same Settings view with a single read capability.
                 # No profile, action callbacks, or backing-store write API.
                 snapshot_only = SimpleNamespace(snapshot=self.services.preferences.snapshot)
-                reason = '保存作品の確認中は変更できません。'
                 self._startup_preferences_view = PreferencesView(
-                    snapshot_only, unavailable_reasons=dict.fromkeys(SPEC_BY_KEY, reason))
+                    snapshot_only, readonly_reason='保存作品を確認中のため、今は設定を見るだけです。')
             view = self._startup_preferences_view
             view.open(focus_key=focus_key)
-            if view.snapshot is not None:
-                view.status.set_text('保存作品を確認中です。設定の確認だけできます。')
+            if self._startup.failed and view.opened:
+                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
             return
         profile = getattr(self.services, 'native_profile', None)
         if profile is not None and self.profile_view is None:
