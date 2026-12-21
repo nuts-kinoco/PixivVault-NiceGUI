@@ -69,7 +69,7 @@ async def test_selected_page_and_request_generation_survive_only_their_owner(lib
     view.open_page("demo-0060", 2)
     assert view._viewer_state.selected_page == 2
     assert "/demo-0060/2/view.png" in view._image_url
-    assert not view.next_page.enabled
+    assert view.next_page.enabled  # The next author work follows this page.
     current = event_for(view)
     view._image_loaded(current)
     assert view.viewer.is_open
@@ -127,8 +127,9 @@ async def test_unknown_page_count_keeps_single_page_fallback_in_viewer(library):
     view.open_page("demo-0057", 0)
     assert view._viewer_state.selected_artwork.page_count == 1
     assert view.viewer_counter.text == "1/1"
-    assert not view.previous_page.enabled and not view.next_page.enabled
+    assert view.previous_page.enabled and view.next_page.enabled  # Neighboring author works remain reachable.
     view.move_page(1)
+    assert view._viewer_state.selected_id == "demo-0056"
     assert view._viewer_state.selected_page == 0
 
 

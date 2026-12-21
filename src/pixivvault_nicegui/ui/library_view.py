@@ -73,8 +73,117 @@ def format_capacity(value: int | None) -> str:
 class LibraryView(ViewerController):
     def update_viewer(self, *, use_preload: bool = False) -> None:
         super().update_viewer(use_preload=use_preload)
+        pages, index = self._author_viewer_position()
+        if index is not None:
+            self.previous_page.set_visibility(len(pages) > 1)
+            self.next_page.set_visibility(len(pages) > 1)
+            self.previous_page.set_enabled(index > 0)
+            self.next_page.set_enabled(index + 1 < len(pages))
         if self.subview == 'downloaded' and self._viewer_state.viewer_open:
             self.viewer.author_button.set_enabled(True)
+
+    def _author_viewer_position(self):
+        if (self.subview != 'downloaded' or self._viewer_focus_page is None
+                or self.state.selected_author_id is None or not self._viewer_state.viewer_open):
+            return (), None
+        pages = tuple(page for page in self.state._pages
+                      if page.work.work_type != 'ugoira' or page.page_no == 0)
+        key = (self._viewer_state.selected_id, self._viewer_state.selected_page)
+        return pages, next((i for i, page in enumerate(pages) if page.key == key), None)
+
+    def _replace_author_viewer_work(self, artwork):
+        pages = self.state._pages
+        old = next((p.work for p in pages if p.work.work_id == artwork.work_id), None)
+        if old is None:
+            return
+        work = replace(old, artwork=artwork, page_count_known=True)
+        replacement = tuple(PageRef(work, n) for n in range(work.page_count))
+        result = []
+        for page in pages:
+            if page.work.work_id != artwork.work_id:
+                result.append(page)
+            elif page.page_no == 0:
+                result.extend(replacement)
+        self.state._pages = tuple(result)
+        self._viewer_state._by_id[artwork.work_id] = artwork
+
+    def _author_transition_failed(self, message):
+        # Retire the previous page request so its late load cannot erase this error.
+        self._request_serial += 1
+        self._image_token = None
+        self._image_url = ''
+        self._decoded_generation = self._decoded_identity = self._decoded_quality = None
+        self.viewer_image.set_source('', retain_previous=False)
+        self.viewer_image.props['aria-busy'] = 'false'
+        self.viewer.root.props['data-viewer-pending'] = 'false'
+        self.viewer.set_zoom_ready(False)
+        self.viewer.download_button.set_enabled(False)
+        self.viewer.set_status(message, error=True)
+        self.dialog.open()
+
+    async def _open_author_unknown(self, page, delta, request):
+        provider, state, selection, serial = request
+        def current():
+            return (self._image_provider is provider and self.state is state
+                    and self._viewer_state.viewer_open and not self._viewer_state.closed
+                    and self._viewer_state.selected_id == selection[0]
+                    and self._viewer_state.selected_page == selection[1]
+                    and self._open_serial == serial and self._viewer_active
+                    and self.subview == 'downloaded' and self._viewer_focus_page is not None)
+        try:
+            artwork = await asyncio.to_thread(provider.prepare_artwork, page.work.work_id)
+            if not current():
+                return
+            self._replace_author_viewer_work(artwork)
+            super().open(artwork.work_id, artwork.page_count - 1 if delta < 0 else 0)
+        except Exception as error:
+            if current():
+                from .network_stop_message import refusal_kind, refusal_message
+                self._author_transition_failed(refusal_message(error) if refusal_kind(error) else
+                    '作品のページ情報を取得できませんでした。通信状態を確認して再試行してください。')
+        finally:
+            if getattr(self, '_author_transition', None) is asyncio.current_task():
+                self._author_transition = None
+
+    def move_page(self, delta: int) -> None:
+        pages, index = self._author_viewer_position()
+        if index is None or delta not in (-1, 1):
+            return super().move_page(delta)
+        if (not self._viewer_active or self._viewer_state.closed or self._stage2_failure is not None
+                or self._stage2_pin is None and self._stage2_task is not None
+                or getattr(self, '_author_transition', None) is not None):
+            return
+        target = index + delta
+        if not 0 <= target < len(pages):
+            return
+        page = pages[target]
+        if page.work.work_id == self._viewer_state.selected_id:
+            return super().move_page(delta)
+        if not self._image_provider.can_open(page.work.work_id):
+            self._author_transition_failed('画像を準備できませんでした。ライブラリを再読込してください')
+            return
+        if not self._uses_stage2(page.work.work_id) and self._image_provider.needs_metadata(page.work.work_id):
+            request = (self._image_provider, self.state,
+                       (self._viewer_state.selected_id, self._viewer_state.selected_page), self._open_serial)
+            self.viewer.set_status('作品のページ情報を確認しています…')
+            self._author_transition = asyncio.create_task(self._open_author_unknown(page, delta, request))
+            return
+        self._author_backward_open = (page.work.work_id, self._open_serial + 1) if delta < 0 else None
+        super().open(page.work.work_id, page.page_no)
+
+    def _stage2_author_pages_resolved(self, artwork):
+        if self._author_viewer_position()[1] is None:
+            return
+        self._replace_author_viewer_work(artwork)
+        if getattr(self, '_author_backward_open', None) == (artwork.work_id, self._open_serial):
+            self._viewer_state.selected_page = artwork.page_count - 1
+            self._author_backward_open = None
+
+    def _show_stage2_failure(self, error, *, details_only=False, read=None):
+        super()._show_stage2_failure(error, details_only=details_only, read=read)
+        if (not details_only and self._author_viewer_position()[1] is not None
+                and self.image_status.text == '作品の情報を取得できませんでした。'):
+            self.viewer.set_status('作品の情報を取得できませんでした。通信状態を確認して再試行してください。', error=True)
 
     async def _open_author(self, event=None):
         if self.subview != 'downloaded':

@@ -302,6 +302,9 @@ class ViewerController:
             options = {'view_observer': observer} if observer is not None else {}
             self._stage2_pin = self.services.acquire_viewer_images(art, read, pages, **options)
             self._viewer_state.resolve_selected_artwork(art)
+            resolved = getattr(self, '_stage2_author_pages_resolved', None)
+            if resolved is not None:
+                resolved(art)
             self._stage2_task = None
             self.update_viewer()
             if self.detail_open:
