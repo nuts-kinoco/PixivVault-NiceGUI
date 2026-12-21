@@ -1360,7 +1360,8 @@ class LearningView:
             self.client.run_javascript(
                 f"""requestAnimationFrame(() => {{
                   const root=document.getElementById('{self.root.html_id}');
-                  if (!root || root.__pvSummaryResize) return;
+                  if (!root) return;
+                  if (root.__pvSummaryResize) {{ root.__pvSummaryResize(); return; }}
                   const resize=() => {{
                     if (!root.isConnected) {{
                       window.removeEventListener('resize',resize);
@@ -1377,7 +1378,7 @@ class LearningView:
                         const layoutTop=layout.getBoundingClientRect().top-rect.top+root.scrollTop;
                         const stageHeight=Math.max(0,Math.floor(root.clientHeight-layoutTop));
                         const stage=stageHeight+'px';
-                        if (layout.style.getPropertyValue('--pv-learning-stage-height')!==stage)
+                        if (stageHeight > 0 && layout.style.getPropertyValue('--pv-learning-stage-height')!==stage)
                           layout.style.setProperty('--pv-learning-stage-height',stage);
                         const heading=layout.querySelector('.pv-learning-trend-heading');
                         const side=layout.querySelector('.pv-trend-side');
@@ -1423,7 +1424,7 @@ class LearningView:
                   if (viewport) observer.observe(viewport);
                   const stage=root.querySelector('.pv-trend-layout');
                   const stageObserver=new MutationObserver(resize);
-                  if (stage) stageObserver.observe(stage,{{attributes:true,attributeFilter:['data-stage']}});
+                  if (stage) stageObserver.observe(stage,{{attributes:true,attributeFilter:['data-stage','data-mode']}});
                   resize();
                   root.addEventListener('summary-dispose',()=>{{
                     window.removeEventListener('resize',resize);

@@ -864,8 +864,12 @@ class ManagedScheduler:
                 applied, retained = self._store_favourites(ids, attached_account=account)
             next_due = previous.next_due_utc
             if interval_hours != previous.interval_hours:
+                # Preserve the current cycle's anchor, as the original scheduler
+                # does when the interval changes without running a check.
+                anchor = (current_time if not previous.interval_hours or not next_due else
+                          _parse(next_due) - timedelta(hours=previous.interval_hours))
                 next_due = (None if interval_hours == 0 else
-                            _timestamp(current_time + timedelta(hours=interval_hours)))
+                            _timestamp(anchor + timedelta(hours=interval_hours)))
             self._db.execute('UPDATE schedule SET interval_hours=?,startup_check=?,revision=?,next_due_utc=? WHERE id=1',
                              (interval_hours, int(startup_check), expected_revision + 1, next_due))
             state = self.snapshot()

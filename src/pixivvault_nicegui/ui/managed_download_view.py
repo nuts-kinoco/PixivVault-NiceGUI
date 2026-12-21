@@ -78,6 +78,7 @@ class ManagedDownloadView:
         self.author_revision = 0
         self.follow_render_generation = 0
         self.follow_authors: tuple[AuthorTarget, ...] = ()
+        self._mirrored_favorite = None
         self.follow_query = ''
         self.follow_shown = 48
         self.author_chips_shown = 48
@@ -975,9 +976,12 @@ class ManagedDownloadView:
         self._set_author_loading(True)
         self._render_follow_list()
         try:
-            changed = await self.services.set_followed_author_favorite(
-                uid, owner=self._owner, account_id=author.account_id, expected=author.is_favorite,
-                favorite=not author.is_favorite)
+            if self._mirrored_favorite is not None:
+                changed = self._mirrored_favorite(author)
+            else:
+                changed = await self.services.set_followed_author_favorite(
+                    uid, owner=self._owner, account_id=author.account_id, expected=author.is_favorite,
+                    favorite=not author.is_favorite)
             if not changed:
                 raise RuntimeError('author favorite changed')
             if self._valid(epoch):
@@ -985,7 +989,7 @@ class ManagedDownloadView:
                                             if item.user_id == uid else item for item in self.follow_authors)
         except Exception:
             if self._valid(epoch):
-                self.author_status_label.set_text('☆の保存に失敗しました。作者一覧を更新してください')
+                self.author_status_label.set_text('☆を保存できませんでした。作者一覧を更新し、保存先の空き容量と書き込み権限を確認してください')
         finally:
             self._set_author_loading(False)
             if not self.closed:
@@ -1064,6 +1068,7 @@ class ManagedDownloadView:
             if not self._valid(issued_epoch):
                 return False
             self.follow_authors = tuple(authors)
+            self._mirrored_favorite = None
             if self.follow_favorites_only and not self._favorites_known():
                 self.follow_favorites_only = False
             self.follow_shown = 48

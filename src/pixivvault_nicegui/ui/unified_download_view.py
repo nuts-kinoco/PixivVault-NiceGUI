@@ -673,7 +673,8 @@ class UnifiedDownloadView:
                 return AuthorTarget(uid, str(name or uid)[:256], origin,
                                     is_favorite=None if not known else bool(favourite),
                                     follow_order=known.get("follow_order") if isinstance(known.get("follow_order"), int)
-                                    and known.get("follow_order") >= 0 else None)
+                                    and known.get("follow_order") >= 0 else None,
+                                    account_id=known.get("account_id"))
             desired = {t["user_id"]: t for t in self.targets if _is_author_id(t["user_id"])}
             existing = tuple(managed.author_targets)
             # 詳細の中で自分で足した作者は残す。この画面が前に渡して、いまは外れた作者だけを外す。
@@ -686,10 +687,19 @@ class UnifiedDownloadView:
             if not managed.follow_authors and self.authors:
                 managed.follow_authors = tuple(target(str(a["user_id"]), a.get("name"), "follow")
                                                for a in self.authors if _is_author_id(str(a.get("user_id"))))
+                managed._mirrored_favorite = self._save_mirrored_favorite
             managed._render_author_targets()
             managed._render_follow_list()
         except Exception:
             pass
+
+    def _save_mirrored_favorite(self, author):
+        """Use the same local account-scoped CAS as the source author row."""
+        row = U.find_author(self.authors, author.user_id)
+        if (self.closed or row is None or row.get('account_id') != author.account_id
+                or bool(row.get('is_favorite')) != author.is_favorite):
+            return False
+        return self.toggle_favorite(author.user_id, displayed_author=row)
 
     # ------------------------------------------------------------------ data
     async def reload(self, *, force_counts=False):
