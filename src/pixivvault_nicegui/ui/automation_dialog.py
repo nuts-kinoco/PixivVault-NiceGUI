@@ -40,9 +40,15 @@ def summaries(services):
     from ..request_policy import is_rate_stop_notice, metadata_auto_rate_stopped
     policy = getattr(services, '_request_retry', None)
     rate_stopped = bool(getattr(policy, '_rate_stopped', False))
-    blocked = rate_stopped or policy is not None and any(
-        record.get('stop_cause') in {'durable_gate', 'gate_unverified'} or is_rate_stop_notice(record)
-        for record in policy.progress_snapshot() if record['phase'] == 'stopped')
+    records = tuple(policy.progress_snapshot()) if policy is not None else ()
+    confirmed_stop = rate_stopped or any(
+        record.get('stop_cause') == 'durable_gate' or
+        (record.get('status') == 429 and is_rate_stop_notice(record))
+        for record in records if record['phase'] == 'stopped')
+    unknown_stop = any(record.get('stop_cause') == 'gate_unverified'
+                       for record in records if record['phase'] == 'stopped')
+    blocked = confirmed_stop or unknown_stop
+    blocked_state = '取得停止中' if confirmed_stop else '状態を確認できません'
     scheduler = services.managed_schedule_runner
     schedule = getattr(scheduler, 'display_state', None)
     ledger = services.managed_scheduler
@@ -66,7 +72,7 @@ def summaries(services):
         status = ('停止要求中（通信完了待ち）' if phase == 'stopping' else
                   '実行中' if phase == 'running' else '停止（設定 OFF）' if not enabled else
                   PROCESS_RATE_STOP_MESSAGE if rate_stopped else
-                  '取得停止中' if blocked else '停止しました' if phase == 'stopped' else
+                  blocked_state if blocked else '停止しました' if phase == 'stopped' else
                   '要確認' if failure else '予定待ち')
         next_display = (None if status == '停止（設定 OFF）' or not state.next_due_utc
                         else format_next_due(state.next_due_utc))
@@ -96,7 +102,7 @@ def summaries(services):
         elif auto_rate_stopped:
             state = '停止（アクセス制限・再起動まで）'
         elif blocked:
-            state = PROCESS_RATE_STOP_MESSAGE if rate_stopped else '取得停止中'
+            state = PROCESS_RATE_STOP_MESSAGE if rate_stopped else blocked_state
         elif stopped == 'cancelled':
             state = '停止しました'
         else:
