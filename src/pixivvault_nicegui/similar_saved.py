@@ -10,6 +10,7 @@ from collections import Counter
 import hashlib
 import heapq
 import math
+from operator import mul
 from pathlib import Path
 import sqlite3
 import struct
@@ -181,7 +182,10 @@ def search_similar_encoded(rows, query_work_id, top_k=TOP_K, min_similarity=MIN_
         pool += 1
         if origin is None or key == query:
             continue
-        score = math.fsum(a * b for a, b in zip(values, origin))
+        same_origin_work = key[0] == query[0]
+        if candidates is not None and not same_origin_work and key[0] not in candidates:
+            continue
+        score = math.fsum(map(mul, values, origin))
         try:
             score = struct.unpack('<f', struct.pack('<f', score))[0]
         except OverflowError:
@@ -189,7 +193,7 @@ def search_similar_encoded(rows, query_work_id, top_k=TOP_K, min_similarity=MIN_
         if not math.isfinite(score):
             raise ValueError('invalid embedding score')
         rank = (score, -index)
-        if isinstance(query, tuple) and key[0] == query[0]:
+        if same_origin_work:
             same_work.append(rank)
             continue
         if score < min_similarity:
@@ -214,6 +218,28 @@ def search_similar_encoded(rows, query_work_id, top_k=TOP_K, min_similarity=MIN_
             heapq.heapify(heap)
 
     selected = sorted(best.values(), key=lambda item: (-item[0], -item[1]))
+    # If fewer than K candidates survived, the legacy excluded-same-work
+    # count uses the highest below-threshold score from the entire pool.
+    # Revisit filtered-out pages only when that boundary can affect the count.
+    if candidates is not None and same_work and len(selected) < top_k:
+        for index, row in enumerate(rows):
+            item = decoded(row) if target is not None else None
+            if item is None:
+                continue
+            key, values = item
+            if ((allowed is not None and key not in allowed) or key[0] == query[0]
+                    or key[0] in candidates):
+                continue
+            score = math.fsum(map(mul, values, origin))
+            try:
+                score = struct.unpack('<f', struct.pack('<f', score))[0]
+            except OverflowError:
+                raise ValueError('invalid embedding score') from None
+            if not math.isfinite(score):
+                raise ValueError('invalid embedding score')
+            rank = (score, -index)
+            if score < min_similarity and (below is None or rank > below):
+                below = rank
     boundary = selected[-1][:2] if len(selected) == top_k else below
     excluded = sum(boundary is None or rank > boundary for rank in same_work)
     status = STATUS_EMPTY_POOL if not pool else STATUS_NO_QUERY_EMBEDDING if origin is None else STATUS_OK

@@ -7,6 +7,41 @@ KEYS = [('q', 1), ('q', 2), ('a', 1), ('a', 2), ('b', 1), ('c', 1)]
 VECTORS = [(1., 0.), (1., 0.), (.9, 0.), (.8, 0.), (.7, 0.), (.6, 0.)]
 
 
+def test_encoded_filtered_search_avoids_scoring_other_works(monkeypatch):
+    import struct
+    from pixivvault_nicegui import similar_saved
+
+    rows = [('q', 1, 2, struct.pack('<2f', 1., 0.))]
+    rows += [(str(i), 1, 2, struct.pack('<2f', .8, 0.)) for i in range(100)]
+    calls = []
+    original = similar_saved.math.fsum
+    def counted(values):
+        calls.append(1)
+        return original(values)
+    monkeypatch.setattr(similar_saved.math, 'fsum', counted)
+    result = similar_saved.search_similar_encoded(rows, ('q', 1), candidate_work_ids={'1'})
+    assert [key for key, _ in result['results']] == [('1', 1)]
+    assert len(calls) == 1
+
+
+def test_encoded_filtered_search_matches_original_order_and_exclusion():
+    import random
+    import struct
+    from pixivvault_nicegui.similar_saved import search_similar_encoded
+
+    rng = random.Random(712)
+    keys = [('q', 1), ('q', 2), ('q', 3)] + [(str(i), p) for i in range(15) for p in (1, 2)]
+    for _ in range(200):
+        rng.shuffle(keys)
+        rows = [(wid, page, 2, struct.pack('<2f', rng.random(), rng.random())) for wid, page in keys]
+        vectors = [struct.unpack('<2f', row[3]) for row in rows]
+        candidates = {str(i) for i in range(15) if rng.randrange(2)}
+        top_k = rng.choice((1, 3, 30))
+        expected = search_similar(keys, vectors, ('q', 1), top_k=top_k, candidate_work_ids=candidates)
+        actual = search_similar_encoded(rows, ('q', 1), top_k=top_k, candidate_work_ids=candidates)
+        assert actual == expected
+
+
 def test_unfiltered_retains_page_results():
     result = search_similar(KEYS, VECTORS, ('q', 1))
     assert [key for key, _ in result['results']] == [('a', 1), ('a', 2), ('b', 1), ('c', 1)]
