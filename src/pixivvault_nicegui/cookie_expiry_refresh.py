@@ -327,6 +327,11 @@ class CookieExpiryCoordinator:
         self.ensure_current(reader)
         return self._snapshot, self._proof
 
+    def published_generation(self):
+        """Return the in-memory selection proof, without opening a Cookie or profile file."""
+        with self.lock:
+            return None if self._closed else (self._snapshot, self._proof)
+
     def matches_generation(self, token):
         """Compare the published selection without acquiring the commit lock."""
         return not self._closed and token == (self._snapshot, self._proof)

@@ -115,6 +115,7 @@ _BOOKMARK_SYNC_IDS = ContextVar("bookmark_sync_ids", default=None)
 _READ_DEADLINE = ContextVar('pixivvault_read_deadline', default=None)
 _CAPTURE_COOKIE_RESPONSE = ContextVar('pixivvault_capture_cookie_response', default=False)
 _STARTUP_AUTH_OWNER = ContextVar('pixivvault_startup_auth_owner', default=None)
+_LIST_IDENTITY_OWNER = ContextVar('pixivvault_list_identity_owner', default=None)
 
 
 @contextmanager
@@ -125,6 +126,49 @@ def _startup_auth_owner(reader, policy):
         yield
     finally:
         _STARTUP_AUTH_OWNER.reset(token)
+
+
+@contextmanager
+def _reuse_list_identity(reader, services, account, kind):
+    """Reuse only one primary Native reader's server proof within this list operation."""
+    from .native_startup import NativeProfileBinding
+    from .request_policy import request_checkpoint, request_scope
+
+    binding = getattr(services, 'native_profile', None)
+    if (type(reader) is not LivePixivReadClient or type(binding) is not NativeProfileBinding
+            or kind not in ('bookmark', 'following')):
+        yield
+        return
+    launch = binding.launch_snapshot
+    owner = binding._ordinary_startup_owner(launch.cookie_file) if launch and launch.cookie_file else None
+    proof = getattr(reader, '_list_identity_proof', None)
+    if (owner is None or owner[0] is not services or owner[1] is not reader
+            or proof is None or proof[1] != account or proof[0][0] != launch
+            or owner[6].cookie_path != launch.cookie_file
+            or not binding._startup_identity_still_current(owner, (proof,))):
+        yield
+        return
+
+    request_checkpoint()
+    active = True
+    def check():
+        # Admission callbacks may run under STOP locks. The owner check uses
+        # only current in-memory proof; live transport still checks the
+        # durable profile/generation and both STOP gates for every GET.
+        if (not active or getattr(services, 'native_profile', None) is not binding
+                or owner[6].cookie_path != launch.cookie_file
+                or not binding._startup_identity_still_current(owner, (proof,))):
+            raise AuthenticationMissing()
+
+    context = _LIST_IDENTITY_OWNER.set((reader, account, kind, check))
+    try:
+        with request_scope(checkpoint=check, before_send=check):
+            check()
+            yield
+            check()
+    finally:
+        active = False
+        _LIST_IDENTITY_OWNER.reset(context)
 
 
 @contextmanager
@@ -991,6 +1035,7 @@ class LivePixivReadClient:
         self._auth_epoch = 0
         self._single_work_403_breaker = None
         self._identity_owner = None
+        self._list_identity_proof = None
         self._closed = False
         self._expiry_coordinator = None
         self._expiry_cancel_lock = RLock()
@@ -1416,6 +1461,7 @@ class LivePixivReadClient:
     def _invalidate_identity_locked(self):
         self._verified_identity = None
         self._auth_epoch = getattr(self, '_auth_epoch', 0) + 1
+        self._list_identity_proof = None
         self._single_work_403_breaker = None
 
     def _invalidate_identity(self, epoch):
@@ -1491,6 +1537,11 @@ class LivePixivReadClient:
     def _probe_identity(self, identity, epoch, *, deadline=None):
         from .request_policy import request_checkpoint
 
+        coordinator = getattr(self, '_expiry_coordinator', None)
+        # Only the sealed primary Native reader can later lend an operation-
+        # local proof. Bind it to the generation that both server checks saw.
+        generation = (coordinator.published_generation() if coordinator is not None
+                      and getattr(self, '_launch_identity_lock', None) is not None else None)
         deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS) if deadline is None else deadline
         homepage = self._get("home", API_ORIGIN + "/", deadline=deadline)
         actual = _identity_from_home(homepage)
@@ -1540,14 +1591,23 @@ class LivePixivReadClient:
                     coordinator.observe(self, url, response.set_cookie, response.sent_cookies,
                                         generation=response.cookie_generation, verified_identity=actual)
             self._identity_owner = self._verified_identity = actual
+            self._list_identity_proof = (
+                (generation, actual, epoch) if generation is not None
+                and coordinator is self._expiry_coordinator
+                and coordinator.matches_generation(generation) else None)
         return actual
 
-    def _assert_identity(self, my_user_id: str) -> str:
+    def _assert_identity(self, my_user_id: str, *, list_kind=None) -> str:
         try:
             requested = _identifier(my_user_id)
         except InvalidPayload:
             raise AuthenticationMissing() from None
-        actual = self.verify_identity()
+        owner = _LIST_IDENTITY_OWNER.get()
+        if owner is not None and owner[0] is self and owner[2] == list_kind:
+            owner[3]()
+            actual = owner[1]
+        else:
+            actual = self.verify_identity()
         if requested != actual:
             raise AuthenticationMissing()
         return requested
@@ -1570,7 +1630,7 @@ class LivePixivReadClient:
         if rest_type not in ("show", "hide"):
             raise DestinationRejected()
         report_bookmark_refresh('identity')
-        uid = self._assert_identity(my_user_id)
+        uid = self._assert_identity(my_user_id, list_kind='bookmark')
         report_bookmark_refresh('network')
         deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         category = "novels" if novel else "illusts"
@@ -1720,7 +1780,7 @@ class LivePixivReadClient:
         from .request_policy import bookmark_page_is_monitored, bookmark_page_completed
         if rest_type not in ('show', 'hide'):
             raise DestinationRejected()
-        uid = self._assert_identity(my_user_id)
+        uid = self._assert_identity(my_user_id, list_kind='following')
         deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS)
         found: list[dict] = []
         seen: set[str] = set()

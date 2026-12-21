@@ -1930,11 +1930,13 @@ class ApplicationServices:
                 require_same_account(uid, getattr(synced, 'account_id', uid))
                 if synced.last_synced_at is not None:
                     return uid, tuple(dict(user_id=row.user_id, name=row.name) for row in synced.following)
+            from .pixiv_read_client import _reuse_list_identity
             found = {}
-            for rest in ('show', 'hide'):
-                checkpoint()
-                for row in reader.get_following_users(uid, rest):
-                    found[row['user_id']] = dict(user_id=row['user_id'], name=row['name'])
+            with _reuse_list_identity(reader, self, uid, 'following'):
+                for rest in ('show', 'hide'):
+                    checkpoint()
+                    for row in reader.get_following_users(uid, rest):
+                        found[row['user_id']] = dict(user_id=row['user_id'], name=row['name'])
             return uid, tuple(found.values())
         account, value = await asyncio.to_thread(fetch_scoped)
         from .request_policy import request_checkpoint
@@ -3006,18 +3008,20 @@ class ApplicationServices:
             # Favorites are local application choices, not inferred from a
             # public Pixiv following response. With no configured local ledger
             # retain None (unknown), rather than falsely reporting known zero.
+            from .pixiv_read_client import _reuse_list_identity
             seen = {}
-            for visibility in ('show', 'hide'):
-                request_checkpoint()
-                checkpoint(uid)
-                for entry in reader.get_following_users(uid, visibility):
+            with _reuse_list_identity(reader, self, uid, 'following'):
+                for visibility in ('show', 'hide'):
                     request_checkpoint()
                     checkpoint(uid)
-                    if entry['user_id'] not in seen:
-                        seen[entry['user_id']] = AuthorTarget(
-                            entry['user_id'], entry['name'], 'follow',
-                            is_favorite=None,
-                            follow_order=len(seen))
+                    for entry in reader.get_following_users(uid, visibility):
+                        request_checkpoint()
+                        checkpoint(uid)
+                        if entry['user_id'] not in seen:
+                            seen[entry['user_id']] = AuthorTarget(
+                                entry['user_id'], entry['name'], 'follow',
+                                is_favorite=None,
+                                follow_order=len(seen))
             return uid, tuple(seen.values()), False
 
         def fetch_scoped():
@@ -4418,8 +4422,16 @@ class ApplicationServices:
                 read_scope = _verified_scope or AccountScope(identity, reader)
                 read_scope.verify_current(self, error=mismatch)
                 from contextlib import nullcontext
+                from .pixiv_read_client import _reuse_list_identity
+
                 capture = getattr(reader, 'capture_bookmark_ids', None)
-                with capture() if callable(capture) else nullcontext() as ids:
+                # Manual Update keeps its fresh outer proof above. Scoped batch,
+                # resumptions and checkpoint-owning flows retain per-route checks.
+                listing = (_reuse_list_identity(reader, self, identity, 'bookmark')
+                           if expected_account is None and _verified_scope is None and
+                           not return_batch_input and _checkpoint is None and _progress is None
+                           else nullcontext())
+                with listing, (capture() if callable(capture) else nullcontext()) as ids:
                     progress('network')
                     result = fetch_all_bookmarks(reader, identity, **(_batch_routes or {}))
                 if not result.ok:
