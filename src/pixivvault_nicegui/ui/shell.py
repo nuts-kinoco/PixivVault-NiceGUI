@@ -746,9 +746,11 @@ class DemoShell:
         if getattr(self.services,'external_vault',None) is None:return
         gate=getattr(self.services,'premium_authorization',None)
         status=gate.status() if gate is not None else self.services.external_vault.status()
-        self._syncing_borrow=True
-        try:self.borrow_switch.set_value(bool((status.get('enabled') or status.get('pending')) if gate is not None else status.get('open')))
-        finally:self._syncing_borrow=False
+        value = bool((status.get('enabled') or status.get('pending')) if gate is not None else status.get('open'))
+        if self.borrow_switch.value != value:
+            self._syncing_borrow=True
+            try:self.borrow_switch.set_value(value)
+            finally:self._syncing_borrow=False
         if self.borrow_dialog is not None:
             self.borrow_dialog.sync_success_notice(status)
             if status.get('error') == 'premium-recovery-failed':
