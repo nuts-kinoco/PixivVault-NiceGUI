@@ -35,7 +35,7 @@ from .pixiv_read_client import (
     ReadDeadlineExceeded,
     ResponseLimitExceeded,
 )
-from .request_policy import bookmark_page_scope, request_scope
+from .request_policy import bookmark_page_scope, request_checkpoint, request_scope
 from .ugoira_storage import _owner_lock, _OWNER
 
 MARKER = '.pixivvault-following-sync.json'
@@ -411,7 +411,8 @@ class FollowingSyncStore:
         self._publish_owner_change(listeners)
         return result
 
-    def sync(self, reader, *, expected_revision=None, cancelled=None, timeout=120, progress=None):
+    def sync(self, reader, *, expected_revision=None, cancelled=None, timeout=120, progress=None,
+             _verify_list_owner=None):
         if not callable(getattr(reader, 'require_identity', None)):
             raise AccountMismatch()
         expected_revision = _revision(expected_revision)
@@ -476,6 +477,8 @@ class FollowingSyncStore:
                                      error=FollowingSyncError(stage=stage, error_type='AuthenticationMissing', category='auth'))
                 checkpoint()
                 mark_progress('commit')
+                if _verify_list_owner is not None:
+                    _verify_list_owner()
 
                 def publish(connection, previous):
                     connection.execute('UPDATE following_authors SET is_following=0 WHERE account_id=?',
@@ -491,7 +494,7 @@ class FollowingSyncStore:
                             (account_id,row.user_id,row.name,row.account,row.profile_img,row.restrict,row.follow_order))
                     return True
                 return self._commit(account_id, before.revision, publish,
-                    synced_at=datetime.now(timezone.utc).isoformat(), checkpoint=checkpoint)
+                    synced_at=datetime.now(timezone.utc).isoformat(), checkpoint=request_checkpoint)
         except FollowingSyncError as error:
             if not isinstance(error, (FollowingSyncCancelled, FollowingSyncConflict)):
                 err_stage = error.stage or stage

@@ -15,7 +15,7 @@ from .view_lifetime import register_view_cleanup
 from ..account_scope import require_same_account
 from ..following_sync import (FollowingSyncCancelled, FollowingSyncConflict,
     FollowingSyncError, FollowingSyncTimedOut)
-from ..pixiv_read_client import ReadDeadlineExceeded
+from ..pixiv_read_client import ReadDeadlineExceeded, _primary_list_owner, _reuse_list_identity
 from ..request_policy import bookmark_page_scope, explicit_gate_wait, request_scope
 from .action_controls import primary_button, secondary_button
 
@@ -276,15 +276,22 @@ class FollowingSyncView:
                   bookmark_page_scope(lambda: report('page'))):
                 report('identity')
                 checkpoint()
-                actual = reader.require_identity()
+                primary = _primary_list_owner(reader, self.services)
+                if primary is not None and reader._identity_snapshot()[0] is not None:
+                    actual = reader.verify_identity()
+                else:
+                    actual = reader.require_identity()
                 checkpoint()
                 if type(actual) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', actual) is None:
                     raise FollowingSyncError(stage='identity', error_type='InvalidPayload', category='other')
                 if account is not None:
                     require_same_account(account, actual, error=FollowingSyncCancelled())
-                result = store.sync(_PinnedReader(reader, actual, checkpoint),
-                    expected_revision=revision if actual == account else None,
-                    cancelled=cancelled, timeout=self.timeout, progress=report)
+                with _reuse_list_identity(reader, self.services, actual, 'following',
+                                          following_store=store) as lease:
+                    options = {'_verify_list_owner': lease.verify_selection} if lease else {}
+                    result = store.sync(_PinnedReader(reader, actual, checkpoint),
+                        expected_revision=revision if actual == account else None,
+                        cancelled=cancelled, timeout=self.timeout, progress=report, **options)
         except ReadDeadlineExceeded:
             logging.getLogger(__name__).warning('following sync stage=%s type=%s status=%s',
                                                 'identity', 'ReadDeadlineExceeded', None)

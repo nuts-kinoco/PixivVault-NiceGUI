@@ -43,6 +43,7 @@ class CookieExpiryCoordinator:
                 self._rows = None
             if profile.snapshot() != self._snapshot:
                 raise CookieSourceRejected()
+            self._list_credential_state = ((self._snapshot, self._proof), self._snapshot, object())
         except Exception:
             raise CookieSourceRejected() from None
 
@@ -288,6 +289,11 @@ class CookieExpiryCoordinator:
                         or _identity(os.fstat(metadata_fd)) != metadata_proof.identity):
                     raise CookieSourceRejected()
                 from .managed_network_stop_profile_scope import _ProfileBoundTransport
+                _old_generation, launch, lineage = self._list_credential_state
+                # A value rotation still uses the existing adoption checks,
+                # but must not inherit a list authorization from an old jar.
+                if any(update[0] != self._rows[key][0] for key, update in updates.items()):
+                    lineage = object()
                 self._snapshot, self._proof, self._rows = snapshot, proof, rows
                 self._adopted = True
                 for item in self._readers:
@@ -302,6 +308,7 @@ class CookieExpiryCoordinator:
                         item._cookies, item._cookie_user_id = fresh, user_id
                         if isinstance(item._transport, _ProfileBoundTransport):
                             item._transport.cookie_path = result.cookie_file
+                self._list_credential_state = ((snapshot, proof), launch, lineage)
         except (CookieSyncBusy, CookieSyncCapacityExceeded):
             if not attempted:
                 return
@@ -331,6 +338,12 @@ class CookieExpiryCoordinator:
         """Return the in-memory selection proof, without opening a Cookie or profile file."""
         with self.lock:
             return None if self._closed else (self._snapshot, self._proof)
+
+    def published_list_credential(self):
+        # Called from send admissions: no lock, disk or credential material.
+        # In a publication in progress the old generation will not match.
+        state = self._list_credential_state
+        return state if self.matches_generation(state[0]) else None
 
     def matches_generation(self, token):
         """Compare the published selection without acquiring the commit lock."""
@@ -373,6 +386,7 @@ class CookieExpiryCoordinator:
             def install():
                 self._snapshot, self._proof, self._rows = snapshot, proof, rows
                 self._closed, self._adopted, self._identity = False, True, identity
+                self._list_credential_state = ((snapshot, proof), None, object())
                 for reader, (jar, claim) in zip(readers, jars):
                     reader._cookies, reader._cookie_user_id = jar, claim
                     reader._invalidate_identity_locked()

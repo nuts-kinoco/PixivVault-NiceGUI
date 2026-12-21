@@ -128,44 +128,84 @@ def _startup_auth_owner(reader, policy):
         _STARTUP_AUTH_OWNER.reset(token)
 
 
-@contextmanager
-def _reuse_list_identity(reader, services, account, kind):
-    """Reuse only one primary Native reader's server proof within this list operation."""
+def _primary_list_owner(reader, services):
     from .native_startup import NativeProfileBinding
-    from .request_policy import request_checkpoint, request_scope
 
     binding = getattr(services, 'native_profile', None)
     if (type(reader) is not LivePixivReadClient or type(binding) is not NativeProfileBinding
-            or kind not in ('bookmark', 'following')):
-        yield
-        return
+            or getattr(reader, '_launch_identity_lock', None) is None):
+        return None
     launch = binding.launch_snapshot
     owner = binding._ordinary_startup_owner(launch.cookie_file) if launch and launch.cookie_file else None
+    return owner if owner and owner[0] is services and owner[1] is reader else None
+
+
+@dataclass(frozen=True)
+class _ListIdentityLease:
+    check: Callable[[], None]
+    verify_selection: Callable[[], None]
+
+
+@contextmanager
+def _reuse_list_identity(reader, services, account, kind, *, startup_pin=None, following_store=None):
+    """Lend one sealed reader's server proof only to this exact list operation."""
+    from .request_policy import request_checkpoint, request_scope
+
+    owner = _primary_list_owner(reader, services)
     proof = getattr(reader, '_list_identity_proof', None)
-    if (owner is None or owner[0] is not services or owner[1] is not reader
-            or proof is None or proof[1] != account or proof[0][0] != launch
-            or owner[6].cookie_path != launch.cookie_file
-            or not binding._startup_identity_still_current(owner, (proof,))):
-        yield
+    if startup_pin is not None:
+        pinned_owner, pinned_proof = startup_pin
+        if (owner is None or any(a is not b for a, b in zip(owner, pinned_owner))
+                or pinned_proof is None):
+            raise AuthenticationMissing()
+        proof = pinned_proof
+    if owner is None:
+        yield None
+        return
+    _services, _reader, launch, _local, _shared, coordinator, transport = owner
+
+    def check():
+        current = _primary_list_owner(reader, services)
+        credential = coordinator.published_list_credential()
+        # No lock or disk access under STOP admissions. The wire still checks
+        # both STOP gates and the durable profile selection for every GET.
+        if (current is None or any(a is not b for a, b in zip(current, owner))
+                or credential is None or credential[1] != launch
+                or credential[0][0].cookie_file != transport.cookie_path
+                or proof is None or proof[0] is not credential[2] or proof[1] != account
+                or reader._verified_identity != account or reader._auth_epoch != proof[2]
+                or (following_store is not None and services.following_sync is not following_store)):
+            raise AuthenticationMissing()
+
+    def verify_selection():
+        with coordinator.lock:
+            check()
+            coordinator.ensure_current(reader)
+            check()
+
+    try:
+        check()
+    except AuthenticationMissing:
+        if startup_pin is not None:
+            raise
+        # No operation-local authorization: retain independent route checks.
+        yield None
         return
 
     request_checkpoint()
     active = True
-    def check():
-        # Admission callbacks may run under STOP locks. The owner check uses
-        # only current in-memory proof; live transport still checks the
-        # durable profile/generation and both STOP gates for every GET.
-        if (not active or getattr(services, 'native_profile', None) is not binding
-                or owner[6].cookie_path != launch.cookie_file
-                or not binding._startup_identity_still_current(owner, (proof,))):
-            raise AuthenticationMissing()
 
-    context = _LIST_IDENTITY_OWNER.set((reader, account, kind, check))
+    def dispatch_check():
+        if not active:
+            raise AuthenticationMissing()
+        check()
+
+    context = _LIST_IDENTITY_OWNER.set((reader, account, kind, dispatch_check))
     try:
-        with request_scope(checkpoint=check, before_send=check):
-            check()
-            yield
-            check()
+        with request_scope(checkpoint=dispatch_check, before_send=dispatch_check):
+            dispatch_check()
+            yield _ListIdentityLease(check, verify_selection)
+            dispatch_check()
     finally:
         active = False
         _LIST_IDENTITY_OWNER.reset(context)
@@ -1540,7 +1580,7 @@ class LivePixivReadClient:
         coordinator = getattr(self, '_expiry_coordinator', None)
         # Only the sealed primary Native reader can later lend an operation-
         # local proof. Bind it to the generation that both server checks saw.
-        generation = (coordinator.published_generation() if coordinator is not None
+        credential = (coordinator.published_list_credential() if coordinator is not None
                       and getattr(self, '_launch_identity_lock', None) is not None else None)
         deadline = _ReadBudget(time.monotonic() + MAX_OPERATION_SECONDS) if deadline is None else deadline
         homepage = self._get("home", API_ORIGIN + "/", deadline=deadline)
@@ -1591,10 +1631,10 @@ class LivePixivReadClient:
                     coordinator.observe(self, url, response.set_cookie, response.sent_cookies,
                                         generation=response.cookie_generation, verified_identity=actual)
             self._identity_owner = self._verified_identity = actual
+            current_credential = coordinator.published_list_credential() if coordinator is not None else None
             self._list_identity_proof = (
-                (generation, actual, epoch) if generation is not None
-                and coordinator is self._expiry_coordinator
-                and coordinator.matches_generation(generation) else None)
+                (credential[2], actual, epoch) if credential is not None and current_credential is not None
+                and coordinator is self._expiry_coordinator and credential[2] is current_credential[2] else None)
         return actual
 
     def _assert_identity(self, my_user_id: str, *, list_kind=None) -> str:

@@ -627,7 +627,7 @@ class NativeProfileBinding:
         return result
 
     async def _check_authentication_with_identity(self, cookie_file, *, imported=False, publish=True, manual=False,
-                                                   ordinary_startup=False):
+                                                   ordinary_startup=False, startup_followup=None):
         async with self._auth_lock:
             if self._closed or self._applying_profile:
                 from .native_auth_result import NativeAuthResult
@@ -643,8 +643,11 @@ class NativeProfileBinding:
                         self._verify_auth_result, Path(cookie_file), stopped, committing=committing))
                     result, identity = await asyncio.shield(worker)
                 else:
-                    owner = (self._ordinary_startup_owner(Path(cookie_file))
-                             if ordinary_startup and not imported else None)
+                    launch = self.launch_snapshot
+                    if ordinary_startup and not imported and launch and launch.cookie_file:
+                        owner = self._ordinary_startup_owner(launch.cookie_file)
+                        if owner is not None and owner[6].cookie_path != Path(cookie_file):
+                            owner = None
                     options = ({'startup_owner': owner, 'startup_witness': witness}
                                if owner is not None else {})
                     result, identity = await asyncio.to_thread(
@@ -670,6 +673,9 @@ class NativeProfileBinding:
             if owner is not None and result.ok and not self._startup_identity_still_current(owner, witness):
                 from .native_auth_result import NativeAuthResult
                 result, identity = NativeAuthResult('profile_changed'), None
+            if owner is not None and result.ok and startup_followup is not None:
+                # Pin before yielding to media recovery or a profile switch.
+                startup_followup.append((owner, witness[0][3]))
             if publish:
                 self._publish_auth(result, imported, identity=identity)
             return result, identity
@@ -964,8 +970,10 @@ class NativeProfileBinding:
                     launch = self.launch_snapshot
                     if launch is not None and cookie != launch.cookie_file:
                         self._header_cookie_saved_not_applied = self.cookie_replaced_since_launch()
+                    startup_followup = []
                     result, identity = await self._check_authentication_with_identity(
-                        cookie, imported=imported, ordinary_startup=startup and not imported)
+                        cookie, imported=imported, ordinary_startup=startup and not imported,
+                        startup_followup=startup_followup)
                     # The shared stop gate is briefly busy while another request holds it
                     # (seen on the real app at startup). It is transient, so retry a few
                     # times instead of leaving the header on the busy message.
@@ -974,7 +982,8 @@ class NativeProfileBinding:
                             break
                         await asyncio.sleep(delay)
                         result, identity = await self._check_authentication_with_identity(
-                        cookie, imported=imported, ordinary_startup=startup and not imported)
+                        cookie, imported=imported, ordinary_startup=startup and not imported,
+                        startup_followup=startup_followup)
                     if (startup and not imported and not self._applying_profile and not self._startup_extract_done
                             and self._extraction_wanted(result, cookie, identity)):
                         # Original: only the startup check tries the browser, once.
@@ -995,6 +1004,7 @@ class NativeProfileBinding:
                         }.get(outcome, ('Cookie 自動抽出の結果を確認できません。', 'normal'))
                         emit_shared(event_owner, message, level=level)
                         if outcome == 'adopted':
+                            startup_followup.clear()
                             identity = adopted_identity
                     if (identity is not None and identity[0] is not None
                             and not self._closed and not self._applying_profile):
@@ -1005,7 +1015,10 @@ class NativeProfileBinding:
                             await media.drain()
                             if not media.ready or self._closed or self._applying_profile:
                                 return
-                        await self.followup.after_confirmed(str(identity[0]))
+                        if startup_followup:
+                            await self.followup.after_confirmed(str(identity[0]), startup_pin=startup_followup[0])
+                        else:
+                            await self.followup.after_confirmed(str(identity[0]))
                 if self._refresh_again is None:
                     return
                 imported, self._refresh_again = self._refresh_again, None
@@ -1212,7 +1225,7 @@ class NativeProfileBinding:
         current = self._ordinary_startup_owner(launch.cookie_file)
         if current is None or any(pinned is not observed for pinned, observed in zip(owner, current)):
             return False
-        generation, uid, epoch = witness[0]
+        generation, uid, epoch, _list_proof = witness[0]
         return (coordinator.matches_generation(generation) and not reader._closed
                 and (reader._verified_identity, reader._auth_epoch) == (uid, epoch))
 
@@ -1260,7 +1273,7 @@ class NativeProfileBinding:
         if (selected_snapshot() != generation or reader._identity_snapshot() != (uid, epoch)):
             raise AuthenticationMissing()
         checkpoint()
-        witness.append((generation, uid, epoch))
+        witness.append((generation, uid, epoch, reader._list_identity_proof))
         return NativeAuthResult('verified'), (uid, days)
 
     def _verify_auth_result(self, cookie_file, stopped, *, committing=None,

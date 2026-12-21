@@ -4306,7 +4306,7 @@ class ApplicationServices:
 
     async def _refresh_bookmark_cache(self, *, expected_account=None, return_account=False,
                                       return_batch_input=False, _verified_scope=None, _checkpoint=None, _progress=None,
-                                      _batch_routes=None):
+                                      _batch_routes=None, _explicit_progress=False):
         from .batch_engine import BookmarkRunInput
         from .bookmark_state import report_bookmark_refresh
         def progress(stage):
@@ -4351,6 +4351,7 @@ class ApplicationServices:
             repository = self.library_repository
         account = None
         read_scope = None
+        list_lease = None
         mismatch = AccountMismatch() if expected_account is not None else None
 
         from .request_policy import request_checkpoint
@@ -4373,6 +4374,8 @@ class ApplicationServices:
                 if type(account) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
                     raise RuntimeError('bookmark account verification changed')
                 read_scope.verify_current(self, error=mismatch)
+                if list_lease is not None:
+                    list_lease.check()
             if exports is not None:
                 # Real LivePixivReadClient always has this cache scalar.
                 # Injected read clients may express the same verified
@@ -4423,29 +4426,30 @@ class ApplicationServices:
                 from .pixiv_read_client import _reuse_list_identity
 
                 capture = getattr(reader, 'capture_bookmark_ids', None)
-                # Manual Update keeps its fresh outer proof above. Scoped batch,
-                # resumptions and checkpoint-owning flows retain per-route checks.
+                # Both explicit refresh UIs keep their fresh outer proof.
+                # Scoped batches/resume still use their independent route checks.
                 listing = (_reuse_list_identity(reader, self, identity, 'bookmark')
                            if expected_account is None and _verified_scope is None and
-                           not return_batch_input and _checkpoint is None and _progress is None
+                           not return_batch_input and (_explicit_progress or
+                                                        (_checkpoint is None and _progress is None))
                            else nullcontext())
-                with listing, (capture() if callable(capture) else nullcontext()) as ids:
+                with listing as verify, (capture() if callable(capture) else nullcontext()) as ids:
                     progress('network')
                     result = fetch_all_bookmarks(reader, identity, **(_batch_routes or {}))
                 if not result.ok:
                     for failure in result.failures:
                         _LOG.warning('bookmark refresh stage=network type=%s', failure.error_type)
                     raise RuntimeError("bookmark routes incomplete")
-                return result.records, read_scope, frozenset(ids) if ids is not None else None
+                return result.records, read_scope, frozenset(ids) if ids is not None else None, verify
 
             if not _batch_routes:
                 self._viewer_bookmark_sync = None
             # Initial and resumed saves both arrive here, including loop
             # handoffs whose submitting thread has no request context.
             if return_batch_input:
-                records, read_scope, bookmark_ids = await self._run_save_read(reader, read_all)
+                records, read_scope, bookmark_ids, list_lease = await self._run_save_read(reader, read_all)
             else:
-                records, read_scope, bookmark_ids = await asyncio.to_thread(read_all)
+                records, read_scope, bookmark_ids, list_lease = await asyncio.to_thread(read_all)
             account = read_scope.account_id
             check_current_read()
             if _batch_routes:
@@ -4501,6 +4505,8 @@ class ApplicationServices:
                     managed_revision = self._managed_save_revision
                     prepared = await asyncio.to_thread(self._build_managed_library, refresh_retained=False)
                     catalog = prepared[1]
+                if list_lease is not None:
+                    await asyncio.to_thread(list_lease.verify_selection)
                 check_current_read()
                 from contextlib import nullcontext
                 # The final guarded entry is the admission point for this
@@ -4512,8 +4518,8 @@ class ApplicationServices:
                            if exports is not None and reader is not None
                            else nullcontext())
                 with binding:
-                    check_current_read()
                     progress('publish')
+                    check_current_read()
                     if prepared is not None:
                         managed_snapshot, catalog, managed_local = prepared
                         self._publish_managed_library(managed_snapshot, catalog, managed_local,
@@ -4564,7 +4570,8 @@ class ApplicationServices:
         return (remote, local, account) if return_account else (remote, local)
 
     async def refresh_bookmark_cache_with_progress(self, *, checkpoint, progress):
-        return await self.refresh_bookmark_cache(_checkpoint=checkpoint, _progress=progress)
+        return await self._refresh_bookmark_cache(_checkpoint=checkpoint, _progress=progress,
+                                                  _explicit_progress=True)
 
     def begin_vault_shutdown(self):
         begin=getattr(self.external_vault,'begin_shutdown',None)
