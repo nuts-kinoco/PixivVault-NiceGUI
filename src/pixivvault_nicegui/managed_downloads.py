@@ -356,6 +356,7 @@ from .managed_root_writer import bootstrap_fenced_init
 
 class ManagedPixivDownloads:
     author_storage = None
+    _verify_cache_writable = True
 
     def author_binding(self, receipt, digest):
         if self.author_storage is not None:
@@ -435,14 +436,97 @@ class ManagedPixivDownloads:
         return self.root / "jobs.sqlite3"
 
     def close(self) -> None:
+        self.flush_verify_cache()
         self.closed = True
+
+    def _verify_cache_paths(self) -> tuple[Path, Path]:
+        from .startup_verify_cache import RECEIPT_VERIFY_CACHE_FILE, RECEIPT_VERIFY_CACHE_TMP
+        return self.root / RECEIPT_VERIFY_CACHE_FILE, self.root / RECEIPT_VERIFY_CACHE_TMP
+
+    def _ensure_disk_verify_cache(self) -> dict[str, dict]:
+        loaded = self.__dict__.get('_disk_verify_cache')
+        if loaded is None:
+            from .startup_verify_cache import load_verify_cache
+            cache_path, _ = self._verify_cache_paths()
+            loaded = load_verify_cache(cache_path)
+            self.__dict__['_disk_verify_cache'] = loaded
+        return loaded
+
+    def _record_disk_verify_entry(self, relative: str, digest: str, folder_sig, bound_sig) -> None:
+        if folder_sig is None or bound_sig is None:
+            return
+        from .startup_verify_cache import build_receipt_cache_entry
+        disk = self._ensure_disk_verify_cache()
+        entry = build_receipt_cache_entry(
+            receipt_sha256=digest, folder_sig=folder_sig, bound_sig=bound_sig,
+        )
+        if disk.get(relative) != entry:
+            disk[relative] = entry
+            self.__dict__['_verify_cache_dirty'] = True
+
+    def flush_verify_cache(self) -> bool:
+        """Persist verified receipt cache entries when writable and dirty."""
+        if not getattr(self, '_verify_cache_writable', True):
+            return False
+        if not self.__dict__.get('_verify_cache_dirty', False):
+            return False
+        disk = self.__dict__.get('_disk_verify_cache')
+        if not isinstance(disk, dict):
+            return False
+        from .startup_verify_cache import save_verify_cache
+        cache_path, tmp_path = self._verify_cache_paths()
+        saved = save_verify_cache(cache_path, tmp_path, dict(disk))
+        if saved:
+            self.__dict__['_verify_cache_dirty'] = False
+        return saved
+
+    def _bound_signature(self, receipt: dict, digest: str):
+        """Conservative file stat signature for author_storage bound pages, or () if unbound."""
+        if self.author_storage is None:
+            return ()
+        try:
+            binding = self.author_binding(receipt, digest)
+        except Exception:
+            return None
+        if not binding:
+            return ()
+        entries = receipt.get('files')
+        if type(entries) is not list or len(binding[1]) != len(entries):
+            return None
+        from .startup_verify_cache import file_stat_tuple
+        items = []
+        for idx, member in enumerate(binding[1]):
+            if member is None:
+                continue
+            try:
+                source = self.author_storage.checked_location(binding, idx)
+            except Exception:
+                return None
+            stat_info = file_stat_tuple(source)
+            if stat_info is None:
+                return None
+            row = [idx, binding[0], member, str(source), stat_info[0], stat_info[1], stat_info[2]]
+            if len(binding) == 3:
+                try:
+                    master = self.author_storage.location(binding[2], idx)
+                except Exception:
+                    return None
+                m_stat = file_stat_tuple(master)
+                if m_stat is None:
+                    return None
+                row.extend((str(master), m_stat[0], m_stat[1], m_stat[2]))
+            items.append(tuple(row))
+        return tuple(items)
 
     def has_decoded_receipt(self, relative: str, digest: str) -> bool:
         """Check the process-local proof created by full receipt verification."""
         cached = getattr(self, '_receipt_cache', {}).get(relative)
-        return cached is not None and cached[2] == digest and cached[3]
+        if cached is None or cached[2] != digest:
+            return False
+        return bool(cached[5]) if len(cached) >= 6 else bool(cached[3])
 
-    def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True):
+    def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True,
+                 use_cache: bool = True, persist_cache: bool = False):
         if self.author_storage and relative.startswith('author-zip/'):
             match = re.fullmatch(r'author-zip/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt\.json', relative)
             if not match:
@@ -461,39 +545,88 @@ class ManagedPixivDownloads:
             return deepcopy(receipt), digest
         receipt, digest, _, _ = self._verify_receipt(
             relative, verify_pages=verify_pages, progress=progress, recover=recover,
-            allow_missing_pages=False,
+            allow_missing_pages=False, use_cache=use_cache, persist_cache=persist_cache,
         )
         return receipt, digest
 
     def _verify_receipt(self, relative: str, *, verify_pages: bool = True, progress=None,
-                        recover=True, allow_missing_pages: bool = False):
+                        recover=True, allow_missing_pages: bool = False,
+                        use_cache: bool = True, persist_cache: bool = False):
         pieces = relative.split("/")
         if (len(pieces) != 3 or pieces[0] not in ("outputs", "generations")
                 or pieces[2] != "receipt.json"
                 or not re.fullmatch(r"work-[1-9][0-9]{0,19}-[0-9a-f]{32}", pieces[1])):
             raise ManagedDownloadError("receipt location rejected")
         folder = native_io_path(self.root / pieces[0] / pieces[1])
-        # A work whose folder (listing, sizes, times) is unchanged since it was last verified in full
-        # is not read, hashed and decoded again: the catalog was re-verifying every page of every work
-        # on each pass (about 9 ms per work, 9 s at 1,000 works). Any change to the folder, its
-        # receipt or a page forces a full verification. Pages relocated to quarantine are never cached.
+        # A work whose folder (listing, sizes, times) and receipt digest are unchanged since full
+        # verification is not read, hashed and decoded again. Any change to the folder, its receipt,
+        # a page, or author_storage bindings forces a full verification. Quarantined pages are never cached.
         cache = self.__dict__.setdefault('_receipt_cache', {})
-        signature = None if allow_missing_pages or self.author_storage else self._receipt_signature(folder)
-        if not allow_missing_pages:
-            cached = cache.get(relative)
-            if (signature is not None and cached is not None and cached[0] == signature
-                    and (cached[3] or not verify_pages)
-                    and time.monotonic() - cached[4] < _RECEIPT_RECHECK_SECONDS * (0.75 + zlib.crc32(relative.encode()) % 500 / 1000)):
-                if verify_pages and progress is not None:
-                    progress(len(json.loads(cached[1])['files']), len(json.loads(cached[1])['files']))
-                return json.loads(cached[1], object_pairs_hook=_json_unique), cached[2], frozenset(), None
+        folder_sig = None if allow_missing_pages else self._receipt_signature(folder)
+        preloaded_raw = None
+        preloaded_digest = None
+        preloaded_receipt = None
+        preloaded_bound_sig = None
+        if use_cache and not allow_missing_pages and folder_sig is not None:
+            path = folder / "receipt.json"
+            try:
+                _safe_path(folder)
+                _safe_path(path, file=True)
+                preloaded_raw = _read_bounded(path, MAX_RECEIPT_BYTES)
+                if 0 < len(preloaded_raw) <= MAX_RECEIPT_BYTES:
+                    preloaded_digest = hashlib.sha256(preloaded_raw).hexdigest()
+                    preloaded_receipt = json.loads(preloaded_raw, object_pairs_hook=_json_unique)
+                    if isinstance(preloaded_receipt, dict):
+                        preloaded_bound_sig = self._bound_signature(preloaded_receipt, preloaded_digest)
+            except Exception:
+                preloaded_raw = preloaded_digest = preloaded_receipt = preloaded_bound_sig = None
+            if preloaded_digest is not None and preloaded_bound_sig is not None:
+                full_sig = (folder_sig, preloaded_bound_sig)
+                cached = cache.get(relative)
+                if (cached is not None and cached[0] == full_sig and cached[2] == preloaded_digest
+                        and (cached[3] or not verify_pages)
+                        and time.monotonic() - cached[4] < _RECEIPT_RECHECK_SECONDS * (0.75 + zlib.crc32(relative.encode()) % 500 / 1000)):
+                    if persist_cache and cached[3]:
+                        self._record_disk_verify_entry(relative, preloaded_digest, folder_sig, preloaded_bound_sig)
+                    if verify_pages and progress is not None:
+                        progress(len(preloaded_receipt['files']), len(preloaded_receipt['files']))
+                    return preloaded_receipt, preloaded_digest, frozenset(), None
+                # Fall back to conservative persistent verification cache across restarts.
+                from .startup_verify_cache import receipt_cache_matches
+                disk_entry = self._ensure_disk_verify_cache().get(relative)
+                if (receipt_cache_matches(
+                        disk_entry,
+                        receipt_sha256=preloaded_digest,
+                        folder_sig=folder_sig,
+                        bound_sig=preloaded_bound_sig)
+                        and preloaded_receipt.get('work_id') == pieces[1].split('-')[1]
+                        and isinstance(preloaded_receipt.get('files'), list)
+                        and len(preloaded_receipt['files']) == preloaded_receipt.get('page_count')):
+                    file_sizes = {name: size for name, size, _, _ in folder_sig[1]}
+                    bound_indices = {row[0] for row in preloaded_bound_sig}
+                    expected_local = {'receipt.json'} | {
+                        entry['name'] for idx, entry in enumerate(preloaded_receipt['files'])
+                        if idx not in bound_indices and isinstance(entry, dict) and isinstance(entry.get('name'), str)
+                    }
+                    sizes_ok = (set(file_sizes) == expected_local and all(
+                        idx in bound_indices or (isinstance(entry, dict) and file_sizes.get(entry.get('name')) == entry.get('bytes'))
+                        for idx, entry in enumerate(preloaded_receipt['files'])
+                    ))
+                    if sizes_ok:
+                        if len(cache) >= 250_000:
+                            cache.clear()
+                        # Persistent hit proves prior full verification, not in-process decode.
+                        cache[relative] = (full_sig, preloaded_raw, preloaded_digest, True, time.monotonic(), False)
+                        if verify_pages and progress is not None:
+                            progress(len(preloaded_receipt['files']), len(preloaded_receipt['files']))
+                        return preloaded_receipt, preloaded_digest, frozenset(), None
         _safe_path(folder)
         path = folder / "receipt.json"
         _safe_path(path, file=True)
         reason = '領収書検証失敗'
         stage = 'receipt'
         try:
-            raw = _read_bounded(path, MAX_RECEIPT_BYTES)
+            raw = preloaded_raw if preloaded_raw is not None else _read_bounded(path, MAX_RECEIPT_BYTES)
             reason = '領収書破損'
             if not 0 < len(raw) <= MAX_RECEIPT_BYTES:
                 raise ValueError()
@@ -632,10 +765,15 @@ class ManagedPixivDownloads:
                 reason = 'ページ欠損'
                 raise ValueError()
             digest = hashlib.sha256(raw).hexdigest()
-            if not allow_missing_pages and signature is not None and relocated is None:
-                if len(cache) >= 250_000:
-                    cache.clear()
-                cache[relative] = (signature, raw, digest, bool(verify_pages), time.monotonic())
+            if not allow_missing_pages and folder_sig is not None and relocated is None:
+                bound_sig = self._bound_signature(receipt, digest)
+                if bound_sig is not None:
+                    if len(cache) >= 250_000:
+                        cache.clear()
+                    cache[relative] = ((folder_sig, bound_sig), raw, digest, bool(verify_pages),
+                                       time.monotonic(), bool(verify_pages))
+                    if verify_pages and persist_cache:
+                        self._record_disk_verify_entry(relative, digest, folder_sig, bound_sig)
             return receipt, digest, frozenset(missing_pages), relocated
         except LegacyV5Uncertain:
             raise
@@ -666,21 +804,9 @@ class ManagedPixivDownloads:
 
     @staticmethod
     def _receipt_signature(folder):
-        """Cheap identity of one work folder: its own times plus every child's name, size and time."""
-        try:
-            info = os.lstat(folder)
-            if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
-                return None
-            items = []
-            with os.scandir(folder) as listing:
-                for entry in listing:
-                    child = entry.stat(follow_symlinks=False)
-                    if entry.is_symlink() or getattr(child, 'st_file_attributes', 0) & 0x400:
-                        return None
-                    items.append((entry.name, child.st_size, child.st_mtime_ns))
-            return (info.st_mtime_ns, tuple(sorted(items)))
-        except OSError:
-            return None
+        """Conservative identity of one work folder: dir mtime plus each regular child's name, size, time and inode."""
+        from .startup_verify_cache import folder_stat_signature
+        return folder_stat_signature(folder)
 
     def _legacy_receipts(self) -> tuple[tuple[str, dict, str], ...]:
         if self.closed:
@@ -705,7 +831,8 @@ class ManagedPixivDownloads:
             found.append((relative, receipt, digest))
         return tuple(found)
 
-    def saved_receipts_with_dates(self, *, verify_pages=True, progress=None) -> tuple[tuple[str, dict, str, str | None], ...]:
+    def saved_receipts_with_dates(self, *, verify_pages=True, progress=None,
+                                  use_cache: bool = True, persist_cache: bool = False) -> tuple[tuple[str, dict, str, str | None], ...]:
         """Fully verified active receipts with dates from the same index read.
 
         The generation index can select a legacy v1 output or a newer
@@ -723,12 +850,15 @@ class ManagedPixivDownloads:
                 raise ManagedDownloadError('active receipt index rejected')
             relative = entry.get('relative_receipt')
             receipt, digest = self._receipt(relative, verify_pages=verify_pages,
+                                             use_cache=use_cache, persist_cache=persist_cache,
                                              **({'progress':progress} if progress is not None else {}))
             if receipt['work_id'] != wid or digest != entry.get('sha256'):
                 raise ManagedDownloadError('active receipt verification failed')
             value = entry.get('update_date')
             date = value if type(value) is str and value else None
             result.append((relative, receipt, digest, date))
+        if verify_pages and persist_cache:
+            self.flush_verify_cache()
         return tuple(result)
 
     def verified_saved_receipt(self, work_id: str, *, verify_pages: bool = True) -> tuple[str, dict, str, str | None, str | None] | None:
@@ -830,7 +960,8 @@ class ManagedPixivDownloads:
         if verify_pages:
             self.__dict__.get('_receipt_cache', {}).clear()
         return tuple((relative, receipt, digest)
-                     for relative, receipt, digest, _ in self.saved_receipts_with_dates(verify_pages=verify_pages,
+                     for relative, receipt, digest, _ in self.saved_receipts_with_dates(
+                         verify_pages=verify_pages, use_cache=not verify_pages, persist_cache=bool(verify_pages),
                          **({'progress':progress} if progress is not None else {})))
 
     def catalog_snapshot(self, *, verify_pages=True) -> ManagedReceiptSnapshot:
@@ -846,7 +977,11 @@ class ManagedPixivDownloads:
             before = self._generations.state_snapshot()
             legacy_before=(self.legacy_quarantine.state(verify_outputs=False)
                            if self.legacy_quarantine is not None else None)
-            rows = self.saved_receipts(verify_pages=verify_pages)
+            rows = tuple(
+                (relative, receipt, digest)
+                for relative, receipt, digest, _ in self.saved_receipts_with_dates(
+                    verify_pages=verify_pages, use_cache=True, persist_cache=bool(verify_pages))
+            )
             after = self._generations.state_snapshot()
             if self.closed:
                 raise ManagedDownloadError('managed catalog snapshot changed')
@@ -880,6 +1015,177 @@ class ManagedPixivDownloads:
         snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=verify_pages)
         return snapshot
 
+    def catalog_snapshot_priority(
+        self, *, priority_work_ids=None, priority_limit: int = 24
+    ) -> tuple[ManagedReceiptSnapshot, tuple[str, ...], tuple[str, ...]]:
+        """Build a display snapshot fast: verify priority works in full now, defer remaining pages.
+
+        All active receipts still undergo receipt-structure and index-digest checks immediately.
+        Only the top visible works (plus explicit priority_work_ids) perform full page hashing/decoding
+        before returning; the remaining work IDs are returned for chunked background verification.
+        """
+        explicit = frozenset(priority_work_ids or ())
+        limit = max(0, int(priority_limit)) if priority_limit is not None else 0
+        for _ in range(3):
+            if self.closed:
+                raise ManagedDownloadError('managed catalog snapshot changed')
+            _safe_path(self.root)
+            _safe_path(self.outputs)
+            _safe_path(self.generation_outputs)
+            before = self._generations.state_snapshot()
+            legacy_before = (self.legacy_quarantine.state(verify_outputs=False)
+                             if self.legacy_quarantine is not None else None)
+            active = before['entries']
+            if len(active) > _MAX_SAVED_RECEIPTS:
+                raise ManagedDownloadError('saved receipt limit exceeded')
+            preliminary = []
+            unreadable = []
+            for wid, entry in sorted(active.items()):
+                if type(entry) is not dict or wid != entry.get('work_id'):
+                    raise ManagedDownloadError('active receipt index rejected')
+                relative = entry.get('relative_receipt')
+                rel_text = relative if type(relative) is str else None
+                try:
+                    receipt, digest = self._receipt(relative, verify_pages=False, use_cache=True)
+                except ManagedDownloadError as error:
+                    if not getattr(error, 'failure_reason', None) and str(error) not in (
+                            'managed storage link rejected', 'managed storage reparse point rejected',
+                            'managed directory rejected', 'managed file rejected', 'receipt location rejected'):
+                        raise
+                    if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
+                        raise
+                    unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
+                    continue
+                if receipt['work_id'] != wid or digest != entry.get('sha256'):
+                    unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
+                    continue
+                preliminary.append((wid, entry, relative, receipt, digest))
+            # Order newest-first (matching build_managed_library display order) so visible works verify first.
+            ordered_prelim = sorted(
+                preliminary,
+                key=lambda item: (item[0] in explicit, item[3].get('saved_at') or '', item[0]),
+                reverse=True,
+            )
+            priority_ids: list[str] = []
+            priority_set: set[str] = set()
+            for wid, _, _, _, _ in ordered_prelim:
+                if wid in explicit or len(priority_ids) < limit:
+                    priority_ids.append(wid)
+                    priority_set.add(wid)
+            rows = []
+            deferred_ids: list[str] = []
+            for wid, entry, relative, receipt, digest in ordered_prelim:
+                if wid in priority_set:
+                    rel_text = relative if type(relative) is str else None
+                    try:
+                        verified_receipt, verified_digest = self._receipt(
+                            relative, verify_pages=True, use_cache=True, persist_cache=True)
+                    except ManagedDownloadError as error:
+                        if not getattr(error, 'failure_reason', None) and str(error) not in (
+                                'managed storage link rejected', 'managed storage reparse point rejected',
+                                'managed directory rejected', 'managed file rejected', 'receipt location rejected'):
+                            raise
+                        if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
+                            raise
+                        self._invalidate_disk_verify_entry(relative)
+                        unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
+                        continue
+                    if verified_receipt['work_id'] != wid or verified_digest != entry.get('sha256'):
+                        self._invalidate_disk_verify_entry(relative)
+                        unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
+                        continue
+                    rows.append((relative, verified_receipt, verified_digest))
+                else:
+                    rows.append((relative, receipt, digest))
+                    deferred_ids.append(wid)
+            after = self._generations.state_snapshot()
+            if self.closed:
+                raise ManagedDownloadError('managed catalog snapshot changed')
+            if before['revision'] != after['revision']:
+                continue
+            if (legacy_before is not None and
+                    self.legacy_quarantine.state(verify_outputs=False)['revision'] != legacy_before['revision']):
+                continue
+            self.flush_verify_cache()
+            if self.author_storage:
+                rows.extend(self.author_storage.discover(active))
+            rows_tuple = tuple(rows)
+            legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
+            pages = {
+                receipt['work_id']: tuple(
+                    number for number in range(receipt['page_count'])
+                    if str(number) not in before['exclusions'].get(receipt['work_id'], {})
+                    and f"{receipt['work_id']}:{number+1}" not in legacy_excluded
+                    and number not in _stand_in_pages(receipt))
+                for _, receipt, _ in rows_tuple
+            }
+            tokens = {wid: self._generations._work_token(before, wid) for wid in pages}
+            unreadable_sorted = tuple(sorted(unreadable, key=lambda item: item.work_id))
+            snapshot = ManagedReceiptSnapshot(
+                deepcopy(rows_tuple), MappingProxyType(pages), MappingProxyType(tokens),
+                before['revision'], unreadable_sorted)
+            observer = getattr(self, '_unreadable_observer', None)
+            if observer is not None:
+                observer(snapshot.unreadable, not deferred_ids)
+            return snapshot, tuple(priority_ids), tuple(deferred_ids)
+        raise ManagedDownloadError('managed catalog snapshot changed')
+
+    def _invalidate_disk_verify_entry(self, relative: str | None) -> None:
+        if type(relative) is not str:
+            return
+        self.__dict__.get('_receipt_cache', {}).pop(relative, None)
+        disk = self.__dict__.get('_disk_verify_cache')
+        if isinstance(disk, dict) and relative in disk:
+            disk.pop(relative, None)
+            self.__dict__['_verify_cache_dirty'] = True
+
+    def verify_works_batch(
+        self, work_ids, *, stop_check=None, flush: bool = False
+    ) -> tuple[int, tuple[UnreadableManagedWork, ...], bool]:
+        """Verify a bounded chunk of active works in full (interruptible, cache-backed).
+
+        Returns (verified_count, unreadable_works, interrupted).
+        """
+        if self.closed or (stop_check is not None and stop_check()):
+            return 0, (), True
+        state = self._generations.state_snapshot()
+        active = state['entries']
+        verified = 0
+        unreadable: list[UnreadableManagedWork] = []
+        interrupted = False
+        for wid in work_ids:
+            if self.closed or (stop_check is not None and stop_check()):
+                interrupted = True
+                break
+            entry = active.get(wid)
+            if entry is None:
+                continue
+            if type(entry) is not dict or wid != entry.get('work_id'):
+                raise ManagedDownloadError('active receipt index rejected')
+            relative = entry.get('relative_receipt')
+            rel_text = relative if type(relative) is str else None
+            try:
+                receipt, digest = self._receipt(
+                    relative, verify_pages=True, use_cache=True, persist_cache=True)
+            except ManagedDownloadError as error:
+                if not getattr(error, 'failure_reason', None) and str(error) not in (
+                        'managed storage link rejected', 'managed storage reparse point rejected',
+                        'managed directory rejected', 'managed file rejected', 'receipt location rejected'):
+                    raise
+                if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
+                    raise
+                self._invalidate_disk_verify_entry(relative)
+                unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
+                verified += 1
+                continue
+            if receipt['work_id'] != wid or digest != entry.get('sha256'):
+                self._invalidate_disk_verify_entry(relative)
+                unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
+            verified += 1
+        if flush:
+            self.flush_verify_cache()
+        return verified, tuple(unreadable), interrupted
+
     def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False):
         for _ in range(3):
             if self.closed:
@@ -906,7 +1212,9 @@ class ManagedPixivDownloads:
                         receipt, digest, present = self._receipt_with_repair_status(
                             relative, wid, before['exclusions'].get(wid, {}))
                     else:
-                        receipt, digest = self._receipt(relative, verify_pages=verify_pages)
+                        receipt, digest = self._receipt(
+                            relative, verify_pages=verify_pages, use_cache=True,
+                            persist_cache=bool(verify_pages))
                         present = True
                 except ManagedDownloadError as error:
                     if not getattr(error, 'failure_reason', None) and str(error) not in (
@@ -915,9 +1223,13 @@ class ManagedPixivDownloads:
                         raise
                     if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
                         raise
+                    if verify_pages:
+                        self._invalidate_disk_verify_entry(relative)
                     unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
                     continue
                 if receipt['work_id'] != wid or digest != entry.get('sha256'):
+                    if verify_pages:
+                        self._invalidate_disk_verify_entry(relative)
                     unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
                     continue
                 if present:
@@ -933,6 +1245,8 @@ class ManagedPixivDownloads:
             if (legacy_before is not None and
                     self.legacy_quarantine.state(verify_outputs=False)['revision'] != legacy_before['revision']):
                 continue
+            if verify_pages:
+                self.flush_verify_cache()
             if self.author_storage and not for_diff:
                 rows.extend(self.author_storage.discover(active))
             rows_tuple = tuple(rows)

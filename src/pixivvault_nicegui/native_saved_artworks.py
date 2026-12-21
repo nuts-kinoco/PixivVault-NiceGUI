@@ -53,7 +53,15 @@ class _RetainedArtworks:
     author_binding = ManagedPixivDownloads.author_binding
     assert_page_visible = ManagedPixivDownloads.assert_page_visible
     catalog_snapshot_tolerant = ManagedPixivDownloads.catalog_snapshot_tolerant
+    catalog_snapshot_priority = ManagedPixivDownloads.catalog_snapshot_priority
     _catalog_snapshot_tolerant = ManagedPixivDownloads._catalog_snapshot_tolerant
+    _verify_cache_paths = ManagedPixivDownloads._verify_cache_paths
+    _ensure_disk_verify_cache = ManagedPixivDownloads._ensure_disk_verify_cache
+    _record_disk_verify_entry = ManagedPixivDownloads._record_disk_verify_entry
+    _invalidate_disk_verify_entry = ManagedPixivDownloads._invalidate_disk_verify_entry
+    flush_verify_cache = ManagedPixivDownloads.flush_verify_cache
+    _bound_signature = ManagedPixivDownloads._bound_signature
+    verify_works_batch = ManagedPixivDownloads.verify_works_batch
     _assert_not_stand_in = ManagedPixivDownloads._assert_not_stand_in
     _verify_receipt = ManagedPixivDownloads._verify_receipt
     _receipt = ManagedPixivDownloads._receipt
@@ -68,6 +76,7 @@ class _RetainedArtworks:
     closed = False
     legacy_quarantine = None
     author_storage = None
+    _verify_cache_writable = False
 
     def __init__(self, parent: Path, profile_scope):
         self.parent = _absolute(parent, kind='directory')
@@ -204,6 +213,19 @@ class NativeSavedArtworks:
             reader = self._readers[parent] = _RetainedArtworks(parent, self.profile_scope)
         reader.assert_owned()
         return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
+
+    def build_startup(self, active_writer, *, priority_work_ids=None, priority_limit: int = 24):
+        """Fast startup build: verify priority works on active writer now, defer remaining."""
+        from .managed_download_catalog import build_managed_library
+        if active_writer is not None and not self.previous_parents:
+            snap, priority_ids, deferred_ids = active_writer.catalog_snapshot_priority(
+                priority_work_ids=priority_work_ids, priority_limit=priority_limit)
+            lib, catalog, local = build_managed_library(active_writer, snapshot=snap)
+            return lib, catalog, local, priority_ids, deferred_ids
+        # When historical roots exist, use fast priority snapshot on active writer and
+        # receipt-only snapshot on historical roots; full verification completes in background.
+        lib, catalog, local = self.build(active_writer, refresh_retained=True)
+        return lib, catalog, local, tuple(w.work_id for w in lib.works), ()
 
     def build(self, active_writer, *, refresh_retained=True):
         from .managed_download_catalog import author_archive_capacity, build_managed_library

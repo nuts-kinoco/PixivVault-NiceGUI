@@ -899,7 +899,7 @@ class ApplicationServices:
             try:
                 self.ugoira = PracticalUgoiraJobs(ugoira_root, ugoira_source, codec_python=ugoira_codec_python,
                     author_storage=getattr(self.managed_downloads, 'author_storage', None),
-                    startup_checks=_startup.checks if _startup is not None else None)
+                    startup_checks=_startup if _startup is not None else None)
                 from .retained_save import retained_save
                 self.ugoira.retained_lookup = lambda wid, aid, fmt, **kw: retained_save(
                     self, 'ugoira', wid, aid, output_format=fmt, **kw)
@@ -1901,7 +1901,13 @@ class ApplicationServices:
         self.closing = True
         self._startup_discovery_stop.set()
         if self.media_startup is not None:
-            await self.media_startup.drain()
+            cancel_bg = getattr(self.media_startup, 'cancel_background', None)
+            if callable(cancel_bg):
+                cancel_bg()
+            try:
+                await self.media_startup.drain(include_background=True)
+            except TypeError:
+                await self.media_startup.drain()
         if self._startup_discovery_task is not None:
             await asyncio.shield(self._startup_discovery_task)
 
@@ -3514,6 +3520,19 @@ class ApplicationServices:
             return retained.build(self.managed_downloads, refresh_retained=refresh_retained)
         return build_managed_library(self.managed_downloads)
 
+    def _build_managed_library_startup(self, *, priority_work_ids=None, priority_limit: int = 24):
+        from .managed_download_catalog import build_managed_library
+
+        retained = getattr(self, '_native_saved_artworks', None)
+        if retained is not None:
+            return retained.build_startup(
+                self.managed_downloads, priority_work_ids=priority_work_ids,
+                priority_limit=priority_limit)
+        snap, priority_ids, deferred_ids = self.managed_downloads.catalog_snapshot_priority(
+            priority_work_ids=priority_work_ids, priority_limit=priority_limit)
+        lib, catalog, local = build_managed_library(self.managed_downloads, snapshot=snap)
+        return lib, catalog, local, priority_ids, deferred_ids
+
     def _read_managed_library(self, legacy_snapshot, legacy_local, *, refresh_retained=True):
         snapshot, catalog, local = self._build_managed_library(refresh_retained=refresh_retained)
         try:
@@ -3522,6 +3541,23 @@ class ApplicationServices:
             catalog.close()
             raise
         return snapshot, catalog, local, prepared
+
+    def _read_managed_library_startup(self, legacy_snapshot, legacy_local, *,
+                                      priority_work_ids=None, priority_limit: int = 24):
+        snapshot, catalog, local, priority_ids, deferred_ids = self._build_managed_library_startup(
+            priority_work_ids=priority_work_ids, priority_limit=priority_limit)
+        try:
+            prepared = self._prepare_managed_library(snapshot, catalog, local, legacy_snapshot, legacy_local)
+        except BaseException:
+            catalog.close()
+            raise
+        return snapshot, catalog, local, prepared, priority_ids, deferred_ids
+
+    def verify_managed_works_chunk(self, work_ids, *, stop_check=None, flush: bool = False):
+        if self.closing or self.managed_downloads is None or self.managed_downloads.closed:
+            return 0, (), True
+        return self.managed_downloads.verify_works_batch(
+            work_ids, stop_check=stop_check, flush=flush)
 
     def _publish_managed_library(self, snapshot, catalog, local, *,
                                  legacy_snapshot, legacy_local, records,
@@ -3980,6 +4016,38 @@ class ApplicationServices:
         if self.library_repository is not None:
             return "library-readonly"
         return "profile" if self.profile_root is not None else "synthetic"
+
+    async def refresh_library_snapshot_startup(
+        self, *, priority_work_ids=None, priority_limit: int = 24
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Fast startup library publish: verify priority works now, return deferred work IDs."""
+        if not self.library_refresh_available:
+            return (), ()
+        async with self._library_refresh_lock:
+            if self.closing:
+                raise RuntimeError("application services are closed")
+            if self.managed_downloads is not None or getattr(self, '_native_saved_artworks', None) is not None:
+                revision = self._managed_save_revision
+                legacy_snapshot = self._legacy_library_snapshot
+                if self.library_repository is not None:
+                    legacy_snapshot, preview_urls = await asyncio.to_thread(
+                        self._read_legacy_source, 'library_snapshot_with_previews')
+                else:
+                    preview_urls = _CURRENT_IMAGE_READER
+                legacy_local = self._legacy_local_bookmarks
+                snapshot, catalog, local, prepared, priority_ids, deferred_ids = await asyncio.to_thread(
+                    self._read_managed_library_startup, legacy_snapshot, legacy_local,
+                    priority_work_ids=priority_work_ids, priority_limit=priority_limit)
+                if self.closing:
+                    prepared[0].close()
+                    raise RuntimeError("application services are closed")
+                self._publish_managed_library(snapshot, catalog, local,
+                    legacy_snapshot=legacy_snapshot, legacy_local=legacy_local,
+                    records=self._remote_records, preview_urls=preview_urls, prepared=prepared)
+                self._managed_library_revision = revision
+                return tuple(priority_ids), tuple(deferred_ids)
+        await self.refresh_library_snapshot()
+        return (), ()
 
     async def refresh_library_snapshot(self, *, pending_only=False) -> LibrarySnapshot:
         if not self.library_refresh_available:

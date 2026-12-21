@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from threading import Event
 
 from .managed_network_stop_startup import retry_startup_lock, startup_lock_deadline
 from .managed_network_stop_storage_binding import (
@@ -18,14 +19,30 @@ from .services import _APP_KEY
 
 
 class NativeMediaStartup:
-    """One per native launch. Keep consumers fenced until all media owners recover."""
+    """One per native launch. Verify priority scope first, then finish full checks in background."""
 
-    def __init__(self):
+    PRIORITY_WORK_LIMIT = 24
+    BG_WORK_CHUNK_SIZE = 4
+    BG_YIELD_SECONDS = 0.02
+
+    def __init__(self, *, priority_limit=None, chunk_size=None, yield_seconds=None):
         self.checks = []
+        self.background_steps = []
         self.starts = []
         self.task = None
+        self.background_task = None
         self.ready = False
         self.failed = False
+        self.background_done = False
+        self.background_failed = False
+        self.background_cancelled = False
+        self._stop_background = Event()
+        self.priority_limit = self.PRIORITY_WORK_LIMIT if priority_limit is None else priority_limit
+        self.chunk_size = self.BG_WORK_CHUNK_SIZE if chunk_size is None else chunk_size
+        self.yield_seconds = self.BG_YIELD_SECONDS if yield_seconds is None else yield_seconds
+        self.priority_verified_ids = ()
+        self.deferred_work_ids = ()
+        self.background_verified_count = 0
 
     def start(self, services):
         if self.task is None and not services.closing:
@@ -33,7 +50,12 @@ class NativeMediaStartup:
             services.native_profile.start_startup_auth_check()
         return self.task
 
+    def cancel_background(self):
+        self._stop_background.set()
+
     async def _recover(self, services):
+        bg_factories = ()
+        deferred_ids = ()
         try:
             if services.closing:
                 return
@@ -46,22 +68,115 @@ class NativeMediaStartup:
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
-            await services.refresh_library_snapshot()
+            startup_refresh = getattr(services, 'refresh_library_snapshot_startup', None)
+            if callable(startup_refresh):
+                priority_ids, deferred_ids = await startup_refresh(priority_limit=self.priority_limit)
+                self.priority_verified_ids = tuple(priority_ids)
+                self.deferred_work_ids = tuple(deferred_ids)
+            else:
+                await services.refresh_library_snapshot()
             if services.closing:
                 return
             for start in self.starts:
                 start()
             self.ready = True
+            bg_factories = tuple(self.background_steps)
+            if (deferred_ids or bg_factories) and not self._stop_background.is_set() and not services.closing:
+                self.background_task = asyncio.create_task(
+                    self._run_background(services, deferred_ids, bg_factories))
+            elif self._stop_background.is_set() or services.closing:
+                self.background_cancelled = True
+            else:
+                self.background_done = True
         except Exception:
             # Never promote a partially verified library or enable dependent actions.
             self.failed = True
         finally:
             self.checks.clear()
+            self.background_steps.clear()
             self.starts.clear()
 
-    async def drain(self):
+    async def _run_background(self, services, deferred_ids, bg_factories):
+        stop_check = lambda: self._stop_background.is_set() or services.closing
+        found_unreadable = False
+        try:
+            if deferred_ids:
+                chunk_size = max(1, int(self.chunk_size))
+                verify_chunk = getattr(services, 'verify_managed_works_chunk', None)
+                if callable(verify_chunk):
+                    for idx in range(0, len(deferred_ids), chunk_size):
+                        if stop_check():
+                            self.background_cancelled = True
+                            return
+                        chunk = deferred_ids[idx:idx + chunk_size]
+                        is_last = idx + chunk_size >= len(deferred_ids)
+                        flush_now = is_last or ((idx // chunk_size) % 4 == 3)
+                        verified, unreadable, interrupted = await asyncio.to_thread(
+                            verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
+                        self.background_verified_count += verified
+                        if unreadable:
+                            found_unreadable = True
+                        if interrupted or stop_check():
+                            self.background_cancelled = True
+                            return
+                        if not is_last and self.yield_seconds > 0:
+                            await asyncio.sleep(self.yield_seconds)
+            for factory in bg_factories:
+                if stop_check():
+                    self.background_cancelled = True
+                    return
+                steps = factory()
+                for step in steps:
+                    if stop_check():
+                        self.background_cancelled = True
+                        return
+                    await asyncio.to_thread(step, stop_check)
+                    if stop_check():
+                        self.background_cancelled = True
+                        return
+                    if self.yield_seconds > 0:
+                        await asyncio.sleep(self.yield_seconds)
+            if found_unreadable and not stop_check():
+                try:
+                    await services.refresh_library_snapshot()
+                except RuntimeError:
+                    if stop_check():
+                        self.background_cancelled = True
+                        return
+                    raise
+            if stop_check():
+                self.background_cancelled = True
+                return
+            self.background_done = True
+        except Exception:
+            if stop_check():
+                self.background_cancelled = True
+            else:
+                self.background_failed = True
+        finally:
+            writer = getattr(services, 'managed_downloads', None)
+            flush = getattr(writer, 'flush_verify_cache', None)
+            if callable(flush) and not getattr(writer, 'closed', False):
+                try:
+                    await asyncio.to_thread(flush)
+                except Exception:
+                    pass
+            ugoira = getattr(services, 'ugoira', None)
+            u_flush = getattr(ugoira, 'flush_verify_cache', None)
+            if callable(u_flush) and not getattr(ugoira, '_closed', False):
+                try:
+                    await asyncio.to_thread(u_flush)
+                except Exception:
+                    pass
+
+    async def drain(self, *, include_background: bool = False):
         if self.task is not None:
             await asyncio.shield(self.task)
+        if include_background and self.background_task is not None:
+            await asyncio.shield(self.background_task)
+
+    async def drain_background(self):
+        await self.drain(include_background=True)
 
 
 class NativeProfileActivation:

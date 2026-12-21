@@ -162,7 +162,8 @@ class ManagedUgoiraJobs:
             self._owner.__enter__()
             allowed = {MARKER, storage._OWNER, 'requests', 'request-incomplete', 'gifs',
                        'gif-incomplete', 'diagnostics', 'mp4s', 'mp4-incomplete', 'codec-incomplete', 'media', 'jobs.sqlite3', 'jobs.sqlite3.lock', 'jobs.sqlite3-journal',
-                       '.pixivvault-network-stop.sqlite3', '.pixivvault-network-stop.sqlite3.lock', '.pixivvault-network-stop.sqlite3-journal'}
+                       '.pixivvault-network-stop.sqlite3', '.pixivvault-network-stop.sqlite3.lock', '.pixivvault-network-stop.sqlite3-journal',
+                       '.pixivvault-ugoira-verify-cache.json', '.pixivvault-ugoira-verify-cache.tmp'}
             with os.scandir(self.root) as children:
                 for child in children:
                     if child.name not in allowed:
@@ -186,9 +187,15 @@ class ManagedUgoiraJobs:
             self.frames = UgoiraFrameStore(self.root / 'media')
             _fsync_dir(self.root)
             _fsync_dir(self.root.parent)
+            self._deferred_recover_job_ids = ()
+            self._verify_cache = None
+            self._verify_cache_dirty = False
             self.jobs = JobService(job_request_runner(self.run), logical_path(self.root) / 'jobs.sqlite3')
             if startup_checks is None:
                 self._recover()
+            elif hasattr(startup_checks, 'checks') and hasattr(startup_checks, 'background_steps'):
+                startup_checks.checks.append(self._recover_priority)
+                startup_checks.background_steps.append(self._background_recover_steps)
             else:
                 startup_checks.append(self._recover)
             self._inspect_diagnostics()
@@ -920,38 +927,258 @@ class ManagedUgoiraJobs:
             reason = job_failure_code(error)
             raise ManagedUgoiraError(reason_code=reason) from None
 
+    def _verify_cache_paths(self) -> tuple[Path, Path]:
+        from .startup_verify_cache import UGOIRA_VERIFY_CACHE_FILE, UGOIRA_VERIFY_CACHE_TMP
+        return self.root / UGOIRA_VERIFY_CACHE_FILE, self.root / UGOIRA_VERIFY_CACHE_TMP
+
+    def _ensure_verify_cache(self) -> dict[str, dict]:
+        if self._verify_cache is None:
+            from .startup_verify_cache import load_verify_cache
+            cache_path, _ = self._verify_cache_paths()
+            self._verify_cache = load_verify_cache(cache_path)
+        return self._verify_cache
+
+    def flush_verify_cache(self) -> bool:
+        if not self._verify_cache_dirty or not isinstance(self._verify_cache, dict):
+            return False
+        from .startup_verify_cache import save_verify_cache
+        cache_path, tmp_path = self._verify_cache_paths()
+        saved = save_verify_cache(cache_path, tmp_path, dict(self._verify_cache))
+        if saved:
+            self._verify_cache_dirty = False
+        return saved
+
+    @staticmethod
+    def _ugoira_cache_key(job) -> str:
+        return f'{job.job_id}:{job.attempt}:{job.kind}:{job.target_id}'
+
+    def _collect_ugoira_cache_parts(self, job, result: str):
+        """Inspect lightweight receipts and directory stats for a completed ugoira job."""
+        if (job.state != 'done' or type(result) is not str
+                or type(job.target_id) is not str or _SHA.fullmatch(job.target_id) is None):
+            return None
+        from .startup_verify_cache import folder_stat_signature
+        req_rel = f'requests/{job.target_id}'
+        req_folder = self.root / req_rel
+        intent_raw = _read_bounded(req_folder / 'intent.json', MAX_INTENT_BYTES)
+        intent_sha = hashlib.sha256(intent_raw).hexdigest()
+        if intent_sha != job.target_id:
+            return None
+        dir_rels: list[str] = [req_rel]
+        pointer_sha = None
+        pointer_path = req_folder / 'source-pointer.json'
+        if native_io_path(pointer_path).exists():
+            pointer_raw = _read_bounded(pointer_path, 1024)
+            pointer_sha = hashlib.sha256(pointer_raw).hexdigest()
+            proof = json.loads(pointer_raw, object_pairs_hook=_json_unique)
+            if (type(proof) is not dict or set(proof) != {'folder', 'sha256'}
+                    or type(proof.get('folder')) is not str
+                    or re.fullmatch(r'[a-f0-9]{32}', proof['folder']) is None):
+                return None
+            dir_rels.append(f'request-incomplete/{proof["folder"]}')
+        receipt_path = self.root / result
+        receipt_raw = _read_bounded(receipt_path, storage.MAX_RECEIPT_BYTES)
+        receipt_sha = hashlib.sha256(receipt_raw).hexdigest()
+        fallback_ref = None
+        if re.fullmatch(r'media/frames/([a-f0-9]{32})/receipt\.json', result):
+            dir_rels.append(result.rsplit('/', 1)[0])
+        elif re.fullmatch(r'gifs/([a-f0-9]{32})/receipt\.json', result):
+            token = result.split('/')[1]
+            if token != _candidate(job):
+                return None
+            dir_rels.append(f'gifs/{token}')
+            packet = json.loads(receipt_raw, object_pairs_hook=_json_unique)
+            if type(packet) is not dict:
+                return None
+            src_ref = packet.get('source_receipt')
+            src_match = re.fullmatch(r'frames/([a-f0-9]{32})/receipt\.json', src_ref or '') if type(src_ref) is str else None
+            if src_match is None:
+                return None
+            dir_rels.append(f'media/frames/{src_match.group(1)}')
+            if packet.get('version') == 4:
+                gif_ref = packet.get('gif_receipt')
+                gif_match = re.fullmatch(r'gifs/([a-f0-9]{32})/receipt\.json', gif_ref or '') if type(gif_ref) is str else None
+                if gif_match is None:
+                    return None
+                dir_rels.append(f'gifs/{gif_match.group(1)}')
+                fallback_ref = (token, self.gifs / token, packet)
+        elif re.fullmatch(r'mp4s/([a-f0-9]{32})/receipt\.json', result):
+            token = result.split('/')[1]
+            if token != _candidate(job):
+                return None
+            dir_rels.append(f'mp4s/{token}')
+            packet = json.loads(receipt_raw, object_pairs_hook=_json_unique)
+            if type(packet) is not dict:
+                return None
+            src_ref = packet.get('source_receipt')
+            src_match = re.fullmatch(r'frames/([a-f0-9]{32})/receipt\.json', src_ref or '') if type(src_ref) is str else None
+            if src_match is None:
+                return None
+            dir_rels.append(f'media/frames/{src_match.group(1)}')
+        else:
+            return None
+        dirs = []
+        for rel in dict.fromkeys(dir_rels):
+            sig = folder_stat_signature(self.root / rel)
+            if sig is None:
+                return None
+            dirs.append((rel, sig[0], sig[1]))
+        return intent_sha, pointer_sha, receipt_sha, tuple(dirs), fallback_ref
+
+    def _try_cached_recover_done(self, job) -> bool:
+        """Return True only if all receipts, directories, sizes, mtimes and hashes match."""
+        if job.state != 'done' or not job.result:
+            return False
+        cache = self._ensure_verify_cache()
+        cached = cache.get(self._ugoira_cache_key(job))
+        if cached is None:
+            return False
+        try:
+            parts = self._collect_ugoira_cache_parts(job, job.result)
+            if parts is None:
+                return False
+            intent_sha, pointer_sha, receipt_sha, _dirs, fallback_ref = parts
+            from .startup_verify_cache import ugoira_cache_matches
+            if not ugoira_cache_matches(
+                    cached,
+                    root=self.root,
+                    expected_result=job.result,
+                    intent_sha256=intent_sha,
+                    pointer_sha256=pointer_sha,
+                    receipt_sha256=receipt_sha):
+                return False
+            if fallback_ref is not None:
+                token, folder, packet = fallback_ref
+                self._fallback_refs[token] = self._reference_stamp(folder, packet)
+            return True
+        except Exception:
+            return False
+
+    def _record_ugoira_cache_done(self, job, result: str) -> None:
+        if job.state != 'done' or not result:
+            return
+        try:
+            parts = self._collect_ugoira_cache_parts(job, result)
+            if parts is None:
+                return
+            intent_sha, pointer_sha, receipt_sha, dirs, _ = parts
+            from .startup_verify_cache import build_ugoira_cache_entry
+            entry = build_ugoira_cache_entry(
+                result=result,
+                receipt_sha256=receipt_sha,
+                intent_sha256=intent_sha,
+                pointer_sha256=pointer_sha,
+                dirs=dirs,
+                files=(),
+            )
+            cache = self._ensure_verify_cache()
+            key = self._ugoira_cache_key(job)
+            if cache.get(key) != entry:
+                cache[key] = entry
+                self._verify_cache_dirty = True
+        except Exception:
+            return
+
+    def _invalidate_ugoira_cache(self, job) -> None:
+        cache = self._ensure_verify_cache()
+        if cache.pop(self._ugoira_cache_key(job), None) is not None:
+            self._verify_cache_dirty = True
+
+    def _recover_one_job(self, job, checkpoint=lambda: None) -> None:
+        checkpoint()
+        if job.kind not in {'ugoira-frames', 'ugoira-gif', 'ugoira-mp4'}:
+            raise ManagedUgoiraError()
+        if job.state == 'done' and self._try_cached_recover_done(job):
+            self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=True)
+            return
+        if job.state == 'done' or (job.state == 'stopped' and job.error_code == 'interrupted'):
+            try:
+                result = self._verified_result(job, self._load(job.target_id, checkpoint), checkpoint)
+                valid = result is not None and (job.state != 'done' or result == job.result)
+                author_storage = getattr(self, 'author_storage', None)
+                if valid and job.state == 'stopped' and author_storage is not None:
+                    from dataclasses import replace
+                    entry = self.entry(replace(job, state='done', result=result))
+                    valid = bool(author_storage.binding(entry['spec']['author_id'], entry['proof']['sha256']))
+            except JobCancelled:
+                raise
+            except storage.UgoiraStorageIOError:
+                # Do not demote a completed job on transient storage I/O.
+                # Constructor recovery fails closed, so unverified output is
+                # not exposed through a successfully opened managed owner.
+                raise
+            except OSError:
+                # _load() also reads local intent/archive files; preserve the
+                # same fail-closed behavior for transient request I/O.
+                raise
+            except Exception:
+                result, valid = None, False
+            if job.state == 'done':
+                if valid:
+                    self._record_ugoira_cache_done(job, result)
+                else:
+                    self._invalidate_ugoira_cache(job)
+                self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=valid)
+            else:
+                self.jobs.reconcile_interrupted(job.job_id, receipt=result if valid else None,
+                                                page_count=1 if valid else None)
+
     def _recover(self, checkpoint=lambda: None):
         for job in self.jobs.snapshot():
+            self._recover_one_job(job, checkpoint)
+        self.flush_verify_cache()
+
+    def _recover_priority(self, checkpoint=lambda: None):
+        """Fast startup pass: validate kinds, recover interrupted jobs, defer bulk completed checks."""
+        snapshot = self.jobs.snapshot()
+        deferred: list[str] = []
+        done_jobs = []
+        for job in snapshot:
             checkpoint()
             if job.kind not in {'ugoira-frames', 'ugoira-gif', 'ugoira-mp4'}:
                 raise ManagedUgoiraError()
-            if job.state == 'done' or (job.state == 'stopped' and job.error_code == 'interrupted'):
-                try:
-                    result = self._verified_result(job, self._load(job.target_id, checkpoint), checkpoint)
-                    valid = result is not None and (job.state != 'done' or result == job.result)
-                    author_storage = getattr(self, 'author_storage', None)
-                    if valid and job.state == 'stopped' and author_storage is not None:
-                        from dataclasses import replace
-                        entry = self.entry(replace(job, state='done', result=result))
-                        valid = bool(author_storage.binding(entry['spec']['author_id'], entry['proof']['sha256']))
-                except JobCancelled:
-                    raise
-                except storage.UgoiraStorageIOError:
-                    # Do not demote a completed job on transient storage I/O.
-                    # Constructor recovery fails closed, so unverified output is
-                    # not exposed through a successfully opened managed owner.
-                    raise
-                except OSError:
-                    # _load() also reads local intent/archive files; preserve the
-                    # same fail-closed behavior for transient request I/O.
-                    raise
-                except Exception:
-                    result, valid = None, False
-                if job.state == 'done':
-                    self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=valid)
+            if job.state == 'stopped' and job.error_code == 'interrupted':
+                self._recover_one_job(job, checkpoint)
+            elif job.state == 'done':
+                done_jobs.append(job)
+        # Prioritize at most the single newest completed job (or cached hits); verify the rest in background.
+        if done_jobs:
+            newest = done_jobs[-1]
+            self._recover_one_job(newest, checkpoint)
+            for job in reversed(done_jobs[:-1]):
+                if self._try_cached_recover_done(job):
+                    self.jobs.reconcile_completed(job.job_id, expected_result=job.result, valid=True)
                 else:
-                    self.jobs.reconcile_interrupted(job.job_id, receipt=result if valid else None,
-                                                    page_count=1 if valid else None)
+                    deferred.append(job.job_id)
+        self._deferred_recover_job_ids = tuple(deferred)
+        self.flush_verify_cache()
+
+    def _background_recover_steps(self):
+        """Return per-job interruptible background verification callables for deferred ugoira jobs."""
+        pending = self._deferred_recover_job_ids
+        self._deferred_recover_job_ids = ()
+        if not pending:
+            return ()
+
+        def make_step(job_id: str):
+            def step(stop_check):
+                if self._closed or self._closing or stop_check():
+                    return
+                def checkpoint():
+                    if self._closed or self._closing or stop_check():
+                        raise JobCancelled('ugoira background verification stopped')
+                job = self.jobs.retained_job(job_id)
+                if job is None or job.state != 'done':
+                    return
+                try:
+                    self._recover_one_job(job, checkpoint)
+                except JobCancelled:
+                    return
+            return step
+
+        steps = [make_step(jid) for jid in pending]
+        steps.append(lambda _stop: self.flush_verify_cache())
+        return tuple(steps)
 
     def close(self, *, timeout=10.0):
         with self._close_lock:
@@ -963,6 +1190,7 @@ class ManagedUgoiraJobs:
             # checkpoint nor JobService call holds the artifact mutex.
             self.jobs.close(timeout=timeout)
             with self._accept:
+                self.flush_verify_cache()
                 self._closed = True
                 if self._owner is not None:
                     self._owner.__exit__(None, None, None)
