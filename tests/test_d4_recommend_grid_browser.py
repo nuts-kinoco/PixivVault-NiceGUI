@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -31,6 +33,8 @@ def _serve():
             if args['action'] == 'menu-open':
                 grid.props['recommend_menu_state'] = dict(work_id=args['work_id'], epoch=args['epoch'],
                     sequence=args['value'], bookmark=dict(enabled=True, label='状態を確認', token='slot-token'))
+            elif args['action'] == 'menu-close':
+                return
             else:
                 result.set_text(args['action'] + (':' + args['value']['token']
                     if args['action'] == 'bookmark' else ''))
@@ -40,7 +44,62 @@ def _serve():
                            open_without_image=True, disabled=False,
                            menu_id='recommend-pixiv-context-test-slot-a',
                            menu=[dict(key='inspect', label='確認', enabled=True, testid='slot-inspect'),
-                                 dict(key='bookmark', label='未準備', enabled=True, testid='slot-bookmark')], kind='test')])
+                                 dict(key='bookmark', label='未準備', enabled=True, testid='slot-bookmark')], kind='test'),
+                      dict(work_id='slot-b', title='B', author='', src='/media/anonymous',
+                           visual_src=None, hide_original=True, open_without_image=True, disabled=False,
+                           menu_id='recommend-pixiv-context-test-slot-b', menu=[], kind='test')])
+
+    @dataclass(frozen=True)
+    class Frame:
+        work_id: str = 'slot-a'
+        title: str = 'A'
+        author_id: str = ''
+        author_name: str = ''
+        tags: tuple = ()
+        deleted: bool = False
+
+    @ui.page('/shelf')
+    def shelf():
+        from pixivvault_nicegui.services import ApplicationServices
+        from pixivvault_nicegui.ui.recommend_view import RecommendView
+        ui.add_css(CSS)
+        services = ApplicationServices(1)
+        view = RecommendView(services)
+        view.active = True
+        view._render_generation = 1
+        group = SimpleNamespace(key='frames', title='Frames', works=(Frame(),))
+        view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=False,
+                         can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+        with view.body:
+            view._shelf_boxes['superlike'] = ui.column()
+        view._render_shelf('superlike', {})
+
+    @ui.page('/shelf-actions')
+    def shelf_actions():
+        from pixivvault_nicegui.services import ApplicationServices
+        from pixivvault_nicegui.ui.recommend_view import RecommendView
+        from test_x_ctx_ranking_20261118 import FakeActions
+        ui.add_css(CSS)
+        result = ui.label('').props('data-testid=fake-action-result')
+
+        class InMemoryActions(FakeActions):
+            async def execute(self, intent, **kwargs):
+                answer = await super().execute(intent, **kwargs)
+                result.set_text(intent.action + ':' + intent.target_id + ':' + intent.author_id)
+                return answer
+
+        services = ApplicationServices(1)
+        services.pixiv_actions = InMemoryActions(False)
+        view = RecommendView(services)
+        view.active = True
+        view._render_generation = 1
+        group = SimpleNamespace(key='frames', title='Frames', works=(
+            Frame(work_id='1001', author_id='91'), Frame(work_id='1002', author_id='92')))
+        view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=True,
+                         can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+        with view.body:
+            view._shelf_boxes['superlike'] = ui.column()
+        view._render_shelf('superlike', {})
 
     ui.run(host='127.0.0.1', port=22468, reload=False, show=False, favicon='data:,')
 
@@ -92,6 +151,8 @@ def test_anonymous_recommend_slot_keyboard_menu_and_focus(page):
     page, expect = page
     card = page.get_by_test_id('recommend-open-test-slot-a')
     expect(card).to_be_visible()
+    hidden_source = page.get_by_test_id('recommend-open-test-slot-b').locator('img')
+    expect(hidden_source).to_have_css('opacity', '0')
     card.focus()
     card.press('Enter')
     expect(page.get_by_test_id('slot-event')).to_have_text('open')
@@ -114,6 +175,43 @@ def test_anonymous_recommend_slot_keyboard_menu_and_focus(page):
     expect(page.get_by_test_id('slot-bookmark')).to_have_text('状態を確認')
     page.get_by_test_id('slot-bookmark').click()
     expect(page.get_by_test_id('slot-event')).to_have_text('bookmark:slot-token')
+
+
+def test_actual_shelf_opens_menu_and_blocks_unavailable_pixiv_actions(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf')
+    trigger = page.get_by_test_id('recommend-pixiv-context-superlike-slot-a-open')
+    expect(trigger).to_be_visible()
+    trigger.click()
+    bookmark = page.get_by_test_id('recommend-action-superlike-slot-a-bookmark')
+    expect(bookmark).to_be_visible()
+    expect(bookmark).to_have_attribute('aria-disabled', 'true')
+    page.keyboard.press('Escape')
+    expect(trigger).to_be_focused()
+
+
+def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions')
+    page.get_by_test_id('recommend-pixiv-context-superlike-1002-open').click()
+    bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
+    expect(bookmark).to_have_accessible_name('ブックマークする')
+    expect(bookmark).to_be_enabled()
+    bookmark.click()
+    expect(page.get_by_test_id('fake-action-result')).to_have_text('bookmark_add:1002:92')
+
+
+def test_actual_shelf_reason_dialog_returns_focus_to_menu_trigger(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions')
+    trigger = page.get_by_test_id('recommend-pixiv-context-superlike-1002-open')
+    trigger.focus()
+    trigger.press('Enter')
+    page.get_by_test_id('recommend-pixiv-context-superlike-1002-hide-reason').click()
+    dialog = page.get_by_test_id('recommend-hide-reason-dialog')
+    expect(dialog).to_be_visible()
+    dialog.get_by_text('キャンセル').click()
+    expect(trigger).to_be_focused()
 
 
 if __name__ == '__main__':
