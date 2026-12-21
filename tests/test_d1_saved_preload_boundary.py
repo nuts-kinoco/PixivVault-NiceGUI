@@ -16,9 +16,9 @@ def test_shelf_preload_is_rechecked_before_browser_promotion(tmp_path, allow_pro
     component = Path(verified_image.__file__).with_suffix('.js')
     requests = []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, args=[
+        browser = playwright.chromium.launch_persistent_context(str(tmp_path / 'chromium'), headless=True, args=[
             '--proxy-server=http://127.0.0.1:1', '--disable-background-networking'])
-        page = browser.new_page()
+        page = browser.pages[0]
         def route(handler):
             request = handler.request
             requests.append((request.method, request.url))
@@ -84,27 +84,94 @@ def test_managed_pending_generation_is_not_used_for_preload(tmp_path, operation)
     from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
     from pixivvault_nicegui.managed_download_catalog import build_managed_library
     from pixivvault_nicegui.media import DemoImageCatalog
-    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, PENDING
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, PENDING, VERIFIED
     from pixivvault_nicegui.shared_image_cache import SharedImageCache
     from test_managed_downloads import create, Job, Context
 
     writer, _ = create(tmp_path)
-    writer.run(Job(), Context())
+    relative = writer.run(Job(), Context())
+    digest = writer.saved_receipts()[0][2]
     _, catalog, _ = build_managed_library(writer)
+    writer._media_verification = MediaVerificationState()
+    writer._media_verification.mark('image', '123', VERIFIED, generation=(relative, digest))
     cache = SharedImageCache(max_bytes=1024 * 1024)
     registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
     registry.publish(catalog, None)
     pin = registry.acquire()
     try:
         assert pin.warm_shelf_page('123', 0, lambda: True)
-        writer._media_verification = MediaVerificationState()
         writer._media_verification.mark('image', '123', PENDING)
-        with pytest.raises((ValueError, RuntimeError)):
-            if operation == 'admission':
-                pin.warm_shelf_page('123', 0, lambda: True, cached_only=True)
-            else:
+        if operation == 'admission':
+            assert not pin.warm_shelf_page('123', 0, lambda: True, cached_only=True)
+        else:
+            with pytest.raises((ValueError, RuntimeError)):
                 registry.get_versioned(pin.token, '123', 0, 'view', verified_view=True)
         assert writer._media_verification.status('image', '123') == PENDING
+    finally:
+        pin.close()
+        registry.close()
+        cache.close()
+        writer.close()
+
+
+@pytest.mark.parametrize('operation', ['admission', 'serve'])
+def test_managed_other_page_corruption_blocks_cached_preload(tmp_path, operation):
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.managed_download_catalog import build_managed_library
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+    from test_managed_downloads import create, Job, Context
+
+    writer, _ = create(tmp_path)
+    relative = writer.run(Job(), Context())
+    row = writer.saved_receipts()[0]
+    _, catalog, _ = build_managed_library(writer)
+    writer._media_verification = MediaVerificationState()
+    writer._media_verification.mark('image', '123', VERIFIED, generation=(relative, row[2]))
+    cache = SharedImageCache(max_bytes=1024 * 1024)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    registry.publish(catalog, None)
+    pin = registry.acquire()
+    try:
+        assert pin.warm_shelf_page('123', 0, lambda: True)
+        sibling = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][1]['name']
+        sibling.write_bytes(b'corrupt')
+        try:
+            if operation == 'admission':
+                assert not pin.warm_shelf_page('123', 0, lambda: True, cached_only=True)
+            else:
+                with pytest.raises((ValueError, RuntimeError)):
+                    registry.get_versioned(pin.token, '123', 0, 'view', verified_view=True)
+        except (ValueError, RuntimeError):
+            pass  # The saved-media boundary may reject by exception.
+    finally:
+        pin.close()
+        registry.close()
+        cache.close()
+        writer.close()
+
+
+def test_untracked_managed_page_is_not_speculatively_read(tmp_path, monkeypatch):
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.managed_download_catalog import build_managed_library
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, UNTRACKED
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+    from test_managed_downloads import create, Job, Context
+
+    writer, _ = create(tmp_path)
+    writer.run(Job(), Context())
+    _, catalog, _ = build_managed_library(writer)
+    writer._media_verification = MediaVerificationState()
+    cache = SharedImageCache(max_bytes=1024 * 1024)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    registry.publish(catalog, None)
+    pin = registry.acquire()
+    try:
+        monkeypatch.setattr(writer, 'read_saved_page', lambda *args: pytest.fail('unexpected speculative read'))
+        assert not pin.warm_shelf_page('123', 0, lambda: True)
+        assert writer._media_verification.status('image', '123') == UNTRACKED
     finally:
         pin.close()
         registry.close()

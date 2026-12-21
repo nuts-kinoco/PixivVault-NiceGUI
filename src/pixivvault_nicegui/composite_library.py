@@ -341,6 +341,30 @@ class CompositeLocalCatalog:
         self._still_open()
         return token
 
+    def preload_permitted(self, work_id, page_no):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_permitted', None)
+        permitted = check(work_id, page_no) if check is not None else True
+        self._still_open()
+        return permitted
+
+    def preload_requires_background(self, work_id, page_no):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_requires_background', None)
+        result = check(work_id, page_no) if check is not None else False
+        self._still_open()
+        return result
+
+    def preload_blob_valid(self, work_id, page_no, blob):
+        provider = self._select(work_id, page_no, 'view')
+        check = getattr(provider, 'preload_blob_valid', None)
+        if check is not None:
+            valid = check(work_id, page_no, blob)
+        else:
+            valid = blob.source_token is not None and provider.image_token(work_id, page_no, 'view') == blob.source_token
+        self._still_open()
+        return valid
+
     def peek(self, work_id, page_no=0, variant="view", *, promote=True):
         provider = self._select(work_id, page_no, variant)
         method = getattr(provider, "peek", None)

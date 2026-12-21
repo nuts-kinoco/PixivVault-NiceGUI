@@ -323,6 +323,30 @@ class ManagedDownloadCatalog:
             source_page = self.source_pages[work_id][page_no]
         return self._writer.saved_page_token(relative, source_page, digest)
 
+    def preload_permitted(self, work_id, page_no):
+        """Speculation may use only a previously verified saved generation."""
+        from .saved_media_guard import media_status, VERIFIED
+        with self._lock:
+            (relative, _, digest), _ = self._entry(work_id, page_no, 'view')
+        return media_status(self._writer, 'image', work_id,
+                            generation=(relative, digest)) == VERIFIED
+
+    def preload_requires_background(self, work_id, page_no):
+        return True
+
+    def preload_blob_valid(self, work_id, page_no, blob):
+        """Recheck the complete receipt and the cached display bytes, without publishing proof."""
+        if not self.preload_permitted(work_id, page_no):
+            return False
+        with self._lock:
+            (relative, receipt, digest), _ = self._entry(work_id, page_no, 'view')
+        for number, entry in enumerate(receipt['files']):
+            raw = self._writer.read_saved_page(relative, number, digest)
+            if len(raw) != entry['bytes'] or hashlib.sha256(raw).hexdigest() != entry['sha256']:
+                return False
+        fresh = self.get_fresh(work_id, page_no, 'view')
+        return fresh.etag == blob.etag and self.preload_permitted(work_id, page_no)
+
     def get_fresh(self, work_id, page_no=0, variant='view'):
         with self._lock:
             (relative, receipt, digest), source_page = self._entry(work_id, page_no, variant)

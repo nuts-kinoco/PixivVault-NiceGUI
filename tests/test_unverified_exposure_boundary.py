@@ -406,6 +406,7 @@ def test_low_level_saved_media_call_sites_are_audited():
         ('managed_downloads.py', 'ManagedPixivDownloads.save_pinned_page', 'read_saved_page'),
         ('managed_download_catalog.py', 'ManagedDownloadCatalog.external_target', 'read_saved_page'),
         ('managed_download_catalog.py', 'ManagedDownloadCatalog._decode', 'read_saved_page'),
+        ('managed_download_catalog.py', 'ManagedDownloadCatalog.preload_blob_valid', 'read_saved_page'),
         ('managed_quarantine.py', 'ManagedQuarantine._verified_item', 'read_saved_page'),
         ('managed_similarity.py', 'ManagedSimilarityIndex.analyze_saved_page', 'read_saved_page'),
         ('managed_viewer_page.py', 'save_page', 'read_saved_page'),
@@ -505,3 +506,6 @@ def test_low_level_saved_media_call_sites_are_audited():
     for key, gate in gates.items():
         assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                    and node.func.id == gate for node in ast.walk(functions[key])), key
+    preload = functions['managed_download_catalog.py', 'ManagedDownloadCatalog.preload_blob_valid']
+    assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+               and node.func.attr == 'preload_permitted' for node in ast.walk(preload)) == 2

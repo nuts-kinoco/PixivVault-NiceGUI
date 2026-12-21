@@ -560,6 +560,12 @@ class LibraryImageRegistry:
                 cache = self.shared_cache
                 if cache is None or not warm():
                     return False
+                background = getattr(source, 'preload_requires_background', None)
+                if cached_only and background is not None and background(work_id, page_no):
+                    return False  # Full receipt checks must not block foreground requests.
+                allowed = getattr(source, 'preload_permitted', None)
+                if allowed is not None and not allowed(work_id, page_no):
+                    return False
                 blob = source.peek(work_id, page_no, 'view', promote=False)
                 if blob is not None:
                     return self._cached_source_current(source, work_id, page_no, blob) and warm()
@@ -581,10 +587,12 @@ class LibraryImageRegistry:
 
     @staticmethod
     def _cached_source_current(source, work_id, page_no, blob):
+        check = getattr(source, 'preload_blob_valid', None)
+        if check is not None:
+            return check(work_id, page_no, blob)
         # Legacy local view blobs bind the bytes to a checked file/ZIP handle.
-        # Managed blobs use their own receipt checks and do not carry this token.
         if blob.source_token is None:
-            return True
+            return False
         return source.image_token(work_id, page_no, 'view') == blob.source_token
 
     def shelf_reading_page(self, token, work_id, page_no, *, load=False, expected=None, match_identity=None):
@@ -662,7 +670,8 @@ class LibraryImageRegistry:
             raw = checked_token()
             if cached_only:
                 blob = source.peek(work_id, page_no, variant, promote=False)
-                if blob is None or blob.source_token not in (None, raw):
+                if (blob is None or blob.source_token not in (None, raw)
+                        or not self._cached_source_current(source, work_id, page_no, blob)):
                     raise ValueError('no matching prefetched saved page')
             else:
                 proof = version.reading_proof
