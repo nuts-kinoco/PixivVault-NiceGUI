@@ -289,6 +289,15 @@ export default {
         if (warmed) {
           try {
             image = candidate.ready ? this.imageNodes.get(candidate.id) : await candidate.decoded;
+            // A decoded shelf frame is only a cache, not proof that its saved
+            // owner and generation are still available for this selection.
+            const candidateUrl = new URL(candidate.url, document.baseURI);
+            if (candidateUrl.searchParams.has('shelf_media')) {
+              const proof = await fetch(candidateUrl.href, {method: 'HEAD', cache: 'no-store',
+                                                           credentials: 'same-origin'});
+              if (!proof.ok) throw new Error('saved preload is no longer available');
+              if (version !== this.version || source !== this.src) return;
+            }
           } catch (_) {
             // The cache-only endpoint may miss after an eviction. Only the
             // confirmed foreground selection may retry through the normal route.
