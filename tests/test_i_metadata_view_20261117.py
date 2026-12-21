@@ -105,6 +105,28 @@ async def test_run_all_is_a_single_flight_and_reports_stop_reason():
             await asyncio.gather(view.run_all(), view.run_all())
             assert calls.count("run") == 1
             assert "取得停止" in view.run_status.text
+            assert "取得停止の確認・回復" in view.run_status.text
+    finally:
+        view.close()
+        client.delete()
+
+
+@pytest.mark.asyncio
+async def test_single_metadata_stop_reports_guidance_and_keeps_counts():
+    services, calls = fake_services(MetadataStatus(0, 3, 3, 0, 0))
+    services.run_managed_metadata_one = lambda *_a, **_k: MetadataRunSummary(target=1, stopped='network_stopped')
+    services.managed_metadata_progress = lambda: None
+    client = Client(ui.page('/_d4_metadata_one_stop'))
+    try:
+        with client:
+            view = MetadataView(services)
+            view.revision = 1
+            view._selected_work_id = lambda: '1'
+            view._load_progress = lambda _counts: None
+            await view.run_one()
+            assert '完了 0 / 対象 1' in view.run_status.text
+            assert '取得停止の確認・回復' in view.run_status.text
+            assert 'network_stopped' not in view.run_status.text
     finally:
         view.close()
         client.delete()
