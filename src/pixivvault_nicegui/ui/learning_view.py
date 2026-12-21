@@ -1651,7 +1651,7 @@ class LearningView:
         preferences=getattr(self.services,'preferences',None)
         pin=self._discovery_pin
         if (self.discovery is None or preferences is None or pin is None or self._stop_notice
-                or not self._discovery_open_requested or self._verified_discovery_scope() is None
+                or not self._discovery_open_requested
                 or getattr(self.services.images,'shared_cache',None) is None
                 or not self.active or self.state.closed or self.services.closing):return
         if self._prefetch is None or self._prefetch_pin is not pin:
@@ -1693,8 +1693,7 @@ class LearningView:
             self.request_image()  # browser decode is still required before judging
 
     def request_image(self) -> None:
-        if self.discovery is not None and (not self.active or not self._discovery_open_requested
-                                           or self._verified_discovery_scope() is None):
+        if self.discovery is not None and (not self.active or not self._discovery_open_requested):
             return
         item = self.state.current_artwork
         if item is None or self.state.closed or self.services.closing or self.state.saving or not self._storage_ready or self._storage_busy:
@@ -2565,7 +2564,8 @@ class LearningView:
         # A header update can wake an intentional open but is not itself
         # authority: the existing application reader must be verified.
         if self.active and self.discovery is not None and self._discovery_open_requested:
-            if self._image_token is None and self.state.current_artwork is not None:
+            if (self._image_token is None and self.state.current_artwork is not None
+                    and self._verified_discovery_scope() is not None):
                 self.request_image()
             self._start_initial_load()
 
