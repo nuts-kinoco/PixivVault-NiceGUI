@@ -2640,10 +2640,29 @@ class ApplicationServices:
         storage = getattr(self.managed_downloads, 'author_storage', None)
         if storage:
             def convert():
+                from zipfile import BadZipFile, ZipFile
+                from .legacy_zip_export import LegacyZipCorruptError
+                from .managed_downloads import _safe_path
+                from .fs_paths import native_io_path
+
+                def verify(archive):
+                    path = native_io_path(archive)
+                    _safe_path(path, file=True)
+                    try:
+                        with ZipFile(path, 'r') as existing:
+                            if not any(not info.is_dir() for info in existing.infolist()):
+                                raise LegacyZipCorruptError()
+                    except BadZipFile:
+                        raise LegacyZipCorruptError('BadZipFile') from None
+
+                archive = storage.owned_archive(author_id)
+                if archive is not None:
+                    verify(archive)
                 storage.convert(only_author=author_id)
                 archive = storage.owned_archive(author_id)
                 if archive is None:
                     raise ValueError('no publishable works')
+                verify(archive)
                 return archive.name
             return await asyncio.to_thread(convert)
         archive = await asyncio.to_thread(self.legacy_zip_exporter.export_author, author_id)

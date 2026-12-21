@@ -567,9 +567,15 @@ class LibraryView(ViewerController):
         except Exception as error:
             if (not self.closed and self.active and
                     captured_epoch == self._zip_export_epoch):
+                from ..legacy_zip_export import LegacyZipCorruptError, LegacyZipReplaceError
+                from ..job_failure import job_failure_text
                 # Only allow-listed fixed exception text: no path, title or
                 # Pixiv response can enter the browser's status message.
-                if (type(error).__name__ == 'LegacyZipExportError' and
+                if isinstance(error, (LegacyZipCorruptError, LegacyZipReplaceError)):
+                    message = job_failure_text(error.reason_code)
+                    if error.exception_type:
+                        message += f'（{error.exception_type}）'
+                elif (type(error).__name__ == 'LegacyZipExportError' and
                         str(error) in ('legacy author ZIP already exported',
                                        'legacy ZIP already exists; refusing overwrite')):
                     message = 'この作者のZIPは出力済みです。既存ZIPへの上書きは行いません'
