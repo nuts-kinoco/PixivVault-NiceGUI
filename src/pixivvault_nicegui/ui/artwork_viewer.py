@@ -190,12 +190,14 @@ class ArtworkViewer:
         )
 
     def _build_context_menu(self, with_hide: bool) -> None:
-        """元 artbook_viewer.py:849-870 の右クリック 4 項目。"""
+        """画集ビューアの右クリックメニュー。"""
         entries = [
             MenuEntry('pixiv', 'Pixivで作品ページを開く…', href='', enabled=False,
                       testid='viewer-context-pixiv'),
-            MenuEntry('author', '作者ページを開く…', href='', enabled=False,
+            MenuEntry('author', '作者ページを開く', enabled=False,
                       testid='viewer-context-author'),
+            MenuEntry('pixiv_author', 'Pixivで作者ページを開く…', href='', enabled=False,
+                      testid='viewer-context-pixiv-author'),
         ]
         if with_hide:
             entries.append(MenuEntry('hide', '出さない',
@@ -212,11 +214,12 @@ class ArtworkViewer:
         """作品を開くたびに、右クリック項目の遷移先と有効・無効を現在の作品へ合わせる。"""
         from ..viewer_metadata import pixiv_url
         for key, url in (('pixiv', pixiv_url(artwork.work_id)),
-                         ('author', pixiv_url(artwork.author_id, author=True) if artwork.author_id else None)):
+                         ('pixiv_author', pixiv_url(artwork.author_id, author=True))):
             item = self.context_items[key]
             if item.props.get('href') != (url or ''):
                 item.props['href'] = url or ''
             item.set_enabled(url is not None)
+        self.context_items['author'].set_enabled(pixiv_url(artwork.author_id, author=True) is not None)
         if 'hide' in self.context_items:
             self.context_items['hide'].set_enabled(bool(hide_ok))
         self.context_items['folder'].set_enabled(bool(folder_ok))

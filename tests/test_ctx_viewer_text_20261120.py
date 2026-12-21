@@ -8,7 +8,7 @@ def test_viewer_context_menu_uses_text_only():
     try:
         with client:
             viewer = ArtworkViewer(lambda: None, lambda: None, lambda: None, lambda: None, lambda: None)
-        assert len(viewer.context_items) == 4
+        assert len(viewer.context_items) == 5
         assert not any(isinstance(node, ui.icon) for node in viewer.context_menu.descendants())
     finally:
         client.delete()

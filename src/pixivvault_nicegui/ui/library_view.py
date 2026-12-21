@@ -80,7 +80,9 @@ class LibraryView(ViewerController):
             self.previous_page.set_enabled(index > 0)
             self.next_page.set_enabled(index + 1 < len(pages))
         if self.subview == 'downloaded' and self._viewer_state.viewer_open:
-            self.viewer.author_button.set_enabled(True)
+            available = bool(positive_id(self._viewer_state.selected_artwork.author_id))
+            self.viewer.author_button.set_enabled(available)
+            self.viewer.context_items['author'].set_enabled(available)
 
     def _author_viewer_position(self):
         if (self.subview != 'downloaded' or self._viewer_focus_page is None
@@ -195,8 +197,15 @@ class LibraryView(ViewerController):
         if not positive_id(art.author_id):
             self._viewer_say('作者IDが不明なため操作できません。')
             return
-        saved_first = not author_browse_available(self.services, self._viewer_reader(), art.author_id)
-        await self._open_author_art(art, saved_first=saved_first)
+        if self.state.selected_author_id == art.author_id:
+            self.close_viewer(restore_focus=False)
+            return
+        if any(author.author_id == art.author_id for author in self.state.visible_authors):
+            if self.state.selected_author_id is not None:
+                self.close_author()
+            self.open_author(art.author_id)
+            return
+        await self._open_author_art(art, saved_first=True)
 
     def __init__(self, services: ApplicationServices, *, card_size: str = "large",
                  on_size_change=None, on_premium_search=None, navigation_view=None,
@@ -1573,8 +1582,7 @@ class LibraryView(ViewerController):
         target, source = self._author_card_target(author)
         menu = [
             dict(key='author', label='作者ページを開く', icon='person',
-                 enabled=(author_browse_available(self.services, self._viewer_reader(), author_id)
-                          or self._can_open_author_shelf(author)),
+                 enabled=bool(author_id),
                  testid='library-author-open-remote'),
             dict(key='saved', label='保存先を開く', icon='folder_open',
                  enabled=getattr(self.services.desktop, 'launcher', None) is not None,
@@ -1616,7 +1624,7 @@ class LibraryView(ViewerController):
             self.open_author(author_id, session)
         elif any(item['key'] == action and item['enabled'] for item in card['menu']):
             if action == 'author':
-                await self.open_remote_author(author_id, session)
+                self.open_author(author_id, session)
             elif action == 'similar':
                 await self.search_similar_author(author_id, session)
             elif action == 'saved':

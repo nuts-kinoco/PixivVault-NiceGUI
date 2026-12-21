@@ -282,9 +282,8 @@ async def test_library_author_card_opens_the_same_shelf_offline(tmp_path):
             await library._author_grid_event({
                 'work_id': '92', 'action': 'author', 'epoch': library.author_grid.render_epoch,
             })
-            hub = library._author_browser
-            assert hub.visible and hub.saved_tab.props['aria-pressed'] == 'true'
-            assert tuple(hub.saved_gallery.cards) == ('101',)
+            assert library.state.selected_author_id == '92'
+            assert {page.work.work_id for page in library.state._pages} == {'101'}
             library.close()
     finally:
         client.delete()

@@ -68,6 +68,7 @@ class ViewerController:
                 bookmark_button=self.viewer.bookmark_button, follow_button=self.viewer.follow_button,
                 notice=self.viewer.action_status, prefix='viewer-action')
         self.viewer.author_button.on('click', self._open_author)
+        self.viewer.context_items['author'].on('click', self._open_author)
         self.viewer.download_button.props('data-testid=viewer-download')
         click_generation = (
             f"""event => {{
@@ -194,6 +195,7 @@ class ViewerController:
             author_browse_available(self.services, self._viewer_reader(), art.author_id))
         self.viewer.set_context_target(art, hide_ok=getattr(self.services,'recommendations',None) is not None,
                                        folder_ok=False)
+        self.viewer.context_items['author'].set_enabled(self.viewer.author_button.enabled)
         page_no = state.selected_page
         self._prepare_viewer_folder(state, art, page_no)
         self._pixiv_actions.bind(art.work_id, art.author_id, author_name=art.author,
