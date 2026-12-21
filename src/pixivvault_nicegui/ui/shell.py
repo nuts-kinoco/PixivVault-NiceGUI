@@ -301,9 +301,7 @@ class DemoShell:
             return
         if not self._startup.ready:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
-            view = getattr(self, '_startup_preferences_view', None)
-            if view is not None and view.opened:
-                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
+            DemoShell._sync_startup_preferences(self)
             return
         if getattr(self._startup, 'background_done', True):
             self._startup_notice.delete()
@@ -321,13 +319,6 @@ class DemoShell:
         download = self.job_views.get('download')
         if download is not None:
             download.finish_startup()
-        if getattr(self, '_startup_preferences_view', None) is not None:
-            view = self._startup_preferences_view
-            if view.opened:
-                view.readonly_reason_label.set_text(
-                    '保存作品の確認が終わりました。変更するには設定を開き直してください。'
-                    if getattr(self._startup, 'background_done', True)
-                    else '保存作品を確認中のため、今は設定を見るだけです。')
         if getattr(self, '_startup_bookmarks_host', None) is not None:
             query = self._startup_bookmarks_host.state.query
             self._close_startup_bookmarks()
@@ -343,6 +334,7 @@ class DemoShell:
                 and self._tab_available(deferred_tab)):
             self._show_startup_tab(deferred_tab)
         self.automation.show_hint()
+        DemoShell._sync_startup_preferences(self)
         if not getattr(self._startup, 'background_done', True):
             await self._watch_startup_background()
 
@@ -369,16 +361,12 @@ class DemoShell:
                 dialog.close()
             for key, button in self.buttons.items():
                 button.set_enabled(self._tab_available(key))
-            view = self._startup_preferences_view
-            if view is not None and view.opened:
-                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
+            DemoShell._sync_startup_preferences(self)
             if self.active_tab != 'download':
                 self._show_startup_tab('download')
             return
         self._startup_notice.delete()
-        view = getattr(self, '_startup_preferences_view', None)
-        if view is not None and view.opened:
-            view.readonly_reason_label.set_text('保存作品の確認が終わりました。変更するには設定を開き直してください。')
+        DemoShell._sync_startup_preferences(self)
         for view in (getattr(self, 'library', None), getattr(self, 'bookmarks_host', None)):
             refresh = getattr(view, 'reload', None)
             if callable(refresh) and getattr(view, 'active', False):
@@ -591,24 +579,50 @@ class DemoShell:
 
     def _preferences_available(self):
         return (getattr(self.services, 'preferences', None) is not None
-                or (not self._starting() and getattr(self.services, 'native_profile', None) is not None))
+                or (not self._starting() and getattr(self.services, 'native_profile', None) is not None
+                    and (self._startup is None or self._settings_generation() is not None)))
+
+    def _settings_generation(self):
+        startup = getattr(self.services, 'media_startup', None)
+        return startup.settings_generation(self.services) if startup is not None else None
+
+    @staticmethod
+    def _settings_startup_reason(startup):
+        if startup.failed or startup.background_done or startup.background_cancelled:
+            return '保存作品を確認できなかったため、設定は閲覧のみです。'
+        return '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
+
+    def _sync_startup_preferences(self):
+        view = getattr(self, '_startup_preferences_view', None)
+        if view is None or not view.opened:
+            return
+        generation = self._settings_generation()
+        view.sync_startup_editing(
+            generation, store=self.services.preferences,
+            enabled_keys=self.services.preference_consumers() if generation is not None else (),
+            reason=self._settings_startup_reason(self.services.media_startup))
 
     def open_preferences(self, *, focus_key=None):
         if self.closed or not self._preferences_available():
             return
-        if self._starting():
+        if self._startup_preferences_view is not None and self._startup_preferences_view.opened:
+            self._sync_startup_preferences()
+            return
+        if self._startup is not None and self._settings_generation() is None:
             from .preferences_view import PreferencesView
 
             if self._startup_preferences_view is None:
-                # Use the same Settings view with a single read capability.
-                # No profile, action callbacks, or backing-store write API.
                 snapshot_only = SimpleNamespace(snapshot=self.services.preferences.snapshot)
                 self._startup_preferences_view = PreferencesView(
-                    snapshot_only, readonly_reason='保存作品を確認中のため、今は設定を見るだけです。')
+                    snapshot_only, readonly_reason=self._settings_startup_reason(self.services.media_startup),
+                    on_change=self.apply_preferences,
+                    pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'))
+                self._startup_preferences_view.startup_permission = self._settings_generation
+                with self.root:
+                    self._settings_startup_timer = ui.timer(0.2, self._sync_startup_preferences)
             view = self._startup_preferences_view
             view.open(focus_key=focus_key)
-            if self._startup.failed and view.opened:
-                view.readonly_reason_label.set_text('保存作品を確認できなかったため、設定は閲覧のみです。')
+            self._sync_startup_preferences()
             return
         profile = getattr(self.services, 'native_profile', None)
         if profile is not None and self.profile_view is None:
@@ -649,6 +663,8 @@ class DemoShell:
                 build_learning_reset=(self._build_learning_reset if
                     getattr(self.services, 'discovery', None) is not None or
                     getattr(self.services, 'learning', None) is not None else None))
+            if self._startup is not None:
+                self.preferences_view.startup_permission = self._settings_generation
         self.preferences_view.open(focus_key=focus_key)
 
     def refresh_open_settings(self, page):
@@ -1231,6 +1247,8 @@ class DemoShell:
         if self.closed:
             return
         self.closed = True
+        if getattr(self, '_settings_startup_timer', None) is not None:
+            self._settings_startup_timer.cancel()
         if getattr(self, '_auth_gate_timer', None) is not None:
             self._auth_gate_timer.cancel()
         if self._visual_timer is not None:

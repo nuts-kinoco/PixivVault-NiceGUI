@@ -56,6 +56,22 @@ class NativeMediaStartup:
     def cancel_background(self):
         self._stop_background.set()
 
+    def settings_generation(self, services):
+        """A successful verification result belongs to this launch's media generation."""
+        if (services.closing or getattr(services, 'media_startup', None) is not self
+                or not self.ready or not self.background_done or self.failed
+                or self.background_failed or self.background_cancelled
+                or self._stop_background.is_set() or self.background_unreadable
+                or not self.media_verification.all_verified()):
+            return None
+        retained = getattr(services, '_native_saved_artworks', None)
+        if retained is not None and (retained.unavailable_count or retained.startup_unreadable):
+            return None
+        unreadable = getattr(services, 'managed_unreadable_works', None)
+        if callable(unreadable) and unreadable():
+            return None
+        return self.media_verification
+
     def _fail_background(self, services):
         if services.closing:
             return

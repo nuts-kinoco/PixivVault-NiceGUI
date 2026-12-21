@@ -11,6 +11,7 @@ from pixivvault_nicegui import bootstrap, native_lifecycle, notifications
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
 from pixivvault_nicegui.managed_network_stop_storage_binding import bind_new_native_storage, prepare_native_storage_binding
 from pixivvault_nicegui.native_profile import provision_storage
+from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
 from pixivvault_nicegui.services import _APP_KEY
 from test_h2_401_recovery import recovery
 
@@ -95,18 +96,23 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             assert not hasattr(pending.store, 'update')
             assert pending.pending_changes() == {}
             matching = [element for element in client.elements.values()
-                        if getattr(element, 'text', '').startswith(('保存作品を確認中', '保存作品の確認中'))
+                        if getattr(element, 'text', '').startswith('保存データを確認中です。')
                         and element is not shell._startup_notice]
             assert len(matching) == 1
             label = item('preferences-readonly-reason')
             assert matching == [label]
-            assert label.text == '保存作品を確認中のため、今は設定を見るだけです。'
+            assert label.text == '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
             assert label.props['role'] == 'status'
             assert not any(str(element.props.get('data-testid', '')).startswith('preference-unavailable-')
                            for element in client.elements.values())
             assert service.preferences.snapshot() == before
             assert not sends and not forbidden
 
+            key = 'meta_backfill_enabled'
+            held_control = pending.controls[key]
+            held_dialog = pending.dialog
+            if not media_fails:
+                concurrent = service.preferences.update({key: '0'}, expected_revision=before.revision)
             release.set()
             await asyncio.wait_for(finishing, 7)
             if media_fails:
@@ -120,8 +126,32 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
                 assert service.preferences.snapshot() == before
                 return
             assert service.media_startup.ready and pending.opened
-            assert label.text == '保存作品の確認が終わりました。変更するには設定を開き直してください。'
-            assert all(not control.enabled for control in pending.controls.values())
+            assert label.text == '保存作品の確認が終わりました。このまま設定を変更できます'
+            assert pending.dialog is held_dialog and pending.controls[key] is held_control
+            assert held_control.enabled and held_control.value == concurrent.values[key]
+            held_control.value = '1'
+            original_generation = service.media_startup
+            next_generation = service.media_startup = NativeMediaStartup()
+            next_generation.ready = True
+            try:
+                shell._sync_startup_preferences()
+                assert not held_control.enabled and held_control.value == '1'
+                assert not pending.save()
+                assert original_generation.settings_generation(service) is None
+                next_generation.background_cancelled = True
+                shell._sync_startup_preferences()
+                assert not held_control.enabled and not pending.save()
+                assert service.preferences.snapshot().values[key] == '0'
+                replacement = service.media_startup = NativeMediaStartup()
+                replacement.ready = replacement.background_done = True
+                replacement.media_verification.finish_initialization()
+                shell._sync_startup_preferences()
+                assert held_control.enabled and held_control.value == '1'
+            finally:
+                service.media_startup = original_generation
+                shell._sync_startup_preferences()
+            assert pending.save(), pending.status.text
+            assert service.preferences.snapshot().values[key] == '1'
             pending.close_dialog()
             shell.open_preferences()
             normal = shell.preferences_view

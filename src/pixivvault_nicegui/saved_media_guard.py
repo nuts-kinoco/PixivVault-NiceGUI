@@ -32,6 +32,11 @@ class MediaVerificationState:
         with self._lock:
             self._failed = True
 
+    def all_verified(self):
+        with self._lock:
+            return (not self._initializing and not self._failed
+                    and all(status == VERIFIED for status, _ in self._states.values()))
+
     def require_available(self):
         with self._lock:
             if self._failed:
