@@ -1183,12 +1183,16 @@ class QueueView:
         for state, button in self.chips.items():
             count = len(jobs) if state == "all" else sum(job.state == state for job in jobs)
             self.chip_counts[state].set_text(str(count))
-            button.props["aria-pressed"] = str(state == self.filter).lower()
+            pressed = str(state == self.filter).lower()
+            if button.props.get("aria-pressed") != pressed:
+                button.props["aria-pressed"] = pressed
         for category, button in self.failure_categories.items():
             errors = [job for job in jobs if job.state == 'error']
             count = sum(category == 'all' or _failure_category(job) == category for job in errors)
             self.failure_category_counts[category].set_text(str(count))
-            button.props['aria-pressed'] = str(category == self.failure_category).lower()
+            pressed = str(category == self.failure_category).lower()
+            if button.props.get('aria-pressed') != pressed:
+                button.props['aria-pressed'] = pressed
         self.counter.set_text(f"{len(matching)}件")
         if self.failed_only:
             self.failure_retry_all.set_enabled(bool(matching) and not self.bulk_busy and not self._failure_confirming and service is not None and not service.faulted)
