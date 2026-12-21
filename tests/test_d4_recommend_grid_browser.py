@@ -57,6 +57,7 @@ def _serve():
         author_name: str = ''
         tags: tuple = ()
         deleted: bool = False
+        unavailable: bool = False
 
     @ui.page('/shelf')
     def shelf():
@@ -100,6 +101,24 @@ def _serve():
         with view.body:
             view._shelf_boxes['superlike'] = ui.column()
         view._render_shelf('superlike', {})
+
+    @ui.page('/shelf-controller')
+    async def shelf_controller():
+        from pixivvault_nicegui.recommendation_state import (
+            RecommendationController, RecommendationGroup, RecommendationPreferences, RecommendationSnapshot)
+        from pixivvault_nicegui.services import ApplicationServices
+        from pixivvault_nicegui.ui.recommend_view import RecommendView
+        ui.add_css(CSS)
+        frame = Frame(work_id='1001', author_id='91')
+        group = RecommendationGroup('frames', 'Frames', (frame,))
+        source = SimpleNamespace(load=lambda: RecommendationSnapshot(sections=(('superlike', (group,)),)))
+        preferences = RecommendationPreferences(Path(os.environ['TEMP']) / 'recommend-settings')
+        app.on_shutdown(preferences.close)
+        services = ApplicationServices(1)
+        services.recommendations = RecommendationController(source, preferences)
+        view = RecommendView(services)
+        view.active = True
+        await view.refresh()
 
     ui.run(host='127.0.0.1', port=22468, reload=False, show=False, favicon='data:,')
 
@@ -212,6 +231,33 @@ def test_actual_shelf_reason_dialog_returns_focus_to_menu_trigger(page):
     expect(dialog).to_be_visible()
     dialog.get_by_text('キャンセル').click()
     expect(trigger).to_be_focused()
+
+
+def test_actual_controller_hide_reason_and_undo(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-controller')
+    trigger = page.get_by_test_id('recommend-pixiv-context-superlike-1001-open')
+    expect(trigger).to_be_visible()
+    trigger.click()
+    page.get_by_test_id('recommend-pixiv-context-superlike-1001-hide-reason').click()
+    page.get_by_test_id('recommend-hide-reason-dialog').get_by_text('絵柄が好みでない').click()
+    expect(page.get_by_test_id('recommend-work-superlike-1001')).to_have_count(0)
+    undo = page.get_by_test_id('recommend-undo')
+    expect(undo).to_be_visible()
+    undo.click()
+    expect(page.get_by_test_id('recommend-work-superlike-1001')).to_be_visible()
+
+
+def test_actual_controller_dismiss_and_undo(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-controller')
+    page.get_by_test_id('recommend-pixiv-context-superlike-1001-open').click()
+    page.get_by_test_id('recommend-ctx-dismiss-superlike-1001').click()
+    expect(page.get_by_test_id('recommend-work-superlike-1001')).to_have_count(0)
+    undo = page.get_by_test_id('recommend-undo')
+    expect(undo).to_be_visible()
+    undo.click()
+    expect(page.get_by_test_id('recommend-work-superlike-1001')).to_be_visible()
 
 
 if __name__ == '__main__':
