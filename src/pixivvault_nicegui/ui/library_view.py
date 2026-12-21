@@ -123,8 +123,9 @@ class LibraryView(ViewerController):
         self._external_retry_target = None
         self.filters = LibraryFilters()
         self.bookmark_state = None
+        self._bookmark_snapshot_partial = False
         if navigation_view != "downloaded":
-            self._bookmark_snapshot_token = services.bookmark_snapshot_token()
+            self._record_bookmark_snapshot(services.bookmark_snapshot_token())
             cached_bookmarks = services.bookmark_remote_snapshot()
             bookmark_library = services.library_snapshot()
             self.bookmark_state = BookmarkState(
@@ -376,7 +377,7 @@ class LibraryView(ViewerController):
                     card_urls=self._card_urls,
                     on_displayed_rows=lambda ids: getattr(services, 'persist_displayed_bookmark_rows', lambda *_: None)(
                         self._bookmark_snapshot_token, ids),
-                    partial_snapshot=lambda: getattr(services, 'bookmark_snapshot_is_partial', False),
+                    partial_snapshot=lambda: self._bookmark_snapshot_partial,
                     cache_persistence_unconfirmed=lambda: not services.bookmark_persistence_confirmed(
                         self._bookmark_snapshot_token),
                     with_filter_toggle=True,
@@ -927,6 +928,12 @@ class LibraryView(ViewerController):
         if not self.bookmark_state.has_remote_cache and self.services.bookmark_auto_refresh_enabled():
             self.refresh_bookmarks(automatic=True)
 
+    def _record_bookmark_snapshot(self, token):
+        # Retained rows can outlive another view's shared publication. Keep
+        # the displayed rows and their completeness label on the same token.
+        self._bookmark_snapshot_token = token
+        self._bookmark_snapshot_partial = bool(getattr(self.services, 'bookmark_snapshot_is_partial', False))
+
     def _adopt_service_bookmarks(self):
         remote = self.services.bookmark_remote_snapshot()
         fetched_at = self.services.bookmark_cache_fetched_at
@@ -934,7 +941,7 @@ class LibraryView(ViewerController):
         if remote is not None and (self.bookmark_state.loaded_at != fetched_at
                                    or self._bookmark_snapshot_token is not snapshot_token
                                    or not self.bookmark_state.has_remote_cache):
-            self._bookmark_snapshot_token = snapshot_token
+            self._record_bookmark_snapshot(snapshot_token)
             self.bookmark_state.adopt_cache(remote, self.services.bookmark_local_snapshot(), fetched_at)
             self._refresh_bookmark_projection()
             if self._viewer_state.viewer_open and self.bookmarks is not None:
@@ -1025,7 +1032,7 @@ class LibraryView(ViewerController):
             self.bookmark_state.complete_fetch(epoch, (), ok=False)
         else:
             if self.bookmark_state.complete_fetch(epoch, remote, ok=True):
-                self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
+                self._record_bookmark_snapshot(self.services.bookmark_snapshot_token())
         if self.bookmarks is not None:
             self.bookmarks.refresh()
 
@@ -1081,7 +1088,7 @@ class LibraryView(ViewerController):
                 return
             accepted = self.bookmark_state.complete_fetch(epoch, remote, ok=True)
             if accepted:
-                self._bookmark_snapshot_token = self.services.bookmark_snapshot_token()
+                self._record_bookmark_snapshot(self.services.bookmark_snapshot_token())
                 self.bookmark_state.loaded_at = self.services.bookmark_cache_fetched_at
                 self.bookmark_state.replace_local(local)
                 if automatic:
