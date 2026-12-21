@@ -243,6 +243,10 @@ class BookmarkView:
                     message += " 現在のブックマーク一覧を表示しています。"
                 elif self.state.items and not matches:
                     message += " 条件に合うブックマークがありません。"
+                elif self.state.has_remote_cache:
+                    message += " ブックマークはありません。"
+                else:
+                    message += " 手元のキャッシュがないため一覧を表示できません。"
                 messages["fetch_failed"] = message
             elif visible:
                 if persistence_unconfirmed:
