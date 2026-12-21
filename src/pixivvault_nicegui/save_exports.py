@@ -760,7 +760,14 @@ class SaveExports:
     def _scan_media_batch(self,batch):
         dependencies=batch.pending
         if dependencies is None:return
-        for row in getattr(self.s,'_remote_records',()):
+        complete = getattr(self.s, 'complete_bookmark_records', None)
+        if callable(complete):
+            records = complete()
+        else:
+            # Keep lightweight service adapters compatible with the same rule.
+            records = (() if getattr(self.s, 'bookmark_snapshot_is_partial', False)
+                       else getattr(self.s, '_remote_records', ()))
+        for row in records:
             with self._item('bookmark:'+row.remote_id):
                 if row.kind=='novel':self.remember_bookmark('novel',row.remote_id,row.author_id)
                 elif row.kind=='illustration' and row.illustration_type==2:self.remember_bookmark('ugoira',row.remote_id,row.author_id)

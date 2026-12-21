@@ -2648,11 +2648,16 @@ class ApplicationServices:
         archive = await asyncio.to_thread(self.legacy_zip_exporter.export_author, author_id)
         return archive.name
 
+    def complete_bookmark_records(self):
+        """Rows eligible as a complete selection source, atomically with its proof."""
+        with self._managed_target_lock:
+            return () if self.bookmark_snapshot_is_partial else self._remote_records
+
     def bookmark_download_candidates(self):
         """Only account bookmark results: a manual lookup never alters a client list."""
-        if self.closing or self.managed_downloads is None or self.bookmark_snapshot_is_partial:
+        if self.closing or self.managed_downloads is None:
             return ()
-        return tuple(record for record in self._remote_records
+        return tuple(record for record in self.complete_bookmark_records()
             if record.kind == "illustration" and record.illustration_type in (0, 1)
             and record.page_count_known)
 
@@ -4025,14 +4030,13 @@ class ApplicationServices:
         except Exception:
             return False
 
-    def _set_bookmark_display_scope(self, scope, *, partial=False):
+    def _set_bookmark_display_scope(self, scope):
         with self._bookmark_display_lock:
             self._bookmark_display_scope = scope
             self._bookmark_display_token = self._bookmark_snapshot_token
             self._bookmark_display_records = None
             self._bookmark_display_queued.clear()
             self.bookmark_display_page_persist_failed = False
-            self.bookmark_snapshot_is_partial = partial
 
     def persist_displayed_bookmark_rows(self, token, work_ids):
         """Schedule the normal active page's metadata once, not unseen rows or images."""
@@ -4257,7 +4261,10 @@ class ApplicationServices:
                 return False
             records, stamp = stored
             self._publish_images(self.library, records, reader=reader)
-            self._remote_records = records
+            # Background projections read completeness and records together.
+            with self._managed_target_lock:
+                self.bookmark_snapshot_is_partial = partial
+                self._remote_records = records
             self._cached_remote_bookmarks = tuple(record.as_artwork() for record in records)
             self._bookmark_snapshot_token = object()
             if stored_revision is not None:
@@ -4270,7 +4277,7 @@ class ApplicationServices:
             self._bookmark_restored_identity = account
             self._bookmark_restored_scope = scope
             self._bookmark_restored_token = self._bookmark_snapshot_token
-            self._set_bookmark_display_scope(scope, partial=partial)
+            self._set_bookmark_display_scope(scope)
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
@@ -4513,6 +4520,7 @@ class ApplicationServices:
                     self._bookmark_refresh_publication = (sequence, read_scope, self._bookmark_snapshot_token)
                     self._cached_local_bookmarks = local
                     with self._managed_target_lock:
+                        self.bookmark_snapshot_is_partial = False
                         self._remote_records = records or ()
                     self.bookmark_cache_failed = False
                     if reader is not None:
