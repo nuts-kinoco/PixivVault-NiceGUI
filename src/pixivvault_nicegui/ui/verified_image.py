@@ -35,6 +35,7 @@ class VerifiedImage(ui.element, component='verified_image.js'):
         self._props['local_preload_sources'] = []
         self._props['use_preload'] = use_preload
         self._props['park_decoded'] = bool(park_decoded) and not source and not awaiting_source
+        self._props.update(pair_src='', pair_page=0, pair_unavailable=False, action_page=0)
         self.update()
         return self
 

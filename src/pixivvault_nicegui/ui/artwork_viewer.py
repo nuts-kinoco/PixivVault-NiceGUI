@@ -27,6 +27,7 @@ class ArtworkViewer:
         *,
         on_previous_work: Callable[[], None] | None = None,
         on_next_work: Callable[[], None] | None = None,
+        on_spread: Callable | None = None,
         test_id: str = "gallery-viewer",
         image_test_id: str = "viewer-image",
         context_hide: bool = True,
@@ -62,6 +63,11 @@ class ArtworkViewer:
                     self.next_work.set_enabled(False)
                     ui.space()
                     self.counter = PageLabel().classes("pv-counter")
+                    self.spread_button = self.spread_menu = self.binding_right = self.binding_left = None
+                    self.cover_item = self.target_item = None
+                    if on_spread is not None:
+                        self.spread_button = PageButton('見開き', color=None, on_click=lambda: on_spread('viewer_layout')).props(
+                            'flat dense no-caps aria-pressed=false data-testid=viewer-spread').classes('pv-hit28 pv-spread-toggle')
                     self.quality_button = PageButton('原寸を表示', icon='high_quality', color=None).classes('pv-hit28').props(
                         'flat dense no-caps data-testid=viewer-quality-toggle '
                         'aria-label=現在のページを原寸で表示')
@@ -70,8 +76,20 @@ class ArtworkViewer:
                     self.download_button = self._unavailable_action("download", "個別DL", "個別ダウンロード")
                     self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
                     self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
-                    with ui.button(icon='more_vert', color=None).classes('pv-hit28').props('flat round aria-label=作品メニュー'):
-                        with bind_menu_open_focus(ui.menu()):
+                    with ui.button(icon='more_vert', color=None).classes('pv-hit28').props(
+                            'flat round aria-label=作品メニュー data-testid=viewer-work-menu'):
+                        with bind_menu_open_focus(ui.menu()).props(remove='no-refocus'):
+                            if on_spread is not None:
+                                self.spread_menu = PageMenuItem('見開き', on_click=lambda: on_spread('viewer_layout')).props(
+                                    'role=menuitemcheckbox aria-checked=false data-testid=viewer-spread-menu').classes('pv-spread-menu')
+                                self.binding_right = PageMenuItem('綴じ方向：右綴じ（既定）',
+                                    on_click=lambda: on_spread('viewer_binding', 'right')).props('role=menuitemradio')
+                                self.binding_left = PageMenuItem('綴じ方向：左綴じ',
+                                    on_click=lambda: on_spread('viewer_binding', 'left')).props('role=menuitemradio')
+                                self.cover_item = PageMenuItem('表紙を単独で表示', on_click=lambda: on_spread('viewer_cover')).props(
+                                    'role=menuitemcheckbox')
+                                self.target_item = PageMenuItem('操作対象ページを切替', on_click=lambda: on_spread('target'))
+                                self.target_item.set_visibility(False)
                             self.pixiv_link = PageLink('Pixivで作品を開く…', new_tab=True).classes('p-3 pv-focus-ring').props(
                                 'data-testid=viewer-pixiv-link')
                             self.pixiv_link.props['rel'] = 'noopener noreferrer'
@@ -116,6 +134,8 @@ class ArtworkViewer:
                     with PageColumn().classes('pv-viewer-feedback items-center gap-2'):
                         self.image_status = PageLabel().classes("pv-subtitle pv-viewer-status")
                         self.page_recovery = self._recovery_controls('page')
+                    self.spread_status = PageLabel().classes('pv-spread-status pv-subtitle').props('role=status')
+                    self.spread_target = PageLabel().classes('pv-spread-target pv-subtitle').props('role=status')
                     self.retry_button = PageButton(
                         "画像を再読込", on_click=on_retry, color=None
                     ).props("flat").classes("pv-viewer-retry pv-hit28")
@@ -187,7 +207,21 @@ class ArtworkViewer:
             self.description_skeleton, self.description, self.tags_skeleton, self.tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,
             self.pixiv_link, *self.page_recovery, *self.detail_recovery, *self.context_items.values(),
+            self.spread_status, self.spread_target,
+            *(element for element in (self.spread_button, self.spread_menu, self.binding_right,
+                                      self.binding_left, self.cover_item, self.target_item) if element is not None),
         )
+
+    def set_spread_controls(self, *, enabled, rtl, cover, pair, target, reason) -> None:
+        self.spread_button.props['aria-pressed'] = str(enabled).lower()
+        for item, checked in ((self.spread_menu, enabled), (self.binding_right, rtl),
+                              (self.binding_left, not rtl), (self.cover_item, cover)):
+            item.props['aria-checked'] = str(checked).lower()
+        self.target_item.set_visibility(target is not None)
+        self.spread_status.set_text(reason)
+        self.spread_target.set_text(f'操作対象：ページ {target}' if target is not None else '')
+        self.previous_page.props['aria-label'] = '前の見開き' if pair else '前のページ'
+        self.next_page.props['aria-label'] = '次の見開き' if pair else '次のページ'
 
     def _build_context_menu(self, with_hide: bool) -> None:
         """画集ビューアの右クリックメニュー。"""
@@ -289,6 +323,13 @@ class ArtworkViewer:
                 const rect = viewport.getBoundingClientRect();
                 const image = currentImage();
                 if (!image || !rect.width || !rect.height) return {x: 0, y: 0};
+                if (image.closest('[data-pv-spread=true]')) {
+                    const images = [...plane.querySelectorAll('img[data-pv-displayed=true]')];
+                    const half = rect.width / 2;
+                    const height = Math.max(...images.map(node => Math.min(rect.height,
+                        half * node.naturalHeight / node.naturalWidth)));
+                    return {x: rect.width * (scale - 1) / 2, y: Math.max(0, (height * scale - rect.height) / 2)};
+                }
                 const fit = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
                 return {
                     x: Math.max(0, (image.naturalWidth * fit * scale - rect.width) / 2),
@@ -430,7 +471,25 @@ class ArtworkViewer:
             });
             observer.observe(viewer, {attributes:true, subtree:true,
                 attributeFilter:['data-zoom-generation', 'aria-hidden', 'disabled', 'aria-disabled']});
-            const resize = new ResizeObserver(paint);
+            let hadSpace;
+            let narrow;
+            const resize = new ResizeObserver(() => {
+                if (!viewport.clientWidth) return;
+                const nextNarrow = window.innerWidth < 960;
+                if (narrow !== nextNarrow) {
+                    const toggle = viewer.querySelector('[data-testid=viewer-spread]');
+                    const menu = viewer.querySelector('[data-testid=viewer-work-menu]');
+                    if (nextNarrow && toggle && document.activeElement === toggle) menu?.focus();
+                    viewer.dataset.pvNarrow = String(nextNarrow);
+                    narrow = nextNarrow;
+                }
+                const hasSpace = viewport.clientWidth >= 720;
+                if (hasSpace !== hadSpace) {
+                    hadSpace = hasSpace;
+                    viewer.dispatchEvent(new CustomEvent('pv-spread-resize', {detail:hasSpace}));
+                }
+                paint();
+            });
             resize.observe(viewport);
             viewport.__pvZoomController = {reset, dispose() { observer.disconnect(); resize.disconnect(); }};
             reset();
@@ -540,6 +599,11 @@ class ArtworkViewer:
         self.next_work.set_visibility(visible)
         self.previous_work.set_enabled(visible and has_previous)
         self.next_work.set_enabled(visible and has_next)
+
+    def set_page_position(self, pages, count):
+        span = str(pages[0] + 1) if len(pages) == 1 else f'{pages[0] + 1}–{pages[-1] + 1}'
+        self.counter.set_text(f'{span}/{count}')
+        self.counter.props['aria-label'] = f'ページ {span} / {count}'
 
     def _render_detail_numbers(self) -> None:
         info = self._detail_numbers

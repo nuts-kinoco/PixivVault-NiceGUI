@@ -145,6 +145,15 @@ class SavedAuthorGallery(GalleryView):
         receipt = self._request_media_receipt
         return self._shelf_media_url(url, receipt[3]) if receipt is not None else url
 
+    def _spread_image_url(self, provider, work, page):
+        pin = self.local_pin
+        if not self._bound(self.state, pin):
+            raise ValueError('saved gallery changed')
+        receipt = pin.shelf_source_page(work, page)
+        if receipt is None:
+            raise ValueError('saved page has no matching media receipt')
+        return self._shelf_media_url(provider.url(work, page, 'view'), receipt)
+
     @staticmethod
     def _shelf_media_url(url, descriptor):
         return f'{url}&shelf_media={descriptor[1]}'
@@ -189,7 +198,8 @@ class SavedAuthorGallery(GalleryView):
         self.close_viewer()
 
     def _prefetch_next_view_page(self, *, before_decode=False):
-        if not before_decode or self._quality != 'view' or not self.viewer.client.has_socket_connection:
+        if (not before_decode or not self._local_preload_enabled()
+                or self._quality != 'view' or not self.viewer.client.has_socket_connection):
             return
         state, pin = self.state, self.local_pin
         if not self._bound(state, pin):
@@ -225,6 +235,9 @@ class SavedAuthorGallery(GalleryView):
         if 0 <= ahead < count:
             return (work, ahead), previous, -direction if previous else direction
         return previous, None, direction
+
+    def _local_preload_enabled(self):
+        return self._spread_settings['viewer_local_preload'] == '1'
 
     def _shelf_preload_url(self, pin, work, page):
         descriptor = pin.shelf_source_page(work, page)
@@ -340,12 +353,20 @@ class SavedAuthorGallery(GalleryView):
                     self.positions[wid] = position
         except (OSError, ValueError, RuntimeError, sqlite3.Error, PreferencesError):
             self.status('このページの読書位置を保存できませんでした。')
+        if not self._local_preload_enabled():
+            return
         page_counts = {a.work_id: a.page_count for a in state.visible_items}
         candidates = shelf_neighbors(wid, page, page_counts,
                                      self._viewer_work_ids())
         renderer_page, alternate_page, alternate_step = self._renderer_neighbors(wid, page, page_counts[wid])
         if renderer_page in candidates:
             candidates = (renderer_page, *(item for item in candidates if item != renderer_page))
+        group = self._spread_group()
+        if len(group) == 2:
+            next_page = group[-1] + 1 if self._page_step > 0 else group[0] - 1
+            priority = tuple((wid, n) for n in self._spread_group(next_page)) if 0 <= next_page < page_counts[wid] else ()
+            candidates = (*priority, *(item for item in candidates if item not in priority
+                                       and (item[0] != wid or item[1] not in group)))
         self._lookahead_pending = (state, pin, serial, renderer_page, alternate_page, alternate_step, candidates)
         if self._lookahead is None:
             self._lookahead = asyncio.create_task(self._service_confirmed_pages())
@@ -387,7 +408,7 @@ class SavedAuthorGallery(GalleryView):
                 sources = {}
 
                 def current():
-                    return (self._bound(state, pin) and state.viewer_open
+                    return (self._local_preload_enabled() and self._bound(state, pin) and state.viewer_open
                             and serial == self._request_serial)
 
                 for target, index in candidates:

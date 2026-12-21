@@ -155,7 +155,7 @@ class LibraryView(ViewerController):
                 or self._stage2_pin is None and self._stage2_task is not None
                 or getattr(self, '_author_transition', None) is not None):
             return
-        target = index + delta
+        target = index + self._spread_step(delta)
         if not 0 <= target < len(pages):
             return
         page = pages[target]
