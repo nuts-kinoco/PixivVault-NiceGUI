@@ -56,7 +56,7 @@ class FakeServices:
         self.closing = False
         self.managed_downloads = None
 
-    def acquire_ranking_images(self, records):
+    def acquire_ranking_images(self, records, *, is_current=None):
         return FakeImages()
 
     def release_managed_owner(self, owner):

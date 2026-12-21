@@ -68,8 +68,9 @@ class _ThumbnailFetchSlots:
 class RemoteBookmarkImages:
     def __init__(self, client, records: tuple[RemoteBookmark, ...], *,
                  max_bytes: int = 32 * 1024 * 1024, display_concurrency=None,
-                 verified_pages=None):
+                 verified_pages=None, is_current=None):
         self.client = client
+        self._is_current = is_current
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
@@ -131,7 +132,12 @@ class RemoteBookmarkImages:
             if self._closed or self._shared_cache is None:raise RuntimeError('learning cache unavailable')
             return self._shared_cache.prefetch_stats()
 
+    def _require_current(self):
+        if self._is_current is not None and not self._is_current():
+            raise ValueError('image snapshot no longer requested')
+
     def _record(self, work_id, page_no, variant):
+        self._require_current()
         record = self.works.get(work_id)
         if (record is None or type(page_no) is not int or
                 not 0 <= page_no < record.page_count or variant not in {"thumb", "view", "original"}):
@@ -337,6 +343,14 @@ class RemoteBookmarkImages:
     def get_with_variant(self, work_id: str, page_no: int = 0,
                          variant: str = "view", *, verified_only=False) -> RemoteImageWithVariant:
         """Foreground and learning-prefetch requests share one in-flight read."""
+        if self._is_current is not None:
+            from .request_policy import request_scope
+            # Compose with existing STOP, retry and cancellation checks.
+            with request_scope(checkpoint=self._require_current):
+                return self._get_with_variant(work_id, page_no, variant, verified_only=verified_only)
+        return self._get_with_variant(work_id, page_no, variant, verified_only=verified_only)
+
+    def _get_with_variant(self, work_id, page_no, variant, *, verified_only):
         with self._lock:
             record = self._record(work_id, page_no, variant)
             generation = self._shared_owner.generation if self._shared_owner is not None else None

@@ -3678,12 +3678,13 @@ class ApplicationServices:
             remote.close()
             raise
 
-    def acquire_ranking_images(self, records):
+    def acquire_ranking_images(self, records, *, is_current=None):
         if self.closing or (self.live_client is None and self._vault_images is None):
             raise RuntimeError("ranking image source unavailable")
         from .remote_media import RemoteBookmarkImages
         remote = RemoteBookmarkImages(self.live_client or self._vault_images, tuple(records),
-                                      display_concurrency=self._display_image_concurrency)
+                                      display_concurrency=self._display_image_concurrency,
+                                      is_current=is_current)
         try:
             return self.images.acquire_catalog(remote)
         except BaseException:

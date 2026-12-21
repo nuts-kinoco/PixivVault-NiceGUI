@@ -90,6 +90,10 @@ class LearningView:
         self._artworks = tuple(services.artworks) if self.discovery is None else ()
         self._images = services.images
         self._discovery_pin = None
+        self._discovery_records = ()
+        self._discovery_scope = None
+        self._discovery_account = None
+        self._image_scope = None
         self._prefetch = None
         self._prefetch_pin = None
         self._shadow_image_source = None
@@ -663,7 +667,7 @@ class LearningView:
             f'data-generation={self.state.generation} data-summary-epoch={self._summary_epoch}')
         self.summary_button.props(f"aria-expanded={'true' if opened else 'false'}")
         self.summary_button.set_enabled(
-            self.active and not self.state.closed and not self.services.closing
+            self._discovery_scope_current(self._discovery_scope)
             and self._storage_ready and not self._storage_busy and not self.state.saving
             and (state in ('ready', 'failed') or (state == 'unavailable' and live)))
         tooltips = {'ready':'概要を閉じる' if opened else '作品の概要を開く',
@@ -692,8 +696,8 @@ class LearningView:
                 'generation': self.state.generation, 'summary_epoch': self._summary_epoch}
 
     def _summary_click_current(self, payload):
-        return (self.discovery is not None and self.active and not self.state.closed
-                and not self.services.closing and not self.state.saving
+        return (self.discovery is not None and self._discovery_scope_current(self._discovery_scope)
+                and not self.state.saving
                 and not self._storage_busy and self._storage_ready
                 and isinstance(payload, dict) and
                 type(payload.get('generation')) is int and
@@ -1247,14 +1251,7 @@ class LearningView:
                 self._discovery_frames = dict(self.discovery.frames)
                 self._summary_descriptions, records, trend = await self.discovery.restore_display_snapshot()
                 self._discovery_image_ids = frozenset(r.work_id for r in records)
-                if records and not self.state.closed and not self.services.closing:
-                    pin = self.services.acquire_ranking_images(records)
-                    self._stop_prefetch(close=True)
-                    old = self._discovery_pin
-                    if isinstance(pin, PinnedLibraryImages):
-                        pin.reuse_list_thumbnails(old)
-                    self._discovery_pin = self._images = pin
-                    if old is not None: old.close()
+                self._replace_discovery_media(records)
                 if not self.state.closed:
                     self._render_trend(trend)
                     self.watch_local_seeds()
@@ -1333,9 +1330,12 @@ class LearningView:
             self.close_summary()
             self._summary_epoch += 1
             self._summary_retrying = False
-            self._stop_prefetch()
-            self._stop_candidate_refill()
-            self._stop_initial_load()
+            if self.discovery is not None:
+                self._retire_discovery_open()
+            else:
+                self._stop_prefetch()
+                self._stop_candidate_refill()
+                self._stop_initial_load()
         elif not was_active and self._refill.armed:
             self._refill.resume(self._refill_clock())
         if not self.active and self._review_open:
@@ -1621,11 +1621,12 @@ class LearningView:
             else:
                 self.status.set_text(self._notice or message)
         else:
-            allowed = self.discovery is None or self._discovery_open_requested
+            allowed = self.discovery is None or self._current_discovery_open() is not None
             self.picture.set_visibility(allowed)
             if allowed:
                 self.request_image()
             else:
+                self._hide_discovery_image()
                 self.status.set_text(self._initial_discovery_notice())
         self._update_buttons()
         self._kick_candidate_refill()
@@ -1651,7 +1652,7 @@ class LearningView:
         preferences=getattr(self.services,'preferences',None)
         pin=self._discovery_pin
         if (self.discovery is None or preferences is None or pin is None or self._stop_notice
-                or not self._discovery_open_requested
+                or not self._discovery_scope_current(self._discovery_scope)
                 or getattr(self.services.images,'shared_cache',None) is None
                 or not self.active or self.state.closed or self.services.closing):return
         if self._prefetch is None or self._prefetch_pin is not pin:
@@ -1693,21 +1694,41 @@ class LearningView:
             self.request_image()  # browser decode is still required before judging
 
     def request_image(self) -> None:
-        if self.discovery is not None and (not self.active or not self._discovery_open_requested):
-            return
+        scope = None
+        if self.discovery is not None:
+            scope = self._current_discovery_open()
+            if scope is None:
+                self._hide_discovery_image()
+                return
         item = self.state.current_artwork
         if item is None or self.state.closed or self.services.closing or self.state.saving or not self._storage_ready or self._storage_busy:
             return
+        if scope is not None and self._discovery_pin is None:
+            self._replace_discovery_media(self._discovery_records)
+            if self._discovery_pin is None:
+                self._hide_discovery_image()
+                return
         self._image_token = self.state.begin_load()
+        self._image_scope = scope
         self._shadow_image_source = self._discovery_pin
         self._release_refill_pins()
-        self._image_url = (self._images.url(item.work_id, 0, "view")
-                           + f"#learning-{self._image_token.generation}")
+        try:
+            self._image_url = (self._images.url(item.work_id, 0, "view")
+                               + f"#learning-{self._image_token.generation}")
+        except (ValueError, RuntimeError):
+            if scope is None or self._discovery_scope_current(scope):
+                raise
+            self._hide_discovery_image()
+            return
         self.picture.set_source(self._image_url)
+        if scope is not None:
+            self.picture.set_visibility(True)
         self.status.set_text("")
         self._update_buttons()
 
     def _on_loaded(self, event) -> None:
+        if self.discovery is not None and not self._discovery_scope_current(self._image_scope):
+            return
         if not self._storage_ready or self._storage_busy or self.state.closed or self.services.closing:
             return
         if self._image_token is not None and source_matches(event.args, self._image_url):
@@ -1724,6 +1745,8 @@ class LearningView:
                 self._update_buttons()
 
     def _on_failed(self, event) -> None:
+        if self.discovery is not None and not self._discovery_scope_current(self._image_scope):
+            return
         if not self._storage_ready or self._storage_busy or self.state.closed or self.services.closing:
             return
         if self._image_token is not None and source_matches(event.args, self._image_url):
@@ -2535,6 +2558,8 @@ class LearningView:
 
     def _verified_discovery_scope(self):
         reader = getattr(self.services, 'live_client', None)
+        if getattr(self.discovery, 'reader', reader) is not reader:
+            return None
         try:
             scope = AccountScope(observed_account(reader), reader)
             scope.verify_current(self.services)
@@ -2542,30 +2567,105 @@ class LearningView:
             return None
         return scope
 
+    def _discovery_scope_current(self, scope):
+        if (scope is None or scope is not self._discovery_scope or not self.active
+                or not self._discovery_open_requested or self.state.closed or self.services.closing):
+            return False
+        try:
+            scope.verify_current(self.services)
+        except AccountMismatch:
+            return False
+        return True
+
+    def _current_discovery_open(self):
+        if not self.active or not self._discovery_open_requested or self.state.closed or self.services.closing:
+            return None
+        scope = self._discovery_scope
+        if scope is None:
+            scope = self._verified_discovery_scope()
+            if scope is None or self._discovery_account not in (None, scope.account_id):
+                return None
+            self._discovery_account = scope.account_id
+            self._discovery_scope = scope
+        return scope if self._discovery_scope_current(scope) else None
+
+    def _hide_discovery_image(self):
+        if self._image_token is not None or self.state.ready:
+            self.state._invalidate()
+        if self._image_url:
+            self.picture.set_source('')
+        self._image_token = self._image_scope = self._shadow_image_source = None
+        self._image_url = ''
+        self.picture.set_visibility(False)
+
+    def _retire_discovery_open(self):
+        self._discovery_scope = None
+        self._hide_discovery_image()
+        self._stop_prefetch(close=True)
+        self._stop_candidate_refill()
+        self._stop_initial_load()
+        self._release_refill_pins(close=True)
+        if self._discovery_pin is not None:
+            self._discovery_pin.close()
+        self._discovery_pin = None
+        self._images = self.services.images
+
+    def _replace_discovery_media(self, records, *, retain=False):
+        self._discovery_records = tuple(records)
+        scope = self._current_discovery_open()
+        if scope is None or not self._discovery_records:
+            return
+        pin = self.services.acquire_ranking_images(
+            self._discovery_records, is_current=lambda: self._discovery_scope_current(scope))
+        old = self._discovery_pin
+        if isinstance(pin, PinnedLibraryImages):
+            pin.reuse_list_thumbnails(old)
+        self._stop_prefetch(close=True)
+        self._discovery_pin = self._images = pin
+        if old is not None:
+            if retain:
+                self._refill_retired_pins.append((old, self.state.generation))
+                if self._prefetch_task is not None and not self._prefetch_task.done():
+                    self._prefetch_task.add_done_callback(lambda _: self._release_refill_pins())
+            else:
+                old.close()
+
     def _initial_discovery_title(self):
         if not self._discovery_open_requested:
             return '候補の取得はまだ始めていません'
-        if self._verified_discovery_scope() is None:
+        if self._current_discovery_open() is None:
             return 'ログイン状態の確認待ち'
         return '初回候補を読み込んでいます'
 
     def _initial_discovery_notice(self):
         if not self._discovery_open_requested:
             return '「候補を取得」で始められます。'
-        if self._verified_discovery_scope() is None:
+        if self._current_discovery_open() is None:
             return 'ログイン状態が確認できるまで自動取得は行いません。'
         return '設定された取得元から初回候補を読み込みます。'
 
     def request_discovery_on_open(self):
-        if not self._discovery_open_requested:
-            self.set_active(True, discovery_requested=True)
+        if self._discovery_open_requested and self._current_discovery_open() is not None:
+            return
+        self._retire_discovery_open()
+        self.set_active(True, discovery_requested=True)
+        if self._refill.armed and self._current_discovery_open() is not None:
+            self._refill.resume(self._refill_clock())
+            self._kick_candidate_refill()
 
     def discovery_auth_changed(self):
         # A header update can wake an intentional open but is not itself
         # authority: the existing application reader must be verified.
         if self.active and self.discovery is not None and self._discovery_open_requested:
-            if (self._image_token is None and self.state.current_artwork is not None
-                    and self._verified_discovery_scope() is not None):
+            if self._current_discovery_open() is None:
+                if self._discovery_scope is not None:
+                    # Keep a failed lease until a new click or tab opening.
+                    old_scope = self._discovery_scope
+                    self._retire_discovery_open()
+                    self._discovery_scope = old_scope
+                self.refresh()
+                return
+            if self._image_token is None and self.state.current_artwork is not None:
                 self.request_image()
             self._start_initial_load()
 
@@ -2573,11 +2673,7 @@ class LearningView:
         if (self.discovery is None or not self.active or not self._discovery_open_requested
                 or self.state.closed or self.services.closing or epoch != self._initial_epoch):
             return False
-        try:
-            scope.verify_current(self.services)
-        except AccountMismatch:
-            return False
-        return True
+        return self._discovery_scope_current(scope)
 
     def _stop_initial_load(self):
         self._initial_epoch+=1
@@ -2590,7 +2686,7 @@ class LearningView:
                 or self.state.closed or self.services.closing or self._storage_busy or not self._storage_ready):
             return
         if self._initial_task is not None and not self._initial_task.done():return
-        scope = self._verified_discovery_scope()
+        scope = self._current_discovery_open()
         if scope is None:
             return
         epoch=self._initial_epoch
@@ -2648,8 +2744,8 @@ class LearningView:
         self._refill_task=None
 
     def _refill_current(self,epoch):
-        return (self.discovery is not None and self._refill.armed and self.active
-                and not self.state.closed and not self.services.closing and epoch==self._refill_epoch)
+        return (self.discovery is not None and self._refill.armed and epoch==self._refill_epoch
+                and self._discovery_scope_current(self._discovery_scope))
 
     def _remaining_candidates(self):
         return max(0,len(self.state.artworks)-self.state.index)
@@ -2661,8 +2757,8 @@ class LearningView:
     def _kick_candidate_refill(self):
         self._refill_wake.set()
         if (self.discovery is None or not self._initial_done or not self._refill.armed or not self.active
-                or not self._discovery_open_requested or self.state.closed
-                or self.services.closing or self._storage_busy or not self._storage_ready):return
+                or not self._discovery_scope_current(self._discovery_scope)
+                or self._storage_busy or not self._storage_ready):return
         self._render_refill_status()
         if self._remaining_candidates()>0 and not self._topup_has_room():return
         if self._refill_task is not None and not self._refill_task.done():return
@@ -2792,15 +2888,7 @@ class LearningView:
         additions=tuple(a for a in batch.artworks if a.work_id not in existing)
         if not additions:return 0
         old_current=self.state.current_artwork
-        pin=self.services.acquire_ranking_images(records)
-        old=self._discovery_pin
-        if isinstance(pin, PinnedLibraryImages):
-            pin.reuse_list_thumbnails(old)
-        self._stop_prefetch(close=True)
-        self._discovery_pin=self._images=pin
-        if old is not None:self._refill_retired_pins.append((old,self.state.generation))
-        if self._prefetch_task is not None and not self._prefetch_task.done():
-            self._prefetch_task.add_done_callback(lambda _:self._release_refill_pins())
+        self._replace_discovery_media(records, retain=True)
         self.state.artworks+=additions
         self._refill_merge_revision+=1
         known={a.work_id for a in self._artworks}
@@ -2830,6 +2918,9 @@ class LearningView:
         if self._initial_task is not None and not self._initial_task.done():return
         if not self.active or self.state.closed or self._storage_busy or self.state.saving or self._managed_busy:return
         self._discovery_open_requested = True
+        if self._current_discovery_open() is None:
+            self.status.set_text(self._initial_discovery_notice())
+            return
         self._stop_candidate_refill()
         # Manual action only. The reader still enforces its existing stop gate.
         self._discovery_stop = ''
@@ -2923,6 +3014,7 @@ class LearningView:
     def close(self) -> None:
         if self.state.closed:
             return
+        self._discovery_scope = None
         if self.client.has_socket_connection:
             self.client.run_javascript(
                 f"""document.getElementById('{self.root.html_id}')
@@ -2966,6 +3058,7 @@ class LearningView:
 
     def _can_open_learning_work(self) -> bool:
         return (self.active and not self.state.closed and not self.services.closing
+                and (self.discovery is None or self._discovery_scope_current(self._discovery_scope))
                 and self._storage_ready and not self._review_open and not self._storage_busy
                 and not self._review_mutating and not self._settings_busy and not self.state.saving
                 and self._failed_command is None and self.state.last_error != 'image load failed')

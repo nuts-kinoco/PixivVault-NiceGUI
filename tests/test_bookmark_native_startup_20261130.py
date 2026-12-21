@@ -334,6 +334,8 @@ async def exercise_entry(entrance, services, wire, monkeypatch):
             view.close()
 
     if entrance == 'learning':
+        # Retained Discovery images require the committed reader identity.
+        assert await asyncio.to_thread(services.live_client.require_identity) == ACCOUNT
         data = candidate(0, author=int(AUTHOR))
         data.update(work_id=WORK, thumbnail_url=THUMBNAIL)
         seed_candidates(services.discovery, [data])
