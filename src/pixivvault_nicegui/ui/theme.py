@@ -587,6 +587,9 @@ CSS += """
 .pv-dedup-card { display:flex; flex-flow:row wrap; align-items:flex-start; gap:12px; border-radius:12px; box-shadow:none; }
 .pv-dedup-card-heading { flex:0 1 9rem; min-width:0; overflow-wrap:anywhere; }
 .pv-dedup-card-thumbnails {
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,max(220px,calc((100% - 32px) / 5))),1fr));
+  gap:8px;
   flex:1 1 min(100%, max(22rem, calc(var(--pv-dedup-visible-tiles) *
     var(--pv-dedup-thumbnail-size) + (var(--pv-dedup-visible-tiles) - 1) * 8px)));
   min-width:0;
