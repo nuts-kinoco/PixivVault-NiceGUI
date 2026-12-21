@@ -18,19 +18,24 @@ from test_h2_401_recovery import recovery
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['healthy', 'failed', 'known_corruption'])
+@pytest.mark.parametrize('outcome', ['healthy', 'failed', 'known_corruption', 'novel_only_unknown'])
 async def test_registered_native_pending_settings_has_one_reason_and_never_writes(
         tmp_path, recovery, monkeypatch, outcome):
     media_fails = outcome == 'failed'
     binding, local, shared, saved, _, sends, _, wire = recovery
     parent = tmp_path / 'save'
     parent.mkdir()
-    snapshot = binding.store.update(save_parent=parent, expected_revision=binding.store.snapshot().revision)
+    history = (tmp_path / 'unmounted-old',) if outcome == 'novel_only_unknown' else ()
+    snapshot = binding.store.update(save_parent=parent, previous_save_parents=history,
+                                    expected_revision=binding.store.snapshot().revision)
     binding.launch_snapshot = snapshot
     local.shared_owner = shared
     prepare_native_storage_binding(local, parent)
     paths = provision_storage(snapshot, binding.store.root)
     bind_new_native_storage(local, parent)
+    if outcome == 'novel_only_unknown':
+        from test_native_novel_startup_isolation import seed
+        seed(paths['novel_download_root'], 'ledger_mismatch')
     reader = create_shared_profile_reader(local, saved, shared.gate, transport=wire,
                                           shared_owner_check=shared._check_owner)
     forbidden = []
@@ -165,6 +170,9 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             assert callable(normal.create_backup)
             assert callable(normal.native_profile.convert_storage)
             assert item('native-convert-zip').enabled
+            if outcome == 'novel_only_unknown':
+                assert callable(normal.native_profile.change_save_folder)
+                assert '台帳' in item('preferences-novel-notice').text
             key = 'meta_backfill_enabled'
             assert key in normal.enabled_keys and normal.controls[key].enabled
             normal.controls[key].value = '0'

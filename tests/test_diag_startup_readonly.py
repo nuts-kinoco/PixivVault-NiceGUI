@@ -56,11 +56,12 @@ def test_diagnostic_uses_product_readers_without_changing_profile(tmp_path, side
     assert not run.stderr and 'private-' not in run.stdout
     payload = json.loads(run.stdout)
     if sidecar:
-        assert run.returncode == 1 and payload == {'profile_or_binding_unconfirmed': 1}
+        assert run.returncode == 1 and payload == {'profile_or_binding_unconfirmed': 1, 'settings_editable': False}
     else:
         assert run.returncode == 0, payload
         assert payload == {
             'profile_checked': 1,
+            'settings_editable': True,
             'active': {'roots': 1, 'image_verified': 0, 'image_damaged': 0,
                        'novel_absent': 1, 'ugoira_verified': 0, 'ugoira_damaged': 1},
             'previous': {'roots': 1, 'root_unavailable': 1},
@@ -92,3 +93,34 @@ for action in (lambda: open(sys.argv[2], 'wb'),
     run = subprocess.run([sys.executable, '-B', '-c', snippet, str(SCRIPT), str(target)],
                          capture_output=True, text=True, timeout=15)
     assert run.returncode == 0 and not run.stderr and not target.exists()
+
+
+@pytest.mark.parametrize(('active_case', 'previous_case', 'expected'), [
+    ('empty_initialized', 'ledger_missing', True),
+    ('ledger_mismatch', 'legacy_layout', True),
+    ('body_missing', 'absent', True),
+    ('legacy_layout', 'ledger_missing', False),
+])
+def test_diagnostic_separates_novel_causes_and_predicts_settings(tmp_path, active_case, previous_case, expected):
+    from test_native_novel_startup_isolation import seed
+
+    profile, current, previous = (tmp_path / part for part in ('private-profile', 'private-current', 'private-previous'))
+    current.mkdir()
+    previous.mkdir()
+    scope_for(profile, current, previous)
+    with closing(NativeProfileStore(profile)) as store:
+        store.update(save_parent=current, previous_save_parents=(previous,), expected_revision=store.snapshot().revision)
+    seed(current / STORAGE_FOLDER / ROOT_NAMES['novel_download_root'], active_case)
+    seed(previous / STORAGE_FOLDER / ROOT_NAMES['novel_download_root'], previous_case)
+    if not expected:
+        # An unconfirmed current animation owner still controls its existing gate.
+        (current / STORAGE_FOLDER / ROOT_NAMES['ugoira_root']).mkdir()
+    before = _tree(tmp_path)
+    run = subprocess.run([sys.executable, '-B', str(SCRIPT), str(profile)],
+                         capture_output=True, text=True, timeout=25)
+    assert _tree(tmp_path) == before
+    assert run.returncode == 0 and not run.stderr and 'private-' not in run.stdout
+    payload = json.loads(run.stdout)
+    assert payload['settings_editable'] is expected
+    assert payload['active'][f'novel_{active_case}'] == 1
+    assert payload['previous'][f'novel_{previous_case}'] == 1

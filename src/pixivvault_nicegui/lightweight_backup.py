@@ -823,13 +823,14 @@ def collect_service_backup_targets(services) -> tuple[tuple[BackupTarget, ...], 
                   else (Path(services.novel_fixture_root) if getattr(services, 'novel_fixture_root', None) else None))
     if novel_root is not None:
         protect(novel_root)
-        _add_if_file(
-            targets, seen,
-            category='jobs',
-            source=novel_root / 'jobs.sqlite3',
-            relpath='data/jobs/novel-jobs.sqlite3',
-            kind='sqlite',
-        )
+        if not getattr(services, '_novel_writer_unavailable', False):
+            _add_if_file(
+                targets, seen,
+                category='jobs',
+                source=novel_root / 'jobs.sqlite3',
+                relpath='data/jobs/novel-jobs.sqlite3',
+                kind='sqlite',
+            )
 
     ugoira = getattr(services, 'ugoira', None)
     ugoira_root = (Path(ugoira.root) if ugoira is not None and getattr(ugoira, 'root', None)

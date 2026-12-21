@@ -78,15 +78,16 @@ def _verify_artworks(parent, scope):
     return Counter(verified=len(snapshot.receipts), damaged=len(snapshot.unreadable))
 
 
-def _verify_secondary(parent, locations, library_type, kind):
+def _verify_ugoira(parent, locations):
     from pixivvault_nicegui.native_profile import ROOT_NAMES, STORAGE_FOLDER
     from pixivvault_nicegui.fs_paths import native_io_path
+    from pixivvault_nicegui.native_saved_ugoira import RetainedUgoiraLibrary
 
     try:
-        native_io_path(parent / STORAGE_FOLDER / ROOT_NAMES[kind]).lstat()
+        native_io_path(parent / STORAGE_FOLDER / ROOT_NAMES['ugoira_root']).lstat()
     except FileNotFoundError:
         return Counter(absent=1)
-    library = library_type(locations)
+    library = RetainedUgoiraLibrary(locations)
     library._verify_startup_root(parent, lambda: False)
     if library.startup_failures or library.startup_unavailable:
         return Counter(unconfirmed=1)
@@ -97,19 +98,22 @@ def _verify_secondary(parent, locations, library_type, kind):
 
 
 def inspect_profile(root):
+    from pixivvault_nicegui.fs_paths import path_entry_exists
     from pixivvault_nicegui.managed_network_stop_gate import _file_identity
-    from pixivvault_nicegui.native_profile import NativeProfileStore, PROFILE_DB
+    from pixivvault_nicegui.native_profile import NativeProfileStore, PROFILE_DB, ROOT_NAMES, STORAGE_FOLDER, _assert_chain
+    from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
     from pixivvault_nicegui.native_save_drain import SaveDrain
     from pixivvault_nicegui.native_saved_artworks import NativeSavedArtworks, assert_native_saved_parent
     from pixivvault_nicegui.native_saved_novels import RetainedNovelLibrary
-    from pixivvault_nicegui.native_saved_ugoira import RetainedUgoiraLibrary
 
     profile_identity = _file_identity(root / PROFILE_DB)
     snapshot = NativeProfileStore.peek(root)
     scope = _scope_for_existing_bindings(root)
     locations = NativeSavedArtworks(snapshot.save_parent, snapshot.previous_save_parents, profile_scope=scope)
+    novels = RetainedNovelLibrary(locations)
     draining = SaveDrain.decode(snapshot.save_drain, snapshot).parent if snapshot.save_drain is not None else None
     counts = {'profile_checked': 1}
+    active_image_unknown = active_ugoira_unknown = stop_check_required = False
     for source, roots in (('active', (snapshot.save_parent,) if snapshot.save_parent is not None else ()),
                           ('previous', snapshot.previous_save_parents)):
         summary = Counter(roots=len(roots))
@@ -119,16 +123,29 @@ def inspect_profile(root):
                 continue
             if parent.drive.startswith('\\\\'):
                 summary['remote_path_unchecked'] += 1
+                active_image_unknown |= source == 'active'
                 continue
             try:
                 assert_native_saved_parent(parent, scope)
             except Exception:
                 summary['root_unavailable' if source == 'previous' else 'root_unconfirmed'] += 1
+                active_image_unknown |= source == 'active'
                 continue
+            if source == 'active' and snapshot.cookie_file is not None:
+                novel_root = parent / STORAGE_FOLDER / ROOT_NAMES['novel_download_root']
+                try:
+                    _assert_chain(novel_root)
+                    stop_check_required = any(path_entry_exists(
+                        novel_root / ('.pixivvault-network-stop.sqlite3' + suffix))
+                        for suffix in ('', '.lock', '-journal', '-wal', '-shm'))
+                except (OSError, ValueError):
+                    stop_check_required = True
+                if stop_check_required:
+                    summary['novel_stop_check_required'] += 1
             checks = {
                 'image': lambda: _verify_artworks(parent, scope),
-                'novel': lambda: _verify_secondary(parent, locations, RetainedNovelLibrary, 'novel_download_root'),
-                'ugoira': lambda: _verify_secondary(parent, locations, RetainedUgoiraLibrary, 'ugoira_root'),
+                'novel': lambda: novels._verify_startup_root(parent, lambda: False),
+                'ugoira': lambda: _verify_ugoira(parent, locations),
             }
             for kind, check in checks.items():
                 try:
@@ -139,9 +156,19 @@ def inspect_profile(root):
                     outcome = Counter(timeout=1) if timeout else Counter(permission=1) if permission else Counter(unconfirmed=1)
                 for key, count in outcome.items():
                     summary[f'{kind}_{key}'] += count
+                if source == 'active' and outcome.keys() - {'verified', 'damaged', 'absent'}:
+                    active_image_unknown |= kind == 'image'
+                    active_ugoira_unknown |= kind == 'ugoira'
         counts[source] = dict(summary)
     if _file_identity(root / PROFILE_DB) != profile_identity or NativeProfileStore.peek(root) != snapshot:
-        return {'profile_changed': 1}
+        return {'profile_changed': 1, 'settings_editable': False}
+    startup = NativeMediaStartup()
+    startup.ready = startup.background_done = True
+    startup.failed = active_image_unknown or stop_check_required
+    startup.media_verification.finish_initialization()
+    observed = SimpleNamespace(closing=False, media_startup=startup, _retained_novels=novels,
+                               _retained_ugoira=SimpleNamespace(startup_failures=int(active_ugoira_unknown)))
+    counts['settings_editable'] = startup.settings_generation(observed) is not None
     return counts
 
 
@@ -158,16 +185,16 @@ def main():
         if not root.is_absolute() or '..' in root.parts or root.drive.startswith('\\\\'):
             raise ValueError('explicit local absolute profile required')
     except (ValueError, argparse.ArgumentError):
-        print('{"invalid_arguments": 1}')
+        print('{"invalid_arguments": 1, "settings_editable": false}')
         return 2
     # Allow running from this checkout with the supplied read-only venv.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
     try:
         result = inspect_profile(root)
     except (KeyboardInterrupt, TimeoutError):
-        result = {'interrupted_or_timed_out': 1}
+        result = {'interrupted_or_timed_out': 1, 'settings_editable': False}
     except Exception:
-        result = {'profile_or_binding_unconfirmed': 1}
+        result = {'profile_or_binding_unconfirmed': 1, 'settings_editable': False}
     print(json.dumps(result, sort_keys=True))
     return 0 if 'profile_checked' in result else 1
 

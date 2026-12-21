@@ -605,7 +605,7 @@ class DemoShell:
             'background_failed': '保存作品の残りの確認に失敗しました。',
             'publication_failed': '保存作品の確認結果を反映できませんでした。',
             'result_incomplete': '保存作品の確認結果が揃いませんでした。',
-            'current_media_unknown': '現在の保存先の小説またはうごイラを確認できませんでした。',
+            'current_media_unknown': '現在の保存先のうごイラを確認できませんでした。',
         }[reason]
         return message + ' 設定は閲覧のみです。保存先の接続と状態を確認して再起動してください。'
 
@@ -656,6 +656,7 @@ class DemoShell:
             self.following_view = FollowingSyncView(self.services)
             self.preferences_view = PreferencesView(self.services.preferences,
                 enabled_keys=self.services.preference_consumers(),
+                novel_notice=getattr(self.services, 'novel_startup_notice', lambda: '')(),
                 on_change=self.apply_preferences,
                 clear_cache=self.services.clear_shared_image_cache if self.services.shared_image_cache else None,
                 desktop=self.services.desktop,

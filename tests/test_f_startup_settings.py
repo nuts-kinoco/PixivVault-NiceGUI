@@ -20,7 +20,7 @@ from test_native_saved_artworks_rev18 import scope_for
     ('empty', True), ('removed', True), ('no-media', True),
     ('novel-empty-directory', True), ('ugoira-empty-directory', True),
     ('old-novel-ledger-missing', True), ('old-ugoira-ledger-pending', True),
-    ('active-novel-ledger-missing', False), ('active-ugoira-ledger-pending', False),
+    ('active-novel-ledger-missing', True), ('active-ugoira-ledger-pending', False),
     ('old-permission', True), ('old-timeout', True),
     ('active-permission', False), ('active-timeout', False),
 ])

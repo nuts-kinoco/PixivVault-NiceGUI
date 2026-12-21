@@ -341,6 +341,7 @@ class ApplicationServices:
         self.novel_fixture_root = novel_fixture_root
         self.novel_fixture_source = novel_fixture_source
         self.novel_jobs = None
+        self._novel_writer_unavailable = False
         self.duplicate_inspection = None
         self.recommendations = None
         self.recommendation_preferences_root = recommendation_preferences_root
@@ -583,15 +584,11 @@ class ApplicationServices:
                 native_save_parent, previous_save_parents, profile_scope=managed_network_stop_scope)
             from .native_saved_novels import RetainedNovelLibrary
             from .native_saved_ugoira import RetainedUgoiraLibrary
+            self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks, _startup)
             if _startup is not None and previous_save_parents:
-                self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks, _startup)
                 self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks, _startup)
-                _startup.background_steps.extend((
-                    lambda: self._retained_novels.startup_steps(self.novel_jobs),
-                    lambda: self._retained_ugoira.startup_steps(self.ugoira),
-                ))
+                _startup.background_steps.append(lambda: self._retained_ugoira.startup_steps(self.ugoira))
             else:
-                self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks)
                 self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
@@ -735,6 +732,7 @@ class ApplicationServices:
             # state is a separate explicit, owner-reviewed operation.
             if managed_network_stop_scope is None and shared_network_stop_scope is None:
                 return
+            from .fs_paths import path_entry_exists
             from .managed_network_stop_gate import ManagedNetworkGateStorageError
             if managed_network_stop_scope is not None:
                 from .managed_network_stop_startup import retry_startup_lock
@@ -744,7 +742,7 @@ class ApplicationServices:
                     return
             for suffix in ('', '.lock', '-journal', '-wal', '-shm'):
                 path = Path(root) / ('.pixivvault-network-stop.sqlite3' + suffix)
-                if path.exists() or path.is_symlink():
+                if path_entry_exists(path):
                     raise ManagedNetworkGateStorageError(
                         'existing managed media stop requires reviewed migration')
         if pixiv_download_root is not None:
@@ -891,10 +889,30 @@ class ApplicationServices:
                 raise
 
         if novel_fixture_root is not None:
-            from .managed_novel_jobs import ManagedNovelJobs
+            from .job_service import JobStorageError
+            from .managed_novel_jobs import ManagedNovelError, ManagedNovelJobs
+            from .novel_storage import NovelStorageError, _safe as check_novel_path
+            root = Path(novel_fixture_root)
             try:
-                self.novel_jobs = ManagedNovelJobs(Path(novel_fixture_root), novel_fixture_source,
-                    author_storage=getattr(self.managed_downloads, 'author_storage', None))
+                try:
+                    self.novel_jobs = ManagedNovelJobs(root, novel_fixture_source,
+                        author_storage=getattr(self.managed_downloads, 'author_storage', None))
+                except (ManagedNovelError, NovelStorageError, JobStorageError, OSError, sqlite3.Error):
+                    from .native_profile import ROOT_NAMES, STORAGE_FOLDER
+                    if (self._retained_novels is None or managed_network_stop_scope is None
+                            or native_save_parent is None or _startup is None
+                            or root != native_save_parent / STORAGE_FOLDER / ROOT_NAMES['novel_download_root']):
+                        raise
+                    # Keep the independent shared/profile STOP fence intact.
+                    # Only the owner that cannot prove its queue is withheld.
+                    check_novel_path(root)
+                    require_no_unmigrated_root_stop(root)
+                    self._novel_writer_unavailable = True
+            except BaseException:
+                self.close()
+                raise
+        if self.novel_jobs is not None:
+            try:
                 require_no_unmigrated_root_stop(self.novel_jobs.root)
                 if self.managed_network_stop is None:
                     from .pixiv_read_client import LivePixivReadClient
@@ -923,6 +941,9 @@ class ApplicationServices:
             except BaseException:
                 self.close()
                 raise
+        if (_startup is not None and self._retained_novels is not None
+                and (self.novel_jobs is None or previous_save_parents)):
+            _startup.background_steps.append(lambda: self._retained_novels.startup_steps(self.novel_jobs))
 
         if ugoira_root is not None:
             from .ugoira_practical import PracticalUgoiraJobs
@@ -2523,6 +2544,27 @@ class ApplicationServices:
         from .lightweight_backup import collect_service_backup_targets
         targets, _ = collect_service_backup_targets(self)
         return bool(targets)
+
+    def novel_startup_notice(self):
+        library = getattr(self, '_retained_novels', None)
+        if library is None:
+            return ''
+        writer_unavailable = getattr(self, '_novel_writer_unavailable', False)
+        issues = {reason for parent in library.startup_results for reason in library.startup_issues(parent)}
+        if not issues and not writer_unavailable:
+            return ''
+        labels = (
+            ({'legacy_layout', 'receipt_unsupported'}, '旧形式'),
+            ({'ledger_missing', 'ledger_mismatch', 'ledger_changed', 'queue_unconfirmed',
+              'receipt_mismatch', 'receipt_missing', 'completion_missing'}, '台帳・領収書'),
+            ({'body_missing', 'damaged'}, '本文・付属ファイル'),
+            ({'permission', 'timeout', 'owner_unverified', 'io_unconfirmed'}, '読み取り・所有確認'),
+        )
+        reasons = '、'.join(label for keys, label in labels if keys & issues) or '小説の保存キュー'
+        message = f'小説の確認に保留があります（{reasons}）。確認できた小説だけを表示します。'
+        if writer_unavailable:
+            message += ' 現在の小説保存・書き出しを保留し、小説のジョブ台帳をバックアップから除外します。'
+        return message
 
     def create_lightweight_backup(self, destination, *, _before_publish=None):
         """Create a verified read-only backup of lightweight data in the chosen folder."""

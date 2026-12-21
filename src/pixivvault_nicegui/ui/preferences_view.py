@@ -201,12 +201,13 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None, novel_notice=None):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
         self.store=store
         self.readonly_reason=readonly_reason
+        self.novel_notice = novel_notice
         self.startup_permission = None
         self._startup_generation = None
         self._startup_draft_base = None
@@ -370,6 +371,9 @@ class PreferencesView:
                 if self.readonly_reason:
                     self.readonly_reason_label = ui.label(self.readonly_reason).classes('pv-field-hint').props(
                         'data-testid=preferences-readonly-reason role=status')
+                if self.novel_notice:
+                    ui.label(self.novel_notice).classes('pv-field-hint').props(
+                        'data-testid=preferences-novel-notice role=status')
                 try:
                     self.snapshot = self.store.snapshot()
                     self._expected_revision = self.snapshot.revision

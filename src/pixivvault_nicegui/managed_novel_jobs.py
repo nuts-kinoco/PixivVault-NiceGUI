@@ -332,8 +332,14 @@ class ManagedNovelJobs:
             _require(not self.jobs.snapshot())
             return {"version": 1, "intents": {}, "jobs": {}, "active": {}}
         try:
-            value = json.loads(_read_bounded(self._journal_path, _MAX_LEDGER),
-                               object_pairs_hook=_json_unique)
+            return self._decode_journal(_read_bounded(self._journal_path, _MAX_LEDGER))
+        except Exception:
+            raise ManagedNovelError() from None
+
+    @classmethod
+    def _decode_journal(cls, raw):
+        try:
+            value = json.loads(raw, object_pairs_hook=_json_unique)
             _require(type(value) is dict and value.keys() == {"version", "intents", "jobs", "active"})
             _require(type(value["version"]) is int and value["version"] == 1)
             for name in ("intents", "jobs", "active"):
@@ -346,13 +352,13 @@ class ManagedNovelJobs:
                          and row.keys() == {"fingerprint", "pending"})
                 _require(type(row["fingerprint"]) is str and _SHA.fullmatch(row["fingerprint"]))
                 if row["pending"] is not None:
-                    self._validate_proof(row["pending"])
+                    cls._validate_proof(row["pending"])
             for target, row in value["active"].items():
                 _require(type(target) is str and re.fullmatch(r"[1-9][0-9]{0,19}:(TXT|EPUB|BOTH)(:series:[a-f0-9]{16})?", target))
                 _require(type(row) is dict and row.keys() == {"job_id", "fingerprint", "proof"})
                 _require(type(row["job_id"]) is str and _JID.fullmatch(row["job_id"]))
                 _require(type(row["fingerprint"]) is str and _SHA.fullmatch(row["fingerprint"]))
-                self._validate_proof(row["proof"])
+                cls._validate_proof(row["proof"])
                 accepted = value["jobs"].get(row["job_id"])
                 _require(accepted is not None and accepted["fingerprint"] == row["fingerprint"]
                          and accepted["pending"] == row["proof"])

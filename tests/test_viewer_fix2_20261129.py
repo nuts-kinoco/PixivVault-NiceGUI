@@ -139,7 +139,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         'managed_similarity.py': 'connection self._conn', 'managed_stop_migration.py': 'c con',
         'metadata_ledger.py': 'self._db', 'native_profile.py': 'connection self._connection',
         'native_queue_handoff.py': 'connection store.connection',
-        'native_save_drain.py': 'connection', 'native_saved_ugoira.py': 'conn',
+        'native_save_drain.py': 'connection', 'native_saved_novels.py': 'db_conn', 'native_saved_ugoira.py': 'conn',
         'preferences.py': 'self._conn', 'recommendation_state.py': 'conn self.db',
         'services.py': 'conn', 'similar_saved.py': 'connection', 'unread_ledger.py': 'self._conn',
         'visual_preference_store.py': 'db',

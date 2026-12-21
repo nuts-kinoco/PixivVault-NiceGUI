@@ -74,9 +74,8 @@ class NativeMediaStartup:
             return 'verifying'
         if not self.media_verification.all_settled():
             return 'result_incomplete'
-        for name in ('_retained_novels', '_retained_ugoira'):
-            if getattr(getattr(services, name, None), 'startup_failures', 0):
-                return 'current_media_unknown'
+        if getattr(getattr(services, '_retained_ugoira', None), 'startup_failures', 0):
+            return 'current_media_unknown'
         return None
 
     @staticmethod
@@ -215,11 +214,14 @@ class NativeMediaStartup:
             if callable(notify):
                 notify()
             history = getattr(services, '_native_saved_artworks', None)
-            retained = tuple(getattr(services, name, None) for name in ('_retained_novels', '_retained_ugoira'))
-            if getattr(history, 'unavailable_count', 0) or any(
-                    getattr(library, 'startup_unavailable', 0) for library in retained):
+            retained = getattr(services, '_retained_ugoira', None)
+            if getattr(history, 'unavailable_count', 0) or getattr(retained, 'startup_unavailable', 0):
                 from .shared_events import emit_shared
                 emit_shared(services, '一部の旧保存先を確認できませんでした。現在の保存先は利用できます。', level='warning')
+            novel_notice = getattr(services, 'novel_startup_notice', lambda: '')()
+            if novel_notice:
+                from .shared_events import emit_shared
+                emit_shared(services, novel_notice, level='warning')
         except asyncio.CancelledError:
             self._stop_background.set()
             self.background_cancelled = True
@@ -870,7 +872,9 @@ class NativeProfileActivation:
             for kind, owner in owners.items():
                 owner._native_drain = admission, kind
             uncertain = {(kind, job_id) for kind, job_id in uncertain
-                         if (job := owners[kind].retained_job(job_id)) is None or job.state != 'done'}
+                         if kind not in owners or (job := owners[kind].retained_job(job_id)) is None
+                         or job.state != 'done'}
+            uncertain.update((kind, job_id) for kind, job_id, _ in witness.jobs if kind not in owners)
             run = engine.ledger.run(witness.batch) if engine is not None else None
             batch_unresolved = engine is not None and run is None
             unfinished = any(job.state in UNFINISHED for owner in owners.values() for job in owner.snapshot())
