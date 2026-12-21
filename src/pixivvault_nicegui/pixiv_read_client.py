@@ -114,6 +114,17 @@ class ReadDeadlineExceeded(PixivReadError):
 _BOOKMARK_SYNC_IDS = ContextVar("bookmark_sync_ids", default=None)
 _READ_DEADLINE = ContextVar('pixivvault_read_deadline', default=None)
 _CAPTURE_COOKIE_RESPONSE = ContextVar('pixivvault_capture_cookie_response', default=False)
+_STARTUP_AUTH_OWNER = ContextVar('pixivvault_startup_auth_owner', default=None)
+
+
+@contextmanager
+def _startup_auth_owner(reader, policy):
+    """Same selected reader, with the ordinary header's existing auth lane."""
+    token = _STARTUP_AUTH_OWNER.set((reader, reader._transport, policy))
+    try:
+        yield
+    finally:
+        _STARTUP_AUTH_OWNER.reset(token)
 
 
 @contextmanager
@@ -1127,7 +1138,9 @@ class LivePixivReadClient:
                     request_checkpoint()
 
         with request_scope(checkpoint=self._ensure_open):
-            policy = self._retry_policy
+            owner = _STARTUP_AUTH_OWNER.get()
+            policy = (owner[2] if owner is not None and owner[0] is self
+                      else self._retry_policy)
             gates = getattr(self._transport, '_notice_gates', None)
             if policy is None:
                 with gate_request_route(gates):
@@ -1424,8 +1437,36 @@ class LivePixivReadClient:
 
     def require_identity(self) -> str:
         """Use the committed proof, or establish the first proof for this reader."""
-        identity, _ = self._identity_snapshot()
-        return identity if identity is not None else self._verify_identity()
+        identity, epoch = self._identity_snapshot()
+        if identity is not None:
+            return identity
+        lock = getattr(self, '_launch_identity_lock', None)
+        if lock is None or epoch != 0:
+            return self._verify_identity()
+
+        # Only the primary sealed Native reader has a first-proof lock.
+        # Never hold the identity/generation lock while waiting or doing I/O.
+        from .request_policy import request_checkpoint
+        end = time.monotonic() + MAX_OPERATION_SECONDS
+        inherited = _READ_DEADLINE.get()
+        if inherited is not None:
+            end = min(end, inherited)
+        with read_deadline_scope(end):
+            while True:
+                request_checkpoint()
+                _check_time(end)
+                self._ensure_open()
+                if lock.acquire(timeout=min(0.05, max(0, end - time.monotonic()))):
+                    break
+            try:
+                request_checkpoint()
+                _check_time(end)
+                current, current_epoch = self._identity_snapshot()
+                if current_epoch != epoch:
+                    raise AuthenticationMissing()
+                return current if current is not None else self._verify_identity()
+            finally:
+                lock.release()
 
     def _verify_identity(self, *, deadline=None) -> str:
         from .job_service import JobCancelled, JobRequestPaused

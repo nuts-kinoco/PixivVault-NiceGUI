@@ -413,6 +413,7 @@ def _wire_followup(native_profile, services):
     native_profile.followup.on_following_ready = getattr(services, 'start_managed_scheduler_after_auth', None)
     native_profile._shared_event_services = services
     native_profile.followup._shared_event_services = services
+    native_profile.prepare_startup_identity_reader()
 
 
 def _build_owned_media_readers(*, pixiv_cookie_file, pixiv_download_root,

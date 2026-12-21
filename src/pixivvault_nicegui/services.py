@@ -4112,6 +4112,8 @@ class ApplicationServices:
                         checkpoint()
                         if self.managed_network_stop is not None:
                             check_read_gate(self.managed_network_stop.require_allowed, ensure_open=checkpoint)
+                        if getattr(reader, '_launch_identity_lock', None) is not None:
+                            return reader.require_identity()
                         return reader.verify_identity()
 
                 account = getattr(reader, '_verified_identity', None)

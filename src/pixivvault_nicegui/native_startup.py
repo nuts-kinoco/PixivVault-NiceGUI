@@ -626,7 +626,8 @@ class NativeProfileBinding:
         result, _ = await self._check_authentication_with_identity(cookie_file, imported=_imported, publish=_publish)
         return result
 
-    async def _check_authentication_with_identity(self, cookie_file, *, imported=False, publish=True, manual=False):
+    async def _check_authentication_with_identity(self, cookie_file, *, imported=False, publish=True, manual=False,
+                                                   ordinary_startup=False):
         async with self._auth_lock:
             if self._closed or self._applying_profile:
                 from .native_auth_result import NativeAuthResult
@@ -635,14 +636,19 @@ class NativeProfileBinding:
             with self._reader_lock:
                 self._requests[stopped] = None
             committing = Event() if manual else None
+            owner, witness = None, []
             try:
                 if manual:
                     worker = asyncio.create_task(asyncio.to_thread(
                         self._verify_auth_result, Path(cookie_file), stopped, committing=committing))
                     result, identity = await asyncio.shield(worker)
                 else:
+                    owner = (self._ordinary_startup_owner(Path(cookie_file))
+                             if ordinary_startup and not imported else None)
+                    options = ({'startup_owner': owner, 'startup_witness': witness}
+                               if owner is not None else {})
                     result, identity = await asyncio.to_thread(
-                        self._verify_auth_result, Path(cookie_file), stopped)
+                        self._verify_auth_result, Path(cookie_file), stopped, **options)
             except asyncio.CancelledError:
                 stopped.set()
                 if manual:
@@ -661,6 +667,9 @@ class NativeProfileBinding:
                     if reader is not None:
                         reader.close()
                     raise
+            if owner is not None and result.ok and not self._startup_identity_still_current(owner, witness):
+                from .native_auth_result import NativeAuthResult
+                result, identity = NativeAuthResult('profile_changed'), None
             if publish:
                 self._publish_auth(result, imported, identity=identity)
             return result, identity
@@ -955,7 +964,8 @@ class NativeProfileBinding:
                     launch = self.launch_snapshot
                     if launch is not None and cookie != launch.cookie_file:
                         self._header_cookie_saved_not_applied = self.cookie_replaced_since_launch()
-                    result, identity = await self._check_authentication_with_identity(cookie, imported=imported)
+                    result, identity = await self._check_authentication_with_identity(
+                        cookie, imported=imported, ordinary_startup=startup and not imported)
                     # The shared stop gate is briefly busy while another request holds it
                     # (seen on the real app at startup). It is transient, so retry a few
                     # times instead of leaving the header on the busy message.
@@ -963,7 +973,8 @@ class NativeProfileBinding:
                         if result.code != 'busy' or self._closed:
                             break
                         await asyncio.sleep(delay)
-                        result, identity = await self._check_authentication_with_identity(cookie, imported=imported)
+                        result, identity = await self._check_authentication_with_identity(
+                        cookie, imported=imported, ordinary_startup=startup and not imported)
                     if (startup and not imported and not self._applying_profile and not self._startup_extract_done
                             and self._extraction_wanted(result, cookie, identity)):
                         # Original: only the startup check tries the browser, once.
@@ -1159,7 +1170,101 @@ class NativeProfileBinding:
             return NativeAuthResult('recovered' if installed else 'recovered_restart'), (uid, days)
         return None
 
-    def _verify_auth_result(self, cookie_file, stopped, *, committing=None):
+    def _ordinary_startup_owner(self, cookie):
+        """Select only the exact active, sealed Native reader for this launch."""
+        from .managed_network_stop_shared_transport import SharedProfileStopTransport
+        from .pixiv_read_client import LivePixivReadClient
+
+        launch = self.launch_snapshot
+        services = getattr(self, '_shared_event_services', None)
+        reader = getattr(services, 'live_client', None)
+        scope, shared = self.managed_network_stop_scope, self.shared_network_stop_scope
+        coordinator = self._cookie_expiry_coordinator
+        if (self._closed or self._applying_profile or self._pending_cookie_profile is not None
+                or self._header_cookie_saved_not_applied or self._recovery_restart_required
+                or launch is None or launch.cookie_file != cookie
+                or getattr(services, 'closing', True) or getattr(services, 'native_profile', None) is not self
+                or not self.auth_stop_required or not self.auth_shared_stop_required or scope is None or shared is None
+                or coordinator is None or type(reader) is not LivePixivReadClient
+                or reader._expiry_coordinator is not coordinator):
+            return None
+        transport = reader._transport
+        if (type(transport) is not SharedProfileStopTransport
+                or transport.gate is not scope.gate or transport.shared_gate is not shared.gate
+                or transport.profile_root != scope.root or transport.profile_identity != scope.profile_identity
+                or transport.shared_owner_check != shared._check_owner):
+            return None
+        return services, reader, launch, scope, shared, coordinator, transport
+
+    def prepare_startup_identity_reader(self):
+        """Mark the primary borrowed reader before it is exposed to consumers."""
+        launch = self.launch_snapshot
+        owner = self._ordinary_startup_owner(launch.cookie_file) if launch and launch.cookie_file else None
+        if owner is not None:
+            reader = owner[1]
+            if getattr(reader, '_launch_identity_lock', None) is None:
+                reader._launch_identity_lock = Lock()
+
+    def _startup_identity_still_current(self, owner, witness):
+        if not witness:
+            return False
+        _services, reader, launch, _scope, _shared, coordinator, _transport = owner
+        current = self._ordinary_startup_owner(launch.cookie_file)
+        if current is None or any(pinned is not observed for pinned, observed in zip(owner, current)):
+            return False
+        generation, uid, epoch = witness[0]
+        return (coordinator.matches_generation(generation) and not reader._closed
+                and (reader._verified_identity, reader._auth_epoch) == (uid, epoch))
+
+    def _verify_ordinary_startup_reader(self, owner, stopped, witness):
+        from .auth_status import cookie_days_left
+        from .native_auth_result import NativeAuthResult
+        from .native_profile import NativeProfileConflict
+        from .pixiv_read_client import AuthenticationMissing, ClientClosed, _startup_auth_owner
+        from .request_policy import request_gate_preflight, request_scope
+
+        services, reader, launch, scope, shared, coordinator, transport = owner
+        gates = scope.gate, shared.gate
+
+        def checkpoint():
+            if self._closing.is_set() or stopped.is_set() or services.closing:
+                raise ClientClosed()
+            current = self._ordinary_startup_owner(launch.cookie_file)
+            if current is None or any(pinned is not observed for pinned, observed in zip(owner, current)):
+                raise NativeProfileConflict('startup reader changed')
+
+        def selected_snapshot():
+            with coordinator.lock:
+                generation = coordinator.generation_token(reader)
+                snapshot = generation[0]
+                if ((snapshot != launch and not coordinator.recognizes_renewal(snapshot, launch.cookie_file))
+                        or transport.cookie_path != snapshot.cookie_file):
+                    raise NativeProfileConflict('startup credential changed')
+                return generation
+
+        checkpoint()
+        with request_gate_preflight(self.auth_retry_policy, gates, checks_selection=True):
+            reader._confirm_gate_admission()
+        selected_snapshot()
+        _old_identity, epoch = reader._identity_snapshot()
+        # This context preserves the old header's retry policy and strict
+        # STOP intent without changing the app reader for other workers.
+        with _startup_auth_owner(reader, self.auth_retry_policy), request_scope(checkpoint=checkpoint):
+            uid = reader.require_identity()
+        checkpoint()
+        self.auth_retry_policy.require_rate_open()
+        with request_gate_preflight(self.auth_retry_policy, gates, checks_selection=True):
+            reader._confirm_gate_admission()
+        generation = selected_snapshot()
+        days = cookie_days_left(generation[0].cookie_file)
+        if (selected_snapshot() != generation or reader._identity_snapshot() != (uid, epoch)):
+            raise AuthenticationMissing()
+        checkpoint()
+        witness.append((generation, uid, epoch))
+        return NativeAuthResult('verified'), (uid, days)
+
+    def _verify_auth_result(self, cookie_file, stopped, *, committing=None,
+                            startup_owner=None, startup_witness=None):
         from .test_owner_runtime import require_inside
         require_inside(cookie_file)
         from .pixiv_read_client import (LivePixivReadClient, CookieSourceRejected,
@@ -1175,6 +1280,10 @@ class NativeProfileBinding:
         reader = None
         try:
             self.auth_retry_policy.require_rate_open()
+            if startup_owner is not None:
+                # The active reader belongs only to ApplicationServices;
+                # this request must not register it as a disposable draft.
+                return self._verify_ordinary_startup_reader(startup_owner, stopped, startup_witness)
             with request_gate_preflight(self.auth_retry_policy, self._notice_admission_gates()):
                 with self._reader_lock:
                     if self._closed or stopped.is_set():

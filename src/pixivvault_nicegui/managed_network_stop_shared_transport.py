@@ -29,7 +29,7 @@ from .managed_network_stop_profile_scope import (
     _require_native_stop_owner,
 )
 from .managed_network_stop_transport import ManagedNetworkStopTransport, _GatedReadTransport
-from .pixiv_read_client import HTTPStatusRejected
+from .pixiv_read_client import HTTPStatusRejected, _STARTUP_AUTH_OWNER
 from .request_policy import (
     durable_stop_status, freeze_read_deadline, serial_get_checkpoint, single_work_403_was_allowed,
 )
@@ -243,9 +243,13 @@ class SharedProfileStopTransport(_ProfileBoundTransport):
     def __call__(self, request, timeout: float, limit: int,
                  deadline: float) -> bytes:
         with _serial_stop_turn(), self._admission_owner_checks():
+            owner = _STARTUP_AUTH_OWNER.get()
+            # The header's original draft route did not grant recoverable
+            # plain-read intent; preserve that boundary on the borrowed reader.
             return _dispatch_dual_stop(self.gate, self.shared_gate, self.transport,
                                        request, timeout, limit, deadline,
-                                       before_send=self._require_generation, normal_read=True)
+                                       before_send=self._require_generation,
+                                       normal_read=owner is None or owner[1] is not self)
 
 
 class _DraftAuthSharedTransport(_GatedReadTransport):
