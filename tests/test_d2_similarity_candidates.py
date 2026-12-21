@@ -1,0 +1,130 @@
+"""The D2 filtered ranking uses the same score order as saved similarity."""
+
+from pixivvault_nicegui.similar_saved import search_similar
+
+
+KEYS = [('q', 1), ('q', 2), ('a', 1), ('a', 2), ('b', 1), ('c', 1)]
+VECTORS = [(1., 0.), (1., 0.), (.9, 0.), (.8, 0.), (.7, 0.), (.6, 0.)]
+
+
+def test_unfiltered_retains_page_results():
+    result = search_similar(KEYS, VECTORS, ('q', 1))
+    assert [key for key, _ in result['results']] == [('a', 1), ('a', 2), ('b', 1), ('c', 1)]
+
+
+def test_filtered_uses_nearest_page_per_candidate_work():
+    result = search_similar(KEYS, VECTORS, ('q', 1), candidate_work_ids={'a', 'c'})
+    assert [key for key, _ in result['results']] == [('a', 1), ('c', 1)]
+    assert result['excluded_same_work'] == 1
+
+
+def test_empty_candidates_are_not_unfiltered():
+    result = search_similar(KEYS, VECTORS, ('q', 1), candidate_work_ids=set())
+    assert result['status'] == 'ok'
+    assert result['results'] == []
+
+
+def test_filtered_top_k_counts_works_not_pages():
+    result = search_similar(KEYS, VECTORS, ('q', 1), top_k=2, candidate_work_ids={'a', 'b', 'c'})
+    assert [key for key, _ in result['results']] == [('a', 1), ('b', 1)]
+
+
+def test_tag_and_unread_candidates_use_existing_normalization():
+    from pixivvault_nicegui.discovery_similarity import SimilarityFilterIndex
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.models import Artwork
+
+    works = [Artwork('a', '', '', tags=('ＣＡＴ', 'blue'), viewed=False),
+             Artwork('b', '', '', tags=('cat', 'blue', 'bad'), viewed=False),
+             Artwork('c', '', '', tags=('cat', 'blue'), viewed=True),
+             Artwork('d', '', '', tags=('cat',), viewed=None)]
+    index = SimilarityFilterIndex(works)
+    filters = LibraryFilters(include=frozenset({'CAT', 'blue'}),
+                             exclude=frozenset({'bad'}), unread_only=True)
+    assert index.candidates(filters) == {'a'}
+
+
+def test_unread_unknown_matches_existing_library_contract():
+    from pixivvault_nicegui.discovery_similarity import SimilarityFilterIndex
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.models import Artwork
+
+    index = SimilarityFilterIndex([Artwork('a', '', '', viewed=None),
+                                   Artwork('b', '', '', viewed=True)])
+    assert index.candidates(LibraryFilters(unread_only=True)) == {'a'}
+
+
+def test_verified_page_allowlist_excludes_candidates_and_origin():
+    allowed = {('q', 1), ('a', 2), ('b', 1)}
+    result = search_similar(KEYS, VECTORS, ('q', 1), allowed_page_keys=allowed)
+    assert [key for key, _ in result['results']] == [('a', 2), ('b', 1)]
+    assert result['omitted_unverified'] == 3
+    missing = search_similar(KEYS, VECTORS, ('q', 1), allowed_page_keys={('a', 1)})
+    assert missing['status'] == 'no_query_embedding'
+
+
+def test_saved_source_applies_candidate_and_page_constraints():
+    import sqlite3
+    import struct
+    from pathlib import Path
+    from threading import RLock
+    from unittest.mock import patch
+    from pixivvault_nicegui import similar_saved
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE work_embeddings (work_id TEXT, page INTEGER, kind TEXT, model TEXT, dim INTEGER, vec BLOB)')
+    conn.executemany('INSERT INTO work_embeddings VALUES (?, ?, ?, ?, ?, ?)',
+                     [(key[0], key[1], 'composition', similar_saved.MODEL, 2, struct.pack('<2f', *vector))
+                      for key, vector in zip(KEYS, VECTORS)])
+    source = object.__new__(similar_saved.SavedSimilaritySource)
+    source.path = Path('C:/unused.sqlite')
+    source._lock = RLock()
+    source._closed = False
+    source._signature = 1
+    source._fingerprint = lambda: 1
+    with patch.object(similar_saved.sqlite3, 'connect', return_value=conn):
+        result = source.search('q', candidate_work_ids={'a', 'b'},
+                               allowed_page_keys={('q', 1), ('a', 2), ('b', 1)})
+    assert [key for key, _ in result['results']] == [('a', 2), ('b', 1)]
+    assert result['omitted_unverified'] == 3
+
+
+def test_combined_source_applies_same_constraints():
+    import struct
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, COMPOSITION, STYLE
+
+    rows = [(key[0], key[1], 2, struct.pack('<2f', *vector))
+            for key, vector in zip(KEYS, VECTORS)]
+
+    class Index:
+        def snapshot_rows(self, *_args, **_kwargs):
+            return {COMPOSITION: rows, STYLE: ()}
+
+        def owned_keys(self):
+            return set()
+
+    snapshot = SimpleNamespace(receipts=(), revision=1)
+    writer = SimpleNamespace(catalog_snapshot=lambda **_kwargs: snapshot)
+    source = CombinedSimilaritySource(None, Index(), writer=writer)
+    result = source.search('q', candidate_work_ids={'a', 'b'},
+                           allowed_page_keys={('q', 1), ('a', 2), ('b', 1)})
+    assert [key for key, _ in result['results']] == [('a', 2), ('b', 1)]
+    assert result['omitted_unverified'] == 3
+
+
+def test_page_allowlist_requires_current_verified_generation():
+    from types import SimpleNamespace
+    from pixivvault_nicegui.discovery_similarity import verified_pages
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING, CORRUPT
+
+    state = MediaVerificationState()
+    state.mark('image', 'a', VERIFIED, generation=('a-receipt', 'a-sha'))
+    state.mark('image', 'b', PENDING, generation=('b-receipt', 'b-sha'))
+    state.mark('image', 'c', CORRUPT, generation=('c-receipt', 'c-sha'))
+    state.mark('image', 'd', VERIFIED, generation=('old-receipt', 'old-sha'))
+    state.mark('image', 'e', VERIFIED)  # A proof without an exact generation is insufficient.
+    receipts = tuple((wid + '-receipt', {'work_id': wid}, wid + '-sha') for wid in 'abcde')
+    snapshot = SimpleNamespace(receipts=receipts, source_pages={wid: (0, 2) for wid in 'abcde'})
+    assert verified_pages(snapshot, state) == {('a', 1), ('a', 3)}
+    assert verified_pages(snapshot, None) == set()

@@ -60,6 +60,14 @@ class MediaVerificationState:
                 return PENDING
             return state
 
+    def is_verified_generation(self, kind, key, generation):
+        """Require an exact generation proof for derived-data publication."""
+        if generation is None:
+            return False
+        with self._lock:
+            self.require_available()
+            return self._states.get((kind, key)) == (VERIFIED, generation)
+
     def finish_pending(self, kind, key, generation, state):
         """Complete only the generation that was actually checked."""
         if state not in (VERIFIED, CORRUPT):

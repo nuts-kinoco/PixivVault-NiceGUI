@@ -57,8 +57,16 @@ def decode_embeddings(rows):
 def decode_embeddings_pages(rows):
     return decode_embeddings([((wid,page),dim,blob) for wid,page,dim,blob in rows])
 
-def search_similar(keys,matrix,query_work_id,top_k=TOP_K,min_similarity=MIN_SIMILARITY):
+def search_similar(keys,matrix,query_work_id,top_k=TOP_K,min_similarity=MIN_SIMILARITY, *, candidate_work_ids=None, allowed_page_keys=None):
     if type(top_k) is not int or top_k<1 or not math.isfinite(min_similarity):raise ValueError('invalid similarity request')
+    if allowed_page_keys is not None and matrix is not None:
+        if len(matrix)!=len(keys):raise ValueError('inconsistent embedding matrix')
+        allowed=frozenset(normalize_key(key) for key in allowed_page_keys)
+        retained=[(key,row) for key,row in zip(keys,matrix) if key in allowed]
+        result=search_similar([item[0] for item in retained], [item[1] for item in retained],
+                              query_work_id,top_k,min_similarity,candidate_work_ids=candidate_work_ids)
+        result['omitted_unverified']=len(keys)-len(retained)
+        return result
     empty=dict(status=STATUS_EMPTY_POOL,results=[],pool_size=0,excluded_same_work=0)
     if matrix is None or not keys:return empty
     query=normalize_key(query_work_id)
@@ -72,13 +80,20 @@ def search_similar(keys,matrix,query_work_id,top_k=TOP_K,min_similarity=MIN_SIMI
         except OverflowError:raise ValueError('invalid embedding score') from None
         if not math.isfinite(score):raise ValueError('invalid embedding score')
         scores.append((index,score))
-    results=[];excluded=0
+    # None preserves the legacy page-by-page ranking.  An empty set is a
+    # real filtered request and must never fall back to the whole library.
+    candidates=None if candidate_work_ids is None else frozenset(str(wid) for wid in candidate_work_ids)
+    results=[];excluded=0;seen_works=set()
     for index,score in sorted(scores,key=lambda x:-x[1]):
         if index==origin:continue
         key=keys[index]
         if isinstance(query,tuple) and isinstance(key,tuple) and key[0]==query[0]:
             excluded+=1;continue
         if score<min_similarity:break
+        if candidates is not None:
+            work_id=key[0] if isinstance(key,tuple) else key
+            if work_id not in candidates or work_id in seen_works:continue
+            seen_works.add(work_id)
         results.append((key,score))
         if len(results)>=top_k:break
     return dict(status=STATUS_OK,results=results,pool_size=len(keys),excluded_same_work=excluded)
@@ -108,18 +123,24 @@ class SavedSimilaritySource:
         after=self.path.stat()
         if (before.st_ino,before.st_size,before.st_mtime_ns)!=(after.st_ino,after.st_size,after.st_mtime_ns):raise SimilaritySourceError()
         return after.st_ino,after.st_size,after.st_mtime_ns,digest.digest()
-    def search(self,work_id,page=1):
-        return self._search(normalize_key((work_id,page)))
+    def search(self,work_id,page=1,*,candidate_work_ids=None,allowed_page_keys=None):
+        return self._search(normalize_key((work_id,page)),candidate_work_ids=candidate_work_ids,
+                            allowed_page_keys=allowed_page_keys)
 
-    def search_author(self,work_ids,representative_id):
+    def search_author(self,work_ids,representative_id,*,candidate_work_ids=None,allowed_page_keys=None):
         """Original author-card query: prefer an embedded first page, not p2."""
         work_ids=tuple(str(value) for value in work_ids)
         representative_id=str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
-        return self._search((representative_id,1),author_ids=work_ids)
+        return self._search((representative_id,1),author_ids=work_ids,
+                            candidate_work_ids=candidate_work_ids,allowed_page_keys=allowed_page_keys)
 
-    def _search(self,origin,*,author_ids=None):
+    def _search(self,origin,*,author_ids=None,candidate_work_ids=None,allowed_page_keys=None):
+        if allowed_page_keys is not None:
+            allowed_page_keys=frozenset(normalize_key(key) for key in allowed_page_keys)
+        if candidate_work_ids is not None:
+            candidate_work_ids=frozenset(str(wid) for wid in candidate_work_ids)
         with self._lock:
             if self._closed:raise SimilaritySourceError()
             if self._fingerprint()!=self._signature:raise SimilaritySourceError()
@@ -136,13 +157,16 @@ class SavedSimilaritySource:
                     embedded={str(row[0]) for row in connection.execute(
                         "SELECT DISTINCT work_id FROM work_embeddings WHERE page=1 AND model=? AND kind IN ('composition','style')",
                         (MODEL,))}
+                    if allowed_page_keys is not None:
+                        embedded.intersection_update(str(wid) for wid,page in allowed_page_keys if page == 1)
                     chosen=(origin[0] if origin[0] in embedded else
                             next((wid for wid in author_ids if wid in embedded),origin[0]))
                     origin=(chosen,1)
                 def find(kind):
                     rows=connection.execute('SELECT work_id,page,dim,vec FROM work_embeddings WHERE kind=? AND model=? ORDER BY work_id,page',(kind,MODEL)).fetchall()
                     keys,matrix=decode_embeddings_pages(rows)
-                    return search_similar(keys,matrix,origin)
+                    return search_similar(keys,matrix,origin,candidate_work_ids=candidate_work_ids,
+                                          allowed_page_keys=allowed_page_keys)
                 result=find('composition');kind='composition'
                 if result['status']==STATUS_NO_QUERY_EMBEDDING:
                     result=find('style');kind='style'

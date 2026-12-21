@@ -622,17 +622,23 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
-    def search(self, work_id, page=1):
-        return self._search(normalize_key((work_id, page)))
+    def search(self, work_id, page=1, *, candidate_work_ids=None, allowed_page_keys=None):
+        return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
+                            allowed_page_keys=allowed_page_keys)
 
-    def search_author(self, work_ids, representative_id):
+    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None, allowed_page_keys=None):
         work_ids = tuple(str(value) for value in work_ids)
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
-        return self._search((representative_id, 1), candidates=work_ids)
+        return self._search((representative_id, 1), candidates=work_ids,
+                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys)
 
-    def _search(self, origin, *, candidates=None):
+    def _search(self, origin, *, candidates=None, candidate_work_ids=None, allowed_page_keys=None):
+        if allowed_page_keys is not None:
+            allowed_page_keys = frozenset(normalize_key(key) for key in allowed_page_keys)
+        if candidate_work_ids is not None:
+            candidate_work_ids = frozenset(str(wid) for wid in candidate_work_ids)
         with self._operation():
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
@@ -693,13 +699,17 @@ class CombinedSimilaritySource:
             style_keys, style_matrix = decoded(STYLE)
             if candidates is not None:
                 all_keys = set(comp_keys) | set(style_keys)
+                if allowed_page_keys is not None:
+                    all_keys.intersection_update(allowed_page_keys)
                 chosen = next((wid for wid in (origin[0], *candidates)
                                if (wid,1) in all_keys), origin[0])
                 origin = (chosen,1)
-            result = search_similar(comp_keys, comp_matrix, origin)
+            result = search_similar(comp_keys, comp_matrix, origin, candidate_work_ids=candidate_work_ids,
+                                    allowed_page_keys=allowed_page_keys)
             kind = COMPOSITION
             if result['status'] == STATUS_NO_QUERY_EMBEDDING:
-                result = search_similar(style_keys, style_matrix, origin)
+                result = search_similar(style_keys, style_matrix, origin, candidate_work_ids=candidate_work_ids,
+                                        allowed_page_keys=allowed_page_keys)
                 kind = STYLE
             result = dict(result, kind=kind)
             if self.writer is not None and self.writer.catalog_snapshot(verify_pages=False).revision != current.revision:
