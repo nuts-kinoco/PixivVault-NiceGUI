@@ -31,6 +31,7 @@ PROFILE_DB = 'profile.sqlite3'
 STORAGE_FOLDER = 'PixivVault-NiceGUI'
 JOBS_BUSY = '処理中または待機中のジョブがあります。完了するか、ジョブ一覧で停止してからもう一度お試しください。'
 FOLDER_ERRORS = {
+    'folder_stopped': '保存先を変更できませんでした。元の保存先を使います（取得停止中）',
     'folder_cookie': 'Cookieを読み込めないため保存先を変更できません。Cookieファイルを選び直してください。',
     'folder_storage': '取得停止履歴または保存先の所有を確認できません。元の設定を維持しました。別のフォルダを選んでください。',
     'folder_failed': '新しい保存先を開けないため元の設定に戻しました。フォルダの場所と書き込み権限を確認してください。',
@@ -111,6 +112,8 @@ class NativeProfileSnapshot:
     previous_save_parents: tuple[Path, ...] = ()
     previous_save_writer: NativeSaveWriter | None = None
     queued_save_handoff: str | None = None
+    save_drain: str | None = None
+    save_generation: int = 0
 
 
 def _previous_save_parents(values, current):
@@ -483,10 +486,24 @@ class NativeProfileStore:
                 handoff = handoff_row[0]
                 if type(handoff) is not str or re.fullmatch(r'[a-f0-9]{32}', handoff) is None or parent is None:
                     raise NativeProfileError('保存待ちの引継ぎ記録が不正です。')
+        drain = None
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_save_drain'").fetchone():
+            row = connection.execute('SELECT witness FROM native_save_drain WHERE id=1').fetchone()
+            if row is not None:
+                # A damaged witness must still fence its old writer. Recovery
+                # can report this separately while the selected root opens.
+                drain = row[0] if isinstance(row[0], str) and len(row[0]) <= 256_000 else ''
+        generation = 0
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_save_generation'").fetchone():
+            row = connection.execute('SELECT generation FROM native_save_generation WHERE id=1').fetchone()
+            if row is not None:
+                generation = row[0]
+                if type(generation) is not int or not 0 <= generation <= revision:
+                    raise NativeProfileError('保存先の世代が不正です。')
         snapshot = NativeProfileSnapshot(revision, *(Path(p) if p is not None else None
                                                        for p in (cookie,parent,old_db,old_image)),
                                          Path(model) if model is not None else None,
-                                         provider, bool(automatic), previous, old_writer, handoff)
+                                         provider, bool(automatic), previous, old_writer, handoff, drain, generation)
         _check_config(snapshot, root, live_paths=False)
         return snapshot
 
@@ -566,7 +583,8 @@ class NativeProfileStore:
                library_readonly_db=_UNSET, library_image_root=_UNSET,
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
                similarity_auto=_UNSET, previous_save_parents=_UNSET, previous_save_writer=_UNSET,
-               queued_save_handoff=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
+               queued_save_handoff=_UNSET, save_drain=_UNSET,
+               _restore_save_generation=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -604,11 +622,27 @@ class NativeProfileStore:
                 if (previous.queued_save_handoff is not None and candidate.save_parent != previous.save_parent
                         and queued_save_handoff is _UNSET):
                     raise NativeProfileError('保存待ちの引継ぎの確認が必要です。')
-                candidate = replace(candidate, queued_save_handoff=token)
+                if (previous.save_drain is not None and candidate.save_parent != previous.save_parent
+                        and save_drain is _UNSET):
+                    raise NativeProfileError('旧保存先の引継ぎの確認が必要です。')
+                drain = previous.save_drain if save_drain is _UNSET else save_drain
+                if _restore_save_generation is not _UNSET:
+                    generation = _restore_save_generation
+                    if type(generation) is not int or not 0 <= generation <= expected_revision:
+                        raise NativeProfileError('保存先の世代が不正です。')
+                else:
+                    generation = (expected_revision + 1 if candidate.save_parent != previous.save_parent
+                                  and candidate.save_parent is not None else previous.save_generation)
+                candidate = replace(candidate, queued_save_handoff=token, save_drain=drain, save_generation=generation)
+                if save_drain is not _UNSET and drain is not None:
+                    from .native_save_drain import SaveDrain
+                    if not isinstance(drain, str) or len(drain) > 256_000:
+                        raise NativeProfileError('旧保存先の引継ぎ記録が不正です。')
+                    SaveDrain.decode(drain, replace(candidate, revision=expected_revision + 1))
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
                      similarity_provider, similarity_auto, previous_save_parents, previous_save_writer,
-                     queued_save_handoff)))
+                     queued_save_handoff, save_drain)))
                 if candidate.library_readonly_db is not None and candidate.library_image_root is None:
                     from .library_repository import legacy_library_image_root
                     try:
@@ -659,6 +693,17 @@ class NativeProfileStore:
                     else:
                         self._connection.execute('INSERT OR REPLACE INTO native_queued_save_handoff VALUES(1,?)',
                                                  (token,))
+                if candidate.save_drain != previous.save_drain:
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_save_drain
+                        (id INTEGER PRIMARY KEY CHECK(id=1), witness TEXT NOT NULL)''')
+                    if drain is None:
+                        self._connection.execute('DELETE FROM native_save_drain WHERE id=1')
+                    else:
+                        self._connection.execute('INSERT OR REPLACE INTO native_save_drain VALUES(1,?)', (drain,))
+                if candidate.save_generation != previous.save_generation:
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_save_generation
+                        (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL)''')
+                    self._connection.execute('INSERT OR REPLACE INTO native_save_generation VALUES(1,?)', (generation,))
                 adoption_table = self._connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_cookie_adoptions'").fetchone()
                 if adoption_table and previous.cookie_file is not None and previous.cookie_file != candidate.cookie_file:
@@ -705,6 +750,68 @@ class NativeProfileStore:
                 if self._connection.in_transaction:
                     self._connection.execute('ROLLBACK')
                 raise NativeProfileError('保存できませんでした。旧設定は変更していません。') from None
+
+    def read_save_drain(self):
+        from .native_save_drain import SaveDrain
+
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN')
+                snapshot = self._row()
+                drain = SaveDrain.decode(snapshot.save_drain, snapshot)
+                if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
+                    children = self._connection.execute(
+                        'SELECT kind,job_id,attempt FROM native_save_drain_jobs WHERE generation=?',
+                        (drain.generation,))
+                    drain = replace(drain, jobs=SaveDrain.checked_jobs((*drain.jobs, *children)))
+                self._connection.execute('COMMIT')
+                return snapshot, drain
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute('ROLLBACK')
+                raise
+
+    def append_save_drain_job(self, generation, item):
+        """Extend a committed run's old-generation acceptance before job dispatch."""
+        from .native_save_drain import SaveDrain
+
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN IMMEDIATE')
+                snapshot = self._row()
+                drain = SaveDrain.decode(snapshot.save_drain, snapshot)
+                SaveDrain.checked_jobs((*drain.jobs, item))
+                if drain.generation != generation:
+                    raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                self._connection.execute('''CREATE TABLE IF NOT EXISTS native_save_drain_jobs
+                    (generation INTEGER NOT NULL, kind TEXT NOT NULL, job_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+                     PRIMARY KEY (generation,kind,job_id))''')
+                self._connection.execute('INSERT INTO native_save_drain_jobs VALUES(?,?,?,?)', (generation, *item))
+                self._connection.execute('COMMIT')
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute('ROLLBACK')
+                raise
+
+    def finish_save_drain(self, generation):
+        """Retire the witness without invalidating unrelated settings drafts."""
+        from .native_save_drain import SaveDrain
+
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN IMMEDIATE')
+                snapshot = self._row()
+                if SaveDrain.decode(snapshot.save_drain, snapshot).generation != generation:
+                    raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
+                    self._connection.execute('DELETE FROM native_save_drain_jobs WHERE generation=?', (generation,))
+                self._connection.execute('DELETE FROM native_save_drain WHERE id=1')
+                self._connection.execute('COMMIT')
+                return replace(snapshot, save_drain=None)
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute('ROLLBACK')
+                raise
 
     @contextmanager
     def pinned_snapshot(self, *, include_adoptions=False):

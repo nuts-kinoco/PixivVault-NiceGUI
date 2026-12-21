@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+import sqlite3
 from threading import Event
 from .saved_media_guard import MediaVerificationState
 
@@ -44,6 +45,7 @@ class NativeMediaStartup:
         self.priority_verified_ids = ()
         self.deferred_work_ids = ()
         self.background_verified_count = 0
+        self.background_unreadable = ()
         self.media_verification = MediaVerificationState(initializing=True)
 
     def start(self, services):
@@ -54,6 +56,25 @@ class NativeMediaStartup:
 
     def cancel_background(self):
         self._stop_background.set()
+
+    def settings_generation(self, services):
+        """A successful verification result belongs to this launch's media generation."""
+        if (services.closing or getattr(services, 'media_startup', None) is not self
+                or not self.ready or not self.background_done or self.failed
+                or self.background_failed or self.background_cancelled
+                or self._stop_background.is_set() or self.background_unreadable
+                or not self.media_verification.all_verified()):
+            return None
+        retained = getattr(services, '_native_saved_artworks', None)
+        if retained is not None and (retained.unavailable_count or retained.startup_unreadable):
+            return None
+        for name in ('_retained_novels', '_retained_ugoira'):
+            if getattr(getattr(services, name, None), 'startup_failures', 0):
+                return None
+        unreadable = getattr(services, 'managed_unreadable_works', None)
+        if callable(unreadable) and unreadable():
+            return None
+        return self.media_verification
 
     def _fail_background(self, services):
         if services.closing:
@@ -97,7 +118,9 @@ class NativeMediaStartup:
                 start()
             self.ready = True
             bg_factories = tuple(self.background_steps)
-            if (deferred_ids or bg_factories) and not self._stop_background.is_set() and not services.closing:
+            retained = getattr(services, '_native_saved_artworks', None)
+            retained_pending = retained is not None and retained.has_startup_snapshot
+            if (deferred_ids or bg_factories or retained_pending) and not self._stop_background.is_set() and not services.closing:
                 self.background_task = asyncio.create_task(
                     self._run_background(services, deferred_ids, bg_factories))
             elif self._stop_background.is_set() or services.closing:
@@ -123,22 +146,26 @@ class NativeMediaStartup:
             if deferred_ids:
                 chunk_size = max(1, int(self.chunk_size))
                 verify_chunk = getattr(services, 'verify_managed_works_chunk', None)
-                if callable(verify_chunk):
-                    for idx in range(0, len(deferred_ids), chunk_size):
-                        if stop_check():
-                            self.background_cancelled = True
-                            return
-                        chunk = deferred_ids[idx:idx + chunk_size]
-                        is_last = idx + chunk_size >= len(deferred_ids)
-                        flush_now = is_last or ((idx // chunk_size) % 4 == 3)
-                        verified, unreadable, interrupted = await asyncio.to_thread(
-                            verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
-                        self.background_verified_count += verified
-                        if interrupted or stop_check():
-                            self.background_cancelled = True
-                            return
-                        if not is_last and self.yield_seconds > 0:
-                            await asyncio.sleep(self.yield_seconds)
+                if not callable(verify_chunk):
+                    raise RuntimeError('startup media verifier is unavailable')
+                for idx in range(0, len(deferred_ids), chunk_size):
+                    if stop_check():
+                        self.background_cancelled = True
+                        return
+                    chunk = deferred_ids[idx:idx + chunk_size]
+                    is_last = idx + chunk_size >= len(deferred_ids)
+                    flush_now = is_last or ((idx // chunk_size) % 4 == 3)
+                    verified, unreadable, interrupted = await asyncio.to_thread(
+                        verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
+                    self.background_verified_count += verified
+                    self.background_unreadable += tuple(unreadable)
+                    if interrupted or stop_check():
+                        self.background_cancelled = True
+                        return
+                    if verified != len(chunk):
+                        raise RuntimeError('startup media result is incomplete')
+                    if not is_last and self.yield_seconds > 0:
+                        await asyncio.sleep(self.yield_seconds)
             for factory in bg_factories:
                 if stop_check():
                     self.background_cancelled = True
@@ -154,7 +181,10 @@ class NativeMediaStartup:
                         return
                     if self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
-            if deferred_ids and not stop_check():
+            finish_retained = getattr(services, 'finish_retained_artwork_startup', None)
+            retained_finished = (not stop_check() and callable(finish_retained)
+                                 and await asyncio.to_thread(finish_retained))
+            if (deferred_ids or retained_finished) and not stop_check():
                 try:
                     await services.refresh_library_snapshot()
                 except RuntimeError:
@@ -235,6 +265,9 @@ class NativeProfileActivation:
     def current_services(self):
         return getattr(self.app.state, _APP_KEY)
 
+    def _folder_change_pending(self):
+        return self._folder_switch_task is not None and not self._folder_switch_task.done()
+
     def media_catalog(self):
         return self.current_services().images
 
@@ -243,6 +276,8 @@ class NativeProfileActivation:
         from .ui.shell import build_demo_page
 
         async with self._transition:
+            if self._folder_switch_task is None and self.binding.launch_snapshot.save_drain is not None:
+                self._folder_switch_task = asyncio.create_task(self._recover_save_generation())
             if self.current_services().closing:
                 ui.label('保存した設定を反映できませんでした。設定を確認してください。')
                 self.binding.create_view().build()
@@ -259,7 +294,7 @@ class NativeProfileActivation:
                 with client.pixivvault_profile_page:
                     build_demo_page(track_client=False)
 
-    def _settings_for(self, snapshot):
+    def _settings_for(self, snapshot, *, expected=None):
         from .pixiv_read_client import _read_cookies
 
         binding = self.binding
@@ -267,7 +302,7 @@ class NativeProfileActivation:
         shared = binding.shared_network_stop_scope
         deadline = startup_lock_deadline()
         with binding.store.pinned_snapshot() as current:
-            if current != snapshot:
+            if current != (snapshot if expected is None else expected):
                 raise NativeProfileConflict('別の画面で設定が変更されました。')
             values = binding.store.native_kwargs(snapshot)
             validate_profile_boundaries(binding.store.root, snapshot, values)
@@ -290,7 +325,7 @@ class NativeProfileActivation:
                     ('ugoira', values.get('ugoira_root')))), deadline=deadline)
         return values
 
-    def _replace(self, snapshot, values, previous):
+    def _replace(self, snapshot, values, previous, *, expected=None, lease=None, recovery=None, sidecars=None):
         from .bootstrap import register_pages
         binding = self.binding
         # Launch options stay fixed. All profile-derived options are supplied
@@ -301,8 +336,17 @@ class NativeProfileActivation:
         options.update(values, startup_stop_deadline=startup_lock_deadline())
         startups = []
         with binding.store.pinned_snapshot() as current:
-            if current != snapshot:
+            if current != (snapshot if expected is None else expected):
                 raise NativeProfileConflict('別の画面で設定が変更されました。')
+            if expected is not None:
+                options.update(_runtime_startups=startups, _save_snapshot=snapshot, _save_lease=lease,
+                               _save_sidecars=sidecars)
+                from .native_save_drain import confirmed_queued_jobs
+                token = confirmed_queued_jobs.set(recovery)
+                try:
+                    return register_pages(**options), startups
+                finally:
+                    confirmed_queued_jobs.reset(token)
             old_snapshot = binding.launch_snapshot
             binding.launch_snapshot = snapshot
             try:
@@ -366,6 +410,10 @@ class NativeProfileActivation:
             values = binding.store.native_kwargs(candidate)
             validate_profile_boundaries(binding.store.root, candidate, values)
             binding.shared_network_stop_scope._check_owner()
+            if original.save_parent is not None and destination != original.save_parent:
+                # A folder change cannot create a new admission path around a
+                # STOP or an unconfirmed shared request.
+                binding.managed_network_stop_scope.require_allowed()
             if destination is not None:
                 retry_startup_lock(lambda: prepare_native_storage_binding(
                     binding.managed_network_stop_scope, destination),
@@ -488,12 +536,7 @@ class NativeProfileActivation:
                 return True, message
 
     async def save_folder(self, persist, *, destination, on_wait=None):
-        """Commit the selected path while preserving a sole in-flight writer.
-
-        The old generation keeps writing only its single in-flight item.
-        Until it reaches a terminal state, the reservation prevents that
-        generation from accepting any subsequent job under the old path.
-        """
+        """Publish the selected path while preserving the old accepted work."""
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed'
@@ -501,9 +544,15 @@ class NativeProfileActivation:
                 return 'jobs_busy'
             previous = self.current_services()
             engine = getattr(previous, 'batch_runs', None)
+            can_switch = (getattr(previous, '_native_save_lease', None) is not None
+                          and getattr(previous, 'managed_downloads', None) is not None and destination is not None)
+            if can_switch and previous._download_busy():
+                return await self._switch_save_generation(previous, destination, persist)
             reserve = engine.reserve_idle_for_profile() if engine is not None else nullcontext(True)
             with self._folder_switch_lease(ExitStack()) as reservation:
                 if not reservation.enter_context(reserve):
+                    if can_switch:
+                        return await self._switch_save_generation(previous, destination, persist)
                     return 'jobs_busy'
                 active = None
                 queued = ()
@@ -512,23 +561,30 @@ class NativeProfileActivation:
                     if tray is None:
                         return 'jobs_busy'
                     owners, active, queued = tray.hold_jobs_for_folder_switch(queued_owner=previous.static_jobs)
-                    if not owners:
+                    if not owners or (can_switch and (active is not None or queued)):
+                        if owners:
+                            tray.release_idle_jobs(owners)
+                        if can_switch and previous._download_busy():
+                            reservation.close()
+                            return await self._switch_save_generation(previous, destination, persist)
                         return 'jobs_busy'
                     reservation.callback(self._release_folder_jobs, tray, owners)
                 try:
                     original = self.binding.store.snapshot()
                 except NativeProfileError:
                     return 'conflict'
-                if original.queued_save_handoff is not None:
+                if original.queued_save_handoff is not None or original.save_drain is not None:
                     return 'jobs_busy'
                 # Base profile + target verification must precede the CAS.
                 # Killing the process between intent and CAS still leaves the
                 # original settings; an unsafe target can never persist.
-                from .managed_network_stop_gate import ManagedNetworkGateStorageError
+                from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
                 try:
                     await asyncio.to_thread(self._preflight_save_folder, original, destination)
                 except NativeProfileConflict:
                     return 'conflict'
+                except ManagedNetworkStopped:
+                    return 'folder_stopped'
                 except ManagedNetworkGateStorageError:
                     return 'folder_storage'
                 except Exception:
@@ -595,6 +651,289 @@ class NativeProfileActivation:
                 if on_wait is not None:
                     on_wait()
                 return 'folder_pending'
+
+    @staticmethod
+    def _generation_queues(services):
+        return {kind: queue for kind, queue in (
+            ('image', services.static_jobs),
+            ('novel', getattr(services.novel_jobs, 'jobs', None)),
+            ('ugoira', getattr(services.ugoira, 'jobs', None)),
+            ('extension', getattr(services.extension_commands, 'jobs', None)),
+        ) if queue is not None}
+
+    @staticmethod
+    def _shared_save_sidecars(previous, values):
+        from pathlib import Path
+
+        result = {}
+        recommendations = getattr(previous.recommendations, 'preferences', None)
+        for name, store, root in (
+            ('following_sync', previous.following_sync, values.get('following_sync_root')),
+            ('recommendations', recommendations, values.get('recommendation_preferences_root')),
+        ):
+            if store is not None and root is not None and Path(root).exists() and Path(root).samefile(store.root):
+                result[name] = store
+        vault, vault_root = previous.external_vault, values.get('external_vault_root')
+        if vault is not None and vault_root is not None and Path(vault_root).exists() and Path(vault_root).samefile(vault.root):
+            result['external_vault'] = vault, previous.premium_authorization
+        return result
+
+    def _prepare_save_generation(self, original, candidate, previous):
+        from .native_save_drain import SaveRootLease
+        self._preflight_save_folder(original, candidate.save_parent)
+        values = self._settings_for(candidate, expected=original)
+        lease = SaveRootLease(candidate.save_parent, self.binding.managed_network_stop_scope)
+        try:
+            return self._replace(candidate, values, None, expected=original, lease=lease,
+                                 sidecars=self._shared_save_sidecars(previous, values))
+        except BaseException:
+            lease.close()
+            raise
+
+    async def _switch_save_generation(self, previous, destination, persist):
+        """Prepare the new owner before atomically publishing its admission boundary."""
+        from .bootstrap import _wire_followup
+        from .job_service import UNFINISHED
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+        from .native_save_drain import DrainAdmission, SaveDrain
+
+        binding = self.binding
+        replacement = None
+        published = False
+        try:
+            original = binding.store.snapshot()
+            if original.save_drain is not None or original.previous_save_writer is not None or original.queued_save_handoff is not None:
+                return 'jobs_busy'
+            if destination.samefile(original.save_parent):
+                return 'unchanged'
+            candidate = replace(original, save_parent=destination, revision=original.revision + 1,
+                                save_generation=original.revision + 1,
+                                previous_save_parents=previous_save_parents_after_change(original, destination))
+            replacement, startups = await asyncio.to_thread(self._prepare_save_generation, original, candidate, previous)
+            if self._stopping or binding._closed:
+                return 'closed'
+            await binding.drain_profile_checks()
+            owners = self._generation_queues(previous)
+            tray = previous.tray
+            with ExitStack() as locks:
+                if tray is not None:
+                    locks.enter_context(tray._exit_lock)
+                    if tray.closed or tray._native_closed:
+                        return 'closed'
+                locks.enter_context(previous._close_lock)
+                engine = previous.batch_runs
+                if engine is not None and not locks.enter_context(engine.reserve_idle_for_profile(allow_active=True)):
+                    return 'jobs_busy'
+                locks.enter_context(previous._media_admission_lock)
+                for owner in sorted(owners.values(), key=id):
+                    locks.enter_context(owner._condition)
+                if self._stopping or binding._closed:
+                    return 'closed'
+                if any(owner._closing or owner._closed or owner._fatal or owner._native_exit_freeze
+                       for owner in owners.values()):
+                    return 'jobs_busy'
+                replacement._native_save_lease.check()
+                binding.managed_network_stop_scope.require_allowed()
+                witness = SaveDrain(original.save_parent, candidate.revision, previous._native_save_lease.identity,
+                    tuple((kind, job.job_id, job.attempt) for kind, owner in owners.items()
+                          for job in owner._jobs.values() if job.state in UNFINISHED),
+                    engine.run_id if engine is not None and engine.active else None,
+                    binding.auth_status.status.user_id if binding.auth_status.status.ok else None,
+                    original.save_generation)
+                admission = DrainAdmission(previous, binding.store, witness, owners)
+                snapshot = persist(save_drain=witness.encode())
+                if snapshot is None:
+                    return 'save_failed'
+                previous._save_drain_admission = admission
+                previous._borrowed_save_sidecars.update(replacement._borrowed_save_sidecars)
+                replacement._borrowed_save_sidecars.clear()
+                for kind, owner in owners.items():
+                    owner._native_drain = admission, kind
+                if engine is not None:
+                    locks.callback(engine.seal_profile_admission)
+                binding.launch_snapshot = snapshot
+                binding._auth_profile_revision = snapshot.revision
+                binding._header_cookie_saved_not_applied = False
+                binding._recovery_restart_required = False
+                binding.startup_auth_task = None
+                if tray is not None:
+                    previous.tray = None
+                    replacement.tray = tray
+                    tray.rebind(replacement)
+                replacement._draining_save_queues = tuple(owners.values())
+                setattr(self.app.state, _APP_KEY, replacement)
+                published = True
+                self._folder_switch_task = asyncio.create_task(self._drain_save_generation(previous, replacement, witness))
+            previous.retire_save_admissions()
+            replacement._configure_request_preferences(previous=previous)
+            if replacement.external_vault is not None and replacement.external_vault is previous.external_vault:
+                replacement._configure_save_vault_preferences()
+            else:
+                replacement._start_save_generation_vault()
+            binding.reset_profile_reader()
+            _wire_followup(binding, replacement)
+            if previous.extension_bridge is not None:
+                await asyncio.to_thread(previous.extension_bridge.close)
+                previous.extension_bridge = None
+            for start in startups:
+                start()
+            self._restart_auth_after_reopen()
+            binding.set_profile_notice(
+                '保存先を変更しました。実行中のジョブは元の保存先へ完走します（既存作品は移動しません）',
+                tone='positive')
+            self._reload_shells(previous)
+            return 'applied'
+        except NativeProfileConflict:
+            return 'applied' if published else 'conflict'
+        except ManagedNetworkStopped:
+            return 'applied' if published else 'folder_stopped'
+        except ManagedNetworkGateStorageError:
+            return 'applied' if published else 'folder_storage'
+        except Exception as error:
+            import logging
+            import traceback
+            last = traceback.extract_tb(error.__traceback__)[-1]
+            logging.getLogger(__name__).warning('Save generation activation failed at %s:%s (%s)',
+                                                last.name, last.lineno, type(error).__name__)
+            if published:
+                binding.set_profile_notice('保存先の復旧を確認できません。設定を再読込してください。', tone='warning')
+                self._reload_shells(previous)
+                return 'applied'
+            return 'folder_failed'
+        finally:
+            if replacement is not None and not published:
+                await replacement.drain_startup_discovery()
+                await asyncio.to_thread(replacement.close)
+
+    def _prepare_save_recovery(self, snapshot, witness, current):
+        from .native_save_drain import SaveRootLease, recovery_queue_records
+
+        lease = SaveRootLease(witness.parent, self.binding.managed_network_stop_scope, existing=True)
+        try:
+            queued, uncertain = recovery_queue_records(lease, witness)
+            source = replace(snapshot, save_parent=witness.parent, previous_save_parents=(),
+                             queued_save_handoff=None, save_drain=None, save_generation=witness.origin_generation)
+            values = self._settings_for(source, expected=snapshot)
+            previous, _ = self._replace(source, values, None, expected=snapshot, lease=lease,
+                                        recovery=queued, sidecars=self._shared_save_sidecars(current, values))
+            return previous, uncertain
+        except BaseException:
+            lease.close()
+            raise
+
+    async def _recover_save_generation(self):
+        from .account_scope import require_same_account
+        from .job_service import UNFINISHED
+        from .native_save_drain import DrainAdmission, SaveDrainError
+
+        binding = self.binding
+        previous = None
+        handed_off = False
+        try:
+            current = self.current_services()
+            snapshot, witness = binding.store.read_save_drain()
+            previous, uncertain = await asyncio.to_thread(self._prepare_save_recovery, snapshot, witness, current)
+            if self._stopping or binding._closed:
+                return
+            owners = self._generation_queues(previous)
+            engine = previous.enable_batch_runs() if witness.batch is not None else None
+            admission = DrainAdmission(previous, binding.store, witness, owners)
+            previous._save_drain_admission = admission
+            previous.retire_save_admissions()
+            for kind, owner in owners.items():
+                owner._native_drain = admission, kind
+            unresolved = any(owners[kind].retained_job(job_id).state != 'done'
+                             for kind, job_id in uncertain)
+            run = engine.ledger.run(witness.batch) if engine is not None else None
+            if engine is not None and run is None:
+                unresolved = True
+            unfinished = any(job.state in UNFINISHED for owner in owners.values() for job in owner.snapshot())
+            resume_batch = run is not None and run.state == 'interrupted' and not unresolved
+            if unfinished or resume_batch:
+                if witness.account is None or previous.live_client is None:
+                    raise SaveDrainError('旧保存先のアカウントを確認できません。')
+                binding.managed_network_stop_scope.require_allowed()
+                require_same_account(witness.account, await asyncio.to_thread(previous.live_client.verify_identity))
+                if self._stopping or binding._closed:
+                    return
+                for owner in owners.values():
+                    owner.start_forwarded_jobs()
+            if resume_batch:
+                for owner in owners.values():
+                    while any(job.state in {'queued', 'running'} for job in owner.snapshot()):
+                        if self._stopping or binding._closed or owner.faulted:
+                            return
+                        await asyncio.sleep(.1)
+                try:
+                    await asyncio.to_thread(engine.restore_save_drain, run)
+                except (RuntimeError, ValueError):
+                    unresolved = True
+            elif run is not None and run.state == 'interrupted':
+                unresolved = True
+            handed_off = True
+            current._draining_save_queues = tuple(owners.values())
+            await self._drain_save_generation(previous, current, witness, unresolved=unresolved)
+        except SaveDrainError as error:
+            binding.set_profile_notice(str(error), tone='warning')
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            binding.set_profile_notice('旧保存先の引継ぎを確認できません。該当の作品は自動では再実行しません。', tone='warning')
+        finally:
+            if previous is not None and not handed_off:
+                await previous.drain_startup_discovery()
+                await asyncio.to_thread(previous.close)
+
+    async def _drain_save_generation(self, previous, replacement, witness, *, unresolved=False):
+        from .job_service import UNFINISHED
+        try:
+            while not self._stopping and not self.binding._closed:
+                owners = self._generation_queues(previous)
+                engine = previous.batch_runs
+                if any(owner.faulted for owner in owners.values()):
+                    unresolved = True
+                    break
+                if (not (engine is not None and engine.active)
+                        and all(owner._active is None and not any(job.state in UNFINISHED for job in owner.snapshot())
+                                for owner in owners.values())):
+                    break
+                await asyncio.sleep(.1)
+            await previous.drain_startup_discovery()
+            # Disable all producers and join the workers before the history is
+            # finalized. Hold the root lease through the profile commit.
+            lease, previous._native_save_lease = previous._native_save_lease, None
+            try:
+                await asyncio.to_thread(previous.close)
+                if self._stopping or self.binding._closed:
+                    return
+                if unresolved:
+                    self.binding.set_profile_notice(
+                        '旧保存先の引継ぎを確認できません。該当の作品は自動では再実行しません。', tone='warning')
+                else:
+                    async with self._transition:
+                        current = self.binding.store.finish_save_drain(witness.generation)
+                        self.binding.launch_snapshot = current
+                        self._retained_folder_settings(replacement, current)
+            finally:
+                if previous.closed:
+                    lease.close()
+                    replacement._draining_save_queues = ()
+                else:
+                    previous._native_save_lease = lease
+            if not replacement.closing:
+                await replacement.refresh_library_snapshot()
+        except (OSError, ValueError, RuntimeError):
+            self.binding.set_profile_notice('保存先の復旧を確認できません。元の保存先の状態を確認してください。', tone='warning')
+
+    @staticmethod
+    def _retained_folder_settings(services, snapshot):
+        from nicegui import Client
+
+        for client in tuple(Client.instances.values()):
+            shell = getattr(client, 'pixivvault_shell', None)
+            if shell is None or shell.services is not services or shell.closed:
+                continue
+            view = shell.profile_view
+            if view is not None and view.snapshot is not None and view.snapshot.revision == snapshot.revision:
+                view._set_snapshot(snapshot)
 
     async def _rollback_pending_folder(self, original, snapshot, previous, *, queued_restored=False):
         if self._stopping or self.binding._closed:
@@ -742,6 +1081,8 @@ class NativeProfileActivation:
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed'
+            if self._folder_change_pending():
+                return 'jobs_busy'
             previous = self.current_services()
             with self._hold_idle_jobs(previous) as idle:
                 if not idle:
@@ -805,6 +1146,8 @@ class NativeProfileActivation:
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed'
+            if self._folder_change_pending():
+                return 'jobs_busy'
             previous = self.current_services()
             with self._hold_idle_jobs(previous) as idle:
                 if not idle:
@@ -828,6 +1171,8 @@ class NativeProfileActivation:
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed'
+            if self._folder_change_pending():
+                return 'jobs_busy'
             previous = self.current_services()
             with self._hold_idle_jobs(previous) as idle:
                 if not idle:
@@ -924,6 +1269,8 @@ class NativeProfileActivation:
         async with self._transition:
             if self._stopping or self.binding._closed:
                 return 'closed', '終了処理中のため移動できません。'
+            if self._folder_change_pending():
+                return 'jobs_busy', JOBS_BUSY
             binding = self.binding
             previous = self.current_services()
             with self._hold_idle_jobs(previous) as idle:
@@ -1055,6 +1402,7 @@ class NativeProfileActivation:
                     save_parent=original.save_parent, cookie_file=original.cookie_file,
                     previous_save_parents=original.previous_save_parents,
                     previous_save_writer=original.previous_save_writer,
+                    _restore_save_generation=original.save_generation,
                     queued_save_handoff=(saved.queued_save_handoff if
                                          saved.queued_save_handoff is not None and not queued_restored
                                          else original.queued_save_handoff),
@@ -1140,7 +1488,8 @@ class NativeProfileActivation:
             binding.set_profile_notice(MOVE_KEEP_ORIGINAL_NOTICE, tone='positive')
         elif folder_selected and changing_folder and snapshot.save_parent is not None:
             binding.set_profile_notice(
-                '今後の保存先を変更しました。保存済みの作品はそのまま開けます。', tone='positive')
+                '保存先を変更しました。実行中のジョブは元の保存先へ完走します（既存作品は移動しません）',
+                tone='positive')
         self._restart_auth_after_reopen(imported=imported and not failure)
         self._reload_shells(previous)
         return failure or 'applied'

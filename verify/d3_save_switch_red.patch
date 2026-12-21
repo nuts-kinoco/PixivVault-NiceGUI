@@ -1,0 +1,29 @@
+--- a/tests/test_native_folder_live_20261219.py
++++ b/tests/test_native_folder_live_20261219.py
+@@ -69 +69 @@
+-    'd3-stopped',
++    'd3-batch', 'd3-stopped',
+@@ -163,0 +164,23 @@
++                    return
++                if case == 'd3-batch':
++                    entered, release = Event(), Event()
++                    engine = old.enable_batch_runs()
++
++                    def hold_batch():
++                        entered.set()
++                        assert release.wait(15)
++                        return False
++
++                    engine.start((AUTHOR,), target_type='illust', preflight=hold_batch)
++                    try:
++                        assert await asyncio.to_thread(entered.wait, 5)
++                        assert engine.active
++                        switched = await change(second)
++                        if not switched:
++                            assert binding.store.snapshot().save_parent == first
++                            assert activation.current_services() is old
++                        assert switched, panel().status.text
++                        assert activation.current_services().managed_downloads.root.is_relative_to(second)
++                    finally:
++                        release.set()
++                        await asyncio.to_thread(engine.join, 5)

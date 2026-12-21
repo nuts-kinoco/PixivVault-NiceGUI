@@ -320,6 +320,7 @@ class JobContext:
         if (service._closing or service._fatal or job is None or job.attempt != self._attempt
                 or job.state in {"stopping", "stopped", "done", "error"}):
             raise JobCancelled("job no longer active")
+        service._check_save_generation(job)
         return job.state
 
     def checkpoint(self) -> None:
@@ -354,6 +355,7 @@ class JobContext:
             if (job is None or job.attempt != self._attempt or job.state not in allowed
                     or self._service._closing or self._service._fatal):
                 raise JobCancelled("job no longer active")
+            self._service._check_save_generation(job)
             return callback()
 
     def progress(self, done: int, total: int) -> None:
@@ -434,10 +436,16 @@ class JobService:
         self._closed = False
         self._fatal = False
         self._native_exit_freeze = False
+        self._native_drain = None
         if storage is not None:
             store = _Store(Path(storage))
             try:
                 jobs, operations = store.load()
+                from .native_save_drain import confirmed_queued_jobs
+                plan = confirmed_queued_jobs.get()
+                preserved = {} if plan is None else plan.get(os.path.normcase(str(Path(storage))), {})
+                if any(jobs.get(job_id) != job for job_id, job in preserved.items()):
+                    raise JobStorageError('old queued job changed after validation')
                 # `stopping` without the `interrupted` error marker means an
                 # explicit user Stop. A graceful application close, however,
                 # also uses `stopping` for an active worker; that transition
@@ -451,7 +459,7 @@ class JobService:
                     replace(job, state="stopped", revision=job.revision + 1,
                             control_revision=job.control_revision + 1,
                             paused_from=None, error_code="interrupted")
-                    if job.state in UNFINISHED and not
+                    if key not in preserved and job.state in UNFINISHED and not
                        (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED)
                     else job)
                     for key, job in jobs.items()}
@@ -608,6 +616,9 @@ class JobService:
         with self._condition:
             if self._closing or self._fatal or self._native_exit_freeze:
                 raise JobServiceError("job service is unavailable")
+            drain = self._native_drain
+            if drain is not None:
+                drain[0].check_new()
             if operation_id in self._operations:
                 jid, previous = self._operations[operation_id]
                 if previous != fingerprint or jid not in self._jobs:
@@ -636,11 +647,28 @@ class JobService:
             operations = dict(self._operations)
             if operation_id is not None:
                 operations[operation_id] = (job.job_id, fingerprint)
-            self._commit(jobs, operations)
+            try:
+                if drain is not None:
+                    drain[0].accept(drain[1], job)
+                self._commit(jobs, operations)
+            except JobStorageError:
+                if drain is not None:
+                    self._fatal = True
+                    self._condition.notify_all()
+                raise
             if self._thread is None:
                 self._thread = Thread(target=self._work, name="pixivvault-jobs", daemon=True)
                 self._thread.start()
             return job
+
+    def _check_save_generation(self, job):
+        if self._native_drain is not None:
+            admission, kind = self._native_drain
+            try:
+                admission.check_job(kind, job)
+            except JobCancelled:
+                self._fatal = True
+                raise
 
     def enqueue_with_status(self, kind, target_id, title='', operation_id=None):
         """Atomically distinguish a new job from an already accepted one."""
@@ -820,6 +848,10 @@ class JobService:
             retire = set()
             for job_id in ids:
                 job = self._jobs.get(job_id) or (self._store.history.get(job_id) if self._store else None)
+                drain = self._native_drain
+                if (drain is not None and job is not None
+                        and (drain[1], job_id, job.attempt) in drain[0].jobs):
+                    continue
                 if (job is not None and job.state in ("done", "error", "stopped")
                         and job.error_code not in (FOLDER_FORWARDED, FOLDER_UNCONFIRMED)
                         and not (self._active and self._active[0] == job_id)):
@@ -865,6 +897,7 @@ class JobService:
                 expected_control_revision: int | None = None) -> bool:
         with self._condition:
             if (self._closing or self._fatal
+                    or (self._native_drain is not None and action in {'delete', 'retry'})
                     or (self._native_exit_freeze and action in {"retry", "resume", "move_up", "move_down"})):
                 return False
             job = self._jobs.get(job_id)
@@ -936,6 +969,11 @@ class JobService:
                         continue
                     if deferred_job_id != next_job.job_id:
                         deferred_job_id, deferred_since = next_job.job_id, None
+                    try:
+                        self._check_save_generation(next_job)
+                    except JobCancelled:
+                        self._condition.notify_all()
+                        return
                     if self._dispatch_admission is not None:
                         try:
                             allowed = self._dispatch_admission(next_job)
@@ -983,7 +1021,12 @@ class JobService:
             context = JobContext(self, job.job_id, job.attempt)
             result, outcome, reason = None, "done", ""
             try:
-                result = self._runner(job, context)
+                if job.kind == 'extension-command':
+                    from .native_save_drain import accepted_save_parent
+                    with accepted_save_parent(self, job.job_id):
+                        result = self._runner(job, context)
+                else:
+                    result = self._runner(job, context)
                 if type(result) is not str or not result or len(result) > 2048:
                     raise ValueError("runner did not produce a completion receipt")
                 context.checkpoint()
@@ -994,6 +1037,9 @@ class JobService:
             with self._condition:
                 current = self._jobs.get(job.job_id)
                 self._active = None
+                if self._native_drain is not None and self._fatal:
+                    self._condition.notify_all()
+                    return
                 if current is not None and current.attempt == job.attempt:
                     if self._closing or current.state in {"stopping", "stopped"}:
                         outcome = "stopped"
@@ -1026,13 +1072,15 @@ class JobService:
                                  revision=job.revision + 1, control_revision=job.control_revision + 1,
                                  paused_from=None,
                                  error_code=(job.error_code if job.state == "stopping" else "interrupted"))
-                    if job.state in UNFINISHED and not
+                    if job.state in UNFINISHED and not (self._native_drain is not None and job.state == 'queued') and not
                        (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED)
                     else job for key, job in self._jobs.items()}
-            try:
-                self._commit(jobs)
-            except JobStorageError:
-                self._fatal = True
+            if self._native_drain is None or not self._fatal:
+                try:
+                    self._commit(jobs)
+                except JobStorageError:
+                    self._fatal = True
+            if self._fatal:
                 self._condition.notify_all()
             thread = self._thread
         if thread is not None and thread is not current_thread():

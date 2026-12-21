@@ -192,16 +192,16 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             return result
         finally:
             self._fetch_state.allowed=False
-    def entry(self,job, *, _producing=False):
+    def entry(self,job, *, _producing=False, checkpoint=lambda: None):
         if job.state!='done': return None
         from .saved_media_guard import require_ugoira_generation
         require_ugoira_generation(self, job.job_id, job.result, producing=_producing)
         spec=self._spec(job.target_id)
         allowed=getattr(self._fetch_state,'allowed',False)
         self._fetch_state.allowed=False
-        try: loaded=self._load(job.target_id)
+        try: loaded=self._load(job.target_id, checkpoint)
         finally: self._fetch_state.allowed=allowed
-        receipt=self._verified_result(job,loaded)
+        receipt=self._verified_result(job,loaded,checkpoint)
         if receipt is None or receipt!=job.result: raise ManagedUgoiraError()
         proof=dict(job_id=job.job_id,receipt=receipt,sha256=digest(_read_bounded(self.root/receipt,storage.MAX_RECEIPT_BYTES)))
         actual_output = 'gif' if receipt.startswith('gifs/') else spec['output']
@@ -246,17 +246,20 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         except FileNotFoundError:
             return True
         return completion != _gif_completion(match.group(1), receipt)
-    def library(self):
+    def library(self, *, checkpoint=lambda: None, on_unreadable=None):
         entries={}
         for job in self._completed_jobs():
+            checkpoint()
             if job.state!='done': continue
             spec=self._spec(job.target_id)
             key=(spec['work_id'],spec['output'])
             if key not in entries:
                 try:
-                    entries[key]=self.entry(job)
+                    entries[key]=self.entry(job, checkpoint=checkpoint)
                 except ManagedUgoiraError:
-                    if not self._damaged_gif_completion(job):
+                    if on_unreadable is not None:
+                        on_unreadable()
+                    elif not self._damaged_gif_completion(job):
                         raise
         distinct = {}
         for key, entry in entries.items():

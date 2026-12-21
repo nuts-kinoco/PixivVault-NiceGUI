@@ -1043,7 +1043,7 @@ class ManagedPixivDownloads:
         return snapshot
 
     def catalog_snapshot_priority(
-        self, *, priority_work_ids=None, priority_limit: int = 24
+        self, *, priority_work_ids=None, priority_limit: int = 24, discover_archives=True
     ) -> tuple[ManagedReceiptSnapshot, tuple[str, ...], tuple[str, ...]]:
         """Build a display snapshot fast: verify priority works in full now, defer remaining pages.
 
@@ -1134,15 +1134,15 @@ class ManagedPixivDownloads:
                 continue
             from .saved_media_guard import verification_state, PENDING, VERIFIED, CORRUPT
             verification = verification_state(self)
+            unreadable_ids = {item.work_id for item in unreadable}
             if verification is not None:
-                unreadable_ids = {item.work_id for item in unreadable}
                 for wid in set(priority_ids) | set(deferred_ids) | unreadable_ids:
                     entry = active[wid]
                     status = CORRUPT if wid in unreadable_ids else PENDING if wid in deferred_ids else VERIFIED
                     verification.mark('image', wid, status,
                                       generation=(entry.get('relative_receipt'), entry.get('sha256')))
             self.flush_verify_cache()
-            if self.author_storage:
+            if self.author_storage and discover_archives:
                 rows.extend(self.author_storage.discover(active))
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
@@ -1162,7 +1162,7 @@ class ManagedPixivDownloads:
             observer = getattr(self, '_unreadable_observer', None)
             if observer is not None:
                 observer(snapshot.unreadable, not deferred_ids)
-            return snapshot, tuple(priority_ids), tuple(deferred_ids)
+            return snapshot, tuple(wid for wid in priority_ids if wid not in unreadable_ids), tuple(deferred_ids)
         raise ManagedDownloadError('managed catalog snapshot changed')
 
     def _invalidate_disk_verify_entry(self, relative: str | None) -> None:

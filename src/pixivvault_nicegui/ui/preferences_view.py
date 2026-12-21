@@ -207,6 +207,9 @@ class PreferencesView:
         self.pixiv_actions_mode=pixiv_actions_mode
         self.store=store
         self.readonly_reason=readonly_reason
+        self.startup_permission = None
+        self._startup_generation = None
+        self._startup_draft_base = None
         self.tagger=tagger
         self.on_tagger_change=on_tagger_change
         self.similarity_status=similarity_status
@@ -338,6 +341,13 @@ class PreferencesView:
         self._pending_apply=set()
         self._carried_values={}
         self._expected_revision=None
+        self._startup_draft_base = None
+        if self.startup_permission is not None:
+            if self.readonly_reason:
+                self.enabled_keys = frozenset()
+                self._startup_generation = None
+            else:
+                self._startup_generation = self.startup_permission()
         self._finishing=False
         self.controls={}
         self._cache_limit_notes={}
@@ -1086,10 +1096,64 @@ class PreferencesView:
                           local_tagger_enabled='1' if self.tagger_enabled.value else '0')
         return {key: value for key, value in values.items() if value != self.snapshot.values[key]}
 
+    def sync_startup_editing(self, generation, *, store, enabled_keys, reason):
+        """Update this dialog's existing controls after re-reading the live settings."""
+        if not self.opened or self.closed or (generation is not None and self._startup_generation is generation):
+            return
+        if self._startup_generation is not None:
+            self._carried_values.update(self.pending_changes())
+            if self._carried_values and self._startup_draft_base is None:
+                self._startup_draft_base = self.snapshot
+        self._startup_generation = None
+        self.enabled_keys = frozenset()
+        if generation is not None and self.snapshot is not None:
+            try:
+                latest = store.snapshot()
+            except Exception:
+                reason = '設定を読み込めません。保存は行いません。'
+            else:
+                base = self._startup_draft_base or self.snapshot
+                conflict = any(base.values[key] != latest.values[key]
+                               and self._carried_values[key] != latest.values[key]
+                               for key in self._carried_values)
+                self.snapshot = latest
+                if conflict:
+                    self._expected_revision = base.revision
+                    self.reload_button.set_visibility(True)
+                    self.status.set_text('別の画面で設定が変わりました。入力を確認して再読込してください。')
+                else:
+                    self._expected_revision = latest.revision
+                self.store = store
+                self.enabled_keys = frozenset(enabled_keys) & self.controls.keys()
+                if self.pixiv_actions_mode != 'preferences':
+                    self.enabled_keys -= {'pixiv_actions_enabled'}
+                for key, control in self.controls.items():
+                    if key != 'pixiv_actions_enabled' or self.pixiv_actions_mode == 'preferences':
+                        value = self._carried_values.get(key, latest.values[key])
+                        if key == 'download_interval':
+                            labels = KEY_CHOICE_LABELS.get(key, {})
+                            control.set_options({v: labels.get(v, CHOICE_LABELS.get(v, v))
+                                                 for v in download_interval_choices(value)})
+                        control.set_value(value)
+                self._startup_generation = generation
+                reason = '保存作品の確認が終わりました。このまま設定を変更できます'
+        for key, control in self.controls.items():
+            control.set_enabled(key in self.enabled_keys)
+        if self.external_viewer_clear_button is not None:
+            self.external_viewer_clear_button.set_enabled(
+                'external_viewer_path' in self.enabled_keys and bool(self.controls['external_viewer_path'].value))
+        self.readonly_reason_label.set_text(reason)
+
     def save(self):
         if self.closed or not self.opened or self.snapshot is None:
             return False
+        if self.startup_permission is not None:
+            generation = self.startup_permission()
+            if generation is None or generation is not self._startup_generation:
+                return False
         changes = self.pending_changes()
+        if self.startup_permission is not None and self.readonly_reason and changes.keys() - self.enabled_keys:
+            return False
         try:
             snapshot = self.store.update(changes, expected_revision=self._expected_revision)
         except PreferencesConflict as exc:
@@ -1105,6 +1169,7 @@ class PreferencesView:
         self.snapshot = snapshot
         self._expected_revision = snapshot.revision
         self._carried_values.clear()
+        self._startup_draft_base = None
         self._pending_apply.update(changes)
         tagger_keys = {'local_tagger_path', 'local_tagger_enabled'}
         if self.tagger is not None and tagger_keys.intersection(changes):

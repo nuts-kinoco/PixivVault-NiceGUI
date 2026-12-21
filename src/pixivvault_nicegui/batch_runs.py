@@ -542,6 +542,24 @@ class BatchRunLedger:
             return tuple(ids)
         return self._transaction(recover)
 
+    def reopen_save_drain(self, handle):
+        """Resume only untouched author rows of the durably accepted run."""
+        def reopen(connection):
+            self._require_run_owner(connection, handle.run_id, handle.account_id)
+            kind, state = connection.execute('SELECT kind,state FROM runs WHERE run_id=?',
+                                             (handle.run_id,)).fetchone()
+            if kind != 'authors' or state != 'interrupted' or connection.execute(
+                    'SELECT 1 FROM runs WHERE state IN (?,?,?)', RUN_ACTIVE).fetchone():
+                raise BatchRunConflict()
+            authors = tuple(connection.execute('SELECT author_id,state FROM run_authors WHERE run_id=? ORDER BY seq',
+                                               (handle.run_id,)))
+            if any(state not in ('pending', 'done') for _, state in authors):
+                raise BatchRunConflict()
+            connection.execute("UPDATE runs SET state='running',finished_utc=NULL,revision=revision+1 "
+                               "WHERE run_id=?", (handle.run_id,))
+            return tuple(author for author, state in authors if state == 'pending')
+        return self._transaction(reopen)
+
     RESUMABLE_STATES = ('stopped', 'interrupted', 'failed')
 
     def resumable_run(self, *, account_id):

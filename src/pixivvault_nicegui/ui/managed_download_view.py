@@ -16,6 +16,7 @@ from .action_controls import primary_button, secondary_button
 
 from .view_lifetime import register_view_cleanup
 from ..bookmark_remote_adapter import RemoteBookmark
+from ..download_estimate import EstimateSelection
 from ..author_download import AuthorTarget, Difference, filter_authors, select_author
 from ..author_target_selection import MAX_SELECTED_AUTHORS, visible_authors, select_many_authors
 from ..managed_download_requests import ManagedAuthorIntent
@@ -26,6 +27,7 @@ from ..pixiv_read_client import (ReadDeadlineExceeded, AuthenticationMissing, Co
 from ..managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
 from .job_views import _accepted_call, _browser_event
 from .download_status_details import DownloadStatusDetails
+from .download_estimate import DownloadEstimatePanel
 from .network_stop_message import refusal_kind, refusal_message
 
 
@@ -236,6 +238,7 @@ class ManagedDownloadView:
                 with ui.column().classes("pv-download-targets"):
                     self.selection_count = ui.label().props("data-testid=managed-download-selection")
                     self.targets = ui.column().classes("w-full gap-1")
+                    self.estimate = DownloadEstimatePanel(services)
                     self.submit_button = primary_button("キューへ追加", testid="managed-download-submit")
                     self.submit_button.on("click", self._submit_event,
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.epoch,selectionRevision:d.selectionRevision}})}}")
@@ -321,6 +324,15 @@ class ManagedDownloadView:
             self.author_media_slot.set_visibility(self.target_mode == 'author')
         if self.author_media_view is not None:
             self.author_media_view.set_active(self.active and self.target_mode == 'author')
+        self._render_estimate()
+
+    def _render_estimate(self):
+        if self.target_mode == 'author':
+            selection = EstimateSelection(authors=tuple(author.user_id for author in self.author_targets),
+                                          works=tuple(self.selected.values()), target_type='illust')
+        else:
+            selection = EstimateSelection(works=tuple(self.selected.values()), target_type='illust')
+        self.estimate.update(selection)
 
     def _bump_selection(self):
         self.selection_revision += 1
@@ -506,6 +518,7 @@ class ManagedDownloadView:
     def _render_targets(self):
         self._sync_direct_button()
         self.selection_count.set_text(f"対象 {len(self.selected)} 件")
+        self._render_estimate()
         self.targets.clear()
         with self.targets:
             for record in self.selected.values():
@@ -785,6 +798,7 @@ class ManagedDownloadView:
         self.root.props['data-author-revision'] = str(self.author_revision)
         self.root.update()
         self.author_selected_label.set_text(f'選択作者 {len(self.author_targets)} 件')
+        self._render_estimate()
         self.author_fetch_button.set_enabled(self.active and bool(self.author_targets)
                                              and not self.author_loading)
         if self.author_scan_button is not None:
@@ -1474,6 +1488,7 @@ class ManagedDownloadView:
         if not self.closed:
             self.cancel_bookmark_refresh()
             self.closed = True
+            self.estimate.close()
             self.details.close()
             if self.unfollowed_view is not None:self.unfollowed_view.close()
             if self.author_media_view is not None:

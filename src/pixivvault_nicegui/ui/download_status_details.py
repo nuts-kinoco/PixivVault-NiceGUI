@@ -104,6 +104,9 @@ class DownloadStatusDetails:
     def refresh(self):
         if self.owner.closed:
             return
+        estimate = getattr(self.owner, 'estimate', None)
+        if estimate is not None:
+            estimate.update()
         jobs = getattr(self.owner.services, 'jobs', None)
         snapshot = getattr(jobs, 'snapshot', None) if jobs is not None else None
         if not callable(snapshot):

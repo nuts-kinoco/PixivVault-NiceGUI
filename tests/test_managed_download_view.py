@@ -1,6 +1,7 @@
 """Synthetic checks for managed bookmark download UI boundaries."""
 
 import asyncio
+from threading import Event
 from types import SimpleNamespace
 
 from nicegui import Client, ui
@@ -39,6 +40,49 @@ class FakeServices:
         if item not in self.candidates:
             raise ValueError("candidate changed")
         self.accepted.append((item, operation_id))
+
+
+@pytest.mark.asyncio
+async def test_d3_estimate_tracks_latest_selection_without_fetching():
+    services = FakeServices([record(1), record(2)])
+    entered, release = Event(), Event()
+    client = Client(ui.page('/_managed_d3_estimate'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.set_target_mode('bookmark')
+            def labels():
+                section = next((element for element in view.root.descendants()
+                                if element.props.get('data-testid') == 'download-estimate'), None)
+                return ([] if section is None else
+                        [element.text for element in section.descendants()
+                         if isinstance(element, ui.label) and element.visible])
+
+            assert '実行前の見積り（通信なし）' in labels()
+            calculate = view.estimate.estimator.calculate
+
+            def delayed(selection, sources):
+                if len(selection.works) == 2:
+                    entered.set()
+                    assert release.wait(2)
+                return calculate(selection, sources)
+
+            view.estimate.estimator.calculate = delayed
+            view.select('1', True)
+            view.select('2', True)
+            assert await asyncio.to_thread(entered.wait, 2)
+            view.select('1', False)
+            assert '見積りを更新中…' in labels()
+            release.set()
+            async with asyncio.timeout(2):
+                while '保存状態未確認 1 件' not in labels():
+                    await asyncio.sleep(0.01)
+            assert '新規の目安 約 0 件（確認中 1 件を含めると最大 1 件）' in labels()
+            assert not services.accepted
+            view.close()
+    finally:
+        release.set()
+        client.delete()
 
 
 @pytest.mark.asyncio

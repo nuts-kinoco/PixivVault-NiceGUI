@@ -74,7 +74,8 @@ def test_personal_filter_drawer_preserves_search_controls():
             view._toggle_filters()
             assert view.filter_panel.visible and view.filter_toggle.props['aria-expanded'] == 'true'
             controls = [view.bookmarks, view.sort, view.start_date, view.end_date,
-                        view.date, view.include, view.exclude, view.author_max, *view.exclusions.values()]
+                        view.date, view.include.input.parent_slot.parent, view.exclude.input.parent_slot.parent,
+                        view.author_max, *view.exclusions.values()]
             assert all(control.parent_slot.parent is view.filter_panel for control in controls)
             assert view.include.value == 'fixture'
             view._toggle_filters()

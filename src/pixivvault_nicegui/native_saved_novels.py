@@ -78,10 +78,49 @@ class _RetainedNovels:
 
 
 class RetainedNovelLibrary:
-    def __init__(self, locations):
+    def __init__(self, locations, startup=None):
         self.locations = locations
+        self.startup = startup
+        self.startup_failures = 0
+        self._verified = {}
         self._readers = {}
         self._lock = RLock()
+
+    def startup_steps(self, active_owner):
+        for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
+            yield lambda stop_check, root=parent: self._verify_startup_root(root, stop_check)
+
+    def _verify_startup_root(self, parent, stop_check):
+        try:
+            base = assert_native_saved_parent(parent, self.locations.profile_scope) / STORAGE_FOLDER
+            try:
+                native_io_path(base / ROOT_NAMES['novel_download_root']).lstat()
+            except FileNotFoundError:
+                return
+            owner = _RetainedNovels(parent, self.locations)
+            owner._reload()
+            journal = owner._journal
+            rows = []
+            for _, row in sorted(journal['active'].items()):
+                if stop_check():
+                    return
+                proof = row['proof']
+                try:
+                    saved = owner.store.reconcile(proof['relative_receipt'],
+                                                  expected_sha256=proof['sha256']).saved
+                    _require(saved is not None)
+                except (OSError, ValueError):
+                    self.startup_failures += 1
+                else:
+                    rows.append(saved)
+            owner._reload()
+            _require(journal == owner._journal)
+            if not stop_check():
+                with self._lock:
+                    self._readers[parent] = owner
+                    self._verified[parent] = journal, tuple(rows)
+        except (OSError, ValueError):
+            self.startup_failures += 1
 
     def _reader(self, parent):
         owner = self._readers.get(parent)
@@ -91,16 +130,28 @@ class RetainedNovelLibrary:
 
     def owns(self, owner):
         with self._lock:
-            return owner is not None and self._readers.get(getattr(owner, 'parent', None)) is owner
+            return (owner is not None and self._readers.get(getattr(owner, 'parent', None)) is owner
+                    and (self.startup is None or not self.startup.failed))
 
     def read_sources(self, active_owner):
         with self._lock:
             result = []
             for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
                 try:
+                    if self.startup is not None:
+                        if self.startup.failed or parent not in self._verified:
+                            continue
+                        journal, rows = self._verified[parent]
+                        owner = self._readers[parent]
+                        with owner._lock:
+                            owner._reload()
+                            if owner._journal == journal:
+                                result.append((owner, rows))
+                        continue
                     owner = self._reader(parent)
                     result.append((owner, owner.saved_entries()))
                 except (OSError, ValueError):
+                    self._verified.pop(parent, None)
                     self._readers.pop(parent, None)
             return tuple(result)
 
@@ -108,10 +159,12 @@ class RetainedNovelLibrary:
         with self._lock:
             for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
                 try:
+                    if self.startup is not None and (self.startup.failed or parent not in self._verified):
+                        continue
                     owner = self._reader(parent)
                     saved = owner.current(work_id, output_format, chapter_ids=chapter_ids)
                 except (OSError, ValueError):
                     continue
-                if saved is not None:
+                if saved is not None and (self.startup is None or saved in self._verified[parent][1]):
                     return owner, saved
         return None

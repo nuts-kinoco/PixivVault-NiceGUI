@@ -18,6 +18,7 @@ from .managed_downloads import (
     ManagedReceiptSnapshot, _json_unique, _read_bounded, _safe_path,
 )
 from .managed_generations import ManagedGenerations
+from .saved_media_guard import MediaVerificationState
 from .native_profile import (
     ROOT_NAMES, STORAGE_FOLDER, STORAGE_IDENTITY, STORAGE_MARKER,
     _absolute, _assert_chain, _owned_marker,
@@ -58,13 +59,16 @@ class _RetainedArtworks:
     _verify_cache_paths = ManagedPixivDownloads._verify_cache_paths
     _ensure_disk_verify_cache = ManagedPixivDownloads._ensure_disk_verify_cache
     _record_disk_verify_entry = ManagedPixivDownloads._record_disk_verify_entry
-    _invalidate_disk_verify_entry = ManagedPixivDownloads._invalidate_disk_verify_entry
     flush_verify_cache = ManagedPixivDownloads.flush_verify_cache
     _bound_signature = ManagedPixivDownloads._bound_signature
     verify_works_batch = ManagedPixivDownloads.verify_works_batch
     _assert_not_stand_in = ManagedPixivDownloads._assert_not_stand_in
     _verify_receipt = ManagedPixivDownloads._verify_receipt
-    _receipt = ManagedPixivDownloads._receipt
+    _invalidate_disk_verify_entry = ManagedPixivDownloads._invalidate_disk_verify_entry
+
+    def _receipt(self, relative, **options):
+        options.update(recover=False, persist_cache=False)
+        return ManagedPixivDownloads._receipt(self, relative, **options)
     _receipt_signature = staticmethod(ManagedPixivDownloads._receipt_signature)
     _page_is_purged = ManagedPixivDownloads._page_is_purged
     _read_saved_page_proof = ManagedPixivDownloads._read_saved_page_proof
@@ -184,6 +188,9 @@ class NativeSavedArtworks:
         self._historical_candidates = None
         self._lock = RLock()
         self.unavailable_count = 0
+        self._startup_sources = None
+        self._startup_work = {}
+        self.startup_unreadable = ()
 
     def readonly_parents(self, *, has_writer):
         head = (self.active_parent,) if not has_writer and self.active_parent is not None else ()
@@ -216,23 +223,106 @@ class NativeSavedArtworks:
         return reader, reader.catalog_snapshot_tolerant(verify_pages=verify_pages)
 
     def build_startup(self, active_writer, *, priority_work_ids=None, priority_limit: int = 24):
-        """Fast startup build: verify priority works on active writer now, defer remaining."""
+        """Verify a bounded active-first set across read-only and writable roots."""
         from .managed_download_catalog import build_managed_library
+
         if active_writer is not None and not self.previous_parents:
             snap, priority_ids, deferred_ids = active_writer.catalog_snapshot_priority(
                 priority_work_ids=priority_work_ids, priority_limit=priority_limit)
+            self.startup_unreadable = snap.unreadable
             lib, catalog, local = build_managed_library(active_writer, snapshot=snap)
             return lib, catalog, local, priority_ids, deferred_ids
-        # When historical roots exist, use fast priority snapshot on active writer and
-        # receipt-only snapshot on historical roots; full verification completes in background.
-        lib, catalog, local = self.build(active_writer, refresh_retained=True)
-        return lib, catalog, local, tuple(w.work_id for w in lib.works), ()
+
+        with self._lock:
+            sources = []
+            priority_ids, pending = [], {}
+            unavailable = 0
+
+            def scan(owner):
+                snapshot, first, deferred = owner.catalog_snapshot_priority(
+                    priority_work_ids=priority_work_ids,
+                    priority_limit=max(0, priority_limit - len(priority_ids)),
+                    discover_archives=False)
+                sources.append((owner, snapshot))
+                priority_ids.extend(first)
+                for wid in deferred:
+                    pending.setdefault(wid, []).append(owner)
+
+            if active_writer is not None:
+                scan(active_writer)
+            history = self.readonly_parents(has_writer=active_writer is not None)
+            for parent in history:
+                try:
+                    base = assert_native_saved_parent(parent, self.profile_scope) / STORAGE_FOLDER
+                    try:
+                        native_io_path(base / ROOT_NAMES['pixiv_download_root']).lstat()
+                    except FileNotFoundError:
+                        continue  # A root containing only novels or ugoira is legitimate.
+                    owner = _RetainedArtworks(parent, self.profile_scope)
+                    owner._media_verification = MediaVerificationState(initializing=True)
+                    scan(owner)
+                    owner._media_verification.finish_initialization()
+                    self._readers[parent] = owner
+                except (OSError, ValueError):
+                    unavailable += 1
+            self.unavailable_count = unavailable
+            self.startup_unreadable = tuple(item for _, snapshot in sources for item in snapshot.unreadable)
+            self._startup_sources = tuple(sources)
+            self._startup_work = pending
+            self._historical_candidates = {}
+            for owner, snapshot in sources:
+                if isinstance(owner, _RetainedArtworks):
+                    for wid in snapshot.source_pages:
+                        self._historical_candidates.setdefault(wid, []).append(owner.parent)
+            lib, catalog, local = self._merge(sources, {})
+            return lib, catalog, local, tuple(dict.fromkeys(priority_ids)), tuple(pending)
+
+    @property
+    def has_startup_snapshot(self):
+        return self._startup_sources is not None
+
+    def verify_startup_chunk(self, work_ids, *, stop_check=None, flush=False):
+        with self._lock:
+            batches = {}
+            for wid in work_ids:
+                for owner in self._startup_work[wid]:
+                    batches.setdefault(owner, []).append(wid)
+
+        unreadable = []
+        for owner, ids in batches.items():
+            if isinstance(owner, _RetainedArtworks):
+                owner.assert_owned()
+            checked, failed, interrupted = owner.verify_works_batch(ids, stop_check=stop_check, flush=flush)
+            unreadable.extend(failed)
+            if interrupted or checked != len(ids):
+                return 0, tuple(unreadable), True
+        return len(work_ids), tuple(unreadable), False
+
+    def finish_startup(self):
+        """Leave the partial publication only after all background work was checked."""
+        with self._lock:
+            was_pending = self._startup_sources is not None
+            for owner, snapshot in self._startup_sources or ():
+                if isinstance(owner, _RetainedArtworks):
+                    owner.assert_owned()
+                    if (owner._media_verification.has_pending('image')
+                            or owner._generations.state_snapshot()['revision'] != snapshot.revision):
+                        raise ManagedDownloadError('historical media verification generation changed')
+            self._startup_sources = None
+            self._startup_work = {}
+            # The final catalog revalidates live receipt ownership before publishing.
+            # Retained readers are used without startup gates after that point.
+            for owner in self._readers.values():
+                owner._media_verification = None
+            return was_pending
 
     def build(self, active_writer, *, refresh_retained=True):
         from .managed_download_catalog import author_archive_capacity, build_managed_library
         if active_writer is not None and not self.previous_parents:
             return build_managed_library(active_writer)
         with self._lock:
+            if self._startup_sources is not None:
+                return self._merge(self._startup_sources, {})
             sources = []
             if active_writer is not None:
                 sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
@@ -268,25 +358,31 @@ class NativeSavedArtworks:
                     unavailable += 1
             self._historical_candidates = reverse
             self.unavailable_count = unavailable
-            rows, pages, tokens, by_work, by_receipt, unreadable = [], {}, {}, {}, {}, {}
-            for owner, snapshot in sources:
-                for item in snapshot.unreadable:
-                    unreadable.setdefault(item.work_id, item)
-                for relative, receipt, digest in snapshot.receipts:
-                    wid = receipt['work_id']
-                    if wid in by_work:
-                        continue
-                    by_work[wid] = by_receipt[relative, digest] = owner
-                    pages[wid] = snapshot.source_pages[wid]
-                    tokens[wid] = snapshot.work_tokens[wid]
-                    rows.append((relative, receipt, digest))
-            revision = hashlib.sha256(repr(tuple(s.revision for _, s in sources)).encode()).hexdigest()
-            snapshot = ManagedReceiptSnapshot(tuple(rows), MappingProxyType(pages), MappingProxyType(tokens),
-                                              revision, tuple(item for wid, item in unreadable.items() if wid not in by_work))
-            pinned_capacities = {key: capacities[(owner, *key)]
-                                 for key, owner in by_receipt.items() if (owner, *key) in capacities}
-            return build_managed_library(_PinnedArtworkRoutes(by_work, by_receipt, pinned_capacities),
-                                         snapshot=snapshot)
+            return self._merge(sources, capacities)
+
+    @staticmethod
+    def _merge(sources, capacities):
+        from .managed_download_catalog import build_managed_library
+
+        rows, pages, tokens, by_work, by_receipt, unreadable = [], {}, {}, {}, {}, {}
+        for owner, snapshot in sources:
+            for item in snapshot.unreadable:
+                unreadable.setdefault(item.work_id, item)
+            for relative, receipt, digest in snapshot.receipts:
+                wid = receipt['work_id']
+                if wid in by_work:
+                    continue
+                by_work[wid] = by_receipt[relative, digest] = owner
+                pages[wid] = snapshot.source_pages[wid]
+                tokens[wid] = snapshot.work_tokens[wid]
+                rows.append((relative, receipt, digest))
+        revision = hashlib.sha256(repr(tuple(s.revision for _, s in sources)).encode()).hexdigest()
+        snapshot = ManagedReceiptSnapshot(tuple(rows), MappingProxyType(pages), MappingProxyType(tokens),
+                                          revision, tuple(item for wid, item in unreadable.items() if wid not in by_work))
+        pinned_capacities = {key: capacities[(owner, *key)]
+                             for key, owner in by_receipt.items() if (owner, *key) in capacities}
+        return build_managed_library(_PinnedArtworkRoutes(by_work, by_receipt, pinned_capacities),
+                                     snapshot=snapshot)
 
     def reusable(self, selection, *, update_date=None):
         """Only unchanged, byte-verified, fully visible old originals can suppress a save."""

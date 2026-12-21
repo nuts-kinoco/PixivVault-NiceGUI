@@ -311,6 +311,7 @@ async def test_shell_reports_background_failure_and_disables_dependent_navigatio
         def delete(self): self.is_deleted = True
     class Startup:
         ready, failed, background_done = True, False, False
+        background_cancelled = False
         def start(self, _services): pass
         async def drain(self, *, include_background=False):
             if include_background:
@@ -340,7 +341,8 @@ async def test_shell_reports_background_failure_and_disables_dependent_navigatio
 
 
 @pytest.mark.asyncio
-async def test_shell_keeps_pending_notice_until_background_finishes():
+@pytest.mark.parametrize('stale', (False, True))
+async def test_shell_keeps_pending_notice_until_background_finishes(stale):
     from pixivvault_nicegui.ui.shell import DemoShell
     class Control:
         is_deleted = False
@@ -352,15 +354,22 @@ async def test_shell_keeps_pending_notice_until_background_finishes():
     completed = asyncio.Event()
     class Startup:
         ready, failed, background_done = True, False, False
+        background_cancelled = False
         def start(self, _services): pass
         async def drain(self, *, include_background=False):
             if include_background:
                 await completed.wait()
                 self.background_done = True
     startup, notice, reason = Startup(), Control(), Control()
+    generation = object()
     reloads = []
-    shell = SimpleNamespace(closed=False, services=SimpleNamespace(closing=False), _startup=startup,
-        _startup_notice=notice, _startup_preferences_view=SimpleNamespace(opened=True, readonly_reason_label=reason),
+    shell = SimpleNamespace(closed=False, services=SimpleNamespace(
+            closing=False, preferences=object(), preference_consumers=lambda: (), media_startup=startup),
+        _startup=startup, _settings_generation=lambda: generation if startup.background_done else None,
+        _settings_startup_reason=lambda current: DemoShell._settings_startup_reason(current),
+        _startup_notice=notice, _startup_preferences_view=SimpleNamespace(opened=True,
+            sync_startup_editing=lambda token, **options: reason.set_text(
+                '保存作品の確認が終わりました' if token is generation else options['reason'])),
         _startup_bookmarks_host=None, _deferred_startup_tab=None, _cookie_help=Control(),
         _cookie_banner_text=lambda: '', root=nullcontext(), _build_view_history=lambda: None,
         view_history_button=Control(), _preferences_available=lambda: False,
@@ -372,7 +381,13 @@ async def test_shell_keeps_pending_notice_until_background_finishes():
     await asyncio.sleep(0)
     assert not notice.is_deleted and '確認中' in notice.text
     assert '確認中' in reason.text
+    if stale:
+        shell.services.media_startup = Startup()
     completed.set()
     await task
+    if stale:
+        assert not notice.is_deleted and not reloads
+        assert '確認中' in reason.text
+        return
     assert notice.is_deleted and '確認が終わりました' in reason.text
     assert reloads == [{'preserve': True, 'after_viewer': True}]

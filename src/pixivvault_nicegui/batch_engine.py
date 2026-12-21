@@ -337,6 +337,8 @@ class BatchRunEngine:
         self._cond = Condition(RLock())
         self._pause_generation = 0
         self._profile_transition = False
+        self._profile_admission_sealed = False
+        self._profile_shutdown = False
         self._download_state = None
         self._stop = False
         self._paused = False
@@ -353,10 +355,10 @@ class BatchRunEngine:
         return self.state in ('running', 'paused', 'stopping')
 
     @contextmanager
-    def reserve_idle_for_profile(self):
+    def reserve_idle_for_profile(self, *, allow_active=False):
         """Reserve batch admission while native settings switch, including empty-queue waits."""
         with self._cond:
-            reserved = not self.active and not self._profile_transition
+            reserved = (allow_active or not self.active) and not self._profile_transition
             if reserved:
                 self._profile_transition = True
         try:
@@ -369,6 +371,10 @@ class BatchRunEngine:
     @property
     def run_id(self):
         return self._handle.run_id if self._handle is not None else None
+
+    def seal_profile_admission(self):
+        # Called while a profile reservation already excludes another _begin.
+        self._profile_admission_sealed = True
 
     def active_run(self, account_id):
         with self._cond:
@@ -437,6 +443,7 @@ class BatchRunEngine:
         with self._cond:
             handle = self._handle
             if handle is not None:
+                self._profile_shutdown = self._profile_admission_sealed and self.active
                 self._stop_run(handle)
         return self.join(timeout)
 
@@ -479,6 +486,24 @@ class BatchRunEngine:
             return self.start(authors, kind=run.kind, origin=run.origin, target_type=run.target_type or None,
                               preflight=bookmark_refresh, account_id=handle.account_id,
                               verified_bookmark_account=verified, resume_from=handle)
+
+    def restore_save_drain(self, run):
+        """Continue the original durable acceptance under the old root owner."""
+        with self._cond:
+            if self.active or self._handle is not None:
+                raise BatchRunError()
+            handle = run.handle
+            self._verify_owner(handle)
+            authors = self.ledger.reopen_save_drain(handle)
+            self._handle = handle
+            self.kind, self.target_type = run.kind, run.target_type
+            self.state = 'running'
+            self._started = self._monotonic()
+            self._dispatch = None
+            self._profile_admission_sealed = True
+            self._thread = Thread(target=self._execute, args=(handle, authors),
+                                  name='pixivvault-batch', daemon=True)
+            self._thread.start()
 
     def join(self, timeout=None, *, handle: RunHandle | None = None):
         with self._cond:
@@ -566,7 +591,7 @@ class BatchRunEngine:
                 raise ValueError('invalid bookmark visibility')
         if self.port.closing:
             raise RuntimeError('application services are closed')
-        if self._profile_transition:
+        if self._profile_transition or self._profile_admission_sealed:
             raise RuntimeError('save destination is changing')
         if self.active:
             raise RuntimeError('a batch run is already active')
@@ -647,9 +672,9 @@ class BatchRunEngine:
                 self._current = None
                 if index > 1:
                     self._between_authors()
-                self._current = author_id
                 while True:
                     self._check_state()
+                    self._current = author_id
                     try:
                         if self.kind == 'bookmarks':
                             self._process_bookmarks(handle, index, total, author_id, bookmarks)
@@ -674,7 +699,7 @@ class BatchRunEngine:
                         self._author_failed(handle, index, total, author_id, error)
                         break
         except (RunStopped, JobCancelled):
-            outcome = 'stopped'
+            outcome = 'interrupted' if self._profile_shutdown else 'stopped'
             self._close_author(handle, 'stopped', '')
         except AccountMismatch as error:
             outcome, code = 'failed', error.code
@@ -1005,7 +1030,9 @@ class BatchRunEngine:
                             pending_operation = self._dispatch.prepare(handle, candidate, pending_operation)
                     operation_id = pending_operation
                     try:
-                        job_id, _created = self.port.enqueue(candidate, operation_id)
+                        from .native_save_drain import accepted_save_parent
+                        with accepted_save_parent(getattr(self.port, 's', self.port), run_id):
+                            job_id, _created = self.port.enqueue(candidate, operation_id)
                     except RetainedAlreadySaved:
                         if self._dispatch is not None:
                             if scope is not None:

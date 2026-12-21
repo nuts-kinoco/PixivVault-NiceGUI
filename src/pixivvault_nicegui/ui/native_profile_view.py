@@ -223,7 +223,7 @@ class NativeProfileView:
                         chooser = nullcontext()
                     with chooser:
                         if self.active_save_parent is not None:
-                            ui.label('変更は次の保存から反映されます。保存済みの作品は元の場所に残り、そのまま開けます。').classes('pv-field-hint')
+                            ui.label('保存済みの作品は元の場所に残り、そのまま開けます。').classes('pv-field-hint')
                         self.folder_value = ui.label().classes('pv-field-hint break-all').props('data-testid=native-profile-folder-value')
                         self._sync_values()
                         with ui.row().classes('pv-toolbar pv-compact-toolbar'):
@@ -667,6 +667,7 @@ class NativeProfileView:
             return saved
         if self.change_save_folder is not None:
             epoch = self._epoch
+            self.status.set_text('保存先を確認中…')
 
             def on_wait():
                 if self._active and self._epoch == epoch:
