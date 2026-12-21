@@ -1380,60 +1380,7 @@ class RecommendView:
                 displayed = tuple(slot.work for slot in unit) if unit is not None else visible_works
                 work_ids = tuple(dict.fromkeys(work.work_id for work in displayed if not work.deleted))
                 self._viewer_lists[key] = work_ids
-                if kind == 'superlike':
-                    self._render_shared_grid(kind, generation, work_ids, visible_works, unit, data)
-                else:
-                    with ui.element("div").classes("pv-grid w-full").style(f"--pv-max-cols:{MAX_COLUMNS[self.card_size]}"):
-                        for rank,base in enumerate(visible_works):
-                            slot=unit[rank] if unit is not None else None
-                            work=slot.work if slot is not None else base
-                            with ui.column().classes('pv-recommend-tile w-full min-w-0 gap-1').props(
-                                    f'data-testid=recommend-work-{kind}-{work.work_id}'):
-                                with ui.element('div').classes('pv-card pv-focus-ring w-full').props(
-                                        f'tabindex=0 role=button data-testid=recommend-open-{kind}-{work.work_id}') as preview:
-                                    if not work.deleted:
-                                        preview.props['aria-label']='画集ビューアで開く: '+(work.title or 'ID '+work.work_id)
-                                        def open_card(e, w=work.work_id, g=generation, ids=work_ids):
-                                            return self.open_work(w, generation=g, work_ids=ids)
-                                        preview.on('click', open_card)
-                                        preview.on('keydown.enter', open_card,
-                                            js_handler='event => {event.preventDefault();emit();}')
-                                    else:preview.props['aria-label']='表示できません: '+(work.title or 'ID '+work.work_id)
-                                    thumbnail=None
-                                    caption='サムネイル未取得'
-                                    try:
-                                        if self._media is not None:
-                                            thumbnail=self._media.thumbnail_url(base.work_id)
-                                    except Exception:
-                                        caption='画像を表示できません'
-                                    if thumbnail:
-                                        image_factory = loading_image if work == base else ui.image
-                                        image=image_factory(thumbnail).props(
-                                            f'fit=contain loading=lazy no-transition data-testid=recommend-thumb-{kind}-{work.work_id}').classes('pv-thumb')
-                                        image_failure_slot(image)
-                                        if work!=base:
-                                            # Keep the original lazy URL in its original box so
-                                            # image demand and shared LRU recency stay equivalent.
-                                            image.props['img-style']={'opacity':0}
-                                            image.props('no-spinner draggable=false')
-                                            image.on('dragstart', js_handler='event => event.preventDefault()')
-                                            if self._media.saved_display_current(work.work_id):
-                                                data_url=b64encode(slot.image.data).decode('ascii')
-                                                image.style('background-size:contain;background-position:center;background-repeat:no-repeat')
-                                                image.style['background-image']=f'url(data:image/png;base64,{data_url})'
-                                            else:
-                                                self._visual_display=None
-                                    else:
-                                        with ui.element('div').classes('pv-thumb pv-recommend-thumb-empty'):
-                                            ui.icon('image_not_supported')
-                                            ui.label(caption).classes('pv-subtitle')
-                                    with ui.element('div').classes('pv-card-meta'):
-                                        title = work.title or 'ID '+work.work_id
-                                        author = work.author_name or work.author_id
-                                        ui.label(title).classes('pv-card-title').props['title'] = title
-                                        ui.label(author).classes('pv-card-author').props['title'] = author
-                                        if work.deleted:ui.label('⚠ 表示できません').classes('pv-subtitle').props(f'data-testid=recommend-unavailable-{work.work_id}')
-                                self._card_menu(kind,work,generation,preview,data)
+                self._render_shared_grid(kind, generation, work_ids, visible_works, unit, data)
                 if count>self.step:
                     ui.button('畳む',on_click=lambda e,k=key:self.fold(k)).props(
                         'flat dense no-caps data-testid=recommend-collapse')

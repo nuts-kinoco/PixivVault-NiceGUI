@@ -328,3 +328,34 @@ def test_saved_frame_grid_respects_verification_generation_without_image_bytes()
                 view.close()
     finally:
         client.delete()
+
+@pytest.mark.parametrize('kind', ['certain', 'trend_added', 'boosted'])
+def test_grouped_shelves_use_shared_grid_without_changing_order(kind):
+    groups = tuple(SimpleNamespace(key=f'group-{n}', title=f'Group {n}',
+                  works=tuple(Frame(f'slot-{n}-{i}', f'Frame {n}-{i}') for i in range(3)),
+                  exhausted=True) for n in range(2))
+    services = ApplicationServices(1)
+    client = Client(ui.page('/_d4_groups_' + kind))
+    try:
+        with client:
+            view = RecommendView(services)
+            try:
+                view.active = True
+                view._render_generation = 1
+                view.data = dict(order=(kind,), sections={kind: groups}, writable=True,
+                                 can_acquire=False, unavailable=(), collapsed=(),
+                                 certain_group_collapsed=(), added_tags=(), boosted=(), errors={})
+                with view.body:
+                    view._shelf_boxes[kind] = ui.column()
+                view._render_shelf(kind, {})
+                bindings = view._action_bindings[kind]
+                assert len(bindings) == len(groups)
+                for binding, group in zip(bindings, groups):
+                    assert [row['work_id'] for row in binding.grid.props['cards']] == [w.work_id for w in group.works]
+                    assert binding.work_ids == tuple(w.work_id for w in group.works)
+                if kind == 'certain':
+                    assert set(view._certain_buttons) == {g.key for g in groups}
+            finally:
+                view.close()
+    finally:
+        client.delete()

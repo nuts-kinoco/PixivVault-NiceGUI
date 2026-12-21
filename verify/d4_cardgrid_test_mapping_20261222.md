@@ -29,3 +29,9 @@ hide-with-reason and undo, and disabled actions. Image-free tests do not establi
 verification, actual exposure accounting, Native behavior or overall acceptance. The separate
 `test_bookmark_native_startup_20261130.py` imports the old menu helper and remains to be checked in
 the broader regression; passing this 12-check mapping is not a claim about that suite.
+
+## Grouped shelf migration
+
+- `test_hide_with_reason_item_opens_reason_dialog_without_hiding`: the actual grid-origin ID is now asserted against the dialog, and the unchanged hidden-state assertion remains. The browser tests exercise dialog focus restoration.
+- `test_items_without_their_prerequisites_are_disabled_and_keyboard_opens_menu`: all original enabled/disabled assertions remain; the server checks the real opened grid session. `test_certain_shelf_shift_f10_menu_and_focus` now exercises Shift+F10, the rendered disabled entry, Escape and focus in a headless browser instead of invoking a Python listener on an element that no longer exists.
+- `r6-6`: grouped shelves 3 failed before migration. `r6-8`: 39 passed after migration across focused, original recommendation parity and browser tests. The existing grouped shelf controls remain Python-managed, and a CardGrid is created per open group; total element reduction and Native acceptance across the full data set remain unmeasured.

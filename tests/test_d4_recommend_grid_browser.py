@@ -60,7 +60,7 @@ def _serve():
         unavailable: bool = False
 
     @ui.page('/shelf')
-    def shelf():
+    def shelf(kind: str = 'superlike'):
         from pixivvault_nicegui.services import ApplicationServices
         from pixivvault_nicegui.ui.recommend_view import RecommendView
         ui.add_css(CSS)
@@ -68,12 +68,13 @@ def _serve():
         view = RecommendView(services)
         view.active = True
         view._render_generation = 1
-        group = SimpleNamespace(key='frames', title='Frames', works=(Frame(),))
-        view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=False,
-                         can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+        group = SimpleNamespace(key='frames', title='Frames', works=(Frame(),), exhausted=True)
+        view.data = dict(order=(kind,), sections={kind: (group,)}, writable=False,
+                         can_acquire=False, unavailable=(), collapsed=(), boosted=(),
+                         added_tags=(), certain_group_collapsed=(), errors={})
         with view.body:
-            view._shelf_boxes['superlike'] = ui.column()
-        view._render_shelf('superlike', {})
+            view._shelf_boxes[kind] = ui.column()
+        view._render_shelf(kind, {})
 
     @ui.page('/shelf-actions')
     def shelf_actions(observed: bool = False, extras: bool = False):
@@ -208,6 +209,19 @@ def test_actual_shelf_opens_menu_and_blocks_unavailable_pixiv_actions(page):
     expect(bookmark).to_have_attribute('aria-disabled', 'true')
     page.keyboard.press('Escape')
     expect(trigger).to_be_focused()
+
+
+def test_certain_shelf_shift_f10_menu_and_focus(page):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf?kind=certain')
+    card = page.get_by_test_id('recommend-open-certain-slot-a')
+    expect(card).to_be_visible()
+    card.focus()
+    card.press('Shift+F10')
+    expect(page.get_by_test_id('recommend-pixiv-context-certain-slot-a')).to_be_visible()
+    expect(page.get_by_test_id('recommend-action-certain-slot-a-bookmark')).to_have_attribute('aria-disabled', 'true')
+    page.keyboard.press('Escape')
+    expect(card).to_be_focused()
 
 
 def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):

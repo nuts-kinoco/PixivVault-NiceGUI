@@ -350,11 +350,11 @@ async def test_hide_with_reason_item_opens_reason_dialog_without_hiding(tmp_path
     try:
         with client:
             view = await open_view(services)
-            card = next(n for n in view.body.descendants()
-                        if n.props.get('data-testid') == 'recommend-open-certain-12')
-            await click(item(view, 'certain', '12', '出さない（理由をつける）'), args=True)
+            choice = item(view, 'certain', '12', '出さない（理由をつける）')
+            await click(choice, args=True)
             assert view.hide_dialog.value and view._pending_hide[0] == '12'
-            assert view.hide_dialog.props['data-pv-focus-origin'] == card.html_id
+            assert view.hide_dialog.props['data-pv-focus-origin'] == (
+                f'{choice.binding.grid.html_id}-recommend-origin-{choice.sequence}')
             assert '12' not in services.recommendations.snapshot()['hidden_works']
             view.close()
     finally:
@@ -501,16 +501,9 @@ async def test_items_without_their_prerequisites_are_disabled_and_keyboard_opens
                 assert not item(view, 'certain', '12', label).enabled, label
             assert item(view, 'certain', '12', '作者の作品一覧へ飛ぶ').enabled
             assert item(view, 'certain', '12', 'pixivで作品ページを開く').enabled
-            card = next(n for n in view.body.descendants()
-                        if n.props.get('data-testid') == 'recommend-open-certain-12')
-            listener = next(e for e in card._event_listeners.values()
-                            if e.type == 'keydown' and e.js_handler and 'F10' in e.js_handler)
-            menu = next(n for n in view.body.descendants()
-                        if n.props.get('data-testid') == 'recommend-pixiv-context-certain-12')
-            opened = []
-            monkeypatch.setattr(menu, 'open', lambda: opened.append(1))
-            listener.handler(NS(args=None))
-            assert opened == [1]
+            # Shift+F10 and focus restoration are exercised in the browser on this shelf.
+            menu_item = item(view, 'certain', '12', '作者の作品一覧へ飛ぶ')
+            assert menu_item.binding.grid.props['recommend_menu_state']['work_id'] == '12'
             view.close()
     finally:
         client.delete()
