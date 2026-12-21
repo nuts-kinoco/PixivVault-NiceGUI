@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from pixivvault_nicegui import pixiv_read_client, request_policy
-from pixivvault_nicegui.job_service import JobCancelled, JobContext
+from pixivvault_nicegui.job_service import JobCancelled, JobContext, JobService
 from pixivvault_nicegui.managed_network_stop_gate import (
     ManagedNetworkGateBusy, ManagedNetworkStopGate, ManagedNetworkStopped,
 )
@@ -47,7 +47,9 @@ class Job(Condition):
     def __init__(self, clock):
         super().__init__()
         self.clock = clock
-        self.service = SimpleNamespace(_jobs={'job': self}, _closing=False, _fatal=False, _condition=self)
+        self.service = SimpleNamespace(_jobs={'job': self}, _closing=False, _fatal=False,
+                                       _condition=self, _native_drain=None)
+        self.service._check_save_generation = lambda job: JobService._check_save_generation(self.service, job)
         self.context = JobContext(self.service, 'job', self.attempt)
         self.on_wait = self.resume
 

@@ -279,6 +279,7 @@ def test_queue_fallback_preserves_a_backlog_when_account_changes(tmp_path, switc
         svc.batch_runs = None
         svc.author_media = None
         svc.jobs = NS(snapshot=lambda: ())
+        svc._require_save_admission = lambda: ApplicationServices._require_save_admission(svc)
         svc.release_managed_owner = lambda owner: None
         calls = []
         def saved_snapshot():

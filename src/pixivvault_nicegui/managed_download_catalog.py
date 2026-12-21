@@ -325,11 +325,12 @@ class ManagedDownloadCatalog:
 
     def preload_permitted(self, work_id, page_no):
         """Speculation may use only a previously verified saved generation."""
-        from .saved_media_guard import media_status, VERIFIED
+        from .saved_media_guard import verification_state
         with self._lock:
             (relative, _, digest), _ = self._entry(work_id, page_no, 'view')
-        return media_status(self._writer, 'image', work_id,
-                            generation=(relative, digest)) == VERIFIED
+        owner = self.receipt_owner(relative, digest)
+        state = verification_state(owner)
+        return state is not None and state.is_verified_generation('image', work_id, (relative, digest))
 
     def preload_requires_background(self, work_id, page_no):
         return True

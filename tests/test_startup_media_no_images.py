@@ -20,7 +20,7 @@ async def test_priority_finishes_before_deferred_chunks():
     def verify(chunk, *, stop_check, flush):
         assert not stop_check()
         calls.append(('chunk', tuple(chunk), flush))
-        return len(chunk), False, False
+        return len(chunk), (), False
 
     async def refresh_all():
         calls.append(('publish',))

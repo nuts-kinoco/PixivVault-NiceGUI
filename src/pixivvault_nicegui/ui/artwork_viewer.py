@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from nicegui import ui
 
-from .management_dialog import bind_menu_open_focus, dismiss_focus_js, install_focus_recovery
+from .management_dialog import bind_menu_open_focus, dismiss_focus_js, focus_region, install_focus_recovery
 from .display_time import format_local_date_or_time
 
 from ..models import Artwork
@@ -81,8 +81,9 @@ class ArtworkViewer:
                     self.bookmark_button = self._unavailable_action("favorite_border", "ブクマ", "ブックマーク")
                     self.follow_button = self._unavailable_action("person_add", "フォロー", "作者フォロー")
                     with ui.button(icon='more_vert', color=None).classes('pv-hit28').props(
-                            'flat round aria-label=作品メニュー data-testid=viewer-work-menu'):
-                        with bind_menu_open_focus(ui.menu()).props(remove='no-refocus'):
+                            'flat round aria-label=作品メニュー data-testid=viewer-work-menu') as work_menu_button:
+                        with bind_menu_open_focus(ui.menu()) as work_menu:
+                            focus_region(work_menu, work_menu_button)
                             if on_spread is not None:
                                 self.spread_menu = PageMenuItem('見開き', on_click=lambda: on_spread('viewer_layout')).props(
                                     'role=menuitemcheckbox aria-checked=false data-testid=viewer-spread-menu').classes('pv-spread-menu')

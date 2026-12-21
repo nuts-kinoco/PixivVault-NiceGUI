@@ -452,6 +452,7 @@ def test_scheduled_save_preflight_waits_for_contention(tmp_path, monkeypatch):
     services = SimpleNamespace(
         closing=False, batch_runs=None, managed_network_stop=gate,
         managed_downloads=object(), jobs=object(), live_client=object())
+    services._require_save_admission = lambda: ApplicationServices._require_save_admission(services)
     with ThreadPoolExecutor(1) as pool:
         with hold_gate(gate):
             result = pool.submit(ApplicationServices.dispatch_author_check, services, ledger, 'fixture', Event(),

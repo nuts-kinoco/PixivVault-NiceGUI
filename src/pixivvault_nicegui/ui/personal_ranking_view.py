@@ -613,12 +613,16 @@ class PersonalRankingView(RankingView):
                 self._search_failure_notice = '前回の検索では借用アカウントを利用できませんでした。'
             retry_button.set_enabled(requestable)
         self.tags.set_enabled(self._failed_vault_epoch is None)
-        self.r18.set_enabled(self._r18_route_supported() and not self._stop_guidance())
+        r18_enabled = self._r18_route_supported() and not self._stop_guidance()
+        if self.r18.enabled != r18_enabled:
+            self.r18.set_enabled(r18_enabled)
         if self.r18.enabled:
-            self.r18.props.pop('aria-describedby', None)
+            if 'aria-describedby' in self.r18.props:
+                self.r18.props.pop('aria-describedby')
             self.r18_tooltip.set_text('R-18を含める')
         else:
-            self.r18.props['aria-describedby'] = self.r18_reason.html_id
+            if self.r18.props.get('aria-describedby') != self.r18_reason.html_id:
+                self.r18.props['aria-describedby'] = self.r18_reason.html_id
             self.r18_tooltip.set_text(BORROWED_R18_REASON)
         has_tags = bool(self.selected_tags())
         availability_changed = self.access_panel.visible != bool(guidance)

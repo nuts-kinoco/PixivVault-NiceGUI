@@ -49,8 +49,8 @@ def deferred_owner():
 def test_deferred_ugoira_not_exposed_after_background_factory(deferred_owner, consumer):
     owner, _ = deferred_owner
     owner._background_recover_steps()
-    owner.entry = lambda job: {'job_id': job.job_id, 'spec': owner._spec(job.target_id),
-                               'proof': {'receipt': job.result}}
+    owner.entry = lambda job, *, checkpoint=None: {
+        'job_id': job.job_id, 'spec': owner._spec(job.target_id), 'proof': {'receipt': job.result}}
     if consumer == 'completed':
         assert [job.job_id for job in owner._completed_jobs()] == ['priority']
     elif consumer == 'count':
@@ -300,7 +300,7 @@ def test_producer_entry_is_not_public_until_job_finishes(monkeypatch):
     owner.jobs = SimpleNamespace(retained_job=lambda _: real_job)
     owner._spec = lambda _: {'work_id': '1', 'output': 'frames', 'author_id': '2',
                              'title': 'test', 'author': 'test'}
-    owner._load = lambda _: None
+    owner._load = lambda _target, _checkpoint: None
     owner._verified_result = lambda *_: 'media/frames/receipt.json'
     monkeypatch.setattr(ugoira_practical, '_read_bounded', lambda *_: b'{}')
     monkeypatch.setattr(bookmark_projection, '_read_bounded', lambda *_: b'{"frames":[]}')
@@ -527,6 +527,31 @@ def test_low_level_saved_media_call_sites_are_audited():
     for key, gate in gates.items():
         assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                    and node.func.id == gate for node in ast.walk(functions[key])), key
+
+    # A pinned catalog can route to either the current writer or a retained root.
+    # Speculative frames and derived results must use the receipt owner's proof.
+    generation_gates = {
+        ('managed_download_catalog.py', 'ManagedDownloadCatalog.preload_permitted'):
+            {'receipt_owner', 'verification_state', 'is_verified_generation'},
+        ('discovery_similarity.py', 'verified_pages'): {'is_verified_generation'},
+        ('discovery_similarity.py', 'VerifiedSimilaritySearch.search'):
+            {'verification_state', 'catalog_snapshot_tolerant', '_proof'},
+        ('discovery_similarity.py', 'VerifiedSimilaritySearch.page_available'):
+            {'verification_state', 'catalog_snapshot_tolerant', 'verified_pages'},
+        ('unread_ledger.py', 'UnreadCoordinator._catalog'):
+            {'verification_state', 'is_checked_generation', 'is_verified_generation'},
+        ('derived_tags.py', 'SavedTagBackfill._identities'):
+            {'verification_state', 'is_verified_generation'},
+        ('derived_tags.py', 'SavedTagBackfill._current'):
+            {'verification_state', 'is_verified_generation'},
+        ('native_profile_activation.py', 'NativeMediaStartup.settings_generation'): {'all_verified'},
+    }
+    for key, required in generation_gates.items():
+        calls = {node.func.id if isinstance(node.func, ast.Name) else node.func.attr
+                 for node in ast.walk(functions[key]) if isinstance(node, ast.Call)
+                 and isinstance(node.func, (ast.Name, ast.Attribute))}
+        assert required <= calls, (key, required - calls)
+
     preload = functions['managed_download_catalog.py', 'ManagedDownloadCatalog.preload_blob_valid']
     assert sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                and node.func.attr == 'preload_permitted' for node in ast.walk(preload)) == 2

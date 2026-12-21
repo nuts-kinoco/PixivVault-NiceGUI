@@ -270,7 +270,8 @@ def test_partial_catalog_does_not_emit_a_final_corruption_count():
         _remote_images=lambda *_args, **_kwargs: None, _legacy_preview_images=lambda *_args, **_kwargs: None,
         _last_logged_unreadable_works=(), shared_log=SimpleNamespace(
             append=lambda text, **kwargs: messages.append((text, kwargs))),
-        discovery=None, local_tag_view=None, closing=False)
+        discovery=None, local_tag_view=None, closing=False,
+        schedule_unread_initialization=lambda: None)
     services.managed_unreadable_notice = lambda: ApplicationServices.managed_unreadable_notice(services)
     services._log_managed_unreadable = lambda: ApplicationServices._log_managed_unreadable(services)
     ApplicationServices._publish_managed_library(services, object(), catalog, (), legacy_snapshot=None,

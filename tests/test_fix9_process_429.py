@@ -148,6 +148,7 @@ def test_open_manual_page_refreshes_when_rate_stop_changes():
     view._loaded = False
     view._last_rate_stopped = False
     view._events = Queue()
+    view.estimate = SimpleNamespace(update=lambda: None)
     view.sync_engine = lambda: False
     calls = []
     view.render_list = lambda: calls.append('list')

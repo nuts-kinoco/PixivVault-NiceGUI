@@ -51,8 +51,7 @@ def _numpy():
         import numpy as np
     except ImportError:
         return None
-    if (hasattr(np, 'frombuffer') and hasattr(np, 'dot')
-            and hasattr(np, 'argpartition') and hasattr(np, 'einsum')
+    if (hasattr(np, 'frombuffer') and hasattr(np, 'argpartition') and hasattr(np, 'einsum')
             and hasattr(np, 'isfinite')):
         return np
     return None
@@ -206,9 +205,9 @@ def _score_block(block_vecs, query_vec, dim: int, *, indices=None, np_mod=None):
         target = block_vecs if indices is None else block_vecs[indices]
         if target.shape[0] == 0:
             return np_mod.empty((0,), dtype=np_mod.float32)
-        scores = np_mod.dot(target, query_vec)
-        if scores.dtype != np_mod.float32:
-            scores = scores.astype(np_mod.float32, copy=False)
+        # Accumulate before rounding to float32, as in the sumprod fallback.
+        # Float32 BLAS accumulation also changes with the selected row shape.
+        scores = np_mod.einsum('ij,j->i', target, query_vec, dtype=np_mod.float64).astype(np_mod.float32)
         if not bool(np_mod.all(np_mod.isfinite(scores))):
             raise ValueError('invalid embedding score')
         return scores

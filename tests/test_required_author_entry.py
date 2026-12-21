@@ -11,6 +11,7 @@ from pixivvault_nicegui.recommendation_state import RecommendationController, Re
 from pixivvault_nicegui.ui.author_browse_view import AuthorBrowseView
 from pixivvault_nicegui.ui.recommend_view import RecommendView
 from test_ranking_ui import Pin
+from test_x_ctx_recommend_20261118 import click, ctx_items
 from dataclasses import replace
 
 
@@ -48,15 +49,15 @@ async def test_recommend_context_author_entry_opens_without_enqueue_and_guards_o
         with client:
             view=RecommendView(s);view.active=True
             await view.refresh()
-            buttons=[n for n in view.body.descendants() if n.props.get('data-testid')=='recommend-author-superlike-11']
+            buttons = [entry for entry in ctx_items(view, 'superlike', '11')
+                       if entry.props.get('data-testid') == 'recommend-author-superlike-11']
             assert len(buttons)==1
-            generation=view._render_generation
-            await view.open_author_page('11',generation=generation)
+            await click(buttons[0])
             assert view._author_browser.visible and view._author_browser.author_id=='91'
             assert not accepted
             view._author_browser.hide();view.render()
             before=list(calls)
-            await view.open_author_page('11',generation=generation)
+            await click(buttons[0])
             assert calls==before and not view._author_browser.visible
             view.close()
     finally:client.delete();s.close()

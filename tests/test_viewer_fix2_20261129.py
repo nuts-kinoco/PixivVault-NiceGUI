@@ -124,7 +124,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
     sql = {
         'author_media.py': 'db', 'batch_runs.py': 'c connection self._connection',
         'bookmark_cache_store.py': 'self._db', 'browser_cookie_source.py': 'connection',
-        'capacity_cache.py': 'db self._db', 'discovery_engine.py': 'db.conn',
+        'capacity_cache.py': 'db self._db', 'derived_tags.py': 'self._conn', 'discovery_engine.py': 'db.conn',
         'discovery_learning.py': 'conn db.conn', 'discovery_seed.py': 'conn db.conn target.conn',
         'discovery_settings.py': 'conn', 'duplicate_inspection.py': 'conn',
         'extension_application.py': 'db', 'extension_cookie_store.py': 'connection db',
@@ -138,8 +138,11 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         'managed_network_stop_history_readonly.py': 'conn', 'managed_scheduler.py': 'self._db',
         'managed_similarity.py': 'connection self._conn', 'managed_stop_migration.py': 'c con',
         'metadata_ledger.py': 'self._db', 'native_profile.py': 'connection self._connection',
+        'native_queue_handoff.py': 'connection store.connection',
+        'native_save_drain.py': 'connection', 'native_saved_ugoira.py': 'conn',
         'preferences.py': 'self._conn', 'recommendation_state.py': 'conn self.db',
-        'services.py': 'conn', 'similar_saved.py': 'connection', 'visual_preference_store.py': 'db',
+        'services.py': 'conn', 'similar_saved.py': 'connection', 'unread_ledger.py': 'self._conn',
+        'visual_preference_store.py': 'db',
         'legacy/database.py': 'conn self.conn',
     }
     expected = {
@@ -154,6 +157,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
             'author_media.py': 'self self', 'batch_engine.py': 'media',
             'managed_novel_jobs.py': 'self.store self.store self.store', 'managed_scheduler.py': 'self self self self',
             'managed_ugoira.py': 'self.frames', 'services.py': 'self.author_media self.author_media',
+            'native_saved_novels.py': 'NovelExportStore self.store owner.store',
             'ui/pixiv_action_request.py': 'self.actions',
         },
         'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},

@@ -143,6 +143,47 @@ def _serve():
         view.active = True
         await view.refresh()
 
+    @ui.page('/integrated-library')
+    def integrated_library():
+        from pixivvault_nicegui.saved_media_guard import VERIFIED, MediaVerificationState
+        from pixivvault_nicegui.services import ApplicationServices
+        from pixivvault_nicegui.ui.library_view import LibraryView
+        from pixivvault_nicegui.ui.recommend_view import RecommendView
+
+        ui.add_css(CSS)
+        services = ApplicationServices(120)
+        app.on_shutdown(services.close)
+        work = services.library_snapshot().work_for_id('demo-0060').artwork
+        receipt = ('receipt', {'work_id': work.work_id}, 'proof')
+        catalog = SimpleNamespace(receipts=(receipt,), source_pages={work.work_id: (0, 1, 2)}, revision=1)
+        proof = MediaVerificationState()
+        proof.mark('image', work.work_id, VERIFIED, generation=(receipt[0], receipt[2]))
+
+        def search(work_id, page_no, *, allowed_page_keys, **_):
+            assert (work_id, page_no) == (work.work_id, 2)
+            assert (work_id, page_no) in allowed_page_keys
+            return {'status': 'ok', 'pool_size': 1, 'results': []}
+
+        services.similarity_source = SimpleNamespace(search=search, close=lambda: None)
+        with ui.column().classes('pv-content').style('height:90vh'):
+            library = LibraryView(services, navigation_view='downloaded')
+            library.open_author('demo-author-01')
+            binding = library.similarity.verified_search
+            binding.writer = SimpleNamespace(_media_verification=proof,
+                                             catalog_snapshot_tolerant=lambda **_: catalog)
+            view = RecommendView(services, on_open=library.open_saved_work)
+        frame = Frame(work_id=work.work_id, title=work.title, author_id=work.author_id,
+                      author_name=work.author)
+        group = SimpleNamespace(key='frames', title='Frames', works=(frame,), exhausted=True)
+        view.active = True
+        view._render_generation = 1
+        view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=False,
+                         can_acquire=False, unavailable=(), collapsed=(), boosted=(),
+                         added_tags=(), certain_group_collapsed=(), errors={})
+        with view.body:
+            view._shelf_boxes['superlike'] = ui.column()
+        view._render_shelf('superlike', {})
+
     @ui.page('/queue-layout')
     def queue_layout():
         from pixivvault_nicegui.job_service import JobSnapshot
@@ -213,6 +254,55 @@ def page(tmp_path):
                 if server.poll() is None:
                     server.terminate()
                     server.wait(timeout=10)
+
+
+def test_integrated_spread_menu_and_dialog_restore_focus(page):
+    browser, expect = page
+    browser.route('**/media/**', lambda route: route.fulfill(status=404))
+    browser.goto(ORIGIN + '/integrated-library')
+    card = browser.locator('.pv-library-page-card[data-work-id="demo-0060"][data-page-no="1"]')
+    card.press('Enter')
+    viewer = browser.get_by_test_id('library-viewer')
+    expect(viewer).to_be_visible()
+    toggle = viewer.get_by_test_id('viewer-spread')
+    toggle.click()
+    expect(toggle).to_have_attribute('aria-pressed', 'true')
+    menu = viewer.get_by_test_id('viewer-work-menu')
+    toggle.focus()
+    browser.set_viewport_size({'width': 700, 'height': 800})
+    expect(menu).to_be_focused()
+    menu.click()
+    spread = browser.get_by_test_id('viewer-spread-menu').filter(visible=True)
+    expect(spread).to_have_attribute('aria-checked', 'true')
+    spread.click()
+    expect(menu).to_be_focused()
+    menu.click()
+    expect(spread).to_have_attribute('aria-checked', 'false')
+    browser.keyboard.press('Escape')
+    expect(menu).to_be_focused()
+    browser.keyboard.press('Escape')
+    expect(card).to_be_focused()
+
+
+def test_integrated_recommend_grid_opens_saved_viewer_then_library_similarity(page):
+    browser, expect = page
+    browser.route('**/media/**', lambda route: route.fulfill(status=404))
+    browser.goto(ORIGIN + '/integrated-library')
+    trigger = browser.get_by_test_id('recommend-pixiv-context-superlike-demo-0060-open')
+    trigger.click()
+    saved = browser.get_by_text('保存済みを開く', exact=True)
+    expect(saved).to_be_visible()
+    saved.click()
+    viewer = browser.get_by_test_id('library-viewer')
+    expect(viewer).to_be_visible()
+    viewer.get_by_test_id('viewer-close').click()
+    card = browser.locator('.pv-library-page-card[data-work-id="demo-0060"][data-page-no="1"]')
+    similar = card.get_by_test_id('library-similar-open')
+    similar.press('Enter')
+    expect(browser.get_by_test_id('similar-status')).to_have_text('条件に合う保存作品がありません')
+    expect(viewer).to_be_hidden()
+    browser.keyboard.press('Escape')
+    expect(similar).to_be_focused()
 
 
 def test_anonymous_recommend_slot_keyboard_menu_and_focus(page):

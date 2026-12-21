@@ -136,6 +136,9 @@ class ViewerController:
                 ['input','textarea','select'].includes(tag) || event.target?.isContentEditable) return;
             const key = event.key.toLowerCase();
             if (!['arrowleft','arrowright','pageup','pagedown','i','tab','escape'].includes(key)) return;
+            const menu = window.pvMenuOrigin;
+            if (key === 'escape' && menu && event.currentTarget.contains(menu.ref.deref()) &&
+                document.getElementById(menu.id)?.getClientRects().length) return;
             // Details and close are ordered by the same server-side viewer state.
             event.preventDefault(); event.stopPropagation(); emit(key);
         }""")

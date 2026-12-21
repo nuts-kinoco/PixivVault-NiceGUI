@@ -3482,7 +3482,7 @@ class ApplicationServices:
         # Resuming or retrying an already-published row cannot bypass an
         # unresolved folder handoff receipt after a process restart.
         if (getattr(self, '_native_handoff_hold_all', False)
-                or job.target_id in getattr(self, '_native_handoff_targets', ())):
+                or getattr(job, 'target_id', None) in getattr(self, '_native_handoff_targets', ())):
             return False
         if not ApplicationServices._restored_job_account_matches(self, job):
             return False

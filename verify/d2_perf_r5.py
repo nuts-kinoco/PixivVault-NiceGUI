@@ -72,15 +72,16 @@ def main():
     setup = time.perf_counter() - started
     print(f'build_seconds={setup:.3f} pages={count} dimensions=1024 kinds=2', flush=True)
     baseline, previous_peak = memory()
-    begin = time.perf_counter()
-    rows = index.snapshot_rows(snapshot)
-    snapshot_time = time.perf_counter() - begin
-    begin = time.perf_counter()
-    result = search_similar_encoded(rows[COMPOSITION], ('1', 1), allowed_page_keys=allowed)
-    rank_time = time.perf_counter() - begin
-    print(f'snapshot_seconds={snapshot_time:.3f} ranking_seconds={rank_time:.3f} results={len(result["results"])}', flush=True)
-    del rows, result
-    gc.collect()
+    if '--search-only' not in sys.argv[3:]:
+        begin = time.perf_counter()
+        rows = index.snapshot_rows(snapshot)
+        snapshot_time = time.perf_counter() - begin
+        begin = time.perf_counter()
+        result = search_similar_encoded(rows[COMPOSITION], ('1', 1), allowed_page_keys=allowed)
+        rank_time = time.perf_counter() - begin
+        print(f'snapshot_seconds={snapshot_time:.3f} ranking_seconds={rank_time:.3f} results={len(result["results"])}', flush=True)
+        del rows, result
+        gc.collect()
     shared = CombinedSimilaritySource(None, index, writer=writer)
     for mode in ('fresh_source', 'reused_source'):
         timings = []
