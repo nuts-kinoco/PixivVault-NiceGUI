@@ -177,3 +177,44 @@ def test_untracked_managed_page_is_not_speculatively_read(tmp_path, monkeypatch)
         registry.close()
         cache.close()
         writer.close()
+
+
+@pytest.mark.asyncio
+async def test_managed_shelf_head_rechecks_complete_work(tmp_path):
+    import httpx
+    from fastapi import FastAPI
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.managed_download_catalog import build_managed_library
+    from pixivvault_nicegui.media import DemoImageCatalog
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+    from test_managed_downloads import create, Job, Context
+
+    writer, _ = create(tmp_path)
+    relative = writer.run(Job(), Context())
+    row = writer.saved_receipts()[0]
+    _, catalog, _ = build_managed_library(writer)
+    writer._media_verification = MediaVerificationState()
+    writer._media_verification.mark('image', '123', VERIFIED, generation=(relative, row[2]))
+    cache = SharedImageCache(max_bytes=1024 * 1024)
+    registry = LibraryImageRegistry(DemoImageCatalog(()), shared_cache=cache)
+    registry.publish(catalog, None)
+    pin = registry.acquire()
+    try:
+        assert pin.warm_shelf_page('123', 0, lambda: True)
+        _, identity = pin.shelf_source_page('123', 0)
+        url = pin.url('123', 0, 'view') + '&shelf_media=' + identity + '&verified_view=1'
+        app = FastAPI()
+        register_media_routes(app, registry)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url='http://127.0.0.1') as client:
+            assert (await client.head(url)).status_code == 200
+            sibling = writer.root / relative.rsplit('/', 1)[0] / row[1]['files'][1]['name']
+            sibling.write_bytes(b'corrupt')
+            assert (await client.head(url)).status_code in (404, 503)
+    finally:
+        pin.close()
+        registry.close()
+        cache.close()
+        writer.close()
