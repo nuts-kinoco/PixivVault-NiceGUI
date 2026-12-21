@@ -585,6 +585,9 @@ class ApplicationServices:
         self._managed_save_revision = 0
         self._managed_library_revision = 0
         self._managed_catalog_snapshot = None
+        from .download_estimate import DownloadEstimator
+        self.download_estimator = DownloadEstimator()
+        self._estimate_minimum_gap = None
         self._managed_catalog_reader = None
         self._managed_unreadable_works = ()
         self._last_logged_unreadable_works = ()
@@ -1466,6 +1469,10 @@ class ApplicationServices:
             self._request_retry = previous._request_retry
             self._request_retry.rebind(settings, check_gate=check_gate)
         self._request_admission = admission
+        try:
+            self._estimate_minimum_gap = admission.minimum_spacing(admission._interval_seconds())
+        except (OSError, ValueError, RuntimeError):
+            self._estimate_minimum_gap = None
         readers = (self.live_client, getattr(self.novel_fixture_source, '_reader', None),
                    getattr(self.ugoira_source, 'reader', None))
         for reader in readers:
@@ -1604,6 +1611,9 @@ class ApplicationServices:
         if self.closing or self.preferences is None:
             return
         snapshot = self.preferences.snapshot() if snapshot is None else snapshot
+        from .request_policy import RequestAdmission
+        interval = snapshot.values.get('download_interval')
+        self._estimate_minimum_gap = RequestAdmission.minimum_spacing(float(interval)) if interval is not None else None
         self._apply_display_image_concurrency(snapshot)
         self._sync_pixiv_actions(snapshot)
         self._sync_metadata_auto()
@@ -2698,6 +2708,20 @@ class ApplicationServices:
         return tuple(record for record in self.complete_bookmark_records()
             if record.kind == "illustration" and record.illustration_type in (0, 1)
             and record.page_count_known)
+
+    def download_estimate_sources(self):
+        from .download_estimate import EstimateSources
+
+        startup = self.media_startup
+        retained = self._native_saved_artworks
+        catalog = self._managed_catalog_snapshot
+        revision = self._managed_save_revision
+        if revision != self._managed_library_revision or (startup is not None and startup.failed):
+            catalog = None
+        complete = (catalog is not None and (startup is None or startup.background_done)
+                    and (retained is None or retained.unavailable_count == 0))
+        return EstimateSources(catalog, self.library, self._remote_records, revision, complete,
+                               self._estimate_minimum_gap)
 
     @staticmethod
     def _direct_owner(owner):

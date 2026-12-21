@@ -27,6 +27,8 @@ from ..following_sync import subscribe_owner_on_loop
 from .. import unified_download_state as U
 from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
 from .action_controls import secondary_button
+from ..download_estimate import EstimateSelection
+from .download_estimate import DownloadEstimatePanel
 
 PAGE_SIZE = 50
 BODY_MIN_H = 240            # 元 BODY_MIN_H: 左右カラムがこれを下回ったら詳細を自動で閉じる
@@ -517,6 +519,7 @@ class UnifiedDownloadView:
                 ui.element("div").classes("pv-ud-grow")
                 self.favorite_add_button = self._tool_button("playlist_add", "☆を対象にする",
                                                              "unified-favorite-add", self.add_favorites_to_targets)
+            self.estimate = DownloadEstimatePanel(self.services)
             with ui.element("div").classes("pv-ud-runrow").props("data-testid=unified-runrow"):
                 self.type_button = ui.element("button").classes("pv-ud-sq pv-focus-ring pv-ud-type").props(
                     "type=button data-testid=unified-type data-dim=false")
@@ -1329,6 +1332,7 @@ class UnifiedDownloadView:
         """0.4 秒ごと: エンジンの進捗イベントを取り込み、状態を画面へ写す。UI スレッドで呼ぶ。"""
         if self.closed or not self.active:
             return
+        self.estimate.update()
         if not self._starting() and self._loaded and (self._counts_task is None or self._counts_task.done()):
             revision = self._settled_save_revision()
             if revision is not None and revision not in (self._counts_revision, self._counts_failed_revision):
@@ -1702,6 +1706,9 @@ class UnifiedDownloadView:
     def render_controls(self):
         if self.closed:
             return
+        visibility = tuple(v for v, on in (('show', self.bm_show), ('hide', self.bm_hide)) if on)
+        self.estimate.update(EstimateSelection(visibility=visibility) if self.mode == 'bookmark' else
+                             EstimateSelection(authors=tuple(self.target_ids()), target_type=self.target_type))
         if self.running:
             self.root.classes(add="pv-ud-running")
         else:
@@ -1930,6 +1937,7 @@ class UnifiedDownloadView:
             return
         self.closed = True
         self.active = False
+        self.estimate.close()
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None

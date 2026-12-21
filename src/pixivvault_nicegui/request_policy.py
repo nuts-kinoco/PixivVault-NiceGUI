@@ -771,9 +771,14 @@ class RequestAdmission:
             raise ValueError('invalid request interval')
         return seconds
 
+    @staticmethod
+    def minimum_spacing(seconds):
+        return seconds * 0.8
+
     def _jitter_interval(self, seconds):
-        spacing = self.jitter(seconds * 0.8, seconds * 1.2)
-        if not math.isfinite(spacing) or not seconds * 0.8 <= spacing <= seconds * 1.2:
+        minimum = self.minimum_spacing(seconds)
+        spacing = self.jitter(minimum, seconds * 1.2)
+        if not math.isfinite(spacing) or not minimum <= spacing <= seconds * 1.2:
             raise ValueError('invalid interval jitter')
         return spacing
     def _defer_for_interactive(self,deadline,start):
