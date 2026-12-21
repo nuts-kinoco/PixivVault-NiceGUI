@@ -6,6 +6,12 @@ import pytest
 from nicegui import Client, core, ui
 
 from pixivvault_nicegui.services import ApplicationServices
+from pixivvault_nicegui.recommendation_media import RecommendationMediaSnapshot, RecommendationVisual
+from pixivvault_nicegui.library_media_registry import PinnedLibraryImages
+from pixivvault_nicegui.saved_media_guard import (CORRUPT, PENDING, VERIFIED, MediaVerificationState,
+                                                 require_media_ready)
+from pixivvault_nicegui.visual_preference_store import VisualPreferenceStore
+from pixivvault_nicegui.visual_preference_worker import VisualPreferenceWorker
 from pixivvault_nicegui.ui.card_grid import CardGrid
 from pixivvault_nicegui.ui.recommend_view import RecommendView
 from test_x_ctx_ranking_20261118 import FakeActions
@@ -19,6 +25,7 @@ class Frame:
     author_name: str = ''
     tags: tuple = ()
     deleted: bool = False
+    unavailable: bool = False
 
 
 def test_superlike_shelf_uses_shared_grid_for_anonymous_frames():
@@ -187,6 +194,136 @@ async def test_reason_action_keeps_its_card_guard_during_busy_state(monkeypatch)
                 monkeypatch.setattr(view, 'hide', hide)
                 await view.choose_hide_reason('style')
                 assert calls == [('work', '1001', 'style', True)]
+            finally:
+                view.close()
+    finally:
+        client.delete()
+
+
+def test_rendered_anonymous_shelf_records_actual_exposure_order():
+    slots = (Frame('slot-a', 'A'), Frame('slot-b', 'B'))
+    group = SimpleNamespace(key='frames', title='Frames', works=slots)
+    events = []
+    store = SimpleNamespace(_event_purge=object(), _check_paths=lambda: None,
+                            _read_epoch=lambda *_args, **_kwargs: 17)
+    observer = SimpleNamespace(store=store, exposure_token=lambda: 'generation-token',
+                               enqueue_exposure=lambda payload, epoch, token: events.append((payload, epoch, token)))
+    visual = RecommendationVisual(observer, enabled=lambda: False)
+    services = ApplicationServices(1)
+    services.recommendation_visual = visual
+    client = Client(ui.page('/_d4_shelf_exposure'))
+    try:
+        with client:
+            view = RecommendView(services)
+            try:
+                view.active = True
+                view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=True,
+                                 can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+                view.render(preserve_viewer=True)
+                grid = view._action_bindings['superlike'][0].grid
+                assert [card['work_id'] for card in grid.props['cards']] == ['slot-a', 'slot-b']
+                assert len(events) == 1
+                payload, epoch, token = events[0]
+                assert (epoch, token) == (17, 'generation-token')
+                assert [(row['work_id'], row['section'], row['group'], row['base_rank'], row['rank'],
+                         row['image_available']) for row in payload['candidates']] == [
+                    ('slot-a', 'superlike', 'frames', 1, 1, False),
+                    ('slot-b', 'superlike', 'frames', 2, 2, False)]
+            finally:
+                view.close()
+    finally:
+        client.delete()
+
+
+def test_rendered_shelf_exposure_reaches_isolated_durable_store(tmp_path):
+    slots = (Frame('1001', 'A'), Frame('1002', 'B'))
+    group = SimpleNamespace(key='frames', title='Frames', works=slots)
+    store = VisualPreferenceStore(tmp_path / 'visual', profile='test-profile',
+                                  account='test-account', protected_paths=())
+    worker = VisualPreferenceWorker(store, None)
+    services = ApplicationServices(1)
+    services.recommendation_visual = RecommendationVisual(worker, enabled=lambda: False)
+    client = Client(ui.page('/_d4_durable_shelf_exposure'))
+    try:
+        with client:
+            view = RecommendView(services)
+            try:
+                view.active = True
+                view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=True,
+                                 can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+                view.render(preserve_viewer=True)
+                worker.flush_events()
+                event, = store.events()
+                assert event.kind == 'recommendation_exposure'
+                rows = event.payload['candidates']
+                assert [(row['work_id'], row['section'], row['group'], row['base_rank'], row['rank'],
+                         row['image_available']) for row in rows] == [
+                    ('1001', 'superlike', 'frames', 1, 1, False),
+                    ('1002', 'superlike', 'frames', 2, 2, False)]
+            finally:
+                view.close()
+    finally:
+        worker.retire()
+        worker.flush_events()
+        client.delete()
+
+
+def test_saved_frame_grid_respects_verification_generation_without_image_bytes():
+    slot = Frame('slot-saved', 'Saved frame')
+    group = SimpleNamespace(key='frames', title='Frames', works=(slot,))
+    verification = MediaVerificationState()
+    owner = SimpleNamespace(_media_verification=verification)
+
+    class Registry:
+        def can_open(self, _token, work_id):
+            try:
+                require_media_ready(owner, 'image', work_id, generation='generation-1')
+                return True
+            except (ValueError, RuntimeError):
+                return False
+
+        def recommendation_thumbnail_url(self, _token, _work_id):
+            return '/media/verified-anonymous-frame'
+
+        def release_pin(self, pin):
+            pin.closed = True
+
+    pin = PinnedLibraryImages(Registry(), 'anonymous-snapshot')
+    media = RecommendationMediaSnapshot.__new__(RecommendationMediaSnapshot)
+    media.closed = False
+    media.works = {slot.work_id: slot}
+    media.saved = {slot.work_id: object()}
+    media.reserved = frozenset((slot.work_id,))
+    media.blocked = frozenset()
+    media.local_pin, media.remote_pin = pin, None
+    media.services = SimpleNamespace()
+    services = ApplicationServices(1)
+    client = Client(ui.page('/_d4_saved_frame_gate'))
+    try:
+        with client:
+            view = RecommendView(services)
+            try:
+                view.active = True
+                view.data = dict(order=('superlike',), sections={'superlike': (group,)}, writable=False,
+                                 can_acquire=False, unavailable=(), collapsed=(), boosted=(), errors={})
+                view._media = media
+                with view.body:
+                    view._shelf_boxes['superlike'] = ui.column()
+
+                def draw():
+                    view._render_generation += 1
+                    view._shelf_boxes['superlike'].clear()
+                    view._render_shelf('superlike', {})
+                    return view._action_bindings['superlike'][0].grid.props['cards'][0]['src']
+
+                verification.mark('image', slot.work_id, PENDING, generation='generation-1')
+                assert draw() is None
+                verification.finish_pending('image', slot.work_id, 'generation-1', VERIFIED)
+                assert draw() == '/media/verified-anonymous-frame'
+                verification.mark('image', slot.work_id, VERIFIED, generation='generation-2')
+                assert draw() is None
+                verification.mark('image', slot.work_id, CORRUPT, generation='generation-1')
+                assert draw() is None
             finally:
                 view.close()
     finally:
