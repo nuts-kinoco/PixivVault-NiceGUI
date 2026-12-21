@@ -647,9 +647,9 @@ class JobService:
             operations = dict(self._operations)
             if operation_id is not None:
                 operations[operation_id] = (job.job_id, fingerprint)
-            if drain is not None:
-                drain[0].accept(drain[1], job)
             try:
+                if drain is not None:
+                    drain[0].accept(drain[1], job)
                 self._commit(jobs, operations)
             except JobStorageError:
                 if drain is not None:
@@ -664,7 +664,11 @@ class JobService:
     def _check_save_generation(self, job):
         if self._native_drain is not None:
             admission, kind = self._native_drain
-            admission.check_job(kind, job)
+            try:
+                admission.check_job(kind, job)
+            except JobCancelled:
+                self._fatal = True
+                raise
 
     def enqueue_with_status(self, kind, target_id, title='', operation_id=None):
         """Atomically distinguish a new job from an already accepted one."""
@@ -844,6 +848,10 @@ class JobService:
             retire = set()
             for job_id in ids:
                 job = self._jobs.get(job_id) or (self._store.history.get(job_id) if self._store else None)
+                drain = self._native_drain
+                if (drain is not None and job is not None
+                        and (drain[1], job_id, job.attempt) in drain[0].jobs):
+                    continue
                 if (job is not None and job.state in ("done", "error", "stopped")
                         and job.error_code not in (FOLDER_FORWARDED, FOLDER_UNCONFIRMED)
                         and not (self._active and self._active[0] == job_id)):
@@ -964,9 +972,8 @@ class JobService:
                     try:
                         self._check_save_generation(next_job)
                     except JobCancelled:
-                        self._replace(next_job, state="paused", paused_from="queued",
-                                      error_code="admission_unavailable")
-                        continue
+                        self._condition.notify_all()
+                        return
                     if self._dispatch_admission is not None:
                         try:
                             allowed = self._dispatch_admission(next_job)
@@ -1030,6 +1037,9 @@ class JobService:
             with self._condition:
                 current = self._jobs.get(job.job_id)
                 self._active = None
+                if self._native_drain is not None and self._fatal:
+                    self._condition.notify_all()
+                    return
                 if current is not None and current.attempt == job.attempt:
                     if self._closing or current.state in {"stopping", "stopped"}:
                         outcome = "stopped"
@@ -1065,10 +1075,12 @@ class JobService:
                     if job.state in UNFINISHED and not (self._native_drain is not None and job.state == 'queued') and not
                        (job.state == 'paused' and job.paused_from == 'queued' and job.error_code == FOLDER_RESTORED)
                     else job for key, job in self._jobs.items()}
-            try:
-                self._commit(jobs)
-            except JobStorageError:
-                self._fatal = True
+            if self._native_drain is None or not self._fatal:
+                try:
+                    self._commit(jobs)
+                except JobStorageError:
+                    self._fatal = True
+            if self._fatal:
                 self._condition.notify_all()
             thread = self._thread
         if thread is not None and thread is not current_thread():

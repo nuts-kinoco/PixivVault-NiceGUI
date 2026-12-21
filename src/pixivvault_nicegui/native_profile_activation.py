@@ -824,15 +824,14 @@ class NativeProfileActivation:
     async def _recover_save_generation(self):
         from .account_scope import require_same_account
         from .job_service import UNFINISHED
-        from .native_save_drain import DrainAdmission, SaveDrain, SaveDrainError
+        from .native_save_drain import DrainAdmission, SaveDrainError
 
         binding = self.binding
         previous = None
         handed_off = False
         try:
             current = self.current_services()
-            snapshot = binding.store.snapshot()
-            witness = SaveDrain.decode(snapshot.save_drain, snapshot)
+            snapshot, witness = binding.store.read_save_drain()
             previous, uncertain = await asyncio.to_thread(self._prepare_save_recovery, snapshot, witness, current)
             if self._stopping or binding._closed:
                 return

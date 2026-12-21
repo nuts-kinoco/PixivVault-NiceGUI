@@ -77,11 +77,24 @@ class SaveDrain:
                            self.origin_generation],
                           ensure_ascii=True, separators=(',', ':'))
 
+    @staticmethod
+    def _identifier(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value)
+
+    @classmethod
+    def checked_jobs(cls, jobs):
+        try:
+            rows = tuple((kind, job, attempt) for kind, job, attempt in jobs)
+            if (len({(kind, job) for kind, job, _ in rows}) != len(rows) or any(
+                    kind not in ('image', 'novel', 'ugoira', 'extension') or not cls._identifier(job)
+                    or type(attempt) is not int or attempt < 1 for kind, job, attempt in rows)):
+                raise ValueError()
+            return rows
+        except (TypeError, ValueError):
+            raise SaveDrainError('旧保存先の受理記録が一致しません。') from None
+
     @classmethod
     def decode(cls, raw, snapshot):
-        def identifier(value):
-            return isinstance(value, str) and re.fullmatch('[0-9a-f]{32}', value)
-
         try:
             parent, generation, identity, jobs, batch, account, origin_generation = json.loads(raw)
             parent = Path(parent)
@@ -91,16 +104,11 @@ class SaveDrain:
                     or type(origin_generation) is not int or not 0 <= origin_generation < generation
                     or not isinstance(identity, list) or len(identity) != 2
                     or any(type(part) is not int or part < 0 for part in identity)
-                    or not isinstance(jobs, list) or (batch is not None and not identifier(batch))
+                    or not isinstance(jobs, list) or (batch is not None and not cls._identifier(batch))
                     or (account is not None and (not isinstance(account, str)
                         or not re.fullmatch('[1-9][0-9]{0,19}', account)))):
                 raise ValueError()
-            rows = tuple((kind, job, attempt) for kind, job, attempt in jobs)
-            if (len(set(rows)) != len(rows) or any(
-                    kind not in ('image', 'novel', 'ugoira', 'extension') or not identifier(job)
-                    or type(attempt) is not int or attempt < 1 for kind, job, attempt in rows)):
-                raise ValueError()
-            return cls(parent, generation, tuple(identity), rows, batch, account, origin_generation)
+            return cls(parent, generation, tuple(identity), cls.checked_jobs(jobs), batch, account, origin_generation)
         except (TypeError, ValueError, RecursionError):
             raise SaveDrainError('旧保存先の引継ぎ記録を確認できません。') from None
 
@@ -185,10 +193,15 @@ class DrainAdmission:
             raise JobServiceError('保存先が変わりました。')
 
     def accept(self, kind, job):
+        from .job_service import JobStorageError
+
         self.check_new()
-        self.lease.check()
         item = kind, job.job_id, job.attempt
-        self.store.append_save_drain_job(self.witness.generation, item)
+        try:
+            self.lease.check()
+            self.store.append_save_drain_job(self.witness.generation, item)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise JobStorageError('old save acceptance could not be committed') from error
         self.jobs.add(item)
 
     def check_job(self, kind, job):

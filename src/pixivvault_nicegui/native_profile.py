@@ -751,6 +751,26 @@ class NativeProfileStore:
                     self._connection.execute('ROLLBACK')
                 raise NativeProfileError('保存できませんでした。旧設定は変更していません。') from None
 
+    def read_save_drain(self):
+        from .native_save_drain import SaveDrain
+
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN')
+                snapshot = self._row()
+                drain = SaveDrain.decode(snapshot.save_drain, snapshot)
+                if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
+                    children = self._connection.execute(
+                        'SELECT kind,job_id,attempt FROM native_save_drain_jobs WHERE generation=?',
+                        (drain.generation,))
+                    drain = replace(drain, jobs=SaveDrain.checked_jobs((*drain.jobs, *children)))
+                self._connection.execute('COMMIT')
+                return snapshot, drain
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute('ROLLBACK')
+                raise
+
     def append_save_drain_job(self, generation, item):
         """Extend a committed run's old-generation acceptance before job dispatch."""
         from .native_save_drain import SaveDrain
@@ -760,12 +780,13 @@ class NativeProfileStore:
                 self._connection.execute('BEGIN IMMEDIATE')
                 snapshot = self._row()
                 drain = SaveDrain.decode(snapshot.save_drain, snapshot)
-                if drain.generation != generation or item in drain.jobs:
+                SaveDrain.checked_jobs((*drain.jobs, item))
+                if drain.generation != generation:
                     raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
-                witness = replace(drain, jobs=(*drain.jobs, item)).encode()
-                if len(witness) > 256_000:
-                    raise NativeProfileError('旧保存先の引継ぎ記録が上限に達しました。')
-                self._connection.execute('UPDATE native_save_drain SET witness=? WHERE id=1', (witness,))
+                self._connection.execute('''CREATE TABLE IF NOT EXISTS native_save_drain_jobs
+                    (generation INTEGER NOT NULL, kind TEXT NOT NULL, job_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+                     PRIMARY KEY (generation,kind,job_id))''')
+                self._connection.execute('INSERT INTO native_save_drain_jobs VALUES(?,?,?,?)', (generation, *item))
                 self._connection.execute('COMMIT')
             except BaseException:
                 if self._connection.in_transaction:
@@ -782,6 +803,8 @@ class NativeProfileStore:
                 snapshot = self._row()
                 if SaveDrain.decode(snapshot.save_drain, snapshot).generation != generation:
                     raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
+                    self._connection.execute('DELETE FROM native_save_drain_jobs WHERE generation=?', (generation,))
                 self._connection.execute('DELETE FROM native_save_drain WHERE id=1')
                 self._connection.execute('COMMIT')
                 return replace(snapshot, save_drain=None)

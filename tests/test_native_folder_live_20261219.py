@@ -295,6 +295,17 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     try:
                         assert await asyncio.to_thread(entered.wait, 5)
                         assert engine.active
+
+                        def destination_unavailable(*_args):
+                            raise OSError('synthetic destination unavailable')
+
+                        unchanged = binding.store.snapshot()
+                        with monkeypatch.context() as override:
+                            override.setattr(activation, '_prepare_save_generation', destination_unavailable)
+                            assert not await change(second)
+                        assert binding.store.snapshot() == unchanged and activation.current_services() is old
+                        assert old.static_jobs.retained_job(accepted.job_id).state == 'running' and engine.active
+
                         switched = await change(second)
                         if not switched:
                             assert binding.store.snapshot().save_parent == first
@@ -306,6 +317,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert witness.batch == handle.run_id
                         assert ('image', accepted.job_id, accepted.attempt) in witness.jobs
                         assert panel().active_folder.text == str(second)
+                        new_job = await enqueue(new, AFTER_WORK)
                         await binding.startup_auth_task
                         assert binding.auth_status.status.ok
                         assert new.enable_batch_runs().ledger.root != engine.ledger.root
@@ -316,7 +328,6 @@ def test_live_folder(tmp_path, monkeypatch, case):
                             SaveRootLease(first / '.', binding.managed_network_stop_scope)
                         with pytest.raises(JobServiceError):
                             await enqueue(old, AFTER_WORK)
-                        new_job = await enqueue(new, AFTER_WORK)
                         saved_new = await asyncio.to_thread(terminal, new.static_jobs, new_job.job_id)
                         assert saved_new.state == 'done', saved_new.error_code
                         assert (new.managed_downloads.root / saved_new.result).is_file()
