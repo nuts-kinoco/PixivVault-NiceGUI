@@ -1062,6 +1062,7 @@ class LibraryView(ViewerController):
         if not self.filters.include_ai_tags:
             self._ai_tags_epoch = None
             self.state.set_ai_tags({})
+            self.filter_panel.set_ai_candidates({})
             self.saved_tag_start.set_visibility(False)
             return
         try:
@@ -1079,10 +1080,13 @@ class LibraryView(ViewerController):
             return
         if epoch is None or epoch != self.services.saved_tag_epoch():
             state.set_ai_tags({})
+            self.filter_panel.set_ai_candidates({})
             self._ai_tags_epoch = None
             return
         self._ai_tags_epoch = epoch
         state.set_ai_tags(values)
+        original_tags = (tag for author in state._all_authors for work in author.works for tag in work.artwork.tags)
+        self.filter_panel.set_ai_candidates(values, original_tags)
         self.saved_tag_start.set_visibility(not values and callable(self._on_open_preferences))
         if not self._viewer_state.viewer_open:
             self.render_authors()

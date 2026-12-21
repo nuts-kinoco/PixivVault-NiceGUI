@@ -71,6 +71,27 @@ class _FilterCheckbox(_FilterModel, ui.checkbox):
     pass
 
 
+class _AiTagCandidates(_FilterModel, ui.select):
+    def _filter_model_changed(self, message):
+        if self.is_deleted:
+            return
+        panel, args = self._filter_panel, message.args
+        selected = args.get('value') if isinstance(args, dict) else None
+        if isinstance(selected, dict):
+            index = selected.get('value')
+            if type(index) is int and 0 <= index < len(self._values):
+                key = self._values[index]
+                selected = key if selected.get('label') == self.options.get(key) else None
+            else:
+                selected = None
+        if (isinstance(args, dict) and args.get('epoch') == panel._epoch
+                and panel._allowed(needs_panel=True) and panel.get_filters().include_ai_tags
+                and isinstance(selected, str) and selected in self.options):
+            panel.add(value=selected)
+        self.set_value(None)
+        self.update()
+
+
 class _BookmarkSlider(ui.slider):
     """Keep throttled preview updates inside this panel's visible generation."""
 
@@ -191,6 +212,9 @@ class LibraryFilterPanel:
                         self.mode_button = ui.button("すべて含む").classes('pv-hit28').props(
                             "flat dense no-caps data-testid=library-filter-mode")
                     self.include_ai_tags=_FilterCheckbox(self,'include_ai_tags','AIタグも検索に含める').props('data-testid=library-include-ai-tags')
+                    self.ai_tag_candidates=_AiTagCandidates(self,'include_ai_tags',{},label='タグ候補').props(
+                        'outlined dense data-testid=library-ai-tag-candidates')
+                    self.ai_tag_candidates.set_visibility(False)
                     self.tag_input = ui.input(placeholder="タグを追加").props(
                         "outlined dense data-testid=library-filter-tag-input maxlength=256")
                     self.tag_input.props["aria-label"] = "絞り込むタグを入力"
@@ -216,6 +240,17 @@ class LibraryFilterPanel:
         for button,value in self.bookmark_buttons:
             self._wire(button,'click',lambda value=value:self.change_setting('bookmark_min',value),needs_panel=True)
         self.refresh()
+
+    def set_ai_candidates(self, values, original_tags=()):
+        originals = {normalize_tag(tag) for tag in original_tags}
+        options = {}
+        for predictions in values.values():
+            for name, _confidence in predictions:
+                key = normalize_tag(name)
+                if key and key not in originals:
+                    options.setdefault(key, f'{name}（AI予測）')
+        self.ai_tag_candidates.set_options(dict(sorted(options.items())), value=None)
+        self.ai_tag_candidates.set_visibility(bool(options) and self.get_filters().include_ai_tags)
 
     @staticmethod
     def _calendar_date(value):

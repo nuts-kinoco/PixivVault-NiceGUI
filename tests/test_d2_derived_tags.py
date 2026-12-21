@@ -418,6 +418,14 @@ async def test_library_ai_filter_loads_verified_projection_without_changing_artw
             assert view.state.matched_author_count == 1
             assert artwork.tags == original
             assert next(iter(view.author_cards.values()))['ai_match'] is True
+            assert view.filter_panel.ai_tag_candidates.options['d2only'] == 'd2only（AI予測）'
+            from types import SimpleNamespace
+            assert view.apply_filters(LibraryFilters(include_ai_tags=True))
+            view.filter_panel.toggle()
+            panel = view.filter_panel
+            packet = {'epoch': panel._epoch, 'value': {'value': 0, 'label': 'd2only（AI予測）'}}
+            panel.ai_tag_candidates._filter_model_changed(SimpleNamespace(args=packet))
+            assert 'd2only' in view.filters.include
     finally:
         client.delete()
         services.close()
