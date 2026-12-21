@@ -128,7 +128,7 @@ async def test_recovery_panel_controls_work_without_auth(monkeypatch):
         client.delete()
 
 
-def test_offline_recovery_page_wires_enabled_guidance_with_auth_disabled(monkeypatch):
+def test_offline_recovery_page_wires_enabled_guidance_with_auth_disabled(tmp_path, monkeypatch):
     from nicegui import app, ui
     from pixivvault_nicegui import native_startup
     from pixivvault_nicegui.ui import stop_recovery_view
@@ -142,11 +142,14 @@ def test_offline_recovery_page_wires_enabled_guidance_with_auth_disabled(monkeyp
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
     monkeypatch.setattr(app, 'get', lambda *a, **kw: lambda fn: fn)
     monkeypatch.setattr(app, 'on_shutdown', lambda fn: None)
+    # Recovery now builds the real top shell, so use an actual offline profile.
+    from pixivvault_nicegui.native_profile import NativeProfileStore
+    binding=native_startup.NativeProfileBinding(NativeProfileStore(tmp_path / 'profile'))
+    original_create_view=binding.create_view
     def create_view(*, allow_auth=True):
         allowed.append(allow_auth)
-        return SimpleNamespace(build=lambda:None, close=lambda:None)
-    binding=SimpleNamespace(create_view=create_view,close=lambda:None,shared_network_stop_scope=None,
-                            inspect_stop_history=lambda:())
+        return original_create_view(allow_auth=allow_auth)
+    monkeypatch.setattr(binding, 'create_view', create_view)
     native_startup.register_profile_recovery(binding,stop_migration_required=True)
     from nicegui import Client
     from nicegui.page import page as Page
@@ -163,6 +166,7 @@ def test_offline_recovery_page_wires_enabled_guidance_with_auth_disabled(monkeyp
             panel.close()
             panel.root.delete()
         client.delete()
+        binding.close()
 
 
 def test_stop_diagnostics_lists_configured_media_without_creating_history(tmp_path):

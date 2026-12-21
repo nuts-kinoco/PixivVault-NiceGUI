@@ -25,7 +25,9 @@ def test_busy_shared_gate_uses_offline_retry_not_migration(tmp_path, monkeypatch
     assert recovered[0][1] == {'stop_gate_busy': True}
 
 
-def test_busy_page_disables_auth_and_explains_retry(monkeypatch):
+def test_busy_page_disables_auth_and_explains_retry(tmp_path, monkeypatch):
+    # Recovery now builds the real top shell, so use an actual offline profile.
+    from pixivvault_nicegui.ui.shell import DemoShell  # noqa: F401
     pages, allowed, labels = {}, [], []
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
     monkeypatch.setattr(app, 'get', lambda *a, **kw: lambda fn: fn)
@@ -35,9 +37,10 @@ def test_busy_page_disables_auth_and_explains_retry(monkeypatch):
         labels.append(text)
         return original(text)
     monkeypatch.setattr(ui, 'label', capture)
-    binding = SimpleNamespace(create_view=lambda *, allow_auth: (
-        allowed.append(allow_auth) or SimpleNamespace(build=lambda: None, close=lambda: None)),
-        close=lambda: None, shared_network_stop_scope=None)
+    binding = native_startup.NativeProfileBinding(NativeProfileStore(tmp_path / 'profile'))
+    create_view = binding.create_view
+    monkeypatch.setattr(binding, 'create_view', lambda *, allow_auth: (
+        allowed.append(allow_auth) or create_view(allow_auth=allow_auth)))
     native_startup.register_profile_recovery(binding, stop_gate_busy=True)
     client = Client(Page('/generated-busy-recovery'))
     try:
@@ -48,6 +51,7 @@ def test_busy_page_disables_auth_and_explains_retry(monkeypatch):
         assert not any('正式な移行' in s for s in labels)
     finally:
         client.delete()
+        binding.close()
 
 
 def test_uncertain_shared_get_opens_existing_recovery(tmp_path, monkeypatch):

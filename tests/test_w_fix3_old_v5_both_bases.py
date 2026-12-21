@@ -124,11 +124,12 @@ def test_native_startup_routes_old_v5_to_offline_recovery(tmp_path, monkeypatch)
     assert recovered[0][1] == {'legacy_v5_uncertain': True}
 
 
-def test_old_v5_recovery_page_explains_and_disables_auth(monkeypatch):
+def test_old_v5_recovery_page_explains_and_disables_auth(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from nicegui import Client, app, ui
     from nicegui.page import page as Page
     from pixivvault_nicegui import native_startup
+    from pixivvault_nicegui.ui.shell import DemoShell  # noqa: F401
 
     pages, labels, allowed = {}, [], []
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
@@ -139,9 +140,12 @@ def test_old_v5_recovery_page_explains_and_disables_auth(monkeypatch):
         labels.append(text)
         return original(text)
     monkeypatch.setattr(ui, 'label', capture)
-    binding = SimpleNamespace(create_view=lambda *, allow_auth: (
-        allowed.append(allow_auth) or SimpleNamespace(build=lambda: None, close=lambda: None)),
-        close=lambda: None, shared_network_stop_scope=None)
+    # The recovery page now builds the top shell and needs a real profile.
+    from pixivvault_nicegui.native_profile import NativeProfileStore
+    binding = native_startup.NativeProfileBinding(NativeProfileStore(tmp_path / 'profile'))
+    original_view = binding.create_view
+    monkeypatch.setattr(binding, 'create_view', lambda *, allow_auth: (
+        allowed.append(allow_auth) or original_view(allow_auth=allow_auth)))
     native_startup.register_profile_recovery(binding, legacy_v5_uncertain=True)
     client = Client(Page('/generated-old-v5-recovery'))
     try:
@@ -151,3 +155,4 @@ def test_old_v5_recovery_page_explains_and_disables_auth(monkeypatch):
         assert any('旧形式' in s and 'バックアップから復元' in s for s in labels)
     finally:
         client.delete()
+        binding.close()

@@ -478,7 +478,7 @@ class DemoShell:
         self._auth_gate_timer = ui.timer(2, watch_auth)
         self._attach_followup(profile)
         # Once per process, only for a STOP-fenced profile; a no-op otherwise.
-        if not self._starting():
+        if not self._starting() and not getattr(self.services, 'offline_profile_recovery', False):
             profile.start_startup_auth_check()
 
     def _attach_followup(self, profile):
@@ -555,7 +555,9 @@ class DemoShell:
             return
         profile = getattr(self.services, 'native_profile', None)
         if profile is not None and self.profile_view is None:
-            self.profile_view = profile.create_view()
+            self.profile_view = (profile.create_view(allow_auth=False)
+                                 if getattr(self.services, 'offline_profile_recovery', False)
+                                 else profile.create_view())
         if getattr(self.services, 'preferences', None) is None:
             if self.profile_view is not None:
                 self.profile_view.open()

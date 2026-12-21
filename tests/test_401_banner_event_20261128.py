@@ -98,6 +98,34 @@ async def test_clear_event_preserves_other_stop_and_client_cleanup(recovery, sta
 
 
 @pytest.mark.asyncio
+async def test_offline_top_saves_cookie_without_starting_auth(recovery, monkeypatch):
+    from nicegui import app
+    from nicegui.page import page as Page
+    from pixivvault_nicegui import native_startup
+    binding, local, shared, _, chosen, sends, _, _ = recovery
+    shared.gate.trip(401)
+    pages = {}
+    monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
+    monkeypatch.setattr(app, 'get', lambda *a, **k: lambda fn: fn)
+    monkeypatch.setattr(app, 'on_shutdown', lambda fn: None)
+    native_startup.register_profile_recovery(binding, cookie_rejected=True)
+    client = Client(Page('/_offline_cookie_save'))
+    try:
+        with client:
+            pages['/']()
+            client.pixivvault_shell.open_preferences()
+            view = client.pixivvault_shell.profile_view
+            view.draft_cookie = chosen
+            assert view.save()
+            await asyncio.sleep(0)
+            assert sends == [] and not binding._background_tasks
+            assert shared.gate.snapshot().status_code == 401
+            assert not local.gate.snapshot().blocked
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
 async def test_cookie_rejected_page_receives_clear_event(recovery, monkeypatch):
     from nicegui import app
     from nicegui.page import page as Page
@@ -114,8 +142,9 @@ async def test_cookie_rejected_page_receives_clear_event(recovery, monkeypatch):
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
     monkeypatch.setattr(app, 'get', lambda *a, **k: lambda fn: fn)
     monkeypatch.setattr(app, 'on_shutdown', lambda fn: None)
+    create_view = binding.create_view
     monkeypatch.setattr(binding, 'create_view', lambda **kw: (
-        allowed.append(kw['allow_auth']) or SimpleNamespace(build=lambda: None, close=lambda: None)))
+        allowed.append(kw['allow_auth']) or create_view(**kw)))
     native_startup.register_profile_recovery(binding, cookie_rejected=True)
     client = Client(Page('/_cookie_rejected_401'))
     try:
@@ -123,7 +152,9 @@ async def test_cookie_rejected_page_receives_clear_event(recovery, monkeypatch):
             pages['/']()
             view, = views
             await view.inspect_summary()
+            # The offline top retains explicit 401 recovery when both owners are proven.
             assert allowed == [True] and '選択したCookieの認証を確認' in view.summary.text
+            assert client.pixivvault_shell.profile_view.on_saved is None
             assert (await binding.check_selected_authentication(chosen, _publish=False)).ok
             await asyncio.sleep(0)
             assert not view.summary.visible

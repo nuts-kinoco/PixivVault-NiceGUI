@@ -20,7 +20,7 @@ async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch):
     from pixivvault_nicegui import native_startup
     from pixivvault_nicegui.ui import shared_get_recovery_view
 
-    _, _, shared, _, _, _, _, _ = recovery
+    binding, _, shared, _, _, _, _, _ = recovery
     shared.gate.trip(401)
     pages, views = {}, []
     class Capture(SharedGetRecoveryView):
@@ -31,8 +31,7 @@ async def test_startup_recovery_page_keeps_shared_view(recovery, monkeypatch):
     monkeypatch.setattr(ui, 'page', lambda route: lambda fn: pages.setdefault(route, fn))
     monkeypatch.setattr(app, 'get', lambda *args, **kwargs: lambda fn: fn)
     monkeypatch.setattr(app, 'on_shutdown', lambda fn: None)
-    binding = SimpleNamespace(shared_network_stop_scope=shared, close=lambda: None,
-        create_view=lambda **kwargs: SimpleNamespace(build=lambda: None, close=lambda: None))
+    # The recovery page now builds the top shell and needs the real profile binding.
     native_startup.register_profile_recovery(binding, stop_get_uncertain=True)
     client = Client(Page('/_startup_banner_401'))
     try:

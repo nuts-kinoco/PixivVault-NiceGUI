@@ -283,6 +283,8 @@ def test_recovered_auth_refuses_a_changed_profile_revision(isolated, monkeypatch
     'allowed', 'stopped', 'uncertain', 'registration', 'profile', 'rollback', 'shared-rollback',
 ])
 def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypatch, after_release):
+    # Recovery now starts at the top; open Settings to inspect its auth control.
+    from pixivvault_nicegui.ui.shell import DemoShell  # noqa: F401
     # Keep the same real shared owner and lock through startup and the UI click.
     owner = startup.open_or_initialize_windows_user_stop()
     profile_root = isolated / 'profile'
@@ -347,6 +349,7 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
         try:
             with client:
                 pages['/']()
+                client.pixivvault_shell.open_preferences()
                 named = {element.props.get('data-testid'): (element, callback)
                          for element, callback in buttons}
                 element, callback = named['startup-stop-recheck']
@@ -391,6 +394,7 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
         try:
             with new_client:
                 pages['/']()
+                new_client.pixivvault_shell.open_preferences()
                 named = {el.props.get('data-testid'): el for el, _ in buttons}
                 assert named['native-profile-auth-check'].visible
                 assert not named['startup-stop-recheck'].enabled

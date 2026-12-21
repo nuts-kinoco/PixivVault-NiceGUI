@@ -269,7 +269,7 @@ class SharedGetRecoveryView:
                     message += '設定で「選択したCookieの認証を確認」を押してください。'
                 else:
                     message += '認証確認が可能な画面から回復してください。'
-                message += '起動設定の確認画面を開いている場合は、アプリを起動し直してください。'
+                message += '設定が反映されない場合は、アプリを起動し直してください。'
             else:
                 message = '送信中の記録を退避しました。自動再送はしていません。'
                 if getattr(self.request_policy, '_rate_stopped', False):

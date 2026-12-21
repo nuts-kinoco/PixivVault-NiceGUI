@@ -1529,19 +1529,29 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                               stop_migration_required=False, stop_gate_busy=False,
                               stop_get_uncertain=False, legacy_v5_uncertain=False,
                               legacy_copy_error=False):
-    """Show editable configuration only; no media/service fallback is started."""
+    """Show the normal shell with an offline-only recovery profile."""
     from nicegui import app, ui
-    from .ui.theme import CSS, TOKENS
+    from .services import ApplicationServices
+    from .ui.shell import DemoShell
+
+    # Do not pass any configured readers, storage roots or startup callbacks:
+    # failure to establish a STOP owner must never produce network authority.
+    services = ApplicationServices(count=0, profile_root=binding.store.root)
+    services.native_profile = binding
+    services.offline_profile_recovery = True
 
     @ui.page('/')
     def profile_recovery_page():
-        ui.add_css(CSS)
-        ui.colors(primary=TOKENS['accent'])
-        with ui.column().classes('w-full max-w-2xl mx-auto p-6 gap-4'):
-            ui.label('PixivVault — 起動設定の確認').classes('text-h5')
+        shell = DemoShell(services)
+        ui.context.client.pixivvault_shell = shell
+        with shell.root:
             from .native_auth_result import NativeAuthResult
             startup_result = getattr(binding, 'auth_startup_result', None)
             recheck_stop = stop_gate_busy and getattr(binding, 'recheck_startup_stop', None)
+            allow_manual_auth = bool(cookie_rejected and not (
+                stop_gate_busy or stop_migration_required or stop_get_uncertain or legacy_v5_uncertain)
+                and binding.managed_network_stop_scope is not None
+                and binding.shared_network_stop_scope is not None)
             notice = ui.label('保管領域の状態を確認できません（旧形式の判別不能）。バックアップから復元してください。'
                      if legacy_v5_uncertain else
                      '参照用データベースを準備できませんでした。空き容量と参照先を確認して起動し直してください。'
@@ -1559,6 +1569,7 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                      if cookie_rejected else
                      '設定した参照先を利用できません。保存元の接続を確認して起動し直してください。'
                      ).props('role=alert data-testid=native-profile-recovery')
+            notice.classes('pv-warning-banner').move(shell.root, target_index=0)
             if stop_migration_required:
                 from .ui.stop_recovery_view import StopRecoveryPanel
                 recovery = StopRecoveryPanel(binding)
@@ -1568,16 +1579,21 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                 from .ui.shared_get_recovery_view import SharedGetRecoveryView
                 recovery = SharedGetRecoveryView(binding.shared_network_stop_scope,
                     getattr(binding, 'recovered_401', None),
-                    can_check_auth=cookie_rejected and not (stop_gate_busy or stop_migration_required or stop_get_uncertain or legacy_v5_uncertain))
+                    can_check_auth=allow_manual_auth)
                 ui.context.client.on_delete(recovery.close)
-            view = binding.create_view(allow_auth=not (stop_migration_required or stop_gate_busy or stop_get_uncertain or legacy_v5_uncertain))
+            view = binding.create_view(allow_auth=allow_manual_auth)
+            # Saving a Cookie here must not start an automatic authentication GET.
+            view.on_saved = None
+            for callback in ('save_profile_settings', 'change_save_folder', 'recover_folder_queue',
+                             'move_profile_storage', 'convert_storage', 'import_cookie',
+                             'apply_profile_settings'):
+                setattr(view, callback, None)
+            shell.profile_view = view
             if recheck_stop:
                 from .ui.stop_recovery_view import build_startup_stop_recheck
                 notice.classes('pv-warning-banner')
                 view.reserve_auth_button = True
                 build_startup_stop_recheck(binding, notice, view)
-            view.build()
-            ui.context.client.on_delete(view.close)
 
     @app.get('/healthz', include_in_schema=False)
     def profile_health():
@@ -1588,6 +1604,7 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
         from nicegui import Client
         return {'ui_connected': any(c.has_socket_connection for c in Client.instances.values())}
 
+    app.on_shutdown(services.close)
     if stop_gate_busy and getattr(binding, 'recheck_startup_stop', None):
         async def close_busy_recovery():
             await asyncio.to_thread(binding.close)
