@@ -1,10 +1,15 @@
+const MiB = 1024 * 1024;
+const localReservations = new Map();
+const reservedBytes = () => [...localReservations.values()].reduce((sum, value) => sum + value, 0);
+let localDecode;
+
 const LoadingStatus = {
-  props: {elapsed: Number},
+  props: {elapsed: Number, page: Number},
   template: `
     <div class="pv-image-loading-status">
       <div role="status">
         <span ref="ring" class="pv-image-ring" style="animation:none" aria-hidden="true"></span>
-        <span>画像を読み込んでいます</span>
+        <span>{{ page ? 'ページ ' + page + ' を読み込み中…' : '画像を読み込んでいます' }}</span>
       </div>
       <span v-if="elapsed" class="pv-image-loading-elapsed" aria-live="off">
         時間がかかっています（{{ elapsed }} 秒）
@@ -52,29 +57,38 @@ export default {
   components: {LoadingStatus},
   inheritAttrs: false,
   template: `
-    <div v-bind="$attrs" :aria-busy="state === 'loading' ? 'true' : 'false'"
+    <div v-bind="$attrs" :aria-busy="state === 'loading' || pairState === 'loading' ? 'true' : 'false'"
+         :data-pv-spread="showPair ? 'true' : null" :data-pv-binding="spread_rtl ? 'right' : 'left'"
          style="position:relative; overflow:hidden; display:flex; align-items:center; justify-content:center;">
-      <svg v-if="state === 'empty'" role="img" aria-label="画像未表示"
+      <div v-if="state === 'empty' && spread_enabled" role="status">表示できるページがありません</div>
+      <svg v-if="state === 'empty' && !spread_enabled" role="img" aria-label="画像未表示"
            data-testid="viewer-image-placeholder" viewBox="0 0 24 24" width="48" height="48"
            style="fill:currentColor;opacity:.55;flex-shrink:0;transform:translateY(-56px)" focusable="false">
         <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM5 5h14v14H5V5zm8.5 6.5-3 3.51-2-2.5L6 17h12l-4.5-5.5z" />
       </svg>
-      <img :fetchpriority="auto_reveal && frame.id !== preloadFrame?.id ? 'high' : 'auto'" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
-           :src="frame.url" :alt="frame.id === displayVersion ? (alt || '') : ''"
-           :aria-hidden="frame.id !== displayVersion"
-           :data-pv-displayed="frame.id === displayVersion ? 'true' : 'false'"
+      <img :fetchpriority="frame.speculative ? 'low' : (auto_reveal && frame.id !== preloadFrame?.id ? 'high' : 'auto')" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
+           :src="frame.url" :alt="displayed(frame) ? (showPair ? 'ページ ' + pageOf(frame) : (alt || '')) : ''"
+           :aria-hidden="!displayed(frame)" :data-pv-displayed="displayed(frame) ? 'true' : 'false'"
+           :data-pv-page="displayed(frame) && main_page ? pageOf(frame) : null"
+           :data-pv-selected="showPair && displayed(frame) && pageOf(frame) === action_page ? 'true' : null"
+           @click="selectPane(frame, $event)"
            :style="{display:'block', maxWidth:'100%', maxHeight:'100%', width:'auto', height:'auto',
-                    objectFit:'contain', position:frame.id === displayVersion ? 'static' : 'absolute',
-                    visibility:frame.id === displayVersion ? 'visible' : 'hidden',
-                    pointerEvents:frame.id === displayVersion ? 'auto' : 'none'}" />
-      <loading-status v-if="state === 'loading'" :elapsed="elapsed"
+                    objectFit:'contain', position:displayed(frame) ? 'static' : 'absolute',
+                    order:showPair ? paneOrder(pageOf(frame)) : 0,
+                    visibility:displayed(frame) ? 'visible' : 'hidden',
+                    pointerEvents:displayed(frame) ? 'auto' : 'none'}" />
+      <div v-if="showPair && pairState !== 'ready'" class="pv-spread-pane-status" role="status"
+           :style="{order:paneOrder(pair_page)}">
+        {{ pairState === 'failed' ? 'ページ ' + pair_page + ' を表示できません' : 'ページ ' + pair_page + ' を読み込み中…' }}
+      </div>
+      <loading-status v-if="state === 'loading'" :elapsed="elapsed" :page="pair_page ? main_page : 0"
                       :class="{'pv-image-loading-retained': displayVersion}" />
       <div v-if="state === 'failed'" role="status" class="pv-image-failed">画像を取得できませんでした</div>
       <Teleport v-if="floatingTarget && state === 'loading'" :to="floatingTarget">
         <div :id="viewerOverlay.id + '-loading'" ref="loadingDialog" class="pv-image-loading-float"
              role="dialog" aria-modal="true" aria-label="画集ビューアの読み込み"
              data-pv-focus-region data-pv-focus-after-update @pointerdown.self.prevent>
-          <loading-status :elapsed="elapsed" />
+          <loading-status :elapsed="elapsed" :page="pair_page ? main_page : 0" />
           <q-btn flat round dense icon="close" aria-label="閉じる" class="pv-image-loading-close pv-hit28"
                  data-testid="viewer-loading-close" @click="cancelPendingViewer" />
         </div>
@@ -91,23 +105,43 @@ export default {
     alternate_preload_src: { type: String, default: '' },
     alternate_preload_step: { type: Number, default: 0 },
     use_preload: { type: Boolean, default: false },
+    local_preload: { type: Boolean, default: false },
+    local_preload_sources: { type: Array, default: () => [] },
     park_decoded: { type: Boolean, default: false },
     auto_reveal: { type: Boolean, default: false },
     awaiting_source: { type: Boolean, default: false },
+    spread_enabled: {type:Boolean, default:false},
+    spread_rtl: {type:Boolean, default:true},
+    main_page: {type:Number, default:0},
+    pair_page: {type:Number, default:0},
+    pair_src: {type:String, default:''},
+    pair_unavailable: {type:Boolean, default:false},
+    action_page: {type:Number, default:0},
   },
   data() {
     return { frames: [], imageNodes: new Map(), displayVersion: 0, version: 0,
-             preloadFrame: null, preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null };
+             preloadFrame: null, localFrames: [], preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null,
+             pairFrame: null, pairState: '', mainWide: false };
   },
   computed: {
     verificationRequest() {
       return [this.src, this.request_id, this.retain_previous, this.awaiting_source];
     },
     preloadRequest() {
-      return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id];
+      return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id,
+              this.local_preload_sources];
     },
     renderedFrames() {
-      return this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
+      const frames = this.pairFrame && this.pair_page < this.main_page
+        ? [this.pairFrame, ...this.frames] : [...this.frames, ...(this.pairFrame ? [this.pairFrame] : [])];
+      return [...frames, ...this.localFrames, ...(this.preloadFrame ? [this.preloadFrame] : [])];
+    },
+    showPair() {
+      return this.spread_enabled && this.pair_page && this.state === 'ready' && !this.mainWide &&
+        this.pairState !== 'wide';
+    },
+    pairRequest() {
+      return [this.pair_src, this.pair_page, this.pair_unavailable];
     },
   },
   watch: {
@@ -115,25 +149,115 @@ export default {
     verificationRequest() { this.verify(); },
     state: { flush: 'post', handler() { this.focusPendingViewer(); } },
     preloadRequest: { flush: 'post', handler() { this.preload(); } },
+    pairRequest: { flush: 'post', handler() { this.syncPair(); } },
+    spread_enabled: {flush:'post', handler(enabled) {
+      if (!enabled || this.state !== 'ready') return;
+      const image = this.imageNodes.get(this.displayVersion);
+      if (image) this.reportSpread(this.event_source || this.src, this.mainWide ? 'wide' : 'ready', image);
+    }},
   },
   mounted() {
     this.viewerOverlay = this.$el.closest('.pv-viewer-overlay');
     if (this.auto_reveal) this.floatingTarget = this.viewerOverlay?.parentElement;
     this.viewerOverlay?.addEventListener('pointerover', this.preloadForNavigation, true);
     this.viewerOverlay?.addEventListener('keydown', this.preloadForNavigation, true);
+    this.viewerOverlay?.addEventListener('click', this.preloadForNavigation, true);
     this.verify();
     this.preload();
   },
   beforeUnmount() {
     this.viewerOverlay?.removeEventListener('pointerover', this.preloadForNavigation, true);
     this.viewerOverlay?.removeEventListener('keydown', this.preloadForNavigation, true);
+    this.viewerOverlay?.removeEventListener('click', this.preloadForNavigation, true);
     this.version += 1;
     clearTimeout(this.elapsedTimer);
     this.frames = [];
+    this.pairFrame = null;
+    this.retireParkedFrame();
     this.preloadFrame = null;
+    this.retireLocalFrames();
     this.imageNodes.clear();
   },
   methods: {
+    displayed(frame) {
+      return frame.id === this.displayVersion ||
+        Boolean(this.showPair && this.pairState === 'ready' && frame.id === this.pairFrame?.id);
+    },
+    pageOf(frame) {
+      return frame.id === this.pairFrame?.id ? this.pair_page : this.main_page;
+    },
+    paneOrder(page) {
+      return this.spread_rtl ? -page : page;
+    },
+    selectPane(frame, event) {
+      if (!this.showPair || !this.displayed(frame)) return;
+      event.stopPropagation();
+      this.$emit('spread-select', {owner:this.request_id, page:this.pageOf(frame)});
+    },
+    reportSpread(source, status, image) {
+      const size = image ? [image.naturalWidth, image.naturalHeight] : null;
+      this.$emit('spread-result', {owner:this.request_id, source, status, size});
+    },
+    async checkedPreload(frame) {
+      const image = frame.ready ? this.imageNodes.get(frame.id) : await frame.decoded;
+      const url = new URL(frame.url, document.baseURI);
+      if (url.searchParams.has('shelf_media')) {
+        const proof = await fetch(url.href, {method:'HEAD', cache:'no-store', credentials:'same-origin'});
+        if (!proof.ok) throw new Error('saved preload is no longer available');
+      }
+      return image;
+    },
+    async syncPair() {
+      if (this.state !== 'ready' || this.mainWide || !this.pair_page || this.pair_unavailable) {
+        this.pairExpected = '';
+        if (this.state !== 'loading' || !this.pair_page) this.pairFrame = null;
+        this.pairState = this.pair_unavailable ? 'failed' : '';
+        return;
+      }
+      const source = this.pair_src;
+      const owner = this.version;
+      if (!source || (this.pairExpected === source && this.pairOwner === owner)) return;
+      this.pairExpected = source;
+      this.pairOwner = owner;
+      this.pairState = 'loading';
+      this.retireLocalFrames();
+      const current = () => owner === this.version && source === this.pair_src;
+      let frame = this.pairFrame;
+      let image;
+      try {
+        if (frame?.ready && frame.url.split('#', 1)[0].replace(/&verified_view=1$/, '') ===
+            this.imageUrl(source).split('#', 1)[0]) {
+          try {
+            image = await this.checkedPreload(frame);
+          } catch (_) { /* Foreground may still use its normal URL. */ }
+        }
+        if (!current()) return;
+        if (image && (image !== this.imageNodes.get(frame.id) || !this.resourceMatches(image, frame.url) ||
+                      !image.complete || !image.naturalWidth || !image.naturalHeight)) image = null;
+        if (!image) {
+          frame = {id: --this.preloadSerial, url:this.imageUrl(source)};
+          this.pairFrame = frame;
+          image = await this.decodeFrame(frame);
+        }
+        if (!current()) return;
+        if (image.naturalWidth / image.naturalHeight >= 1.20) {
+          this.pairState = 'wide';
+          this.pairFrame = null;
+        } else {
+          this.pairState = 'ready';
+        }
+      } catch (_) {
+        if (!current()) return;
+        this.pairState = 'failed';
+        this.pairFrame = null;
+      }
+      await this.$nextTick();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      if (current()) {
+        this.reportSpread(source, this.pairState, image);
+        this.scheduleLocalPreload();
+      }
+    },
     focusPendingViewer() {
       const overlay = this.viewerOverlay;
       const dialog = this.$refs.loadingDialog;
@@ -184,6 +308,12 @@ export default {
         step = button.matches('.pv-viewer-page-prev') ? -1 : 1;
       }
       if (!step) return;
+      if (this.local_preload) {
+        // Keep completed hits while the next foreground selection is issued.
+        if (event.type !== 'pointerover') this.retireLocalFrames(this.localFrames.filter(frame => frame.ready));
+        return;
+      }
+      if (event.type === 'click') return;
       this.navigationHint = {owner: this.request_id, step};
       if (this.alternate_preload_step) this.preload();
     },
@@ -200,6 +330,12 @@ export default {
       return image;
     },
     async preload() {
+      if (this.local_preload) {
+        this.retireLocalFrames(this.localFrames.filter(frame =>
+          frame.ready && this.local_preload_sources.some(source => this.imageUrl(source) === frame.url)));
+        this.scheduleLocalPreload();
+        return;
+      }
       // While the shelf viewer is closed this same slot can hold its last
       // verified first page; it is not a second prefetch allocation.
       if (!this.preload_src && this.park_decoded && this.preloadFrame?.parked &&
@@ -229,6 +365,70 @@ export default {
         if (current()) this.preloadFrame = null;
       }
     },
+    retireLocalFrames(keep = []) {
+      this.localEpoch = (this.localEpoch || 0) + 1;
+      clearTimeout(this.localTimer);
+      for (const frame of this.localFrames) {
+        if (keep.includes(frame)) continue;
+        if (frame.ready) localReservations.delete(frame.reservation);
+        else this.imageNodes.get(frame.id)?.removeAttribute('src');
+      }
+      this.localFrames = keep;
+    },
+    retireParkedFrame() {
+      if (this.preloadFrame?.parked) localReservations.delete(this.preloadFrame.reservation);
+    },
+    scheduleLocalPreload() {
+      clearTimeout(this.localTimer);
+      if (this.state !== 'ready' || this.pairState === 'loading' || !this.local_preload_sources.length) return;
+      const epoch = this.localEpoch;
+      const owner = this.request_id;
+      this.localTimer = setTimeout(() => this.preloadLocal(epoch, owner), 85);
+    },
+    async preloadLocal(epoch, owner) {
+      const current = () => epoch === this.localEpoch && owner === this.request_id &&
+        this.state === 'ready' && this.pairState !== 'loading';
+      for (const source of this.local_preload_sources) {
+        if (!current() || this.localFrames.length >= 2) return;
+        if (!source.startsWith('/media/')) continue;
+        const url = this.imageUrl(source);
+        const target = new URL(url, document.baseURI);
+        if (target.origin !== location.origin || !target.pathname.endsWith('/view.png') ||
+            !target.searchParams.get('catalog') || !target.searchParams.get('shelf_media') ||
+            target.searchParams.get('verified_view') !== '1' || this.localFrames.some(frame => frame.url === url)) continue;
+        while (localDecode) await localDecode;
+        if (!current()) return;
+        if (this.localFrames.length >= 2 || this.localFrames.some(frame => frame.url === url)) continue;
+        let finish;
+        localDecode = new Promise(resolve => { finish = resolve; });
+        let frame;
+        try {
+          const proof = await fetch(url, {method:'HEAD', cache:'no-store', credentials:'same-origin'});
+          if (!current()) return;
+          const size = /^(\d+)x(\d+)$/.exec(proof.headers.get('X-PV-Image-Size') || '');
+          if (!proof.ok || !size) continue;
+          const bytes = Number(size[1]) * Number(size[2]) * 4;
+          const viewerBytes = this.localFrames.reduce((sum, item) => sum + item.bytes, 0);
+          if (!bytes || viewerBytes + bytes > 48 * MiB || reservedBytes() + bytes > 64 * MiB) continue;
+          frame = {id: --this.preloadSerial, url, owner, bytes, reservation: Symbol(), speculative: true};
+          localReservations.set(frame.reservation, bytes);
+          this.localFrames.push(frame);
+          const image = await this.decodeFrame(frame);
+          if (current() && image.naturalWidth * image.naturalHeight * 4 <= bytes) {
+            this.localFrames.find(item => item.id === frame.id).ready = true;
+          }
+        } catch (_) {
+          // A speculative read never changes foreground state.
+        } finally {
+          if (frame && !this.localFrames.some(item => item.id === frame.id && item.ready)) {
+            this.localFrames = this.localFrames.filter(item => item.id !== frame.id);
+            localReservations.delete(frame.reservation);
+          }
+          localDecode = null;
+          finish();
+        }
+      }
+    },
     async verify() {
       const version = ++this.version;
       const source = this.src || '';
@@ -236,21 +436,33 @@ export default {
       const continuing = source && this.preparingSource && this.preparingSource === reportedSource;
       this.preparingSource = this.awaiting_source ? reportedSource : null;
       if (!continuing) clearTimeout(this.elapsedTimer);
-      const preloaded = this.preloadFrame;
+      const url = this.imageUrl(source);
+      const matches = (frame, destination = url) => frame?.owner + 1 === this.request_id &&
+        frame.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === destination.split('#', 1)[0];
+      const preloaded = this.localFrames.find(frame => frame.ready && matches(frame)) || this.preloadFrame;
+      this.pairFrame = this.use_preload && this.pair_src
+        ? this.localFrames.find(frame => frame.ready && matches(frame, this.imageUrl(this.pair_src))) || null
+        : null;
+      this.pairState = '';
+      this.mainWide = false;
+      this.retireLocalFrames();
       const parkedFrame = !source && this.park_decoded
         ? this.frames.find(frame => frame.id === this.displayVersion) : null;
       const parkedImage = parkedFrame && this.imageNodes.get(parkedFrame.id);
       // Bound the parked RGBA surface to 16 MiB without changing the server
       // budget or the number of active/next visual frames.
       const parkedUrl = parkedFrame && new URL(parkedFrame.url, document.baseURI);
+      const parkedBytes = parkedImage && parkedImage.naturalWidth * parkedImage.naturalHeight * 4;
+      this.retireParkedFrame();
       const canPark = parkedImage && parkedImage.complete &&
         parkedImage.naturalWidth && parkedImage.naturalHeight &&
-        parkedImage.naturalWidth * parkedImage.naturalHeight * 4 <= 16 * 1024 * 1024 &&
+        parkedBytes <= 16 * MiB && reservedBytes() + parkedBytes <= 64 * MiB &&
         parkedUrl.origin === new URL(document.baseURI).origin && parkedUrl.pathname.includes('/media/') &&
         this.resourceMatches(parkedImage, parkedFrame.url);
       this.preloadFrame = canPark
-        ? {...parkedFrame, owner: this.request_id, ready: true, parked: true}
+        ? {...parkedFrame, owner: this.request_id, ready: true, parked: true, reservation: Symbol()}
         : null;
+      if (this.preloadFrame) localReservations.set(this.preloadFrame.reservation, parkedBytes);
       // Only the accepted front image is retained. A superseded pending request
       // must never become the next request's rollback image.
       const front = this.retain_previous
@@ -274,21 +486,19 @@ export default {
         return;
       }
       if (!continuing) this.startLoading();
-      const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
       // The verified-view query only restricts whether that route can read
       // metadata. It does not change the requested catalog, page or bytes.
-      const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) &&
-        preloaded.owner + 1 === this.request_id &&
-        preloaded.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
+      const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) && matches(preloaded);
       let candidate = warmed ? preloaded : {id: version, url};
       this.frames = [...this.frames, candidate];
       try {
         let image;
         if (warmed) {
           try {
-            image = candidate.ready ? this.imageNodes.get(candidate.id) : await candidate.decoded;
+            image = await this.checkedPreload(candidate);
+            if (version !== this.version || source !== this.src) return;
           } catch (_) {
             // The cache-only endpoint may miss after an eviction. Only the
             // confirmed foreground selection may retry through the normal route.
@@ -314,6 +524,9 @@ export default {
         this.frames = [candidate];
         clearTimeout(this.elapsedTimer);
         this.state = 'ready';
+        this.mainWide = image.naturalWidth / image.naturalHeight >= 1.20;
+        if (this.spread_enabled) this.reportSpread(reportedSource, this.mainWide ? 'wide' : 'ready', image);
+        this.syncPair();
         let revealed = false;
         if (this.auto_reveal) {
           const overlay = this.$el?.closest?.('.pv-viewer-overlay');
@@ -332,10 +545,12 @@ export default {
         }
         if (version === this.version && image === this.imageNodes.get(candidate.id))
           this.$emit('load', reportedSource);
+        if (version === this.version && this.local_preload) this.scheduleLocalPreload();
       } catch (_) {
         if (version === this.version) {
           clearTimeout(this.elapsedTimer);
           this.state = 'failed';
+          this.pairFrame = null;
           this.frames = this.frames.filter(frame => frame.id === this.displayVersion);
           this.$emit('error', reportedSource);
         }

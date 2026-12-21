@@ -73,12 +73,8 @@ def format_capacity(value: int | None) -> str:
 class LibraryView(ViewerController):
     def update_viewer(self, *, use_preload: bool = False) -> None:
         super().update_viewer(use_preload=use_preload)
-        pages, index = self._author_viewer_position()
-        if index is not None:
-            self.previous_page.set_visibility(len(pages) > 1)
-            self.next_page.set_visibility(len(pages) > 1)
-            self.previous_page.set_enabled(index > 0)
-            self.next_page.set_enabled(index + 1 < len(pages))
+        if self._viewer_state.viewer_open:
+            self._sync_page_navigation()
         if self.subview == 'downloaded' and self._viewer_state.viewer_open:
             available = bool(positive_id(self._viewer_state.selected_artwork.author_id))
             self.viewer.author_button.set_enabled(available)
@@ -92,6 +88,31 @@ class LibraryView(ViewerController):
                       if page.work.work_type != 'ugoira' or page.page_no == 0)
         key = (self._viewer_state.selected_id, self._viewer_state.selected_page)
         return pages, next((i for i, page in enumerate(pages) if page.key == key), None)
+
+    def _viewer_reading_position(self):
+        pages, index = self._author_viewer_position()
+        if index is None:
+            return None
+        works = tuple(dict.fromkeys(page.work.work_id for page in pages))
+        return (works.index(pages[index].work.work_id) + 1, len(works)) if len(works) > 1 else None
+
+    def _page_navigation_edges(self, group):
+        pages, index = self._author_viewer_position()
+        if index is None:
+            return super()._page_navigation_edges(group)
+        anchor = self._viewer_state.selected_page
+        return (len(pages) > 1, index + group[0] - anchor > 0,
+                index + group[-1] - anchor + 1 < len(pages))
+
+    def _local_adjacent_work(self, step):
+        pages, index = self._author_viewer_position()
+        if index is None:
+            return ()
+        indices = range(index + step, len(pages) if step > 0 else -1, step)
+        adjacent = next((i for i in indices if pages[i].key[0] != pages[index].key[0]), None)
+        if adjacent is None or not self._local_view_provider(self._viewer_provider(), pages[adjacent].key[0]):
+            return ()
+        return (pages[adjacent].key,)
 
     def _replace_author_viewer_work(self, artwork):
         pages = self.state._pages
@@ -155,12 +176,15 @@ class LibraryView(ViewerController):
                 or self._stage2_pin is None and self._stage2_task is not None
                 or getattr(self, '_author_transition', None) is not None):
             return
-        target = index + delta
+        if self._defer_spread_turn(delta):
+            return
+        target = index + self._spread_step(delta)
         if not 0 <= target < len(pages):
             return
         page = pages[target]
         if page.work.work_id == self._viewer_state.selected_id:
             return super().move_page(delta)
+        self._local_step = delta
         if not self._image_provider.can_open(page.work.work_id):
             self._author_transition_failed('画像を準備できませんでした。ライブラリを再読込してください')
             return
