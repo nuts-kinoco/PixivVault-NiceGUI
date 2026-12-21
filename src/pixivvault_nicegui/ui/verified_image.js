@@ -1,3 +1,7 @@
+const MiB = 1024 * 1024;
+const localReservations = new Map();
+let localDecode;
+
 const LoadingStatus = {
   props: {elapsed: Number},
   template: `
@@ -59,7 +63,7 @@ export default {
            style="fill:currentColor;opacity:.55;flex-shrink:0;transform:translateY(-56px)" focusable="false">
         <path d="M21 19V5c0-1.1-.9-2-2-2H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2zM5 5h14v14H5V5zm8.5 6.5-3 3.51-2-2.5L6 17h12l-4.5-5.5z" />
       </svg>
-      <img :fetchpriority="auto_reveal && frame.id !== preloadFrame?.id ? 'high' : 'auto'" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
+      <img :fetchpriority="frame.speculative ? 'low' : (auto_reveal && frame.id !== preloadFrame?.id ? 'high' : 'auto')" v-for="frame in renderedFrames" :key="frame.id" :ref="node => setFrameRef(frame.id, node)"
            :src="frame.url" :alt="frame.id === displayVersion ? (alt || '') : ''"
            :aria-hidden="frame.id !== displayVersion"
            :data-pv-displayed="frame.id === displayVersion ? 'true' : 'false'"
@@ -91,23 +95,26 @@ export default {
     alternate_preload_src: { type: String, default: '' },
     alternate_preload_step: { type: Number, default: 0 },
     use_preload: { type: Boolean, default: false },
+    local_preload: { type: Boolean, default: false },
+    local_preload_sources: { type: Array, default: () => [] },
     park_decoded: { type: Boolean, default: false },
     auto_reveal: { type: Boolean, default: false },
     awaiting_source: { type: Boolean, default: false },
   },
   data() {
     return { frames: [], imageNodes: new Map(), displayVersion: 0, version: 0,
-             preloadFrame: null, preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null };
+             preloadFrame: null, localFrames: [], preloadSerial: 0, state: 'empty', elapsed: 0, floatingTarget: null };
   },
   computed: {
     verificationRequest() {
       return [this.src, this.request_id, this.retain_previous, this.awaiting_source];
     },
     preloadRequest() {
-      return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id];
+      return [this.preload_src, this.alternate_preload_src, this.alternate_preload_step, this.request_id,
+              this.local_preload_sources];
     },
     renderedFrames() {
-      return this.preloadFrame ? [...this.frames, this.preloadFrame] : this.frames;
+      return [...this.frames, ...this.localFrames, ...(this.preloadFrame ? [this.preloadFrame] : [])];
     },
   },
   watch: {
@@ -131,6 +138,7 @@ export default {
     clearTimeout(this.elapsedTimer);
     this.frames = [];
     this.preloadFrame = null;
+    this.retireLocalFrames();
     this.imageNodes.clear();
   },
   methods: {
@@ -184,6 +192,11 @@ export default {
         step = button.matches('.pv-viewer-page-prev') ? -1 : 1;
       }
       if (!step) return;
+      if (this.local_preload && event.type === 'keydown' && this.navigationHint?.step !== step) {
+        clearTimeout(this.localTimer);
+        // Keep a verified hit for this turn. A running decode belongs to the old queue.
+        this.retireLocalFrames(this.localFrames.filter(frame => frame.ready));
+      }
       this.navigationHint = {owner: this.request_id, step};
       if (this.alternate_preload_step) this.preload();
     },
@@ -200,6 +213,10 @@ export default {
       return image;
     },
     async preload() {
+      if (this.local_preload) {
+        this.scheduleLocalPreload();
+        return;
+      }
       // While the shelf viewer is closed this same slot can hold its last
       // verified first page; it is not a second prefetch allocation.
       if (!this.preload_src && this.park_decoded && this.preloadFrame?.parked &&
@@ -229,6 +246,67 @@ export default {
         if (current()) this.preloadFrame = null;
       }
     },
+    retireLocalFrames(keep = []) {
+      this.localEpoch = (this.localEpoch || 0) + 1;
+      clearTimeout(this.localTimer);
+      for (const frame of this.localFrames) {
+        if (keep.includes(frame)) continue;
+        if (frame.ready) localReservations.delete(frame.reservation);
+        else this.imageNodes.get(frame.id)?.removeAttribute('src');
+      }
+      this.localFrames = keep;
+    },
+    scheduleLocalPreload() {
+      clearTimeout(this.localTimer);
+      if (this.state !== 'ready' || !this.local_preload_sources.length) return;
+      const epoch = this.localEpoch;
+      const owner = this.request_id;
+      this.localTimer = setTimeout(() => this.preloadLocal(epoch, owner), 85);
+    },
+    async preloadLocal(epoch, owner) {
+      const current = () => epoch === this.localEpoch && owner === this.request_id && this.state === 'ready';
+      for (const source of this.local_preload_sources) {
+        if (!current() || this.localFrames.length >= 2) return;
+        if (!source.startsWith('/media/')) continue;
+        const url = this.imageUrl(source);
+        const target = new URL(url, document.baseURI);
+        if (target.origin !== location.origin || !target.pathname.endsWith('/view.png') ||
+            !target.searchParams.get('catalog') || !target.searchParams.get('shelf_media') ||
+            target.searchParams.get('verified_view') !== '1' || this.localFrames.some(frame => frame.url === url)) continue;
+        while (localDecode) await localDecode;
+        if (!current()) return;
+        if (this.localFrames.length >= 2 || this.localFrames.some(frame => frame.url === url)) continue;
+        let finish;
+        localDecode = new Promise(resolve => { finish = resolve; });
+        let frame;
+        try {
+          const proof = await fetch(url, {method:'HEAD', cache:'no-store', credentials:'same-origin'});
+          if (!current()) return;
+          const size = /^(\d+)x(\d+)$/.exec(proof.headers.get('X-PV-Image-Size') || '');
+          if (!proof.ok || !size) continue;
+          const bytes = Number(size[1]) * Number(size[2]) * 4;
+          const viewerBytes = this.localFrames.reduce((sum, item) => sum + item.bytes, 0);
+          const appBytes = [...localReservations.values()].reduce((sum, value) => sum + value, 0);
+          if (!bytes || viewerBytes + bytes > 48 * MiB || appBytes + bytes > 64 * MiB) continue;
+          frame = {id: --this.preloadSerial, url, owner, bytes, reservation: Symbol(), speculative: true};
+          localReservations.set(frame.reservation, bytes);
+          this.localFrames.push(frame);
+          const image = await this.decodeFrame(frame);
+          if (current() && image.naturalWidth * image.naturalHeight * 4 <= bytes) {
+            this.localFrames.find(item => item.id === frame.id).ready = true;
+          }
+        } catch (_) {
+          // A speculative read never changes foreground state.
+        } finally {
+          if (frame && !this.localFrames.some(item => item.id === frame.id && item.ready)) {
+            this.localFrames = this.localFrames.filter(item => item.id !== frame.id);
+            localReservations.delete(frame.reservation);
+          }
+          localDecode = null;
+          finish();
+        }
+      }
+    },
     async verify() {
       const version = ++this.version;
       const source = this.src || '';
@@ -236,7 +314,11 @@ export default {
       const continuing = source && this.preparingSource && this.preparingSource === reportedSource;
       this.preparingSource = this.awaiting_source ? reportedSource : null;
       if (!continuing) clearTimeout(this.elapsedTimer);
-      const preloaded = this.preloadFrame;
+      const url = this.imageUrl(source);
+      const matches = frame => frame?.owner + 1 === this.request_id &&
+        frame.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
+      const preloaded = this.localFrames.find(frame => frame.ready && matches(frame)) || this.preloadFrame;
+      this.retireLocalFrames();
       const parkedFrame = !source && this.park_decoded
         ? this.frames.find(frame => frame.id === this.displayVersion) : null;
       const parkedImage = parkedFrame && this.imageNodes.get(parkedFrame.id);
@@ -274,14 +356,11 @@ export default {
         return;
       }
       if (!continuing) this.startLoading();
-      const url = this.imageUrl(source);
       // The fragment identifies the accepted foreground request. Leave the
       // hidden node's src untouched so promotion cannot cause another fetch.
       // The verified-view query only restricts whether that route can read
       // metadata. It does not change the requested catalog, page or bytes.
-      const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) &&
-        preloaded.owner + 1 === this.request_id &&
-        preloaded.url.split('#', 1)[0].replace(/&verified_view=1$/, '') === url.split('#', 1)[0];
+      const warmed = this.use_preload && (preloaded?.ready || preloaded?.reusableWhileDecoding) && matches(preloaded);
       let candidate = warmed ? preloaded : {id: version, url};
       this.frames = [...this.frames, candidate];
       try {
@@ -341,6 +420,7 @@ export default {
         }
         if (version === this.version && image === this.imageNodes.get(candidate.id))
           this.$emit('load', reportedSource);
+        if (version === this.version && this.local_preload) this.scheduleLocalPreload();
       } catch (_) {
         if (version === this.version) {
           clearTimeout(this.elapsedTimer);

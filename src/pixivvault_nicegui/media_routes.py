@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from io import BytesIO
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
+from PIL import Image
 
 from .media import DemoImageCatalog
 
@@ -100,6 +102,13 @@ def register_media_routes(app, catalog: DemoImageCatalog, *, current_catalog=Non
             return Response(status_code=304, headers=headers)
         if request.method == "HEAD":
             headers["Content-Length"] = str(len(blob.data))
+            if shelf_media is not None and variant == 'view' and request.query_params.get('verified_view') == '1':
+                try:
+                    with Image.open(BytesIO(blob.data)) as image:
+                        if not getattr(image, 'is_animated', False):
+                            headers['X-PV-Image-Size'] = f'{image.width}x{image.height}'
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    pass  # Unknown dimensions cannot reserve renderer memory.
             return Response(content=b"", media_type=blob.media_type, headers=headers)
         return Response(content=blob.data, media_type=blob.media_type, headers=headers)
 

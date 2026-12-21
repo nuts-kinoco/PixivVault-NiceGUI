@@ -34,6 +34,7 @@ class SavedAuthorGallery(GalleryView):
 
     def _build_viewer(self):
         super()._build_viewer()
+        self.viewer_image.props['local_preload'] = True
         self.viewer.root.on('pv-list-painted', lambda event: self._refresh_resume_markers(event.args),
                             js_handler='event => emit(event.detail)')
 
@@ -212,7 +213,8 @@ class SavedAuthorGallery(GalleryView):
         source, alternate_source = cached_source(preferred), cached_source(alternate)
         if source or alternate_source:
             self.viewer_image.set_preload_source(source, alternate_source=alternate_source,
-                                                 alternate_step=alternate_step)
+                                                 alternate_step=alternate_step,
+                                                 local_sources=tuple(filter(None, (source, alternate_source))))
 
     def _renderer_neighbors(self, work, page, count):
         direction = self._page_step
@@ -382,6 +384,7 @@ class SavedAuthorGallery(GalleryView):
                 state, pin, serial, renderer_page, alternate_page, alternate_step, candidates = job
                 preload_source = self.viewer_image.props['preload_src']
                 alternate_source = self.viewer_image.props['alternate_preload_src']
+                sources = {}
 
                 def current():
                     return (self._bound(state, pin) and state.viewer_open
@@ -392,17 +395,21 @@ class SavedAuthorGallery(GalleryView):
                         break
                     try:
                         warmed = await asyncio.to_thread(pin.warm_shelf_page, target, index, current)
-                        if (warmed and current() and (target, index) in (renderer_page, alternate_page)
-                                and self._quality == 'view' and self.viewer.client.has_socket_connection):
+                        if (warmed and current() and self._quality == 'view'
+                                and self.viewer.client.has_socket_connection):
                             source = self._shelf_preload_url(pin, target, index)
                             if (target, index) == renderer_page:
                                 preload_source = source
-                            else:
+                            elif (target, index) == alternate_page:
                                 alternate_source = source
-                            self.viewer_image.set_preload_source(preload_source, alternate_source=alternate_source,
-                                                                 alternate_step=alternate_step)
+                            if source:
+                                sources[target, index] = source
                     except (OSError, ValueError, RuntimeError):
                         continue  # Speculative failure never interrupts the foreground.
+                if current() and sources:
+                    self.viewer_image.set_preload_source(preload_source, alternate_source=alternate_source,
+                                                         alternate_step=alternate_step,
+                                                         local_sources=sources.values())
         finally:
             self._lookahead = None
 

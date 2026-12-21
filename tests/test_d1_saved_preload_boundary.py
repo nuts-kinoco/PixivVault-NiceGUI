@@ -6,6 +6,65 @@ from pathlib import Path
 from test_author_shelf_rollout_20261201 import _fixture_shelf
 
 
+@pytest.mark.parametrize('sizes,expected', [([19, 19], 2), ([32, 32], 1), ([49, 49], 0)])
+def test_local_renderer_admits_only_budgeted_frames(tmp_path, sizes, expected):
+    import nicegui
+    from playwright.sync_api import sync_playwright
+    from pixivvault_nicegui.ui import verified_image
+
+    vue = Path(nicegui.__file__).with_name('static') / 'vue.esm-browser.prod.js'
+    component = Path(verified_image.__file__).with_suffix('.js')
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch_persistent_context(str(tmp_path / 'chromium'), headless=True, args=[
+            '--proxy-server=http://127.0.0.1:1', '--disable-background-networking', '--disable-gpu'])
+        try:
+            page = browser.pages[0]
+            requests = []
+
+            def route(handler):
+                request = handler.request
+                if request.url == 'http://127.0.0.1/':
+                    handler.fulfill(content_type='text/html', body='<div id="mount"></div>')
+                elif request.method == 'HEAD':
+                    i = int(request.url.split('/')[5]) - 1
+                    handler.fulfill(headers={'X-PV-Image-Size': f'1024x{sizes[i] * 256}'})
+                elif '/media/' in request.url:
+                    requests.append(request.url)
+                    handler.fulfill(content_type='image/svg+xml', body=(
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>'))
+                else:
+                    handler.abort()
+
+            page.route('**/*', route)
+            page.goto('http://127.0.0.1/')
+            page.evaluate('''async source => {
+                const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+                window.Vue = await import(url); URL.revokeObjectURL(url);
+            }''', vue.read_text(encoding='utf8'))
+            page.add_script_tag(content=component.read_text(encoding='utf8').replace(
+                'export default {', 'window.component = {', 1))
+            page.evaluate('''() => {
+                const path = n => `/media/work/${n}/view.png?catalog=a&shelf_media=b`;
+                window.props = Vue.reactive({src:path(0), request_id:1, local_preload:true,
+                    preload_src:path(1) + '&verified_view=1',
+                    local_preload_sources:[1, 2].map(n => path(n) + '&verified_view=1')});
+                window.loads = [];
+                Vue.createApp({render: () => Vue.h(component, {...props,
+                    onLoad: source => loads.push(source)})}).mount('#mount');
+            }''')
+            page.wait_for_function('loads.length === 1')
+            page.wait_for_timeout(280)
+            assert len([url for url in requests if 'verified_view=1' in url]) == expected
+            if expected == 2:
+                page.evaluate('''() => Object.assign(props, {src:props.local_preload_sources[1].replace(
+                    '&verified_view=1', '') + '#request-2', request_id:2, use_preload:true,
+                    preload_src:'', local_preload_sources:[]})''')
+                page.wait_for_function('loads.length === 2')
+                assert len(requests) == 3
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize('allow_promotion', [False, True])
 def test_shelf_preload_is_rechecked_before_browser_promotion(tmp_path, allow_promotion):
     import nicegui

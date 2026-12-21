@@ -32,12 +32,13 @@ class VerifiedImage(ui.element, component='verified_image.js'):
         self._props['preload_src'] = ''
         self._props['alternate_preload_src'] = ''
         self._props['alternate_preload_step'] = 0
+        self._props['local_preload_sources'] = []
         self._props['use_preload'] = use_preload
         self._props['park_decoded'] = bool(park_decoded) and not source and not awaiting_source
         self.update()
         return self
 
     def set_preload_source(self, source: str, *, alternate_source: str = '',
-                           alternate_step: int = 0) -> None:
+                           alternate_step: int = 0, local_sources=()) -> None:
         self.props.update(preload_src=source, alternate_preload_src=alternate_source,
-                          alternate_preload_step=alternate_step)
+                          alternate_preload_step=alternate_step, local_preload_sources=list(local_sources))
