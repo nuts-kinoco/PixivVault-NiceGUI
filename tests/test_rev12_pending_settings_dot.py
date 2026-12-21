@@ -122,7 +122,8 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             await asyncio.wait_for(finishing, 7)
             if media_fails:
                 assert service.media_startup.failed and pending.opened
-                failure_text = '保存作品を確認できなかったため、設定は閲覧のみです。'
+                failure_text = ('起動時の保存作品の確認に失敗しました。'
+                                ' 設定は閲覧のみです。保存先の接続と状態を確認して再起動してください。')
                 assert label.text == failure_text
                 pending.close_dialog()
                 shell.open_preferences()
@@ -161,6 +162,9 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             shell.open_preferences()
             normal = shell.preferences_view
             assert normal.opened and normal.native_profile is not None
+            assert callable(normal.create_backup)
+            assert callable(normal.native_profile.convert_storage)
+            assert item('native-convert-zip').enabled
             key = 'meta_backfill_enabled'
             assert key in normal.enabled_keys and normal.controls[key].enabled
             normal.controls[key].value = '0'

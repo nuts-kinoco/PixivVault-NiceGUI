@@ -107,6 +107,22 @@ class MediaVerificationState:
                 self._states[kind, key] = (state, generation)
                 self._revision += 1
 
+    def pending_generation(self, kind, key):
+        with self._lock:
+            state, generation = self._states.get((kind, key), (None, None))
+            return generation if state == PENDING else None
+
+    def replace_pending(self, kind, key, expected, generation, state):
+        """Settle an obsolete startup target after verifying the latest index."""
+        with self._lock:
+            if self._states.get((kind, key)) != (PENDING, expected):
+                return
+            if generation is None:
+                del self._states[kind, key]
+            else:
+                self._states[kind, key] = (state, generation)
+            self._revision += 1
+
     def admit_checked(self, kind, key, generation):
         """Publish a verified, previously untracked generation without overwriting startup state."""
         with self._lock:

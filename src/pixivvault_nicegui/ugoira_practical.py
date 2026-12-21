@@ -13,7 +13,7 @@ from threading import local
 from uuid import uuid4
 from .managed_ugoira import (
     ManagedUgoiraJobs, ManagedUgoiraError, _candidate, _gif_completion, _json,
-    _mp4_completion, MAX_INTENT_BYTES,
+    _mp4_completion, _require_job_owner_marker, MAX_INTENT_BYTES,
 )
 from .managed_downloads import _read_bounded, _safe_path, _write, _fsync_dir, _json_unique
 from .media_parity_policy import parse_ugoira_manifest
@@ -240,27 +240,32 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if match is None or match.group(1) != _candidate(job):
             return False
         folder = self.root / 'gifs' / match.group(1)
-        receipt = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES)
         try:
+            receipt = _read_bounded(folder / 'receipt.json', MAX_INTENT_BYTES)
             completion = _read_bounded(folder / storage.COMPLETION, 1024)
         except FileNotFoundError:
             return True
         return completion != _gif_completion(match.group(1), receipt)
-    def library(self, *, checkpoint=lambda: None, on_unreadable=None):
+    def library(self, *, checkpoint=lambda: None, on_damaged=None):
         entries={}
         for job in self._completed_jobs():
             checkpoint()
             if job.state!='done': continue
-            spec=self._spec(job.target_id)
-            key=(spec['work_id'],spec['output'])
-            if key not in entries:
-                try:
+            try:
+                spec=self._spec(job.target_id)
+                key=(spec['work_id'],spec['output'])
+                if key not in entries:
                     entries[key]=self.entry(job, checkpoint=checkpoint)
-                except ManagedUgoiraError:
-                    if on_unreadable is not None:
-                        on_unreadable()
-                    elif not self._damaged_gif_completion(job):
-                        raise
+            except FileNotFoundError:
+                if on_damaged is None:
+                    raise
+                _require_job_owner_marker(self.root)
+                on_damaged()
+            except ManagedUgoiraError:
+                if not self._damaged_gif_completion(job):
+                    raise
+                if on_damaged is not None:
+                    on_damaged()
         distinct = {}
         for key, entry in entries.items():
             identity = (key[0], entry.get('gif_receipt', entry['proof']['receipt']))

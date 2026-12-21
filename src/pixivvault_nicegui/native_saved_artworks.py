@@ -370,6 +370,13 @@ class NativeSavedArtworks:
             for parent in past:
                 try:
                     if refresh_retained or parent not in self._past_snapshots:
+                        base = assert_native_saved_parent(parent, self.profile_scope) / STORAGE_FOLDER
+                        try:
+                            native_io_path(base / ROOT_NAMES['pixiv_download_root']).lstat()
+                        except FileNotFoundError:
+                            self._readers.pop(parent, None)
+                            self._past_snapshots.pop(parent, None)
+                            continue  # A valid owned destination may contain only other media.
                         try:
                             owner, snapshot = self._snapshot(parent)
                             archive_capacities = {(relative, digest): author_archive_capacity(owner, receipt, digest)
@@ -389,7 +396,9 @@ class NativeSavedArtworks:
                     if parent in self.previous_parents:
                         for wid in historical.source_pages:
                             reverse.setdefault(wid, []).append(parent)
-                except (OSError, ValueError):
+                except (OSError, ValueError, sqlite3.Error):
+                    if parent == self.active_parent:
+                        raise
                     self._readers.pop(parent, None)
                     self._past_snapshots[parent] = None
                     unavailable += 1

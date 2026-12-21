@@ -38,6 +38,7 @@ class NativeMediaStartup:
         self.background_done = False
         self.background_failed = False
         self.background_cancelled = False
+        self._failure_reason = None
         self._stop_background = Event()
         self.priority_limit = self.PRIORITY_WORK_LIMIT if priority_limit is None else priority_limit
         self.chunk_size = self.BG_WORK_CHUNK_SIZE if chunk_size is None else chunk_size
@@ -59,15 +60,32 @@ class NativeMediaStartup:
 
     def settings_generation(self, services):
         """A successful verification result belongs to this launch's media generation."""
-        if (services.closing or getattr(services, 'media_startup', None) is not self
-                or not self.ready or not self.background_done or self.failed
-                or self.background_failed or self.background_cancelled
-                or self._stop_background.is_set() or not self.media_verification.all_settled()):
-            return None
+        return self.media_verification if self.settings_block_reason(services) is None else None
+
+    def settings_block_reason(self, services):
+        """Return a fixed category without exposing data from the failing check."""
+        if services.closing or getattr(services, 'media_startup', None) is not self:
+            return 'generation_changed'
+        if self.background_cancelled or self._stop_background.is_set():
+            return 'interrupted'
+        if self.failed or self.background_failed:
+            return self._failure_reason or 'priority_failed'
+        if not self.ready or not self.background_done:
+            return 'verifying'
+        if not self.media_verification.all_settled():
+            return 'result_incomplete'
         for name in ('_retained_novels', '_retained_ugoira'):
             if getattr(getattr(services, name, None), 'startup_failures', 0):
-                return None
-        return self.media_verification
+                return 'current_media_unknown'
+        return None
+
+    @staticmethod
+    def _check_failure_reason(error, stage):
+        if isinstance(error, TimeoutError) or getattr(error, 'verification_timeout', False):
+            return 'timeout'
+        if isinstance(error, PermissionError) or getattr(error, 'verification_permission', False):
+            return 'permission'
+        return stage
 
     def _fail_background(self, services):
         if services.closing:
@@ -124,8 +142,9 @@ class NativeMediaStartup:
                 notify = getattr(services, '_log_managed_unreadable', None)
                 if callable(notify):
                     notify()
-        except Exception:
+        except Exception as error:
             # Never promote a partially verified library or enable dependent actions.
+            self._failure_reason = self._check_failure_reason(error, 'priority_failed')
             self.media_verification.fail()
             self.failed = True
         finally:
@@ -135,6 +154,7 @@ class NativeMediaStartup:
 
     async def _run_background(self, services, deferred_ids, bg_factories):
         stop_check = lambda: self._stop_background.is_set() or services.closing
+        failure_reason = 'background_failed'
         try:
             if deferred_ids:
                 chunk_size = max(1, int(self.chunk_size))
@@ -156,6 +176,7 @@ class NativeMediaStartup:
                         self.background_cancelled = True
                         return
                     if verified != len(chunk):
+                        failure_reason = 'result_incomplete'
                         raise RuntimeError('startup media result is incomplete')
                     if not is_last and self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
@@ -174,6 +195,7 @@ class NativeMediaStartup:
                         return
                     if self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
+            failure_reason = 'publication_failed'
             finish_retained = getattr(services, 'finish_retained_artwork_startup', None)
             retained_finished = (not stop_check() and callable(finish_retained)
                                  and await asyncio.to_thread(finish_retained))
@@ -193,17 +215,20 @@ class NativeMediaStartup:
             if callable(notify):
                 notify()
             history = getattr(services, '_native_saved_artworks', None)
-            if getattr(history, 'unavailable_count', 0):
+            retained = tuple(getattr(services, name, None) for name in ('_retained_novels', '_retained_ugoira'))
+            if getattr(history, 'unavailable_count', 0) or any(
+                    getattr(library, 'startup_unavailable', 0) for library in retained):
                 from .shared_events import emit_shared
                 emit_shared(services, '一部の旧保存先を確認できませんでした。現在の保存先は利用できます。', level='warning')
         except asyncio.CancelledError:
             self._stop_background.set()
             self.background_cancelled = True
             raise
-        except Exception:
+        except Exception as error:
             if stop_check():
                 self.background_cancelled = True
             else:
+                self._failure_reason = self._check_failure_reason(error, failure_reason)
                 self.background_failed = True
         finally:
             if self.background_failed or self.background_cancelled:

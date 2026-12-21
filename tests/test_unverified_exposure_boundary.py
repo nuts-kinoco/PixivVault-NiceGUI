@@ -439,8 +439,10 @@ def test_low_level_saved_media_call_sites_are_audited():
             '__init__', '_verify_receipt', 'measure_active_receipt_bytes', '_read_saved_page_proof',
             '_recover_unindexed_author', '_remove_recovery_witness', '_cleanup_job_partials', '_run_locked')
     } | {
+        ('managed_ugoira.py', '_require_job_owner_marker'),
+    } | {
         ('managed_ugoira.py', 'ManagedUgoiraJobs.' + name) for name in (
-            '__init__', '_legacy_diagnostic', '_load', '_find_source', '_verified_result',
+            '_legacy_diagnostic', '_load', '_find_source', '_verified_result',
             '_reference_gif', '_find_matching_gif', '_save_gif', 'fallback_message',
             '_verified_mp4', '_collect_ugoira_cache_parts')
     } | {
@@ -546,7 +548,7 @@ def test_low_level_saved_media_call_sites_are_audited():
             {'verification_state', 'is_verified_generation'},
         ('derived_tags.py', 'SavedTagBackfill._current'):
             {'verification_state', 'is_verified_generation'},
-        ('native_profile_activation.py', 'NativeMediaStartup.settings_generation'): {'all_settled'},
+        ('native_profile_activation.py', 'NativeMediaStartup.settings_block_reason'): {'all_settled'},
     }
     for key, required in generation_gates.items():
         calls = {node.func.id if isinstance(node.func, ast.Name) else node.func.attr

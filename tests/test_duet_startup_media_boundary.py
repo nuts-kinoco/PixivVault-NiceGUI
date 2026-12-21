@@ -324,7 +324,7 @@ async def test_shell_reports_background_failure_and_disables_dependent_navigatio
         _startup_notice=notice, _startup_preferences_view=None, _startup_bookmarks_host=None,
         _deferred_startup_tab=None, _cookie_help=Control(), _cookie_banner_text=lambda: '',
         root=nullcontext(), _build_view_history=lambda: None, view_history_button=history,
-        _preferences_available=lambda: False, automation=SimpleNamespace(button=automation_button,
+        _preferences_available=lambda: True, automation=SimpleNamespace(button=automation_button,
             settings_button=Control(), show_hint=lambda: None,
             dialog=SimpleNamespace(close=lambda: closed.append('automation'))),
         view_history=SimpleNamespace(forget_resume=lambda: closed.append('forget'),
@@ -337,6 +337,7 @@ async def test_shell_reports_background_failure_and_disables_dependent_navigatio
     await DemoShell._finish_startup(shell)
     assert not notice.is_deleted and '確認できませんでした' in notice.text
     assert not library.enabled and not history.enabled and not automation_button.enabled
+    assert shell.automation.settings_button.enabled
     assert shown == ['download']
     assert closed == ['forget', 'viewer', 'history', 'automation']
 
@@ -356,6 +357,8 @@ async def test_shell_keeps_pending_notice_until_background_finishes(stale):
     class Startup:
         ready, failed, background_done = True, False, False
         background_cancelled = False
+        def settings_block_reason(self, _services):
+            return None if self.background_done else 'verifying'
         def start(self, _services): pass
         async def drain(self, *, include_background=False):
             if include_background:
@@ -367,7 +370,6 @@ async def test_shell_keeps_pending_notice_until_background_finishes(stale):
     shell = SimpleNamespace(closed=False, services=SimpleNamespace(
             closing=False, preferences=object(), preference_consumers=lambda: (), media_startup=startup),
         _startup=startup, _settings_generation=lambda: generation if startup.background_done else None,
-        _settings_startup_reason=lambda current: DemoShell._settings_startup_reason(current),
         _startup_notice=notice, _startup_preferences_view=SimpleNamespace(opened=True,
             sync_startup_editing=lambda token, **options: reason.set_text(
                 '保存作品の確認が終わりました' if token is generation else options['reason'])),

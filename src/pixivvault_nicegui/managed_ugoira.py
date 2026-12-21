@@ -57,6 +57,11 @@ class _CapacityExceeded(ManagedUgoiraError):
     """A bounded storage reservation does not fit."""
 
 
+def _require_job_owner_marker(root):
+    if _read_bounded(root / MARKER, 4096) != _IDENTITY:
+        raise ManagedUgoiraError()
+
+
 def _json(payload):
     return (json.dumps(payload, ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
 
@@ -155,8 +160,7 @@ class ManagedUgoiraJobs:
             _safe_path(self.root)
             self.root = native_io_path(self.root.resolve())
             if self.root.exists():
-                if _read_bounded(self.root / MARKER, 4096) != _IDENTITY:
-                    raise ManagedUgoiraError()
+                _require_job_owner_marker(self.root)
             else:
                 self.root.mkdir(mode=0o700)
                 _write(self.root / MARKER, _IDENTITY)
@@ -1115,6 +1119,11 @@ class ManagedUgoiraJobs:
                 # Constructor recovery fails closed, so unverified output is
                 # not exposed through a successfully opened managed owner.
                 raise
+            except FileNotFoundError:
+                # A missing item is conclusive only while its owned root is
+                # still readable. A detached drive must not demote the job.
+                _require_job_owner_marker(self.root)
+                result, valid = None, False
             except OSError:
                 # _load() also reads local intent/archive files; preserve the
                 # same fail-closed behavior for transient request I/O.

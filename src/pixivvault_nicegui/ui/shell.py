@@ -355,7 +355,7 @@ class DemoShell:
             self._startup_notice.set_text('保存データを確認できませんでした。保存先を確認して再起動してください。')
             self.view_history_button.disable()
             self.automation.button.disable()
-            self.automation.settings_button.disable()
+            self.automation.settings_button.set_enabled(self._preferences_available())
             history = getattr(self, 'view_history', None)
             if history is not None:
                 history.forget_resume()
@@ -592,10 +592,22 @@ class DemoShell:
         return startup.settings_generation(self.services) if startup is not None else None
 
     @staticmethod
-    def _settings_startup_reason(startup):
-        if startup.failed or startup.background_done or startup.background_cancelled:
-            return '保存作品を確認できなかったため、設定は閲覧のみです。'
-        return '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
+    def _settings_startup_reason(startup, services):
+        reason = startup.settings_block_reason(services)
+        if reason in (None, 'verifying'):
+            return '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
+        message = {
+            'generation_changed': '保存先の確認状態が変わりました。',
+            'interrupted': '保存作品の確認が中断されました。',
+            'timeout': '保存先の応答に時間がかかり、確認を完了できませんでした。',
+            'permission': '保存先への読み取り権限を確認してください。',
+            'priority_failed': '起動時の保存作品の確認に失敗しました。',
+            'background_failed': '保存作品の残りの確認に失敗しました。',
+            'publication_failed': '保存作品の確認結果を反映できませんでした。',
+            'result_incomplete': '保存作品の確認結果が揃いませんでした。',
+            'current_media_unknown': '現在の保存先の小説またはうごイラを確認できませんでした。',
+        }[reason]
+        return message + ' 設定は閲覧のみです。保存先の接続と状態を確認して再起動してください。'
 
     def _sync_startup_preferences(self):
         view = getattr(self, '_startup_preferences_view', None)
@@ -605,7 +617,7 @@ class DemoShell:
         view.sync_startup_editing(
             generation, store=self.services.preferences,
             enabled_keys=self.services.preference_consumers() if generation is not None else (),
-            reason=self._settings_startup_reason(self.services.media_startup))
+            reason=DemoShell._settings_startup_reason(self.services.media_startup, self.services))
 
     def open_preferences(self, *, focus_key=None):
         if self.closed or not self._preferences_available():
@@ -619,7 +631,7 @@ class DemoShell:
             if self._startup_preferences_view is None:
                 snapshot_only = SimpleNamespace(snapshot=self.services.preferences.snapshot)
                 self._startup_preferences_view = PreferencesView(
-                    snapshot_only, readonly_reason=self._settings_startup_reason(self.services.media_startup),
+                    snapshot_only, readonly_reason=self._settings_startup_reason(self.services.media_startup, self.services),
                     on_change=self.apply_preferences,
                     pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'))
                 self._startup_preferences_view.startup_permission = self._settings_generation

@@ -82,6 +82,8 @@ class RetainedNovelLibrary:
         self.locations = locations
         self.startup = startup
         self.startup_failures = 0
+        self.startup_unavailable = 0
+        self.startup_damaged = 0
         self._verified = {}
         self._readers = {}
         self._lock = RLock()
@@ -91,20 +93,30 @@ class RetainedNovelLibrary:
             yield lambda stop_check, root=parent: self._verify_startup_root(root, stop_check)
 
     def _verify_startup_root(self, parent, stop_check):
+        historical = parent in self.locations.previous_parents
+
+        def unavailable():
+            if stop_check():
+                return
+            if historical:
+                self.startup_unavailable += 1
+            else:
+                self.startup_failures += 1
+
         try:
             base = assert_native_saved_parent(parent, self.locations.profile_scope) / STORAGE_FOLDER
             native_io_path(base / ROOT_NAMES['novel_download_root']).lstat()
         except FileNotFoundError:
             return
         except (OSError, ValueError):
-            if parent not in self.locations.previous_parents:
-                self.startup_failures += 1
+            unavailable()
             return
         try:
             owner = _RetainedNovels(parent, self.locations)
             owner._reload()
             journal = owner._journal
             rows = []
+            damaged = 0
             for _, row in sorted(journal['active'].items()):
                 if stop_check():
                     return
@@ -113,20 +125,21 @@ class RetainedNovelLibrary:
                     saved = owner.store.reconcile(proof['relative_receipt'],
                                                   expected_sha256=proof['sha256']).saved
                 except NovelStorageIntegrityError:
-                    continue
-                except (OSError, ValueError):
-                    self.startup_failures += 1
+                    damaged += 1
                 else:
                     if saved is not None:
                         rows.append(saved)
+                    else:
+                        damaged += 1
             owner._reload()
             _require(journal == owner._journal)
             if not stop_check():
                 with self._lock:
                     self._readers[parent] = owner
                     self._verified[parent] = journal, tuple(rows)
+                    self.startup_damaged += damaged
         except (OSError, ValueError):
-            self.startup_failures += 1
+            unavailable()
 
     def _reader(self, parent):
         owner = self._readers.get(parent)

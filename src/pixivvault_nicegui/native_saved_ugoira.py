@@ -12,7 +12,7 @@ from .author_storage import AuthorStorage, LEDGER
 from .fs_paths import native_io_path, sqlite_readonly_uri
 from .job_service import APPLICATION_ID, MAX_OPERATION_IDS, SCHEMA_VERSION, JobSnapshot, _Store, _plain
 from .managed_downloads import _json_unique, _read_bounded, _safe_path
-from .managed_ugoira import MARKER, _IDENTITY, ManagedUgoiraError, ManagedUgoiraJobs
+from .managed_ugoira import ManagedUgoiraError, ManagedUgoiraJobs, _require_job_owner_marker
 from .native_profile import ROOT_NAMES, STORAGE_FOLDER
 from .native_saved_artworks import assert_native_saved_parent
 from .ugoira_practical import PracticalUgoiraJobs, digest
@@ -134,8 +134,7 @@ class _RetainedUgoira:
     def assert_owned(self):
         if assert_native_saved_parent(self.parent, self.scope) != self.parent:
             raise ManagedUgoiraError()
-        if _read_bounded(self.root / MARKER, 4096) != _IDENTITY:
-            raise ManagedUgoiraError()
+        _require_job_owner_marker(self.root)
 
     def _load(self, key, checkpoint=lambda: None):
         checkpoint()
@@ -173,6 +172,8 @@ class RetainedUgoiraLibrary:
         self.locations = locations
         self.startup = startup
         self.startup_failures = 0
+        self.startup_unavailable = 0
+        self.startup_damaged = 0
         self._verified = {}
         self.unavailable_count = 0
         self._lock = RLock()
@@ -182,27 +183,32 @@ class RetainedUgoiraLibrary:
             yield lambda stop_check, root=parent: self._verify_startup_root(root, stop_check)
 
     def _verify_startup_root(self, parent, stop_check):
+        damaged = 0
+
         def checkpoint():
             if stop_check():
                 raise ManagedUgoiraError()
 
+        def count_damage():
+            nonlocal damaged
+            damaged += 1
+
         try:
             if not self._has_root(parent):
                 return
-        except (OSError, ValueError):
-            if parent not in self.locations.previous_parents and not stop_check():
-                self.startup_failures += 1
-            return
-        try:
             owner = _RetainedUgoira(parent, self.locations.profile_scope)
-            entries = owner.library(checkpoint=checkpoint)
+            entries = owner.library(checkpoint=checkpoint, on_damaged=count_damage)
             owner.verify_unchanged()
             if not stop_check():
                 with self._lock:
                     self._verified[parent] = owner, entries
+                    self.startup_damaged += damaged
         except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError):
             if not stop_check():
-                self.startup_failures += 1
+                if parent in self.locations.previous_parents:
+                    self.startup_unavailable += 1
+                else:
+                    self.startup_failures += 1
 
     def _has_root(self, parent):
         native = assert_native_saved_parent(parent, self.locations.profile_scope)

@@ -827,6 +827,10 @@ class ManagedPixivDownloads:
             failure.work_id = pieces[1].split("-")[1]
             failure.relative_receipt = relative
             failure.failure_reason = reason
+            if isinstance(exc, OSError) and not isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+                failure.store_level = True
+                failure.verification_timeout = isinstance(exc, TimeoutError)
+                failure.verification_permission = isinstance(exc, PermissionError)
             raise failure from None
 
     @staticmethod
@@ -1183,6 +1187,8 @@ class ManagedPixivDownloads:
 
         Returns (verified_count, unreadable_works, interrupted).
         """
+        from .saved_media_guard import verification_state, VERIFIED, CORRUPT
+
         if self.closed or (stop_check is not None and stop_check()):
             return 0, (), True
         state = self._generations.state_snapshot()
@@ -1190,17 +1196,25 @@ class ManagedPixivDownloads:
         verified = 0
         unreadable: list[UnreadableManagedWork] = []
         interrupted = False
+        verification = verification_state(self)
+        changed = []
         for wid in work_ids:
             if self.closed or (stop_check is not None and stop_check()):
                 interrupted = True
                 break
             entry = active.get(wid)
+            previous = verification.pending_generation('image', wid) if verification is not None else None
             if entry is None:
+                if previous is not None:
+                    changed.append((wid, previous, None, None))
+                verified += 1
                 continue
             if type(entry) is not dict or wid != entry.get('work_id'):
                 raise ManagedDownloadError('active receipt index rejected')
             relative = entry.get('relative_receipt')
+            generation = (relative, entry.get('sha256'))
             rel_text = relative if type(relative) is str else None
+            result = VERIFIED
             try:
                 receipt, digest = self._receipt(
                     relative, verify_pages=True, use_cache=True, persist_cache=True)
@@ -1212,21 +1226,26 @@ class ManagedPixivDownloads:
                 if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
                     raise
                 self._invalidate_disk_verify_entry(relative)
-                from .saved_media_guard import verification_state, CORRUPT
-                verification = verification_state(self)
-                if verification is not None:
-                    verification.finish_pending('image', wid, (relative, entry.get('sha256')), CORRUPT)
+                result = CORRUPT
                 unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
-                verified += 1
-                continue
-            if receipt['work_id'] != wid or digest != entry.get('sha256'):
-                self._invalidate_disk_verify_entry(relative)
-                from .saved_media_guard import verification_state, CORRUPT
-                verification = verification_state(self)
-                if verification is not None:
-                    verification.finish_pending('image', wid, (relative, entry.get('sha256')), CORRUPT)
-                unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
+            else:
+                if receipt['work_id'] != wid or digest != entry.get('sha256'):
+                    self._invalidate_disk_verify_entry(relative)
+                    result = CORRUPT
+                    unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
+            if previous is not None:
+                if previous == generation:
+                    verification.finish_pending('image', wid, generation, result)
+                else:
+                    changed.append((wid, previous, generation, result))
             verified += 1
+        if changed and not interrupted:
+            latest = self._generations.state_snapshot()['entries']
+            for wid, previous, generation, result in changed:
+                entry = latest.get(wid)
+                current = None if entry is None else (entry.get('relative_receipt'), entry.get('sha256'))
+                if current == generation:
+                    verification.replace_pending('image', wid, previous, generation, result)
         if flush:
             self.flush_verify_cache()
         return verified, tuple(unreadable), interrupted
