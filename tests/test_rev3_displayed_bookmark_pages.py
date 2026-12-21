@@ -121,3 +121,42 @@ async def test_valid_full_is_primary_and_verified_partial_is_only_a_fallback(tmp
             assert wrong.bookmark_remote_snapshot() is None and not wrong.bookmark_snapshot_is_partial
         finally:
             wrong.close()
+
+@pytest.mark.asyncio
+async def test_ready_path_verifies_ordinary_reader_before_restoring_only_display_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(svc, 'generate_demo_artworks', lambda count: ())
+    store = BookmarkCacheStore(tmp_path)
+    try:
+        assert store.write_displayed(OWN, FIRST, [(2, listing(19))], current=lambda: True)
+    finally:
+        store.close()
+
+    class Active:
+        _verified_identity = None
+        _auth_epoch = 1
+        _closed = False
+        identity_checks = 0
+
+        def verify_identity(self):
+            self.identity_checks += 1
+            self._verified_identity = OWN
+            return OWN
+
+        def get_bookmarked_works(self, *args, **kwargs):
+            pytest.fail('automatic restore may not list remote bookmarks')
+
+        get_bookmarked_novels = get_bookmarked_works
+
+        def close(self):
+            self._closed = True
+
+    reader = Active()
+    app = svc.ApplicationServices(0, live_client=reader, preferences_root=tmp_path)
+    try:
+        assert not await app.restore_bookmark_cache(verified_only=True)
+        assert reader.identity_checks == 0 and app.bookmark_remote_snapshot() is None
+        assert await app.restore_bookmark_cache()
+        assert app.bookmark_snapshot_is_partial and reader.identity_checks == 1
+        assert [row.work_id for row in app.bookmark_remote_snapshot()] == ['19']
+    finally:
+        app.close()

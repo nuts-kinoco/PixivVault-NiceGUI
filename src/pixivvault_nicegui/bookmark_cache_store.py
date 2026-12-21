@@ -45,8 +45,13 @@ class BookmarkCacheStore:
             return row[0]
 
     def read(self, account):
+        if type(account) is not str:
+            return None
         with self._lock:
-            row = self._db.execute('SELECT account,fetched_at,payload FROM snapshot WHERE id=1').fetchone()
+            row = self._db.execute(
+                'SELECT account,fetched_at,payload FROM snapshot WHERE id=1 AND account=?',
+                (account,),
+            ).fetchone()
         if row is None or row[0] != account:
             return None
         stamp, payload = row[1:]
@@ -136,6 +141,13 @@ class BookmarkCacheStore:
             return self._db.execute(
                 "SELECT 1 FROM bookmark_display_page_v1 WHERE account=? LIMIT 1", (account,)
             ).fetchone() is not None
+
+    def has_displayed_snapshot(self):
+        """Presence only, like has_snapshot; no account or private row read."""
+        with self._lock:
+            return (self._has_display_table() and self._db.execute(
+                "SELECT 1 FROM bookmark_display_page_v1 LIMIT 1"
+            ).fetchone() is not None)
 
     def _has_display_table(self):
         return self._db.execute(

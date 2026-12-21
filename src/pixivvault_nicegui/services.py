@@ -4166,9 +4166,12 @@ class ApplicationServices:
                 return False
 
             if not verified_only:
+                account = getattr(reader, '_verified_identity', None)
+                identity_known = (isinstance(account, str)
+                                  and re.fullmatch(r'[1-9][0-9]{0,19}', account) is not None)
                 try:
-                    has_snapshot = (store.has_snapshot() or
-                                    store.has_displayed(getattr(reader, '_verified_identity', None)))
+                    has_snapshot = (store.has_snapshot() or (
+                        store.has_displayed(account) if identity_known else store.has_displayed_snapshot()))
                 except Exception:
                     return retire_failed_store()
                 if not has_snapshot:
@@ -4188,8 +4191,10 @@ class ApplicationServices:
                             return reader.require_identity()
                         return reader.verify_identity()
 
-                account = getattr(reader, '_verified_identity', None)
-                if not isinstance(account, str) or re.fullmatch(r'[1-9][0-9]{0,19}', account) is None:
+                if not identity_known:
+                    # The ordinary ready path keeps its existing protected
+                    # identity check when only a displayed snapshot survives.
+                    # Presence alone never authorizes reading its private rows.
                     report_bookmark_refresh('identity')
                     account = await asyncio.to_thread(verify)
                 scope = AccountScope(account, reader)
