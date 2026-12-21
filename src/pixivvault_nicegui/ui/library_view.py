@@ -531,7 +531,8 @@ class LibraryView(ViewerController):
             self.similarity=SimilarView(
                 services.similarity_source,self._open_similar,
                 verified_search=VerifiedSimilaritySearch(services.similarity_source,
-                    services.managed_downloads,lambda:self.state.snapshot),
+                    services.managed_downloads,lambda:self.state.snapshot,
+                    derived_tags=services.saved_tag_snapshot),
                 image_url=self._similar_image_url,
                 work_title=self._similar_title,
                 analyze=(services.analyze_saved_for_similarity

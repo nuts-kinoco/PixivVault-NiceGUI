@@ -201,7 +201,7 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 class PreferencesView:
-    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None):
+    def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
             raise ValueError('invalid Pixiv action policy')
         self.pixiv_actions_mode=pixiv_actions_mode
@@ -209,6 +209,7 @@ class PreferencesView:
         self.readonly_reason=readonly_reason
         self.tagger=tagger
         self.on_tagger_change=on_tagger_change
+        self.saved_tag_status=saved_tag_status
         self.similarity_status=similarity_status
         self.resume_similarity=resume_similarity
         self._similarity_timer=None
@@ -556,6 +557,9 @@ class PreferencesView:
                 self.tagger_path.props['title'] = self.tagger_path.value or ''
                 self.tagger_path.on_value_change(lambda event: event.sender.props.update(title=event.value or ''))
                 self.tagger_enabled=ui.switch('タグ補完を自動で使う', value=self.snapshot.values['local_tagger_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=tagger-enabled')
+                self.saved_tag_backfill=ui.switch('タグが無い既存保存作品をバックグラウンドで補完（既定OFF）',
+                    value=self.snapshot.values['local_saved_tag_backfill_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=saved-tag-backfill')
+                self.saved_tag_effective=ui.label('一時停止中').props('role=status data-testid=saved-tag-status')
                 self.tagger_effective=ui.label('状態 検証中').props('role=status data-testid=tagger-effective')
                 self.tagger_status=ui.label('検証中').props('data-testid=tagger-status')
                 self.tagger_runtime_hint=ui.label('推論ランタイム（onnxruntime）未導入のため無効').classes('pv-field-hint')
@@ -792,6 +796,9 @@ class PreferencesView:
             self._display_tagger_status(result)
 
     def _display_tagger_status(self, result):
+        if self.saved_tag_status is not None:
+            try:self.saved_tag_effective.set_text(self.saved_tag_status())
+            except Exception:self.saved_tag_effective.set_text('再確認が必要')
         configured = self.snapshot.values['local_tagger_enabled'] == '1'
         usable = getattr(self.tagger, 'usable', configured and result == '利用可能')
         state = '検証中' if result == '検証中' else ('有効' if usable and result == '利用可能' else '無効')
@@ -1083,7 +1090,8 @@ class PreferencesView:
             values[key] = (raw or '').strip() if key == 'external_viewer_path' else raw
         if self.tagger is not None:
             values.update(local_tagger_path=self.tagger_path.value or '',
-                          local_tagger_enabled='1' if self.tagger_enabled.value else '0')
+                          local_tagger_enabled='1' if self.tagger_enabled.value else '0',
+                          local_saved_tag_backfill_enabled='1' if self.saved_tag_backfill.value else '0')
         return {key: value for key, value in values.items() if value != self.snapshot.values[key]}
 
     def save(self):
@@ -1167,6 +1175,8 @@ class PreferencesView:
                 self.tagger_path.value = value
             elif self.tagger is not None and key == 'local_tagger_enabled':
                 self.tagger_enabled.value = value == '1'
+            elif self.tagger is not None and key == 'local_saved_tag_backfill_enabled':
+                self.saved_tag_backfill.value = value == '1'
         if self.snapshot.revision != revision:
             self._expected_revision = revision
             self.reload_button.set_visibility(True)

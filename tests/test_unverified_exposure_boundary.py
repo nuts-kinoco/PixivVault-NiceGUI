@@ -400,6 +400,9 @@ def test_low_level_saved_media_call_sites_are_audited():
         ('managed_ugoira.py', 'ManagedUgoiraJobs._recover_one_job', '_verified_result'),
         ('ugoira_practical.py', 'PracticalUgoiraJobs.entry', '_verified_result'),
         ('duplicate_inspection.py', 'ManagedDuplicateInspection.scan', 'read_saved_page'),
+        # D2: the worker admits only a current verified receipt before and
+        # after inference; test_d2_derived_tags exercises pending and stale states.
+        ('derived_tags.py', 'SavedTagBackfill._predict', 'read_saved_page'),
         ('legacy_zip_export.py', 'LegacyZipExporter.export_author', 'read_saved_page'),
         ('local_media_adapter.py', 'ReadonlyLocalMediaCatalog.reading_content_etag', '_read_source_bytes'),
         ('local_media_adapter.py', 'ReadonlyLocalMediaCatalog.get', '_read_source_bytes'),

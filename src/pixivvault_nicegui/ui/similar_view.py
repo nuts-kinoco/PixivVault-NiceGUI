@@ -43,6 +43,7 @@ class SimilarView:
         self.verified_search=verified_search
         self._result_pages={}
         self._setting_filters=False
+        self._tag_ai_mode=False
         self.analyze=analyze
         self.analysis_status=analysis_status
         self._analysis_controls={'start':start_analysis,'pause':pause_analysis,
@@ -70,7 +71,7 @@ class SimilarView:
                 self.filter_exclude=ui.select([],label='除外タグ',multiple=True,on_change=self._filter_changed).props('use-chips use-input')
                 self.filter_unread=ui.checkbox('未読のみ（閲覧済み除外）',on_change=self._filter_changed)
                 self.filter_ai=ui.checkbox('AIタグも検索に含める',on_change=self._filter_changed)
-                self.filter_ai.disable()  # Enabled when the derived-tag store is connected.
+                if self.verified_search is None:self.filter_ai.disable()
             self.clear_filters=ui.button('条件をクリア',on_click=self._clear_filters).props('flat no-caps')
             self.clear_filters.set_visibility(False)
             self.results=CardGrid(self._grid_event).classes('pv-grid w-full').props('layout=library-page data-testid=similar-results')
@@ -333,31 +334,35 @@ class SimilarView:
         self.dialog.open()
         await self.refresh_analysis_status()
         if self._valid(generation):self._ensure_status_timer()
-        def search(filters):
+        def search(filters,include_ai):
             if self.verified_search is not None:
                 if candidates:
                     return self.verified_search.search(work_id,page,filters,
-                        author_ids=tuple(wid for wid,_ in candidates))
-                return work_id,self.verified_search.search(work_id,page,filters)
+                        author_ids=tuple(wid for wid,_ in candidates),include_ai=include_ai)
+                return work_id,self.verified_search.search(work_id,page,filters,include_ai=include_ai)
             if candidates:
                 return self.source.search_author(tuple(wid for wid,_ in candidates),work_id)
             return work_id,self.source.search(work_id,page)
         try:
-            if fresh and self.verified_search is not None:
-                tags=await asyncio.to_thread(self.verified_search.available_tags)
+            ai_mode=False if fresh else bool(self.filter_ai.value)
+            if self.verified_search is not None and (fresh or ai_mode != self._tag_ai_mode):
+                tags=(await asyncio.to_thread(self.verified_search.available_tags,include_ai=True)
+                      if ai_mode else await asyncio.to_thread(self.verified_search.available_tags))
                 if not self._valid(generation):return
                 self._setting_filters=True
                 try:
-                    self.filter_include.set_options(tags,value=[])
-                    self.filter_exclude.set_options(tags,value=[])
-                    self.filter_unread.set_value(False)
-                    self.filter_ai.set_value(False)
+                    self.filter_include.set_options(tags,value=[] if fresh else self.filter_include.value)
+                    self.filter_exclude.set_options(tags,value=[] if fresh else self.filter_exclude.value)
+                    if fresh:
+                        self.filter_unread.set_value(False)
+                        self.filter_ai.set_value(False)
+                    self._tag_ai_mode=ai_mode
                 finally:
                     self._setting_filters=False
             filters=LibraryFilters(include=frozenset(self.filter_include.value or ()),
                                    exclude=frozenset(self.filter_exclude.value or ()),
                                    unread_only=bool(self.filter_unread.value))
-            chosen,result=await asyncio.to_thread(search,filters)
+            chosen,result=await asyncio.to_thread(search,filters,ai_mode)
             if not self._valid(generation):
                 if not self.closed and generation==self.generation:self.invalidate()
                 return

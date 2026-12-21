@@ -19,6 +19,7 @@ class LibraryState:
         if type(page_size) is not int or page_size < 1:
             raise ValueError("page_size must be a positive integer")
         self.snapshot = snapshot
+        self._ai_tags = {}
         self.page_size = page_size
         self.query = ""
         self.filters = LibraryFilters()
@@ -100,7 +101,8 @@ class LibraryState:
             author_match = needle in author.name.casefold()
             for work in author.works:
                 artwork = work.artwork
-                tags = artwork.tags
+                ai_tags = tuple(name for name, _ in self._ai_tags.get(work.work_id, ())) if self.filters.include_ai_tags else ()
+                tags = (*artwork.tags, *ai_tags) if ai_tags else artwork.tags
                 values = (work.work_id, artwork.title, work.display_author_name, artwork.description)
                 # Legacy or hand-built DTOs may contain malformed text. Preserve
                 # the original filter-first short circuit for those inputs.
@@ -109,22 +111,34 @@ class LibraryState:
                         all(type(tag) is str for tag in tags)):
                     if not author_match and not any(needle in value.casefold() for value in (*values, *tags)):
                         continue
-                    if self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False):
+                    if self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags):
                         return True
-                elif self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False) and (
+                elif self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags) and (
                         author_match or any(needle in value.casefold() for value in (*values, *tags))):
                     return True
             return False
         return any(
-            self.filters.matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False) and (
+            self.filters.matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False,
+                ai_tags=tuple(name for name, _ in self._ai_tags.get(work.work_id, ()))) and (
                 not needle or needle in author.name.casefold() or
                 any(needle in value.casefold() for value in (
                     work.work_id, work.artwork.title, work.display_author_name,
                     work.artwork.description, *work.artwork.tags,
+                    *(tuple(name for name, _ in self._ai_tags.get(work.work_id, ())) if self.filters.include_ai_tags else ()),
                 ))
             )
             for work in author.works
         )
+
+    def set_ai_tags(self, tags):
+        current = {str(wid): tuple(values) for wid, values in tags.items()}
+        if self.closed or current == self._ai_tags:
+            return False
+        self._ai_tags = current
+        if self.filters.include_ai_tags:
+            self._refresh_matches()
+            self._invalidate()
+        return True
 
     def _refresh_matches(self) -> None:
         needle = self.query.strip().casefold()

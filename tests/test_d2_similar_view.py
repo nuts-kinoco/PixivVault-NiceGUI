@@ -97,3 +97,28 @@ def test_unverified_reference_never_offers_analysis():
             asyncio.run(exercise())
     finally:
         client.delete()
+
+
+def test_similar_ai_filter_uses_derived_tags_only_when_enabled():
+    calls = []
+    class Search:
+        def available_tags(self, *, include_ai=False):
+            return {'sky': 'sky（AI予測）'} if include_ai else []
+        def search(self, _work, _page, _filters, **kwargs):
+            calls.append(kwargs.get('include_ai', False))
+            return {'status': 'ok', 'pool_size': 1, 'results': []}
+    client = Client(ui.page('/_d2_similar_ai'))
+    try:
+        with client:
+            view = SimilarView(SimpleNamespace(), lambda *_: None, verified_search=Search())
+            async def exercise():
+                await view.show('1', 'Example', 1)
+                assert not calls[-1]
+                view.filter_ai.set_value(True)
+                await view._filter_changed(None)
+                assert calls[-1] is True
+                assert view.filter_include.options == {'sky': 'sky（AI予測）'}
+                view.close()
+            asyncio.run(exercise())
+    finally:
+        client.delete()

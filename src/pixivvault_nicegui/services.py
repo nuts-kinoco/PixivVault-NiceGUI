@@ -289,6 +289,10 @@ class ApplicationServices:
         self.image_cache_root = image_cache_root
         self.preferences = None
         self.local_tagger = None
+        self._saved_tag_lock = RLock()
+        self._saved_tag_backfill = None
+        self._saved_tag_store = None
+        self._saved_tag_error = False
         self.local_tag_view = None
         self._failure_actions_lock = RLock()
         self._failure_record_actions = None
@@ -1072,6 +1076,10 @@ class ApplicationServices:
             verification = getattr(_startup, 'media_verification', None)
             if verification is not None:
                 self.managed_downloads._media_verification = verification
+        if _startup is None:
+            self.sync_saved_tag_backfill()
+        else:
+            _startup.starts.append(self.sync_saved_tag_backfill)
 
     def saved_library_media(self):
         """Kinds that may be browsed; this never enables download authority."""
@@ -1608,6 +1616,7 @@ class ApplicationServices:
         self._sync_pixiv_actions(snapshot)
         self._sync_metadata_auto()
         self._sync_similarity_auto()
+        self.sync_saved_tag_backfill()
         self.sync_visual_preference(snapshot)
         if self.discovery is not None and self.local_tag_view is not None:
             self.discovery.refresh_saved_seeds()
@@ -1615,6 +1624,64 @@ class ApplicationServices:
             self.shared_image_cache.configure(int(self.preferences.get_setting('pixiv_shared_image_cache_size_mb','1024'))*1024**2)
             if self.shared_image_cache.disk is not None:
                 self.shared_image_cache.disk.configure(int(self.preferences.get_setting('pixiv_disk_thumbnail_cache_size_gb','12'))*1024**3)
+
+    def sync_saved_tag_backfill(self):
+        """Start only the explicitly enabled, local saved-work tag worker."""
+        if self.closing or self.preferences is None:
+            return
+        enabled = self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'
+        with self._saved_tag_lock:
+            if not enabled:
+                if self._saved_tag_backfill is not None:
+                    self._saved_tag_backfill.pause()
+                return
+            if self.discovery_root is None or self.managed_downloads is None or self.local_tagger is None:
+                return
+            if self._saved_tag_backfill is None:
+                from .derived_tags import DerivedTagStore, SavedTagBackfill
+                store = None
+                try:
+                    store = DerivedTagStore(Path(self.discovery_root) / 'd2-tag-backfill')
+                    backfill = SavedTagBackfill(store, self.managed_downloads, self.local_tagger,
+                        self.library_snapshot,
+                        lambda: (not self.closing and self.preferences is not None and
+                                 self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'),
+                        idle=lambda: self.settled_managed_save_revision() is not None)
+                except Exception:
+                    if store is not None:
+                        store.close()
+                    self._saved_tag_error = True
+                    return
+                self._saved_tag_store, self._saved_tag_backfill = store, backfill
+                self._saved_tag_error = False
+            self._saved_tag_backfill.resume()
+            self._saved_tag_backfill.start()
+
+    def saved_tag_snapshot(self):
+        """Return only current verified derived tags; failure preserves base tags."""
+        if self.closing:
+            return {}
+        with self._saved_tag_lock:
+            if self._saved_tag_backfill is None:
+                return {}
+            try:
+                return self._saved_tag_backfill.snapshot()
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                self._saved_tag_error = True
+                return {}
+
+    def saved_tag_status(self):
+        if self.preferences is None or self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') != '1':
+            return '一時停止中'
+        if self._saved_tag_error:
+            return '再確認が必要'
+        if self.local_tagger is None or getattr(self.local_tagger, 'status', None) != '利用可能':
+            return 'ローカルモデル未設定'
+        with self._saved_tag_lock:
+            if self._saved_tag_backfill is None:
+                return '再確認が必要'
+            completed, total, paused = self._saved_tag_backfill.progress()
+            return '一時停止中' if paused else f'AIタグ補完：{completed}／{total}件'
 
     @property
     def visual_preference_available(self):
@@ -3197,6 +3264,7 @@ class ApplicationServices:
         # This callback runs on the single static queue worker after commit.
         if job.state == 'done':
             self._managed_save_revision += 1
+            self.sync_saved_tag_backfill()
 
     def settled_managed_save_revision(self):
         """Return a revision ready for local reads after queue/batch activity settles."""
@@ -3617,6 +3685,8 @@ class ApplicationServices:
         discovery = getattr(self, 'discovery', None)
         if discovery is not None and self.local_tag_view is not None and not self.closing:
             discovery.refresh_saved_seeds()
+        if getattr(self, 'preferences', None) is not None and not self.closing:
+            self.sync_saved_tag_backfill()
 
     def _log_managed_unreadable(self):
         unreadable = self._managed_unreadable_works
@@ -4813,6 +4883,13 @@ class ApplicationServices:
             self._bookmark_cache_store.close()
             self._bookmark_cache_store = None
         if self.save_exports is not None:self.save_exports.close()
+        with self._saved_tag_lock:
+            if self._saved_tag_backfill is not None:
+                self._saved_tag_backfill.close()
+                self._saved_tag_backfill = None
+            if self._saved_tag_store is not None:
+                self._saved_tag_store.close()
+                self._saved_tag_store = None
         if self.extension_bridge is not None:self.extension_bridge.close()
         if self.extension_commands is not None:self.extension_commands.close(timeout=150.0)
         # Fence concurrent metadata configuration before the storage provider
