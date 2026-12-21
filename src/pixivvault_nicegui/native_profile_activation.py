@@ -44,6 +44,7 @@ class NativeMediaStartup:
         self.priority_verified_ids = ()
         self.deferred_work_ids = ()
         self.background_verified_count = 0
+        self.background_unreadable = ()
         self.media_verification = MediaVerificationState(initializing=True)
 
     def start(self, services):
@@ -134,6 +135,7 @@ class NativeMediaStartup:
                         verified, unreadable, interrupted = await asyncio.to_thread(
                             verify_chunk, chunk, stop_check=stop_check, flush=flush_now)
                         self.background_verified_count += verified
+                        self.background_unreadable += tuple(unreadable)
                         if interrupted or stop_check():
                             self.background_cancelled = True
                             return
