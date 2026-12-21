@@ -17,8 +17,9 @@ def shelf_cache_warm(current):
     finally:
         _shelf_warm_guard.reset(token)
 from collections import OrderedDict
+import heapq
 from pathlib import Path
-from threading import RLock
+from threading import Condition, RLock
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 import hashlib
@@ -27,6 +28,12 @@ import re
 import stat
 import time
 from .media import ImageBlob
+
+
+_TMP_NAME_RE = re.compile(r'[a-f0-9]{32}\.tmp\Z')
+_CACHE_NAME_RE = re.compile(r'[a-f0-9]{64}\.cache\Z')
+_PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
+_MAX_CACHE_FILE_BYTES = 32 * 1024 * 1024
 
 
 class ImageCacheError(RuntimeError):
@@ -39,19 +46,38 @@ def _budget(value):
     return value
 
 
-def _safe_node(path):
-    try: info=path.lstat()
-    except FileNotFoundError:return True
+def _safe_stat(info):
     return (not stat.S_ISLNK(info.st_mode) and not getattr(info, 'st_file_attributes', 0) & 0x400
             and (not stat.S_ISREG(info.st_mode) or info.st_nlink == 1))
 
 
-def _safe_open_file(stream,path):
-    info=os.fstat(stream.fileno()); node=path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or getattr(info,'st_file_attributes',0) & 0x400
-            or not _safe_node(path) or not os.path.samestat(info,node)):
+def _safe_node_path(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    return _safe_stat(info)
+
+
+def _safe_node(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return True
+    return _safe_stat(info)
+
+
+def _safe_open_fd(stream, node):
+    info = os.fstat(stream.fileno())
+    if (not stat.S_ISREG(info.st_mode) or not _safe_stat(info)
+            or not _safe_stat(node) or not os.path.samestat(info, node)):
         raise ImageCacheError('cache file identity rejected')
+    return info
+
+
+def _safe_open_file(stream, path):
+    node = os.lstat(os.fspath(path))
+    return _safe_open_fd(stream, node)
 
 
 class DiskThumbnailCache:
@@ -61,129 +87,394 @@ class DiskThumbnailCache:
     Budgets count each stored file's full bytes, including its integrity header.
     Only this marked root's known cache files can be evicted.
     """
-    MARKER='pixivvault-nicegui-thumbnail-cache-v1'
-    def __init__(self,root,*,max_bytes):
-        self.root=Path(root).absolute()
-        if not all(_safe_node(p) for p in (self.root,*self.root.parents)):
+    MARKER = 'pixivvault-nicegui-thumbnail-cache-v1'
+    _MARKER_BYTES = MARKER.encode('ascii')
+
+    def __init__(self, root, *, max_bytes):
+        self.root = Path(root).absolute()
+        self._root_str = str(self.root)
+        self._parent_strs = tuple(str(p) for p in self.root.parents)
+        self._marker_str = os.path.join(self._root_str, '.pixivvault-thumbnail-cache')
+        if not all(_safe_node_path(p) for p in (self._root_str, *self._parent_strs)):
             raise ImageCacheError('cache root cannot be a link')
-        self._lock=RLock();self._closed=False;self.max_bytes=_budget(max_bytes)
-        if self.root.exists() and not self.root.is_dir():raise ImageCacheError('cache root must be a directory')
-        self.root.mkdir(parents=True,exist_ok=True)
-        marker=self.root/'.pixivvault-thumbnail-cache'
+        self._lock = RLock()
+        self._io_cond = Condition(self._lock)
+        self._closed = False
+        self._clearing = False
+        self._active_readers = {}
+        self._total_readers = 0
+        self._active_writers = 0
+        self._disk_gen = 0
+        self.max_bytes = _budget(max_bytes)
+        if self.root.exists() and not self.root.is_dir():
+            raise ImageCacheError('cache root must be a directory')
+        self.root.mkdir(parents=True, exist_ok=True)
+        root_stat = os.lstat(self._root_str)
+        if not _safe_stat(root_stat) or not stat.S_ISDIR(root_stat.st_mode):
+            raise ImageCacheError('cache root cannot be a link')
+        self._root_stat = root_stat
+        marker = self.root / '.pixivvault-thumbnail-cache'
         if marker.exists():
-            if not _safe_node(marker) or marker.read_text(encoding='ascii')!=self.MARKER:
+            if not _safe_node_path(self._marker_str) or marker.read_bytes() != self._MARKER_BYTES:
                 raise ImageCacheError('cache root marker rejected')
         else:
-            if any(self.root.iterdir()):raise ImageCacheError('unmarked nonempty cache root rejected')
-            with marker.open('x',encoding='ascii') as stream:stream.write(self.MARKER)
-        owner=self.root/'.owner.lock'
-        if not _safe_node(owner):raise ImageCacheError('cache owner lock rejected')
-        self._owner=owner.open('a+b')
+            with os.scandir(self._root_str) as it:
+                if next(it, None) is not None:
+                    raise ImageCacheError('unmarked nonempty cache root rejected')
+            with marker.open('xb') as stream:
+                stream.write(self._MARKER_BYTES)
+        owner = self.root / '.owner.lock'
+        owner_str = str(owner)
+        if not _safe_node_path(owner_str):
+            raise ImageCacheError('cache owner lock rejected')
+        self._owner = owner.open('a+b')
         try:
-            _safe_open_file(self._owner,owner)
-            if self._owner.seek(0,2)==0:self._owner.write(b'0');self._owner.flush()
+            _safe_open_file(self._owner, owner_str)
+            if self._owner.seek(0, 2) == 0:
+                self._owner.write(b'0')
+                self._owner.flush()
             self._owner.seek(0)
-            if os.name=='nt':
+            if os.name == 'nt':
                 import msvcrt
-                msvcrt.locking(self._owner.fileno(),msvcrt.LK_NBLCK,1)
+                msvcrt.locking(self._owner.fileno(), msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
-                fcntl.flock(self._owner.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
-            self._entries={}
-            for path in self.root.iterdir():
-                if path.name in {'.pixivvault-thumbnail-cache','.owner.lock'}:continue
-                if re.fullmatch(r'[a-f0-9]{32}\.tmp',path.name) and _safe_node(path):
-                    path.unlink();continue
-                if not re.fullmatch(r'[a-f0-9]{64}\.cache',path.name) or not _safe_node(path) or not path.is_file():
-                    raise ImageCacheError('unknown cache root contents')
-                if re.fullmatch(r'[a-f0-9]{64}\.cache',path.name) and _safe_node(path) and path.is_file():
-                    info=path.stat();self._entries[path.name]=(info.st_size,info.st_mtime_ns)
+                fcntl.flock(self._owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._entries = {}
+            self._heap = []
+            self._seq = 0
+            self._bytes = 0
+            seq = 0
+            total_bytes = 0
+            entries = self._entries
+            heap = self._heap
+            with os.scandir(self._root_str) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in ('.pixivvault-thumbnail-cache', '.owner.lock'):
+                        continue
+                    if _TMP_NAME_RE.match(name):
+                        info = os.lstat(entry.path)
+                        if _safe_stat(info):
+                            os.unlink(entry.path)
+                            continue
+                        raise ImageCacheError('unknown cache root contents')
+                    if not _CACHE_NAME_RE.match(name):
+                        raise ImageCacheError('unknown cache root contents')
+                    info = os.lstat(entry.path)
+                    if not stat.S_ISREG(info.st_mode) or not _safe_stat(info):
+                        raise ImageCacheError('unknown cache root contents')
+                    seq += 1
+                    size = info.st_size
+                    mtime_ns = info.st_mtime_ns
+                    entries[name] = (size, mtime_ns, seq)
+                    heap.append((mtime_ns, seq, name))
+                    total_bytes += size
+            self._seq = seq
+            self._bytes = total_bytes
+            heapq.heapify(heap)
             self._evict(0)
         except Exception:
             self._owner.close()
             raise ImageCacheError('thumbnail cache already owned or unavailable') from None
 
-    def _guard(self):
-        if self._closed:raise ImageCacheError('thumbnail cache closed')
-        if not all(_safe_node(p) for p in (self.root,*self.root.parents)):
-            raise ImageCacheError('cache root changed')
-        marker=self.root/'.pixivvault-thumbnail-cache'
-        if not _safe_node(marker) or marker.read_text(encoding='ascii')!=self.MARKER:
+    def _verify_marker(self):
+        try:
+            marker_node = os.lstat(self._marker_str)
+        except OSError:
+            raise ImageCacheError('cache marker changed') from None
+        if not _safe_stat(marker_node) or not stat.S_ISREG(marker_node.st_mode):
             raise ImageCacheError('cache marker changed')
+        try:
+            with open(self._marker_str, 'rb') as stream:
+                marker_info = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(marker_info.st_mode)
+                        or not _safe_stat(marker_info)
+                        or not os.path.samestat(marker_info, marker_node)
+                        or marker_info.st_size != len(self._MARKER_BYTES)
+                        or stream.read(len(self._MARKER_BYTES) + 1) != self._MARKER_BYTES):
+                    raise ImageCacheError('cache marker changed')
+        except OSError:
+            raise ImageCacheError('cache marker changed') from None
 
-    def _evict(self,extra):
-        while self._entries and sum(x[0] for x in self._entries.values())+extra>self.max_bytes:
-            name=min(self._entries,key=lambda n:self._entries[n][1])
-            path=self.root/name
-            if not _safe_node(path):raise ImageCacheError('cache entry changed')
-            path.unlink(missing_ok=True)
-            self._entries.pop(name)
+    def _guard_fast(self):
+        if self._closed:
+            raise ImageCacheError('thumbnail cache closed')
+        try:
+            root_info = os.lstat(self._root_str)
+        except OSError:
+            raise ImageCacheError('cache root changed') from None
+        if (not _safe_stat(root_info) or not stat.S_ISDIR(root_info.st_mode)
+                or not os.path.samestat(root_info, self._root_stat)):
+            raise ImageCacheError('cache root changed')
+        # On Windows, the open .owner.lock handle locks every ancestor directory
+        # against rename/reparse replacement; on POSIX verify parent chain too.
+        if os.name != 'nt':
+            for parent in self._parent_strs:
+                if not _safe_node_path(parent):
+                    raise ImageCacheError('cache root changed')
+        self._verify_marker()
 
-    def configure(self,max_bytes):
-        with self._lock:
-            self._guard();self.max_bytes=_budget(max_bytes);self._evict(0)
+    def _guard(self):
+        if self._closed:
+            raise ImageCacheError('thumbnail cache closed')
+        try:
+            root_info = os.lstat(self._root_str)
+        except OSError:
+            raise ImageCacheError('cache root changed') from None
+        if (not _safe_stat(root_info) or not stat.S_ISDIR(root_info.st_mode)
+                or not os.path.samestat(root_info, self._root_stat)):
+            raise ImageCacheError('cache root changed')
+        for parent in self._parent_strs:
+            if not _safe_node_path(parent):
+                raise ImageCacheError('cache root changed')
+        self._verify_marker()
 
-    def get(self,identity):
-        name=hashlib.sha256(identity.encode('utf-8')).hexdigest()+'.cache'
-        with self._lock:
-            self._guard()
-            path=self.root/name
-            if name not in self._entries or not path.is_file() or not _safe_node(path):return None
-            with path.open('rb') as stream:
-                _safe_open_file(stream,path)
-                data=stream.read(min(self.max_bytes,32*1024*1024)+1)
-                if len(data)>self.max_bytes or len(data)<40 or data[32:40]!=b'\x89PNG\r\n\x1a\n' or hashlib.sha256(data[32:]).digest()!=data[:32]:return None
-                # Never update metadata via a path that may be replaced with a hardlink.
-                if os.utime in os.supports_fd:os.utime(stream.fileno(),None)
-            self._entries[name]=(len(data),time.time_ns())
-            png=data[32:]
-            return ImageBlob(png,'image/png','"'+hashlib.sha256(png).hexdigest()+'"')
+    def _rebuild_heap(self):
+        self._heap = [
+            (mtime_ns, seq, name)
+            for name, (_size, mtime_ns, seq) in self._entries.items()
+        ]
+        heapq.heapify(self._heap)
 
-    def put(self,identity,blob):
-        if blob.media_type!='image/png' or not blob.data.startswith(b'\x89PNG\r\n\x1a\n'):return
-        payload=hashlib.sha256(blob.data).digest()+blob.data
-        if len(payload)>min(self.max_bytes,32*1024*1024):return
-        name=hashlib.sha256(identity.encode('utf-8')).hexdigest()+'.cache'
-        with self._lock:
-            self._guard()
-            path=self.root/name
-            if not _safe_node(path):raise ImageCacheError('cache entry changed')
-            if path.exists():path.unlink()
-            self._entries.pop(name,None)
-            self._evict(len(payload))
-            temporary=self.root/(uuid4().hex+'.tmp')
+    def _record_entry(self, name, size, mtime_ns):
+        old = self._entries.get(name)
+        if old is not None:
+            self._bytes -= old[0]
+        self._seq += 1
+        seq = self._seq
+        self._entries[name] = (size, mtime_ns, seq)
+        self._bytes += size
+        heapq.heappush(self._heap, (mtime_ns, seq, name))
+        if len(self._heap) > max(1024, len(self._entries) * 2):
+            self._rebuild_heap()
+
+    def _evict(self, extra):
+        while self._entries and self._bytes + extra > self.max_bytes:
+            while self._heap:
+                mtime_ns, seq, name = self._heap[0]
+                cur = self._entries.get(name)
+                if cur is not None and cur[2] == seq:
+                    break
+                heapq.heappop(self._heap)
+            else:
+                self._rebuild_heap()
+                continue
+            if self._active_readers.get(name, 0) > 0:
+                while self._active_readers.get(name, 0) > 0:
+                    self._io_cond.wait()
+                # Re-evaluate loop after releasing lock during wait.
+                continue
+            path = os.path.join(self._root_str, name)
+            if not _safe_node_path(path):
+                raise ImageCacheError('cache entry changed')
             try:
-                with temporary.open('xb') as stream:
-                    stream.write(payload);stream.flush()
-                os.replace(temporary,path)
-                self._entries[name]=(len(payload),path.stat().st_mtime_ns)
-            finally:
-                if temporary.exists():temporary.unlink()
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            heapq.heappop(self._heap)
+            self._entries.pop(name, None)
+            self._bytes -= cur[0]
+
+    def configure(self, max_bytes):
+        with self._lock:
+            while self._clearing and not self._closed:
+                self._io_cond.wait()
+            self._guard()
+            self.max_bytes = _budget(max_bytes)
+            self._evict(0)
+
+    def get(self, identity):
+        name = hashlib.sha256(identity.encode('utf-8')).hexdigest() + '.cache'
+        with self._lock:
+            while self._clearing and not self._closed:
+                self._io_cond.wait()
+            if self._closed:
+                raise ImageCacheError('thumbnail cache closed')
+            if name not in self._entries:
+                hit = False
+            else:
+                hit = True
+                max_bytes = self.max_bytes
+                gen = self._disk_gen
+                self._active_readers[name] = self._active_readers.get(name, 0) + 1
+                self._total_readers += 1
+        if not hit:
+            self._guard_fast()
+            return None
+        result = None
+        data_len = 0
+        try:
+            self._guard_fast()
+            path = os.path.join(self._root_str, name)
+            try:
+                node = os.lstat(path)
+            except FileNotFoundError:
+                return None
+            if not _safe_stat(node) or not stat.S_ISREG(node.st_mode):
+                return None
+            try:
+                with open(path, 'rb') as stream:
+                    info = _safe_open_fd(stream, node)
+                    limit = min(max_bytes, _MAX_CACHE_FILE_BYTES)
+                    if info.st_size < 40 or info.st_size > limit:
+                        return None
+                    data = stream.read(info.st_size + 1)
+                    if len(data) != info.st_size or data[32:40] != _PNG_MAGIC:
+                        return None
+                    png = data[32:]
+                    digest = hashlib.sha256(png)
+                    if digest.digest() != data[:32]:
+                        return None
+                    # Never update metadata via a path that may be replaced with a hardlink.
+                    if os.utime in os.supports_fd:
+                        os.utime(stream.fileno(), None)
+            except FileNotFoundError:
+                return None
+            data_len = len(data)
+            result = ImageBlob(png, 'image/png', '"' + digest.hexdigest() + '"')
+            return result
+        finally:
+            now_ns = time.time_ns() if result is not None else 0
+            with self._lock:
+                remaining = self._active_readers.get(name, 0) - 1
+                if remaining > 0:
+                    self._active_readers[name] = remaining
+                else:
+                    self._active_readers.pop(name, None)
+                self._total_readers -= 1
+                if remaining <= 0 or self._total_readers == 0:
+                    self._io_cond.notify_all()
+                if result is not None and not self._closed and self._disk_gen == gen and name in self._entries:
+                    self._record_entry(name, data_len, now_ns)
+
+    def _put_guarded(self, identity, blob, *, commit_check=None):
+        if blob.media_type != 'image/png' or not blob.data.startswith(_PNG_MAGIC):
+            return
+        payload_len = 32 + len(blob.data)
+        if payload_len > _MAX_CACHE_FILE_BYTES:
+            return
+        digest = hashlib.sha256(blob.data).digest()
+        name = hashlib.sha256(identity.encode('utf-8')).hexdigest() + '.cache'
+        with self._lock:
+            if payload_len > min(self.max_bytes, _MAX_CACHE_FILE_BYTES):
+                return
+            while self._clearing and not self._closed:
+                self._io_cond.wait()
+            if self._closed:
+                raise ImageCacheError('thumbnail cache closed')
+            if payload_len > min(self.max_bytes, _MAX_CACHE_FILE_BYTES):
+                return
+            if commit_check is not None and not commit_check():
+                return
+            start_gen = self._disk_gen
+            self._active_writers += 1
+        temporary = None
+        committed = False
+        try:
+            self._guard_fast()
+            temporary = os.path.join(self._root_str, uuid4().hex + '.tmp')
+            with open(temporary, 'xb') as stream:
+                stream.write(digest)
+                stream.write(blob.data)
+                stream.flush()
+            path = os.path.join(self._root_str, name)
+            with self._lock:
+                while (self._active_readers.get(name, 0) > 0
+                       and not self._closed and not self._clearing
+                       and self._disk_gen == start_gen):
+                    self._io_cond.wait()
+                if self._closed:
+                    raise ImageCacheError('thumbnail cache closed')
+                if (self._clearing or self._disk_gen != start_gen
+                        or (commit_check is not None and not commit_check())
+                        or payload_len > min(self.max_bytes, _MAX_CACHE_FILE_BYTES)):
+                    return
+                if not _safe_node_path(path):
+                    raise ImageCacheError('cache entry changed')
+                old = self._entries.pop(name, None)
+                if old is not None:
+                    self._bytes -= old[0]
+                try:
+                    self._evict(payload_len)
+                    if (self._closed or self._clearing or self._disk_gen != start_gen
+                            or (commit_check is not None and not commit_check())
+                            or payload_len > min(self.max_bytes, _MAX_CACHE_FILE_BYTES)):
+                        if old is not None:
+                            self._entries[name] = old
+                            self._bytes += old[0]
+                            heapq.heappush(self._heap, (old[1], old[2], name))
+                        return
+                    if not _safe_node_path(path):
+                        raise ImageCacheError('cache entry changed')
+                    os.replace(temporary, path)
+                    committed = True
+                except BaseException:
+                    if old is not None and not committed:
+                        self._entries[name] = old
+                        self._bytes += old[0]
+                        heapq.heappush(self._heap, (old[1], old[2], name))
+                    raise
+                self._record_entry(name, payload_len, os.lstat(path).st_mtime_ns)
+        finally:
+            if not committed and temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+            with self._lock:
+                self._active_writers -= 1
+                if self._active_writers == 0:
+                    self._io_cond.notify_all()
+
+    def put(self, identity, blob):
+        self._put_guarded(identity, blob)
 
     def clear(self):
         with self._lock:
-            self._guard()
-            deleted = 0
-            for name in tuple(self._entries):
-                path=self.root/name
-                if not _safe_node(path):raise ImageCacheError('cache entry changed')
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                else:
-                    deleted += 1
-                self._entries.pop(name)
-            return deleted
+            while self._clearing and not self._closed:
+                self._io_cond.wait()
+            if self._closed:
+                raise ImageCacheError('thumbnail cache closed')
+            self._clearing = True
+            self._disk_gen += 1
+            self._io_cond.notify_all()
+            try:
+                while self._total_readers > 0 or self._active_writers > 0:
+                    self._io_cond.wait()
+                self._guard()
+                deleted = 0
+                for name in tuple(self._entries):
+                    path = os.path.join(self._root_str, name)
+                    if not _safe_node_path(path):
+                        raise ImageCacheError('cache entry changed')
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        deleted += 1
+                    old = self._entries.pop(name)
+                    self._bytes -= old[0]
+                self._heap.clear()
+                return deleted
+            finally:
+                self._clearing = False
+                self._io_cond.notify_all()
 
     @property
     def bytes(self):
-        with self._lock:return sum(x[0] for x in self._entries.values())
+        with self._lock:
+            return self._bytes
 
     def close(self):
         with self._lock:
             if not self._closed:
-                self._closed=True
+                self._closed = True
+                self._disk_gen += 1
+                self._io_cond.notify_all()
+                while self._total_readers > 0 or self._active_writers > 0 or self._clearing:
+                    self._io_cond.wait()
                 self._owner.close()
 
 
@@ -194,6 +485,10 @@ class SharedImageCache:
     def __init__(self,*,max_bytes,disk=None):
         self.max_bytes=_budget(max_bytes);self.disk=disk
         self._lock=RLock();self._entries=OrderedDict();self._bytes=0;self._closed=False
+        self._disk_cond = Condition(self._lock)
+        self._disk_writes = 0
+        self._ns_disk_writes = {}
+        self._clearing = False
         self._namespaces=set()
         self._shared_index={}
         self._key_shared={}
@@ -271,21 +566,39 @@ class SharedImageCache:
 
     def clear(self):
         with self._lock:
-            if self._closed:raise ImageCacheError('image cache closed')
+            while self._clearing and not self._closed:
+                self._disk_cond.wait()
+            if self._closed:
+                raise ImageCacheError('image cache closed')
+            self._clearing = True
             self._generation = object()
             memory_count = len(self._entries)
-            self._entries.clear();self._bytes=0
-            self._shared_index.clear();self._key_shared.clear();self._meta.clear()
-            return self.disk.clear() if self.disk is not None else memory_count
+            self._entries.clear(); self._bytes = 0
+            self._shared_index.clear(); self._key_shared.clear(); self._meta.clear()
+            while self._disk_writes > 0:
+                self._disk_cond.wait()
+            disk = self.disk
+        try:
+            return disk.clear() if disk is not None else memory_count
+        finally:
+            with self._lock:
+                self._clearing = False
+                self._disk_cond.notify_all()
 
     def stats(self):
         with self._lock:return {'bytes':self._bytes,'limit':self.max_bytes,'entries':len(self._entries),'namespaces':len(self._namespaces)}
 
     def close(self):
         with self._lock:
-            self._closed=True;self._entries.clear();self._namespaces.clear();self._bytes=0
-            self._shared_index.clear();self._key_shared.clear();self._meta.clear()
-        if self.disk is not None:self.disk.close()
+            self._closed = True
+            self._entries.clear(); self._namespaces.clear(); self._bytes = 0
+            self._shared_index.clear(); self._key_shared.clear(); self._meta.clear()
+            self._disk_cond.notify_all()
+            while self._disk_writes > 0 or self._clearing:
+                self._disk_cond.wait()
+            disk = self.disk
+        if disk is not None:
+            disk.close()
 
 
 class ImageCacheNamespace:
@@ -384,7 +697,12 @@ class ImageCacheNamespace:
         return None
 
     def put(self,key,blob,*,disk_key=None,shared_key=None,generation=None):
+        disk = None
+        current_gen = None
         with self.owner._lock:
+            while (self.owner._clearing and not self.closed and not self.owner._closed
+                   and (generation is None or generation is self.owner._generation)):
+                self.owner._disk_cond.wait()
             if self.closed or self.owner._closed or (generation is not None and generation is not self.owner._generation):
                 return
             full=(self.identity,key)
@@ -416,11 +734,39 @@ class ImageCacheNamespace:
             if self._fifo_mode is not None and isinstance(key,tuple) and len(key)==3 and key[2]=='view':
                 self._fifo.setdefault(key,None)
                 self._trim_fifo()
-            # Hold owner lock through persistence: a closed namespace must never
-            # let an already-completed image publish late to disk.
+            # Track in-flight disk persistence so owner lock is released during I/O
+            # while close()/clear() still drain and abort stale/closed publications.
             if disk_key is not None and self.owner.disk is not None:
-                try:self.owner.disk.put(disk_key,blob)
-                except (OSError,ImageCacheError):pass
+                disk = self.owner.disk
+                current_gen = self.owner._generation
+                self.owner._disk_writes += 1
+                self.owner._ns_disk_writes[self.identity] = self.owner._ns_disk_writes.get(self.identity, 0) + 1
+        if disk is not None:
+            try:
+                put_guarded = getattr(disk, '_put_guarded', None)
+                if put_guarded is not None:
+                    put_guarded(
+                        disk_key,
+                        blob,
+                        commit_check=lambda: (
+                            not self.closed
+                            and not self.owner._closed
+                            and self.owner._generation is current_gen
+                        ),
+                    )
+                else:
+                    disk.put(disk_key, blob)
+            except (OSError, ImageCacheError):
+                pass
+            finally:
+                with self.owner._lock:
+                    self.owner._disk_writes -= 1
+                    remaining = self.owner._ns_disk_writes.get(self.identity, 0) - 1
+                    if remaining > 0:
+                        self.owner._ns_disk_writes[self.identity] = remaining
+                    else:
+                        self.owner._ns_disk_writes.pop(self.identity, None)
+                    self.owner._disk_cond.notify_all()
 
     def clear(self, *, retain_shared=False):
         with self.owner._lock:
@@ -443,4 +789,9 @@ class ImageCacheNamespace:
 
     def close(self):
         with self.owner._lock:
-            self.clear(retain_shared=True);self.closed=True;self.owner._namespaces.discard(self.identity)
+            self.clear(retain_shared=True)
+            self.closed = True
+            self.owner._namespaces.discard(self.identity)
+            self.owner._disk_cond.notify_all()
+            while self.owner._ns_disk_writes.get(self.identity, 0) > 0:
+                self.owner._disk_cond.wait()
