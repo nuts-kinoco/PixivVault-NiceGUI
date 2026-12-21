@@ -1,6 +1,19 @@
 """New-arrival unread is separate from existing browsing history."""
 
 
+def test_completion_seen_while_pending_does_not_become_new_after_reverification(tmp_path):
+    from pixivvault_nicegui.unread_ledger import UnreadLedger
+
+    ledger = UnreadLedger(tmp_path)
+    try:
+        assert ledger.initialize('user-a', set(), set(), fully_verified=True)
+        assert not ledger.saved_completion('user-a', 'pending', verified=False, available_at='2026-12-22T00:00:00Z')
+        assert not ledger.saved_completion('user-a', 'pending', verified=True, available_at='2026-12-23T00:00:00Z')
+        assert ledger.unread('user-a', {'pending'}) == ()
+    finally:
+        ledger.close()
+
+
 def test_initial_baseline_is_not_fabricated_as_unread(tmp_path):
     from pixivvault_nicegui.unread_ledger import UnreadLedger
 
@@ -18,7 +31,7 @@ def test_only_verified_new_save_completion_creates_unread(tmp_path):
 
     ledger = UnreadLedger(tmp_path)
     ledger.initialize('user-a', {'old'}, {'old'}, fully_verified=True)
-    assert not ledger.saved_completion('user-a', 'new', verified=False, available_at='2026-12-22T00:00:00Z')
+    assert not ledger.saved_completion('user-a', 'pending', verified=False, available_at='2026-12-22T00:00:00Z')
     assert ledger.saved_completion('user-a', 'new', verified=True, available_at='2026-12-22T00:00:00Z')
     assert not ledger.saved_completion('user-a', 'new', verified=True, available_at='2026-12-23T00:00:00Z')
     assert ledger.unread('user-a', set()) == ()
@@ -81,9 +94,13 @@ def test_coordinator_waits_for_complete_verification_and_checks_receipt(tmp_path
     receipts.append(('waiting-receipt', {'work_id': 'waiting'}, 'waiting-gen'))
     assert coordinator.initialize()
     assert not coordinator.saved_completion('old', '2026-12-22T00:00:00Z')
+    entries['pending'] = {'relative_receipt': 'pending-receipt', 'sha256': 'pending-gen'}
+    state.mark('image', 'pending', PENDING, generation=('pending-receipt', 'pending-gen'))
+    assert not coordinator.saved_completion('pending', '2026-12-22T00:00:00Z')
+    state.mark('image', 'pending', VERIFIED, generation=('pending-receipt', 'pending-gen'))
+    receipts.append(('pending-receipt', {'work_id': 'pending'}, 'pending-gen'))
+    assert not coordinator.saved_completion('pending', '2026-12-22T00:00:00Z')
     entries['new'] = {'relative_receipt': 'new-receipt', 'sha256': 'new-gen'}
-    state.mark('image', 'new', PENDING, generation=('new-receipt', 'new-gen'))
-    assert not coordinator.saved_completion('new', '2026-12-22T00:00:00Z')
     state.mark('image', 'new', VERIFIED, generation=('new-receipt', 'new-gen'))
     receipts.append(('new-receipt', {'work_id': 'new'}, 'new-gen'))
     assert coordinator.saved_completion('new', '2026-12-22T00:00:00Z')

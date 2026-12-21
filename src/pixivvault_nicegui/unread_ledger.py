@@ -78,18 +78,16 @@ class UnreadLedger:
 
     def saved_completion(self, account, work_id, *, verified, available_at, validate=None):
         account, work_id = _identity(account), _identity(work_id)
-        if verified is not True:
-            return False
         stamp = _timestamp(available_at)
         try:
             with self._lock, self._conn:
                 if not self._conn.execute('SELECT 1 FROM baselines WHERE account=?', (account,)).fetchone():
                     return False
                 cursor = self._conn.execute('INSERT OR IGNORE INTO seen(account,work_id,available_at) VALUES (?,?,?)',
-                                            (account, work_id, stamp))
+                                            (account, work_id, stamp if verified is True else None))
                 if validate is not None and not validate():
                     raise _StaleUnread()
-                return cursor.rowcount == 1
+                return verified is True and cursor.rowcount == 1
         except _StaleUnread:
             return False
 
