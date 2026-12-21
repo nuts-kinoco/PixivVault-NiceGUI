@@ -159,7 +159,10 @@ class ArtworkViewer:
                             for _ in range(3):
                                 ui.element('div').classes('pv-detail-skeleton-chip').props(
                                     'data-testid=viewer-detail-skeleton-chip')
+                        self.tags_heading = PageLabel('作品のタグ').classes('pv-subtitle')
                         self.tags = PageTags().classes("gap-1 flex-wrap").props('data-testid=viewer-detail-tags')
+                        self.ai_tags_heading = PageLabel('AI予測').classes('pv-subtitle')
+                        self.ai_tags = PageTags().classes('gap-1 flex-wrap').props('data-testid=viewer-detail-ai-tags')
                         self.numbers = PageLabel().props('data-testid=viewer-detail-numbers')
                         self.detail_status = PageLabel().props('role=status data-testid=viewer-detail-status')
                         self.detail_recovery = self._recovery_controls('detail')
@@ -184,6 +187,8 @@ class ArtworkViewer:
                     self.action_status = PageLabel().classes('pv-subtitle')
                     self.action_status.set_visibility(False)
         self._detail_tags = ()
+        self._ai_predictions = ()
+        self._visible_ai_tags = ()
         self._details_open = False
         self._detail_numbers = dict(date=None, bookmarks=None, views=None, width=None, height=None, saved=None)
         self._detail_loading = False
@@ -208,7 +213,8 @@ class ArtworkViewer:
             self.bookmark_button, self.follow_button, self.image, self.image_status,
             self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
-            self.description_skeleton, self.description, self.tags_skeleton, self.tags,
+            self.description_skeleton, self.description, self.tags_skeleton, self.tags_heading, self.tags,
+            self.ai_tags_heading, self.ai_tags,
             self.numbers, self.detail_status, self.details_button, self.title, self.author,
             self.pixiv_link, *self.page_recovery, *self.detail_recovery, *self.context_items.values(),
             self.spread_status, self.spread_target,
@@ -601,6 +607,7 @@ class ArtworkViewer:
         self.author.props['title'] = artwork.author
         self.author.props['aria-label'] = f'作者を開く：{artwork.author}…'
         self.description.set_text(artwork.description)
+        self.set_ai_predictions(())
         self.set_detail_values(artwork.description,artwork.tags,artwork.create_date,artwork.bookmark_count)
         # A new work/page starts with its own allocation. Once a lazy read starts,
         # retain that bounded viewport through success, empty data, and failure.
@@ -657,6 +664,7 @@ class ArtworkViewer:
         if tags != self._detail_tags:
             self._detail_tags = tags
             self.tags.props['tags'] = list(tags)
+        self._apply_ai_predictions()
         self._detail_numbers.update(
             date=date, bookmarks=bookmarks, views=views, width=width, height=height,
             saved=self._detail_numbers['saved'] if saved is None else saved,
@@ -672,13 +680,34 @@ class ArtworkViewer:
             self.details_panel.classes(add='pv-viewer-details-reserved')
         self._sync_detail_visibility()
 
+    def set_ai_predictions(self, predictions):
+        self._ai_predictions = tuple(predictions)
+        self._apply_ai_predictions()
+
+    def _apply_ai_predictions(self):
+        from ..library_filters import normalize_tag
+        original = {normalize_tag(tag) for tag in self._detail_tags}
+        names = []
+        seen = set(original)
+        for name, _confidence in self._ai_predictions:
+            normalized = normalize_tag(name)
+            if normalized and normalized not in seen:
+                names.append(name)
+                seen.add(normalized)
+        self._visible_ai_tags = tuple(names)
+        self.ai_tags.props['tags'] = names
+        self._sync_detail_visibility()
+
     def _sync_detail_visibility(self) -> None:
         loading = self._details_open and self._detail_loading
         content = self._details_open and not self._detail_loading
         self.description_skeleton.set_visibility(loading)
         self.tags_skeleton.set_visibility(loading)
         self.description.set_visibility(content)
+        self.tags_heading.set_visibility(content)
         self.tags.set_visibility(content)
+        self.ai_tags_heading.set_visibility(content and bool(self._visible_ai_tags))
+        self.ai_tags.set_visibility(content and bool(self._visible_ai_tags))
 
     def set_details_open(self, opened: bool) -> None:
         self._details_open = bool(opened)

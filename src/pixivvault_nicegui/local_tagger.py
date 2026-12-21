@@ -512,6 +512,10 @@ class TaggerManager:
         with self._fingerprint_lock:
             return self._fingerprint is not None and self.status == '利用可能'
 
+    def published_epoch(self):
+        with self._fingerprint_lock:
+            return self._verification_epoch
+
     def _verify(self, snapshot, epoch, *, load_session=True):
         enabled = snapshot.values['local_tagger_enabled'] == '1'
         self.status = '検証中'

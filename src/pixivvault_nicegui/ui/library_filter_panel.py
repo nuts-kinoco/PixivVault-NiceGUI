@@ -71,6 +71,27 @@ class _FilterCheckbox(_FilterModel, ui.checkbox):
     pass
 
 
+class _AiTagCandidates(_FilterModel, ui.select):
+    def _filter_model_changed(self, message):
+        if self.is_deleted:
+            return
+        panel, args = self._filter_panel, message.args
+        selected = args.get('value') if isinstance(args, dict) else None
+        if isinstance(selected, dict):
+            index = selected.get('value')
+            if type(index) is int and 0 <= index < len(self._values):
+                key = self._values[index]
+                selected = key if selected.get('label') == self.options.get(key) else None
+            else:
+                selected = None
+        if (isinstance(args, dict) and args.get('epoch') == panel._epoch
+                and panel._allowed(needs_panel=True) and panel.get_filters().include_ai_tags
+                and isinstance(selected, str) and selected in self.options):
+            panel.add(value=selected)
+        self.set_value(None)
+        self.update()
+
+
 class _BookmarkSlider(ui.slider):
     """Keep throttled preview updates inside this panel's visible generation."""
 
@@ -190,6 +211,10 @@ class LibraryFilterPanel:
                         ui.label("タグ").classes("pv-library-heading")
                         self.mode_button = ui.button("すべて含む").classes('pv-hit28').props(
                             "flat dense no-caps data-testid=library-filter-mode")
+                    self.include_ai_tags=_FilterCheckbox(self,'include_ai_tags','AIタグも検索に含める').props('data-testid=library-include-ai-tags')
+                    self.ai_tag_candidates=_AiTagCandidates(self,'include_ai_tags',{},label='タグ候補').props(
+                        'outlined dense data-testid=library-ai-tag-candidates')
+                    self.ai_tag_candidates.set_visibility(False)
                     self.tag_input = ui.input(placeholder="タグを追加").props(
                         "outlined dense data-testid=library-filter-tag-input maxlength=256")
                     self.tag_input.props["aria-label"] = "絞り込むタグを入力"
@@ -215,6 +240,17 @@ class LibraryFilterPanel:
         for button,value in self.bookmark_buttons:
             self._wire(button,'click',lambda value=value:self.change_setting('bookmark_min',value),needs_panel=True)
         self.refresh()
+
+    def set_ai_candidates(self, values, original_tags=()):
+        originals = {normalize_tag(tag) for tag in original_tags}
+        options = {}
+        for predictions in values.values():
+            for name, _confidence in predictions:
+                key = normalize_tag(name)
+                if key and key not in originals:
+                    options.setdefault(key, f'{name}（AI予測）')
+        self.ai_tag_candidates.set_options(dict(sorted(options.items())), value=None)
+        self.ai_tag_candidates.set_visibility(bool(options) and self.get_filters().include_ai_tags)
 
     @staticmethod
     def _calendar_date(value):
@@ -340,7 +376,7 @@ class LibraryFilterPanel:
                 if not number.is_integer() or number<0:return
                 value=int(number)
             except (TypeError,ValueError,OverflowError):return
-        elif name in ('include_r18','exclude_ai','unread_only','unfetched_only'):
+        elif name in ('include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
             if type(value) is not bool:return
             if name=='unfetched_only' and self.subview!='bookmarks':return
         else:return
@@ -411,7 +447,7 @@ class LibraryFilterPanel:
 
     def _sync_toggles(self) -> None:
         filters = self.get_filters()
-        count = len(filters.include) + len(filters.exclude) + len(filters.authors) + sum(bool(v) for v in (filters.date_from,filters.date_to,filters.bookmark_min,not filters.include_r18,filters.exclude_ai,filters.unread_only,filters.unfetched_only))
+        count = len(filters.include) + len(filters.exclude) + len(filters.authors) + sum(bool(v) for v in (filters.date_from,filters.date_to,filters.bookmark_min,not filters.include_r18,filters.exclude_ai,filters.unread_only,filters.unfetched_only,filters.include_ai_tags))
         label = "絞り込み ‹ 閉じる" if self.opened else "絞り込み ›"
         if count:
             label += f" ({count})"
@@ -505,7 +541,7 @@ class LibraryFilterPanel:
         self.tags.clear()
         self.now.clear()
         self.author_chips.clear()
-        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only'):
+        for name in ('date_from','date_to','bookmark_min','include_r18','exclude_ai','unread_only','unfetched_only','include_ai_tags'):
             getattr(self,name).set_value(getattr(filters,name))
         # Preserve the exact numeric threshold, including manual values outside
         # the original slider's range; only the visible thumb is clamped.
@@ -526,6 +562,7 @@ class LibraryFilterPanel:
             button.props['aria-pressed'] = str(selected).lower()
             button.props['flat'] = not selected
         self.unfetched_only.set_visibility(self.subview=='bookmarks')
+        self.include_ai_tags.set_visibility(self.subview=='downloaded')
         names=self.get_authors()
         for author in sorted(filters.authors):
             with self.author_chips:
@@ -535,7 +572,8 @@ class LibraryFilterPanel:
         with self.now:
             for active,label in [(bool(filters.date_from or filters.date_to),f'投稿日: {filters.date_from or "…"}〜{filters.date_to or "…"}'),
                 (bool(filters.bookmark_min),f'ブクマ: {filters.bookmark_min}+'),(not filters.include_r18,'R-18除外'),
-                (filters.exclude_ai,'AI除外'),(filters.unread_only,'未読のみ'),(filters.unfetched_only and self.subview=='bookmarks','未取得のみ')]:
+                (filters.exclude_ai,'AI除外'),(filters.unread_only,'未読のみ'),(filters.unfetched_only and self.subview=='bookmarks','未取得のみ'),
+                (filters.include_ai_tags,'AIタグも検索に含める')]:
                 if active:ui.label(label).classes('pv-subtitle')
         for excluded, values in ((False, filters.include), (True, filters.exclude)):
             for tag in sorted(values):

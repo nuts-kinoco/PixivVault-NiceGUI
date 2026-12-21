@@ -1032,14 +1032,16 @@ class ManagedPixivDownloads:
                 before['revision'])
         raise ManagedDownloadError('managed catalog snapshot changed')
 
-    def catalog_snapshot_tolerant(self, *, verify_pages=True) -> ManagedReceiptSnapshot:
+    def catalog_snapshot_tolerant(self, *, verify_pages=True, verified_only=False) -> ManagedReceiptSnapshot:
         """Pin verified receipts for library display, isolating only per-work defects.
 
         Index, journal, quarantine-manifest and storage-root corruption still
         raise immediately. Damaged works are omitted from receipts and reported
         with fixed reasons in ``snapshot.unreadable``.
         """
-        snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=verify_pages)
+        if verified_only and verify_pages:
+            raise ValueError('verified-only snapshot cannot initiate verification')
+        snapshot, _ = self._catalog_snapshot_tolerant(verify_pages=verify_pages, verified_only=verified_only)
         return snapshot
 
     def catalog_snapshot_priority(
@@ -1229,7 +1231,9 @@ class ManagedPixivDownloads:
             self.flush_verify_cache()
         return verified, tuple(unreadable), interrupted
 
-    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False):
+    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False):
+        from .saved_media_guard import verification_state
+        verification = verification_state(self) if verified_only else None
         for _ in range(3):
             if self.closed:
                 raise ManagedDownloadError('managed catalog snapshot changed')
@@ -1250,6 +1254,10 @@ class ManagedPixivDownloads:
                     raise ManagedDownloadError('active receipt index rejected')
                 relative = entry.get('relative_receipt')
                 rel_text = relative if type(relative) is str else None
+                generation = (relative, entry.get('sha256'))
+                if verified_only and (verification is None or not verification.is_verified_generation(
+                        'image', wid, generation)):
+                    continue
                 try:
                     if for_diff:
                         receipt, digest, present = self._receipt_with_repair_status(
@@ -1270,6 +1278,12 @@ class ManagedPixivDownloads:
                         self._invalidate_disk_verify_entry(relative)
                     unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
                     continue
+                except ValueError:
+                    if verified_only and not verification.is_verified_generation('image', wid, generation):
+                        continue
+                    raise
+                if verified_only and not verification.is_verified_generation('image', wid, generation):
+                    continue
                 if receipt['work_id'] != wid or digest != entry.get('sha256'):
                     if verify_pages:
                         self._invalidate_disk_verify_entry(relative)
@@ -1288,10 +1302,16 @@ class ManagedPixivDownloads:
             if (legacy_before is not None and
                     self.legacy_quarantine.state(verify_outputs=False)['revision'] != legacy_before['revision']):
                 continue
+            if verified_only and verification_state(self) is not verification:
+                raise ManagedDownloadError('managed catalog verification changed')
             if verify_pages:
                 self.flush_verify_cache()
             if self.author_storage and not for_diff:
                 rows.extend(self.author_storage.discover(active))
+            if verified_only:
+                rows = [(relative, receipt, digest) for relative, receipt, digest in rows
+                        if verification is not None and verification.is_verified_generation(
+                            'image', receipt['work_id'], (relative, digest))]
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
             pages = {

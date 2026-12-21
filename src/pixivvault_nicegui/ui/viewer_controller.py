@@ -163,6 +163,8 @@ class ViewerController:
             self._read_spread_preferences()
             self._spread_wide_pages.clear()
             self._spread_choice = None
+            register = getattr(self.services, 'register_foreground_view', None)
+            if register is not None:register(self)
             self._open_serial += 1
             self._history_write = self._history_writer_for_open()
             self._clear_stage2()
@@ -920,6 +922,19 @@ class ViewerController:
                 self.viewer.download_button.set_enabled(getattr(self.services, 'managed_downloads', None) is not None and not self._viewer_save.busy)
                 self.dialog.open()
                 self._record_displayed_work()
+                record_unread = getattr(self.services, 'record_saved_display', None)
+                saved_identity = getattr(self, '_saved_display_identity', None)
+                if record_unread is not None and saved_identity is not None:
+                    try:
+                        identity = saved_identity(self._viewer_state.selected_artwork.work_id,
+                                                  self._viewer_state.selected_page)
+                        if identity is not None:
+                            record_unread(identity)
+                            load_ai = getattr(self, '_load_displayed_ai_tags', None)
+                            if load_ai is not None:
+                                load_ai(identity)
+                    except Exception as error:
+                        getLogger(__name__).warning('New unread display update failed (%s)', type(error).__name__)
                 if (self._stage2_pin is not None and self._stage2_read.first_page is not None
                         and self._stage2_current(self._stage2_selection)):
                     self._warm_stage2_pages()
@@ -1399,6 +1414,8 @@ class ViewerController:
                 self.close_viewer()
 
     def close_viewer(self, *, restore_focus: bool = True, park_decoded: bool = False) -> None:
+        unregister = getattr(self.services, 'unregister_foreground_view', None)
+        if unregister is not None:unregister(self)
         self._history_write = None
         self._clear_stage2()
         if self._image_token is None and not self._viewer_state.viewer_open and not self.viewer.has_opened:
@@ -1422,6 +1439,8 @@ class ViewerController:
         self.viewer_image.set_source("", **({"park_decoded": True} if park_decoded else {}))
 
     def _close_viewer_controller(self) -> None:
+        unregister = getattr(self.services, 'unregister_foreground_view', None)
+        if unregister is not None:unregister(self)
         self._history_write = None
         self._clear_stage2()
         self._pixiv_actions.close()

@@ -20,7 +20,7 @@ from .management_dialog import focus_region
 from ..bookmark_state import BOOKMARK_TIMEOUT_MESSAGE, BookmarkState, observe_bookmark_refresh
 from ..bookmark_remote_adapter import positive_id
 from ..desktop_integration import ExternalViewerError
-from ..library_filters import LibraryFilters
+from ..library_filters import LibraryFilters, normalize_tag
 from ..library_media_registry import PinnedLibraryImages
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
 from ..library_state import LibraryState
@@ -255,6 +255,17 @@ class LibraryView(ViewerController):
         self._history_refresh_task = None
         self._history_only_after_viewer = False
         self._viewer_focus_page = None
+        self._new_unread_ids = None
+        self._new_unread_owner = None
+        self._new_unread_enabled = False
+        self._new_unread_seen_revision = -1
+        self._new_unread_seen_verification = None
+        self._new_unread_request = 0
+        self._unread_tour = None
+        self._unread_tour_owner = None
+        self._unread_tour_epoch = 0
+        self._ai_tags_epoch = None
+        self._ai_tags_request = 0
         self._remote_retired = False
         self._pixiv_records = ()
         self._pixiv_works = ()
@@ -382,6 +393,10 @@ class LibraryView(ViewerController):
                     "flat data-testid=library-reload")
 
             self.recovery_notice=ui.label('').props('role=status data-testid=library-recovery-status')
+            with ui.row().classes('w-full items-center'):
+                self.saved_tag_status_label=ui.label('').props('role=status data-testid=library-saved-tag-status')
+                self.saved_tag_pause_button=ui.button('一時停止',on_click=self._toggle_saved_tag_pause).props('flat dense no-caps data-testid=library-saved-tag-pause')
+                self.saved_tag_pause_button.set_visibility(False)
             with ui.row().classes('pv-library-error') as self.pixiv_error_row:
                 ui.label('pixiv本体の検索に失敗しました').props('role=alert')
                 self.pixiv_retry = ui.button('再検索', on_click=self.retry_pixiv_search).props(
@@ -408,6 +423,13 @@ class LibraryView(ViewerController):
                     self.capacity_status = ui.label("").props("role=status data-testid=library-capacity-status")
                     self.legacy_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-status')
                     self.legacy_auto_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-auto-status')
+                    self.new_unread_filter = ui.checkbox('新着未読', on_change=self._new_unread_changed).props('data-testid=library-new-unread')
+                    self.new_unread_filter.disable()
+                    self.new_unread_button = ui.button('新着未読を巡回', on_click=self.start_new_unread_tour).classes('pv-hit28').props('flat dense no-caps data-testid=library-new-unread-tour')
+                    self.new_unread_button.disable()
+                    with self.new_unread_button:
+                        self.new_unread_tooltip = ui.tooltip('新しい未読保存作品はありません')
+                        self.new_unread_tooltip.set_visibility(False)
                     ui.space()
                     self.author_counter = ui.label().classes("pv-counter").props(
                         "data-testid=library-author-count")
@@ -538,6 +560,10 @@ class LibraryView(ViewerController):
                     get_filters=lambda: self.filters, on_change=self.apply_filters,
                     can_edit=self._filters_editable, body=self.body, now_parent=self.filter_now_host,
                     get_authors=self._filter_authors)
+                with self.filter_panel.root:
+                    self.saved_tag_start = ui.button('保存作品のローカルAIタグ補完を開始',
+                        on_click=self._open_saved_tag_settings).props('flat no-caps data-testid=library-saved-tag-start')
+                    self.saved_tag_start.set_visibility(False)
                 self.filter_content = ui.column().classes("pv-library-filter-content")
             for panel in (self.authors_panel, self.pages_panel):
                 panel.move(self.filter_content)
@@ -551,8 +577,12 @@ class LibraryView(ViewerController):
                           image_test_id='bookmark-viewer-image' if navigation_view == 'bookmarks' else 'library-viewer-image')
         if getattr(services,'similarity_source',None) is not None:
             from .similar_view import SimilarView
+            from ..discovery_similarity import VerifiedSimilaritySearch
             self.similarity=SimilarView(
                 services.similarity_source,self._open_similar,
+                verified_search=VerifiedSimilaritySearch(services.similarity_source,
+                    services.managed_downloads,lambda:self.state.snapshot,
+                    derived_tags=services.saved_tag_snapshot),
                 image_url=self._similar_image_url,
                 work_title=self._similar_title,
                 analyze=(services.analyze_saved_for_similarity
@@ -570,8 +600,12 @@ class LibraryView(ViewerController):
             self._sync_panels()
         else:
             self.reload()
+        self._sync_saved_tag_status()
         self._managed_refresh_timer = (ui.timer(1.0, self._refresh_after_managed_save)
                                        if services.managed_downloads is not None else None)
+        if navigation_view != 'bookmarks':
+            schedule = getattr(services, 'schedule_unread_initialization', None)
+            if schedule is not None:schedule()
 
     @staticmethod
     def _unavailable(label: str, reason: str):
@@ -1019,6 +1053,150 @@ class LibraryView(ViewerController):
         return (not self.closed and self.active and
                 not (viewer_state is not None and viewer_state.viewer_open))
 
+    def _open_saved_tag_settings(self):
+        callback = self._on_open_preferences
+        if not callable(callback):
+            return
+        try:
+            params = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if 'focus_key' in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            callback(focus_key='local_saved_tag_backfill_enabled')
+        else:
+            callback()
+
+    def _toggle_saved_tag_pause(self):
+        if getattr(self.services, '_saved_tag_manual_paused', False):
+            self.services.resume_saved_tag_backfill()
+        else:
+            self.services.pause_saved_tag_backfill()
+        self._sync_saved_tag_status()
+
+    def _sync_saved_tag_status(self):
+        self.saved_tag_status_label.set_text(self.services.saved_tag_status())
+        preferences = getattr(self.services, 'preferences', None)
+        enabled = preferences is not None and preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'
+        self.saved_tag_pause_button.set_visibility(enabled)
+        self.saved_tag_pause_button.set_text('再開' if getattr(self.services, '_saved_tag_manual_paused', False) else '一時停止')
+
+    def _schedule_ai_tag_refresh(self):
+        self._ai_tags_request += 1
+        request = self._ai_tags_request
+        if not self.filters.include_ai_tags:
+            self._ai_tags_epoch = None
+            self.state.set_ai_tags({})
+            self.filter_panel.set_ai_candidates({})
+            self.saved_tag_start.set_visibility(False)
+            return
+        try:
+            asyncio.get_running_loop().create_task(self._refresh_ai_tags(request, self.state))
+        except RuntimeError:
+            self._ai_tags_epoch = None
+
+    async def _refresh_ai_tags(self, request, state):
+        try:
+            values, epoch = await asyncio.to_thread(self.services.saved_tag_snapshot_with_epoch)
+        except Exception:
+            values, epoch = None, None
+        if (self.closed or not self.active or request != self._ai_tags_request or self.state is not state
+                or not self.filters.include_ai_tags):
+            return
+        if epoch is None or epoch != self.services.saved_tag_epoch():
+            state.set_ai_tags({})
+            self.filter_panel.set_ai_candidates({})
+            self._ai_tags_epoch = None
+            return
+        self._ai_tags_epoch = epoch
+        state.set_ai_tags(values)
+        original_tags = (tag for author in state._all_authors for work in author.works for tag in work.artwork.tags)
+        self.filter_panel.set_ai_candidates(values, original_tags)
+        self.saved_tag_start.set_visibility(not values and callable(self._on_open_preferences))
+        if not self._viewer_state.viewer_open:
+            self.render_authors()
+
+    async def _new_unread_changed(self, event):
+        enabled = bool(event.value)
+        if enabled:
+            await self._refresh_new_unread()
+            if not self.new_unread_filter.value:
+                return
+        if (self._new_unread_ids is None or self._new_unread_owner != self.services._unread_account()
+                or not self._filters_editable()):
+            self._new_unread_enabled = False
+            self.new_unread_filter.set_value(False)
+            if self.state.set_new_unread((), enabled=False):
+                self.render_authors()
+            return
+        self._new_unread_enabled = enabled
+        self.state.set_new_unread(self._new_unread_ids, enabled=enabled)
+        self._clear_pages()
+        self.render_authors()
+        self._sync_panels()
+
+    async def _refresh_new_unread(self):
+        self._new_unread_request += 1
+        request = self._new_unread_request
+        owner = self.services._unread_account()
+        try:
+            values = await asyncio.to_thread(self.services.new_unread_snapshot)
+        except Exception:
+            values = None
+        if (self.closed or request != self._new_unread_request or
+                owner != self.services._unread_account()):
+            return
+        if values is None:
+            self._new_unread_ids = self._new_unread_owner = None
+            self._new_unread_enabled = False
+            self.new_unread_filter.set_value(False)
+            self.new_unread_filter.set_text('新着未読')
+            self.new_unread_filter.disable()
+            self.new_unread_button.disable()
+            self.new_unread_tooltip.set_visibility(False)
+            if self.state.set_new_unread((), enabled=False):
+                self.render_authors()
+            if owner is not None:
+                self.services.schedule_unread_initialization()
+            return
+        self._new_unread_owner = owner
+        self._new_unread_ids = tuple(values)
+        count = len(values)
+        self.new_unread_filter.set_text(f'新着未読（{count}件）')
+        self.new_unread_filter.enable()
+        self.new_unread_button.set_enabled(count > 0)
+        self.new_unread_tooltip.set_visibility(count == 0)
+        if self._new_unread_enabled and not self._viewer_state.viewer_open:
+            if self.state.set_new_unread(values, enabled=True):
+                self.render_authors()
+
+    async def start_new_unread_tour(self):
+        if self.closed or not self.active or self.subview != 'downloaded':
+            return
+        owner = self.services._unread_account()
+        values = await asyncio.to_thread(self.services.new_unread_snapshot)
+        if (not values or self.closed or not self.active or owner is None or
+                owner != self.services._unread_account()):
+            return
+        values = tuple(wid for wid in values if self.state.snapshot.work_for_id(wid) is not None)
+        if not values:
+            return
+        self._unread_tour = values
+        self._unread_tour_owner = owner
+        self._unread_tour_epoch += 1
+        self._build_viewer_state()
+        await self._open_unread_tour_work(values[0], self._unread_tour_epoch, first=True)
+
+    async def _open_unread_tour_work(self, work_id, epoch, *, first=False):
+        page = await asyncio.to_thread(self.services.verified_saved_first_page, work_id)
+        if (page is None or self.closed or not self.active or epoch != self._unread_tour_epoch
+                or self._unread_tour is None or work_id not in self._unread_tour
+                or self._unread_tour_owner != self.services._unread_account()
+                or (not first and not self._viewer_state.viewer_open)):
+            return
+        if self._saved_display_identity(work_id, page) is None:
+            return
+        super().open(work_id, page)
+
     def apply_filters(self, filters: LibraryFilters) -> bool:
         if not isinstance(filters, LibraryFilters):
             raise TypeError("filters must be LibraryFilters")
@@ -1030,6 +1208,7 @@ class LibraryView(ViewerController):
         self.filters = filters
         self._bookmark_open_epoch += 1
         self.state.set_filters(filters)
+        self._schedule_ai_tag_refresh()
         if self.search_scope == 'pixiv' and old_filters.exclude_ai != filters.exclude_ai:
             self._pixiv_ai_dirty = True
             if self.subview == 'downloaded' and (
@@ -1111,6 +1290,10 @@ class LibraryView(ViewerController):
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
         self._bookmark_open_epoch += 1
+        unread_tour = self._unread_tour is not None
+        self._unread_tour = None
+        self._unread_tour_owner = None
+        self._unread_tour_epoch += 1
         was_open = self._viewer_state.viewer_open
         returns_to_redraw = (was_open and restore_focus and self.active and not self.closed
                              and (self._bookmark_projection_pending
@@ -1130,6 +1313,8 @@ class LibraryView(ViewerController):
                 self.reload(preserve=True, history_only=self._history_only_after_viewer)
         if returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
+        if unread_tour and restore_focus and not self.closed and self.active:
+            self.viewer.focus_after_close(self.new_unread_button)
 
     def _focus_rebuilt_opener(self, page_key, author, bookmark_id):
         if self.closed or not self.active:
@@ -1256,6 +1441,8 @@ class LibraryView(ViewerController):
                 self.bookmarks.refresh()
 
     def _viewer_work_ids(self) -> tuple[str, ...]:
+        if self._unread_tour is not None:
+            return self._unread_tour
         if self.subview == 'bookmarks':
             return tuple(wid for wid, card in self.bookmarks.cards.items() if not card['disabled'])
         if self._viewer_focus_page is not None:
@@ -1263,7 +1450,41 @@ class LibraryView(ViewerController):
                                        if not card['disabled']))
         return ()
 
+    def _saved_display_identity(self, work_id, page):
+        provider = self._image_provider
+        try:
+            if (self._stage2_pin is not None or not provider.shelf_is_current()
+                    or not provider.shelf_can_open(work_id) or provider.is_remote_view(work_id)):
+                return None
+            identity = provider.source_page_identity(work_id, page)
+            return identity if identity is not None and identity.work_id == work_id else None
+        except (AttributeError, KeyError, OSError, ValueError, RuntimeError):
+            return None
+
+    def _load_displayed_ai_tags(self, identity):
+        serial = self._open_serial
+        page = self._viewer_state.selected_page
+        async def load():
+            try:
+                values, epoch = await asyncio.to_thread(self.services.saved_tag_snapshot_with_epoch)
+            except Exception:
+                return
+            if (epoch is None or self.closed or not self.active or self._open_serial != serial
+                    or not self._viewer_state.viewer_open or self._viewer_state.selected_id != identity.work_id
+                    or self._viewer_state.selected_page != page or self.services.saved_tag_epoch() != epoch
+                    or self._saved_display_identity(identity.work_id, page) != identity):
+                return
+            self.viewer.set_ai_predictions(values.get(identity.work_id, ()))
+        try:
+            asyncio.get_running_loop().create_task(load())
+        except RuntimeError:
+            return
+
     def _open_viewer_work(self, work_id: str) -> None:
+        if self._unread_tour is not None:
+            self._unread_tour_epoch += 1
+            asyncio.create_task(self._open_unread_tour_work(work_id, self._unread_tour_epoch))
+            return
         if self.subview == 'bookmarks':
             self.open_bookmark(work_id)
         else:
@@ -1399,6 +1620,7 @@ class LibraryView(ViewerController):
                     author_capacities=snapshot.author_capacities, author_names=snapshot.author_names)
             state = LibraryState(snapshot)
             state.set_filters(self.filters)
+            state.set_new_unread(self._new_unread_ids or (), enabled=self._new_unread_enabled)
             if preserve:
                 state.query = saved_query
                 state.sort_key = saved_sort
@@ -1445,6 +1667,7 @@ class LibraryView(ViewerController):
         self._bookmark_open_epoch += 1
         self._resolved_bookmark_artwork.clear()
         self.state = state
+        self._ai_tags_epoch = None
         self._viewer_state = viewer_state
         self._viewer_state_key = None
         if load_failed:
@@ -1506,6 +1729,24 @@ class LibraryView(ViewerController):
     async def _refresh_after_managed_save(self):
         if self.closed or not self.active or self._refreshing:
             return
+        self._sync_saved_tag_status()
+        if (self.filters.include_ai_tags and not self._viewer_state.viewer_open
+                and self._ai_tags_epoch != self.services.saved_tag_epoch()):
+            self._schedule_ai_tag_refresh()
+        unread_revision = getattr(self.services, '_unread_revision', 0)
+        from ..saved_media_guard import verification_state
+        verification = verification_state(self.services.managed_downloads)
+        try:
+            verification_revision = verification.coverage('image')[0] if verification is not None else None
+        except RuntimeError:
+            verification_revision = None
+        if (not self._viewer_state.viewer_open and
+                (unread_revision != self._new_unread_seen_revision or
+                 verification_revision != self._new_unread_seen_verification or
+                 self._new_unread_owner != self.services._unread_account())):
+            self._new_unread_seen_revision = unread_revision
+            self._new_unread_seen_verification = verification_revision
+            await self._refresh_new_unread()
         revision = self.services.settled_managed_save_revision()
         if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
             deferred = self._bookmark_projection_pending or (
@@ -1567,12 +1808,17 @@ class LibraryView(ViewerController):
 
     def _author_card_target(self, author: AuthorSummary) -> tuple[LibraryWork, str]:
         representative = author.representative
+        if self._new_unread_enabled:
+            by_id = {work.work_id: work for work in author.works}
+            representative = next((by_id[wid] for wid in self._new_unread_ids or () if wid in by_id), representative)
         source = self._image_provider.url(representative.work_id, 0, 'thumb')
         if source:
             return representative, source
         can_open = getattr(self._image_provider, 'can_open', None)
         fallback = None
         for work in sorted(author.works, key=lambda item: item.last_backup or '', reverse=True):
+            if self._new_unread_enabled and work.work_id not in (self._new_unread_ids or ()):
+                continue
             if work.work_id == representative.work_id:
                 continue
             try:
@@ -1604,6 +1850,21 @@ class LibraryView(ViewerController):
     def _make_author_card(self, author: AuthorSummary) -> dict:
         author_id = author.author_id
         target, source = self._author_card_target(author)
+        ai_match = False
+        if self.filters.include_ai_tags:
+            needle = self.state.query.strip().casefold()
+            for work in author.works:
+                if self._new_unread_enabled and work.work_id not in (self._new_unread_ids or ()):
+                    continue
+                predictions = self.state._ai_tags.get(work.work_id, ())
+                originals = {normalize_tag(tag) for tag in work.artwork.tags}
+                ai_names = tuple(name for name, _ in predictions if normalize_tag(name) not in originals)
+                if (ai_names and self.filters.matches_artwork(work.artwork, author_id=work.author_id,
+                        apply_unread=False, ai_tags=ai_names) and
+                        (bool(self.filters.include & {normalize_tag(name) for name in ai_names}) or
+                         bool(needle and any(needle in name.casefold() for name in ai_names)))):
+                    ai_match = True
+                    break
         menu = [
             dict(key='author', label='作者ページを開く', icon='person',
                  enabled=bool(author_id),
@@ -1615,11 +1876,12 @@ class LibraryView(ViewerController):
         if self.similarity is not None:
             menu.insert(1, dict(key='similar', label='似た絵を探す', icon='image_search', enabled=True,
                                 testid='library-author-similar-open'))
-        return dict(work_id=author_id, representative_id=target.work_id, title=author.name,
+        return dict(work_id=author_id, representative_id=target.work_id, title=author.name, ai_match=ai_match,
                     src=source, open_without_image=True,
                     saved_thumb=bool(source) and self._saved_thumbnail(target.work_id),
                     profile=pixiv_url(author_id, author=True),
-                    work_count=author.work_count, view_count=author.view_count,
+                    work_count=(sum(work.work_id in (self._new_unread_ids or ()) for work in author.works)
+                                if self._new_unread_enabled else author.work_count), view_count=author.view_count,
                     capacity=format_capacity(author.capacity_bytes),
                     managed=(('管理保存 ' + format_capacity(self._managed_capacities[author_id]) +
                               ('（前回値）' if author_id in self._managed_capacity_failed else ''))
@@ -1638,6 +1900,12 @@ class LibraryView(ViewerController):
         if (self.closed or not self.active or self.subview != 'downloaded' or self.load_error
                 or self.state.selected_author_id is not None or type(args) is not dict
                 or type(args.get('epoch')) is not int or args['epoch'] != self.author_grid.render_epoch):
+            return
+        if self.filters.include_ai_tags and (self._ai_tags_epoch is None or
+                                            self._ai_tags_epoch != self.services.saved_tag_epoch()):
+            self.state.set_ai_tags({})
+            self._schedule_ai_tag_refresh()
+            self.render_authors()
             return
         author_id, action = args.get('work_id'), args.get('action')
         card = self.author_cards.get(author_id) if type(author_id) is str else None
@@ -1750,7 +2018,7 @@ class LibraryView(ViewerController):
             self._author_session = object()
         total = self.state.total_author_count
         matched = self.state.matched_author_count
-        filtered = bool(self.state.query) or self.filters != LibraryFilters()
+        filtered = bool(self.state.query) or self.filters != LibraryFilters() or self._new_unread_enabled
         count = f"該当{matched} / 全{total}作者" if filtered else f"全{total}作者"
         if self.state.has_more_authors:
             count += f"（{self.state.shown_author_count}作者表示）"
@@ -1759,6 +2027,8 @@ class LibraryView(ViewerController):
             self.empty.set_text('pixiv本体を検索中…')
         elif self.search_scope == 'pixiv' and self.pixiv_error:
             self.empty.set_text('pixiv本体の検索に失敗しました。再検索してください。')
+        elif self._new_unread_enabled and self._new_unread_ids == ():
+            self.empty.set_text('新着未読はありません（この機能を有効にした後に新しく保存した作品が表示されます）')
         else:
             self.empty.set_text("ダウンロード済みの作品がまだありません。"
                                 "ダウンロードタブから作品を保存すると、ここに作者ごとに並びます。"
@@ -1772,6 +2042,8 @@ class LibraryView(ViewerController):
         if not self._filters_editable():
             return
         self.filter_panel.clear()
+        if self._new_unread_enabled:
+            self.new_unread_filter.set_value(False)
         self.search_input.set_value("")
         self.search("")
 
@@ -2027,8 +2299,10 @@ class LibraryView(ViewerController):
             self._page_session = self._more_session = object()
         self.more_cell.set_visibility(self.state.has_more_pages)
         detail_heading = (
-            f"{author.name} の作品 {author.work_count} 件・画像 {self.state.total_page_count} 枚"
-            "（絞り込みは作者一覧にのみ効きます）"
+            f"{author.name} の作品 "
+            f"{sum(work.work_id in (self._new_unread_ids or ()) for work in author.works) if self._new_unread_enabled else author.work_count} 件"
+            f"・画像 {self.state.total_page_count} 枚"
+            + ('' if self._new_unread_enabled else '（絞り込みは作者一覧にのみ効きます）')
         )
         self.detail_title.set_text(detail_heading)
         self.detail_title.props['title'] = detail_heading
