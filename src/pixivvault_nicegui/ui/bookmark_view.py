@@ -51,6 +51,7 @@ class BookmarkView:
                  can_open: Callable[[str], bool] | None = None,
                  card_urls: Callable = nullcontext,
                  cache_persistence_unconfirmed: Callable[[], bool] | None = None,
+                 on_displayed_rows: Callable | None = None, partial_snapshot: Callable | None = None,
                  with_filter_toggle: bool = False, standalone: bool = False, on_size_change=None) -> None:
         self.state = state
         self.on_refresh = on_refresh
@@ -63,6 +64,8 @@ class BookmarkView:
         self.can_open = can_open
         self.card_urls = card_urls
         self.cache_persistence_unconfirmed = cache_persistence_unconfirmed
+        self.on_displayed_rows = on_displayed_rows
+        self.partial_snapshot = partial_snapshot
         self.with_filter_toggle = with_filter_toggle
         self.standalone = standalone
         self.on_size_change = on_size_change or self.apply_card_size
@@ -209,6 +212,8 @@ class BookmarkView:
         retired = self.grid.publish(list(self.cards.values()),
                                     action_fields=('src', 'disabled', 'author_id', 'downloaded', 'menu'))
         active_changed = self.grid.set_active(self.state.active)
+        if self.state.active and visible and self.on_displayed_rows is not None:
+            self.on_displayed_rows(tuple(item.work_id for item in visible))
         if retired or active_changed:
             self._session = object()
         if reset_controls or (active_changed and self.state.active):
@@ -218,7 +223,10 @@ class BookmarkView:
         status = self.state.status
         persistence_unconfirmed = (self.cache_persistence_unconfirmed is not None
                                    and self.cache_persistence_unconfirmed())
-        if self.cache_persistence_unconfirmed is not None and self.state.has_remote_cache:
+        partial = self.partial_snapshot is not None and self.partial_snapshot()
+        if self.state.has_remote_cache and partial:
+            self.persistence_status.set_text('保存済みの表示分のみです。全件を確認するには「更新」を押してください。')
+        elif self.cache_persistence_unconfirmed is not None and self.state.has_remote_cache:
             self.persistence_status.set_text(
                 'ブックマーク一覧の保存を確認できません。' if persistence_unconfirmed else '')
         messages = {
@@ -254,6 +262,8 @@ class BookmarkView:
         matched, total = len(matches), len(self.state.items)
         count = (f"{matched} 件中 {len(visible)} 件を表示 / 全 {total} 件"
                  if has_more else f"{matched} 件 / 全 {total} 件")
+        if partial:
+            count = f"保存済みの表示分: {matched} 件中 {len(visible)} 件を表示"
         self.counter.set_text(count if self.state.has_remote_cache else "ブックマークは未読込です")
         try:
             freshness = datetime.fromisoformat(self.state.loaded_at).strftime('%Y-%m-%d %H:%M')

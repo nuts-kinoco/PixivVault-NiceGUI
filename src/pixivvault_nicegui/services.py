@@ -264,6 +264,14 @@ class ApplicationServices:
         self._bookmark_restored_scope = None
         self._bookmark_restored_token = None
         self._bookmark_early_miss_key = None
+        self._bookmark_display_lock = RLock()
+        self._bookmark_display_worker = None
+        self._bookmark_display_scope = None
+        self._bookmark_display_token = None
+        self._bookmark_display_records = None
+        self._bookmark_display_queued = set()
+        self.bookmark_display_page_persist_failed = False
+        self.bookmark_snapshot_is_partial = False
         self._viewer_bookmark_sync = None
         self.bookmark_cache_persist_failed = False
         self.preferences_root = preferences_root
@@ -2642,7 +2650,7 @@ class ApplicationServices:
 
     def bookmark_download_candidates(self):
         """Only account bookmark results: a manual lookup never alters a client list."""
-        if self.closing or self.managed_downloads is None:
+        if self.closing or self.managed_downloads is None or self.bookmark_snapshot_is_partial:
             return ()
         return tuple(record for record in self._remote_records
             if record.kind == "illustration" and record.illustration_type in (0, 1)
@@ -4017,6 +4025,69 @@ class ApplicationServices:
         except Exception:
             return False
 
+    def _set_bookmark_display_scope(self, scope, *, partial=False):
+        with self._bookmark_display_lock:
+            self._bookmark_display_scope = scope
+            self._bookmark_display_token = self._bookmark_snapshot_token
+            self._bookmark_display_records = None
+            self._bookmark_display_queued.clear()
+            self.bookmark_display_page_persist_failed = False
+            self.bookmark_snapshot_is_partial = partial
+
+    def persist_displayed_bookmark_rows(self, token, work_ids):
+        """Schedule the normal active page's metadata once, not unseen rows or images."""
+        if self.closing or not work_ids:
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        with self._bookmark_display_lock:
+            scope = self._bookmark_display_scope
+            store = self._bookmark_cache_store
+            stamp = self.bookmark_cache_fetched_at
+            if (self.closing or token is None or scope is None or store is None
+                    or token is not self._bookmark_display_token or token is not self._bookmark_snapshot_token
+                    or stamp is None or self.bookmark_snapshot_is_partial):
+                return
+
+            def current():
+                if (self._bookmark_cache_store is not store or token is not self._bookmark_snapshot_token
+                        or scope is not self._bookmark_display_scope or self.bookmark_cache_fetched_at != stamp):
+                    return False
+                try:
+                    scope.verify_current(self)
+                except AccountMismatch:
+                    return False
+                return True
+
+            if not current():
+                return
+            if self._bookmark_display_records is None:
+                self._bookmark_display_records = {
+                    record.work_id: (index, record) for index, record in enumerate(self._remote_records)
+                }
+            records = self._bookmark_display_records
+            eligible = tuple(wid for wid in dict.fromkeys(work_ids)
+                             if wid in records and wid not in self._bookmark_display_queued)
+            if not eligible:
+                return
+            rows = tuple(records[wid] for wid in eligible)
+
+            def write_page():
+                try:
+                    ok = store.write_displayed(scope.account_id, stamp, rows, current=current)
+                except Exception:
+                    ok = False
+                    _LOG.warning('displayed bookmark page persistence unverified')
+                with self._bookmark_display_lock:
+                    if token is self._bookmark_display_token and not ok:
+                        self._bookmark_display_queued.difference_update(eligible)
+                        self.bookmark_display_page_persist_failed = True
+
+            if self._bookmark_display_worker is None:
+                self._bookmark_display_worker = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix='pv-bookmark-list-pages')
+            self._bookmark_display_queued.update(eligible)
+            self._bookmark_display_worker.submit(write_page)
+
     def bookmark_auto_refresh_enabled(self):
         if self.preferences is None:
             return False
@@ -4096,7 +4167,8 @@ class ApplicationServices:
 
             if not verified_only:
                 try:
-                    has_snapshot = store.has_snapshot()
+                    has_snapshot = (store.has_snapshot() or
+                                    store.has_displayed(getattr(reader, '_verified_identity', None)))
                 except Exception:
                     return retire_failed_store()
                 if not has_snapshot:
@@ -4135,14 +4207,26 @@ class ApplicationServices:
                         before = store.revision()
                     except Exception:
                         before = None
-                    value = store.read(account)
+                    try:
+                        value = store.read(account)
+                    except (ValueError, sqlite3.DatabaseError):
+                        partial = store.read_displayed(account)
+                        if partial is None:
+                            raise
+                        rows, stamp = partial
+                        return (tuple(record for _, record in rows), stamp), None, True
                     try:
                         after = store.revision()
                     except Exception:
                         after = None
-                    return value, after if before is not None and before == after else None
+                    if value is None:
+                        partial = store.read_displayed(account)
+                        if partial is not None:
+                            rows, stamp = partial
+                            return (tuple(record for _, record in rows), stamp), None, True
+                    return value, after if before is not None and before == after else None, False
                 report_bookmark_refresh('saved')
-                stored, stored_revision = await asyncio.to_thread(read_with_revision)
+                stored, stored_revision, partial = await asyncio.to_thread(read_with_revision)
             except Exception:
                 if not current():
                     return False
@@ -4155,7 +4239,7 @@ class ApplicationServices:
                 if verified_only:
                     return False
                 raise RuntimeError('bookmark reader changed')
-            if verified_only and stored is not None and stored_revision is None:
+            if verified_only and stored is not None and stored_revision is None and not partial:
                 # Startup may only publish a stable durable snapshot.
                 return False
             if stored is None and verified_only:
@@ -4181,6 +4265,7 @@ class ApplicationServices:
             self._bookmark_restored_identity = account
             self._bookmark_restored_scope = scope
             self._bookmark_restored_token = self._bookmark_snapshot_token
+            self._set_bookmark_display_scope(scope, partial=partial)
             return True
 
     async def refresh_bookmark_cache(self, *, automatic=False, expected_account=None, return_account=False,
@@ -4442,6 +4527,7 @@ class ApplicationServices:
                             except Exception:
                                 self.bookmark_cache_persist_failed = True
                         self.bookmark_cache_fetched_at = stamp
+                        self._set_bookmark_display_scope(read_scope)
                         if bookmark_ids is not None:
                             self._viewer_bookmark_sync = (reader, account, stamp, bookmark_ids)
         except BaseException:
@@ -4576,6 +4662,11 @@ class ApplicationServices:
         if self._owned_legacy_capacity_cache is not None:
             self._owned_legacy_capacity_cache.close()
             self._owned_legacy_capacity_cache = None
+        with self._bookmark_display_lock:
+            display_page_writer = self._bookmark_display_worker
+            self._bookmark_display_worker = None
+        if display_page_writer is not None:
+            display_page_writer.shutdown(wait=True)
         if self._bookmark_cache_store is not None:
             self._bookmark_cache_store.close()
             self._bookmark_cache_store = None

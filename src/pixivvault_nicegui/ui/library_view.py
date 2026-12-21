@@ -374,6 +374,9 @@ class LibraryView(ViewerController):
                     prefetch_images=self._prefetch_bookmark_thumbnails,
                     can_open=lambda work_id: self._image_provider.can_open(work_id),
                     card_urls=self._card_urls,
+                    on_displayed_rows=lambda ids: getattr(services, 'persist_displayed_bookmark_rows', lambda *_: None)(
+                        self._bookmark_snapshot_token, ids),
+                    partial_snapshot=lambda: getattr(services, 'bookmark_snapshot_is_partial', False),
                     cache_persistence_unconfirmed=lambda: not services.bookmark_persistence_confirmed(
                         self._bookmark_snapshot_token),
                     with_filter_toggle=True,
