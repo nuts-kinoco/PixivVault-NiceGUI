@@ -31,6 +31,10 @@ def stop_message(code, status=None):
         return '取得停止の記録を確認できません。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     if code == 'network_stopped' and status == 403:
         return FORBIDDEN_NOTICE
+    if code == 'network_stopped' and status in (401, 429):
+        reason = ('認証を確認できないため、取得を停止しました。' if status == 401 else
+                  'アクセス制限のため、新しい取得を停止しました。')
+        return reason + '「取得停止の確認・回復」が使える場合は、状態を確認してください。'
     reason = {401: '認証エラー', 403: 'アクセス拒否', 429: 'アクセス制限'}.get(
         status, '通信制限')
     return f'取得停止中です（{reason}）。取得停止の確認・回復で状態を確認してください。'
