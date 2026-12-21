@@ -13,6 +13,7 @@ from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from .action_controls import primary_button, secondary_button, page_navigation
 
+from ..managed_novel_jobs import novel_lookup_reason, valid_novel_id
 from ..novel_save_presentation import FORMATS, NovelSavePresentation
 from .job_views import _accepted_call, _browser_event
 from .pixiv_action_buttons import PixivActionButtons
@@ -29,6 +30,18 @@ def catalog_failure_reason(error):
     if isinstance(error, ResponseLimitExceeded):
         return 'limit'
     return 'other'
+
+_LOOKUP_FAILURE_MESSAGES = {
+    "authentication_missing": "認証を確認できません。設定の認証状態を確認してください。",
+    "http_401": "認証エラー（HTTP 401）で作品を取得できませんでした。",
+    "http_403": "アクセス拒否（HTTP 403）で作品を取得できませんでした。",
+    "http_404": "指定の小説が見つかりません（HTTP 404）。作品IDを確認してください。",
+    "http_429": "アクセス制限（HTTP 429）で作品を取得できませんでした。",
+    "network_stopped": "取得停止中です。「取得停止の確認・回復」で現在の状態を確認してください。",
+    "process_rate_stopped": "取得停止中です（HTTP 429）。取得停止の状態を確認してください。",
+    "network_gate_busy": "別の処理が通信記録を使用中のため、作品を確認できません。",
+    "network_gate_unavailable": "取得停止の記録を確認できないため、作品を取得できません。",
+}
 
 
 class NovelDownloadView:
@@ -241,6 +254,21 @@ class NovelDownloadView:
     async def lookup(self, epoch=None):
         if not self._valid(epoch) or self.busy or not self.work_id:
             return False
+        author = None
+        if self.presentation.practical:
+            author = str(self.author_input.value or '').strip()
+            hint = None
+            if not valid_novel_id(self.work_id):
+                hint = "小説IDは先頭が0でない半角数字1〜20桁で入力してください。"
+            elif not author:
+                hint = "作者IDを入力してください。"
+            elif not valid_novel_id(author):
+                hint = "作者IDは先頭が0でない半角数字1〜20桁で入力してください。"
+            if hint:
+                self._invalidate()
+                self.notice.set_text(hint)
+                self._sync()
+                return False
         self.busy = True
         captured = self.epoch, self.selection_revision
         work_id, output_format = self.work_id, self.output_format
@@ -248,7 +276,6 @@ class NovelDownloadView:
         try:
             args = (work_id, output_format)
             if self.presentation.practical:
-                author = str(self.author_input.value or '').strip()
                 chapters = tuple(x.strip() for x in str(self.chapters_input.value or '').split(',') if x.strip())
                 title = str(self.series_input.value or '').strip() or None
                 self.presentation.select(work_id, author)
@@ -272,14 +299,16 @@ class NovelDownloadView:
             self.preview_root.set_visibility(True)
             self.notice.set_text("保存済み" if selection.saved else "確認済み。キューへ追加すると保存します。")
             return True
-        except Exception:
+        except Exception as error:
             if self._valid(captured[0]) and captured[1] == self.selection_revision:
                 self.selection = None
                 if self.pixiv_actions is not None:
                     self.pixiv_actions.clear()
                 self.preview_root.set_visibility(False)
                 if self.presentation.practical:
-                    self.notice.set_text("作品を確認できませんでした。小説ID・作者ID・形式と、取得停止の表示や通信状態を確認してください。")
+                    self.notice.set_text(_LOOKUP_FAILURE_MESSAGES.get(
+                        novel_lookup_reason(error),
+                        "作品を取得できませんでした。小説ID・作者ID・形式と通信状態を確認してください。"))
                 else:
                     self.notice.set_text("作品を確認できません。合成ID・形式・保存状態を確認して再度お試しください。")
             return False

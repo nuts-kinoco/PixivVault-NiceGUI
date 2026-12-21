@@ -22,7 +22,7 @@ from .job_service import JobService, UNFINISHED
 from .acquisition_stop import stop_code
 from .job_failure import JobFailure, job_failure_code
 from .managed_downloads import _json_unique, _read_bounded
-from .pixiv_read_client import HTTPStatusRejected, read_saved_image
+from .pixiv_read_client import AuthenticationMissing, HTTPStatusRejected, read_saved_image
 from .media_parity_policy import parse_novel_detail
 from .novel_storage import (
     NovelExportStore, NovelStoragePublicationUncertain, SavedNovel,
@@ -40,9 +40,28 @@ _MAX_ENTRIES = 10000
 KIND = "novel-export"
 
 
+def valid_novel_id(value):
+    return type(value) is str and _ID.fullmatch(value) is not None
+
+
 class ManagedNovelError(JobFailure, ValueError):
-    def __init__(self, *, reason_code="runner_failed"):
+    def __init__(self, *, reason_code="runner_failed", lookup_reason=None):
         super().__init__("managed novel operation failed", reason_code=reason_code)
+        # Transient UI reason only; the durable job code stays unchanged.
+        self.lookup_reason = lookup_reason
+
+
+def novel_lookup_reason(error):
+    if type(error) is ManagedNovelError and type(error.lookup_reason) is str:
+        return error.lookup_reason
+    stopped = stop_code(error)
+    if stopped:
+        return stopped
+    if type(error) is HTTPStatusRejected:
+        return {401: "http_401", 403: "http_403", 404: "http_404", 429: "http_429"}.get(error.status_code)
+    if type(error) is AuthenticationMissing:
+        return "authentication_missing"
+    return None
 
 
 def _require(condition):
@@ -173,9 +192,11 @@ class PinnedNovelSource:
         except (JobCancelled, JobRequestPaused):
             raise
         except Exception as error:
+            lookup_reason = novel_lookup_reason(error)
             if isinstance(error, HTTPStatusRejected) or stop_code(error):
-                raise ManagedNovelError(reason_code=job_failure_code(error)) from None
-            raise ManagedNovelError() from None
+                raise ManagedNovelError(reason_code=job_failure_code(error),
+                                        lookup_reason=lookup_reason) from None
+            raise ManagedNovelError(lookup_reason=lookup_reason) from None
 
 
     def catalog(self, author_id=None, rest='show', *, include_account=False):
