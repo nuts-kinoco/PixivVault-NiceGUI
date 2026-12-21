@@ -1107,6 +1107,12 @@ class ExternalVaultService:
                     from .pixiv_read_client import _READ_DEADLINE
 
                     _check_scoped_read_before_send(_READ_DEADLINE.get())
+                    # The marker write may outlast another request's process
+                    # STOP. A local refusal here uses the existing proven-unsent
+                    # marker rollback, not the OAuth result/response path.
+                    check_process = getattr(self.transport, '_check_process_send_admission', None)
+                    if callable(check_process):
+                        check_process()
                     with self._shutdown_condition:
                         if self._shutdown_deadline is None:
                             self._oauth_inflight=True
@@ -1555,6 +1561,8 @@ class ExternalVaultService:
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
+                        if isinstance(error,_ScopedReadNotSent) and error.code == 'pixiv-network-stopped':
+                            raise
                         if isinstance(error,VaultError) and error.code in (
                                 'read-deadline','vault-closing','stale-page','stale-session','premium-disabled'):
                             raise

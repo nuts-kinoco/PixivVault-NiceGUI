@@ -21,7 +21,9 @@ from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSen
     VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, validate_token_fields)
 from .external_public_profiles import configured_profiles, _USER_AGENT
 from .local_constants import LocalConstants
-from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _READ_DEADLINE
+from .pixiv_read_client import (
+    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
+)
 from .request_policy import (
     _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
 )
@@ -249,6 +251,7 @@ class ShaftTransport:
         self._pixiv_shared_stop=None
         self._premium_authorized=None
         self._send_admission=None
+        self._process_send_admission=None
         self._budget=None
         self.borrowed_429_scope='shared'
         if self._oauth_profiles is not None and (
@@ -284,8 +287,18 @@ class ShaftTransport:
         self._premium_authorized=require_enabled
     def bind_request_budget(self,reserve):self._budget=reserve
     def bind_send_admission(self,check):self._send_admission=check
+    def bind_process_send_admission(self,check):
+        if not callable(check):raise ValueError('process send admission is not callable')
+        self._process_send_admission=check
+    def _check_process_send_admission(self):
+        if self._process_send_admission is not None:
+            try:self._process_send_admission()
+            except _PeerRateStopped:
+                # No HTTP response took place; do not trip durable STOP.
+                raise _ScopedReadNotSent('pixiv-network-stopped') from None
     def _check_send_admission(self):
         if self._send_admission is not None:self._send_admission()
+        self._check_process_send_admission()
     def set_borrowed_429_scope(self,scope):
         if scope not in ('shared','account'):raise VaultError('invalid-quota-policy')
         if scope=='account' and self._budget is None:raise VaultError('premium-budget-unavailable')
@@ -427,6 +440,7 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
+            self._check_process_send_admission()
             if paced_get:
                 serial_get_checkpoint(deadline)
                 _BORROWED_GET_ADMISSION.sent()
@@ -501,6 +515,10 @@ class ShaftTransport:
                         # the owner stopped, so keep that uncertainty durable.
                         if self.revocation_unverified:
                             raise _NonfatalCarrier(error, cleanup_failed=True) from None
+                        if not send_attempted and isinstance(error, _ScopedReadNotSent):
+                            # A local pre-send refusal can settle the shared
+                            # admission lease without impersonating HTTP 429.
+                            raise _NonfatalCarrier(error) from None
                         if (isinstance(self.request,UrlopenVaultRequest)
                                 or method == 'GET'):
                             if (send_attempted

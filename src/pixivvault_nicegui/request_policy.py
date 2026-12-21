@@ -897,6 +897,14 @@ class RequestRetryPolicy:
             self._route_revision += 1
             self._observation_revision += 1
 
+    def require_new_send_open(self):
+        """Refuse a new exchange locally, without reporting an HTTP response."""
+        from .pixiv_read_client import _PeerRateStopped
+
+        with self._status_lock:
+            if self._rate_stopped:
+                raise _PeerRateStopped()
+
     def require_rate_open(self):
         """Apply the process stop before an authentication recovery can send."""
         from .pixiv_read_client import HTTPStatusRejected

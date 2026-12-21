@@ -399,10 +399,10 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
         before_send = self.owner._before_send
         if before_send is None:
             return super().send(data)
-        # Prepared GETs have no body. http.client supplies an assembled bytes
-        # header block, so only the checked GET needs this direct send path.
+        # Checked product requests use bounded bytes. For a checked POST
+        # the header and body can be sent in separate calls.
         if not isinstance(data, bytes):
-            raise TypeError('checked GET requires HTTP header bytes')
+            raise TypeError('checked request requires HTTP bytes')
         if self.sock is None:
             if not self.auto_open:
                 return super().send(data)

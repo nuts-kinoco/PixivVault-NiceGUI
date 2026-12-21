@@ -1031,6 +1031,8 @@ class ApplicationServices:
                     ranking_defaults=legacy_ranking_preferences(ranking_settings))
                 bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
                 if callable(bind_stop):bind_stop(shared_network_stop_scope)
+                bind_process_send=getattr(self.external_vault.transport, 'bind_process_send_admission', None)
+                if callable(bind_process_send):bind_process_send(self._request_retry.require_new_send_open)
                 from .premium_gate import PremiumAuthorization
                 self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
                 self.external_vault.premium_authorization=self.premium_authorization

@@ -37,7 +37,7 @@ from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
-    InvalidPayload, ResponseRejected, TransportFailed, _identity_from_home,
+    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home,
 )
 
 
@@ -207,6 +207,8 @@ def pixiv_failure_reason(error, default):
 
     if isinstance(error, ManagedNetworkStopped):
         return 'network_stopped'
+    if isinstance(error, _PeerRateStopped):
+        return 'rate_limited'
     if isinstance(error, StaleCredentialReader):
         return 'pixiv_action_account_changed'
     if isinstance(error, ManagedNetworkGateStorageError):
@@ -306,6 +308,10 @@ def _write_response_body(response, owner, limit):
 
 
 class _OwnedWriteTransport(OwnedHTTPSPool):
+    def __init__(self, *, admit_send=None):
+        super().__init__()
+        self._admit_send = admit_send
+
     def __call__(self, request, timeout, limit, deadline):
         from .pixiv_read_client import HTTPStatusRejected
         parsed, origin = urlsplit(request.full_url), urlsplit(API_ORIGIN)
@@ -326,6 +332,11 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     timeout=min(timeout, MAX_MUTATION_SECONDS),
                     deadline=min(deadline, time.monotonic() + MAX_MUTATION_SECONDS),
                     host=parsed.hostname, port=parsed.port or 443) as owner:
+                if self._admit_send is not None:
+                    def check_first_write():
+                        if not owner.send_started:
+                            self._admit_send()
+                    owner._before_send = check_first_write
                 opener = build_opener(ProxyHandler({}), _NoRedirects(), _OwnedHTTPSHandler(owner))
                 try:
                     response = opener.open(request, timeout=owner.remaining())
@@ -337,6 +348,10 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                 body = _write_response_body(response, owner, limit)
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
+        except _PeerRateStopped as error:
+            if self.revocation_unverified:
+                error.cleanup_failed = True
+            raise
         except Exception as error:
             from .managed_network_stop_gate import (
                 ManagedNetworkGateStorageError, _attach_gate_cleanup, _carry_gate_cleanup,
@@ -422,7 +437,8 @@ class PixivWriteClient:
         self._reader=reader
         self._post_admission=None
         self._response_log_root = response_log_root
-        self._owned_transport=_OwnedWriteTransport() if transport is None else None
+        self._owned_transport=_OwnedWriteTransport(
+            admit_send=self._require_process_send_open) if transport is None else None
         self._transport=transport if transport is not None else self._owned_transport
         self._lock=RLock()
         self._pending_ops=set()
@@ -434,12 +450,20 @@ class PixivWriteClient:
         self._closed=False
         self._epoch=0
 
+    def _require_process_send_open(self):
+        # The owning services register the current process-wide policy on
+        # this exact shared GET reader before creating its writer.
+        policy = self._reader._retry_policy
+        if policy is not None:
+            policy.require_new_send_open()
+
     def _csrf_token(self, expected_account_id):
         # A single bounded GET, explicitly avoiding the reader's optional GET
         # retry policy. The shared GET-only reader is never changed or closed.
         deadline=time.monotonic()+MAX_MUTATION_SECONDS
-        from .request_policy import interactive_lane
-        with interactive_lane():homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline,csrf_home=True)   # original pixiv_client.py:1756: interactive
+        from .request_policy import interactive_lane, request_scope
+        with interactive_lane(), request_scope(before_send=self._require_process_send_open):
+            homepage=self._reader._get_once('home',API_ORIGIN+'/',deadline=deadline,csrf_home=True)
         if _identity_from_home(homepage)!=expected_account_id:
             raise WriteAccountChanged()
         return _csrf_from_home(homepage)
@@ -667,6 +691,7 @@ class PixivWriteClient:
             try:
                 # Identity may itself take coordinator.lock while holding the
                 # reader identity lock. Never invert that order here.
+                self._require_process_send_open()
                 account=self._reader.require_identity()
                 if (account != intent.account_id or
                         (self._reader._cookie_user_id is not None and
@@ -732,6 +757,7 @@ class PixivWriteClient:
                         with (coordinator.post_fence(self._reader, generation) if coordinator is not None else nullcontext()):
                             with (getattr(self._reader, '_expiry_cancel_lock', None) or nullcontext()):
                                 self._reader._ensure_open()
+                                self._require_process_send_open()
                                 if mark_dispatch is not None:
                                     try:
                                         mark_dispatch()
@@ -746,6 +772,7 @@ class PixivWriteClient:
                                 with self._lock:
                                     if self._closed or self._epoch != epoch:
                                         raise WriteValidationError()
+                                self._require_process_send_open()
                                 deadline=time.monotonic()+MAX_MUTATION_SECONDS
                                 dispatched = True
                                 response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
@@ -756,6 +783,10 @@ class PixivWriteClient:
                                 if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
                                         or type(response.status) is not int):
                                     raise TimeoutError()
+            except _PeerRateStopped as error:
+                if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
+                    return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
+                return self._finish(intent,target_key,'rejected','rate_limited',None,epoch)
             except HTTPStatusRejected as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
