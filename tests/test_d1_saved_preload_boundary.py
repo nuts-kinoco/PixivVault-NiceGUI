@@ -6,6 +6,38 @@ from pathlib import Path
 from test_author_shelf_rollout_20261201 import _fixture_shelf
 
 
+@pytest.mark.asyncio
+async def test_normal_local_viewer_admits_two_verified_pages(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.gallery import GalleryView
+
+    services, _, cache = _fixture_shelf(tmp_path, third_page=True)
+    registry = services.images
+    services.images = pin = registry.acquire()
+    services.artworks = tuple(work.artwork for work in services.library_snapshot().works)
+    client = Client(ui.page('/_d1_normal_local'))
+    try:
+        with client:
+            view = GalleryView(services)
+            monkeypatch.setattr(Client, 'has_socket_connection', property(lambda _: True))
+            view.open('101')
+            view._image_loaded(SimpleNamespace(args=view._image_url))
+            assert view.viewer_image.props.get('local_preload') is True
+            await view._local_warm_task
+            sources = view.viewer_image.props['local_preload_sources']
+            assert len(sources) == 2 and all('shelf_media=' in url for url in sources)
+            view.move_page(1)
+            assert view.viewer_image.props['use_preload'] is True
+            assert 'shelf_media=' in view._image_url
+    finally:
+        client.delete()
+        pin.close()
+        registry.close()
+        services.preferences.close()
+        cache.close()
+
+
 @pytest.mark.parametrize('sizes,expected', [([19, 19], 2), ([32, 32], 1), ([49, 49], 0)])
 def test_local_renderer_admits_only_budgeted_frames(tmp_path, sizes, expected):
     import nicegui

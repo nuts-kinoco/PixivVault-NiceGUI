@@ -9,6 +9,7 @@ from logging import getLogger
 from .artwork_status import DETAIL_UNCONFIRMED
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..image_events import source_matches
+from ..library_media_registry import PinnedLibraryImages
 from ..preferences import PreferencesError
 from ..services import ApplicationServices
 from ..state import GalleryState
@@ -53,6 +54,8 @@ class ViewerController:
         self._spread_choice = None
         self._spread_peer = None
         self._spread_peer_result = None
+        self._local_warm_task = self._local_warm_pending = None
+        self._local_step = 1
         self._viewer_host = host
         self._folder_request = self._folder_target = None
         self._page_saved = None
@@ -248,6 +251,8 @@ class ViewerController:
         return group
 
     def _spread_image_url(self, provider, work, page):
+        if self._local_view_provider(provider, work):
+            return provider.shelf_view_url(work, page)
         return provider.url(work, page, 'view')
 
     def _sync_spread(self):
@@ -347,6 +352,7 @@ class ViewerController:
         if self._stage2_failure is not None or self._stage2_pin is None and self._stage2_task is not None:
             return
         if self._viewer_active and self._viewer_state.viewer_open and self._viewer_state.move_page(self._spread_step(delta)):
+            self._local_step = 1 if delta > 0 else -1
             self._spread_choice = None
             self._quality = 'view'
             self.detail_open = False
@@ -627,7 +633,18 @@ class ViewerController:
                 self._stage2_detail_task = None
 
     def _viewer_image_url(self, provider, work_id, page_no):
-        return provider.url(work_id, page_no, self._quality)
+        url = provider.url(work_id, page_no, self._quality)
+        candidates = self.viewer_image.props.get('local_preload_sources', ())
+        if self._quality == 'view' and self._local_view_provider(provider, work_id) and any(
+                source.startswith(url + '&shelf_media=') for source in candidates):
+            try:
+                return provider.shelf_view_url(work_id, page_no) or url
+            except (OSError, ValueError, RuntimeError):
+                pass  # The normal foreground path still owns this selection.
+        return url
+
+    def _local_view_provider(self, provider, work):
+        return (isinstance(provider, PinnedLibraryImages) and provider.shelf_can_open(work))
 
     def request_image(self, *, use_preload: bool = False) -> None:
         state = self._viewer_state
@@ -669,6 +686,8 @@ class ViewerController:
         self.viewer.download_button.set_text("個別DL")
         # fragment はHTTPへ送られず、既存cacheを保って要求世代を照合できる。
         provider = self._viewer_provider()
+        local_view = self._local_view_provider(provider, art.work_id)
+        self.viewer_image.props['local_preload'] = local_view or self._has_shelf_renderer()
         supports = getattr(provider, 'supports_original', None)
         try:
             self._quality_available = bool(callable(supports) and supports(art.work_id))
@@ -721,7 +740,7 @@ class ViewerController:
         self.viewer_image.set_source(
             self._image_url,
             retain_previous=self._decoded_identity == (art.work_id, state.selected_page),
-            use_preload=use_preload,
+            use_preload=use_preload or local_view and self._quality == 'view',
         )
         self.viewer_image.props["aria-busy"] = "true"
         self.viewer.set_status("")
@@ -869,14 +888,21 @@ class ViewerController:
         artwork = state.selected_artwork
         if (not self._viewer_active or state.closed or not state.viewer_open
                 or artwork is None or self._quality != 'view'
-                or (not before_decode and self._decoded_generation != self._request_serial)
-                or state.selected_page + 1 >= artwork.page_count):
+                or (not before_decode and self._decoded_generation != self._request_serial)):
             return
         client = getattr(self.viewer, 'client', None)
         if client is None or not client.has_socket_connection:
             return
         provider = getattr(self, '_stage2_pin', None) or getattr(
             self, '_image_provider', self.services.images)
+        if isinstance(provider, PinnedLibraryImages) and provider.shelf_can_open(artwork.work_id):
+            if not before_decode and self._spread_settings['viewer_local_preload'] == '1':
+                self._local_warm_pending = (state, provider, self._request_serial, self._local_candidates(artwork))
+                if self._local_warm_task is None:
+                    self._local_warm_task = asyncio.create_task(self._warm_local_candidates())
+            return
+        if state.selected_page + 1 >= artwork.page_count:
+            return
         try:
             if getattr(provider, 'is_animation', lambda _: False)(artwork.work_id):
                 return
@@ -895,6 +921,55 @@ class ViewerController:
         except Exception:
             return  # A speculative read must never break the visible page.
         self.viewer_image.set_preload_source(next_url)
+
+    def _has_shelf_renderer(self):
+        return False
+
+    def _local_candidates(self, artwork):
+        group = self._spread_group()
+        step = self._local_step
+        edge = group[-1] if step > 0 else group[0]
+        ahead = range(edge + step, artwork.page_count if step > 0 else -1, step)
+        candidates = [(artwork.work_id, page) for page in list(ahead)[:2]]
+        if len(candidates) < 2:
+            candidates.extend(self._local_adjacent_work(step))
+        return candidates[:2]
+
+    def _local_adjacent_work(self, step):
+        return ()
+
+    async def _warm_local_candidates(self):
+        try:
+            while self._local_warm_pending is not None:
+                await asyncio.sleep(0.085)
+                job, self._local_warm_pending = self._local_warm_pending, None
+                if job is None:
+                    return
+                state, provider, serial, candidates = job
+
+                def current():
+                    return (self._viewer_active and self._viewer_state is state and state.viewer_open
+                            and serial == self._request_serial and provider.shelf_is_current())
+
+                def verified_source(work, page):
+                    if provider.warm_shelf_page(work, page, current):
+                        return provider.shelf_view_url(work, page, verified_only=True)
+                    return ''
+
+                sources = []
+                for work, page in candidates:
+                    if not current():
+                        break
+                    try:
+                        source = await asyncio.to_thread(verified_source, work, page)
+                        if source:
+                            sources.append(source)
+                    except (OSError, ValueError, RuntimeError):
+                        continue
+                if current() and sources:
+                    self.viewer_image.props['local_preload_sources'] = sources
+        finally:
+            self._local_warm_task = None
 
     def _image_failed(self, event) -> None:
         if (self._viewer_active and source_matches(event.args, self._image_url)

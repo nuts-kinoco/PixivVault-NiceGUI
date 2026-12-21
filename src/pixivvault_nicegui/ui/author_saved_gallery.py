@@ -141,9 +141,16 @@ class SavedAuthorGallery(GalleryView):
                                                      (parked is None and self._page_step < 0)))
 
     def _viewer_image_url(self, provider, work_id, page_no):
-        url = super()._viewer_image_url(provider, work_id, page_no)
+        url = provider.url(work_id, page_no, self._quality)
         receipt = self._request_media_receipt
         return self._shelf_media_url(url, receipt[3]) if receipt is not None else url
+
+    def _local_view_provider(self, provider, work):
+        # This shelf owns a separate reading-position receipt and reopen cache.
+        return False
+
+    def _has_shelf_renderer(self):
+        return True
 
     def _spread_image_url(self, provider, work, page):
         pin = self.local_pin
@@ -240,10 +247,7 @@ class SavedAuthorGallery(GalleryView):
         return self._spread_settings['viewer_local_preload'] == '1'
 
     def _shelf_preload_url(self, pin, work, page):
-        descriptor = pin.shelf_source_page(work, page)
-        if descriptor is None:
-            return ''
-        return self._shelf_media_url(pin.url(work, page, 'view'), descriptor) + '&verified_view=1'
+        return pin.shelf_view_url(work, page, verified_only=True)
 
     def _bound(self, state, pin):
         return (self._viewer_active and self.state is state and self.local_pin is pin

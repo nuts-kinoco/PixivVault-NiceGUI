@@ -100,6 +100,16 @@ class LibraryView(ViewerController):
         works = tuple(dict.fromkeys(page.work.work_id for page in pages))
         return (works.index(pages[index].work.work_id) + 1, len(works)) if len(works) > 1 else None
 
+    def _local_adjacent_work(self, step):
+        pages, index = self._author_viewer_position()
+        if index is None:
+            return ()
+        indices = range(index + step, len(pages) if step > 0 else -1, step)
+        adjacent = next((i for i in indices if pages[i].key[0] != pages[index].key[0]), None)
+        if adjacent is None or not self._local_view_provider(self._viewer_provider(), pages[adjacent].key[0]):
+            return ()
+        return (pages[adjacent].key,)
+
     def _replace_author_viewer_work(self, artwork):
         pages = self.state._pages
         old = next((p.work for p in pages if p.work.work_id == artwork.work_id), None)
@@ -168,6 +178,7 @@ class LibraryView(ViewerController):
         page = pages[target]
         if page.work.work_id == self._viewer_state.selected_id:
             return super().move_page(delta)
+        self._local_step = delta
         if not self._image_provider.can_open(page.work.work_id):
             self._author_transition_failed('画像を準備できませんでした。ライブラリを再読込してください')
             return

@@ -101,6 +101,13 @@ class PinnedLibraryImages:
             return None
         return self.registry.shelf_saved_image(self.token, work_id, page_no)
 
+    def shelf_view_url(self, work_id, page_no, *, verified_only=False):
+        descriptor = self.shelf_source_page(work_id, page_no)
+        if descriptor is None:
+            return ''
+        suffix = '&verified_view=1' if verified_only else ''
+        return f'{self.url(work_id, page_no, "view")}&shelf_media={descriptor[1]}{suffix}'
+
     def shelf_reading_page(self, work_id, page_no, *, load=False, expected=None, match_identity=None):
         if self.closed:
             return None
