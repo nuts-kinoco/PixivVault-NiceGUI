@@ -565,8 +565,16 @@ class ApplicationServices:
                 native_save_parent, previous_save_parents, profile_scope=managed_network_stop_scope)
             from .native_saved_novels import RetainedNovelLibrary
             from .native_saved_ugoira import RetainedUgoiraLibrary
-            self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks)
-            self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks)
+            if _startup is not None and previous_save_parents:
+                self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks, _startup)
+                self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks, _startup)
+                _startup.background_steps.extend((
+                    lambda: self._retained_novels.startup_steps(self.novel_jobs),
+                    lambda: self._retained_ugoira.startup_steps(self.ugoira),
+                ))
+            else:
+                self._retained_novels = RetainedNovelLibrary(self._native_saved_artworks)
+                self._retained_ugoira = RetainedUgoiraLibrary(self._native_saved_artworks)
         self.managed_network_stop = managed_network_stop_scope or shared_network_stop_scope
         self._managed_requests = None
         self._managed_job_records = {}

@@ -301,6 +301,12 @@ class NativeSavedArtworks:
         """Leave the partial publication only after all background work was checked."""
         with self._lock:
             was_pending = self._startup_sources is not None
+            for owner, snapshot in self._startup_sources or ():
+                if isinstance(owner, _RetainedArtworks):
+                    owner.assert_owned()
+                    if (owner._media_verification.has_pending('image')
+                            or owner._generations.state_snapshot()['revision'] != snapshot.revision):
+                        raise ManagedDownloadError('historical media verification generation changed')
             self._startup_sources = None
             self._startup_work = {}
             # The final catalog revalidates live receipt ownership before publishing.

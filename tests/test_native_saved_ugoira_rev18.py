@@ -1,14 +1,17 @@
 """Retained ugoira after changing native storage; fixtures only."""
+import asyncio
 import sqlite3
 import sys
 
 import pytest
 
 from pixivvault_nicegui.native_profile import ROOT_NAMES, STORAGE_FOLDER
+from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
 from pixivvault_nicegui.native_saved_artworks import NativeSavedArtworks
 from pixivvault_nicegui.native_saved_ugoira import RetainedUgoiraLibrary
 from pixivvault_nicegui.ugoira_fixtures import build_ugoira_fixture
 from pixivvault_nicegui.ugoira_practical import PracticalUgoiraJobs
+from pixivvault_nicegui.services import ApplicationServices
 from test_native_saved_artworks_rev18 import inventory, scope_for
 
 
@@ -52,6 +55,23 @@ def test_previous_ugoira_is_read_without_a_writer_and_unchanged(tmp_path, monkey
         assert rows[0]['spec']['output'] == format_name
         assert historical.playback(None, rows[0]) == expected
         assert historical.unavailable_count == 0
+    startup = NativeMediaStartup(priority_limit=0)
+    service = ApplicationServices(profile_root=tmp_path / 'profile', native_save_parent=new,
+                                  previous_save_parents=(old,), managed_network_stop_scope=scope, _startup=startup)
+    try:
+        assert service.saved_ugoira_library() == ()
+        with pytest.raises(ValueError):
+            service.play_saved_ugoira(rows[0])
+
+        async def verify():
+            await startup._recover(service)
+            await startup.drain_background()
+
+        asyncio.run(verify())
+        assert startup.background_done
+        assert service.play_saved_ugoira(service.saved_ugoira_library()[0]) == expected
+    finally:
+        service.close()
     assert (inventory(old), inventory(new)) == before
 
 

@@ -43,13 +43,20 @@ def serve():
         def build(self, *, embedded):
             ui.input('読み取り専用テスト欄').props('readonly data-testid=fixture-focus-choice')
 
+    startup_complete = {}
+
+    @app.post('/fixture/promote-settings')
+    async def promote_settings():
+        startup_complete['apply']()
+        return {}
+
     @app.get('/ready')
     def ready():
         return 'ready'
 
     @ui.page('/')
     def page(transition_ms: int = 300, native: bool = False, delay_heading: bool = False,
-             early_choice: bool = False):
+             early_choice: bool = False, startup_pending: bool = False):
         ui.add_css(CSS)
         if delay_heading:
             # Inject a real visibility/rendering delay, not a focus call/removal.
@@ -89,6 +96,23 @@ def serve():
                 preferences = PreferencesView(ReadOnlySettings(), enabled_keys={'external_viewer_path'},
                                               pixiv_actions_mode='preferences', native_profile=profile,
                                               following_sync=EarlyChoice() if early_choice else None)
+                if startup_pending:
+                    generation = object()
+                    permission = None
+                    latest = ReadOnlySettings()
+                    values = {spec.key: spec.default for spec in SPECS}
+                    values['external_viewer_path'] = 'S:/fixture/viewer.exe'
+                    latest.snapshot = lambda: PreferencesSnapshot(1, values)
+                    preferences.readonly_reason = '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
+                    preferences.startup_permission = lambda: permission
+
+                    def promote():
+                        nonlocal permission
+                        permission = generation
+                        preferences.sync_startup_editing(
+                            permission, store=latest, enabled_keys={'external_viewer_path'}, reason='')
+
+                    startup_complete['apply'] = promote
                 observe(preferences.dialog, 'preferences-dialog')
             preferences.open(focus_key=focus_key)
 
@@ -231,6 +255,32 @@ def _record(case, **values):
     if evidence:
         with Path(evidence).open('a', encoding='utf-8') as out:
             print(json.dumps({'case': case, **values}, ensure_ascii=False), file=out)
+
+
+def test_d3_startup_promotion_preserves_dialog_focus_scroll_and_disclosure(page):
+    from playwright.sync_api import expect
+
+    page.goto(ORIGIN + '/?startup_pending=true')
+    page.wait_for_function('window.did_handshake === true')
+    page.get_by_test_id('preferences-open').click()
+    dialog = page.get_by_test_id('preferences-dialog')
+    viewer_input = dialog.get_by_role('textbox', name='外部ビューアの実行ファイル')
+    expect(viewer_input).to_be_disabled()
+    details = dialog.get_by_test_id('preferences-network-details').locator('[aria-expanded]').first
+    details.click()
+    expect(details).to_have_attribute('aria-expanded', 'true')
+    details.focus()
+    page.evaluate('window.d3Focused = document.activeElement')
+    before = _sample(page, 'preferences-dialog')
+    assert before['scroll'] > 0
+    assert page.request.post(ORIGIN + '/fixture/promote-settings').ok
+    expect(viewer_input).to_be_enabled()
+    expect(viewer_input).to_have_value('S:/fixture/viewer.exe')
+    expect(details).to_have_attribute('aria-expanded', 'true')
+    assert page.evaluate('document.activeElement === window.d3Focused')
+    after = _sample(page, 'preferences-dialog')
+    assert after['scroll'] == before['scroll'] and after['count'] == before['count'] == 1
+    _record('d3-startup-promotion', before=before, after=after)
 
 
 @pytest.mark.parametrize('method,close_action', [('pointer', 'button'), ('keyboard', 'escape')])

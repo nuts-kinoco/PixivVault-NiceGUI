@@ -1,5 +1,6 @@
 """Playback from earlier native roots, without a historical writer or job recovery."""
 from contextlib import closing
+from copy import deepcopy
 import json
 import re
 import sqlite3
@@ -168,10 +169,60 @@ class _RetainedUgoira:
 
 class RetainedUgoiraLibrary:
     """Keep active-first results and use the exact verified owner's playback."""
-    def __init__(self, locations):
+    def __init__(self, locations, startup=None):
         self.locations = locations
+        self.startup = startup
+        self.startup_failures = 0
+        self._verified = {}
         self.unavailable_count = 0
         self._lock = RLock()
+
+    def startup_steps(self, active_owner):
+        for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
+            yield lambda stop_check, root=parent: self._verify_startup_root(root, stop_check)
+
+    def _verify_startup_root(self, parent, stop_check):
+        def checkpoint():
+            if stop_check():
+                raise ManagedUgoiraError()
+
+        def unreadable():
+            self.startup_failures += 1
+
+        try:
+            owner = self._open_parent(parent)
+            if owner is None:
+                return
+            entries = owner.library(checkpoint=checkpoint, on_unreadable=unreadable)
+            owner.verify_unchanged()
+            if not stop_check():
+                with self._lock:
+                    self._verified[parent] = owner, entries
+        except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError):
+            if not stop_check():
+                unreadable()
+
+    def _open_parent(self, parent):
+        native = assert_native_saved_parent(parent, self.locations.profile_scope)
+        root = native_io_path(native / STORAGE_FOLDER / ROOT_NAMES['ugoira_root'])
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return None
+        return _RetainedUgoira(parent, self.locations.profile_scope)
+
+    def _retained_rows(self, parent):
+        if self.startup is not None:
+            if self.startup.failed or parent not in self._verified:
+                return None
+            owner, entries = self._verified[parent]
+        else:
+            owner = self._open_parent(parent)
+            if owner is None:
+                return None
+            entries = owner.library()
+        owner.verify_unchanged()
+        return owner, entries
 
     def _routes(self, active_owner):
         rows = {}
@@ -182,17 +233,10 @@ class RetainedUgoiraLibrary:
                 rows[spec['work_id'], spec['output']] = active_owner, row
         for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
             try:
-                native = assert_native_saved_parent(parent, self.locations.profile_scope)
-                root = native_io_path(native / STORAGE_FOLDER / ROOT_NAMES['ugoira_root'])
-                # Some legitimate roots have only other media. Report a present
-                # invalid root as unavailable, not merely as an empty library.
-                try:
-                    root.lstat()
-                except FileNotFoundError:
+                verified = self._retained_rows(parent)
+                if verified is None:
                     continue
-                owner = _RetainedUgoira(parent, self.locations.profile_scope)
-                entries = owner.library()
-                owner.verify_unchanged()
+                owner, entries = verified
                 for row in entries:
                     spec = row['spec']
                     rows.setdefault((spec['work_id'], spec['output']), (owner, row))
@@ -204,19 +248,32 @@ class RetainedUgoiraLibrary:
     def library(self, active_owner):
         with self._lock:
             rows = self._routes(active_owner)
-            return tuple(row for _, row in rows.values())
+            return tuple(deepcopy(row) if owner is not active_owner else row
+                         for owner, row in rows.values())
 
     def current(self, active_owner, work_id, output_format):
         # Verify just the matching historical output, never open a writer.
         with self._lock:
             for parent in self.locations.readonly_parents(has_writer=active_owner is not None):
                 try:
-                    owner = _RetainedUgoira(parent, self.locations.profile_scope)
+                    if self.startup is not None:
+                        verified = self._retained_rows(parent)
+                        if verified is None:
+                            continue
+                        owner, entries = verified
+                        pinned = next((row for row in entries if
+                                       (row['spec']['work_id'], row['spec']['output']) == (work_id, output_format)), None)
+                        if pinned is None:
+                            continue
+                    else:
+                        owner = self._open_parent(parent)
+                        if owner is None:
+                            continue
                     saved = owner.current(work_id, output_format)
                     owner.verify_unchanged()
                 except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError):
                     continue
-                if saved is not None:
+                if saved is not None and (self.startup is None or saved == pinned):
                     return owner, saved
         return None
 

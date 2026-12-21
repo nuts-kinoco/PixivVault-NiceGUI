@@ -67,6 +67,9 @@ class NativeMediaStartup:
         retained = getattr(services, '_native_saved_artworks', None)
         if retained is not None and (retained.unavailable_count or retained.startup_unreadable):
             return None
+        for name in ('_retained_novels', '_retained_ugoira'):
+            if getattr(getattr(services, name, None), 'startup_failures', 0):
+                return None
         unreadable = getattr(services, 'managed_unreadable_works', None)
         if callable(unreadable) and unreadable():
             return None
@@ -178,7 +181,8 @@ class NativeMediaStartup:
                     if self.yield_seconds > 0:
                         await asyncio.sleep(self.yield_seconds)
             finish_retained = getattr(services, 'finish_retained_artwork_startup', None)
-            retained_finished = not stop_check() and callable(finish_retained) and finish_retained()
+            retained_finished = (not stop_check() and callable(finish_retained)
+                                 and await asyncio.to_thread(finish_retained))
             if (deferred_ids or retained_finished) and not stop_check():
                 try:
                     await services.refresh_library_snapshot()
