@@ -165,12 +165,14 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     await asyncio.wait_for(activation._folder_switch_task, timeout=40)
                     assert binding.store.snapshot().save_parent == second
                     if case == 'd3-restart-locked':
-                        assert binding.store.snapshot().save_drain is not None
+                        assert binding.store.snapshot().save_drain is None
+                        assert binding.store.isolated_save_drains()[0].parent == first
                         assert not initial.library_snapshot().works
                         new_job = await enqueue(initial, AFTER_WORK)
                         assert (await asyncio.to_thread(terminal, initial.static_jobs, new_job.job_id)).state == 'done'
                     elif case == 'd3-restart-unknown':
-                        assert binding.store.snapshot().save_drain is not None
+                        assert binding.store.snapshot().save_drain is None
+                        assert binding.store.isolated_save_drains()[0].parent == first
                         assert binding._pending_profile_notice[1] == 'warning'
                         assert {row.work_id for row in initial.library_snapshot().works} == {WORK}
                         new_job = await enqueue(initial, AFTER_WORK)

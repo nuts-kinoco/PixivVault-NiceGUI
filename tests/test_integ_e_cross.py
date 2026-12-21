@@ -174,4 +174,4 @@ async def test_replacement_startup_pins_similarity_and_preload_to_its_own_receip
         search.search(work, 1, LibraryFilters())
     assert not catalog.preload_permitted(work, 0)
     assert not search.page_available(work, 1)
-    assert startup.settings_generation(active) is None
+    assert startup.settings_generation(active) is startup.media_verification

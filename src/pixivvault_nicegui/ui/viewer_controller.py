@@ -712,6 +712,7 @@ class ViewerController:
     def request_image(self, *, use_preload: bool = False) -> None:
         state = self._viewer_state
         art = state.selected_artwork
+        self._unread_display_identity = None
         if art is None or state.closed or not self._viewer_active:
             return
         if self._stage2_pin is not None and not self._stage2_current(self._stage2_selection):
@@ -801,6 +802,9 @@ class ViewerController:
             self._animation_task=asyncio.create_task(self._load_viewer_gif(provider,art,self._request_serial))
             return
         self._image_url = url + f"#request-{self._image_token.generation}-{self._request_serial}"
+        saved_identity = getattr(self, '_saved_display_identity', None)
+        if saved_identity is not None:
+            self._unread_display_identity = saved_identity(art.work_id, state.selected_page)
         self.viewer.root.props['data-viewer-pending'] = 'false' if self.viewer.is_open else 'true'
         self.viewer.root.update()
         self.viewer_image.set_source(
@@ -926,16 +930,13 @@ class ViewerController:
                 self.dialog.open()
                 self._record_displayed_work()
                 record_unread = getattr(self.services, 'record_saved_display', None)
-                saved_identity = getattr(self, '_saved_display_identity', None)
-                if record_unread is not None and saved_identity is not None:
+                identity = getattr(self, '_unread_display_identity', None)
+                if record_unread is not None and identity is not None:
                     try:
-                        identity = saved_identity(self._viewer_state.selected_artwork.work_id,
-                                                  self._viewer_state.selected_page)
-                        if identity is not None:
-                            record_unread(identity)
-                            load_ai = getattr(self, '_load_displayed_ai_tags', None)
-                            if load_ai is not None:
-                                load_ai(identity)
+                        record_unread(identity)
+                        load_ai = getattr(self, '_load_displayed_ai_tags', None)
+                        if load_ai is not None:
+                            load_ai(identity)
                     except Exception as error:
                         getLogger(__name__).warning('New unread display update failed (%s)', type(error).__name__)
                 if (self._stage2_pin is not None and self._stage2_read.first_page is not None

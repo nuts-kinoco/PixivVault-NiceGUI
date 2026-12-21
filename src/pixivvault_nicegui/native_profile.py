@@ -19,7 +19,7 @@ import stat
 from threading import RLock
 from typing import Any
 
-from .fs_paths import sqlite_readonly_uri
+from .fs_paths import native_io_path, sqlite_readonly_uri
 from .media_jobs import validate_media_roots, validate_readonly_boundaries
 
 
@@ -607,6 +607,8 @@ class NativeProfileStore:
                 candidate = replace(candidate, previous_save_parents=_previous_save_parents(
                     previous.previous_save_parents if previous_save_parents is _UNSET else previous_save_parents,
                     candidate.save_parent))
+                if candidate.save_parent != previous.save_parent:
+                    self.assert_save_destination_available(candidate.save_parent)
                 writer = previous.previous_save_writer if previous_save_writer is _UNSET else previous_save_writer
                 if (previous_save_writer is _UNSET and writer is not None
                         and writer.state == 'interrupted' and writer.parent not in candidate.previous_save_parents):
@@ -752,24 +754,27 @@ class NativeProfileStore:
                 raise NativeProfileError('保存できませんでした。旧設定は変更していません。') from None
 
     def read_save_drain(self):
-        from .native_save_drain import SaveDrain
-
         with self._lock:
             try:
                 self._connection.execute('BEGIN')
                 snapshot = self._row()
-                drain = SaveDrain.decode(snapshot.save_drain, snapshot)
-                if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
-                    children = self._connection.execute(
-                        'SELECT kind,job_id,attempt FROM native_save_drain_jobs WHERE generation=?',
-                        (drain.generation,))
-                    drain = replace(drain, jobs=SaveDrain.checked_jobs((*drain.jobs, *children)))
+                drain = self._save_drain_with_children(snapshot)
                 self._connection.execute('COMMIT')
                 return snapshot, drain
             except BaseException:
                 if self._connection.in_transaction:
                     self._connection.execute('ROLLBACK')
                 raise
+
+    def _save_drain_with_children(self, snapshot):
+        from .native_save_drain import SaveDrain
+
+        drain = SaveDrain.decode(snapshot.save_drain, snapshot)
+        if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
+            children = self._connection.execute(
+                'SELECT kind,job_id,attempt FROM native_save_drain_jobs WHERE generation=?', (drain.generation,))
+            drain = replace(drain, jobs=SaveDrain.checked_jobs((*drain.jobs, *children)))
+        return drain
 
     def append_save_drain_job(self, generation, item):
         """Extend a committed run's old-generation acceptance before job dispatch."""
@@ -795,14 +800,34 @@ class NativeProfileStore:
 
     def finish_save_drain(self, generation):
         """Retire the witness without invalidating unrelated settings drafts."""
+        return self._settle_save_drain(generation)
+
+    def isolate_save_drain(self, expected, *, jobs=None, keep_batch=True):
+        """Keep the unresolved source proof and release the active handoff slot atomically."""
+        return self._settle_save_drain(expected.generation, expected=expected, jobs=jobs, keep_batch=keep_batch)
+
+    def _settle_save_drain(self, generation, *, expected=None, jobs=None, keep_batch=True):
         from .native_save_drain import SaveDrain
 
         with self._lock:
             try:
                 self._connection.execute('BEGIN IMMEDIATE')
                 snapshot = self._row()
-                if SaveDrain.decode(snapshot.save_drain, snapshot).generation != generation:
+                drain = self._save_drain_with_children(snapshot)
+                if drain.generation != generation:
                     raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                if expected is not None:
+                    if (replace(drain, jobs=()) != replace(expected, jobs=())
+                            or not set(expected.jobs).issubset(drain.jobs)):
+                        raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                    remaining = drain.jobs if jobs is None else SaveDrain.checked_jobs(jobs)
+                    if not set(remaining).issubset(drain.jobs):
+                        raise NativeProfileConflict('旧保存先のジョブ記録が変わりました。')
+                    isolated = replace(drain, jobs=remaining, batch=drain.batch if keep_batch else None)
+                    self._connection.execute('''CREATE TABLE IF NOT EXISTS native_isolated_save_drains
+                        (generation INTEGER PRIMARY KEY, witness TEXT NOT NULL, decision TEXT)''')
+                    self._connection.execute('INSERT INTO native_isolated_save_drains VALUES (?,?,NULL)',
+                                             (generation, isolated.encode()))
                 if self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_save_drain_jobs'").fetchone():
                     self._connection.execute('DELETE FROM native_save_drain_jobs WHERE generation=?', (generation,))
                 self._connection.execute('DELETE FROM native_save_drain WHERE id=1')
@@ -812,6 +837,48 @@ class NativeProfileStore:
                 if self._connection.in_transaction:
                     self._connection.execute('ROLLBACK')
                 raise
+
+    def isolated_save_drains(self):
+        from .native_save_drain import SaveDrain
+
+        with self._lock:
+            if not self._connection.execute("SELECT 1 FROM sqlite_master WHERE name='native_isolated_save_drains'").fetchone():
+                return ()
+            return tuple(SaveDrain.decode_evidence(raw) for (raw,) in self._connection.execute(
+                'SELECT witness FROM native_isolated_save_drains WHERE decision IS NULL ORDER BY generation'))
+
+    def decide_isolated_save_drain(self, witness, *, expected_revision, decision):
+        if decision not in ('manual-retry', 'discard'):
+            raise NativeProfileError('旧保存先の処理を確認できません。')
+        with self._lock:
+            try:
+                self._connection.execute('BEGIN IMMEDIATE')
+                if self._row().revision != expected_revision:
+                    raise NativeProfileConflict('設定が変わりました。開き直して確認してください。')
+                changed = self._connection.execute('''UPDATE native_isolated_save_drains SET decision=?
+                    WHERE generation=? AND witness=? AND decision IS NULL''',
+                    (decision, witness.generation, witness.encode())).rowcount
+                if changed != 1:
+                    raise NativeProfileConflict('旧保存先の保留状態が変わりました。')
+                self._connection.execute('COMMIT')
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute('ROLLBACK')
+                raise
+
+    def assert_save_destination_available(self, destination):
+        if destination is None:
+            return
+        isolated = self.isolated_save_drains()
+        if not isolated:
+            return
+        try:
+            info = native_io_path(destination / STORAGE_FOLDER).stat()
+            identity = info.st_dev, info.st_ino
+        except FileNotFoundError:
+            identity = None
+        if any(drain.parent == destination or drain.identity == identity for drain in isolated):
+            raise NativeProfileError('この保存先には結果不明の旧ジョブが保留されています。別の保存先を選択してください。')
 
     @contextmanager
     def pinned_snapshot(self, *, include_adoptions=False):

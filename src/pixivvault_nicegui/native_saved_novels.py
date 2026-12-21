@@ -7,7 +7,7 @@ from .managed_downloads import _read_bounded
 from .managed_novel_jobs import ManagedNovelJobs, _MARKER as JOBS_MARKER, _require
 from .native_profile import ROOT_NAMES, STORAGE_FOLDER
 from .native_saved_artworks import assert_native_saved_parent
-from .novel_storage import NovelExportStore, ROOT_MARKER, _MARKER, _safe
+from .novel_storage import NovelExportStore, NovelStorageIntegrityError, ROOT_MARKER, _MARKER, _safe
 
 
 class _RetainedNovelExports:
@@ -93,10 +93,14 @@ class RetainedNovelLibrary:
     def _verify_startup_root(self, parent, stop_check):
         try:
             base = assert_native_saved_parent(parent, self.locations.profile_scope) / STORAGE_FOLDER
-            try:
-                native_io_path(base / ROOT_NAMES['novel_download_root']).lstat()
-            except FileNotFoundError:
-                return
+            native_io_path(base / ROOT_NAMES['novel_download_root']).lstat()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            if parent not in self.locations.previous_parents:
+                self.startup_failures += 1
+            return
+        try:
             owner = _RetainedNovels(parent, self.locations)
             owner._reload()
             journal = owner._journal
@@ -108,11 +112,13 @@ class RetainedNovelLibrary:
                 try:
                     saved = owner.store.reconcile(proof['relative_receipt'],
                                                   expected_sha256=proof['sha256']).saved
-                    _require(saved is not None)
+                except NovelStorageIntegrityError:
+                    continue
                 except (OSError, ValueError):
                     self.startup_failures += 1
                 else:
-                    rows.append(saved)
+                    if saved is not None:
+                        rows.append(saved)
             owner._reload()
             _require(journal == owner._journal)
             if not stop_check():

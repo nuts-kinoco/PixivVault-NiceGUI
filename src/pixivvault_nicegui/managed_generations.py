@@ -1377,11 +1377,11 @@ class ManagedGenerations:
                 except Exception:
                     loaded.fold_failed = True
 
-    def current(self, work_id: str) -> dict[str, str] | None:
+    def current(self, work_id: str, *, recover=True) -> dict[str, str] | None:
         wid = _id(work_id)
         with self._lock:
-            self._recover_if_pending()
-            entry = self._checked()[0].active.get(wid)
+            self._recover_if_pending(recover=recover)
+            entry = self._checked(recover=recover)[0].active.get(wid)
             return dict(entry) if entry is not None else None
 
     @fenced_writer
@@ -1929,9 +1929,9 @@ class ManagedGenerations:
             'exclusions': state['exclusions'].get(work_id, {}),
         })
 
-    def work_state_token(self, work_id: str) -> str:
+    def work_state_token(self, work_id: str, *, recover=True) -> str:
         wid = _id(work_id)
-        return self._work_token(self.state_snapshot(), wid)
+        return self._work_token(self.state_snapshot(recover=recover), wid)
 
     def _write_v5_marker(self, data):
         marker = self.root / _V5_COMMITTED

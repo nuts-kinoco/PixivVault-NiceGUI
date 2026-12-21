@@ -37,10 +37,11 @@ class MediaVerificationState:
                 self._failed = True
                 self._revision += 1
 
-    def all_verified(self):
+    def all_settled(self):
+        """A completed check may have confirmed damage that settings can repair."""
         with self._lock:
             return (not self._initializing and not self._failed
-                    and all(status == VERIFIED for status, _ in self._states.values()))
+                    and all(status in (VERIFIED, CORRUPT) for status, _ in self._states.values()))
 
     def require_available(self):
         with self._lock:

@@ -305,6 +305,7 @@ class ApplicationServices:
         self._unread_init_future = None
         self._unread_ledger = None
         self._unread_coordinator = None
+        self._unread_pending = {}
         self._unread_revision = 0
         self.local_tag_view = None
         self._failure_actions_lock = RLock()
@@ -1816,28 +1817,57 @@ class ApplicationServices:
                 self._unread_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-unread')
             pending = getattr(self, '_unread_init_future', None)
             if action == 'initialize' and pending is not None and not pending.done():
-                return False
+                if not pending.running() or not self._unread_pending:
+                    return False
             future = self._unread_executor.submit(self._run_unread_action, binding, action, work_id, stamp, identity)
             if action == 'initialize':
                 self._unread_init_future = future
         return True
 
     def _run_unread_action(self, binding, action, work_id, stamp, identity):
-        if self.closing or self._verified_visual_account() != binding:
+        from .unread_ledger import UnreadCoordinator, UnreadLedger, UnreadPending
+
+        def current():
+            return not self.closing and self._verified_visual_account() == binding
+
+        if not current():
             return
+        pending = self._unread_pending
+        if action != 'initialize':
+            key = work_id, action, identity
+            queued = pending.get(key)
+            if queued is None or queued[0] != binding:
+                pending[key] = binding, stamp
         try:
             if self._unread_coordinator is None:
-                from .unread_ledger import UnreadCoordinator, UnreadLedger
                 ledger = UnreadLedger(Path(self.discovery_root) / 'd2-new-unread')
                 self._unread_ledger = ledger
                 self._unread_coordinator = UnreadCoordinator(ledger, self.managed_downloads, self._unread_account)
             coordinator = self._unread_coordinator
             initialized = (False if self._unread_ledger.initialized(binding[1])
                            else coordinator.initialize())
-            if self.closing or self._verified_visual_account() != binding:
+            if not current() or not self._unread_ledger.initialized(binding[1]):
                 return
-            changed = (coordinator.saved_completion(work_id, stamp) if action == 'completion' else
-                       coordinator.displayed(work_id, stamp, identity=identity) if action == 'display' else False)
+            changed = False
+            waiting = set()
+            for key, (owner, observed_at) in tuple(pending.items()):
+                if not current():
+                    break
+                if owner != binding:
+                    pending.pop(key)
+                    continue
+                work, event, proof = key
+                if work in waiting:
+                    continue
+                try:
+                    observed = (coordinator.saved_completion(work, observed_at, proof=proof, current=current)
+                                if event == 'completion' else
+                                coordinator.displayed(work, observed_at, identity=proof, current=current))
+                except (UnreadPending, sqlite3.OperationalError):
+                    waiting.add(work)
+                else:
+                    pending.pop(key)
+                    changed |= observed
             if changed or initialized:
                 with self._unread_lock:
                     self._unread_revision += 1
@@ -3506,9 +3536,14 @@ class ApplicationServices:
         # This callback runs on the single static queue worker after commit.
         if job.state == 'done':
             self._managed_save_revision += 1
+            if (getattr(job, 'kind', None) == 'pixiv-illust' and self.discovery_root is not None
+                    and self.managed_downloads is not None and not self.closing):
+                from .unread_ledger import saved_completion_proof
+                work_id = str(job.target_id)
+                proof = saved_completion_proof(self.managed_downloads, work_id, getattr(job, 'result', None))
+                if proof is not None:
+                    self._schedule_unread('completion', work_id, proof)
             self.sync_saved_tag_backfill()
-            if getattr(job, 'kind', None) == 'pixiv-illust':
-                self._schedule_unread('completion', str(job.target_id))
 
     def settled_managed_save_revision(self):
         """Return a revision ready for local reads after queue/batch activity settles."""
@@ -3884,11 +3919,14 @@ class ApplicationServices:
             return 0, (), True
         retained = getattr(self, '_native_saved_artworks', None)
         if retained is not None and retained.has_startup_snapshot:
-            return retained.verify_startup_chunk(work_ids, stop_check=stop_check, flush=flush)
-        if self.managed_downloads is None or self.managed_downloads.closed:
+            result = retained.verify_startup_chunk(work_ids, stop_check=stop_check, flush=flush)
+        elif self.managed_downloads is None or self.managed_downloads.closed:
             return 0, (), True
-        return self.managed_downloads.verify_works_batch(
-            work_ids, stop_check=stop_check, flush=flush)
+        else:
+            result = self.managed_downloads.verify_works_batch(work_ids, stop_check=stop_check, flush=flush)
+        if not result[2] and getattr(self, '_unread_pending', None):
+            self.schedule_unread_initialization()
+        return result
 
     def finish_retained_artwork_startup(self):
         retained = getattr(self, '_native_saved_artworks', None)

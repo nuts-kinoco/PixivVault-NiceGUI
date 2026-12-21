@@ -321,6 +321,7 @@ class NativeProfileBinding:
         self.save_profile_settings = None
         self.change_save_folder = None
         self.recover_folder_queue = None
+        self.decide_isolated_save_drain = None
         self.pending_save_snapshot = None
         self.move_profile_storage = None
         self.import_cookie = None
@@ -526,6 +527,7 @@ class NativeProfileBinding:
             view.save_profile_settings = self.save_profile_settings
             view.change_save_folder = self.change_save_folder
             view.recover_folder_queue = self.recover_folder_queue
+            view.decide_isolated_save_drain = self.decide_isolated_save_drain
             view.move_profile_storage = self.move_profile_storage
             view.convert_storage = getattr(self, 'convert_storage', None)
             view.import_cookie = self.import_cookie

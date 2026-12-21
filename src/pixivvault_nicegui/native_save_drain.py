@@ -94,13 +94,11 @@ class SaveDrain:
             raise SaveDrainError('旧保存先の受理記録が一致しません。') from None
 
     @classmethod
-    def decode(cls, raw, snapshot):
+    def decode_evidence(cls, raw):
         try:
             parent, generation, identity, jobs, batch, account, origin_generation = json.loads(raw)
             parent = Path(parent)
-            if (parent not in snapshot.previous_save_parents or parent == snapshot.save_parent
-                    or type(generation) is not int or not 0 < generation <= snapshot.revision
-                    or generation != snapshot.save_generation
+            if (not parent.is_absolute() or type(generation) is not int or generation <= 0
                     or type(origin_generation) is not int or not 0 <= origin_generation < generation
                     or not isinstance(identity, list) or len(identity) != 2
                     or any(type(part) is not int or part < 0 for part in identity)
@@ -111,6 +109,14 @@ class SaveDrain:
             return cls(parent, generation, tuple(identity), cls.checked_jobs(jobs), batch, account, origin_generation)
         except (TypeError, ValueError, RecursionError):
             raise SaveDrainError('旧保存先の引継ぎ記録を確認できません。') from None
+
+    @classmethod
+    def decode(cls, raw, snapshot):
+        drain = cls.decode_evidence(raw)
+        if (drain.parent not in snapshot.previous_save_parents or drain.parent == snapshot.save_parent
+                or drain.generation != snapshot.save_generation or drain.generation > snapshot.revision):
+            raise SaveDrainError('旧保存先の引継ぎ記録を確認できません。')
+        return drain
 
 
 _accepted_parent = ContextVar('native_save_accepted_parent', default=None)

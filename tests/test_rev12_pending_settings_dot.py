@@ -12,14 +12,16 @@ from pixivvault_nicegui.managed_network_stop_shared_transport import create_shar
 from pixivvault_nicegui.managed_network_stop_storage_binding import bind_new_native_storage, prepare_native_storage_binding
 from pixivvault_nicegui.native_profile import provision_storage
 from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
+from pixivvault_nicegui.saved_media_guard import CORRUPT
 from pixivvault_nicegui.services import _APP_KEY
 from test_h2_401_recovery import recovery
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('media_fails', [False, True])
+@pytest.mark.parametrize('outcome', ['healthy', 'failed', 'known_corruption'])
 async def test_registered_native_pending_settings_has_one_reason_and_never_writes(
-        tmp_path, recovery, monkeypatch, media_fails):
+        tmp_path, recovery, monkeypatch, outcome):
+    media_fails = outcome == 'failed'
     binding, local, shared, saved, _, sends, _, wire = recovery
     parent = tmp_path / 'save'
     parent.mkdir()
@@ -62,6 +64,9 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
         assert release.wait(10), 'media verification test gate was not released'
         if media_fails:
             raise OSError('generated verification failure')
+        if outcome == 'known_corruption':
+            service.media_startup.media_verification.mark('image', '123', CORRUPT,
+                                                          generation=('receipt', 'digest'))
 
     def item(testid):
         return next(element for element in client.elements.values()

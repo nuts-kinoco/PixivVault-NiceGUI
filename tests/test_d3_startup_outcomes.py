@@ -8,6 +8,18 @@ import pytest_asyncio
 from pixivvault_nicegui.native_profile_activation import NativeMediaStartup
 
 
+def test_settled_unavailable_old_root_does_not_lock_repair_settings():
+    startup = NativeMediaStartup()
+    startup.ready = startup.background_done = True
+    startup.media_verification.finish_initialization()
+    services = SimpleNamespace(closing=False, media_startup=startup,
+        _native_saved_artworks=SimpleNamespace(unavailable_count=1, startup_unreadable=()))
+    assert startup.settings_generation(services) is startup.media_verification
+
+    startup.background_failed = True
+    assert startup.settings_generation(services) is None
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def offline(monkeypatch):
     def deny(*args, **kwargs):

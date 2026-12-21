@@ -1,5 +1,7 @@
 """New-arrival unread is separate from existing browsing history."""
 
+import pytest
+
 
 def test_completion_seen_while_pending_does_not_become_new_after_reverification(tmp_path):
     from pixivvault_nicegui.unread_ledger import UnreadLedger
@@ -72,7 +74,7 @@ def test_unread_order_is_stable_and_hidden_when_unverified(tmp_path):
 
 def test_coordinator_waits_for_complete_verification_and_checks_receipt(tmp_path):
     from types import SimpleNamespace
-    from pixivvault_nicegui.unread_ledger import UnreadCoordinator, UnreadLedger
+    from pixivvault_nicegui.unread_ledger import UnreadCoordinator, UnreadLedger, UnreadPending, saved_completion_proof
     from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING
 
     state = MediaVerificationState(initializing=True)
@@ -82,33 +84,42 @@ def test_coordinator_waits_for_complete_verification_and_checks_receipt(tmp_path
                'waiting': {'relative_receipt': 'waiting-receipt', 'sha256': 'waiting-gen'}}
     receipts = [('old-receipt', {'work_id': 'old'}, 'old-gen')]
     writer = SimpleNamespace(_media_verification=state,
-        _generations=SimpleNamespace(state_snapshot=lambda: {'revision': 'v1', 'entries': dict(entries)}),
+        _generations=SimpleNamespace(state_snapshot=lambda: {'revision': 'v1', 'entries': dict(entries)},
+                                     current=lambda wid, **_: entries.get(wid),
+                                     work_state_token=lambda wid, **_: 'token-' + wid),
+        assert_page_visible=lambda *_: None,
         catalog_snapshot_tolerant=lambda **kwargs: SimpleNamespace(receipts=tuple(receipts), revision='v1',
             source_pages={wid: (0,) for wid in entries}, work_tokens={wid: 'token-' + wid for wid in entries}))
     ledger = UnreadLedger(tmp_path)
     coordinator = UnreadCoordinator(ledger, writer, lambda: 'user-a')
+
+    def complete(wid):
+        proof = saved_completion_proof(writer, wid, entries[wid]['relative_receipt'])
+        return coordinator.saved_completion(wid, '2026-12-22T00:00:00Z', proof=proof)
+
     assert not coordinator.initialize()
     state.finish_initialization()
     assert not coordinator.initialize()
     state.mark('image', 'waiting', VERIFIED, generation=('waiting-receipt', 'waiting-gen'))
     receipts.append(('waiting-receipt', {'work_id': 'waiting'}, 'waiting-gen'))
     assert coordinator.initialize()
-    assert not coordinator.saved_completion('old', '2026-12-22T00:00:00Z')
+    assert not complete('old')
     entries['pending'] = {'relative_receipt': 'pending-receipt', 'sha256': 'pending-gen'}
     state.mark('image', 'pending', PENDING, generation=('pending-receipt', 'pending-gen'))
-    assert not coordinator.saved_completion('pending', '2026-12-22T00:00:00Z')
+    assert not complete('pending')
     state.mark('image', 'pending', VERIFIED, generation=('pending-receipt', 'pending-gen'))
     receipts.append(('pending-receipt', {'work_id': 'pending'}, 'pending-gen'))
-    assert not coordinator.saved_completion('pending', '2026-12-22T00:00:00Z')
+    assert not complete('pending')
     entries['new'] = {'relative_receipt': 'new-receipt', 'sha256': 'new-gen'}
     state.mark('image', 'new', VERIFIED, generation=('new-receipt', 'new-gen'))
     receipts.append(('new-receipt', {'work_id': 'new'}, 'new-gen'))
-    assert coordinator.saved_completion('new', '2026-12-22T00:00:00Z')
+    assert complete('new')
     assert coordinator.unread() == ('new',)
     state.mark('image', 'new', PENDING, generation=('new-receipt', 'new-gen'))
     identity = SimpleNamespace(work_id='new', relative_receipt='new-receipt', receipt_sha256='new-gen',
                                source_page_no=0, work_state_token='token-new')
-    assert not coordinator.displayed('new', '2026-12-22T00:01:00Z', identity=identity)
+    with pytest.raises(UnreadPending):
+        coordinator.displayed('new', '2026-12-22T00:01:00Z', identity=identity)
     assert coordinator.unread() == ()
     state.mark('image', 'new', VERIFIED, generation=('new-receipt', 'new-gen'))
     assert coordinator.unread() == ('new',)
@@ -163,7 +174,7 @@ def test_viewer_records_unread_only_after_current_image_load():
         set_quality_mode=lambda *_args, **_kwargs: None, set_status=lambda *_: None,
         download_button=SimpleNamespace(set_enabled=lambda *_: None))
     controller.services = SimpleNamespace(managed_downloads=None, record_saved_display=lambda identity: events.append(identity.work_id))
-    controller._saved_display_identity = lambda wid, _page: SimpleNamespace(work_id=wid)
+    controller._unread_display_identity = SimpleNamespace(work_id='1')
     controller._load_displayed_ai_tags = lambda identity: ai_events.append(identity.work_id)
     controller._viewer_save = SimpleNamespace(busy=False)
     controller.dialog = SimpleNamespace(open=lambda: None)
@@ -385,11 +396,12 @@ def test_concurrent_display_and_new_save_preserve_both_updates(tmp_path):
         a.close()
 
 
-def test_service_connects_completion_and_verified_display_events(tmp_path):
-    from threading import RLock
+@pytest.mark.parametrize('race', ['none', 'unrelated', 'superseded', 'deferred', 'display-first'])
+def test_service_connects_completion_and_verified_display_events(tmp_path, monkeypatch, race):
+    from threading import Event, RLock
     from types import SimpleNamespace
     from pixivvault_nicegui.managed_downloads import ManagedPageIdentity
-    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, PENDING, VERIFIED
     from pixivvault_nicegui.services import ApplicationServices
 
     state = MediaVerificationState()
@@ -404,34 +416,107 @@ def test_service_connects_completion_and_verified_display_events(tmp_path):
                                source_pages={wid: (0,) for wid in entries},
                                work_tokens={wid: 'token-' + wid for wid in entries})
     writer = SimpleNamespace(_media_verification=state, catalog_snapshot_tolerant=catalog,
-        _generations=SimpleNamespace(state_snapshot=lambda: {'revision': revision[0], 'entries': dict(entries)}))
+        _generations=SimpleNamespace(state_snapshot=lambda **_: {'revision': revision[0], 'entries': dict(entries)},
+                                     current=lambda wid, **_: entries.get(wid),
+                                     work_state_token=lambda wid, **_: 'token-' + wid),
+        assert_page_visible=lambda *_: None)
     services = object.__new__(ApplicationServices)
     services.closing = False
     services.discovery_root = tmp_path
     services.managed_downloads = writer
     services._unread_lock = RLock()
     services._unread_executor = services._unread_ledger = services._unread_coordinator = None
+    services._unread_pending = {}
     services._unread_revision = services._managed_save_revision = 0
     services.sync_saved_tag_backfill = lambda: None
     reader, account = object(), ['user-a']
     services._verified_visual_account = lambda: (reader, account[0])
+    release = Event()
+
+    def drain():
+        services._unread_executor.submit(lambda: None).result(timeout=5)
+
     try:
         assert services.schedule_unread_initialization()
-        services._unread_executor.submit(lambda: None).result(timeout=5)
+        drain()
         assert services.new_unread_snapshot() == ()
         entries['new'] = {'relative_receipt': 'new-r', 'sha256': 'new-g'}
         revision[0] = 'v2'
         state.mark('image', 'new', VERIFIED, generation=('new-r', 'new-g'))
-        services._managed_job_finished(SimpleNamespace(state='done', kind='pixiv-illust', target_id='new'))
-        services._unread_executor.submit(lambda: None).result(timeout=5)
+
+        def finish(relative):
+            services._managed_job_finished(SimpleNamespace(state='done', kind='pixiv-illust',
+                                                           target_id='new', result=relative))
+
+        if race == 'unrelated':
+            ledger = services._unread_ledger
+            original = ledger.saved_completion
+            original_catalog = writer.catalog_snapshot_tolerant
+            changed_during_scan = False
+
+            def change_during_catalog(**kwargs):
+                nonlocal changed_during_scan
+                if not changed_during_scan:
+                    changed_during_scan = True
+                    state.mark('image', 'old', PENDING, generation=('old-r', 'old-g'))
+                return original_catalog(**kwargs)
+
+            def concurrent(*args, validate, **kwargs):
+                def changed():
+                    state.finish_pending('image', 'old', ('old-r', 'old-g'), VERIFIED)
+                    return validate()
+                return original(*args, validate=changed, **kwargs)
+
+            monkeypatch.setattr(writer, 'catalog_snapshot_tolerant', change_during_catalog)
+            monkeypatch.setattr(ledger, 'saved_completion', concurrent)
+        if race in ('superseded', 'deferred'):
+            services._unread_executor.submit(release.wait, 5)
+        if race == 'display-first':
+            identity = ManagedPageIdentity('new', 0, 1, 'author', 'new-r', 'new-g', 'token-new')
+            assert services.record_saved_display(identity)
+            drain()
+            finish('new-r')
+            drain()
+            assert services.new_unread_snapshot() == ()
+            return
+        finish('new-r')
+        if race == 'superseded':
+            entries['new'] = {'relative_receipt': 'replacement-r', 'sha256': 'replacement-g'}
+            revision[0] = 'v3'
+            state.mark('image', 'new', VERIFIED, generation=('replacement-r', 'replacement-g'))
+            release.set()
+            drain()
+            assert services.new_unread_snapshot() == ()
+            finish('replacement-r')
+        elif race == 'deferred':
+            state.mark('image', 'new', PENDING, generation=('new-r', 'new-g'))
+            release.set()
+            drain()
+            assert services.new_unread_snapshot() == ()
+            state.finish_pending('image', 'new', ('new-r', 'new-g'), VERIFIED)
+            services.schedule_unread_initialization()
+        drain()
         assert services.new_unread_snapshot() == ('new',)
-        identity = ManagedPageIdentity('new', 0, 1, 'author', 'new-r', 'new-g', 'token-new')
+        relative, generation = entries['new'].values()
+        if race == 'superseded':
+            stale = ManagedPageIdentity('new', 0, 1, 'author', 'new-r', 'new-g', 'token-new')
+            assert services.record_saved_display(stale)
+            drain()
+            assert services.new_unread_snapshot() == ('new',)
+        identity = ManagedPageIdentity('new', 0, 1, 'author', relative, generation, 'token-new')
+        if race == 'deferred':
+            state.mark('image', 'new', PENDING, generation=(relative, generation))
         assert services.record_saved_display(identity)
-        services._unread_executor.submit(lambda: None).result(timeout=5)
+        drain()
+        if race == 'deferred':
+            state.finish_pending('image', 'new', (relative, generation), VERIFIED)
+            services.schedule_unread_initialization()
+            drain()
         assert services.new_unread_snapshot() == ()
         account[0] = 'user-b'
         assert services.new_unread_snapshot() is None
     finally:
+        release.set()
         if services._unread_executor is not None:
             services._unread_executor.shutdown(wait=True)
         if services._unread_ledger is not None:

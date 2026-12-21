@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 from threading import RLock
 from types import MappingProxyType
@@ -190,11 +191,18 @@ class NativeSavedArtworks:
         self.unavailable_count = 0
         self._startup_sources = None
         self._startup_work = {}
+        self._startup_unavailable = set()
+        self._draining_parent = None
         self.startup_unreadable = ()
 
     def readonly_parents(self, *, has_writer):
         head = (self.active_parent,) if not has_writer and self.active_parent is not None else ()
-        return (*head, *self.previous_parents)
+        return (*head, *(parent for parent in self.previous_parents
+                         if parent != self._draining_parent and parent not in self._startup_unavailable))
+
+    def set_draining_parent(self, parent):
+        with self._lock:
+            self._draining_parent = parent
 
     def has_saved_media(self, kind):
         # UI routing only; every item is separately owner/receipt verified.
@@ -263,7 +271,9 @@ class NativeSavedArtworks:
                     scan(owner)
                     owner._media_verification.finish_initialization()
                     self._readers[parent] = owner
-                except (OSError, ValueError):
+                except (OSError, ValueError, sqlite3.Error):
+                    if parent not in self.previous_parents:
+                        raise
                     unavailable += 1
             self.unavailable_count = unavailable
             self.startup_unreadable = tuple(item for _, snapshot in sources for item in snapshot.unreadable)
@@ -285,18 +295,40 @@ class NativeSavedArtworks:
         with self._lock:
             batches = {}
             for wid in work_ids:
-                for owner in self._startup_work[wid]:
+                for owner in self._startup_work.get(wid, ()):
                     batches.setdefault(owner, []).append(wid)
 
         unreadable = []
         for owner, ids in batches.items():
-            if isinstance(owner, _RetainedArtworks):
-                owner.assert_owned()
-            checked, failed, interrupted = owner.verify_works_batch(ids, stop_check=stop_check, flush=flush)
-            unreadable.extend(failed)
+            historical = isinstance(owner, _RetainedArtworks) and owner.parent in self.previous_parents
+            try:
+                if isinstance(owner, _RetainedArtworks):
+                    owner.assert_owned()
+                checked, failed, interrupted = owner.verify_works_batch(ids, stop_check=stop_check, flush=flush)
+            except (OSError, ValueError, sqlite3.Error):
+                if not historical:
+                    raise
+                self._drop_startup_reader(owner)
+                continue
             if interrupted or checked != len(ids):
+                if historical and (stop_check is None or not stop_check()):
+                    self._drop_startup_reader(owner)
+                    continue
                 return 0, tuple(unreadable), True
+            unreadable.extend(failed)
         return len(work_ids), tuple(unreadable), False
+
+    def _drop_startup_reader(self, owner):
+        with self._lock:
+            self._startup_unavailable.add(owner.parent)
+            self.unavailable_count += 1
+            self._readers.pop(owner.parent, None)
+            self._past_snapshots.pop(owner.parent, None)
+            self._startup_sources = tuple((reader, snapshot) for reader, snapshot in self._startup_sources
+                                          if reader is not owner)
+            self._startup_work = {wid: [reader for reader in readers if reader is not owner]
+                                  for wid, readers in self._startup_work.items()}
+            self._historical_candidates = None
 
     def finish_startup(self):
         """Leave the partial publication only after all background work was checked."""
@@ -304,10 +336,15 @@ class NativeSavedArtworks:
             was_pending = self._startup_sources is not None
             for owner, snapshot in self._startup_sources or ():
                 if isinstance(owner, _RetainedArtworks):
-                    owner.assert_owned()
-                    if (owner._media_verification.has_pending('image')
-                            or owner._generations.state_snapshot()['revision'] != snapshot.revision):
-                        raise ManagedDownloadError('historical media verification generation changed')
+                    try:
+                        owner.assert_owned()
+                        if (owner._media_verification.has_pending('image')
+                                or owner._generations.state_snapshot()['revision'] != snapshot.revision):
+                            raise ManagedDownloadError('historical media verification generation changed')
+                    except (OSError, ValueError, sqlite3.Error):
+                        if owner.parent not in self.previous_parents:
+                            raise
+                        self._drop_startup_reader(owner)
             self._startup_sources = None
             self._startup_work = {}
             # The final catalog revalidates live receipt ownership before publishing.
@@ -327,7 +364,7 @@ class NativeSavedArtworks:
             if active_writer is not None:
                 sources.append((active_writer, active_writer.catalog_snapshot_tolerant()))
             past = self.readonly_parents(has_writer=active_writer is not None)
-            unavailable = 0
+            unavailable = len(self._startup_unavailable)
             reverse = {}
             capacities = {}
             for parent in past:

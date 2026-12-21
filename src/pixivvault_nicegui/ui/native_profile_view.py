@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sqlite3
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -65,6 +66,7 @@ class NativeProfileView:
         self.save_profile_settings = None
         self.change_save_folder = None
         self.recover_folder_queue = None
+        self.decide_isolated_save_drain = None
         self.move_profile_storage = None
         self.consume_profile_notice = None
         self.import_cookie = None
@@ -114,6 +116,50 @@ class NativeProfileView:
         self.on_conflict = None
         self.reload_button = None
         self._request_status = None
+
+    def _render_isolated_save_drains(self, epoch):
+        with ui.column().classes('w-full') as rows:
+            pass
+        result = ui.label().classes('pv-field-hint').props('role=status')
+
+        async def decide(generation, retry):
+            if not self._active or self._epoch != epoch or self.editing_busy:
+                return
+            self._busy = True
+            self._sync_values()
+            try:
+                message = await self.decide_isolated_save_drain(generation, self._expected_revision, retry=retry)
+            finally:
+                if self._active and self._epoch == epoch:
+                    self._busy = False
+                    self._sync_values()
+            if self._active and self._epoch == epoch:
+                render()
+                result.set_text(message)
+
+        def render():
+            rows.clear()
+            try:
+                isolated = self.store.isolated_save_drains()
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                result.set_text('旧保存先の保留一覧を確認できません。')
+                return
+            with rows:
+                for witness in isolated:
+                    with ui.expansion(f'旧保存先の保留ジョブ（{len(witness.jobs)}件）', icon='history').classes('w-full'):
+                        ui.label(str(witness.parent)).classes('pv-field-hint break-all')
+                        for kind, job, attempt in witness.jobs:
+                            ui.label(f'{kind} · {job} · 試行 {attempt}').classes('pv-field-hint break-all')
+                        if witness.batch is not None:
+                            ui.label(f'作者処理 · {witness.batch}').classes('pv-field-hint break-all')
+                        secondary_button('確認して手動再試行を準備',
+                            lambda generation=witness.generation: decide(generation, True),
+                            outline=True, testid='native-drain-prepare-retry')
+                        secondary_button('この引継ぎを破棄',
+                            lambda generation=witness.generation: decide(generation, False),
+                            outline=True, testid='native-drain-discard')
+
+        render()
 
     def open(self) -> None:
         if self._closed:
@@ -275,6 +321,8 @@ class NativeProfileView:
 
                         secondary_button('保存待ちを確認して元に戻す…', recover_queue, icon='restore',
                                          outline=True, testid='native-profile-recover-queue')
+                    if self.decide_isolated_save_drain is not None and self.snapshot is not None:
+                        self._render_isolated_save_drains(epoch)
                 if after_folder is not None:
                     after_folder()
             with ui.expansion('画像解析・GPU', icon='memory', value=self.draft_model is not None).classes(

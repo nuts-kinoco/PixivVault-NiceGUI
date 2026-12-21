@@ -803,6 +803,15 @@ def register_pages(learning_sandbox: Path | None = None,
     services._native_save_lease = lease
     services._native_save_generation = save_snapshot.save_generation if save_snapshot is not None else 0
     try:
+        history = getattr(services, '_native_saved_artworks', None)
+        if history is not None and save_snapshot is not None and save_snapshot.save_drain is not None:
+            from .native_save_drain import SaveDrain, SaveDrainError
+            try:
+                witness = SaveDrain.decode(save_snapshot.save_drain, save_snapshot)
+            except SaveDrainError:
+                pass  # The recovery task reports an unattributable record.
+            else:
+                history.set_draining_parent(witness.parent)
         if save_snapshot is not None and save_snapshot.queued_save_handoff is not None:
             from .native_queue_handoff import gate_state
             service_profile = save_snapshot
@@ -874,6 +883,7 @@ def register_pages(learning_sandbox: Path | None = None,
             native_profile.save_profile_settings = activation.save
             native_profile.change_save_folder = activation.save_folder
             native_profile.recover_folder_queue = activation.recover_folder_queue
+            native_profile.decide_isolated_save_drain = activation.decide_isolated_save_drain
             native_profile.move_profile_storage = activation.move_storage
             native_profile.convert_storage = activation.convert_storage
             native_profile.apply_profile_settings = activation.apply

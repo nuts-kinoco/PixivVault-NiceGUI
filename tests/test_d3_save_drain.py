@@ -1,23 +1,227 @@
 """Durable handoff and old-root ownership with isolated SQLite and OS locks."""
 
+import asyncio
 import os
 from pathlib import Path
 import subprocess
 import sys
+from threading import Event
+from time import sleep
 from types import SimpleNamespace
 
 import pytest
 
+from pixivvault_nicegui.batch_runs import BatchRunLedger
 from pixivvault_nicegui.job_service import JobAdmissionDeferred, JobService, JobStorageError
-from pixivvault_nicegui.native_profile import NativeProfileStore, ROOT_NAMES, STORAGE_FOLDER
+from pixivvault_nicegui.native_profile import NativeProfileConflict, NativeProfileStore, ROOT_NAMES, STORAGE_FOLDER
+from pixivvault_nicegui.native_profile_activation import NativeProfileActivation
 from pixivvault_nicegui.native_save_drain import (
-    DrainAdmission, SaveDrain, SaveDrainError, SaveRootLease, accepted_save_parent, recovery_queue_records,
+    DrainAdmission, SaveDrain, SaveDrainError, SaveRootLease, accepted_save_parent,
+    confirmed_queued_jobs, recovery_queue_records,
 )
+from pixivvault_nicegui.services import _APP_KEY
 from test_native_saved_artworks_rev18 import scope_for
 
 
 def _defer(_job):
     raise JobAdmissionDeferred()
+
+
+@pytest.fixture
+def drain_profile(tmp_path):
+    profile = tmp_path / 'profile'
+    roots = tuple(tmp_path / name for name in ('old', 'current', 'next'))
+    for path in roots:
+        path.mkdir()
+    scope = scope_for(profile, *roots)
+    store = NativeProfileStore(profile)
+    selected = store.update(save_parent=roots[0], expected_revision=store.snapshot().revision)
+    yield store, scope, selected, roots
+    store.close()
+
+
+def _recover_activation(store, scope, selected):
+    async def no_io():
+        pass
+
+    current = SimpleNamespace(closing=False, jobs=None, refresh_library_snapshot=no_io, _draining_save_queues=())
+    binding = SimpleNamespace(store=store, _closed=False, launch_snapshot=selected,
+                              shared_network_stop_scope=SimpleNamespace(_check_owner=lambda: None),
+                              managed_network_stop_scope=scope, set_profile_notice=lambda *a, **k: None)
+    activation = NativeProfileActivation(SimpleNamespace(state=SimpleNamespace(**{_APP_KEY: current})),
+                                         binding, None)
+    return activation, current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('batch_interrupted', [False, True])
+async def test_normal_shutdown_isolates_only_interrupted_job_and_allows_next_switch(drain_profile, batch_interrupted):
+    store, scope, first, (old, current, next_root) = drain_profile
+    lease = SaveRootLease(old, scope)
+    root = old / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root']
+    root.mkdir()
+    entered = Event()
+
+    def hold(_job, context):
+        entered.set()
+        while True:
+            context.checkpoint()
+            sleep(.01)
+
+    initial = JobService(hold, root / 'jobs.sqlite3', dispatch_admission=_defer if batch_interrupted else None)
+    batch = BatchRunLedger(root / 'batch') if batch_interrupted else None
+    unknown = None
+    try:
+        if batch is None:
+            unknown = initial.enqueue('pixiv-illust', '101', operation_id='interrupted')
+            assert await asyncio.to_thread(entered.wait, 3)
+            run_id = None
+        else:
+            handle = batch.begin_run('authors', 'manual', 'illust', ['201'], account_id='101')
+            run_id = handle.run_id
+            batch.update_author(run_id, '201', state='downloading', account_id='101')
+        safe = initial.enqueue('pixiv-illust', '102', operation_id='untouched')
+        jobs = tuple(('image', job.job_id, job.attempt) for job in (unknown, safe) if job is not None)
+        witness = SaveDrain(old, first.revision + 1, lease.identity, jobs, run_id, '101', first.save_generation)
+        selected = store.update(save_parent=current, previous_save_parents=(old,),
+                                save_drain=witness.encode(), expected_revision=first.revision)
+        initial._native_drain = (DrainAdmission(SimpleNamespace(_native_save_lease=lease), store,
+                                                witness, {'image': initial}), 'image')
+    finally:
+        await asyncio.to_thread(initial.close)
+        if batch is not None:
+            batch.close()
+        lease.close()
+
+    activation, active = _recover_activation(store, scope, selected)
+    calls = []
+
+    async def no_io():
+        pass
+
+    def reopen(_source, _values, _reader, *, lease, recovery, **_options):
+        token = confirmed_queued_jobs.set(recovery)
+        try:
+            def run(job, _context):
+                calls.append(job.target_id)
+                return 'metadata-only-result'
+
+            queue = JobService(run, root / 'jobs.sqlite3')
+        finally:
+            confirmed_queued_jobs.reset(token)
+        previous = SimpleNamespace(static_jobs=queue, novel_jobs=None, ugoira=None, extension_commands=None,
+            _native_save_lease=lease, batch_runs=None, closed=False,
+            live_client=SimpleNamespace(verify_identity=lambda: '101'),
+            drain_startup_discovery=no_io, retire_save_admissions=lambda: None)
+        if batch_interrupted:
+            def enable_batch():
+                ledger = BatchRunLedger(root / 'batch')
+                assert ledger._recover_interrupted() == (run_id,)
+                assert ledger.authors(run_id)[0].state == 'stopped'
+                previous.batch_runs = SimpleNamespace(active=False,
+                    ledger=ledger, restore_save_drain=lambda run: ledger.reopen_save_drain(run.handle))
+                return previous.batch_runs
+
+            previous.enable_batch_runs = enable_batch
+
+        def close():
+            queue.close()
+            if previous.batch_runs is not None:
+                previous.batch_runs.ledger.close()
+            previous.closed = True
+
+        previous.close = close
+        return previous, ()
+
+    activation._settings_for = lambda *_a, **_k: {}
+    activation._shared_save_sidecars = lambda *_: {}
+    activation._replace = reopen
+    await asyncio.wait_for(activation._recover_save_generation(), 7)
+    assert calls == ['102']
+    assert active._draining_save_queues == ()
+    after = store.snapshot()
+    assert after.save_parent == current and after.save_generation == selected.save_generation
+    assert after.save_drain is None
+    parked, = store.isolated_save_drains()
+    assert parked.jobs == (() if unknown is None else (('image', unknown.job_id, unknown.attempt),))
+    assert parked.batch == witness.batch
+    async def apply_selection(snapshot, previous, *, original, folder_selected):
+        assert previous is active and original == after and folder_selected
+        assert snapshot.save_parent == next_root
+        return 'applied'
+
+    activation._apply = apply_selection
+    result = await activation.save_folder(
+        lambda **changes: store.update(save_parent=next_root, previous_save_parents=(current, old),
+                                        expected_revision=after.revision, **changes),
+        destination=next_root,
+    )
+    assert result == 'applied'
+    updated = store.snapshot()
+    assert updated.save_parent == next_root
+    with pytest.raises(ValueError):
+        store.update(save_parent=old, expected_revision=updated.revision)
+    assert store.snapshot().save_parent == next_root
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.native_profile_view import NativeProfileView
+
+    client = Client(ui.page('/_isolated_drain_jobs'))
+    try:
+        with client:
+            view = NativeProfileView(store)
+            view.decide_isolated_save_drain = activation.decide_isolated_save_drain
+            view.open()
+            identifier = run_id if unknown is None else unknown.job_id
+            assert any(identifier in getattr(item, 'text', '') for item in client.elements.values())
+            assert {'native-drain-prepare-retry', 'native-drain-discard'} <= {
+                item.props.get('data-testid') for item in client.elements.values()}
+            view.close()
+    finally:
+        client.delete()
+
+    assert '手動で再試行' in await activation.decide_isolated_save_drain(parked.generation, updated.revision, retry=True)
+    assert store.isolated_save_drains() == () and store.snapshot().save_parent == next_root
+    assert calls == ['102']
+    reopened = JobService(lambda job, _context: calls.append(job.target_id), root / 'jobs.sqlite3')
+    try:
+        reopened.start_forwarded_jobs()
+        if unknown is not None:
+            assert reopened.retained_job(unknown.job_id).state == 'stopped'
+        assert calls == ['102']
+    finally:
+        reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fault', ['old-unavailable', 'old-revision-conflict'])
+async def test_old_root_recovery_fault_preserves_current_destination(drain_profile, fault):
+    store, scope, first, (old, current, next_root) = drain_profile
+    witness = SaveDrain(old, first.revision + 1, (1, 2), (('image', 'a' * 32, 1),),
+                        None, '101', first.save_generation)
+    selected = store.update(save_parent=current, previous_save_parents=(old,),
+                            save_drain=witness.encode(), expected_revision=first.revision)
+    activation, active = _recover_activation(store, scope, selected)
+    if fault == 'old-revision-conflict':
+        def conflict(snapshot, *_):
+            store.update(similarity_provider='cpu', expected_revision=snapshot.revision)
+            raise NativeProfileConflict('old snapshot expired')
+
+        activation._prepare_save_recovery = conflict
+    await activation._recover_save_generation()
+    after = store.snapshot()
+    assert activation.current_services() is active
+    assert after.save_parent == current and after.save_generation == selected.save_generation
+    assert after.revision == selected.revision + (fault == 'old-revision-conflict')
+    assert activation.binding.launch_snapshot.revision == selected.revision
+    if fault == 'old-revision-conflict':
+        assert after.similarity_provider == 'cpu'
+    assert after.save_drain is None
+    assert store.isolated_save_drains() == (witness,)
+    following = store.update(save_parent=next_root, previous_save_parents=(current, old),
+                             expected_revision=after.revision)
+    assert following.save_parent == next_root
+    assert '破棄しました' in await activation.decide_isolated_save_drain(witness.generation, following.revision, retry=False)
+    assert store.isolated_save_drains() == () and store.snapshot().save_parent == next_root
 
 
 def _run_child(code, *args):

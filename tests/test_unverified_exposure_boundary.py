@@ -540,11 +540,13 @@ def test_low_level_saved_media_call_sites_are_audited():
             {'verification_state', 'catalog_snapshot_tolerant', 'verified_pages'},
         ('unread_ledger.py', 'UnreadCoordinator._catalog'):
             {'verification_state', 'is_checked_generation', 'is_verified_generation'},
+        ('unread_ledger.py', 'UnreadCoordinator._work_current'):
+            {'verification_state', 'is_verified_generation', 'work_state_token', 'assert_page_visible'},
         ('derived_tags.py', 'SavedTagBackfill._identities'):
             {'verification_state', 'is_verified_generation'},
         ('derived_tags.py', 'SavedTagBackfill._current'):
             {'verification_state', 'is_verified_generation'},
-        ('native_profile_activation.py', 'NativeMediaStartup.settings_generation'): {'all_verified'},
+        ('native_profile_activation.py', 'NativeMediaStartup.settings_generation'): {'all_settled'},
     }
     for key, required in generation_gates.items():
         calls = {node.func.id if isinstance(node.func, ast.Name) else node.func.attr

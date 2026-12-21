@@ -186,30 +186,32 @@ class RetainedUgoiraLibrary:
             if stop_check():
                 raise ManagedUgoiraError()
 
-        def unreadable():
-            self.startup_failures += 1
-
         try:
-            owner = self._open_parent(parent)
-            if owner is None:
+            if not self._has_root(parent):
                 return
-            entries = owner.library(checkpoint=checkpoint, on_unreadable=unreadable)
+        except (OSError, ValueError):
+            if parent not in self.locations.previous_parents and not stop_check():
+                self.startup_failures += 1
+            return
+        try:
+            owner = _RetainedUgoira(parent, self.locations.profile_scope)
+            entries = owner.library(checkpoint=checkpoint)
             owner.verify_unchanged()
             if not stop_check():
                 with self._lock:
                     self._verified[parent] = owner, entries
         except (OSError, ValueError, RuntimeError, sqlite3.Error, TypeError, KeyError):
             if not stop_check():
-                unreadable()
+                self.startup_failures += 1
 
-    def _open_parent(self, parent):
+    def _has_root(self, parent):
         native = assert_native_saved_parent(parent, self.locations.profile_scope)
         root = native_io_path(native / STORAGE_FOLDER / ROOT_NAMES['ugoira_root'])
         try:
             root.lstat()
         except FileNotFoundError:
-            return None
-        return _RetainedUgoira(parent, self.locations.profile_scope)
+            return False
+        return True
 
     def _retained_rows(self, parent):
         if self.startup is not None:
@@ -217,9 +219,9 @@ class RetainedUgoiraLibrary:
                 return None
             owner, entries = self._verified[parent]
         else:
-            owner = self._open_parent(parent)
-            if owner is None:
+            if not self._has_root(parent):
                 return None
+            owner = _RetainedUgoira(parent, self.locations.profile_scope)
             entries = owner.library()
         owner.verify_unchanged()
         return owner, entries

@@ -62,18 +62,11 @@ class NativeMediaStartup:
         if (services.closing or getattr(services, 'media_startup', None) is not self
                 or not self.ready or not self.background_done or self.failed
                 or self.background_failed or self.background_cancelled
-                or self._stop_background.is_set() or self.background_unreadable
-                or not self.media_verification.all_verified()):
-            return None
-        retained = getattr(services, '_native_saved_artworks', None)
-        if retained is not None and (retained.unavailable_count or retained.startup_unreadable):
+                or self._stop_background.is_set() or not self.media_verification.all_settled()):
             return None
         for name in ('_retained_novels', '_retained_ugoira'):
             if getattr(getattr(services, name, None), 'startup_failures', 0):
                 return None
-        unreadable = getattr(services, 'managed_unreadable_works', None)
-        if callable(unreadable) and unreadable():
-            return None
         return self.media_verification
 
     def _fail_background(self, services):
@@ -199,6 +192,10 @@ class NativeMediaStartup:
             notify = getattr(services, '_log_managed_unreadable', None)
             if callable(notify):
                 notify()
+            history = getattr(services, '_native_saved_artworks', None)
+            if getattr(history, 'unavailable_count', 0):
+                from .shared_events import emit_shared
+                emit_shared(services, '一部の旧保存先を確認できませんでした。現在の保存先は利用できます。', level='warning')
         except asyncio.CancelledError:
             self._stop_background.set()
             self.background_cancelled = True
@@ -406,6 +403,7 @@ class NativeProfileActivation:
         with binding.store.pinned_snapshot() as current:
             if current != original:
                 raise NativeProfileConflict('別の画面で設定が変更されました。')
+            binding.store.assert_save_destination_available(destination)
             candidate = replace(current, save_parent=destination)
             values = binding.store.native_kwargs(candidate)
             validate_profile_boundaries(binding.store.root, candidate, values)
@@ -684,8 +682,10 @@ class NativeProfileActivation:
         values = self._settings_for(candidate, expected=original)
         lease = SaveRootLease(candidate.save_parent, self.binding.managed_network_stop_scope)
         try:
-            return self._replace(candidate, values, None, expected=original, lease=lease,
-                                 sidecars=self._shared_save_sidecars(previous, values))
+            replacement, startups = self._replace(candidate, values, None, expected=original, lease=lease,
+                                                   sidecars=self._shared_save_sidecars(previous, values))
+            self._hold_readonly_save_parent(replacement, original.save_parent)
+            return replacement, startups
         except BaseException:
             lease.close()
             raise
@@ -824,11 +824,13 @@ class NativeProfileActivation:
     async def _recover_save_generation(self):
         from .account_scope import require_same_account
         from .job_service import UNFINISHED
+        from .managed_network_stop_gate import ManagedNetworkStopped, ManagedNetworkGateStorageError
         from .native_save_drain import DrainAdmission, SaveDrainError
 
         binding = self.binding
         previous = None
         handed_off = False
+        witness = None
         try:
             current = self.current_services()
             snapshot, witness = binding.store.read_save_drain()
@@ -842,13 +844,12 @@ class NativeProfileActivation:
             previous.retire_save_admissions()
             for kind, owner in owners.items():
                 owner._native_drain = admission, kind
-            unresolved = any(owners[kind].retained_job(job_id).state != 'done'
-                             for kind, job_id in uncertain)
+            uncertain = {(kind, job_id) for kind, job_id in uncertain
+                         if (job := owners[kind].retained_job(job_id)) is None or job.state != 'done'}
             run = engine.ledger.run(witness.batch) if engine is not None else None
-            if engine is not None and run is None:
-                unresolved = True
+            batch_unresolved = engine is not None and run is None
             unfinished = any(job.state in UNFINISHED for owner in owners.values() for job in owner.snapshot())
-            resume_batch = run is not None and run.state == 'interrupted' and not unresolved
+            resume_batch = run is not None and run.state == 'interrupted' and not uncertain
             if unfinished or resume_batch:
                 if witness.account is None or previous.live_client is None:
                     raise SaveDrainError('旧保存先のアカウントを確認できません。')
@@ -860,36 +861,54 @@ class NativeProfileActivation:
                     owner.start_forwarded_jobs()
             if resume_batch:
                 for owner in owners.values():
-                    while any(job.state in {'queued', 'running'} for job in owner.snapshot()):
-                        if self._stopping or binding._closed or owner.faulted:
+                    while not owner.faulted and any(job.state in {'queued', 'running'} for job in owner.snapshot()):
+                        if self._stopping or binding._closed:
                             return
                         await asyncio.sleep(.1)
-                try:
-                    await asyncio.to_thread(engine.restore_save_drain, run)
-                except (RuntimeError, ValueError):
-                    unresolved = True
+                if any(owner.faulted for owner in owners.values()):
+                    batch_unresolved = True
+                else:
+                    try:
+                        await asyncio.to_thread(engine.restore_save_drain, run)
+                    except (RuntimeError, ValueError):
+                        batch_unresolved = True
             elif run is not None and run.state == 'interrupted':
-                unresolved = True
+                batch_unresolved = True
             handed_off = True
             current._draining_save_queues = tuple(owners.values())
-            await self._drain_save_generation(previous, current, witness, unresolved=unresolved)
-        except SaveDrainError as error:
-            binding.set_profile_notice(str(error), tone='warning')
+            await self._drain_save_generation(previous, current, witness, uncertain=uncertain,
+                                              batch_unresolved=batch_unresolved)
+        except (ManagedNetworkStopped, ManagedNetworkGateStorageError):
+            binding.set_profile_notice('取得停止のため旧保存先の引継ぎを保留しています。', tone='warning')
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
-            binding.set_profile_notice('旧保存先の引継ぎを確認できません。該当の作品は自動では再実行しません。', tone='warning')
+            if previous is not None and not handed_off:
+                await previous.drain_startup_discovery()
+                await asyncio.to_thread(previous.close)
+                previous = None
+            if witness is not None and not handed_off and not self._stopping and not binding._closed:
+                try:
+                    async with self._transition:
+                        settled = binding.store.isolate_save_drain(witness)
+                        self._publish_save_drain_settlement(current, selected=snapshot, settled=settled)
+                except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                    binding.set_profile_notice('旧保存先の引継ぎ記録を確認できません。', tone='warning')
+                else:
+                    self._announce_isolated_save_drain()
+                    await current.refresh_library_snapshot()
+            else:
+                binding.set_profile_notice('旧保存先の引継ぎ記録を確認できません。', tone='warning')
         finally:
             if previous is not None and not handed_off:
                 await previous.drain_startup_discovery()
                 await asyncio.to_thread(previous.close)
 
-    async def _drain_save_generation(self, previous, replacement, witness, *, unresolved=False):
+    async def _drain_save_generation(self, previous, replacement, witness, *, uncertain=(), batch_unresolved=False):
         from .job_service import UNFINISHED
         try:
+            owners = self._generation_queues(previous)
+            engine = previous.batch_runs
             while not self._stopping and not self.binding._closed:
-                owners = self._generation_queues(previous)
-                engine = previous.batch_runs
                 if any(owner.faulted for owner in owners.values()):
-                    unresolved = True
                     break
                 if (not (engine is not None and engine.active)
                         and all(owner._active is None and not any(job.state in UNFINISHED for job in owner.snapshot())
@@ -904,14 +923,26 @@ class NativeProfileActivation:
                 await asyncio.to_thread(previous.close)
                 if self._stopping or self.binding._closed:
                     return
-                if unresolved:
-                    self.binding.set_profile_notice(
-                        '旧保存先の引継ぎを確認できません。該当の作品は自動では再実行しません。', tone='warning')
-                else:
-                    async with self._transition:
-                        current = self.binding.store.finish_save_drain(witness.generation)
-                        self.binding.launch_snapshot = current
-                        self._retained_folder_settings(replacement, current)
+                async with self._transition:
+                    selected, active = self.binding.store.read_save_drain()
+                    if replace(active, jobs=()) != replace(witness, jobs=()):
+                        raise NativeProfileConflict('旧保存先の引継ぎ記録が変わりました。')
+                    damaged = any(owner.faulted for owner in owners.values())
+                    jobs = []
+                    if not damaged:
+                        for kind, job_id, attempt in active.jobs:
+                            job = owners[kind].retained_job(job_id) if kind in owners else None
+                            if (job is None or job.attempt != attempt or job.state in UNFINISHED
+                                    or job.error_code == 'interrupted'
+                                    or ((kind, job_id) in uncertain and job.state != 'done')):
+                                jobs.append((kind, job_id, attempt))
+                    if damaged or jobs or batch_unresolved:
+                        settled = self.binding.store.isolate_save_drain(active,
+                            jobs=None if damaged else jobs, keep_batch=damaged or batch_unresolved)
+                        self._announce_isolated_save_drain()
+                    else:
+                        settled = self.binding.store.finish_save_drain(witness.generation)
+                    self._publish_save_drain_settlement(replacement, selected=selected, settled=settled)
             finally:
                 if previous.closed:
                     lease.close()
@@ -920,8 +951,61 @@ class NativeProfileActivation:
                     previous._native_save_lease = lease
             if not replacement.closing:
                 await replacement.refresh_library_snapshot()
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
             self.binding.set_profile_notice('保存先の復旧を確認できません。元の保存先の状態を確認してください。', tone='warning')
+
+    @staticmethod
+    def _hold_readonly_save_parent(services, parent):
+        history = getattr(services, '_native_saved_artworks', None)
+        if history is not None:
+            history.set_draining_parent(parent)
+
+    def _publish_save_drain_settlement(self, services, *, selected, settled):
+        binding = self.binding
+        # A concurrent settings revision may belong to a different writer.
+        # Only the handoff field was applied to this running generation.
+        if binding.launch_snapshot.save_drain == selected.save_drain:
+            binding.launch_snapshot = replace(binding.launch_snapshot, save_drain=None)
+        self._hold_readonly_save_parent(services, None)
+        self._retained_folder_settings(services, settled)
+
+    def _announce_isolated_save_drain(self):
+        self.binding.set_profile_notice(
+            '結果を確認できない旧保存先のジョブを保留しました。該当ジョブは自動では再実行しません。', tone='warning')
+
+    async def decide_isolated_save_drain(self, generation, expected_revision, *, retry):
+        from .native_save_drain import SaveRootLease, recovery_queue_records
+
+        async with self._transition:
+            binding = self.binding
+            services = self.current_services()
+            startup = getattr(services, 'media_startup', None)
+            if (self._stopping or binding._closed or self._folder_change_pending()
+                    or (startup is not None and startup.settings_generation(services) is None)):
+                return '保存先の確認中は旧ジョブの保留を変更できません。'
+            try:
+                witness = next((item for item in binding.store.isolated_save_drains()
+                                if item.generation == generation), None)
+                if witness is None or binding.store.snapshot().revision != expected_revision:
+                    return '保留状態が変わりました。設定を開き直してください。'
+                if retry:
+                    def confirm_source():
+                        lease = SaveRootLease(witness.parent, binding.managed_network_stop_scope, existing=True)
+                        try:
+                            recovery_queue_records(lease, witness)
+                        finally:
+                            lease.close()
+
+                    await asyncio.to_thread(confirm_source)
+                    if self._stopping or binding._closed:
+                        return '旧保存先の確認を終了しました。'
+                binding.store.decide_isolated_save_drain(witness, expected_revision=expected_revision,
+                    decision='manual-retry' if retry else 'discard')
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                return '旧保存先または受付記録を確認できません。保留を維持しました。'
+            if retry:
+                return '旧保存先を選択した後、キューでジョブを確認して手動で再試行できます。'
+            return '旧保存先の引継ぎを破棄しました。作品とジョブ履歴は元の場所にあります。'
 
     @staticmethod
     def _retained_folder_settings(services, snapshot):

@@ -5,9 +5,36 @@ from pathlib import Path
 import sqlite3
 from threading import RLock
 
+from .saved_media_guard import CORRUPT, verification_state
+
 
 class _StaleUnread(Exception):
     pass
+
+
+class UnreadPending(Exception):
+    """The notified generation has not reached a conclusive local read."""
+
+
+def _active_generation(writer, work_id):
+    entry = writer._generations.current(work_id, recover=False)
+    return (entry['relative_receipt'], entry['sha256']) if entry is not None else None
+
+
+def saved_completion_proof(writer, work_id, relative):
+    """Tie the notification to the receipt committed by this job."""
+    if not isinstance(relative, str) or not relative:
+        return None
+    generation = None
+    try:
+        generation = _active_generation(writer, work_id)
+        if generation is None or generation[0] != relative:
+            return None
+        state = verification_state(writer)
+        return relative, generation[1], state is not None and state.is_verified_generation(
+            'image', work_id, generation)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return relative, generation[1] if generation is not None else None, None
 
 
 def _identity(value):
@@ -91,7 +118,7 @@ class UnreadLedger:
         except _StaleUnread:
             return False
 
-    def displayed(self, account, work_id, *, verified, displayed_at, validate=None):
+    def displayed(self, account, work_id, *, verified, displayed_at, validate=None, remember_display=False):
         account, work_id = _identity(account), _identity(work_id)
         if verified is not True:
             return False
@@ -100,6 +127,10 @@ class UnreadLedger:
             with self._lock, self._conn:
                 cursor = self._conn.execute('UPDATE seen SET read_at=? WHERE account=? AND work_id=? '
                     'AND available_at IS NOT NULL AND read_at IS NULL', (stamp, account, work_id))
+                if remember_display and cursor.rowcount == 0:
+                    # The media may already be visible before the job's terminal notification.
+                    cursor = self._conn.execute('INSERT OR IGNORE INTO seen(account,work_id,read_at) VALUES (?,?,?)',
+                                                (account, work_id, stamp))
                 if validate is not None and not validate():
                     raise _StaleUnread()
                 return cursor.rowcount == 1
@@ -131,7 +162,6 @@ class UnreadCoordinator:
         self.ledger, self.writer, self.account = ledger, writer, account
 
     def _catalog(self, *, require_complete=False):
-        from .saved_media_guard import verification_state
         state = verification_state(self.writer)
         account = self.account()
         if state is None or not account:
@@ -168,36 +198,75 @@ class UnreadCoordinator:
         return self.ledger.initialize(account, known, verified, fully_verified=True,
             validate=lambda: state.coverage('image') == (revision, True) and self.account() == account)
 
-    def saved_completion(self, work_id, available_at):
-        snapshot = self._catalog()
-        if snapshot is None:
+    def _work_current(self, work_id, generation, state, account, current, *, verified=True, display=None):
+        if not current() or self.account() != account or verification_state(self.writer) is not state:
             return False
-        account, _, verified, state, revision, _catalog = snapshot
-        if state.coverage('image')[0] != revision or self.account() != account:
-            return False
-        return self.ledger.saved_completion(account, str(work_id), verified=str(work_id) in verified,
-            available_at=available_at, validate=lambda: state.coverage('image')[0] == revision and self.account() == account)
-
-    def displayed(self, work_id, displayed_at, *, identity=None):
-        snapshot = self._catalog()
-        if snapshot is None or identity is None:
-            return False
-        account, _, verified, state, revision, catalog = snapshot
-        work_id = str(work_id)
         try:
-            matching = any(receipt['work_id'] == work_id and relative == identity.relative_receipt
-                           and digest == identity.receipt_sha256
-                           for relative, receipt, digest in catalog.receipts)
-            if (identity.work_id != work_id or not matching or
-                    identity.source_page_no not in catalog.source_pages.get(work_id, ()) or
-                    catalog.work_tokens.get(work_id) != identity.work_state_token):
+            if _active_generation(self.writer, work_id) != generation:
                 return False
-        except AttributeError:
+            if verified and not state.is_verified_generation('image', work_id, generation):
+                if state.status('image', work_id, generation=generation) != CORRUPT:
+                    raise UnreadPending()
+                return False
+            if display is not None:
+                if self.writer._generations.work_state_token(work_id, recover=False) != display.work_state_token:
+                    return False
+                self.writer.assert_page_visible(work_id, display.source_page_no)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+            from .managed_downloads import ManagedPageQuarantined
+            if isinstance(error, ManagedPageQuarantined):
+                return False
+            raise UnreadPending() from error
+        return current() and self.account() == account and verification_state(self.writer) is state
+
+    def saved_completion(self, work_id, available_at, *, proof, current=lambda: True):
+        state, account = verification_state(self.writer), self.account()
+        if state is None or not account:
+            raise UnreadPending()
+        relative, digest, was_verified = proof
+        if digest is None:
+            try:
+                generation = _active_generation(self.writer, work_id)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                raise UnreadPending() from error
+            if generation is None or generation[0] != relative:
+                return False
+        else:
+            generation = relative, digest
+        verified = was_verified is not False
+
+        def validate():
+            return self._work_current(work_id, generation, state, account, current, verified=verified)
+
+        if not validate():
             return False
-        if state.coverage('image')[0] != revision or self.account() != account:
+        if verified:
+            try:
+                catalog = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                raise UnreadPending() from error
+            if not validate():
+                return False
+            if not any((path, checksum) == generation and receipt['work_id'] == work_id
+                       for path, receipt, checksum in catalog.receipts):
+                raise UnreadPending()
+            verified = bool(catalog.source_pages.get(work_id, ()))
+        return self.ledger.saved_completion(account, work_id, verified=verified,
+                                            available_at=available_at, validate=validate)
+
+    def displayed(self, work_id, displayed_at, *, identity, current=lambda: True):
+        if identity.work_id != work_id:
             return False
-        return self.ledger.displayed(account, work_id, verified=work_id in verified,
-            displayed_at=displayed_at, validate=lambda: state.coverage('image')[0] == revision and self.account() == account)
+        state, account = verification_state(self.writer), self.account()
+        if state is None or not account:
+            raise UnreadPending()
+        generation = identity.relative_receipt, identity.receipt_sha256
+
+        def validate():
+            return self._work_current(work_id, generation, state, account, current, display=identity)
+
+        return (validate() and self.ledger.displayed(account, work_id, verified=True,
+            displayed_at=displayed_at, validate=validate, remember_display=True))
 
     def unread(self):
         snapshot = self._catalog()
