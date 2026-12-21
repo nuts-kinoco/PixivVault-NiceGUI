@@ -179,7 +179,7 @@ class ApplicationServices:
                  managed_network_stop_scope=None, shared_network_stop_scope=None, legacy_copy_root=None,
                  scheduler_wait_for_auth=False, startup_stop_deadline=None,
                  profile_root=None, _previous_services=None, _auth_retry_policy=None, _startup=None,
-                 native_save_parent=None, previous_save_parents=()) -> None:
+                 native_save_parent=None, previous_save_parents=(), _save_sidecars=None) -> None:
         failed_queue_source_db = failed_queue_readonly_db
         if (type(pixiv_actions_mode) is not str or
                 pixiv_actions_mode not in ('readonly', 'enabled', 'preferences')):
@@ -278,6 +278,8 @@ class ApplicationServices:
         self.preferences_root = preferences_root
         self.discovery_root = discovery_root
         self.following_sync_root = following_sync_root
+        self._borrowed_save_sidecars = set(_save_sidecars or ())
+        save_sidecars = _save_sidecars or {}
         self.following_sync = None
         self.pixiv_actions_mode = pixiv_actions_mode
         self.pixiv_actions = None
@@ -862,7 +864,7 @@ class ApplicationServices:
             from .recommendation_state import FrozenRecommendationSource, RecommendationPreferences, RecommendationController
             try:
                 source = FrozenRecommendationSource(library_readonly_db)
-                preferences = (RecommendationPreferences(recommendation_preferences_root)
+                preferences = (save_sidecars.get('recommendations') or RecommendationPreferences(recommendation_preferences_root)
                                if recommendation_preferences_root is not None else None)
                 from .recommendation_acquisition import PixivRecommendationAdapter
                 acquisition = PixivRecommendationAdapter(self.live_client) if self.live_client is not None else None
@@ -951,7 +953,7 @@ class ApplicationServices:
         try:
             if following_sync_root is not None:
                 from .following_sync import FollowingSyncStore
-                self.following_sync = FollowingSyncStore(following_sync_root)
+                self.following_sync = save_sidecars.get('following_sync') or FollowingSyncStore(following_sync_root)
             if preferences_root is not None:
                 from .preferences import LEGACY_GENERAL_PREFERENCE_KEYS, PreferencesStore
                 legacy_settings = self._legacy_preference_values(LEGACY_GENERAL_PREFERENCE_KEYS)
@@ -1011,16 +1013,18 @@ class ApplicationServices:
                 source = DiscoveryRecommendationSource(self.discovery)
                 if self.recommendations is not None:
                     source = CombinedRecommendationSource(self.recommendations.source, source)
-                    self.recommendations.close()
+                    if 'recommendations' not in self._borrowed_save_sidecars:
+                        self.recommendations.close()
                 self.recommendations = RecommendationController(source,
-                    RecommendationPreferences(recommendation_preferences_root),
+                    save_sidecars.get('recommendations') or RecommendationPreferences(recommendation_preferences_root),
                     acquisition=PixivRecommendationAdapter(self.live_client),
                     trend_provider=self.discovery.trend_rows,
                     judged_provider=lambda: self.discovery.recommendation_snapshot()['judged_ids'])
             elif self.recommendations is None and recommendation_preferences_root is not None:
                 from .recommendation_state import EmptyRecommendationSource, RecommendationController, RecommendationPreferences
                 self.recommendations = RecommendationController(
-                    EmptyRecommendationSource(), RecommendationPreferences(recommendation_preferences_root))
+                    EmptyRecommendationSource(),
+                    save_sidecars.get('recommendations') or RecommendationPreferences(recommendation_preferences_root))
             if external_vault_root is not None or self.discovery is not None:
                 from .pixiv_read_client import PublicImageReadClient
                 from .managed_network_stop_public_cdn import bind_public_cdn_shared_stop
@@ -1031,37 +1035,40 @@ class ApplicationServices:
                     self._public_images.set_request_admission(self._request_admission)
                 self._public_images.set_retry_policy(self._request_retry)
             if external_vault_root is not None:
-                from .external_vault import ExternalVaultService
-                from .external_vault_transport import default_transport
-                from .local_constants import LocalConstants
-                from .personal_ranking import LEGACY_RANKING_KEYS, legacy_ranking_preferences
-                local_constants = LocalConstants(profile_root)
-                ranking_settings = self._legacy_preference_values(LEGACY_RANKING_KEYS)
-                self.external_vault = ExternalVaultService(external_vault_root,
-                    transport=external_vault_transport if external_vault_transport is not None else default_transport(local_constants),
-                    crypto=external_vault_crypto, local_constants=local_constants,
-                    ranking_defaults=legacy_ranking_preferences(ranking_settings))
-                bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
-                if callable(bind_stop):bind_stop(shared_network_stop_scope)
-                bind_process_send=getattr(self.external_vault.transport, 'bind_process_send_admission', None)
-                if callable(bind_process_send):bind_process_send(self._request_retry.require_new_send_open)
-                bind_app_stop=getattr(self.external_vault.transport, 'bind_borrowed_app_rate_stop', None)
-                if callable(bind_app_stop):bind_app_stop(self._request_retry.observe_borrowed_app_rate_stop)
-                from .premium_gate import PremiumAuthorization
-                self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
-                self.external_vault.premium_authorization=self.premium_authorization
-                bind_permission=getattr(self.external_vault.transport,'bind_premium_authorization',None)
-                if callable(bind_permission):bind_permission(self.premium_authorization.require_enabled)
-                self.external_vault.enable_request_budget()
-                # 設定の「借用アカウント自動更新間隔」。値は更新のたびに読むので再起動は要らない。
-                self.external_vault.set_refresh_interval_provider(
-                    lambda: self.preferences.get_setting('nana7mi_shaft_refresh_interval_hours','24')
-                    if self.preferences is not None and not self.closing else None)
+                shared_vault = save_sidecars.get('external_vault')
+                if shared_vault is not None:
+                    self.external_vault, self.premium_authorization = shared_vault
+                else:
+                    from .external_vault import ExternalVaultService
+                    from .external_vault_transport import default_transport
+                    from .local_constants import LocalConstants
+                    from .personal_ranking import LEGACY_RANKING_KEYS, legacy_ranking_preferences
+                    local_constants = LocalConstants(profile_root)
+                    ranking_settings = self._legacy_preference_values(LEGACY_RANKING_KEYS)
+                    self.external_vault = ExternalVaultService(external_vault_root,
+                        transport=external_vault_transport if external_vault_transport is not None else default_transport(local_constants),
+                        crypto=external_vault_crypto, local_constants=local_constants,
+                        ranking_defaults=legacy_ranking_preferences(ranking_settings))
+                    bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
+                    if callable(bind_stop):bind_stop(shared_network_stop_scope)
+                    bind_process_send=getattr(self.external_vault.transport, 'bind_process_send_admission', None)
+                    if callable(bind_process_send):bind_process_send(self._request_retry.require_new_send_open)
+                    bind_app_stop=getattr(self.external_vault.transport, 'bind_borrowed_app_rate_stop', None)
+                    if callable(bind_app_stop):bind_app_stop(self._request_retry.observe_borrowed_app_rate_stop)
+                    from .premium_gate import PremiumAuthorization
+                    self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
+                    self.external_vault.premium_authorization=self.premium_authorization
+                    bind_permission=getattr(self.external_vault.transport,'bind_premium_authorization',None)
+                    if callable(bind_permission):bind_permission(self.premium_authorization.require_enabled)
+                    self.external_vault.enable_request_budget()
+                    # 設定の「借用アカウント自動更新間隔」。値は更新のたびに読むので再起動は要らない。
+                    self._configure_save_vault_preferences()
                 from .pixiv_read_client import VaultImageReader
                 self._vault_images = VaultImageReader(self.external_vault, self._public_images)
                 if self.ranking_source is not None:
                     self.ranking_source.vault = self.external_vault
-                if self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']:
+                if (shared_vault is None and _save_sidecars is None
+                        and self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']):
                     if _startup is None:
                         self.external_vault.start_keeper()
                     else:
@@ -1449,6 +1456,16 @@ class ApplicationServices:
         except Exception as error:
             from .extension_bridge import PortInUse
             self.extension_bridge_status = 'in_use' if isinstance(error, PortInUse) else 'unavailable'
+
+    def _configure_save_vault_preferences(self):
+        self.external_vault.set_refresh_interval_provider(
+            lambda: self.preferences.get_setting('nana7mi_shaft_refresh_interval_hours', '24')
+            if self.preferences is not None and not self.closing else None)
+
+    def _start_save_generation_vault(self):
+        if (self.external_vault is not None and self.premium_authorization is not None
+                and self.premium_authorization.status()['enabled'] and self.external_vault.status()['open']):
+            self.external_vault.start_keeper()
 
     def _configure_request_preferences(self, *, previous=None, auth_retry_policy=None):
         from .request_policy import RequestAdmission, RequestRetryPolicy, check_request_notice_gates
@@ -2455,7 +2472,27 @@ class ApplicationServices:
             ugoira_format=ugoira_format or ('frames' if ugoira == 'folder' else ugoira),
             new_only=new_only, expected_account=expected_account)
 
+    def _require_save_admission(self):
+        admission = getattr(self, '_save_drain_admission', None)
+        if admission is not None:
+            admission.check_new()
+
+    def retire_save_admissions(self):
+        """Quiesce automatic producers while accepted media jobs drain."""
+        self._metadata_cancel_event.set()
+        self._startup_discovery_stop.set()
+
+    @property
+    def visible_save_jobs(self):
+        old = getattr(self, '_draining_save_queues', ())
+        if not old:
+            return self.jobs
+        from .media_jobs import MediaJobs
+        current = getattr(self.jobs, 'owners', (self.jobs,))
+        return MediaJobs(*current, *old)
+
     def enqueue_author_media(self, candidate, operation_id, *, origin='follow', max_items=50):
+        self._require_save_admission()
         if self.closing or self.author_media is None:
             raise RuntimeError('all-media author download unavailable')
         with request_scope(checkpoint=self._save_read_checkpoint, wait_for_save_gate=True):
@@ -2534,6 +2571,7 @@ class ApplicationServices:
             return len(retired)
 
     def enqueue_novel_export(self, intent, operation_id):
+        self._require_save_admission()
         """Explicit fixture-only M3 acceptance; caller performs local I/O off-loop."""
         if self.closing or self.novel_jobs is None:
             raise RuntimeError("managed novel fixture mode is unavailable")
@@ -2568,6 +2606,7 @@ class ApplicationServices:
             raise DownloadQueueCapacityReached('download queue capacity reached')
 
     def enqueue_ugoira_selection(self, selection, operation_id, *, reuse_saved=False):
+        self._require_save_admission()
         if self.closing or self.ugoira is None:
             raise RuntimeError('ugoira download unavailable')
         from .managed_ugoira import _json
@@ -3350,6 +3389,7 @@ class ApplicationServices:
         return names
 
     def enqueue_managed_download(self, record, operation_id, *, owner=None, return_created=False):
+        self._require_save_admission()
         selection = record.record if hasattr(record, 'record') else record
         if self.managed_downloads is None or not isinstance(getattr(selection, 'work_id', None), str):
             raise ValueError('invalid managed selection')
@@ -4022,6 +4062,7 @@ class ApplicationServices:
         return record
 
     def enqueue_legacy_failed_original(self, failure, record, operation_id, *, owner):
+        self._require_save_admission()
         from .legacy_retry_batch import legacy_retry_lease
         with legacy_retry_lease(self, owner):
             return self._enqueue_legacy_failed_original(failure, record, operation_id, owner=owner)
@@ -4725,6 +4766,8 @@ class ApplicationServices:
                                                   _explicit_progress=True)
 
     def begin_vault_shutdown(self):
+        if 'external_vault' in self._borrowed_save_sidecars:
+            return
         begin=getattr(self.external_vault,'begin_shutdown',None)
         if callable(begin):begin()
 
@@ -4880,7 +4923,7 @@ class ApplicationServices:
             self.duplicate_inspection.close()
         elif self.legacy_quarantine is not None:
             self.legacy_quarantine.close()
-        if self.recommendations is not None:
+        if self.recommendations is not None and 'recommendations' not in self._borrowed_save_sidecars:
             self.recommendations.close()
         if self.discovery is not None:
             self.discovery.close()
@@ -4889,7 +4932,7 @@ class ApplicationServices:
         if self.local_tagger is not None:
             self.local_tagger.close()
         vault_shutdown_error = None
-        if self.external_vault is not None:
+        if self.external_vault is not None and 'external_vault' not in self._borrowed_save_sidecars:
             try:
                 self.external_vault.close()
             except Exception as error:
@@ -4898,7 +4941,8 @@ class ApplicationServices:
                 # strand the managed jobs, media, SQLite and Pixiv reader that
                 # are owned independently by the application either.
                 vault_shutdown_error = error
-        if self.premium_authorization is not None:self.premium_authorization.close()
+        if self.premium_authorization is not None and 'external_vault' not in self._borrowed_save_sidecars:
+            self.premium_authorization.close()
         if self.novel_jobs is not None:
             self.novel_jobs.close(timeout=150.0)
         if self.ugoira is not None:
@@ -4934,7 +4978,7 @@ class ApplicationServices:
             confirmation_stopped = self._drain_scheduler_confirmation()
             # A late confirmation cannot touch these ledgers: its final
             # lifecycle check rejects it while closing.
-            if self.following_sync is not None:
+            if self.following_sync is not None and 'following_sync' not in self._borrowed_save_sidecars:
                 self.following_sync.close()
             if self._public_images is not None:
                 self._public_images.close()
@@ -4951,6 +4995,9 @@ class ApplicationServices:
             if self._legacy_copy_owner is not None:
                 self._legacy_copy_owner.close()
                 self._legacy_copy_owner = None
+            lease = getattr(self, '_native_save_lease', None)
+            if lease is not None:
+                lease.close()
             self.closed = True
         if vault_shutdown_error is not None:
             raise vault_shutdown_error
@@ -5115,7 +5162,9 @@ class ApplicationServices:
                 native = waiting or getattr(self, 'native_profile', None) is not None
                 if ApplicationServices.scheduler_cookie_restart_required(self):
                     self._scheduler_waiting_for_auth = waiting = True
-                admission = {'can_dispatch': lambda: not (self.closing or self.scheduler_cookie_restart_required())} if native else {}
+                admission = {'can_dispatch': lambda: not (
+                    self.closing or getattr(self, '_save_drain_admission', None) is not None
+                    or self.scheduler_cookie_restart_required())} if native else {}
                 runner = ManagedScheduleRunner(ledger, dispatch, reconcile=self.reconcile_managed_scheduler, **admission)
                 self.managed_scheduler = ledger
                 try:
@@ -5251,10 +5300,12 @@ class ApplicationServices:
         if self.closing or self.managed_downloads is None or self.author_media is None:
             raise RuntimeError('author batch runs need isolated managed mode')
         if self.batch_runs is None:
+            self._require_save_admission()
             from .batch_engine import BatchRunEngine, ServicesPort
             from .batch_runs import BatchRunLedger
             if root is None:
                 anchor = (Path(self.following_sync_root) if self.following_sync_root is not None
+                          and not getattr(self, '_native_save_generation', 0)
                           else Path(self.managed_downloads.root))
                 root = anchor.parent / 'batch-runs'
             ledger = BatchRunLedger(Path(root))
@@ -5432,6 +5483,7 @@ class ApplicationServices:
         """One periodic / manual ☆ check: on the engine when provisioned, else the old queue handoff.
 
         The caller owns the scheduler dispatch reservation."""
+        self._require_save_admission()
         if authors is None:
             source = getattr(self, 'scheduler_favourite_authors', None)
             if source is None:
@@ -6133,7 +6185,7 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                  legacy_copy_root=None, scheduler_wait_for_auth=False,
                  startup_stop_deadline=None, profile_root=None, _previous_services=None,
                  _auth_retry_policy=None, _startup=None,
-                 native_save_parent=None, previous_save_parents=()) -> ApplicationServices:
+                 native_save_parent=None, previous_save_parents=(), _save_sidecars=None) -> ApplicationServices:
     """Return resources scoped to the ASGI app; no-argument access is legacy."""
     global _services
     with _lock:
@@ -6161,7 +6213,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
                     _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup,
-                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents)
+                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents,
+                    _save_sidecars=_save_sidecars)
             services = _services
         else:
             services = getattr(app.state, _APP_KEY, None)
@@ -6188,7 +6241,8 @@ def get_services(app=None, *, learning_sandbox: Path | None = None,
                     scheduler_wait_for_auth=scheduler_wait_for_auth,
                     startup_stop_deadline=startup_stop_deadline, profile_root=profile_root,
                     _previous_services=_previous_services, _auth_retry_policy=_auth_retry_policy, _startup=_startup,
-                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents)
+                    native_save_parent=native_save_parent, previous_save_parents=previous_save_parents,
+                    _save_sidecars=_save_sidecars)
                 setattr(app.state, _APP_KEY, services)
         if services.closing:
             raise RuntimeError("application services are closed")

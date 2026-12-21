@@ -87,6 +87,7 @@ class SaveDrain:
             parent = Path(parent)
             if (parent not in snapshot.previous_save_parents or parent == snapshot.save_parent
                     or type(generation) is not int or not 0 < generation <= snapshot.revision
+                    or generation != snapshot.save_generation
                     or type(origin_generation) is not int or not 0 <= origin_generation < generation
                     or not isinstance(identity, list) or len(identity) != 2
                     or any(type(part) is not int or part < 0 for part in identity)
@@ -164,6 +165,7 @@ class DrainAdmission:
     def __init__(self, services, store, witness, owners):
         self.services, self.store, self.witness = services, store, witness
         self.owners = owners
+        self.lease = services._native_save_lease
         self.jobs = set(witness.jobs)
 
     def allows_new(self):
@@ -184,7 +186,7 @@ class DrainAdmission:
 
     def accept(self, kind, job):
         self.check_new()
-        self.services._native_save_lease.check()
+        self.lease.check()
         item = kind, job.job_id, job.attempt
         self.store.append_save_drain_job(self.witness.generation, item)
         self.jobs.add(item)
@@ -194,6 +196,6 @@ class DrainAdmission:
         if (kind, job.job_id, job.attempt) not in self.jobs:
             raise JobCancelled('old save generation is not confirmed')
         try:
-            self.services._native_save_lease.check()
+            self.lease.check()
         except (OSError, ValueError) as error:
             raise JobCancelled('old save writer is not confirmed') from error

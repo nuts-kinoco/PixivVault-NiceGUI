@@ -345,6 +345,10 @@ class QueueView:
     PAGE_SIZE = 8
     REFRESH_INTERVAL_SECONDS = 2.0
 
+    @property
+    def _visible_jobs(self):
+        return getattr(self.services, 'visible_save_jobs', self.services.jobs)
+
     def __init__(self, services, *, failed_only=False, alongside_legacy=False, on_failed_count=None):
         from .failed_records_view import CSS as FAILURE_CSS
         ui.add_css(FAILURE_CSS)
@@ -710,9 +714,9 @@ class QueueView:
         await self.apply_failure_action('retry', targets)
 
     async def confirm_clear_failures(self):
-        if not self._valid() or self.bulk_busy or self._failure_confirming or self.services.jobs is None:
+        if not self._valid() or self.bulk_busy or self._failure_confirming or self._visible_jobs is None:
             return
-        targets = tuple((job.job_id, job.control_revision) for job in self.services.jobs.snapshot()
+        targets = tuple((job.job_id, job.control_revision) for job in self._visible_jobs.snapshot()
                         if job.state == 'error')
         if not targets:
             return
@@ -745,7 +749,7 @@ class QueueView:
                                f'#{self.refresh_button.html_id}')
 
     async def apply_failure_action(self, action, targets):
-        service = self.services.jobs
+        service = self._visible_jobs
         if (not self._valid() or not self.failed_only or self.bulk_busy or service is None
                 or service.faulted or action not in ('retry', 'delete') or not targets):
             return False
@@ -792,7 +796,7 @@ class QueueView:
         if (not self._valid() or not _browser_event(event, epoch=self.epoch,
                 selection_revision=self.selection_revision, view_generation=self.view_generation)):
             return
-        service = self.services.jobs
+        service = self._visible_jobs
         if service is None or service.faulted or self.bulk_busy or not self.selection_mode:
             return
         selected_jobs = tuple(job for job in service.snapshot() if job.job_id in self.selected)
@@ -834,7 +838,7 @@ class QueueView:
                                f'#{self.select_mode_button.html_id}')
 
     async def bulk(self, action, epoch=None, selection_revision=None, frozen=None):
-        service = self.services.jobs
+        service = self._visible_jobs
         if (not self._valid(epoch) or self.failed_only or not self.selection_mode or self.bulk_busy
                 or (selection_revision is not None and not self._selection_valid(epoch, selection_revision))
                 or service is None or service.faulted or action not in ("pause", "resume", "stop", "delete")):
@@ -988,7 +992,7 @@ class QueueView:
             return
         if not self.failed_only:
             self._refresh_log()
-        service = self.services.jobs
+        service = self._visible_jobs
         if isinstance(service, MediaJobs):
             groups = service.snapshot_groups()
             jobs = tuple(job for group in groups for job in group)
@@ -1239,7 +1243,7 @@ class QueueView:
             return
         action, job_id = data.get("action"), data.get("id")
         if action == "delete":
-            job = next((item for item in self.services.jobs.snapshot() if item.job_id == job_id), None) if self.services.jobs else None
+            job = next((item for item in self._visible_jobs.snapshot() if item.job_id == job_id), None) if self._visible_jobs else None
             if job is None:
                 return
             with self.root:
@@ -1273,7 +1277,7 @@ class QueueView:
         await self.command(job_id, action, revision, data.get("epoch"), control_revision)
 
     async def command(self, job_id, action, revision=None, epoch=None, control_revision=None):
-        service = self.services.jobs
+        service = self._visible_jobs
         allowed = action in ACTION_STATES or (not self.failed_only and action in ORDER_ACTIONS)
         if not self._valid(epoch) or service is None or job_id in self.busy or not allowed:
             return False

@@ -320,6 +320,7 @@ class JobContext:
         if (service._closing or service._fatal or job is None or job.attempt != self._attempt
                 or job.state in {"stopping", "stopped", "done", "error"}):
             raise JobCancelled("job no longer active")
+        service._check_save_generation(job)
         return job.state
 
     def checkpoint(self) -> None:

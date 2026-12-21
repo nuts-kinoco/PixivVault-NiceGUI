@@ -561,9 +561,11 @@ def register_pages(learning_sandbox: Path | None = None,
                    similarity_index_root=None, similarity_model_file=None,
                    similarity_provider='auto', similarity_auto=False, extension_bridge_auto=False,
                    startup_tab=None, startup_automation=None, legacy_copy_root=None, startup_stop_deadline=None,
-                   _runtime_startups=None, _previous_services=None):
+                   _runtime_startups=None, _previous_services=None, _save_snapshot=None, _save_lease=None,
+                   _save_sidecars=None):
     """NiceGUIのHTTPルートを登録する。呼ぶだけではサーバーを起動しない。"""
     options = locals().copy()
+    save_snapshot = _save_snapshot or (native_profile.launch_snapshot if native_profile is not None else None)
     global _registered
     if _registered and _runtime_startups is None:
         return
@@ -716,10 +718,10 @@ def register_pages(learning_sandbox: Path | None = None,
         try:
             provision_copy_root = legacy_copy_root is None
             if provision_copy_root:
-                if native_profile is None or native_profile.launch_snapshot.save_parent is None:
+                if save_snapshot is None or save_snapshot.save_parent is None:
                     raise LegacyCopyError('legacy database snapshot destination is required')
                 from .native_profile import STORAGE_FOLDER, STORAGE_MARKER, STORAGE_IDENTITY, _owned_marker
-                parent = Path(native_profile.launch_snapshot.save_parent)
+                parent = Path(save_snapshot.save_parent)
                 base = parent / STORAGE_FOLDER
                 _owned_marker(base, STORAGE_MARKER, STORAGE_IDENTITY)
                 legacy_copy_root = base / 'legacy-library-copies'
@@ -762,7 +764,11 @@ def register_pages(learning_sandbox: Path | None = None,
             if native_profile is not None and pixiv_cookie_file is not None
             and managed_network_stop_scope is not None
             and getattr(native_profile, 'cookie_store_factory', None) is not None else None))
+    lease = _save_lease
     try:
+        if lease is None and save_snapshot is not None and save_snapshot.save_parent is not None and managed_network_stop_scope is not None:
+            from .native_save_drain import SaveRootLease
+            lease = SaveRootLease(save_snapshot.save_parent, managed_network_stop_scope)
         services = get_services(services_app, learning_sandbox=learning_sandbox,
             library_readonly_db=library_readonly_db, library_image_root=library_image_root,
             live_client=live_client, download_sandbox=download_sandbox,
@@ -780,22 +786,26 @@ def register_pages(learning_sandbox: Path | None = None,
             shared_network_stop_scope=shared_network_stop_scope, legacy_copy_root=legacy_copy_root,
             startup_stop_deadline=startup_stop_deadline, _previous_services=_previous_services,
             profile_root=getattr(getattr(native_profile, 'store', None), 'root', None),
-            native_save_parent=(native_profile.launch_snapshot.save_parent if native_profile is not None else None),
-            previous_save_parents=(native_profile.launch_snapshot.previous_save_parents
-                                   if native_profile is not None else ()),
+            native_save_parent=save_snapshot.save_parent if save_snapshot is not None else None,
+            previous_save_parents=save_snapshot.previous_save_parents if save_snapshot is not None else (),
+            _save_sidecars=_save_sidecars,
             _auth_retry_policy=getattr(native_profile, 'auth_retry_policy', None),
             _startup=startup, scheduler_wait_for_auth=bool(getattr(native_profile, 'auth_stop_required', False)))
     except BaseException:
+        if lease is not None:
+            lease.close()
         if novel_download_root is not None and novel_source is not None:
             novel_source._reader.close()
         if ugoira_source is not None: ugoira_source.close()
         if live_client is not None:
             live_client.close()
         raise
+    services._native_save_lease = lease
+    services._native_save_generation = save_snapshot.save_generation if save_snapshot is not None else 0
     try:
-        if native_profile is not None and native_profile.launch_snapshot.queued_save_handoff is not None:
+        if save_snapshot is not None and save_snapshot.queued_save_handoff is not None:
             from .native_queue_handoff import gate_state
-            service_profile = native_profile.launch_snapshot
+            service_profile = save_snapshot
             services._native_handoff_targets, services._native_handoff_hold_all = gate_state(
                 native_profile.store.root, service_profile.queued_save_handoff, service_profile.save_parent)
         if save_export_root is not None:
@@ -851,7 +861,8 @@ def register_pages(learning_sandbox: Path | None = None,
             services.tray=bind_native_tray(app,services.preferences,services=services)
         if native_profile is not None:
             services.native_profile = native_profile
-            _wire_followup(native_profile, services)
+            if _save_snapshot is None:
+                _wire_followup(native_profile, services)
         if _runtime_startups is not None:
             return services
 

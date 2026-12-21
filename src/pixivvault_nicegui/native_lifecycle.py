@@ -187,7 +187,8 @@ class NativeTrayBridge:
         else:
             return ()
         if not owners or len({id(owner) for owner in owners}) != len(owners):return ()
-        return tuple(sorted(owners,key=id))
+        draining = getattr(self.services, '_draining_save_queues', ())
+        return tuple(sorted(set(owners).union(draining), key=id))
 
     def _window_activity(self):
         owners=self._job_owners()

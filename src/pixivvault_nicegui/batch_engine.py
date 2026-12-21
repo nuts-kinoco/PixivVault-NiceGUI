@@ -338,6 +338,7 @@ class BatchRunEngine:
         self._pause_generation = 0
         self._profile_transition = False
         self._profile_admission_sealed = False
+        self._profile_shutdown = False
         self._download_state = None
         self._stop = False
         self._paused = False
@@ -442,6 +443,7 @@ class BatchRunEngine:
         with self._cond:
             handle = self._handle
             if handle is not None:
+                self._profile_shutdown = self._profile_admission_sealed and self.active
                 self._stop_run(handle)
         return self.join(timeout)
 
@@ -670,9 +672,9 @@ class BatchRunEngine:
                 self._current = None
                 if index > 1:
                     self._between_authors()
-                self._current = author_id
                 while True:
                     self._check_state()
+                    self._current = author_id
                     try:
                         if self.kind == 'bookmarks':
                             self._process_bookmarks(handle, index, total, author_id, bookmarks)
@@ -697,7 +699,7 @@ class BatchRunEngine:
                         self._author_failed(handle, index, total, author_id, error)
                         break
         except (RunStopped, JobCancelled):
-            outcome = 'stopped'
+            outcome = 'interrupted' if self._profile_shutdown else 'stopped'
             self._close_author(handle, 'stopped', '')
         except AccountMismatch as error:
             outcome, code = 'failed', error.code

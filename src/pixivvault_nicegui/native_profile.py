@@ -583,7 +583,8 @@ class NativeProfileStore:
                library_readonly_db=_UNSET, library_image_root=_UNSET,
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
                similarity_auto=_UNSET, previous_save_parents=_UNSET, previous_save_writer=_UNSET,
-               queued_save_handoff=_UNSET, save_drain=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
+               queued_save_handoff=_UNSET, save_drain=_UNSET,
+               _restore_save_generation=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -625,14 +626,19 @@ class NativeProfileStore:
                         and save_drain is _UNSET):
                     raise NativeProfileError('旧保存先の引継ぎの確認が必要です。')
                 drain = previous.save_drain if save_drain is _UNSET else save_drain
+                if _restore_save_generation is not _UNSET:
+                    generation = _restore_save_generation
+                    if type(generation) is not int or not 0 <= generation <= expected_revision:
+                        raise NativeProfileError('保存先の世代が不正です。')
+                else:
+                    generation = (expected_revision + 1 if candidate.save_parent != previous.save_parent
+                                  and candidate.save_parent is not None else previous.save_generation)
+                candidate = replace(candidate, queued_save_handoff=token, save_drain=drain, save_generation=generation)
                 if save_drain is not _UNSET and drain is not None:
                     from .native_save_drain import SaveDrain
                     if not isinstance(drain, str) or len(drain) > 256_000:
                         raise NativeProfileError('旧保存先の引継ぎ記録が不正です。')
                     SaveDrain.decode(drain, replace(candidate, revision=expected_revision + 1))
-                generation = (expected_revision + 1 if candidate.save_parent != previous.save_parent
-                              and candidate.save_parent is not None else previous.save_generation)
-                candidate = replace(candidate, queued_save_handoff=token, save_drain=drain, save_generation=generation)
                 cookie_only = (cookie_file is not _UNSET and all(value is _UNSET for value in
                     (save_parent, library_readonly_db, library_image_root, similarity_model_file,
                      similarity_provider, similarity_auto, previous_save_parents, previous_save_writer,

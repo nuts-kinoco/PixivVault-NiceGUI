@@ -1,5 +1,6 @@
 """Drive the real native settings shell, replacing the window and HTTP wire only."""
 import asyncio
+import json
 from hashlib import sha256
 from urllib.parse import urlsplit, urlunsplit
 from threading import Event
@@ -25,20 +26,35 @@ from test_stage5_r1_native_storage_binding import _cookie, _profile, bind_new_na
 
 
 NEXT_WORK = str(int(WORK) + 1)
+AFTER_WORK = str(int(WORK) + 2)
 
 
 class TwoWorkWire(DownloadWire):
     """Extend the existing offline HTTP fixture with an independent next work."""
+    batch_author = False
+    unexpected = ()
+
     def response(self, method, url, headers, data):
         parts = urlsplit(url)
         path = parts.path
-        if path.startswith(f'/ajax/illust/{NEXT_WORK}') or path.endswith(f'/{NEXT_WORK}_p0.png'):
-            status, mime, body = super().response(method, urlunsplit(parts._replace(
-                path=path.replace(NEXT_WORK, WORK))), headers, data)
-            if mime == 'application/json':
-                body = body.replace(WORK.encode(), NEXT_WORK.encode())
-            return status, mime, body
-        return super().response(method, url, headers, data)
+        if self.batch_author and path == f'/ajax/user/{AUTHOR}/profile/all':
+            return 200, 'application/json', json.dumps(dict(error=False, body={'illusts': {WORK: None}, 'manga': {}})).encode()
+        if self.batch_author and path == f'/ajax/user/{AUTHOR}/profile/illusts':
+            work = dict(id=WORK, userId=AUTHOR, illustType=0, pageCount=1, title='Synthetic',
+                        userName='Test', updateDate='2026-01-01T00:00:00+00:00')
+            return 200, 'application/json', json.dumps(dict(error=False, body=dict(works={WORK: work}))).encode()
+        for wid in (NEXT_WORK, AFTER_WORK):
+            if path.startswith(f'/ajax/illust/{wid}') or path.endswith(f'/{wid}_p0.png'):
+                status, mime, body = super().response(method, urlunsplit(parts._replace(
+                    path=path.replace(wid, WORK))), headers, data)
+                if mime == 'application/json':
+                    body = body.replace(WORK.encode(), wid.encode())
+                return status, mime, body
+        try:
+            return super().response(method, url, headers, data)
+        except pytest.fail.Exception:
+            self.unexpected += ((method, path),)
+            return 400, 'application/json', b'{"error":true,"body":null}'
 
 
 async def enqueue(services, work_id=WORK):
@@ -66,7 +82,7 @@ async def download(services):
 
 @pytest.mark.parametrize('case', [
     'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
-    'd3-stopped',
+    'd3-batch', 'd3-stopped', 'd3-restart', 'd3-restart-batch', 'd3-restart-locked', 'd3-restart-unknown',
 ])
 def test_live_folder(tmp_path, monkeypatch, case):
     register = bootstrap.register_pages
@@ -83,6 +99,7 @@ def test_live_folder(tmp_path, monkeypatch, case):
     first, second = tmp_path / 'first', tmp_path / 'second'
     first.mkdir()
     second.mkdir()
+    restart_job = {}
 
     async def exercise():
         monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -135,6 +152,30 @@ def test_live_folder(tmp_path, monkeypatch, case):
         try:
             with client:
                 await activation.build_page()
+                if restart_job:
+                    assert initial.managed_downloads.root.is_relative_to(second)
+                    if initial.media_startup is not None:
+                        initial.media_startup.start(initial)
+                        await initial.media_startup.drain(include_background=True)
+                    await asyncio.wait_for(activation._folder_switch_task, timeout=40)
+                    assert binding.store.snapshot().save_parent == second
+                    if case == 'd3-restart-locked':
+                        assert binding.store.snapshot().save_drain is not None
+                        assert not initial.library_snapshot().works
+                        new_job = await enqueue(initial, AFTER_WORK)
+                        assert (await asyncio.to_thread(terminal, initial.static_jobs, new_job.job_id)).state == 'done'
+                    elif case == 'd3-restart-unknown':
+                        assert binding.store.snapshot().save_drain is not None
+                        assert binding._pending_profile_notice[1] == 'warning'
+                        assert {row.work_id for row in initial.library_snapshot().works} == {WORK}
+                        new_job = await enqueue(initial, AFTER_WORK)
+                        assert (await asyncio.to_thread(terminal, initial.static_jobs, new_job.job_id)).state == 'done'
+                    else:
+                        assert binding.store.snapshot().save_drain is None
+                        expected = {WORK, NEXT_WORK} if case == 'd3-restart-batch' else {WORK}
+                        assert {row.work_id for row in initial.library_snapshot().works} == expected
+                    assert initial.static_jobs.retained_job(restart_job['id']) is None
+                    return
                 client.pixivvault_shell.open_preferences()
                 panel().pick_folder = lambda: first
                 await panel().choose_folder()
@@ -147,6 +188,62 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 panel().pick_file = lambda: cookie
                 await panel().choose_cookie()
                 old = await check(first)
+                if case.startswith('d3-restart'):
+                    if case == 'd3-restart-unknown':
+                        entered, release = Event(), Event()
+
+                        def held_runner(job, context):
+                            if job.target_id == NEXT_WORK:
+                                entered.set()
+                                assert release.wait(25)
+                                context.checkpoint()
+                            return original_runner(job, context)
+
+                        original_runner = old.static_jobs._runner
+                        monkeypatch.setattr(old.static_jobs, '_runner', held_runner)
+                        interrupted = await enqueue(old, NEXT_WORK)
+                        assert await asyncio.to_thread(entered.wait, 5)
+
+                    def blocked_before_dispatch(_job):
+                        raise JobAdmissionDeferred()
+                    monkeypatch.setattr(old.static_jobs, '_dispatch_admission', blocked_before_dispatch)
+                    accepted = await enqueue(old, NEXT_WORK if case == 'd3-restart-batch' else WORK)
+                    assert old.static_jobs.retained_job(accepted.job_id).state == 'queued'
+                    if case == 'd3-restart-batch':
+                        wire.batch_author = True
+                        entered, release = Event(), Event()
+                        engine = old.enable_batch_runs()
+
+                        def held_preflight():
+                            entered.set()
+                            assert release.wait(20)
+
+                        account = await asyncio.to_thread(old.live_client.verify_identity)
+                        engine.start((AUTHOR,), target_type='illust', preflight=held_preflight,
+                                     account_id=account)
+                        assert await asyncio.to_thread(entered.wait, 5)
+                    assert await change(second), panel().status.text
+                    assert old.static_jobs.retained_job(accepted.job_id).state == 'queued'
+                    restart_job['id'] = accepted.job_id
+                    shutdown = asyncio.create_task(activation.shutdown())
+                    if case == 'd3-restart-batch':
+                        try:
+                            async with asyncio.timeout(10):
+                                while not engine._stop:
+                                    await asyncio.sleep(.02)
+                        finally:
+                            release.set()
+                    if case == 'd3-restart-unknown':
+                        try:
+                            async with asyncio.timeout(10):
+                                while not old.static_jobs._closing:
+                                    await asyncio.sleep(.02)
+                        finally:
+                            release.set()
+                    await shutdown
+                    if case == 'd3-restart-unknown':
+                        assert old.static_jobs.retained_job(interrupted.job_id).error_code == 'interrupted'
+                    return
                 if case == 'd3-stopped':
                     from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
 
@@ -161,6 +258,81 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     assert '取得停止中' in panel().status.text
                     assert binding.store.snapshot() == before and activation.current_services() is old
                     assert not (second / STORAGE_FOLDER).exists()
+                    return
+                if case == 'd3-batch':
+                    from pixivvault_nicegui.native_save_drain import SaveDrain, SaveDrainError, SaveRootLease
+                    entered, release, job_entered = Event(), Event(), Event()
+                    wire.batch_author = True
+                    engine = old.enable_batch_runs()
+                    author_errors = []
+                    failed = engine._author_failed
+
+                    def report_error(handle, index, total, author, error):
+                        import traceback
+                        author_errors.append((type(error).__name__,
+                                              tuple(frame.name for frame in traceback.extract_tb(error.__traceback__)[-4:])))
+                        return failed(handle, index, total, author, error)
+
+                    monkeypatch.setattr(engine, '_author_failed', report_error)
+                    original_runner = old.static_jobs._runner
+
+                    def held_job(job, context):
+                        if job.target_id == NEXT_WORK:
+                            job_entered.set()
+                            assert release.wait(25)
+                        return original_runner(job, context)
+
+                    monkeypatch.setattr(old.static_jobs, '_runner', held_job)
+                    accepted = await enqueue(old, NEXT_WORK)
+                    assert await asyncio.to_thread(job_entered.wait, 5)
+
+                    def hold_batch():
+                        entered.set()
+                        assert release.wait(25)
+                        return False
+
+                    handle = engine.start((AUTHOR,), target_type='illust', preflight=hold_batch)
+                    try:
+                        assert await asyncio.to_thread(entered.wait, 5)
+                        assert engine.active
+                        switched = await change(second)
+                        if not switched:
+                            assert binding.store.snapshot().save_parent == first
+                            assert activation.current_services() is old
+                        assert switched, panel().status.text
+                        new = activation.current_services()
+                        assert new.managed_downloads.root.is_relative_to(second)
+                        witness = SaveDrain.decode(binding.store.snapshot().save_drain, binding.store.snapshot())
+                        assert witness.batch == handle.run_id
+                        assert ('image', accepted.job_id, accepted.attempt) in witness.jobs
+                        assert panel().active_folder.text == str(second)
+                        await binding.startup_auth_task
+                        assert binding.auth_status.status.ok
+                        assert new.enable_batch_runs().ledger.root != engine.ledger.root
+                        assert not await change(first)
+                        assert binding.store.snapshot().save_parent == second
+                        assert old.static_jobs.retained_job(accepted.job_id).state == 'running'
+                        with pytest.raises(SaveDrainError):
+                            SaveRootLease(first / '.', binding.managed_network_stop_scope)
+                        with pytest.raises(JobServiceError):
+                            await enqueue(old, AFTER_WORK)
+                        new_job = await enqueue(new, AFTER_WORK)
+                        saved_new = await asyncio.to_thread(terminal, new.static_jobs, new_job.job_id)
+                        assert saved_new.state == 'done', saved_new.error_code
+                        assert (new.managed_downloads.root / saved_new.result).is_file()
+                        assert old.static_jobs.retained_job(accepted.job_id).state == 'running'
+                    finally:
+                        release.set()
+                        await asyncio.to_thread(engine.join, 25)
+                    await asyncio.wait_for(activation._folder_switch_task, timeout=25)
+                    assert not wire.unexpected and not author_errors, (wire.unexpected, author_errors)
+                    assert old.closed and binding.store.snapshot().save_drain is None
+                    assert old.static_jobs.retained_job(accepted.job_id).state == 'done'
+                    assert {work.work_id for work in new.library_snapshot().works} == {WORK, NEXT_WORK, AFTER_WORK}
+                    a_files = tuple((first / STORAGE_FOLDER / ROOT_NAMES['pixiv_download_root']).glob('generations/work-*'))
+                    b_files = tuple(new.managed_downloads.root.glob('generations/work-*'))
+                    assert {path.name.split('-')[1] for path in a_files} == {WORK, NEXT_WORK}
+                    assert {path.name.split('-')[1] for path in b_files} == {AFTER_WORK}
                     return
                 if case == 'convert':
                     assert [row.work_id for row in old.library_snapshot().works] == ['123']
@@ -209,30 +381,16 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     try:
                         job = await enqueue(old)
                         assert jobs.snapshot()[0].state == 'queued'
-                        with monkeypatch.context() as override:
-                            def unsupported(_):
-                                raise ValueError('incompatible old request')
-                            override.setattr(old, 'capture_native_folder_queue', unsupported)
-                            assert not await change(second)
-                        assert '待機中' in panel().status.text and '完了' in panel().status.text
-                        assert binding.store.snapshot() == before and await check(first) is old
+                        assert await asyncio.wait_for(change(second), timeout=10)
+                        await check(second)
+                        assert binding.store.snapshot().previous_save_parents == (first,)
+                        assert jobs.snapshot()[0].state == 'queued'
+                        assert binding.store.snapshot().revision == before.revision + 1
+                        with pytest.raises(JobServiceError):
+                            await enqueue(old, work_id=NEXT_WORK)
                         admit.set()
                         assert await asyncio.to_thread(entered.wait, 5)
                         assert jobs.snapshot()[0].state == 'running'
-                        view = panel()
-                        assert await asyncio.wait_for(change(second), timeout=5)
-                        assert '保存中の作品は元の場所' in view.status.text
-                        assert view.active_folder.text == str(second) and view.pending_folder.visible
-                        assert binding.launch_snapshot == before
-                        assert binding.store.snapshot().save_parent == second
-                        assert binding.store.snapshot().previous_save_parents == (first,)
-                        pending = binding.store.snapshot().previous_save_writer
-                        assert (pending.parent, pending.job_id, pending.attempt, pending.state) == (
-                            first, job.job_id, job.attempt, 'draining')
-                        assert not (second / STORAGE_FOLDER).exists()
-                        assert jobs.snapshot()[0].state == 'running' and jobs._native_exit_freeze
-                        with pytest.raises(JobServiceError):
-                            await enqueue(old, work_id=NEXT_WORK)
                     finally:
                         admit.set()
                         release.set()
@@ -317,4 +475,19 @@ def test_live_folder(tmp_path, monkeypatch, case):
     monkeypatch.setattr(ui, 'run', lambda **_: asyncio.run(exercise()))
     with isolated_test_workspace(workspace(tmp_path)):
         assert bootstrap.main(native_entry_arguments(['--native', '--profile-root', str(tmp_path / 'profile')])) == 0
+        if restart_job:
+            monkeypatch.setattr(bootstrap, '_registered', False)
+            setattr(app.state, _APP_KEY, None)
+            monkeypatch.setattr(app, '_state', State.STOPPED)
+            monkeypatch.setattr(core, 'loop', None)
+            lease = None
+            try:
+                if case == 'd3-restart-locked':
+                    from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
+                    from pixivvault_nicegui.native_save_drain import SaveRootLease
+                    lease = SaveRootLease(first, ManagedProfileNetworkStopScope(tmp_path / 'profile'), existing=True)
+                assert bootstrap.main(native_entry_arguments(['--native', '--profile-root', str(tmp_path / 'profile')])) == 0
+            finally:
+                if lease is not None:
+                    lease.close()
     assert not recovered and getattr(app.state, _APP_KEY).closed
