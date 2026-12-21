@@ -526,7 +526,8 @@ class ManagedPixivDownloads:
         return bool(cached[5]) if len(cached) >= 6 else bool(cached[3])
 
     def _receipt(self, relative: str, *, verify_pages: bool = True, progress=None, recover=True,
-                 use_cache: bool = True, persist_cache: bool = False, _startup_scan: bool = False):
+                 use_cache: bool = True, persist_cache: bool = False, _startup_scan: bool = False,
+                 _internal_proof: bool = False):
         from .saved_media_guard import require_media_ready, verification_state, VERIFIED
         verification = verification_state(self)
         if verification is not None:
@@ -534,12 +535,12 @@ class ManagedPixivDownloads:
         match_work = (re.fullmatch(r'(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-[a-f0-9]{32}/receipt[.]json', relative)
                       if isinstance(relative, str) else None)
         wid = match_work[1] if match_work else None
-        if wid is not None and not verify_pages and not _startup_scan:
+        if wid is not None and not verify_pages and not (_startup_scan or _internal_proof):
             require_media_ready(self, 'image', wid)
 
         def checked(receipt, digest):
             state = verification_state(self)
-            if not verify_pages and wid is not None and not _startup_scan:
+            if not verify_pages and wid is not None and not (_startup_scan or _internal_proof):
                 require_media_ready(self, 'image', wid, generation=(relative, digest))
             if verify_pages and state is not None and wid is not None and receipt.get('work_id') == wid:
                 state.finish_pending('image', wid, (relative, digest), VERIFIED)
@@ -566,6 +567,14 @@ class ManagedPixivDownloads:
             allow_missing_pages=False, use_cache=use_cache, persist_cache=persist_cache,
         )
         return checked(receipt, digest)
+
+    def _receipt_for_internal_proof(self, relative, *, recover=True):
+        """Read receipt metadata for internal preservation, never for publication.
+
+        Callers must verify their own receipt identity and any bytes they use.
+        A failed startup still stops dependent operations.
+        """
+        return self._receipt(relative, verify_pages=False, recover=recover, _internal_proof=True)
 
     def _verify_receipt(self, relative: str, *, verify_pages: bool = True, progress=None,
                         recover=True, allow_missing_pages: bool = False,
@@ -1427,7 +1436,7 @@ class ManagedPixivDownloads:
         if (self.closed or type(relative_receipt) is not str or type(expected_receipt_sha256) is not str
                 or not _SHA.fullmatch(expected_receipt_sha256)):
             raise ManagedDownloadError('capacity request rejected')
-        receipt, digest = self._receipt(relative_receipt, verify_pages=False)
+        receipt, digest = self._receipt_for_internal_proof(relative_receipt)
         if digest != expected_receipt_sha256:
             raise ManagedDownloadError('capacity receipt changed')
         work_id = receipt['work_id']
@@ -1490,7 +1499,7 @@ class ManagedPixivDownloads:
         # The full receipt set is checked at publication / library refresh.
         # For a pinned image request, re-check its manifest and requested bytes
         # only, rather than decoding every page for every thumbnail (O(n²)).
-        receipt, digest = self._receipt(relative_receipt, verify_pages=False, recover=False)
+        receipt, digest = self._receipt_for_internal_proof(relative_receipt, recover=False)
         if digest != expected_receipt_sha256 or not 0 <= page_no < receipt["page_count"]:
             raise ManagedDownloadError("saved page snapshot changed")
         binding = self.author_binding(receipt, digest)

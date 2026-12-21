@@ -68,6 +68,7 @@ class _RetainedArtworks:
     _receipt_signature = staticmethod(ManagedPixivDownloads._receipt_signature)
     _page_is_purged = ManagedPixivDownloads._page_is_purged
     _read_saved_page_proof = ManagedPixivDownloads._read_saved_page_proof
+    _receipt_for_internal_proof = ManagedPixivDownloads._receipt_for_internal_proof
     read_saved_page = ManagedPixivDownloads.read_saved_page
     saved_page_token = ManagedPixivDownloads.saved_page_token
     has_decoded_receipt = ManagedPixivDownloads.has_decoded_receipt

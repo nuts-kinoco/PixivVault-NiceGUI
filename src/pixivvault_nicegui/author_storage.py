@@ -1689,7 +1689,7 @@ class AuthorStorage:
             if proof not in index or index[proof][0] != ledger_name:
                 continue
             try:
-                receipt, actual = self.writer._receipt(entry['relative_receipt'], verify_pages=False)
+                receipt, actual = self.writer._receipt_for_internal_proof(entry['relative_receipt'])
                 if proof == actual and receipt['author_id'] == aid and proves(proof, receipt['files']):
                     return True
             except (OSError, ValueError, JobFailure, TypeError, KeyError):

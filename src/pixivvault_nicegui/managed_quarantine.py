@@ -365,7 +365,7 @@ class ManagedQuarantine:
                     if not rel:
                         meta = ('', '', '', None)
                     else:
-                        receipt, _ = self.owner._receipt(rel, verify_pages=False)
+                        receipt, _ = self.owner._receipt_for_internal_proof(rel)
                         meta = (
                             receipt.get('title') or '',
                             receipt.get('author_id') or '',
@@ -867,7 +867,7 @@ class ManagedQuarantine:
                 or proof['receipt_sha256'] != item.receipt_sha256
                 or proof['sha256'] != item.image_sha256):
             raise ManagedDownloadError('relocation proof rejected')
-        receipt, digest = self.owner._receipt(item.relative_receipt, verify_pages=False)
+        receipt, digest = self.owner._receipt_for_internal_proof(item.relative_receipt)
         if digest != item.receipt_sha256 or receipt['work_id'] != item.work_id:
             raise ManagedDownloadError('relocation receipt changed')
         entry = receipt['files'][item.page - 1]
@@ -1062,7 +1062,7 @@ class ManagedQuarantine:
                         statuses = tuple((page, '移動済み') for page in moved)
                         status = '移動状態を要確認'
                         try:
-                            receipt, digest = self.owner._receipt(item.relative_receipt, verify_pages=False)
+                            receipt, digest = self.owner._receipt_for_internal_proof(item.relative_receipt)
                             entry = receipt['files'][item.page - 1]
                             path = (self.owner.root / item.relative_receipt).parent / entry['name']
                             data = _read_bounded(path, MAX_PAGE_BYTES)
@@ -1096,11 +1096,22 @@ class ManagedQuarantine:
                 raise ManagedDownloadError('quarantine compare-and-swap rejected')
             manifest = self._manifest(operation_id, operation)
             moving = operation.get('mode') == 'move'
+
+            def checked_receipt(item):
+                receipt, digest = self.owner._receipt_for_internal_proof(item['relative_receipt'])
+                if (digest != item['receipt_sha256'] or receipt['work_id'] != item['work_id']
+                        or any(receipt['files'][item['page_no']][k] != item[k]
+                               for k in ('sha256', 'bytes', 'format', 'width', 'height'))):
+                    raise ManagedDownloadError('quarantine recovery receipt changed')
+                return receipt
+
             with ExitStack() as locks:
                 for wid in sorted({item['work_id'] for item in manifest['items']}):
                     locks.enter_context(self.owner.work_lock(wid))
                 if moving:
                     self._verify_copies(manifest)
+                    for item in manifest['items']:
+                        checked_receipt(item)
                 if moving and operation['state'] != 'restoring':
                     state = self.owner._generations.transition_quarantine(
                         operation_id, expected_revision=expected_revision, state='restoring')
@@ -1113,11 +1124,7 @@ class ManagedQuarantine:
                             or hashlib.sha256(data).hexdigest() != item['sha256']):
                         raise ManagedDownloadError('quarantine recovery proof changed')
                     if moving:
-                        receipt, digest = self.owner._receipt(item['relative_receipt'], verify_pages=False)
-                        if (digest != item['receipt_sha256'] or receipt['work_id'] != item['work_id']
-                                or any(receipt['files'][item['page_no']][k] != item[k]
-                                       for k in ('sha256', 'bytes', 'format', 'width', 'height'))):
-                            raise ManagedDownloadError('quarantine recovery receipt changed')
+                        receipt = checked_receipt(item)
                         source = (self.owner.root / item['relative_receipt']).parent / receipt['files'][item['page_no']]['name']
                         _safe_path(source, file=True)
                         source_io = native_io_path(source)

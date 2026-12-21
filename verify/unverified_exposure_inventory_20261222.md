@@ -63,7 +63,7 @@
 | うごイラの保存済み件数 | `_completed_jobs` の後に軽量 receipt 確認 | boundary の `count` |
 | 拡張機能のうごイラ判定 | `ugoira.library` → `_completed_jobs` | 間接: boundary の `library`、AST |
 | 旧保存先のうごイラ | 同じ `entry` / `playback`、旧所有者の逐次全照合 | 間接: boundary の `entry` / `playback`、旧保存先の実ファイル試験は未実施 |
-| 管理保存の quarantine | 復旧内部の proof 読取は通常公開と分け、各 proof を照合 | AST の内部例外一覧。復旧の実ファイル試験は未実施 |
+| 管理保存の quarantine | 一覧 metadata・移動復旧・保全 proof は内部レシートを使用。公開ページ・隔離対象の選択は従来の門を通す | `test_internal_verification_boundary.py` の restore / listing / reuse、AST の内部例外一覧 |
 | 旧保存先の quarantine・類似検索 | 旧 local catalog と保全手続。管理保存の背景延期に含まれない | AST の local 読取一覧。個別通し試験は未実施 |
 | ローカルサムネイル | 旧 local catalog は起動時の管理保存延期に含まれず、サムネイル専用 cache を使用 | AST の local 読取一覧。cache の画像試験は未実施 |
 | キュー・失敗リスト | 完了行と「保存済み」案内は `saved_job_verification` を照会し保留・破損・失敗を表示。失敗 CSV はメディア payload を含まない | `boundary::test_completed_queue_job_uses_verification_state`、`test_a5_nonviewer_focus_browser.py::test_queue_shows_pending_until_saved_ugoira_is_verified` |
@@ -83,6 +83,20 @@
 | 作者ごとの保存済み件数 | うごイラの保留がある間は集計値を返さず既存の保留表示にし、背景完了後に再集計 | `boundary::test_saved_author_count_stays_pending_for_deferred_ugoira`、`boundary::test_shell_refreshes_author_counts_when_background_finishes` |
 
 残り: 上の「未実施」の通し試験、任意ファイル読み出し・動的な呼び出しの棚卸し、全表行の実動作と製品原受入は未完。上の AST 検査のみで全消費箇所が口を通ると断定しない。
+
+## PR21 の内部保全経路（候補 C の後続）
+
+`_receipt_for_internal_proof` は receipt の構造・所有先と呼び出し側の digest / ページ照合を維持し、背景検証の保留による公開拒否だけを内部保全のために迂回する。全体失敗時の停止は維持する。公開用 `read_saved_page` と quarantine の新規選択 `_verified_item` は従来の門を通り、内部メソッドの呼び出し場所は AST 試験で列挙する。
+
+| 経路 | 状態の門の扱い | 対応試験 |
+| --- | --- | --- |
+| quarantine 復元 | 内部 receipt とコピーの proof を照合し、遷移前にも確認する。公開は別途制限 | `test_pending_move_restore_completes_without_stranding_operation`、`test_restore_preflight_failure_leaves_retryable_state`、`test_already_restoring_operation_can_resume_while_pending` |
+| 容量計測 | 内部 receipt と個々の画像 bytes / 所有 binding を照合。ページを返さない | `test_pending_capacity_checks_owned_bytes_without_exposing_page`、`test_pending_internal_capacity_still_rejects_changed_bytes` |
+| 更新保存の除外ページ再利用 | 内部 proof 読取を使い、保存済み bytes と digest を照合。公開用の取得は拒否 | `test_pending_excluded_page_can_be_reused_in_save_without_fetch`、`test_pending_excluded_page_is_reused_by_actual_author_update` |
+| quarantine 一覧の metadata | 保全一覧の receipt metadata を内部読取。作品ページの公開とは区別 | `test_pending_quarantine_listing_keeps_metadata` |
+| 作者 ZIP の所有証明 | 内部 receipt の証拠と ZIP member の名前・長さ・digest の一致を要求。保留を所有競合に誤分類しない | `test_pending_author_zip_ownership_uses_receipt_proof` |
+
+旧候補 `0f28c9b1`: 5 経路とも失敗を再現（`fix10/r-1` の復元・容量・一覧・所有証明、`fix10/r-2` の除外ページ proof）。修正後は `fix10/r-7` の隔離実ファイル・既存 quarantine・作者保存・公開境界・起動試験が 130 合格（12 deprecation warnings）、追加した既存 restoring の再開と破損拒否を含む `fix10/r-8` が 9 合格。テストごとの小さな合成ファイルのみを使用し、無効なローカル proxy と conftest の保護を適用した。旧候補を対象とした Duet の GO は、この後続コミットの原受入を意味しない。
 
 ## 今回の実行結果
 

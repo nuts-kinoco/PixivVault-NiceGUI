@@ -422,6 +422,8 @@ def test_low_level_saved_media_call_sites_are_audited():
     startup_scans = set()
     bounded_reads = set()
     publications = set()
+    internal_proof_calls = set()
+    internal_proof_flags = set()
     bounded_allowed = {
         ('author_storage.py', name) for name in (
             '_load', 'read_member', 'AuthorStorage._proven_archive', 'AuthorStorage.convert')
@@ -462,6 +464,10 @@ def test_low_level_saved_media_call_sites_are_audited():
         visit_AsyncFunctionDef = visit_FunctionDef
 
         def visit_Call(self, node):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == '_receipt_for_internal_proof':
+                internal_proof_calls.add((self.path.name, '.'.join(self.stack)))
+            if any(kw.arg == '_internal_proof' for kw in node.keywords):
+                internal_proof_flags.add((self.path.name, '.'.join(self.stack)))
             if isinstance(node.func, ast.Name) and node.func.id == 'published_verified':
                 publications.add((self.path.name, '.'.join(self.stack)))
             if (isinstance(node.func, ast.Name) and node.func.id == '_read_bounded'
@@ -482,6 +488,18 @@ def test_low_level_saved_media_call_sites_are_audited():
         Visitor(path).visit(ast.parse(path.read_text(encoding='utf-8')))
     assert found == allowed
     assert bounded_reads == bounded_allowed
+    assert internal_proof_calls == {
+        ('author_storage.py', 'AuthorStorage._proven_archive'),
+        ('managed_downloads.py', 'ManagedPixivDownloads.measure_active_receipt_bytes'),
+        ('managed_downloads.py', 'ManagedPixivDownloads._read_saved_page_proof'),
+        ('managed_quarantine.py', 'ManagedQuarantine.list_entries.work_meta'),
+        ('managed_quarantine.py', 'ManagedQuarantine._relocate_verified_page'),
+        ('managed_quarantine.py', 'ManagedQuarantine.execute'),
+        ('managed_quarantine.py', 'ManagedQuarantine.restore.checked_receipt'),
+    }
+    assert internal_proof_flags == {
+        ('managed_downloads.py', 'ManagedPixivDownloads._receipt_for_internal_proof'),
+    }
     assert publications == {
         ('managed_downloads.py', 'ManagedPixivDownloads._recover_unindexed_author'),
         ('managed_downloads.py', 'ManagedPixivDownloads._run_locked'),
