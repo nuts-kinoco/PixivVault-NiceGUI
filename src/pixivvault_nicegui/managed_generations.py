@@ -99,6 +99,7 @@ _SHARED_ROOT_FILES = frozenset({
     '.pixivvault-network-stop.sqlite3-wal', '.pixivvault-network-stop.sqlite3-shm',
     '.pixivvault-network-stop.sqlite3.lock',
     '.pixivvault-legacy-author-sync.sqlite3', '.pixivvault-legacy-author-sync.sqlite3-journal',
+    '.pixivvault-receipt-verify-cache.json', '.pixivvault-receipt-verify-cache.tmp',
     'pixiv-follow-response-log.jsonl',
 })
 _SHARED_ROOT_DIRS = frozenset({

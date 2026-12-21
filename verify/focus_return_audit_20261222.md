@@ -50,4 +50,15 @@ Custom dismissible surfaces reviewed by source search: `candidate_tags.js` (manu
 
 New observed failures: ranking, saved-folder, and failed-record menu mouse/Escape returned focus to the internal Quasar helper span; candidate-tag popover outside click failed to return to its trigger. The shared menu and candidate popover controllers were changed. Tests cover the corresponding paths and preserving an explicitly chosen outside input.
 
-Native UIA, a full per-constructor behavior matrix, and independent acceptance remain unverified. The startup-media branch test creates synthetic works and images; it is excluded under the active task restriction.
+Integrated candidate test: **93 passed in 156.53s**, including 86 focus cases and
+seven startup/cache cases in `tests/test_startup_media_no_images.py`. The latter
+exercise actual priority scheduling, background chunking/cancellation, and
+receipt cache matching without artwork or image files. Tests ran headlessly
+with Python socket auditing propagated to child processes and browser network
+requests limited to loopback. The focus parent is `30c3faa543d001f07023a08337cc3d420d5f0935`;
+the startup parent is `786fe32b4f1a354a5d221678db16eec5f61a8b84`.
+
+Native UIA, a full per-constructor behavior matrix, and independent acceptance remain
+unverified. Every test in `tests/test_startup_media_optimization.py` uses the
+synthetic-work or image helpers and was not run under the active restriction;
+the seven image-free cases are narrower and do not establish full startup acceptance.
