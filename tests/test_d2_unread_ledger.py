@@ -291,6 +291,72 @@ async def test_unread_tour_freezes_order_and_only_records_displayed_work():
         services.close()
 
 
+async def test_two_windows_keep_tour_order_and_refresh_after_display():
+    from types import SimpleNamespace
+    from nicegui import Client, ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    services = ApplicationServices(3)
+    ids = [work.work_id for work in services.library_snapshot().works[:2]]
+    unread = list(reversed(ids))
+    services._unread_account = lambda: 'user-a'
+    services.new_unread_snapshot = lambda: tuple(unread)
+    services.verified_saved_first_page = lambda wid: 0 if wid in ids else None
+    def displayed(identity):
+        unread.remove(identity.work_id)
+        services._unread_revision += 1
+    services.record_saved_display = displayed
+    first = Client(ui.page('/_d2_unread_window_a'))
+    second = Client(ui.page('/_d2_unread_window_b'))
+    try:
+        with first:
+            a = LibraryView(services)
+            a._saved_display_identity = lambda wid, _page: SimpleNamespace(work_id=wid)
+            await a._refresh_new_unread()
+            await a.start_new_unread_tour()
+        with second:
+            b = LibraryView(services)
+            await b._refresh_new_unread()
+        before = a._viewer_work_ids()
+        with first:
+            a._image_loaded(SimpleNamespace(args=a._image_url))
+            assert a._viewer_work_ids() == before
+        with second:
+            await b._refresh_after_managed_save()
+            assert b.new_unread_filter.text == '新着未読（1件）'
+        with first:
+            a.close_viewer(restore_focus=False)
+            await a._refresh_after_managed_save()
+            assert a.new_unread_filter.text == '新着未読（1件）'
+    finally:
+        first.delete()
+        second.delete()
+        services.close()
+
+
+def test_two_ledger_connections_preserve_read_state_across_restart(tmp_path):
+    from pixivvault_nicegui.unread_ledger import UnreadLedger
+
+    a = UnreadLedger(tmp_path)
+    b = UnreadLedger(tmp_path)
+    try:
+        assert a.initialize('user-a', set(), set(), fully_verified=True)
+        assert a.saved_completion('user-a', 'new', verified=True, available_at='2026-12-22T00:00:00Z')
+        assert b.unread('user-a', {'new'}) == ('new',)
+        assert b.displayed('user-a', 'new', verified=True, displayed_at='2026-12-22T00:01:00Z')
+        assert a.unread('user-a', {'new'}) == ()
+    finally:
+        b.close()
+        a.close()
+    reopened = UnreadLedger(tmp_path)
+    try:
+        assert reopened.unread('user-a', {'new'}) == ()
+        assert not reopened.saved_completion('user-a', 'new', verified=True, available_at='2026-12-23T00:00:00Z')
+    finally:
+        reopened.close()
+
+
 def test_service_connects_completion_and_verified_display_events(tmp_path):
     from threading import RLock
     from types import SimpleNamespace
