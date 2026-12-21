@@ -25,7 +25,8 @@ from .pixiv_read_client import (
     HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
 )
 from .request_policy import (
-    _SerialGetNotSent, serial_get_checkpoint, serial_get_wait,
+    _SerialGetNotSent, borrowed_app_terminal_429, observe_metadata_auto_rate_stop,
+    serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -161,10 +162,6 @@ class OAuthProfile:
 class RateLimited(VaultError):
     def __init__(self,retry_at):super().__init__('rate-limited');self.retry_at=retry_at
 
-class BorrowedRateLimited(VaultError):
-    def __init__(self,retry_at):super().__init__('borrowed-rate-limited');self.retry_at=retry_at
-
-
 def search_params(word,bookmark_min=0,*,sort='popular_desc',r18=False,exclude_ai=False,offset=0,start_date=None,end_date=None):
     if type(word) is not str or not word.strip() or len(word)>1024 or any(ord(c)<32 for c in word):raise VaultError('invalid-search')
     if type(bookmark_min) is not int or bookmark_min<0 or type(offset) is not int or offset<0 or sort not in ('popular_desc','date_desc','date_asc') or type(r18) is not bool or type(exclude_ai) is not bool:raise VaultError('invalid-search')
@@ -252,8 +249,9 @@ class ShaftTransport:
         self._premium_authorized=None
         self._send_admission=None
         self._process_send_admission=None
+        self._borrowed_app_rate_observer=None
+        self._borrowed_app_rate_stopped=threading.Event()
         self._budget=None
-        self.borrowed_429_scope='shared'
         if self._oauth_profiles is not None and (
                 not self._oauth_profiles or any(not isinstance(p,OAuthProfile) for p in self._oauth_profiles)):
             raise VaultError('profile-unavailable')
@@ -290,7 +288,18 @@ class ShaftTransport:
     def bind_process_send_admission(self,check):
         if not callable(check):raise ValueError('process send admission is not callable')
         self._process_send_admission=check
+    def bind_borrowed_app_rate_stop(self,observe):
+        if not callable(observe):raise ValueError('borrowed App stop observation is not callable')
+        self._borrowed_app_rate_observer=observe
+    def _observe_borrowed_app_rate_stop(self):
+        # This callback runs on the parsed status line, while the sealed gate
+        # still owns the attempt. It must not wait for body or socket cleanup.
+        if self._borrowed_app_rate_observer is not None:self._borrowed_app_rate_observer()
+        self._borrowed_app_rate_stopped.set()
+        observe_metadata_auto_rate_stop(429)
     def _check_process_send_admission(self):
+        if self._borrowed_app_rate_stopped.is_set():
+            raise _ScopedReadNotSent('pixiv-network-stopped')
         if self._process_send_admission is not None:
             try:self._process_send_admission()
             except _PeerRateStopped:
@@ -299,10 +308,6 @@ class ShaftTransport:
     def _check_send_admission(self):
         if self._send_admission is not None:self._send_admission()
         self._check_process_send_admission()
-    def set_borrowed_429_scope(self,scope):
-        if scope not in ('shared','account'):raise VaultError('invalid-quota-policy')
-        if scope=='account' and self._budget is None:raise VaultError('premium-budget-unavailable')
-        self.borrowed_429_scope=scope
     @contextmanager
     def borrowed_account(self,account):
         previous=getattr(self._session,'account',None);self._session.account=account
@@ -393,7 +398,8 @@ class ShaftTransport:
         self._check_session()
         route=url.split('?',1)[0]
         public_get=_public_illust_route(url)
-        paced_get=public_get or route in APP_READ_ROUTES
+        borrowed_app=route in APP_READ_ROUTES
+        paced_get=public_get or borrowed_app
         direct_pixiv=paced_get or route==OAUTH
         if not _allowed_route(url):
             raise VaultError('destination-rejected')
@@ -427,9 +433,13 @@ class ShaftTransport:
         send_attempted=False
         unverified_reply=False
         oauth_stop_result=False
+        borrower_stop_observed=False
 
         def observe_status(status, *, complete=True):
-            nonlocal status_seen, status_complete, unverified_reply
+            nonlocal status_seen, status_complete, unverified_reply, borrower_stop_observed
+            if borrowed_app and status == 429 and not borrower_stop_observed:
+                borrower_stop_observed=True
+                self._observe_borrowed_app_rate_stop()
             if status is None:
                 # Some response bytes arrived, but no status was parsed.
                 unverified_reply = status_seen is None
@@ -460,16 +470,17 @@ class ShaftTransport:
 
         admission = serial_get_wait(deadline, self._check_borrowed_send) if paced_get else nullcontext()
         pacing = _BORROWED_GET_ADMISSION.turn(deadline) if paced_get else nullcontext()
+        terminal_429 = borrowed_app_terminal_429() if borrowed_app else nullcontext()
         try:
             if not self._pixiv_stop_bound:
                 # Standalone fakes still exercise the same borrow pacing.
                 if owned_wire:raise VaultError('shared-stop-migration-required')
-                with admission, pacing:
+                with admission, pacing, terminal_429:
                     if reserve is not None:reserve()
                     return self._request_unfenced(method,url,headers,body,
-                        observe_send=observe_send)
+                        observe_status=observe_status,observe_send=observe_send)
             if scope is None:raise VaultError('shared-stop-migration-required')
-            with admission, pacing:
+            with admission, pacing, terminal_429:
                 scope._check_owner()
                 # Only an already validated allowlisted GET with no body can
                 # produce the new before-dispatch read evidence.
@@ -533,9 +544,7 @@ class ShaftTransport:
                             raise _NonfatalCarrier(error, stop_status_unverified=unverified) from None
                         raise
                     challenge=_is_vault_challenge(result.body)
-                    account_quota=(result.status==429 and route in APP_READ_ROUTES
-                        and self.borrowed_429_scope=='account' and not challenge)
-                    if result.status in STOP_STATUSES and not account_quota and not (route==OAUTH and result.status in (400,403) and not challenge):
+                    if result.status in STOP_STATUSES and not (route==OAUTH and result.status in (400,403) and not challenge):
                         oauth_stop_result=route==OAUTH
                         raise HTTPStatusRejected(result.status)
                     return result
@@ -569,8 +578,7 @@ class ShaftTransport:
             fenced=getattr(self.request,'fenced_request',None)
             if epoch is not None:
                 if not callable(fenced):raise VaultError('transport-fence-unavailable')
-                extras=(dict(observe_status=observe_status,observe_send=observe_send,
-                             account_429=self.borrowed_429_scope=='account')
+                extras=(dict(observe_status=observe_status,observe_send=observe_send)
                         if isinstance(self.request,UrlopenVaultRequest) else {})
                 if not isinstance(self.request,UrlopenVaultRequest):observe_send()
                 response=fenced(method,url,headers=headers,body=body,timeout=VAULT_HTTP_TIMEOUT,
@@ -581,6 +589,10 @@ class ShaftTransport:
                 observe_send()
                 response=self.request(method,url,headers=headers,body=body,timeout=VAULT_HTTP_TIMEOUT)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
+            # The native wire has already notified on the status line. The
+            # fallback covers a bounded in-process transport result.
+            if observe_status is not None and response.status == 429:
+                observe_status(429)
             return response
         except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:raise VaultError('transport-failed') from None
@@ -871,6 +883,7 @@ class ShaftTransport:
 
     def _app_read(self,route,access_token,params):
         if route not in APP_READ_ROUTES:raise VaultError('destination-rejected')
+        self._check_process_send_admission()
         profile=self._require_profiles()[0]
         if self._budget is not None:self._budget('borrow',getattr(self._session,'account',None) or 'account:unknown')
         stamp=self.clock().isoformat(timespec='seconds')
@@ -878,19 +891,6 @@ class ShaftTransport:
             'accept-language':'ja','x-client-time':stamp,'x-client-hash':hashlib.md5((stamp+profile.salt).encode('utf-8')).hexdigest(),
             'Authorization':'Bearer '+access_token}
         response=self._request('GET',route+'?'+urlencode(params),headers)
-        if response.status==429 and any(word in json.dumps(response.body).lower() for word in ('captcha','challenge','login_required','login required')):
-            raise VaultError('pixiv-network-stopped')
-        if response.status==429 and self.borrowed_429_scope=='account':
-            now=self.clock().timestamp();seconds=None
-            value=response.headers.get('Retry-After',response.headers.get('retry-after'))
-            try:seconds=float(value)
-            except (ValueError,TypeError):
-                try:
-                    from email.utils import parsedate_to_datetime
-                    seconds=parsedate_to_datetime(value).timestamp()-now
-                except Exception:pass
-            if seconds is None or not math.isfinite(seconds) or seconds<0:seconds=300
-            raise BorrowedRateLimited(min(1e12-1,now+max(1,seconds)))
         if response.status in (401,403,429):raise VaultError('pixiv-network-stopped')
         if response.status==400 and 'invalid_grant' in json.dumps(response.body):raise VaultError('invalid-grant')
         if route==DETAIL and response.status==400:raise VaultError('viewer-read-bad-request')
@@ -908,7 +908,7 @@ def _is_vault_challenge(body):
 class UrlopenVaultRequest:
     """Direct HTTPS only, with a registered raw-socket duplicate before TLS."""
     def fenced_request(self,method,url,*,headers,body,timeout,fence,epoch,validate,
-                       observe_status=None,observe_send=None,account_429=False):
+                       observe_status=None,observe_send=None):
         import socket, ssl
         from .managed_network_stop_gate import STOP_STATUSES
         from .owned_https import ObservedHTTPSConnection, status_line_unverified
@@ -991,7 +991,7 @@ class UrlopenVaultRequest:
             fence.activate(raw,epoch)
             validate()
             tls=ssl.create_default_context()
-            # OAuth 403 and account-scoped GET 429 need body evidence.
+            # Only OAuth 403 needs body evidence; an App 429 always stops.
             # Shaft account-provider responses carry no Pixiv STOP semantics.
             def observe_header(status, *, complete):
                 if observe_status is not None and (complete or status in STOP_STATUSES):
@@ -999,9 +999,12 @@ class UrlopenVaultRequest:
 
             owner = SimpleNamespace(response_started=False, remaining=remaining,
                                     _http_status_observer=observe_header)
+            if route in APP_READ_ROUTES:
+                def before_evidence(status, *, complete):
+                    if status == 429:
+                        observe_header(status, complete=complete)
+                owner._before_stop_evidence = before_evidence
             deferred_stop = 403 if route == OAUTH else None
-            if route in APP_READ_ROUTES and account_429:
-                deferred_stop = 429
             connection = ObservedHTTPSConnection(
                 host, 443, timeout=remaining(), context=tls, owner=owner,
                 pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)

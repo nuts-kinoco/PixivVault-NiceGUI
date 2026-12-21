@@ -60,7 +60,7 @@ def test_real_transport_requires_permission_before_dns(monkeypatch):
     with pytest.raises(VaultError,match='premium-disabled'):
         default_transport().fetch_account(1,'generated-signing-key',{},1000)
 
-def test_application_binds_default_off_gate_and_account_quota_policy(tmp_path):
+def test_application_binds_default_off_gate_and_process_borrower_stop(tmp_path):
     from pixivvault_nicegui.services import ApplicationServices
     from pixivvault_nicegui.external_vault_transport import ShaftTransport
     from test_external_vault import Request,profile
@@ -68,7 +68,7 @@ def test_application_binds_default_off_gate_and_account_quota_policy(tmp_path):
     services=ApplicationServices(external_vault_root=tmp_path/'app-vault',external_vault_transport=transport,external_vault_crypto=FixtureCrypto())
     try:
         assert not services.premium_authorization.status()['enabled']
-        assert transport.borrowed_429_scope=='account'
+        assert transport._borrowed_app_rate_observer.__self__ is services._request_retry
         with pytest.raises(VaultError,match='premium-disabled'):transport.fetch_account(1,'generated',{},1000)
         assert request.calls==[]
     finally:services.close()

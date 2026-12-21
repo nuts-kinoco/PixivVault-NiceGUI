@@ -257,6 +257,16 @@ def single_work_403_was_allowed(error):
     return breaker is not None and getattr(error, '_single_work_403_allowed', None) is breaker
 
 
+@contextmanager
+def borrowed_app_terminal_429():
+    """A borrowed App API response must not inherit an ordinary GET retry."""
+    token = _BOUNDED_GET_RETRY.set(False)
+    try:
+        yield
+    finally:
+        _BOUNDED_GET_RETRY.reset(token)
+
+
 def durable_stop_status(status, *, error=None):
     """An admitted bounded GET owns its 429 retry."""
     if status == 403:
@@ -917,6 +927,10 @@ class RequestRetryPolicy:
         with self._status_lock:
             if self._rate_stopped:
                 raise _PeerRateStopped()
+
+    def observe_borrowed_app_rate_stop(self):
+        """Close process-wide new-send admission on a parsed borrowed App 429."""
+        self._latch_rate_stop(by_cleanup=False)
 
     def require_rate_open(self):
         """Apply the process stop before an authentication recovery can send."""

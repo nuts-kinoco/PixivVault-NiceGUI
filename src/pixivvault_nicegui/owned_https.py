@@ -314,7 +314,12 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
                     deferred = status == self._deferred_stop or self._strict_403_framing
                     if deferred:
                         self._pending_stop = status
-                    self._observe_stop(status, deferred=deferred)
+                    try:
+                        before_evidence = getattr(owner, '_before_stop_evidence', None)
+                        if before_evidence is not None:
+                            before_evidence(status, complete=complete)
+                    finally:
+                        self._observe_stop(status, deferred=deferred)
             finally:
                 # The caller still needs the status to translate I/O errors
                 # if persisting it interrupted the parser.

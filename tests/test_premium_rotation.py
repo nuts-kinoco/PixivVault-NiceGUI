@@ -98,48 +98,50 @@ def test_original_point_three_second_global_cadence(tmp_path):
         assert sum(waits)==pytest.approx(.3)
     finally:g.close();v.close()
 
-def account_policy(v,tmp_path):
+def shared_app_stop_policy(v,tmp_path):
     from test_oauth_send_boundary import owned_scope
     scope=owned_scope(tmp_path)
     v.transport.bind_shared_pixiv_stop(scope)
-    v.transport.set_borrowed_429_scope('account')
     return scope
 
 @pytest.mark.parametrize('seconds',[30,90000])
-def test_account_policy_429_cools_one_actor_and_uses_next_without_clearing_stop(tmp_path,seconds):
+def test_app_429_is_terminal_before_another_account_even_with_retry_after(tmp_path,seconds):
     v,g,r,now,p=pool(tmp_path,[payout(99),payout(100),VaultResponse(429,{}, {'Retry-After':str(seconds)}),VaultResponse(200,{'illusts':[]})])
-    scope=account_policy(v,tmp_path)
-    try:
-        v.refresh(1);v.refresh(2);v.search('sample')
-        assert len(r.calls)==4 and not scope.gate.snapshot().blocked
-        assert v.premium_pool_status()[0]['wait']==seconds
-        assert r.calls[-1][2]['headers']['Authorization']=='Bearer generated-100'
-    finally:g.close();v.close()
-
-def test_account_policy_all_429_stop_after_one_pass(tmp_path):
-    quota=VaultResponse(429,{}, {'Retry-After':'30'})
-    v,g,r,now,p=pool(tmp_path,[payout(99),payout(100),quota,quota])
-    scope=account_policy(v,tmp_path)
+    scope=shared_app_stop_policy(v,tmp_path)
     try:
         v.refresh(1);v.refresh(2)
-        with pytest.raises(VaultError,match='borrow-accounts-cooling-down'):v.search('sample')
-        assert len(r.calls)==4 and not scope.gate.snapshot().blocked
-        with pytest.raises(VaultError):v.search('sample')
-        assert len(r.calls)==4
+        with pytest.raises(VaultError,match='pixiv-network-stopped'):v.search('sample')
+        assert len(r.calls)==3 and scope.gate.snapshot().status_code==429
+        assert r.calls[-1][2]['headers']['Authorization']=='Bearer generated-99'
+        with pytest.raises(VaultError,match='pixiv-network-stopped'):v.search('sample')
+        assert len(r.calls)==3
     finally:g.close();v.close()
 
-def test_account_policy_never_clears_preexisting_common_stop(tmp_path):
+
+def test_app_429_uses_no_account_failure_or_reschedule(tmp_path):
+    quota=VaultResponse(429,{}, {'Retry-After':'30'})
+    v,g,r,now,p=pool(tmp_path,[payout(99),payout(100),quota,quota])
+    scope=shared_app_stop_policy(v,tmp_path)
+    try:
+        v.refresh(1);v.refresh(2)
+        with pytest.raises(VaultError,match='pixiv-network-stopped'):v.search('sample')
+        assert len(r.calls)==3 and scope.gate.snapshot().status_code==429
+        slots=v._snapshot()[1]['slots']
+        assert all(slot.get('consecutive_failures',0)==0 for slot in slots.values())
+    finally:g.close();v.close()
+
+def test_app_policy_never_clears_preexisting_common_stop(tmp_path):
     v,g,r,now,p=pool(tmp_path,[payout(99),payout(100)])
-    scope=account_policy(v,tmp_path)
+    scope=shared_app_stop_policy(v,tmp_path)
     try:
         v.refresh(1);v.refresh(2);scope.gate.trip(429)
         with pytest.raises(VaultError,match='pixiv-network-stopped'):v.search('sample')
         assert len(r.calls)==2 and scope.gate.snapshot().blocked
     finally:g.close();v.close()
 
-def test_account_policy_challenge_429_stops_all_without_rotation(tmp_path):
+def test_app_challenge_429_stops_all_without_rotation(tmp_path):
     v,g,r,now,p=pool(tmp_path,[payout(99),payout(100),VaultResponse(429,{'error':'captcha required'})])
-    scope=account_policy(v,tmp_path)
+    scope=shared_app_stop_policy(v,tmp_path)
     try:
         v.refresh(1);v.refresh(2)
         with pytest.raises(VaultError,match='pixiv-network-stopped'):v.search('sample')

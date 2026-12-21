@@ -74,12 +74,10 @@ def fake_wire(patch, reply, *, before_headers=None, before_body=None):
     return state
 
 
-def borrowed_request(scope, route=RANKING, *, account_429=False):
+def borrowed_request(scope, route=RANKING):
     transport = ShaftTransport(UrlopenVaultRequest(), oauth_profiles=[profile()])
     transport.bind_shared_pixiv_stop(scope)
     transport.bind_premium_authorization(lambda: None)
-    if account_429:
-        transport.borrowed_429_scope = 'account'  # Wire policy already selected by its caller.
     with transport.session_guard(lambda: True):
         method = 'GET' if route == RANKING else 'POST'
         return transport._request(method, route, {}, body=None if method == 'GET' else b'{}')
@@ -104,8 +102,6 @@ def crash_during_response(root, cookie, route, status, phase):
                   **point)
         if route == 'borrowed':
             borrowed_request(scope)
-        elif route == 'account-quota':
-            borrowed_request(scope, account_429=True)
         elif route == 'oauth':
             borrowed_request(scope, OAUTH)
         elif route == 'broker':
@@ -291,7 +287,7 @@ def test_routes_distinguish_partial_status_from_empty_reply(tmp_path, monkeypatc
         scope.require_allowed()
 
 @pytest.mark.parametrize(('route', 'status', 'pending'), [
-    ('account-quota', 429, b'q'), ('oauth', 403, b'c'), ('broker', 429, b''),
+    ('oauth', 403, b'c'), ('broker', 429, b''),
 ])
 def test_body_dependent_result_survives_as_unclassified_until_owner_exits(tmp_path, route, status, pending):
     scope = generated_shared_scope(tmp_path)
@@ -306,7 +302,7 @@ def test_body_dependent_result_survives_as_unclassified_until_owner_exits(tmp_pa
 
 
 @pytest.mark.parametrize(('route', 'status', 'pending'), [
-    (RANKING, 429, b'q'), (OAUTH, 403, b'c'),
+    (RANKING, 429, b'9'), (OAUTH, 403, b'c'),
 ])
 @pytest.mark.parametrize('challenge', [False, True])
 def test_classifies_vault_body_before_teardown(tmp_path, monkeypatch, route, status, pending, challenge):
@@ -336,17 +332,18 @@ def test_classifies_vault_body_before_teardown(tmp_path, monkeypatch, route, sta
 
     state = fake_wire(monkeypatch, wire, before_body=inspect_pending)
     monkeypatch.setattr(SocketFence, 'cleanup', inspect_cleanup)
-    if challenge:
+    terminal = status == 429 or challenge
+    if terminal:
         with pytest.raises(VaultError, match='pixiv-network-stopped'):
-            borrowed_request(scope, route, account_429=True)
+            borrowed_request(scope, route)
         with pytest.raises(ManagedNetworkStopped) as stopped:
             scope.require_allowed()
         assert stopped.value.status_code == status
     else:
-        assert borrowed_request(scope, route, account_429=True).status == status
+        assert borrowed_request(scope, route).status == status
         scope.require_allowed()
     assert failed_preview and sum(part.startswith((b'GET ', b'POST ')) for part in state.sends) == 1
-    assert observed == [({403: b'3', 429: b'9'}[status] if challenge else pending)]
+    assert observed == [({403: b'3', 429: b'9'}[status] if terminal else pending)]
 
 
 def hold_unverified_cleanup(root, ready, fail_late_open):

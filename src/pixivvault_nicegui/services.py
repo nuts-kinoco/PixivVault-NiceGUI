@@ -1033,6 +1033,8 @@ class ApplicationServices:
                 if callable(bind_stop):bind_stop(shared_network_stop_scope)
                 bind_process_send=getattr(self.external_vault.transport, 'bind_process_send_admission', None)
                 if callable(bind_process_send):bind_process_send(self._request_retry.require_new_send_open)
+                bind_app_stop=getattr(self.external_vault.transport, 'bind_borrowed_app_rate_stop', None)
+                if callable(bind_app_stop):bind_app_stop(self._request_retry.observe_borrowed_app_rate_stop)
                 from .premium_gate import PremiumAuthorization
                 self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
                 self.external_vault.premium_authorization=self.premium_authorization
@@ -1043,11 +1045,6 @@ class ApplicationServices:
                 self.external_vault.set_refresh_interval_provider(
                     lambda: self.preferences.get_setting('nana7mi_shaft_refresh_interval_hours','24')
                     if self.preferences is not None and not self.closing else None)
-                # Explicit borrowed-account policy: only a resolved App GET
-                # 429 cools that borrower. Existing user-wide STOP remains
-                # authoritative; own-account/OAuth/401/403 are unchanged.
-                quota_policy=getattr(self.external_vault.transport,'set_borrowed_429_scope',None)
-                if callable(quota_policy):quota_policy('account')
                 from .pixiv_read_client import VaultImageReader
                 self._vault_images = VaultImageReader(self.external_vault, self._public_images)
                 if self.ranking_source is not None:

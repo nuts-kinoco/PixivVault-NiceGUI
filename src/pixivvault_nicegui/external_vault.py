@@ -1541,18 +1541,6 @@ class ExternalVaultService:
                             result=dict(result,_borrow_warning='expired-payout' if 'expired-payout' in payout_errors else '')
                         return result
                     except Exception as error:
-                        if isinstance(error,VaultError) and error.code=='borrowed-rate-limited':
-                            if self._request_budget is None:raise VaultError('premium-budget-unavailable') from None
-                            self._request_budget.cooldown(slot,error.retry_at)
-                            if pinned:
-                                paging_error=VaultError('paging-account-unavailable')
-                                paging_error.retry_at=error.retry_at
-                                raise paging_error from None
-                            if bounded_read:
-                                raise
-                            next_uid=self._select(data)
-                            if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
-                            uid=next_uid;continue
                         if isinstance(error,VaultError) and error.code=='account-cooldown':
                             if pinned:
                                 paging_error=VaultError('paging-account-unavailable')
@@ -1561,13 +1549,11 @@ class ExternalVaultService:
                             next_uid=self._select(data)
                             if next_uid is None:raise VaultError('borrow-accounts-cooling-down') from None
                             uid=next_uid;continue
-                        if isinstance(error,_ScopedReadNotSent) and error.code == 'pixiv-network-stopped':
-                            raise
                         if isinstance(error,VaultError) and error.code in (
-                                'read-deadline','vault-closing','stale-page','stale-session','premium-disabled'):
+                                'pixiv-network-stopped','read-deadline','vault-closing',
+                                'stale-page','stale-session','premium-disabled'):
                             raise
-                        if bounded_read and isinstance(error, VaultError) and error.code in (
-                                'pixiv-network-stopped','pixiv-network-busy'):
+                        if bounded_read and isinstance(error, VaultError) and error.code == 'pixiv-network-busy':
                             raise
                         slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
                         invalid=isinstance(error,VaultError) and error.code=='invalid-grant'
