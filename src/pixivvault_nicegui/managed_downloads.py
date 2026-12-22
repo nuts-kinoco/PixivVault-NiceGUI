@@ -1849,9 +1849,6 @@ class ManagedPixivDownloads:
                 repair_snapshot = self._exclusion_repair_snapshot(record, previous, work_state_token)
             stage = _SaveStage.IDENTITY
             account = self.client.verify_identity()
-            before_baseline = getattr(self, '_before_save_unread_baseline', None)
-            if callable(before_baseline):
-                before_baseline()
             from .account_scope import AccountScope
             download_scope = AccountScope(account, self.client) if hasattr(self.client, "_verified_identity") else None
             context.checkpoint()
@@ -1873,6 +1870,11 @@ class ManagedPixivDownloads:
                         context.progress(record.page_count, record.page_count)
                         self._cleanup_job_partials(job_id, record.remote_id)
                         return recovered
+            # A reused/adopted receipt is not a first save. The unread observer
+            # only sees this attempt on the ordinary path to a new publication.
+            before_baseline = getattr(self, '_before_save_unread_baseline', None)
+            if callable(before_baseline):
+                before_baseline(record.remote_id, job_id, getattr(job, 'attempt', None), previous is None)
             stage = _SaveStage.PAGE_LOOKUP
             urls = self.client.get_artwork_original_pages(job.target_id)
             context.checkpoint()

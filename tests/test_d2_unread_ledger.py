@@ -440,13 +440,14 @@ def test_service_connects_completion_and_verified_display_events(tmp_path, monke
         assert services.schedule_unread_initialization()
         drain()
         assert services.new_unread_snapshot() == ()
+        services._prepare_unread_baseline('new', 'job-new', 1, True)
         entries['new'] = {'relative_receipt': 'new-r', 'sha256': 'new-g'}
         revision[0] = 'v2'
         state.mark('image', 'new', VERIFIED, generation=('new-r', 'new-g'))
 
         def finish(relative):
             services._managed_job_finished(SimpleNamespace(state='done', kind='pixiv-illust',
-                                                           target_id='new', result=relative))
+                                                           target_id='new', result=relative, job_id='job-new', attempt=1))
 
         if race == 'unrelated':
             ledger = services._unread_ledger
@@ -496,13 +497,18 @@ def test_service_connects_completion_and_verified_display_events(tmp_path, monke
             state.finish_pending('image', 'new', ('new-r', 'new-g'), VERIFIED)
             services.schedule_unread_initialization()
         drain()
-        assert services.new_unread_snapshot() == ('new',)
-        relative, generation = entries['new'].values()
         if race == 'superseded':
+            # The replacement did not begin a first save; its repeat terminal event is not new.
             stale = ManagedPageIdentity('new', 0, 1, 'author', 'new-r', 'new-g', 'token-new')
             assert services.record_saved_display(stale)
             drain()
-            assert services.new_unread_snapshot() == ('new',)
+            assert services.new_unread_snapshot() == ()
+            assert services._unread_ledger._conn.execute(
+                "SELECT available_at,read_at FROM seen WHERE account='user-a' AND work_id='new'"
+            ).fetchone() == (None, None)
+            return
+        assert services.new_unread_snapshot() == ('new',)
+        relative, generation = entries['new'].values()
         identity = ManagedPageIdentity('new', 0, 1, 'author', relative, generation, 'token-new')
         if race == 'deferred':
             state.mark('image', 'new', PENDING, generation=(relative, generation))

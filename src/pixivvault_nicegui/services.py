@@ -306,6 +306,8 @@ class ApplicationServices:
         self._unread_ledger = None
         self._unread_coordinator = None
         self._unread_pending = {}
+        self._unread_attempt = None
+        self._unread_baseline_due = False
         self._unread_revision = 0
         self.local_tag_view = None
         self._failure_actions_lock = RLock()
@@ -1853,7 +1855,7 @@ class ApplicationServices:
                 self._unread_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-unread')
             pending = getattr(self, '_unread_init_future', None)
             if not force and action == 'initialize' and pending is not None and not pending.done():
-                if not pending.running() or not self._unread_pending:
+                if not pending.running() or not (self._unread_pending or getattr(self, '_unread_baseline_due', False)):
                     return None
             future = self._unread_executor.submit(self._run_unread_action, binding, action, work_id, stamp, identity)
             if action == 'initialize':
@@ -1863,10 +1865,10 @@ class ApplicationServices:
     def _schedule_unread(self, action, work_id=None, identity=None):
         return self._schedule_unread_future(action, work_id, identity) is not None
 
-    def _prepare_unread_baseline(self):
-        """Ensure the pre-save verified baseline is committed before a save writes."""
+    def _prepare_unread_baseline(self, work_id, job_id, attempt, fresh):
+        """Bind one ordinary publication attempt and try to commit its pre-save baseline."""
         try:
-            future = self._schedule_unread_future('initialize', force=True)
+            future = self._schedule_unread_future('before_save', work_id, (job_id, attempt, fresh), force=True)
             if future is not None:
                 future.result()
         except Exception:
@@ -1881,7 +1883,30 @@ class ApplicationServices:
         if not current():
             return
         pending = self._unread_pending
-        if action != 'initialize':
+        writer = self.managed_downloads
+        ticket = getattr(self, '_unread_attempt', None)
+        if ticket is not None and (ticket[0] != binding or ticket[1] is not writer):
+            self._unread_attempt = ticket = None
+        if action == 'before_save':
+            job_id, attempt, fresh = identity
+            # Only this exact attempt may claim its absent target. A full-catalog
+            # checkpoint would accidentally grant later, unrelated completions.
+            self._unread_attempt = None
+            if fresh is True:
+                try:
+                    if writer._generations.current(work_id, recover=False) is None:
+                        self._unread_attempt = binding, writer, (job_id, attempt), work_id
+                except (sqlite3.Error, OSError, RuntimeError, ValueError):
+                    pass
+        elif action == 'terminal':
+            token, proof = identity
+            eligible = ticket is not None and ticket[2:] == (token, work_id)
+            if eligible:
+                self._unread_attempt = None
+            if proof is not None:
+                action = 'completion'
+                identity = (*proof[:2], eligible and proof[2] is True)
+        if action in ('completion', 'display'):
             key = work_id, action, identity
             queued = pending.get(key)
             if queued is None or queued[0] != binding:
@@ -1892,10 +1917,23 @@ class ApplicationServices:
                 self._unread_ledger = ledger
                 self._unread_coordinator = UnreadCoordinator(ledger, self.managed_downloads, self._unread_account)
             coordinator = self._unread_coordinator
-            initialized = (False if self._unread_ledger.initialized(binding[1])
-                           else coordinator.initialize())
+            initialized = False
+            if not self._unread_ledger.initialized(binding[1]):
+                self._unread_baseline_due = True
+                for (wid, event, proof), (bind, when) in tuple(pending.items()):
+                    if bind == binding and event == 'completion' and current():
+                        generation = proof[:2] if proof[2] is True and proof[1] is not None else None
+                        if self._unread_ledger.remember_before_baseline(binding[1], wid, generation, when):
+                            # No repeated O(n) journal writes/replay after the atomic baseline.
+                            pending.pop((wid, event, proof))
+                # If the target already landed but its terminal callback has not
+                # arrived, the full scan must not swallow it into ordinary seen.
+                # The before-save call itself is synchronous, prior to any write.
+                if getattr(self, '_unread_attempt', None) is None or action == 'before_save':
+                    initialized = coordinator.initialize()
             if not current() or not self._unread_ledger.initialized(binding[1]):
                 return
+            self._unread_baseline_due = False
             changed = False
             waiting = set()
             for key, (owner, observed_at) in tuple(pending.items()):
@@ -3603,14 +3641,15 @@ class ApplicationServices:
 
     def _managed_job_finished(self, job):
         # This callback runs on the single static queue worker after commit.
+        if (getattr(job, 'kind', None) == 'pixiv-illust' and self.discovery_root is not None
+                and self.managed_downloads is not None and not self.closing):
+            from .unread_ledger import saved_completion_proof
+            wid = str(job.target_id)
+            proof = (saved_completion_proof(self.managed_downloads, wid, getattr(job, 'result', None))
+                     if job.state == 'done' else None)
+            token = (getattr(job, 'job_id', None), getattr(job, 'attempt', None))
+            self._schedule_unread('terminal', wid, (token, proof))
         if job.state == 'done':
-            if (getattr(job, 'kind', None) == 'pixiv-illust' and self.discovery_root is not None
-                    and self.managed_downloads is not None and not self.closing):
-                from .unread_ledger import saved_completion_proof
-                work_id = str(job.target_id)
-                proof = saved_completion_proof(self.managed_downloads, work_id, getattr(job, 'result', None))
-                if proof is not None:
-                    self._schedule_unread('completion', work_id, proof)
             self._managed_save_revision += 1
             self.sync_saved_tag_backfill()
 
@@ -3993,7 +4032,7 @@ class ApplicationServices:
             return 0, (), True
         else:
             result = self.managed_downloads.verify_works_batch(work_ids, stop_check=stop_check, flush=flush)
-        if not result[2] and getattr(self, '_unread_pending', None):
+        if not result[2] and (getattr(self, '_unread_pending', None) or getattr(self, '_unread_baseline_due', False)):
             self.schedule_unread_initialization()
         return result
 
