@@ -1216,6 +1216,11 @@ def _run(config, argv, progress, owner_cleanup):
         try:
             store = NativeProfileStore(config.profile_root)
         except (NativeProfileError, OSError):
+            if new_profile:
+                from .native_startup import NativeProfileLocationError, show_profile_location_error
+                show_profile_location_error(NativeProfileLocationError(
+                    '起動設定を作成できません。設定フォルダーへの書き込み権限と空き容量を確認してください。'))
+                return 2
             return _run_unavailable_profile(config, progress, owner_cleanup)
         except Exception:
             if new_profile:
