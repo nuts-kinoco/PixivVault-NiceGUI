@@ -19,6 +19,10 @@ class SaveDrainError(ValueError):
     """The old writer or the saved handoff cannot be verified."""
 
 
+class SaveRootLeaseUnavailable(SaveDrainError):
+    """Initial writer ownership could not be acquired or verified."""
+
+
 class SaveRootLease:
     """An open OS lock on the owned directory's physical lock file."""
 
@@ -39,7 +43,7 @@ class SaveRootLease:
             self.check()
         except (ValueError, OSError):
             self.close()
-            raise SaveDrainError('保存先の書き込み所有を確認できません。') from None
+            raise SaveRootLeaseUnavailable('保存先の書き込み所有を確認できません。') from None
 
     def check(self):
         if self._handle is None:

@@ -1576,11 +1576,22 @@ def _run(config, argv, progress, owner_cleanup):
         else:
             from .pixiv_read_client import CookieSourceRejected
             from .legacy_library_copies import LegacyCopyError
+            from .native_save_drain import SaveRootLeaseUnavailable
             try:
                 register_pages(**registration)
                 _candidate_service = getattr(_owned_app.state, _SERVICE_KEY, None)
                 if _candidate_service is not _prior_service:
                     _launched_service = _candidate_service
+            except SaveRootLeaseUnavailable:
+                if not config.native or native_profile is None:
+                    raise
+                from .native_startup import show_profile_location_error
+                progress.close()
+                show_profile_location_error(
+                    '保存先への書き込みを確保できなかったため、起動を中止しました。\n'
+                    '同じ保存先を使う PixivVault が開いていれば、作業を終えて通常終了してから起動し直してください。'
+                    '他に起動していなければ、保存先の接続と書き込み権限を確認してください。')
+                return 2
             except LegacyCopyError as copy_error:
                 if native_profile is None:
                     print(str(copy_error), file=sys.stderr)
