@@ -330,6 +330,13 @@ class ShaftTransport:
             return {'state':'unavailable','status_code':None}
         return {'state':'stopped' if state.blocked else 'clear',
                 'status_code':state.status_code if state.blocked else None}
+    def check_premium_probe(self):
+        self._check_send_admission()
+        if self.revocation_unverified:raise VaultError('socket-shutdown-unverified')
+        state=self.inspect_network_stop()['state']
+        if state!='clear':
+            raise VaultError('pixiv-network-stopped' if state=='stopped' else 'borrow-stop-unverified')
+
     @contextmanager
     def session_guard(self,valid):
         previous=getattr(self._session,'valid',None);old_epoch=getattr(self._session,'socket_epoch',None)
@@ -451,6 +458,7 @@ class ShaftTransport:
         def observe_send():
             nonlocal send_attempted
             self._check_process_send_admission()
+            if self._premium_authorized is not None:self._premium_authorized()
             if paced_get:
                 serial_get_checkpoint(deadline)
                 _BORROWED_GET_ADMISSION.sent()
@@ -607,7 +615,7 @@ class ShaftTransport:
         return digest is not None and (
                 (slot is not None and digest in slot.get('rejected_refresh_hashes',[]))
                 or (rejected is not None and rejected(digest)))
-    def _refresh_oauth(self,refresh_token,slot=None):
+    def _refresh_oauth(self,refresh_token,slot=None,*,single_attempt=False):
         configured = self._require_profiles()
         if self._payout_credential_rejected(refresh_token,slot):
             # Known invalid_grant from this vault, including its other UIDs.
@@ -615,7 +623,10 @@ class ShaftTransport:
             raise VaultError('refresh-token-rejected')
         digest=hashlib.sha256(refresh_token.encode('utf-8')).hexdigest() if type(refresh_token) is str else None
         with self._oauth_profile_lock:
-            profiles=sorted(enumerate(configured),key=lambda item:item[0] in self._oauth_rejected_profiles)
+            if single_attempt:
+                profiles=[item for item in enumerate(configured) if item[0] not in self._oauth_rejected_profiles][:1]
+            else:
+                profiles=sorted(enumerate(configured),key=lambda item:item[0] in self._oauth_rejected_profiles)
         for profile_index,profile in profiles:
             body=urlencode({'grant_type':'refresh_token','refresh_token':refresh_token,'client_id':profile.client_id,
                 'client_secret':profile.client_secret,'include_policy':'true'}).encode('ascii')
@@ -624,7 +635,7 @@ class ShaftTransport:
                 # A shared STOP/storage fault after send can surface only
                 # while releasing the gate. Do not send the same OAuth
                 # refresh through a second profile after that outcome.
-                if (isinstance(error, _ScopedReadNotSent)
+                if (single_attempt or isinstance(error, _ScopedReadNotSent)
                         or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
                                           'pixiv-outcome-uncertain','pixiv-network-stopped',
                                           'oauth-send-fence-failed','oauth-result-fence-failed')):
@@ -643,12 +654,16 @@ class ShaftTransport:
                 raise VaultError('invalid-grant')
             if 200<=response.status<300 and token_fields(response.body).get('access_token'):
                 token=token_fields(response.body)
+                online=online_fields(response.body)
+                premium=online.get('user',{}).get('is_premium')
+                if type(premium) is bool:token['is_premium']=premium
                 # Reuse the vault's token-field validation before declaring
                 # success known. Malformed credential replies stay fenced.
                 try:validate_token_fields(token)
                 except VaultError:pass
                 else:self._oauth_result_known(token)
-                return token,online_fields(response.body)
+                if premium is False:raise VaultError('not-premium')
+                return token,online
             if isinstance(self.request,UrlopenVaultRequest) and 200<=response.status<300:
                 raise VaultError('pixiv-outcome-uncertain')
             # A complete HTTP error reply is a known rejected refresh. Keep only
@@ -656,13 +671,20 @@ class ShaftTransport:
             self._oauth_result_known()
         raise VaultError('oauth-failed')
     def fetch_account(self,request_uid,secret,slot,now):
+        return self._fetch_account(request_uid,secret,slot,now,single_attempt=False)
+
+    def fetch_probe_account(self,request_uid,secret,slot,now):
+        return self._fetch_account(request_uid,secret,slot,now,single_attempt=True)
+
+    def _fetch_account(self,request_uid,secret,slot,now,*,single_attempt):
         self._require_profiles()
         # Match the original product: request a Shaft payout first. Only
         # refresh the credential returned by an expired/short payout below.
         # The service's durable unknown-send fence remains authoritative.
-        try:self._flush_invalid_reports()
-        except _SharedGateBusy:raise _FirstPayoutGateBusy() from None
-        for attempt in range(2):
+        if not single_attempt:
+            try:self._flush_invalid_reports()
+            except _SharedGateBusy:raise _FirstPayoutGateBusy() from None
+        for attempt in range(1 if single_attempt else 2):
             if slot.get('payout_not_before',0)>now:raise RateLimited(slot['payout_not_before'])
             reserve=(lambda:self._budget('payout',request_uid)) if self._budget is not None else None
             try:
@@ -672,6 +694,7 @@ class ShaftTransport:
                     raise _FirstPayoutGateBusy() from None
                 raise
             if response.status==429:raise RateLimited(quota_retry_at(response.body,now))
+            if response.status in (400,401,403):raise VaultError('payout-auth-rejected')
             if not 200<=response.status<300:raise VaultError('payout-failed')
             body=response.body;account=body.get('account',{});token=token_fields(account)
             slot['payout_not_before']=quota_retry_at(body,now,default=0)
@@ -679,26 +702,35 @@ class ShaftTransport:
             if expiry is None:
                 duration=token.get('expires_in')
                 if type(duration) in (int,float) and math.isfinite(duration) and duration>0:expiry=(now+duration)*1000
-            left=None if expiry is None else expiry/1000-now;threshold=max(300,remaining(slot,now) or 0)
+            left=None if expiry is None else expiry/1000-now
+            threshold=300 if single_attempt else max(300,remaining(slot,now) or 0)
             # Top-level uid is the requester; never report it as the borrower.
             user=account.get('user') if type(account) is dict else None
             borrowed_uid=_uid(user.get('id')) if type(user) is dict else None
-            if type(user) is dict and user.get('is_premium') is False:raise VaultError('not-premium')
+            premium=user.get('is_premium') if type(user) is dict else None
+            if premium is False:raise VaultError('not-premium')
+            if type(premium) is bool:token['is_premium']=premium
             refresh=account.get('refresh_token') if type(account) is dict else None
             if self._payout_credential_rejected(refresh,slot):
                 continue
-            if body.get('expired') or (left is not None and left<=threshold):
+            needs_evidence=single_attempt and premium is not True and bool(refresh)
+            if body.get('expired') or (left is not None and left<=threshold) or needs_evidence:
                 if not refresh or slot.get('require_fresh_payout'):
                     if not attempt:continue
                     raise VaultError('expired-payout')
-                try:token,online=self._refresh_oauth(refresh,slot)
+                try:
+                    token,online=(self._refresh_oauth(refresh,slot,single_attempt=True) if single_attempt
+                                  else self._refresh_oauth(refresh,slot))
                 except VaultError as error:
                     if (isinstance(error, _ScopedReadNotSent)
                             or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
                                               'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
                                               'oauth-result-fence-failed','rejected-history-unavailable')):
                         raise
-                    if error.code=='invalid-grant':self._report_invalid(secret,borrowed_uid,refresh,slot,now)
+                    if error.code=='not-premium':raise
+                    if error.code=='invalid-grant':
+                        self._report_invalid(secret,borrowed_uid,refresh,slot,now,defer=single_attempt)
+                    if single_attempt:raise
                     if not attempt:continue
                     raise VaultError('expired-payout') from None
                 duration=token.get('expires_in')
@@ -706,23 +738,26 @@ class ShaftTransport:
                 borrowed_uid=_uid(online.get('user',{}).get('id')) or borrowed_uid
                 if borrowed_uid is not None:
                     self.queue_online(secret,borrowed_uid,online,now)
-                    try:
-                        self.online_tick(now)
-                    except _ScopedReadNotSent:
-                        # The payout completed. Its optional report can wait
-                        # for the keeper if this view no longer admits a send.
-                        pass
+                    if not single_attempt:
+                        try:
+                            self.online_tick(now)
+                        except _ScopedReadNotSent:
+                            # Its optional report can wait for the keeper.
+                            pass
             if not token.get('access_token'):raise VaultError('invalid-payout')
             token.update(token_expires_at_ms=expiry,account_uid=borrowed_uid,payout_not_before=slot['payout_not_before'])
             return token
         raise VaultError('expired-payout')
-    def _report_invalid(self,secret,account_uid,refresh,slot,now):
+    def _report_invalid(self,secret,account_uid,refresh,slot,now,*,defer=False):
         if _uid(account_uid) is None:return
         digest=hashlib.sha256(refresh.encode('utf-8')).hexdigest()
         if digest==slot.get('reported_refresh_hash') or slot.get('backoff_until',0)>now:return
         key=account_uid,digest
         with self._online_lock:
             if key in self._pending_invalid:return
+            if defer:
+                self._pending_invalid[key]=_PendingInvalid(secret)
+                return
             generation=self._online_generation
         try:self._signed(INVALID,{'uid':account_uid,'refreshTokenHash':digest},secret)
         except (_SharedGateBusy, _ScopedReadNotSent):

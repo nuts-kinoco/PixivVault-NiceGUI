@@ -33,9 +33,9 @@ VAULT_SHUTDOWN_TIMEOUT = VAULT_HTTP_TIMEOUT + 2.0
 VERIFY = b'nana7mi-vault-verify-v1'
 ENCRYPT = b'nana7mi-vault-encrypt-v1'
 TOKEN_FIELDS = ('access_token', 'refresh_token', 'expires_in', 'token_type')
-MANAGED_FIELDS = ('backoff_until','payout_not_before','last_fetch_at','last_refresh_attempt_at','consecutive_failures','reported_refresh_hash','rejected_refresh_hashes','account_uid','token_expires_at_ms','token_fetched_at')
+MANAGED_FIELDS = ('backoff_until','payout_not_before','last_fetch_at','last_refresh_attempt_at','consecutive_failures','reported_refresh_hash','rejected_refresh_hashes','account_uid','token_expires_at_ms','token_fetched_at','is_premium')
 KNOWN_RESULT_SLOT_FIELDS = frozenset(TOKEN_FIELDS + (
-    'token_expires_at_ms','token_fetched_at','account_uid',
+    'token_expires_at_ms','token_fetched_at','account_uid','is_premium',
     'rejected_refresh_hashes','oauth_send_pending','oauth_send_digest'))
 
 class VaultError(ValueError):
@@ -172,6 +172,7 @@ def normalize_data(data):
         raw=slots.get(str(uid),data if data.get('shaft_uid')==uid else {})
         if type(raw) is not dict:raise VaultError('invalid-vault')
         slot={k:raw[k] for k in TOKEN_FIELDS+MANAGED_FIELDS if k in raw}
+        if type(slot.get('is_premium')) is not bool:slot.pop('is_premium',None)
         # Local-only write-ahead fence. Never accept this field from an OAuth reply.
         for field in ('oauth_send_pending', 'require_fresh_payout'):
             if field in raw:
@@ -538,7 +539,7 @@ class ExternalVaultService:
                 self._data=data;self._key=key;self._meta=meta;self._revision=revision;self._epoch+=1
     def _require_premium(self):
         gate=getattr(self,'premium_authorization',None)
-        if gate is not None:gate.require_enabled()
+        if gate is not None:gate.require_borrow_authorized()
     def _require_running(self):
         with self._shutdown_condition:
             if self._shutdown_deadline is not None:raise VaultError('vault-closing')
@@ -808,7 +809,7 @@ class ExternalVaultService:
                 slot['require_fresh_payout']=True
             if slot.get('refresh_token'):
                 digests.append(hashlib.sha256(slot['refresh_token'].encode('utf-8')).hexdigest())
-            for field in TOKEN_FIELDS+('account_uid','token_expires_at_ms','token_fetched_at'):
+            for field in TOKEN_FIELDS+('account_uid','token_expires_at_ms','token_fetched_at','is_premium'):
                 slot.pop(field,None)
         if digests:self._compact_rejections(data,self._key,extra_digests=digests)
 
@@ -1034,13 +1035,13 @@ class ExternalVaultService:
         elif last:_,uid,index=max(last)
         else:return None
         self._round=(index+1)%len(uids);return uid
-    def _refresh(self,epoch,data,uid=None,proactive=False):
+    def _refresh(self,epoch,data,uid=None,proactive=False,*,probe=False):
         self._require_running()
         try:
-            self._refresh_account(epoch,data,uid,proactive)
+            self._refresh_account(epoch,data,uid,proactive,probe=probe)
         finally:
             self._finish_oauth()
-    def _refresh_account(self,epoch,data,uid,proactive):
+    def _refresh_account(self,epoch,data,uid,proactive,*,probe=False):
         self._require_premium()
         if self.transport is None:raise VaultError('transport-unavailable')
         configuration_error=getattr(self.transport,'configuration_error',None)
@@ -1061,7 +1062,7 @@ class ExternalVaultService:
         # falsely persisting it would lock the vault on every restart.
         guard=getattr(self.transport,'session_guard',None)
         clear_pending=getattr(self.transport,'clear_pending',None)
-        fetch_account=getattr(self.transport,'fetch_account',None)
+        fetch_account=getattr(self.transport,'fetch_probe_account' if probe else 'fetch_account',None)
         if not all(callable(value) for value in (guard,clear_pending,fetch_account)):
             raise VaultError('transport-fence-unavailable')
         # Enter the local-only session fence before publishing the pending
@@ -1137,9 +1138,11 @@ class ExternalVaultService:
                 duration=token.get('expires_in')
                 lifetime=duration if type(duration) in (int,float) and math.isfinite(duration) and duration>0 else None
                 # Preserve the existing short-payout rejection/old-token rule.
-                if lifetime is None or lifetime>max(30,oldleft or 0):
+                if lifetime is None or lifetime>(30 if probe else max(30,oldleft or 0)):
                     normal_result=True
                     slot.update({k:token[k] for k in TOKEN_FIELDS if k in token})
+                    slot.pop('is_premium',None)
+                    if type(token.get('is_premium')) is bool:slot['is_premium']=token['is_premium']
                     slot['token_expires_at_ms']=(now+lifetime)*1000 if lifetime is not None else None
                     slot['token_fetched_at']=now
                     slot.pop('account_uid',None)
@@ -1199,17 +1202,19 @@ class ExternalVaultService:
             incoming={k:result[k] for k in TOKEN_FIELDS+MANAGED_FIELDS if k in result}
             if not incoming.get('access_token'):raise VaultError('invalid-response')
             candidate=copy.deepcopy(data)
+            candidate['slots'][str(uid)].pop('is_premium',None)
             candidate['slots'][str(uid)].update(incoming)
             try:normalize_data(candidate)
             except VaultError:raise VaultError('invalid-token-fields') from None
             newleft=remaining(incoming,now)
-            if newleft is not None and newleft<=max(30,oldleft or 0):
+            if newleft is not None and newleft<=(30 if probe else max(30,oldleft or 0)):
                 # A fully validated payout has a known outcome, even when its
                 # lifetime is too short to replace the current token. Keep
                 # rejecting the payout but do not label this observed response
                 # as an uncertain in-flight OAuth request across restarts.
                 slot['oauth_send_pending']=False
                 raise VaultError('short-payout')
+            slot.pop('is_premium',None)
             slot.update(incoming);slot.update(last_fetch_at=now,token_fetched_at=now,consecutive_failures=0,backoff_until=0)
             # A complete account result also resolves conservative transports.
             slot['oauth_send_pending']=False
@@ -1237,6 +1242,8 @@ class ExternalVaultService:
             # quota or credential outcome already observed earlier.
             if not isinstance(error, _ScopedReadNotSent):
                 slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
+            if isinstance(error,VaultError) and error.code=='not-premium':
+                slot['is_premium']=False
             retry=getattr(error,'retry_at',None)
             if type(retry) in (int,float) and math.isfinite(retry):slot['backoff_until']=max(now,retry)
             try:self._publish(epoch,data)
@@ -1306,7 +1313,8 @@ class ExternalVaultService:
             _,ready,wait=keeper_plan(self._data,self.clock(),self._refresh_interval_hours())
             return min(default,1 if ready else wait)
     def start_keeper(self,*,expected_epoch=None):
-        self._require_premium()
+        gate=getattr(self,'premium_authorization',None)
+        if gate is not None:gate.require_enabled()
         with self._mutex, self._unlock_intent_lock:
             self._require_running()
             if expected_epoch is not None and expected_epoch!=self._unlock_intent_epoch:raise VaultError('stale-session')
@@ -1333,6 +1341,66 @@ class ExternalVaultService:
                     except Exception:wait=300
                     if stop.wait(max(1,min(wait,900))):return
             self._keeper=threading.Thread(target=run,name='pixivvault-external-token-keeper',daemon=True);self._keeper.start()
+    def probe_premium_search(self):
+        """Verify one slot and one search without paging, caching, or retries."""
+        from .external_vault_transport import search_params
+        from .pixiv_read_client import _READ_DEADLINE
+
+        gate=self.premium_authorization
+        gate.require_verification()
+        transport=self.transport
+        check=getattr(transport,'check_premium_probe',None)
+        if not callable(check):raise VaultError('transport-unavailable')
+        if not self._busy.acquire(False):raise VaultError('busy')
+        try:
+            check()
+            epoch,data=self._snapshot()
+            slots=data['slots']
+            if any(slot.get('oauth_send_pending') for slot in slots.values()):
+                raise VaultError('oauth-review-required')
+            now=self.clock()
+            def usable(slot):
+                lifetime=remaining(slot,now)
+                return (slot.get('access_token') and (lifetime is None or lifetime>0)
+                        and slot.get('consecutive_failures',0)<3)
+
+            cached=[uid for uid in data['shaft_uids'] if usable(slots[str(uid)])]
+            verified=next((uid for uid in cached if slots[str(uid)].get('is_premium') is True),None)
+            uid=verified or (cached[0] if cached else data['shaft_uids'][0])
+            slot=slots[str(uid)]
+            if slot.get('is_premium') is False:raise VaultError('not-premium')
+            fetch=verified is None
+            budget=self._request_budget
+            if budget is not None:budget.check_probe(uid,slot,fetch=fetch)
+            if fetch:
+                _check_scoped_read_before_send(_READ_DEADLINE.get())
+                self._refresh(epoch,data,uid,probe=True)
+                current_epoch,data=self._snapshot()
+                if current_epoch!=epoch:raise VaultError('stale-session')
+                slot=data['slots'][str(uid)]
+            if slot.get('is_premium') is False:raise VaultError('not-premium')
+            if slot.get('is_premium') is not True:raise VaultError('premium-evidence-unavailable')
+            check()
+            _check_scoped_read_before_send(_READ_DEADLINE.get())
+            def current_session():
+                with self._mutex:
+                    return not self._closed and self._data is not None and epoch==self._epoch
+            account=budget.account(slot) if budget is not None else 'account:unknown'
+            with transport.session_guard(current_session), transport.borrowed_account(account):
+                result=transport.search(slot['access_token'],search_params('オリジナル',1000,sort='popular_desc',offset=0))
+            _check_scoped_read_before_send(_READ_DEADLINE.get())
+            check()
+            gate.require_verification()
+            works=result.get('illusts') if type(result) is dict else None
+            if type(works) is not list or not works or not all(
+                type(work) is dict and type(work.get('id')) is int and work['id']>0
+                and type(work.get('total_bookmarks')) is int and work['total_bookmarks']>=1000
+                for work in works
+            ):
+                raise VaultError('premium-probe-unverified')
+        finally:
+            self._busy.release()
+
     def search(self,word,bookmark_min=0,*,sort='popular_desc',r18=False,exclude_ai=False,offset=0,start_date=None,end_date=None,page_session=None,with_page_session=False):
         from .external_vault_transport import search_params
         params=search_params(word,bookmark_min,sort=sort,r18=r18,exclude_ai=exclude_ai,offset=offset,start_date=start_date,end_date=end_date)

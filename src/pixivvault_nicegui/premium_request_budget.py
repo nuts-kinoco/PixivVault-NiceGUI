@@ -59,6 +59,22 @@ class PremiumRequestBudget:
             account=self.account(slot);events=state['events'].get(account,[])
             limit=events[0]+self.borrow_window if len(events)>=self.borrow_limit else 0
             return max(state['cooldowns'].get(account,0),limit)
+    def check_probe(self, uid, slot, *, fetch):
+        """Check both budgets before payout, whose eventual account ID is unknown."""
+        with self._lock:
+            state=self._load();now=self.vault.clock();self._trim(state,now)
+            if fetch:
+                payouts=state['events'].get('payout:'+str(uid),[])
+                if len(payouts)>=self.payout_limit:raise VaultError('payout-limit')
+                accounts={self.account(slot), 'account:unknown'}
+                accounts.update(key for key in state['events'].keys() | state['cooldowns'].keys()
+                                if key.startswith('account:'))
+            else:
+                accounts={self.account(slot)}
+            if any(state['cooldowns'].get(account,0)>now or
+                   len(state['events'].get(account,[]))>=self.borrow_limit for account in accounts):
+                raise VaultError('account-cooldown')
+
     def reserve(self,kind,owner):
         self.vault._require_premium()
         with self._lock:

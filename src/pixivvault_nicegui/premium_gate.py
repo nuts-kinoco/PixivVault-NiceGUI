@@ -1,5 +1,7 @@
 """Local activation permission, separate from token custody and Pixiv identity."""
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import hmac
 import json
@@ -38,6 +40,8 @@ class PremiumAuthorization:
         self._lock=threading.RLock();self._enabled=False;self._remembered=False
         self._pending=False;self._material=None;self._closed=False;self._error=None
         self._prompting=False;self._epoch=0
+        self._verifying=False
+        self._verification_epoch=ContextVar('premium_verification_epoch', default=None)
         if os.environ.get('PIXIVVAULT_PREMIUM_STARTUP', '').strip().lower() not in ('off', '0'):
             self._restore()
     def _path(self,name):
@@ -112,6 +116,7 @@ class PremiumAuthorization:
                 try:wait=max(0,self._attempts()['next_at']-self.clock())
                 except PremiumGateError as error:attempt_error=error.code
             return dict(enabled=self._enabled and not self._closed,remembered=self._remembered,
+                verifying=self._verifying,
                 pending=self._pending,retry_after=wait,error=attempt_error or self._error or configuration_error)
     def _configuration_error(self):
         if self._verifier is None:return 'premium-verifier-unconfigured'
@@ -120,12 +125,59 @@ class PremiumAuthorization:
         with self._lock:
             if self._closed:raise PremiumGateError('premium-disabled')
             if not self._enabled:raise PremiumGateError(self._configuration_error() or 'premium-disabled')
+    def require_verification(self):
+        with self._lock:
+            if (self._closed or not self._verifying
+                    or self._verification_epoch.get()!=self._epoch):
+                raise PremiumGateError('stale-session')
+
+    def require_borrow_authorized(self):
+        if self._verification_epoch.get() is None:
+            self.require_enabled()
+        else:
+            self.require_verification()
+
+    @contextmanager
+    def verification_scope(self, expected_epoch):
+        with self._lock:
+            if (self._closed or self._enabled or not self._prompting or not self._pending
+                    or self._verifying or expected_epoch!=self._epoch):
+                raise PremiumGateError('stale-session')
+            self._verifying=True
+        token=self._verification_epoch.set(expected_epoch)
+        try:
+            yield
+        finally:
+            self._verification_epoch.reset(token)
+            with self._lock:
+                self._verifying=False
+                if not self._enabled and expected_epoch==self._epoch:
+                    self._discard_prompt_material()
+
+    def _discard_prompt_material(self):
+        self._material=None
+        self._pending=False
+        self.vault.lock()
+
+    def cancel_prompt(self, expected_epoch):
+        with self._lock:
+            if expected_epoch!=self._epoch or not self._prompting or self._enabled:return
+            self._epoch+=1
+            if self._pending or self._verifying:self._discard_prompt_material()
+
+    def commit_enable(self, remember, *, expected_epoch):
+        with self._lock:
+            self.require_verification()
+            self.confirm(remember, expected_epoch=expected_epoch)
     def begin_prompt(self):
         with self._lock:
-            if self._closed or self._enabled or self._prompting:return None
+            if self._closed or self._enabled or self._prompting or self._verifying:return None
             self._prompting=True;return self._epoch
     def end_prompt(self):
-        with self._lock:self._prompting=False;self._pending=False
+        with self._lock:
+            self._prompting=False
+            if self._pending and not self._enabled:self._discard_prompt_material()
+            self._pending=False
     def authenticate(self,password,*,expected_epoch=None):
         """Only a boolean outcome escapes; plaintext is neither stored nor logged."""
         with self._lock:
@@ -176,7 +228,7 @@ class PremiumAuthorization:
                 # Not yet fully verified: keep the earlier failure count so that
                 # wrong vault passwords in unlock_legacy keep escalating.
                 self._atomic('attempts.json',json.dumps(dict(failures=state['failures'],next_at=0)).encode())
-            else:
+            elif not self._prompting:
                 self._resolve_pending()
             # Password is only a transient parameter; keep derived material.
             self._pending=True
@@ -206,7 +258,7 @@ class PremiumAuthorization:
                     self._atomic('activation-state',b'off\n')
                 raise
             self._capture_material()
-            self._resolve_pending()
+            if not self._prompting:self._resolve_pending()
             self._error=None
             self._atomic('attempts.json',b'{"failures":0,"next_at":0}')
     def confirm(self,remember,*,expected_epoch=None):
@@ -246,13 +298,13 @@ class PremiumAuthorization:
         if self._material is not None:self.vault.unlock_derived(self._material)
     def restore_vault(self):
         with self._lock:
-            self.require_enabled()
+            self.require_borrow_authorized()
             status=self.vault.status()
             if status['inspection_error'] is not None:raise PremiumGateError(status['inspection_error'])
             if status['initialized'] and not status['open']:
                 if self._material is None:self._error='premium-legacy-unlock-required';return False
                 self._restore_key()
-            self._resolve_pending()
+            if not self._verifying:self._resolve_pending()
             return self.vault.status()['open']
 
     def prepare_borrow(self,*,busy_held=False):
@@ -271,7 +323,7 @@ class PremiumAuthorization:
             raise
     def initialize_vault(self,uids,secret):
         with self._lock:
-            self.require_enabled()
+            self.require_borrow_authorized()
             if self._material is None:raise PremiumGateError('premium-material-unavailable')
             self.vault.initialize_derived(self._material,uids,secret)
     def remember_local_unlock(self):

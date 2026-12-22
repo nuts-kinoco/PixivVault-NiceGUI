@@ -35,6 +35,7 @@ class Protection:
 
 def create(root,protection,now):
     t=FixtureTransport();v=ExternalVaultService(root,crypto=FixtureCrypto(),transport=t,clock=lambda:now[0])
+    t.response={'illusts':[{'id':1,'total_bookmarks':1500}]}
     gate=PremiumAuthorization(v,protect=protection,clock=lambda:now[0],verifier=CHECK)
     v.premium_authorization=gate
     return v,gate,t
