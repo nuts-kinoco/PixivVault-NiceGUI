@@ -1,0 +1,21 @@
+{"id": "UC-0003", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.138290+09:00", "duration": 0.101, "exit": 0, "stdout": "UC-0003 PASS native", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0004", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.239014+09:00", "duration": 0.082, "exit": 0, "stdout": "UC-0004 PASS native", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0005", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.321252+09:00", "duration": 0.08, "exit": 0, "stdout": "UC-0005 PASS native", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0188", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.401708+09:00", "duration": 0.223, "exit": 0, "stdout": "UC-0188 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0189", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.624611+09:00", "duration": 0.121, "exit": 0, "stdout": "UC-0189 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0190", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.746100+09:00", "duration": 0.113, "exit": 0, "stdout": "UC-0190 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0191", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.859097+09:00", "duration": 0.122, "exit": 0, "stdout": "UC-0191 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0192", "case": "auto112_local.py", "observed": "2026-12-22T22:32:37.980803+09:00", "duration": 0.121, "exit": 0, "stdout": "UC-0192 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0193", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.102209+09:00", "duration": 0.12, "exit": 0, "stdout": "UC-0193 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0194", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.222178+09:00", "duration": 0.13, "exit": 0, "stdout": "UC-0194 PASS failed", "stderr": "", "diagnostic_only": true}
+{"id": "UC-0195", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.351895+09:00", "duration": 0.11, "exit": 0, "stdout": "UC-0195 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0196", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.461575+09:00", "duration": 0.115, "exit": 0, "stdout": "UC-0196 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0202", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.576507+09:00", "duration": 0.129, "exit": 0, "stdout": "UC-0202 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0206", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.705539+09:00", "duration": 0.119, "exit": 0, "stdout": "UC-0206 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0207", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.824382+09:00", "duration": 0.122, "exit": 0, "stdout": "UC-0207 PASS failed", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0757", "case": "auto112_local.py", "observed": "2026-12-22T22:32:38.946245+09:00", "duration": 0.109, "exit": 0, "stdout": "UC-0757 PASS db", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0758", "case": "auto112_local.py", "observed": "2026-12-22T22:32:39.055638+09:00", "duration": 0.098, "exit": 0, "stdout": "UC-0758 PASS db", "stderr": "", "diagnostic_only": false}
+{"id": "UC-0759", "case": "auto112_local.py", "observed": "2026-12-22T22:32:39.153549+09:00", "duration": 0.086, "exit": 0, "stdout": "UC-0759 PASS db", "stderr": "", "diagnostic_only": false}
+{"id": "UC-1054", "case": "auto112_zoom_source.py", "observed": "2026-12-22T22:32:39.240017+09:00", "duration": 0.152, "exit": 0, "stdout": "UC-1054 PASS zoom controls", "stderr": "", "diagnostic_only": false}
+{"id": "UC-1056", "case": "auto112_zoom_source.py", "observed": "2026-12-22T22:32:39.391668+09:00", "duration": 0.142, "exit": 0, "stdout": "UC-1056 PASS zoom controls", "stderr": "", "diagnostic_only": false}
+{"id": "UC-1058", "case": "auto112_zoom_source.py", "observed": "2026-12-22T22:32:39.533472+09:00", "duration": 0.145, "exit": 0, "stdout": "UC-1058 PASS zoom controls", "stderr": "", "diagnostic_only": false}

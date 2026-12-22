@@ -1,0 +1,10 @@
+test_late_zero_does_not_override_current_view (__main__.AuthorTransitionTests.test_late_zero_does_not_override_current_view) ... ok
+test_normal_backwards_crossing_identifies_last_page (__main__.AuthorTransitionTests.test_normal_backwards_crossing_identifies_last_page) ... ok
+test_normal_forward_crossing_identifies_first_page (__main__.AuthorTransitionTests.test_normal_forward_crossing_identifies_first_page) ... ok
+test_zero_backwards_reports_failure_without_mutation (__main__.AuthorTransitionTests.test_zero_backwards_reports_failure_without_mutation) ... ok
+test_zero_forward_reports_failure_without_mutation (__main__.AuthorTransitionTests.test_zero_forward_reports_failure_without_mutation) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.351s
+
+OK

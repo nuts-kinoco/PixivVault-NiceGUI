@@ -1,0 +1,46 @@
+{
+  "count": 8,
+  "checks": [
+    {
+      "theme": "dark",
+      "check": "running",
+      "contrast": 5.188
+    },
+    {
+      "theme": "dark",
+      "check": "error",
+      "contrast": 5.464
+    },
+    {
+      "theme": "dark",
+      "check": "selected-outline vs selected fill",
+      "contrast": 6.81
+    },
+    {
+      "theme": "dark",
+      "check": "selected-outline vs neighbor",
+      "contrast": 10.307
+    },
+    {
+      "theme": "light",
+      "check": "running",
+      "contrast": 5.42
+    },
+    {
+      "theme": "light",
+      "check": "error",
+      "contrast": 6.026
+    },
+    {
+      "theme": "light",
+      "check": "selected-outline vs selected fill",
+      "contrast": 5.386
+    },
+    {
+      "theme": "light",
+      "check": "selected-outline vs neighbor",
+      "contrast": 7.398
+    }
+  ],
+  "limit": "no actual rendering/focus"
+}

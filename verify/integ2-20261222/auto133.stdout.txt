@@ -1,0 +1,21 @@
+{"id": "UC-1006", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.746105+09:00", "seconds": 0.05, "exit": 0, "stdout": "UC-1006 PASS candidate", "stderr": ""}
+{"id": "UC-1007", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.796177+09:00", "seconds": 0.054, "exit": 0, "stdout": "UC-1007 PASS candidate", "stderr": ""}
+{"id": "UC-1008", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.849892+09:00", "seconds": 0.054, "exit": 0, "stdout": "UC-1008 PASS candidate", "stderr": ""}
+{"id": "UC-1009", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.903652+09:00", "seconds": 0.051, "exit": 0, "stdout": "UC-1009 PASS candidate", "stderr": ""}
+{"id": "UC-1034", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.954635+09:00", "seconds": 0.045, "exit": 0, "stdout": "UC-1034 PASS shortcuts", "stderr": ""}
+{"id": "UC-1035", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:39.999283+09:00", "seconds": 0.046, "exit": 0, "stdout": "UC-1035 PASS shortcuts", "stderr": ""}
+{"id": "UC-1038", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:40.045004+09:00", "seconds": 0.046, "exit": 0, "stdout": "UC-1038 PASS navigation", "stderr": ""}
+{"id": "UC-1041", "case": "auto133_local_ui.cjs", "observed": "2026-12-22T22:32:40.091312+09:00", "seconds": 0.053, "exit": 0, "stdout": "UC-1041 PASS navigation", "stderr": ""}
+{"id": "UC-0880", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:40.144164+09:00", "seconds": 0.221, "exit": 0, "stdout": "UC-0880 PASS local real event handler", "stderr": ""}
+{"id": "UC-0895", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:40.365636+09:00", "seconds": 0.182, "exit": 0, "stdout": "UC-0895 PASS local real event handler", "stderr": ""}
+{"id": "UC-0116", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:40.547877+09:00", "seconds": 0.143, "exit": 0, "stdout": "UC-0116 PASS local real event handler", "stderr": ""}
+{"id": "UC-1028", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:40.690844+09:00", "seconds": 0.151, "exit": 0, "stdout": "UC-1028 PASS local real event handler", "stderr": ""}
+{"id": "UC-1063", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:40.841535+09:00", "seconds": 0.234, "exit": 0, "stdout": "UC-1063 PASS local real event handler", "stderr": ""}
+{"id": "UC-1064", "case": "auto133_handlers.py", "observed": "2026-12-22T22:32:41.075191+09:00", "seconds": 0.212, "exit": 0, "stdout": "UC-1064 PASS local real event handler", "stderr": ""}
+{"id": "UC-0101", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:41.287772+09:00", "seconds": 0.17, "exit": 0, "stdout": "UC-0101 PASS local layout event", "stderr": ""}
+{"id": "UC-0102", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:41.458325+09:00", "seconds": 0.17, "exit": 0, "stdout": "UC-0102 PASS local layout event", "stderr": ""}
+{"id": "UC-0103", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:41.628696+09:00", "seconds": 0.17, "exit": 0, "stdout": "UC-0103 PASS local layout event", "stderr": ""}
+{"id": "UC-0343", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:41.799029+09:00", "seconds": 0.309, "exit": 0, "stdout": "UC-0343 PASS local layout event", "stderr": ""}
+{"id": "UC-0344", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:42.108259+09:00", "seconds": 0.261, "exit": 0, "stdout": "UC-0344 PASS local layout event", "stderr": ""}
+{"id": "UC-1043", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:42.369445+09:00", "seconds": 0.151, "exit": 0, "stdout": "UC-1043 PASS local layout event", "stderr": ""}
+{"id": "UC-1044", "case": "auto133_layout.py", "observed": "2026-12-22T22:32:42.520196+09:00", "seconds": 0.147, "exit": 0, "stdout": "UC-1044 PASS local layout event", "stderr": ""}
