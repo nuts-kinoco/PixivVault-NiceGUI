@@ -4,6 +4,18 @@ from dataclasses import dataclass
 from pathlib import Path
 import sqlite3
 
+from .fs_paths import sqlite_readonly_uri
+
+
+def require_main_bootstrap(connection: sqlite3.Connection) -> None:
+    """A new store commits identity directly to the main SQLite file.
+
+    Read the local mode before creation. Never change the mode of this or
+    another connection, and never apply this check to an existing store.
+    """
+    if connection.execute('PRAGMA journal_mode').fetchone() != ('delete',):
+        raise ValueError('new discovery sidecar requires rollback-journal mode')
+
 
 @dataclass(frozen=True)
 class DiscoverySidecar:
@@ -24,12 +36,13 @@ class DiscoverySidecar:
             if entry.name not in names:
                 raise ValueError('discovery sidecar contains an unmanaged file')
             _safe_path(entry, file=True)
-        # Identities and baseline schema are committed in the main DB at
-        # creation and never updated. Do not create/recover journals or read
-        # business records while deciding if a directory is app-owned.
+        # The two writers require rollback-journal mode before creating the
+        # identity and mandatory tables, all in one transaction. Identity does
+        # not change after bootstrap. Never touch source journal/WAL/SHM here.
+        # A foreign WAL-only bootstrap is not treated as a verified store.
         _safe_path(database, file=True)
         try:
-            with closing(sqlite3.connect(database.as_uri() + '?mode=ro&immutable=1', uri=True)) as conn:
+            with closing(sqlite3.connect(sqlite_readonly_uri(database, immutable=True), uri=True)) as conn:
                 tables = {name for name, in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
                 if (self.identity_table not in tables

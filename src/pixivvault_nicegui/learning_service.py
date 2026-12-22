@@ -20,6 +20,7 @@ from threading import Event, Lock
 from uuid import uuid4
 
 from .fixtures import generate_demo_artworks
+from .fs_paths import sqlite_readonly_uri
 from .learning import Judgment
 from .learning_repository import LearningRepository
 from .legacy.database import Database
@@ -214,7 +215,7 @@ class LearningService:
         # of unrelated legacy tables and cannot initialize a foreign DB.
         connection = None
         try:
-            connection = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+            connection = sqlite3.connect(sqlite_readonly_uri(path, immutable=True), uri=True)
             kind = connection.execute("SELECT type FROM sqlite_master "
                                       "WHERE name='learning_service_identity'").fetchone()
             if kind != ("table",):

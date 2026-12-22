@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from threading import RLock
 
-from .discovery_sidecars import UNREAD
+from .discovery_sidecars import UNREAD, require_main_bootstrap
 from .saved_media_guard import CORRUPT, verification_state
 
 
@@ -74,6 +74,7 @@ class UnreadLedger:
                 if self._conn.execute('SELECT kind FROM unread_identity').fetchone() != ('pixivvault-d2-unread-v1',):
                     raise ValueError('not an unread store')
             else:
+                require_main_bootstrap(self._conn)
                 self._conn.executescript("BEGIN IMMEDIATE; CREATE TABLE unread_identity(kind TEXT NOT NULL); "
                     "INSERT INTO unread_identity VALUES('pixivvault-d2-unread-v1'); "
                     "CREATE TABLE baselines(account TEXT PRIMARY KEY); "

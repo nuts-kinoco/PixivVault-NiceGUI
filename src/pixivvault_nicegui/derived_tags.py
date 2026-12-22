@@ -10,7 +10,7 @@ import os
 import sqlite3
 from threading import Event, RLock
 
-from .discovery_sidecars import DERIVED_TAGS
+from .discovery_sidecars import DERIVED_TAGS, require_main_bootstrap
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +54,7 @@ class DerivedTagStore:
                 if marker != ('pixivvault-d2-derived-tags-v1',):
                     raise ValueError('not a derived tag store')
             else:
+                require_main_bootstrap(self._conn)
                 self._conn.executescript("BEGIN IMMEDIATE; CREATE TABLE derived_identity(kind TEXT NOT NULL); "
                     "INSERT INTO derived_identity VALUES('pixivvault-d2-derived-tags-v1'); "
                     "CREATE TABLE predictions (work_id TEXT NOT NULL, page INTEGER NOT NULL, "
