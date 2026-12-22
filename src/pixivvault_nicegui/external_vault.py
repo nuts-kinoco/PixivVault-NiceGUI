@@ -270,7 +270,7 @@ class ExternalVaultService:
     supports_page_sessions=True
 
     def __init__(self,root,*,transport=None,crypto=None,clock=time.time,maintenance=None,read_busy_timeout=20,
-                 ranking_defaults=None,local_constants=None):
+                 ranking_defaults=None,local_constants=None,defer_owner=False):
         self.root=Path(root).absolute();self.transport=transport;self.crypto=crypto or LegacyVaultCrypto(local_constants);self.clock=clock
         self._ranking_defaults=ranking_defaults or {}
         self._rejections=RejectedRefreshArchive(self.root)
@@ -301,7 +301,8 @@ class ExternalVaultService:
             self._inspection_error='vault-io-error'
         except ManagedDownloadError:
             self._inspection_error='vault-path-rejected'
-        if self._revision is not None and self._inspection_error is None and self.configuration_error is None:
+        if (not defer_owner and self._revision is not None and self._inspection_error is None
+                and self.configuration_error is None):
             owner=_owner_lock(self.root,create=False)
             owner.__enter__()
             try:

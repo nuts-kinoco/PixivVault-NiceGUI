@@ -1085,7 +1085,9 @@ class ApplicationServices:
                     self.external_vault = ExternalVaultService(external_vault_root,
                         transport=external_vault_transport if external_vault_transport is not None else default_transport(local_constants),
                         crypto=external_vault_crypto, local_constants=local_constants,
-                        ranking_defaults=legacy_ranking_preferences(ranking_settings))
+                        ranking_defaults=legacy_ranking_preferences(ranking_settings),
+                        # Permission restore takes ownership only when it actually unlocks.
+                        defer_owner=True)
                     bind_stop=getattr(self.external_vault.transport,'bind_shared_pixiv_stop',None)
                     if callable(bind_stop):bind_stop(shared_network_stop_scope)
                     bind_process_send=getattr(self.external_vault.transport, 'bind_process_send_admission', None)

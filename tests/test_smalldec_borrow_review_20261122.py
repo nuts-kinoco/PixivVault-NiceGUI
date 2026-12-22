@@ -59,6 +59,33 @@ def app_vault(tmp_path, monkeypatch):
     return root, protection, launch
 
 
+def test_off_service_start_keeps_the_saved_key_without_taking_the_vault_owner(app_vault, monkeypatch):
+    from pixivvault_nicegui import external_vault
+
+    root, protection, launch = app_vault
+    vault, gate, _ = create(root, protection, [1000])
+    try:
+        enable(gate, True)
+        gate.initialize_vault('1', 'synthetic-signing-key')
+        gate.disable()
+    finally:
+        gate.close()
+        vault.close()
+
+    def unexpected_owner(*args, **kwargs):
+        pytest.fail('OFF application startup attempted to acquire the vault owner')
+
+    monkeypatch.setattr(external_vault, '_owner_lock', unexpected_owner)
+    services, transport = launch()
+    try:
+        assert not services.premium_authorization.status()['enabled']
+        assert services.premium_authorization.has_saved_material()
+        assert not services.external_vault.status()['open']
+        assert services.external_vault._keeper is None and not transport.calls
+    finally:
+        services.close()
+
+
 @pytest.mark.asyncio
 async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vault):
     root, protection, launch = app_vault
