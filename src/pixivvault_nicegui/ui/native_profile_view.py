@@ -111,6 +111,7 @@ class NativeProfileView:
         self._auth_revision = 0
         self._auth_task = None
         self._active = False
+        self.edit_allowed = None
         self._closed = False
         self._standalone = False
         self.on_conflict = None
@@ -123,7 +124,7 @@ class NativeProfileView:
         result = ui.label().classes('pv-field-hint').props('role=status')
 
         async def decide(generation, retry):
-            if not self._active or self._epoch != epoch or self.editing_busy:
+            if not self._can_edit() or self._epoch != epoch or self.editing_busy:
                 return
             self._busy = True
             self._sync_values()
@@ -162,6 +163,7 @@ class NativeProfileView:
         render()
 
     def open(self) -> None:
+        self.edit_allowed = None
         if self._closed:
             return
         self.dialog.clear()
@@ -288,14 +290,20 @@ class NativeProfileView:
                             self._sync_values()
                         if self.convert_storage is not None and self.active_save_parent():
                             async def convert():
+                                if not self._can_edit() or self._epoch != epoch:
+                                    return
                                 button.disable()
                                 result.set_text('元の作品を保持して作者ごとに照合しています…')
                                 try:
-                                    result.set_text(await self.convert_storage(self.snapshot.revision))
+                                    message = await self.convert_storage(self.snapshot.revision)
+                                    if self._active and self._epoch == epoch:
+                                        result.set_text(message)
                                 except Exception:
-                                    result.set_text('変換を中断しました。保存先を確認し、もう一度実行してください。')
+                                    if self._active and self._epoch == epoch:
+                                        result.set_text('変換を中断しました。保存先を確認し、もう一度実行してください。')
                                 finally:
-                                    button.enable()
+                                    if self._active and self._epoch == epoch:
+                                        button.enable()
                             button = secondary_button('旧形式の保存作品をZIPに変換・再開', convert,
                                 outline=True, testid='native-convert-zip')
                             result = ui.label('元データは残ります。同名で内容の異なる作品は保留します。').classes(
@@ -306,7 +314,7 @@ class NativeProfileView:
                                  '新しい保存先に同じ仕事がないことを確認できた場合だけ、元の場所へ戻します。').classes('pv-field-hint')
 
                         async def recover_queue():
-                            if not self._active or self._epoch != epoch or self.editing_busy:
+                            if not self._can_edit() or self._epoch != epoch or self.editing_busy:
                                 return
                             self._busy = True
                             self._sync_values()
@@ -446,8 +454,11 @@ class NativeProfileView:
             self.save_button.set_enabled((self.snapshot is not None or self._standalone)
                                          and not self.editing_busy and self._active)
 
+    def _can_edit(self):
+        return self._active and (self.edit_allowed is None or self.edit_allowed())
+
     async def _choose(self, callback):
-        if callback is None or self.snapshot is None or self._busy or self._picking or not self._active:
+        if callback is None or self.snapshot is None or self._busy or self._picking or not self._can_edit():
             return None
         epoch = self._epoch
         picker_revision = self._picker_revision
@@ -459,7 +470,7 @@ class NativeProfileView:
             if inspect.isawaitable(result):
                 result = await result
             if (epoch != self._epoch or picker_revision != self._picker_revision
-                    or not self._active or result is None or result == ''):
+                    or not self._can_edit() or result is None or result == ''):
                 return None  # OS picker cancelled: keep the existing draft.
             if not isinstance(result, (str, Path)) or not Path(result).is_absolute():
                 raise NativeProfileError('絶対パスを選択してください。')
@@ -634,7 +645,7 @@ class NativeProfileView:
 
     async def confirm_storage_move(self) -> bool:
         summary = self._pending_move_summary
-        if (summary is None or self._moving or not self._active or self.snapshot is None
+        if (summary is None or self._moving or not self._can_edit() or self.snapshot is None
                 or self.move_profile_storage is None or summary.destination_exists
                 or summary.free_bytes < summary.required_bytes):
             return False
@@ -798,7 +809,7 @@ class NativeProfileView:
         self._expected_revision = snapshot.revision
 
     def _persist(self, changes):
-        if self.snapshot is None or not self._active:
+        if self.snapshot is None or not self._can_edit():
             return None
         if changes.get('similarity_model_file', self.snapshot.similarity_model_file) is None:
             # The setting controlling automatic analysis lives in preferences.
@@ -840,7 +851,7 @@ class NativeProfileView:
         return True
 
     async def finish_editing(self) -> bool:
-        if not self._active or self.editing_busy:
+        if not self._can_edit() or self.editing_busy:
             return False
         changes = self.pending_changes()
         if changes or self._activation_pending:
@@ -856,6 +867,8 @@ class NativeProfileView:
         return True
 
     async def _apply_settings(self, apply) -> bool:
+        if not self._can_edit():
+            return False
         epoch = self._epoch
         self._busy = True
         self._sync_values()
@@ -909,7 +922,7 @@ class NativeProfileView:
     async def check_auth(self) -> bool:
         """Only the explicit button invokes the supplied bounded GET callback."""
         if (self.verify_auth is None or self.draft_cookie is None or
-                self.snapshot is None or self._busy or not self._active):
+                self.snapshot is None or self._busy or not self._can_edit()):
             return False
         self._busy = True
         epoch = self._epoch

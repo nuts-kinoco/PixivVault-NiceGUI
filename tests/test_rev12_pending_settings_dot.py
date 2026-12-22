@@ -83,6 +83,7 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
                                  live_client=reader, pixiv_download_root=paths['pixiv_download_root'],
                                  preferences_root=paths['preferences_root'], startup_tab='download')
         service = getattr(app.state, _APP_KEY)
+        monkeypatch.setattr(service, 'legacy_metadata_export_available', lambda: True)
         service.media_startup.checks.append(hold_media)
         async with AsyncClient(transport=ASGITransport(app=app), base_url='http://pv.test') as http:
             assert (await http.get('/')).status_code == 200
@@ -101,6 +102,8 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             shell.open_preferences()
             pending = shell._startup_preferences_view
             assert pending.opened and pending.native_profile is None and pending.following_sync is None
+            assert not item('preferences-backup-create').enabled
+            assert not item('preferences-export-metadata').enabled
             assert pending.enabled_keys == frozenset()
             assert pending.controls and all(not control.enabled for control in pending.controls.values())
             assert not hasattr(pending.store, 'update')
@@ -139,15 +142,43 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
             assert service.media_startup.ready and pending.opened
             assert label.text == '保存作品の確認が終わりました。このまま設定を変更できます'
             assert pending.dialog is held_dialog and pending.controls[key] is held_control
+            assert item('preferences-backup-create').enabled
+            assert item('preferences-export-metadata').enabled
+            assert item('preferences-export-db').enabled
+            assert callable(pending.export_legacy)
+            assert callable(pending.pick_backup_folder)
+            assert callable(pending.pick_external_viewer)
+            assert pending.native_profile is not None and pending.following_sync is not None
+            assert item('native-convert-zip').enabled
+            assert item('preferences-automation-heading')
+            assert not item('preferences-backup-unavailable').visible
+            if outcome == 'novel_only_unknown':
+                assert '台帳' in item('preferences-novel-notice').text
             assert held_control.enabled and held_control.value == concurrent.values[key]
+            destination = tmp_path / 'backup'
+            destination.mkdir()
+            pending.backup_destination_input.set_value(str(destination))
             held_control.value = '1'
             original_generation = service.media_startup
+            native = pending.native_profile
+            picked_folders = []
+            monkeypatch.setattr(native, 'pick_folder', lambda: picked_folders.append(True))
             next_generation = service.media_startup = NativeMediaStartup()
             next_generation.ready = True
             try:
+                # The generation guard applies before the next UI timer tick.
+                await pending.run_data_backup()
+                await pending.run_metadata_export()
+                await native.choose_folder()
+                assert not list(destination.iterdir()) and not pending.export_message
+                assert not picked_folders
                 shell._sync_startup_preferences()
                 assert not held_control.enabled and held_control.value == '1'
+                assert not item('preferences-backup-create').enabled
+                assert not item('preferences-export-metadata').enabled
                 assert not pending.save()
+                assert not hasattr(pending.store, 'update')
+                assert pending.native_profile is None and pending.following_sync is None
                 assert original_generation.settings_generation(service) is None
                 next_generation.background_cancelled = True
                 shell._sync_startup_preferences()
@@ -156,14 +187,33 @@ async def test_registered_native_pending_settings_has_one_reason_and_never_write
                 replacement = service.media_startup = NativeMediaStartup()
                 replacement.ready = replacement.background_done = True
                 replacement.media_verification.finish_initialization()
-                shell._sync_startup_preferences()
-                assert held_control.enabled and held_control.value == '1'
+                with monkeypatch.context() as no_sources:
+                    def unavailable_backup():
+                        if outcome == 'known_corruption':
+                            raise PermissionError
+                        return False
+                    no_sources.setattr(service, 'lightweight_backup_available', unavailable_backup)
+                    no_sources.setattr(service, 'legacy_metadata_export_available', lambda: False)
+                    shell._sync_startup_preferences()
+                    assert held_control.enabled and held_control.value == '1'
+                    assert not item('preferences-backup-create').enabled
+                    assert not item('preferences-export-metadata').enabled
+                    assert not item('preferences-export-db').enabled
+                    assert item('preferences-backup-unavailable').visible
+                    assert ('読み取り権限' in item('preferences-backup-unavailable').text) == (outcome == 'known_corruption')
+                assert pending.backup_destination_input.value == str(destination)
             finally:
                 service.media_startup = original_generation
                 shell._sync_startup_preferences()
             assert pending.save(), pending.status.text
             assert service.preferences.snapshot().values[key] == '1'
-            pending.close_dialog()
+            await pending.run_data_backup()
+            assert pending.backup_message.startswith('[完了]')
+            assert list(destination.iterdir())
+            opened_automation = []
+            monkeypatch.setattr(shell.automation, 'open', lambda key, **options: opened_automation.append((key, options)))
+            await shell._open_automation_from_settings('scheduler')
+            assert not pending.opened and opened_automation == [('scheduler', {'from_settings': True})]
             shell.open_preferences()
             normal = shell.preferences_view
             assert normal.opened and normal.native_profile is not None

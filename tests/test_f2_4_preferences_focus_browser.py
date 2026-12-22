@@ -117,6 +117,13 @@ def serve():
                     latest.snapshot = lambda: PreferencesSnapshot(1, values)
                     preferences.readonly_reason = '保存データを確認中です。確認が終わるまで設定は閲覧のみになります'
                     preferences.startup_permission = lambda: permission
+                    preferences.startup_options = lambda: {
+                        'native_profile': NativeProfileView(EmptyNativeProfile()),
+                        'create_backup': lambda _destination: None,
+                        'pick_backup_folder': lambda: None,
+                        'export_legacy': lambda: None,
+                        'export_metadata': lambda: None,
+                    }
 
                     def promote():
                         nonlocal permission
@@ -278,6 +285,10 @@ def test_d3_startup_promotion_preserves_dialog_focus_scroll_and_disclosure(page)
     dialog = page.get_by_test_id('preferences-dialog')
     viewer_input = dialog.get_by_role('textbox', name='外部ビューアの実行ファイル')
     expect(viewer_input).to_be_disabled()
+    backup = dialog.get_by_test_id('preferences-backup-create')
+    metadata_export = dialog.get_by_test_id('preferences-export-metadata')
+    expect(backup).to_be_disabled()
+    expect(metadata_export).to_be_disabled()
     details = dialog.get_by_test_id('preferences-network-details').locator('[aria-expanded]').first
     details.click()
     expect(details).to_have_attribute('aria-expanded', 'true')
@@ -288,6 +299,8 @@ def test_d3_startup_promotion_preserves_dialog_focus_scroll_and_disclosure(page)
     assert page.request.post(ORIGIN + '/fixture/promote-settings').ok
     expect(viewer_input).to_be_enabled()
     expect(viewer_input).to_have_value('S:/fixture/viewer.exe')
+    expect(backup).to_be_enabled()
+    expect(metadata_export).to_be_enabled()
     expect(details).to_have_attribute('aria-expanded', 'true')
     assert page.evaluate('document.activeElement === window.d3Focused')
     after = _sample(page, 'preferences-dialog')

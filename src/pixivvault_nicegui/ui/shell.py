@@ -635,60 +635,87 @@ class DemoShell:
                     on_change=self.apply_preferences,
                     pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'))
                 self._startup_preferences_view.startup_permission = self._settings_generation
+                self._startup_preferences_view.startup_options = self._settings_options
                 with self.root:
                     self._settings_startup_timer = ui.timer(0.2, self._sync_startup_preferences)
             view = self._startup_preferences_view
             view.open(focus_key=focus_key)
             self._sync_startup_preferences()
             return
-        profile = getattr(self.services, 'native_profile', None)
-        if profile is not None and self.profile_view is None:
-            self.profile_view = (profile.create_view(allow_auth=False)
-                                 if getattr(self.services, 'offline_profile_recovery', False)
-                                 else profile.create_view())
+        self._ensure_settings_profile()
         if getattr(self.services, 'preferences', None) is None:
             if self.profile_view is not None:
                 self.profile_view.open()
             return
         if self.preferences_view is None:
             from .preferences_view import PreferencesView
-            from .following_sync_view import FollowingSyncView
-            self.following_view = FollowingSyncView(self.services)
             self.preferences_view = PreferencesView(self.services.preferences,
                 enabled_keys=self.services.preference_consumers(),
-                novel_notice=getattr(self.services, 'novel_startup_notice', lambda: '')(),
                 on_change=self.apply_preferences,
-                clear_cache=self.services.clear_shared_image_cache if self.services.shared_image_cache else None,
-                desktop=self.services.desktop,
-                pick_external_viewer=getattr(profile, 'pick_external_viewer', None),
-                export_legacy=(self.services.export_legacy_metadata
-                               if self.services.legacy_metadata_export_available() else None),
-                export_metadata=(self.services.export_legacy_metadata_only
-                                 if self.services.legacy_metadata_export_available() else None),
-                create_backup=(self.services.create_lightweight_backup
-                               if getattr(self.services, 'lightweight_backup_available', lambda: False)() else None),
-                pick_backup_folder=(profile.pick_folder if profile is not None else None),
-                extension_status=lambda:getattr(self.services,"extension_bridge_status","disabled"),
-                extension_snapshot=lambda: self.services.extension_bridge.response_snapshot() if self.services.extension_bridge is not None else ({}, {}),
-                native_profile=self.profile_view, following_sync=self.following_view,
-                tagger=getattr(self.services, 'local_tagger', None),
-                saved_tag_status=getattr(self.services, 'saved_tag_status', None),
-                on_tagger_change=self._tagger_settings_changed,
                 pixiv_actions_mode=getattr(self.services, 'pixiv_actions_mode', 'readonly'),
-                similarity_status=(self.services.similarity_analysis_status if self.services.similarity_analysis_enabled else None),
-                resume_similarity=(self.services.rescan_similarity_analysis if self.services.similarity_analysis_enabled else None),
-                visual_service=(self.services if getattr(self.services, 'visual_preference_available', False) else None),
-                build_automation=self._build_automation_settings,
-                build_learning_reset=(self._build_learning_reset if
-                    getattr(self.services, 'discovery', None) is not None or
-                    getattr(self.services, 'learning', None) is not None else None))
+                **self._settings_options())
             if self._startup is not None:
                 self.preferences_view.startup_permission = self._settings_generation
         self.preferences_view.open(focus_key=focus_key)
 
+    def _ensure_settings_profile(self):
+        profile = getattr(self.services, 'native_profile', None)
+        if profile is not None and self.profile_view is None:
+            self.profile_view = (profile.create_view(allow_auth=False)
+                                 if getattr(self.services, 'offline_profile_recovery', False)
+                                 else profile.create_view())
+        return profile
+
+    def _settings_options(self):
+        from .following_sync_view import FollowingSyncView
+
+        profile = self._ensure_settings_profile()
+        if self.following_view is None:
+            self.following_view = FollowingSyncView(self.services, allow_get=self._settings_actions_allowed)
+        services = self.services
+        exporting = services.legacy_metadata_export_available()
+        backup_reason = ''
+        try:
+            backing_up = getattr(services, 'lightweight_backup_available', lambda: False)()
+        except OSError:
+            backing_up = False
+            backup_reason = 'バックアップ元を確認できません。保存先の接続と読み取り権限を確認してください。'
+        return dict(
+            novel_notice=getattr(services, 'novel_startup_notice', lambda: '')(),
+            clear_cache=services.clear_shared_image_cache if services.shared_image_cache else None,
+            desktop=services.desktop,
+            pick_external_viewer=getattr(profile, 'pick_external_viewer', None),
+            export_legacy=services.export_legacy_metadata if exporting else None,
+            export_metadata=services.export_legacy_metadata_only if exporting else None,
+            create_backup=services.create_lightweight_backup if backing_up else None,
+            backup_unavailable_reason=backup_reason,
+            pick_backup_folder=profile.pick_folder if profile is not None else None,
+            extension_status=lambda: getattr(services, 'extension_bridge_status', 'disabled'),
+            extension_snapshot=lambda: (services.extension_bridge.response_snapshot()
+                                        if services.extension_bridge is not None else ({}, {})),
+            native_profile=self.profile_view, following_sync=self.following_view,
+            tagger=getattr(services, 'local_tagger', None),
+            saved_tag_status=getattr(services, 'saved_tag_status', None),
+            on_tagger_change=self._tagger_settings_changed,
+            similarity_status=services.similarity_analysis_status if services.similarity_analysis_enabled else None,
+            resume_similarity=services.rescan_similarity_analysis if services.similarity_analysis_enabled else None,
+            visual_service=services if getattr(services, 'visual_preference_available', False) else None,
+            build_automation=self._build_automation_settings,
+            build_learning_reset=(self._build_learning_reset if
+                getattr(services, 'discovery', None) is not None or
+                getattr(services, 'learning', None) is not None else None))
+
+    def _open_settings_view(self):
+        pending = getattr(self, '_startup_preferences_view', None)
+        return pending if pending is not None and pending.opened else self.preferences_view
+
+    def _settings_actions_allowed(self):
+        view = self._open_settings_view()
+        return view is not None and view._can_edit()
+
     def refresh_open_settings(self, page):
-        preferences = self.preferences_view
-        profile = self.profile_view
+        preferences = self._open_settings_view()
+        profile = preferences.native_profile if preferences is not None else None
         if (preferences is None or not preferences.opened or preferences._finishing
                 or profile is None):
             return False
@@ -703,8 +730,9 @@ class DemoShell:
             if shell.dark_mode.value != dark:
                 shell.toggle_theme()
             shell.open_preferences()
-        shell.preferences_view.restore_draft(preference_draft)
-        shell.profile_view.restore_draft(profile_draft)
+        view = shell._open_settings_view()
+        if view is not None:
+            view.restore_draft(preference_draft, profile_draft=profile_draft)
         return True
 
     def _build_learning_reset(self, is_open):
@@ -739,8 +767,11 @@ class DemoShell:
         return self.automation.views.get('metadata')
 
     async def _open_automation_from_settings(self, key):
-        await self.preferences_view.finish_editing()
-        if not self.preferences_view.opened:
+        view = self._open_settings_view()
+        if view is None or not view._can_edit():
+            return
+        await view.finish_editing()
+        if not view.opened:
             shell = self.client.pixivvault_shell
             if not shell.closed:
                 shell.automation.open(key, from_settings=True)
