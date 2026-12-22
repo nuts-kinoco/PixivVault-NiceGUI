@@ -157,6 +157,9 @@ class LibraryView(ViewerController):
             artwork = await asyncio.to_thread(provider.prepare_artwork, page.work.work_id)
             if not current():
                 return
+            if artwork.page_count <= 0:
+                self._author_transition_failed('作品のページ情報が空でした。ライブラリを再読込して再試行してください。')
+                return
             self._replace_author_viewer_work(artwork)
             super().open(artwork.work_id, artwork.page_count - 1 if delta < 0 else 0)
         except Exception as error:
