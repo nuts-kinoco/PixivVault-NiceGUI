@@ -51,8 +51,12 @@ def _default_context(trust_epoch):
 
 class HTTPSOwner:
     """One connection lifetime with a refreshed watchdog for each attempt."""
-    def __init__(self, timeout, deadline, host, port):
+    def __init__(self, timeout, deadline, host, port, *, idle_timeout=None):
         self.timeout, self.deadline = timeout, deadline
+        self.idle_timeout = idle_timeout
+        self._idle_deadline = None
+        self._watchdog_lock = RLock()
+        self._stopped = False
         self.host, self.port = host, port
         self._http_status_observer = None
         self.status_line_status = None
@@ -70,6 +74,21 @@ class HTTPSOwner:
         self.connections, self.responses, self.sockets, self.registrations = [], [], [], []
         self.timer = None
 
+    def active_deadline(self):
+        with self._watchdog_lock:
+            if self._idle_deadline is None:
+                return self.deadline
+            return min(self.deadline, self._idle_deadline)
+
+    def note_progress(self):
+        if self.idle_timeout is None:
+            return
+        now = time.monotonic()
+        with self._watchdog_lock:
+            if self._idle_deadline is None or now >= min(self.deadline, self._idle_deadline):
+                return
+            self._idle_deadline = min(self.deadline, now + self.idle_timeout)
+
     def abort(self):
         try:
             self.fence.invalidate()
@@ -77,7 +96,7 @@ class HTTPSOwner:
             self.fence.mark_close_unverified(error)
 
     def check(self):
-        if time.monotonic() >= self.deadline:
+        if time.monotonic() >= self.active_deadline():
             self.abort()
             raise TimeoutError('HTTPS request interrupted')
         try:
@@ -87,13 +106,39 @@ class HTTPSOwner:
 
     def remaining(self):
         self.check()
-        return max(.001, min(self.timeout, self.deadline - time.monotonic()))
+        return max(.001, min(self.timeout, self.active_deadline() - time.monotonic()))
+
+    def _schedule_watchdog(self, target):
+        timer = Timer(
+            max(0, target - time.monotonic()),
+            self.abort if self.idle_timeout is None else self._watchdog_fire,
+        )
+        timer.daemon = True
+        self.timer = timer
+        timer.start()
+
+    def _watchdog_fire(self):
+        with self._watchdog_lock:
+            if self._stopped:
+                return
+            target = self.active_deadline()
+            if time.monotonic() < target:
+                self._schedule_watchdog(target)
+                return
+        self.abort()
 
     def start(self):
+        with self._watchdog_lock:
+            self._stopped = False
+            self._idle_deadline = (
+                None if self.idle_timeout is None
+                else min(self.deadline, time.monotonic() + self.idle_timeout)
+            )
+            target = self.active_deadline()
         self.check()
-        self.timer = Timer(max(0, self.deadline - time.monotonic()), self.abort)
-        self.timer.daemon = True
-        self.timer.start()
+        with self._watchdog_lock:
+            if not self._stopped:
+                self._schedule_watchdog(target)
 
     def addresses(self):
         # DNS cannot be interrupted through a socket we own. This resolver can
@@ -133,11 +178,16 @@ class HTTPSOwner:
             self.registrations.remove(registration)
 
     def stop_timer(self):
-        if self.timer is not None:
-            self.timer.cancel()
-            if self.timer.ident is not None and self.timer is not current_thread():
-                self.timer.join()
-            self.timer = None
+        while True:
+            with self._watchdog_lock:
+                self._stopped = True
+                timer = self.timer
+                self.timer = None
+            if timer is None:
+                break
+            timer.cancel()
+            if timer.ident is not None and timer is not current_thread():
+                timer.join()
         self._http_status_observer = None
 
     def prepare_idle(self):
@@ -587,7 +637,7 @@ class OwnedHTTPSPool:
             self._discard_idle(idle)
 
     @contextmanager
-    def session(self, *, timeout, deadline, host, port, keep_alive=False):
+    def session(self, *, timeout, deadline, host, port, keep_alive=False, idle_timeout=None):
         with self._checkout_lock:
             owner = None
             with self._lock:
@@ -602,9 +652,12 @@ class OwnedHTTPSPool:
                 healthy = not self._closed and not self.revocation_unverified
                 if healthy:
                     if owner is None:
-                        owner = HTTPSOwner(timeout, deadline, host, port)
+                        owner = HTTPSOwner(timeout, deadline, host, port, idle_timeout=idle_timeout)
                     else:
                         owner.timeout, owner.deadline = timeout, deadline
+                        owner.idle_timeout = idle_timeout
+                        owner._idle_deadline = None
+                        owner._stopped = False
                         owner.reused_dispatch = False
                         owner.reused_disconnect = False
                         owner.response_started = False

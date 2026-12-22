@@ -238,18 +238,20 @@ class PinnedNovelSource:
 
     def bundle(self, body, intent, context):
         from .novel_practical_export import NovelAsset, render_practical_bundle
+        from .pixiv_read_client import LARGE_MEDIA_MAX_SECONDS
         import time
-        deadline = time.monotonic() + 90
+        chapter_deadline = time.monotonic() + 90
         assets, cover = {}, None
         documents = []
         payloads = [body]
         for wid in intent.chapter_ids[1:]:
             context.checkpoint()
             self.select(wid, intent.author_id)
-            _require(time.monotonic() < deadline)
+            _require(time.monotonic() < chapter_deadline)
             payloads.append(self.fetch(wid))
             _require(sum(len(p['content']) for p in payloads) <= 2_000_000)
-            _require(time.monotonic() < deadline)
+            _require(time.monotonic() < chapter_deadline)
+        asset_deadline = time.monotonic() + LARGE_MEDIA_MAX_SECONDS
         used = 0
         for payload in payloads:
             doc = parse_novel_detail(payload, work_id=payload['id'], expected_author_id=intent.author_id)
@@ -260,18 +262,18 @@ class PinnedNovelSource:
                 _require(len(assets) < 100 and type(item.get('urls')) is dict)
                 url = item['urls'].get('original')
                 context.checkpoint()
-                _require(time.monotonic() < deadline)
+                _require(time.monotonic() < asset_deadline)
                 data = read_saved_image(self._reader, url)
                 context.checkpoint()
                 used += len(data)
-                _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
+                _require(used <= 32 * 1024 * 1024 and time.monotonic() < asset_deadline)
                 assets[(doc.work_id, iid)] = NovelAsset(iid, data)
             if len(documents) == 1 and payload.get('coverUrl'):
                 context.checkpoint()
-                _require(time.monotonic() < deadline)
+                _require(time.monotonic() < asset_deadline)
                 data = read_saved_image(self._reader, payload['coverUrl'])
                 used += len(data)
-                _require(used <= 32 * 1024 * 1024 and time.monotonic() < deadline)
+                _require(used <= 32 * 1024 * 1024 and time.monotonic() < asset_deadline)
                 cover = NovelAsset('cover', data)
         context.checkpoint()
         title = intent.series_title if len(documents) > 1 else documents[0].title

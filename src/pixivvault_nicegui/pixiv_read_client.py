@@ -52,6 +52,12 @@ MAX_HEADER_BYTES = 65536
 MAX_URL_LENGTH = 4096
 MAX_REQUEST_SECONDS = 10.0
 MAX_OPERATION_SECONDS = 120.0
+# Original PixivVault uses inactivity timeouts for large CDN payloads (15 s for
+# download_image, 30 s for download_ugoira_zip_data) with no short total cap.
+# Keep a generous emergency ceiling so an infinite Slowloris trickle still ends.
+IMAGE_IDLE_TIMEOUT_SECONDS = 15.0
+UGOIRA_ZIP_IDLE_TIMEOUT_SECONDS = 30.0
+LARGE_MEDIA_MAX_SECONDS = 3600.0
 MAX_ROUTE_PAGES = 1100
 MAX_BOOKMARKS_PER_ROUTE = 50000
 MAX_ARTWORK_PAGES = 1000
@@ -312,6 +318,46 @@ class _InterruptedRead(TransportFailed):
 
 class _PooledConnectionLost(_InterruptedRead):
     """The reused connection disconnected before any HTTP response bytes."""
+
+
+class _ReadBodyCancelled(PixivReadError):
+    """Confirmed-200 body read interrupted by a non-blocking cancel checkpoint."""
+
+    def __init__(self, cause: BaseException):
+        super().__init__()
+        self.cause = cause
+
+
+def _media_idle_timeout(kind: str) -> float | None:
+    if kind == "image":
+        return IMAGE_IDLE_TIMEOUT_SECONDS
+    if kind == "ugoira_zip":
+        return UGOIRA_ZIP_IDLE_TIMEOUT_SECONDS
+    return None
+
+
+def _cdn_media_idle_timeout(parsed) -> float | None:
+    port = parsed.port or 443
+    if parsed.netloc != CDN_HOST or port != 443:
+        return None
+    if parsed.path.startswith("/img-zip-ugoira/"):
+        return UGOIRA_ZIP_IDLE_TIMEOUT_SECONDS
+    return IMAGE_IDLE_TIMEOUT_SECONDS
+
+
+def _check_body_cancellation() -> None:
+    from .job_service import JobRequestPaused
+    from .request_policy import _SCOPE, _run_checkpoint
+
+    for _, probe in _SCOPE.get().checkpoints:
+        try:
+            _run_checkpoint(probe)
+        except JobRequestPaused:
+            pass
+        except PixivReadError:
+            raise
+        except Exception as error:
+            raise _ReadBodyCancelled(error) from None
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -660,12 +706,16 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         _check_time(deadline)
         if owner is not None:
             owner.check()
+            if getattr(owner, "idle_timeout", None) is not None:
+                _check_body_cancellation()
         chunk = read(min(65536, limit + 1 - wire_bytes))
         _check_time(deadline)
         if owner is not None:
             owner.check()
         if not chunk:
             break
+        if owner is not None:
+            owner.note_progress()
         wire_bytes += len(chunk)
         if wire_bytes > limit:
             raise ResponseLimitExceeded()
@@ -734,6 +784,9 @@ def _read_response(opener, request: Request, timeout: float,
                 status=response_status
                 if type(status) is int and 100<=status<=599:raise HTTPStatusRejected(status)
                 raise ResponseRejected()
+            if owner is not None:
+                owner.check()
+                owner.note_progress()
             headers = response.headers
             data = _read_bounded_body(response, headers, request, limit, deadline, owner)
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():
@@ -820,7 +873,11 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 or type(deadline) not in (int, float) or not math.isfinite(deadline)
                 or type(limit) is not int or limit <= 0):
             raise ResponseRejected()
-        effective_deadline = min(deadline, time.monotonic() + MAX_REQUEST_SECONDS)
+        media_idle = _cdn_media_idle_timeout(parsed)
+        request_cap = LARGE_MEDIA_MAX_SECONDS if media_idle is not None else MAX_REQUEST_SECONDS
+        timeout_cap = media_idle if media_idle is not None else MAX_REQUEST_SECONDS
+        effective_deadline = min(deadline, time.monotonic() + request_cap)
+        effective_timeout = min(timeout, timeout_cap)
         from .request_policy import (
             _FRESH_GET, _SINGLE_WORK_403, read_request_accounts_for_pause, record_request_rate_stop,
             request_checkpoint, request_send_checkpoint, serial_get_checkpoint, serial_get_is_managed,
@@ -852,8 +909,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
 
         try:
             with self.session(
-                    timeout=min(timeout, MAX_REQUEST_SECONDS), deadline=effective_deadline,
-                    host=parsed.hostname, port=port, keep_alive=keep_alive) as owner:
+                    timeout=effective_timeout, deadline=effective_deadline,
+                    host=parsed.hostname, port=port, keep_alive=keep_alive,
+                    idle_timeout=effective_timeout if media_idle is not None else None) as owner:
                 from .managed_network_stop_cdn_batch import _ACTIVE_CDN_EXCHANGE
                 exchange = _ACTIVE_CDN_EXCHANGE.get()
                 if exchange is not None:
@@ -906,7 +964,7 @@ class _OwnedReadTransport(OwnedHTTPSPool):
                 _attach_gate_cleanup(rejected, error)
             raise rejected from None
         from .job_service import JobCancelled, JobRequestPaused
-        if isinstance(error, (JobCancelled, JobRequestPaused)):
+        if isinstance(error, (JobCancelled, JobRequestPaused, _ReadBodyCancelled)):
             raise error
         if isinstance(error, _PeerRateStopped):
             raise error
@@ -918,6 +976,8 @@ class _OwnedReadTransport(OwnedHTTPSPool):
             # Cleanup uncertainty is not a transient GET eligible for retry.
             raise _carry_gate_cleanup(error, ResponseRejected()) from None
         _check_time(effective_deadline)
+        if owner is not None and time.monotonic() >= owner.active_deadline():
+            raise _carry_gate_cleanup(error, ReadDeadlineExceeded()) from None
         if isinstance(error, TimeoutError):
             # Timeout during DNS/connect/TLS/fence checks is likewise
             # bounded by this owner's absolute request deadline.
@@ -1348,6 +1408,10 @@ class LivePixivReadClient:
                     breaker = self._single_work_403_breaker
         fence = request_scope(before_send=verify_frozen_cookie) if epoch is not None else nullcontext()
 
+        media_idle = _media_idle_timeout(kind)
+        request_cap = LARGE_MEDIA_MAX_SECONDS if media_idle is not None else MAX_REQUEST_SECONDS
+        timeout_cap = media_idle if media_idle is not None else MAX_REQUEST_SECONDS
+
         def dispatch():
             nonlocal per_request_deadline
             if not managed_serial:
@@ -1355,8 +1419,8 @@ class LivePixivReadClient:
                     request_checkpoint()
                     serial_get_checkpoint(deadline)
                 _check_time(deadline)
-                per_request_deadline = min(freeze_read_deadline(deadline), time.monotonic() + MAX_REQUEST_SECONDS)
-            timeout = max(0.001, min(MAX_REQUEST_SECONDS, _deadline_value(per_request_deadline) - time.monotonic()))
+                per_request_deadline = min(freeze_read_deadline(deadline), time.monotonic() + request_cap)
+            timeout = max(0.001, min(timeout_cap, _deadline_value(per_request_deadline) - time.monotonic()))
             return transport(request, timeout, limit, per_request_deadline)
 
         try:
@@ -1418,6 +1482,8 @@ class LivePixivReadClient:
                                       or (breaker is not None and breaker.escalated)):
                 self._invalidate_identity(epoch)
             raise
+        except _ReadBodyCancelled as cancelled:
+            raise _carry_gate_cleanup(cancelled, cancelled.cause) from None
         except PixivReadError:
             raise
         except HTTPError as error:
@@ -2565,14 +2631,14 @@ class LivePixivReadClient:
         if checked!=manifest: raise DestinationRejected()
         self.require_identity()
         try:
-            return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+            return self._get('ugoira_zip',manifest.archive_url,deadline=time.monotonic()+LARGE_MEDIA_MAX_SECONDS)
         except ResponseLimitExceeded:
             raise UgoiraResponseLimitExceeded() from None
 
     def get_image_bytes(self, url: str) -> bytes:
         """Read one image for saving via the paced, serial transport."""
         self._ensure_open()
-        deadline = time.monotonic() + MAX_OPERATION_SECONDS
+        deadline = time.monotonic() + LARGE_MEDIA_MAX_SECONDS
         data = self._get("image", url, deadline=deadline)
         if not data:
             raise InvalidPayload()
@@ -2589,7 +2655,7 @@ class LivePixivReadClient:
     def get_display_image_bytes(self, url: str) -> bytes:
         """Read display media with the shared parallel STOP boundary when bound."""
         self._ensure_open()
-        data = self._get("image", url, deadline=time.monotonic() + MAX_OPERATION_SECONDS,
+        data = self._get("image", url, deadline=time.monotonic() + LARGE_MEDIA_MAX_SECONDS,
                          display_cdn=True)
         if not data:
             raise InvalidPayload()
@@ -2615,7 +2681,7 @@ class PublicImageReadClient:
     get_image_bytes=LivePixivReadClient.get_image_bytes
     def get_ugoira_archive(self, url):
         try:
-            return self._get('ugoira_zip',url,deadline=time.monotonic()+MAX_OPERATION_SECONDS)
+            return self._get('ugoira_zip',url,deadline=time.monotonic()+LARGE_MEDIA_MAX_SECONDS)
         except ResponseLimitExceeded:
             raise UgoiraResponseLimitExceeded() from None
 

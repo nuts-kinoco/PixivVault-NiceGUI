@@ -290,13 +290,14 @@ class ViewerRead:
             if self._epoch != snapshot():
                 raise VaultError('stale-session')
 
-    def _run(self, operation):
+    def _run(self, operation, *, max_seconds=None):
         import time
         from .pixiv_read_client import MAX_OPERATION_SECONDS, read_deadline_scope
         from .premium_read import (VaultError, borrow_enabled, borrow_failure, own_read_scope,
                                    require_borrow_ready)
         from .request_policy import request_scope
-        with self._lock, read_deadline_scope(time.monotonic() + MAX_OPERATION_SECONDS):
+        seconds = MAX_OPERATION_SECONDS if max_seconds is None else max_seconds
+        with self._lock, read_deadline_scope(time.monotonic() + seconds):
             self._check()
             self._validation = None
             try:
@@ -538,11 +539,14 @@ class ViewerRead:
         return self._run(read)
 
     def get_ugoira_archive(self, manifest):
+        from .pixiv_read_client import LARGE_MEDIA_MAX_SECONDS
         if manifest.work_id != self.work_id:
             raise ValueError('viewer work identity changed')
         if self.own_once:
-            return self._run(lambda: self.own_reader.get_ugoira_archive(manifest))
-        return self._run(lambda: self.images.get_ugoira_archive(manifest.archive_url))
+            return self._run(lambda: self.own_reader.get_ugoira_archive(manifest),
+                             max_seconds=LARGE_MEDIA_MAX_SECONDS)
+        return self._run(lambda: self.images.get_ugoira_archive(manifest.archive_url),
+                         max_seconds=LARGE_MEDIA_MAX_SECONDS)
 
     def require_current_view(self):
         self._check()
