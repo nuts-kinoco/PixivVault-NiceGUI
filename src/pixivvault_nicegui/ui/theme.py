@@ -438,6 +438,10 @@ body.body--light .pv-queue-log-info { color:#23578a; }
 .pv-download-body { flex:0 0 auto; min-height:180px; flex-wrap:nowrap; overflow:visible; align-items:stretch; gap:16px; }
 .pv-download-candidates { flex:2 1 0; min-width:0; gap:0; }
 .pv-download-targets { flex:1 1 0; min-width:220px; max-width:380px; min-height:0; max-height:260px; overflow-y:auto; padding:16px; border:1px solid var(--pv-border); border-radius:12px; background:var(--pv-surface); }
+/* The unified screen also injects .pv-ud-card (flex:1 1 0; min-height:0).
+   The estimate is a direct child of this scrollable details panel, not a
+   flexible target list: preserve its intrinsic height and scroll the panel. */
+.pv-download-targets > .pv-ud-card { flex:0 0 auto; min-height:max-content; }
 .pv-author-diff-list { flex:0 1 auto; max-height:64px; min-height:0; overflow-y:auto; }
 .pv-author-remote-absent-list { flex:0 1 auto; max-height:48px; min-height:0; overflow-y:auto; }
 .pv-download-item { padding:10px 12px; min-height:66px; flex:0 0 auto; border-bottom:1px solid var(--pv-border); flex-wrap:nowrap; }
