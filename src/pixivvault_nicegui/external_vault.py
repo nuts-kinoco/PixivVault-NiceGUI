@@ -1026,7 +1026,7 @@ class ExternalVaultService:
         self._availability_reason=None
         for step in range(len(uids)):
             index=(self._round+step)%len(uids);uid=uids[index];s=data['slots'][str(uid)];left=remaining(s,now)
-            if not s.get('access_token') or s.get('consecutive_failures',0)>=3:continue
+            if not s.get('access_token') or s.get('consecutive_failures',0)>=3 or s.get('is_premium') is False:continue
             if self._request_budget is not None and self._request_budget.blocked_until(s)>now:
                 self._availability_reason='borrow-accounts-cooling-down';continue
             if left is None or left>120:fresh.append((uid,index))
@@ -1346,55 +1346,67 @@ class ExternalVaultService:
         from .external_vault_transport import search_params
         from .pixiv_read_client import _READ_DEADLINE
 
-        gate=self.premium_authorization
+        gate = self.premium_authorization
         gate.require_verification()
-        transport=self.transport
-        check=getattr(transport,'check_premium_probe',None)
-        if not callable(check):raise VaultError('transport-unavailable')
-        if not self._busy.acquire(False):raise VaultError('busy')
+        transport = self.transport
+        check = getattr(transport, 'check_premium_probe', None)
+        if not callable(check):
+            raise VaultError('transport-unavailable')
+        if not self._busy.acquire(False):
+            raise VaultError('busy')
         try:
             check()
-            epoch,data=self._snapshot()
-            slots=data['slots']
+            epoch, data = self._snapshot()
+            slots = data['slots']
             if any(slot.get('oauth_send_pending') for slot in slots.values()):
                 raise VaultError('oauth-review-required')
-            now=self.clock()
-            def usable(slot):
-                lifetime=remaining(slot,now)
-                return (slot.get('access_token') and (lifetime is None or lifetime>0)
-                        and slot.get('consecutive_failures',0)<3)
+            now = self.clock()
 
-            cached=[uid for uid in data['shaft_uids'] if usable(slots[str(uid)])]
-            verified=next((uid for uid in cached if slots[str(uid)].get('is_premium') is True),None)
-            uid=verified or (cached[0] if cached else data['shaft_uids'][0])
-            slot=slots[str(uid)]
-            if slot.get('is_premium') is False:raise VaultError('not-premium')
-            fetch=verified is None
-            budget=self._request_budget
-            if budget is not None:budget.check_probe(uid,slot,fetch=fetch)
+            def usable(slot):
+                lifetime = remaining(slot, now)
+                return (slot.get('access_token') and (lifetime is None or lifetime > 0)
+                        and slot.get('consecutive_failures', 0) < 3)
+
+            cached = [uid for uid in data['shaft_uids'] if usable(slots[str(uid)])]
+            verified = next((uid for uid in cached if slots[str(uid)].get('is_premium') is True), None)
+            uid = verified or (cached[0] if cached else data['shaft_uids'][0])
+            slot = slots[str(uid)]
+            if uid in cached and slot.get('is_premium') is False:
+                raise VaultError('not-premium')
+            fetch = verified is None
+            budget = self._request_budget
+            if budget is not None:
+                budget.check_probe(uid, slot, fetch=fetch)
             if fetch:
                 _check_scoped_read_before_send(_READ_DEADLINE.get())
-                self._refresh(epoch,data,uid,probe=True)
-                current_epoch,data=self._snapshot()
-                if current_epoch!=epoch:raise VaultError('stale-session')
-                slot=data['slots'][str(uid)]
-            if slot.get('is_premium') is False:raise VaultError('not-premium')
-            if slot.get('is_premium') is not True:raise VaultError('premium-evidence-unavailable')
+                self._refresh(epoch, data, uid, probe=True)
+                current_epoch, data = self._snapshot()
+                if current_epoch != epoch:
+                    raise VaultError('stale-session')
+                slot = data['slots'][str(uid)]
+            if slot.get('is_premium') is False:
+                raise VaultError('not-premium')
+            if slot.get('is_premium') is not True:
+                raise VaultError('premium-evidence-unavailable')
             check()
             _check_scoped_read_before_send(_READ_DEADLINE.get())
+
             def current_session():
                 with self._mutex:
-                    return not self._closed and self._data is not None and epoch==self._epoch
-            account=budget.account(slot) if budget is not None else 'account:unknown'
+                    return not self._closed and self._data is not None and epoch == self._epoch
+
+            account = budget.account(slot) if budget is not None else 'account:unknown'
             with transport.session_guard(current_session), transport.borrowed_account(account):
-                result=transport.search(slot['access_token'],search_params('オリジナル',1000,sort='popular_desc',offset=0))
+                result = transport.search(slot['access_token'], search_params('オリジナル', 1000))
             _check_scoped_read_before_send(_READ_DEADLINE.get())
             check()
             gate.require_verification()
-            works=result.get('illusts') if type(result) is dict else None
+            if type(result) is not dict or result.get('error'):
+                raise VaultError('premium-probe-unverified')
+            works = result.get('illusts')
             if type(works) is not list or not works or not all(
-                type(work) is dict and type(work.get('id')) is int and work['id']>0
-                and type(work.get('total_bookmarks')) is int and work['total_bookmarks']>=1000
+                type(work) is dict and type(work.get('id')) is int and work['id'] > 0
+                and type(work.get('total_bookmarks')) is int and work['total_bookmarks'] >= 1000
                 for work in works
             ):
                 raise VaultError('premium-probe-unverified')

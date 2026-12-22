@@ -74,3 +74,60 @@ def test_clear_saved_key_revokes_next_start_but_keeps_current_permission(tmp_pat
     finally:
         restored.close()
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_saved_material_falls_back_to_the_password_popup(tmp_path, monkeypatch):
+    import asyncio
+
+    harness = Harness(tmp_path, monkeypatch)
+    task = None
+    try:
+        dialog = harness.open_dialog()
+        await harness.submit(TEST_PASSWORD, 'synthetic-signing-key', remember=True)
+        harness.gate.disable()
+        harness.gate._path('material.dpapi').write_bytes(b'synthetic-invalid-dpapi')
+        harness.transport.calls.clear()
+        task = asyncio.create_task(dialog.request_enable())
+        await harness.wait_for(lambda: dialog.password_dialog.value, task)
+        assert dialog.password_dialog.value
+        assert not harness.gate.has_saved_material()
+        assert not harness.gate.status()['enabled'] and not harness.vault.status()['open']
+        assert not harness.transport.calls
+        dialog.cancel_password_prompt()
+        await task
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        harness.close()
+
+
+def test_failed_off_marker_write_still_revokes_the_protected_on_record(tmp_path, monkeypatch):
+    state = Protection()
+    vault, gate, _ = create(tmp_path/'vault', state, [1000])
+    enable(gate, True)
+    gate.initialize_vault('1', 'synthetic-signing-key')
+    atomic = gate._atomic
+
+    def fail_marker_only(name, payload):
+        if name == 'activation-state':
+            raise OSError('synthetic marker write failure')
+        atomic(name, payload)
+
+    try:
+        monkeypatch.setattr(gate, '_atomic', fail_marker_only)
+        with pytest.raises(OSError):
+            gate.disable()
+        assert not gate.status()['enabled'] and not vault.status()['open']
+        assert gate._read_protected('activation.dpapi')['enabled'] is False
+    finally:
+        gate.close()
+        vault.close()
+    reopened, restored, transport = create(tmp_path/'vault', state, [1000])
+    try:
+        assert not restored.status()['enabled'] and not reopened.status()['open']
+        assert not transport.calls
+    finally:
+        restored.close()
+        reopened.close()

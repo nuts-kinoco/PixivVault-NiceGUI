@@ -382,7 +382,7 @@ class PremiumGateDialog:
             self.notice.set_text(PROMPT_FAILED)
             return
         if epoch is None:
-            self.notice.set_text(PROMPT_UNAVAILABLE)
+            self.notice.set_text(VERIFYING if self.gate.status().get('verifying') else PROMPT_UNAVAILABLE)
             return
         self._prompt_epoch=epoch
         self._stop_notice_wait_timer()

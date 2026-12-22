@@ -162,24 +162,35 @@ class PremiumAuthorization:
             if self._pending or self._verifying:self._discard_prompt_material()
 
     def verify_activation(self, expected_epoch, remember, uid_text, secret, *, uid_path=None):
-        from .pixiv_read_client import read_deadline_scope
+        from .external_vault import _check_scoped_read_before_send
+        from .pixiv_read_client import _READ_DEADLINE, read_deadline_scope
         from .premium_uid_file import apply_uid_file
 
         with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15):
-            with self._lock:
-                self.require_verification()
-                if not self.vault.status()['initialized']:
-                    self.initialize_vault(uid_text,secret)
-                else:
-                    if not self.restore_vault():raise VaultError('premium-legacy-unlock-required')
-                    if self.vault.status()['oauth_review_required']:raise VaultError('oauth-review-required')
-                    if uid_path:
-                        if apply_uid_file(self.vault,uid_path) in ('failed','locked','pending'):
-                            raise VaultError('vault-io-error')
-                    elif secret or (uid_text and uid_text!='\n'.join(map(str,self.vault.registered_uids()))):
-                        self.vault.update_config(secret_key=secret,uid_text=uid_text)
-            self.vault.probe_premium_search()
-            self.commit_enable(remember,expected_epoch=expected_epoch)
+            try:
+                with self._lock:
+                    self.require_verification()
+                    if not self.vault.status()['initialized']:
+                        self.initialize_vault(uid_text, secret)
+                    else:
+                        if not self.restore_vault():
+                            raise VaultError('premium-legacy-unlock-required')
+                        if self.vault.status()['oauth_review_required']:
+                            raise VaultError('oauth-review-required')
+                        if uid_path:
+                            if apply_uid_file(self.vault, uid_path) in ('failed', 'locked', 'pending'):
+                                raise VaultError('vault-io-error')
+                        elif secret or (uid_text and uid_text != '\n'.join(map(str, self.vault.registered_uids()))):
+                            self.vault.update_config(secret_key=secret, uid_text=uid_text)
+                self.vault.probe_premium_search()
+                _check_scoped_read_before_send(_READ_DEADLINE.get())
+                self.commit_enable(remember, expected_epoch=expected_epoch)
+            except VaultError as error:
+                if error.code in VAULT_INTEGRITY_ERRORS:
+                    with self._lock:
+                        if expected_epoch == self._epoch:
+                            self._invalidate_saved_material(error.code)
+                raise
 
     def commit_enable(self, remember, *, expected_epoch):
         with self._lock:
