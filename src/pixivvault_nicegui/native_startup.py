@@ -1017,6 +1017,10 @@ class NativeProfileBinding:
                             await media.drain()
                             if not media.ready or self._closed or self._applying_profile:
                                 return
+                        event_services = getattr(self, '_shared_event_services', None)
+                        schedule_unread = getattr(event_services, 'schedule_unread_initialization', None)
+                        if callable(schedule_unread) and not getattr(event_services, 'closing', False):
+                            schedule_unread()
                         if startup_followup:
                             await self.followup.after_confirmed(str(identity[0]), startup_pin=startup_followup[0])
                         else:
@@ -1170,6 +1174,10 @@ class NativeProfileBinding:
                 policy = getattr(services, '_request_retry', None)
                 if policy is not None:
                     policy.forget_recovered_401(gates)
+                if installed:
+                    schedule_unread = getattr(services, 'schedule_unread_initialization', None)
+                    if callable(schedule_unread) and not getattr(services, 'closing', False):
+                        schedule_unread()
 
         with ExitStack() as locks:
             if coordinator is not None:

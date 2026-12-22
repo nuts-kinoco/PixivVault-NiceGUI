@@ -1635,6 +1635,12 @@ class LivePixivReadClient:
             self._list_identity_proof = (
                 (credential[2], actual, epoch) if credential is not None and current_credential is not None
                 and coordinator is self._expiry_coordinator and credential[2] is current_credential[2] else None)
+        on_verified = getattr(self, '_on_identity_verified', None)
+        if callable(on_verified):
+            try:
+                on_verified()
+            except Exception:
+                pass
         return actual
 
     def _assert_identity(self, my_user_id: str, *, list_kind=None) -> str:

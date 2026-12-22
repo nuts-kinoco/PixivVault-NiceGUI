@@ -752,6 +752,12 @@ class ApplicationServices:
             try:
                 self.managed_downloads = ManagedPixivDownloads(
                     Path(pixiv_download_root), live_client, resolve_record=self._resolve_managed_record)
+                from .saved_media_guard import MediaVerificationState
+                startup_verification = getattr(_startup, 'media_verification', None) if _startup is not None else None
+                self.managed_downloads._media_verification = (
+                    startup_verification if startup_verification is not None
+                    else MediaVerificationState(initializing=True))
+                self.managed_downloads._before_save_unread_baseline = self._prepare_unread_baseline
                 self.managed_downloads._unreadable_observer = self._observe_managed_unreadable
                 if profile_root is not None:
                     from .author_storage import AuthorStorage
@@ -833,10 +839,15 @@ class ApplicationServices:
                 self._reconcile_interrupted_author_jobs()
                 if _startup is None:
                     snapshot, catalog, local = self._build_managed_library()
+                    self.managed_downloads._media_verification.finish_initialization()
                     self._publish_managed_library(snapshot, catalog, local,
                         legacy_snapshot=self._legacy_library_snapshot,
                         legacy_local=self._legacy_local_bookmarks, records=self._remote_records)
             except BaseException:
+                if self.managed_downloads is not None and _startup is None:
+                    state = getattr(self.managed_downloads, '_media_verification', None)
+                    if state is not None:
+                        state.fail()
                 self.close()
                 raise
 
@@ -1127,6 +1138,10 @@ class ApplicationServices:
             verification = getattr(_startup, 'media_verification', None)
             if verification is not None:
                 self.managed_downloads._media_verification = verification
+        if self.live_client is not None and self.managed_downloads is not None:
+            from .pixiv_read_client import LivePixivReadClient
+            if isinstance(self.live_client, LivePixivReadClient):
+                self.live_client._on_identity_verified = self.schedule_unread_initialization
         if _startup is None:
             self.sync_saved_tag_backfill()
         else:
@@ -1822,28 +1837,40 @@ class ApplicationServices:
         binding = self._verified_visual_account()
         return binding[1] if binding is not None else None
 
-    def _schedule_unread(self, action, work_id=None, identity=None):
+    def _schedule_unread_future(self, action, work_id=None, identity=None, *, force=False):
         if self.closing or self.discovery_root is None or self.managed_downloads is None:
-            return False
+            return None
         binding = self._verified_visual_account()
         if binding is None:
-            return False
+            return None
         from datetime import datetime, timezone
         stamp = datetime.now(timezone.utc).isoformat()
         from concurrent.futures import ThreadPoolExecutor
         with self._unread_lock:
             if self.closing:
-                return False
+                return None
             if self._unread_executor is None:
                 self._unread_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='pv-d2-unread')
             pending = getattr(self, '_unread_init_future', None)
-            if action == 'initialize' and pending is not None and not pending.done():
+            if not force and action == 'initialize' and pending is not None and not pending.done():
                 if not pending.running() or not self._unread_pending:
-                    return False
+                    return None
             future = self._unread_executor.submit(self._run_unread_action, binding, action, work_id, stamp, identity)
             if action == 'initialize':
                 self._unread_init_future = future
-        return True
+        return future
+
+    def _schedule_unread(self, action, work_id=None, identity=None):
+        return self._schedule_unread_future(action, work_id, identity) is not None
+
+    def _prepare_unread_baseline(self):
+        """Ensure the pre-save verified baseline is committed before a save writes."""
+        try:
+            future = self._schedule_unread_future('initialize', force=True)
+            if future is not None:
+                future.result()
+        except Exception:
+            logging.getLogger(__name__).warning('New unread baseline could not be confirmed before save')
 
     def _run_unread_action(self, binding, action, work_id, stamp, identity):
         from .unread_ledger import UnreadCoordinator, UnreadLedger, UnreadPending
@@ -3577,7 +3604,6 @@ class ApplicationServices:
     def _managed_job_finished(self, job):
         # This callback runs on the single static queue worker after commit.
         if job.state == 'done':
-            self._managed_save_revision += 1
             if (getattr(job, 'kind', None) == 'pixiv-illust' and self.discovery_root is not None
                     and self.managed_downloads is not None and not self.closing):
                 from .unread_ledger import saved_completion_proof
@@ -3585,6 +3611,7 @@ class ApplicationServices:
                 proof = saved_completion_proof(self.managed_downloads, work_id, getattr(job, 'result', None))
                 if proof is not None:
                     self._schedule_unread('completion', work_id, proof)
+            self._managed_save_revision += 1
             self.sync_saved_tag_backfill()
 
     def settled_managed_save_revision(self):

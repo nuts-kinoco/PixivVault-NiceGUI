@@ -124,6 +124,9 @@ class NativeMediaStartup:
             if services.closing:
                 return
             self.media_verification.finish_initialization()
+            schedule_unread = getattr(services, 'schedule_unread_initialization', None)
+            if callable(schedule_unread):
+                schedule_unread()
             for start in self.starts:
                 start()
             self.ready = True

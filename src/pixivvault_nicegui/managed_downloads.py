@@ -1323,6 +1323,19 @@ class ManagedPixivDownloads:
                 continue
             if verified_only and verification_state(self) is not verification:
                 raise ManagedDownloadError('managed catalog verification changed')
+            if verify_pages and not for_diff and not verified_only:
+                from .saved_media_guard import verification_state as _verification_state, VERIFIED, CORRUPT
+                state = _verification_state(self)
+                if state is not None:
+                    state.require_available()
+                    unreadable_ids = {item.work_id for item in unreadable}
+                    verified_ids = {receipt['work_id'] for _, receipt, _ in rows}
+                    for wid, entry in active.items():
+                        generation = (entry.get('relative_receipt'), entry.get('sha256'))
+                        if wid in unreadable_ids:
+                            state.mark('image', wid, CORRUPT, generation=generation)
+                        elif wid in verified_ids:
+                            state.mark('image', wid, VERIFIED, generation=generation)
             if verify_pages:
                 self.flush_verify_cache()
             if self.author_storage and not for_diff:
@@ -1836,6 +1849,9 @@ class ManagedPixivDownloads:
                 repair_snapshot = self._exclusion_repair_snapshot(record, previous, work_state_token)
             stage = _SaveStage.IDENTITY
             account = self.client.verify_identity()
+            before_baseline = getattr(self, '_before_save_unread_baseline', None)
+            if callable(before_baseline):
+                before_baseline()
             from .account_scope import AccountScope
             download_scope = AccountScope(account, self.client) if hasattr(self.client, "_verified_identity") else None
             context.checkpoint()
