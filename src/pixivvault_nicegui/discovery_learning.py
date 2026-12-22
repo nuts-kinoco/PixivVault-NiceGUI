@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import replace
 from .acquisition_stop import stop_code
 from .learning_prefetch import peek_learning_image
+from .discovery_sidecars import BY_DIRECTORY
 from .learning_service import LearningService, notify_shadow, shadow_judgments
 from .legacy.database import normalize_tag
 from .bookmark_remote_adapter import RemoteBookmark, positive_id, thumbnail_url
@@ -109,6 +110,13 @@ class DiscoveryLearningService(LearningService):
         self._initial_claims = []
         self._initial_finished = False
         self.initial_load_status = "idle"
+
+    def _validate_sidecar(self, entry):
+        spec = BY_DIRECTORY.get(entry.name)
+        if spec is None:
+            return False
+        spec.validate(entry)
+        return True
 
     def _database(self):
         db = super()._database()

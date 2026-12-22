@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 from threading import RLock
 
+from .discovery_sidecars import UNREAD
 from .saved_media_guard import CORRUPT, verification_state
 
 
@@ -63,7 +64,7 @@ class UnreadLedger:
         _safe_path(root)
         root.mkdir(parents=True, exist_ok=True)
         _safe_path(root)
-        path = root / 'd2-new-unread-v1.sqlite3'
+        path = root / UNREAD.database
         _safe_path(path, file=True)
         existed = path.exists()
         self._lock = RLock()

@@ -10,6 +10,8 @@ import os
 import sqlite3
 from threading import Event, RLock
 
+from .discovery_sidecars import DERIVED_TAGS
+
 
 @dataclass(frozen=True, slots=True)
 class DerivedIdentity:
@@ -41,7 +43,7 @@ class DerivedTagStore:
         _safe_path(root)
         root.mkdir(parents=True, exist_ok=True)
         _safe_path(root)
-        path = root / 'd2-derived-tags-v1.sqlite3'
+        path = root / DERIVED_TAGS.database
         _safe_path(path, file=True)
         self._lock = RLock()
         existed = path.exists()

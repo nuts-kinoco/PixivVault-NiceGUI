@@ -129,6 +129,10 @@ class LearningService:
         wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return await asyncio.shield(wrapped)
 
+    def _validate_sidecar(self, entry: Path) -> bool:
+        """Recognize independently owned stores; synthetic learning has none."""
+        return False
+
     def _prepare_sandbox(self) -> Path:
         root = self.sandbox_root
         # Reject redirected roots before creating anything below them.
@@ -143,11 +147,14 @@ class LearningService:
                    RESET_BACKUP_NAME, RESET_PENDING_NAME,
                    RESET_PENDING_NAME + "-wal", RESET_PENDING_NAME + "-shm",
                    RESET_PENDING_NAME + "-journal"}
-        entries = list(root.iterdir())
-        for entry in entries:
+        entries = []
+        for entry in root.iterdir():
+            if self._validate_sidecar(entry):
+                continue
             if (entry.name not in allowed or entry.is_symlink() or entry.is_junction()
                     or not entry.is_file() or entry.stat().st_nlink != 1):
                 raise ValueError("learning sandbox contains unmanaged or linked files")
+            entries.append(entry)
         marker = root / marker_name
         created_marker = False
         if not marker.exists():

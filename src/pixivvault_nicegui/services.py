@@ -11,6 +11,7 @@ import sqlite3
 from threading import Event, Lock, RLock
 from weakref import WeakSet
 
+from .discovery_sidecars import DERIVED_TAGS, UNREAD
 from .fixtures import generate_demo_artworks
 from .image_concurrency import DisplayImageConcurrency
 from .media import DemoImageCatalog
@@ -1721,8 +1722,8 @@ class ApplicationServices:
                 self._saved_tag_revision = getattr(self, '_saved_tag_revision', 0) + 1
             if self.discovery_root is None or self.managed_downloads is None or self.local_tagger is None:
                 return
-            root = Path(self.discovery_root) / 'd2-tag-backfill'
-            if not enabled and self._saved_tag_backfill is None and not (root / 'd2-derived-tags-v1.sqlite3').exists():
+            root = Path(self.discovery_root) / DERIVED_TAGS.directory
+            if not enabled and self._saved_tag_backfill is None and not (root / DERIVED_TAGS.database).exists():
                 return
             if self._saved_tag_backfill is None:
                 from .derived_tags import DerivedTagStore, SavedTagBackfill
@@ -1913,7 +1914,7 @@ class ApplicationServices:
                 pending[key] = binding, stamp
         try:
             if self._unread_coordinator is None:
-                ledger = UnreadLedger(Path(self.discovery_root) / 'd2-new-unread')
+                ledger = UnreadLedger(Path(self.discovery_root) / UNREAD.directory)
                 self._unread_ledger = ledger
                 self._unread_coordinator = UnreadCoordinator(ledger, self.managed_downloads, self._unread_account)
             coordinator = self._unread_coordinator
