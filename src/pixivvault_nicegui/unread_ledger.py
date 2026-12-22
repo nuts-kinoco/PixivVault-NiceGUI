@@ -37,6 +37,19 @@ def saved_completion_proof(writer, work_id, relative):
         return relative, generation[1] if generation is not None else None, None
 
 
+def pre_save_membership(ledger, writer, account):
+    """Freeze local membership before this save, only while its verified baseline is missing."""
+    try:
+        if ledger is not None and ledger.initialized(account):
+            return None
+    except sqlite3.OperationalError:
+        pass  # A transient ledger read error need not lose the local before-image.
+    try:
+        return frozenset(writer._generations.state_snapshot(recover=False)['entries'])
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        return None  # Without a proven boundary, preserve the conservative baseline.
+
+
 def _identity(value):
     if type(value) is not str or not value:
         raise ValueError('invalid unread identity')
@@ -187,7 +200,7 @@ class UnreadCoordinator:
             return None
         return account, set(index['entries']) | verified, verified, state, after, catalog
 
-    def initialize(self):
+    def initialize(self, *, pre_save_known=None):
         snapshot = self._catalog(require_complete=True)
         if snapshot is None:
             return False
@@ -195,6 +208,11 @@ class UnreadCoordinator:
         current, complete = state.coverage('image')
         if current != revision or not complete or self.account() != account:
             return False
+        if pre_save_known is not None:
+            # Commit only after full local verification, but seed the pre-save membership.
+            # Later additions need their own verified completion, never just a catalog entry.
+            known = pre_save_known
+            verified = verified & known
         return self.ledger.initialize(account, known, verified, fully_verified=True,
             validate=lambda: state.coverage('image') == (revision, True) and self.account() == account)
 

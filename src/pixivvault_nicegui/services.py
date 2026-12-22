@@ -306,6 +306,7 @@ class ApplicationServices:
         self._unread_ledger = None
         self._unread_coordinator = None
         self._unread_pending = {}
+        self._unread_pre_save = None
         self._unread_revision = 0
         self.local_tag_view = None
         self._failure_actions_lock = RLock()
@@ -1866,7 +1867,7 @@ class ApplicationServices:
     def _prepare_unread_baseline(self):
         """Ensure the pre-save verified baseline is committed before a save writes."""
         try:
-            future = self._schedule_unread_future('initialize', force=True)
+            future = self._schedule_unread_future('before_save', force=True)
             if future is not None:
                 future.result()
         except Exception:
@@ -1881,21 +1882,33 @@ class ApplicationServices:
         if not current():
             return
         pending = self._unread_pending
-        if action != 'initialize':
+        is_baseline = action in ('initialize', 'before_save')
+        if not is_baseline:
             key = work_id, action, identity
             queued = pending.get(key)
             if queued is None or queued[0] != binding:
                 pending[key] = binding, stamp
         try:
+            owner = self.managed_downloads
+            checkpoint = getattr(self, '_unread_pre_save', None)
+            if checkpoint is not None and (checkpoint[0] != binding or checkpoint[1] is not owner):
+                self._unread_pre_save = checkpoint = None
+            if action == 'before_save' and checkpoint is None:
+                from .unread_ledger import pre_save_membership
+                ids = pre_save_membership(self._unread_ledger, owner, binding[1])
+                if ids is not None and current() and self.managed_downloads is owner:
+                    self._unread_pre_save = checkpoint = binding, owner, ids
             if self._unread_coordinator is None:
                 ledger = UnreadLedger(Path(self.discovery_root) / 'd2-new-unread')
                 self._unread_ledger = ledger
                 self._unread_coordinator = UnreadCoordinator(ledger, self.managed_downloads, self._unread_account)
             coordinator = self._unread_coordinator
-            initialized = (False if self._unread_ledger.initialized(binding[1])
-                           else coordinator.initialize())
+            initialized = False
+            if not self._unread_ledger.initialized(binding[1]):
+                initialized = coordinator.initialize(pre_save_known=checkpoint[2] if checkpoint is not None else None)
             if not current() or not self._unread_ledger.initialized(binding[1]):
                 return
+            self._unread_pre_save = None
             changed = False
             waiting = set()
             for key, (owner, observed_at) in tuple(pending.items()):
