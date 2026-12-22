@@ -1,0 +1,31 @@
+test_all_five_layout_branches_share_thumbnail (__main__.ThumbnailInput.test_all_five_layout_branches_share_thumbnail) ... ok
+test_dragstart_cancelled_only_on_image (__main__.ThumbnailInput.test_dragstart_cancelled_only_on_image) ... FAIL
+test_enter_reaches_opener (__main__.ThumbnailInput.test_enter_reaches_opener) ... ok
+test_focus_and_non_activation_key (__main__.ThumbnailInput.test_focus_and_non_activation_key) ... ok
+test_image_click_reaches_opener (__main__.ThumbnailInput.test_image_click_reaches_opener) ... ok
+test_keyboard_context_menu (__main__.ThumbnailInput.test_keyboard_context_menu) ... ok
+test_no_native_image_drag (__main__.ThumbnailInput.test_no_native_image_drag) ... FAIL
+test_space_reaches_opener (__main__.ThumbnailInput.test_space_reaches_opener) ... ok
+
+======================================================================
+FAIL: test_dragstart_cancelled_only_on_image (__main__.ThumbnailInput.test_dragstart_cancelled_only_on_image)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "S:\Work\PV\loop-20261221\uc0701\tests\test_uc0701_card_image.py", line 71, in test_dragstart_cancelled_only_on_image
+    self.assertTrue(self.image.evaluate(dispatch))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_no_native_image_drag (__main__.ThumbnailInput.test_no_native_image_drag)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "S:\Work\PV\loop-20261221\uc0701\tests\test_uc0701_card_image.py", line 67, in test_no_native_image_drag
+    self.assertFalse(self.image.evaluate('img => img.draggable'))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.690s
+
+FAILED (failures=2)

@@ -3,7 +3,7 @@ const CardThumbnail = {
     <div class="pv-thumb pv-grid-image" :class="{'pv-grid-cover': placeholder}"
          :style="overlay ? {backgroundImage: 'url(' + overlay + ')', backgroundSize: 'contain', backgroundPosition: 'center', backgroundRepeat: 'no-repeat'} : undefined"
          :aria-busy="loading ? 'true' : undefined">
-      <img ref="image" :key="attempt" v-if="src !== null" v-show="!failed" :src="saved ? admitted : src" :style="hide_original || overlay ? {opacity: 0} : undefined" alt="" :loading="eager ? 'eager' : 'lazy'"
+      <img ref="image" draggable="false" @dragstart.prevent :key="attempt" v-if="src !== null" v-show="!failed" :src="saved ? admitted : src" :style="hide_original || overlay ? {opacity: 0} : undefined" alt="" :loading="eager ? 'eager' : 'lazy'"
            :fetchpriority="first ? 'high' : undefined" decoding="async" />
       <div v-if="loading" class="pv-image-skeleton" role="status" aria-live="off"
            data-testid="thumbnail-loading">
