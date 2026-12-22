@@ -37,19 +37,6 @@ def saved_completion_proof(writer, work_id, relative):
         return relative, generation[1] if generation is not None else None, None
 
 
-def pre_save_membership(ledger, writer, account):
-    """Freeze local membership before this save, only while its verified baseline is missing."""
-    try:
-        if ledger is not None and ledger.initialized(account):
-            return None
-    except sqlite3.OperationalError:
-        pass  # A transient ledger read error need not lose the local before-image.
-    try:
-        return frozenset(writer._generations.state_snapshot(recover=False)['entries'])
-    except (OSError, ValueError, RuntimeError, sqlite3.Error):
-        return None  # Without a proven boundary, preserve the conservative baseline.
-
-
 def _identity(value):
     if type(value) is not str or not value:
         raise ValueError('invalid unread identity')
@@ -91,11 +78,28 @@ class UnreadLedger:
                     "CREATE TABLE baselines(account TEXT PRIMARY KEY); "
                     "CREATE TABLE seen(account TEXT NOT NULL,work_id TEXT NOT NULL,available_at TEXT,read_at TEXT, "
                     "PRIMARY KEY(account,work_id)); COMMIT;")
+            # Existing v1 stores gain a private journal, without changing existing rows.
+            with self._conn:
+                self._conn.execute('CREATE TABLE IF NOT EXISTS unread_first_completions ('
+                    'account TEXT NOT NULL,work_id TEXT NOT NULL,receipt TEXT,digest TEXT,'
+                    'available_at TEXT NOT NULL,PRIMARY KEY(account,work_id))')
         except (sqlite3.Error, ValueError):
             self._conn.close()
             raise ValueError('not an unread store') from None
 
-    def initialize(self, account, known_ids, verified_ids, *, fully_verified, validate=None):
+    def remember_before_baseline(self, account, work_id, generation, stamp):
+        """Persist first terminal evidence; no verified generation means never promote."""
+        relative, digest = map(_identity, generation) if generation else (None, None)
+        with self._lock, self._conn:
+            self._conn.execute('INSERT OR IGNORE INTO unread_first_completions '
+                'SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM baselines WHERE account=?)',
+                (_identity(account), _identity(work_id), relative, digest, _timestamp(stamp), account))
+            # An existing journal row is equally durable. A concurrently established
+            # baseline instead leaves this event to the normal completion path.
+            return self._conn.execute('SELECT 1 FROM unread_first_completions '
+                                      'WHERE account=? AND work_id=?', (account, work_id)).fetchone() is not None
+
+    def initialize(self, account, known_ids, verified_ids, *, fully_verified, validate=None, generations=None):
         account = _identity(account)
         if fully_verified is not True:
             return False
@@ -108,8 +112,18 @@ class UnreadLedger:
                 if self._conn.execute('SELECT 1 FROM baselines WHERE account=?', (account,)).fetchone():
                     return False
                 self._conn.execute('INSERT INTO baselines VALUES (?)', (account,))
-                self._conn.executemany('INSERT INTO seen(account,work_id) VALUES (?,?)',
-                                       ((account, wid) for wid in sorted(known)))
+                # The baseline, all non-arrival memberships, verified arrivals and
+                # journal acknowledgement commit together, or all roll back.
+                verified_now = generations or {}
+                notifications = list(self._conn.execute(
+                    'SELECT work_id,receipt,digest,available_at FROM unread_first_completions WHERE account=?',
+                    (account,)))
+                known.update(w for w, _, _, _ in notifications)
+                arrivals = {w: stamp for w, r, d, stamp in notifications
+                            if w in verified and r is not None and verified_now.get(w) == (r, d)}
+                self._conn.executemany('INSERT INTO seen(account,work_id,available_at) VALUES (?,?,?)',
+                                       ((account, wid, arrivals.get(wid)) for wid in sorted(known)))
+                self._conn.execute('DELETE FROM unread_first_completions WHERE account=?', (account,))
                 if validate is not None and not validate():
                     raise _StaleUnread()
                 return True
@@ -200,7 +214,7 @@ class UnreadCoordinator:
             return None
         return account, set(index['entries']) | verified, verified, state, after, catalog
 
-    def initialize(self, *, pre_save_known=None):
+    def initialize(self):
         snapshot = self._catalog(require_complete=True)
         if snapshot is None:
             return False
@@ -208,13 +222,11 @@ class UnreadCoordinator:
         current, complete = state.coverage('image')
         if current != revision or not complete or self.account() != account:
             return False
-        if pre_save_known is not None:
-            # Commit only after full local verification, but seed the pre-save membership.
-            # Later additions need their own verified completion, never just a catalog entry.
-            known = pre_save_known
-            verified = verified & known
-        return self.ledger.initialize(account, known, verified, fully_verified=True,
-            validate=lambda: state.coverage('image') == (revision, True) and self.account() == account)
+        generations = {row['work_id']: (relative, digest) for relative, row, digest in _catalog.receipts
+                       if row['work_id'] in verified}
+        return self.ledger.initialize(account, known, verified, fully_verified=True, generations=generations,
+            validate=lambda: self.writer._generations.state_snapshot()['revision'] == _catalog.revision and
+                verification_state(self.writer) is state and state.coverage('image') == (revision, True) and self.account() == account)
 
     def _work_current(self, work_id, generation, state, account, current, *, verified=True, display=None):
         if not current() or self.account() != account or verification_state(self.writer) is not state:
