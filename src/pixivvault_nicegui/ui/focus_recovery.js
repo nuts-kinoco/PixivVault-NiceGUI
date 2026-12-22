@@ -120,7 +120,7 @@
     // already visible before then; put focus inside it as soon as it mounts.
     let cancelOpening = null;
     let cancelAfterDialog = null;
-    function focusOnOpen(findSurface, {dialogId = null} = {}) {
+    function focusOnOpen(findSurface, {dialogId = null, trackDialogOrigin = true} = {}) {
         cancelOpening?.();
         cancelAfterDialog?.();
         const opener = document.activeElement;
@@ -144,7 +144,7 @@
                 region.pvOpeningFocus = valid(opener) && !region.contains(opener) ? new WeakRef(opener) : null;
                 const explicitKey = region.dataset.pvFocusOriginKey || null;
                 const id = dialogId || region.id;
-                if (id) {
+                if (id && trackDialogOrigin) {
                     const existing = dialogOrigins.get(id);
                     const explicitId = region.dataset.pvFocusOrigin || existing?.explicitId || null;
                     const effectiveExplicitKey = explicitKey || existing?.explicitKey || null;

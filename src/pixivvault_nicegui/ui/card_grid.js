@@ -529,12 +529,13 @@ export default {
         if (this.menuSession?.sequence !== session.sequence || !this.grid_active ||
             session.epoch !== this.render_epoch) return null;
         const menu = document.getElementById(session.focusId);
-        if (this.layout === 'recommend' && menu) {
+        // Expose the opener before portal removal for every card layout.
+        if (menu) {
           menu.dataset.pvFocusRegion = 'true';
           menu.pvFocusOrigin = session.opener;
         }
         return menu;
-      });
+      }, {trackDialogOrigin: false});
     },
     hideMenu() {
       const menu = this.$refs.menu?.[0];

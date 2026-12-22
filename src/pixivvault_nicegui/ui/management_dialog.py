@@ -86,7 +86,9 @@ def managed_dialog(*, cancel=None, return_focus=None, focus_after_update=False):
 
 def bind_menu_open_focus(menu):
     """Enter an application menu and return to its invoking control."""
-    install_focus_recovery(menu.client)
+    # The portal can disappear before its hide callback runs. Give the
+    # mutation observer the same opener, so it won't focus a page heading first.
+    focus_region(menu)
     menu_id = json.dumps(menu.html_id)
     menu.props('no-refocus')
     menu.on('before-show', js_handler=f'''() => {{
@@ -96,7 +98,13 @@ def bind_menu_open_focus(menu):
         window.pvMenuOrigin = origin instanceof HTMLElement
             ? {{id: {menu_id}, ref: new WeakRef(origin), key: origin.dataset?.pvFocusKey || null}}
             : null;
-        window.pvFocus.focusOnOpen(() => document.getElementById({menu_id}));
+        window.pvFocus.focusOnOpen(() => {{
+            const surface = document.getElementById({menu_id});
+            if (surface && origin instanceof HTMLElement && !surface.contains(origin)) {{
+                surface.pvFocusOrigin = origin;
+            }}
+            return surface;
+        }}, {{trackDialogOrigin: false}});
     }}''')
     menu.on('hide', js_handler=f'''() => {{
         const closing = document.getElementById({menu_id});
