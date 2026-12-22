@@ -365,9 +365,14 @@ class PremiumGateDialog:
 
     def _finish_activation(self):
         if self.closed:return
-        enabled=self.gate.status().get('enabled')
-        if enabled is True:
+        if self.gate.status().get('enabled') is True:
             self.gate.vault.start_keeper()
+        try:
+            enabled=self.gate.status().get('enabled')
+        except Exception:
+            enabled=None
+        if self.closed:return
+        if enabled is True:
             self.notice.set_text(ON_CONFIRMED)
             with self.client:notify_action(ON_CONFIRMED,type='positive')
         else:
@@ -382,7 +387,8 @@ class PremiumGateDialog:
             self.notice.set_text(PROMPT_FAILED)
             return
         if epoch is None:
-            self.notice.set_text(VERIFYING if self.gate.status().get('verifying') else PROMPT_UNAVAILABLE)
+            if self.notice.text != VERIFYING:
+                self.notice.set_text(PROMPT_UNAVAILABLE)
             return
         self._prompt_epoch=epoch
         self._stop_notice_wait_timer()

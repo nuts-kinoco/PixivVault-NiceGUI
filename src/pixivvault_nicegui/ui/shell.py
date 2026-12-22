@@ -814,7 +814,8 @@ class DemoShell:
         gate=getattr(self.services,'premium_authorization',None)
         status=gate.status() if gate is not None else self.services.external_vault.status()
         verifying=bool(status.get('verifying'))
-        self.borrow_switch.set_enabled(not verifying)
+        if self.borrow_switch.enabled == verifying:
+            self.borrow_switch.set_enabled(not verifying)
         value = bool((status.get('enabled') or (status.get('pending') and not verifying)) if gate is not None else status.get('open'))
         if self.borrow_switch.value != value:
             self._syncing_borrow=True
