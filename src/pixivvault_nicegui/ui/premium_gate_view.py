@@ -35,7 +35,7 @@ def verification_error_message(code):
                 'borrow-accounts-cooling-down','busy','pixiv-network-busy'):
         return '制限中のため確認できません。しばらく待ってからもう一度試してください。'
     if code=='payout-auth-rejected':
-        return '署名キーまたは登録 UID が使えません。内容を確認してください。'
+        return unavailable_message(code)
     if code=='not-premium':
         return '借用アカウントがプレミアムではないため有効化できません。'
     if code=='premium-evidence-unavailable':
@@ -133,9 +133,9 @@ class PremiumGateDialog:
         if self.closed:return
         if self.clear_button is not None:
             try:saved=self.gate.has_saved_material()
-            except VaultError:saved=False
+            except Exception:saved=False
             self.clear_button.set_visibility(saved)
-            self.clear_button.set_enabled(not status.get('verifying'))
+            self.clear_button.set_enabled(not (status.get('verifying') or self.verification_requested))
         if status.get('verifying'):
             self.notice.set_text(VERIFYING)
             return
@@ -155,8 +155,17 @@ class PremiumGateDialog:
         self.clear_button=secondary_button('保存した解錠情報を削除',self.request_clear_saved_material,
                                            testid='premium-clear-saved-key').props('dense')
 
+    @property
+    def verification_requested(self):
+        return self._prompt_epoch is not None and self.notice.text == VERIFYING
+
+    def _show_verifying(self):
+        self.notice.set_text(VERIFYING)
+        if self.clear_button is not None:self.clear_button.set_enabled(False)
+        if self.on_change:self.on_change()
+
     async def request_clear_saved_material(self):
-        if self.closed or self.gate.status().get('verifying'):return
+        if self.closed or self.verification_requested or self.gate.status().get('verifying'):return
         if not await self.clear_dialog or self.closed:return
         try:
             await asyncio.to_thread(self.gate.clear_saved_material)
@@ -410,7 +419,7 @@ class PremiumGateDialog:
             saved=await asyncio.to_thread(self.gate.prepare_saved_material,expected_epoch=epoch) if self.gate.has_saved_material() else False
             if self.closed:return
             if saved:
-                self.notice.set_text(VERIFYING)
+                self._show_verifying()
                 await asyncio.to_thread(self.gate.verify_activation,epoch,True,'','',uid_path=self.default_uid_path)
                 keeper_step=True
                 self._finish_activation()
@@ -478,7 +487,7 @@ class PremiumGateDialog:
                 return
             if self.closed:return
             failure=ACTIVATION_FAILED
-            self.notice.set_text(VERIFYING)
+            self._show_verifying()
             await asyncio.to_thread(self.gate.verify_activation,epoch,remember,uid_text,secret)
             secret=uid_text=''
             failure='借用接続の準備を確認できませんでした。'
@@ -508,7 +517,10 @@ class PremiumGateDialog:
                 self._show_legacy(False);self._clear_uids();self._reset_password();self._reset_legacy();self._reset_secret()
             self._prompt_epoch=None
             self.gate.end_prompt()
-            if self.on_change and not self.closed:self.on_change()
+            if not self.closed:
+                if self.clear_button is not None:
+                    self.sync_success_notice(self.gate.status())
+                if self.on_change:self.on_change()
     def close(self):
         if self.closed:return
         self._stop_wait_timer()

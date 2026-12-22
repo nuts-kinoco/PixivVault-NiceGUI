@@ -135,6 +135,45 @@ async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vaul
             await asyncio.to_thread(vault._keeper.join, 5)
 
 
+@pytest.mark.asyncio
+async def test_switch_sync_during_verification_does_not_dispatch_off(app_vault, monkeypatch):
+    from nicegui import core
+    from test_premium_authorization import TEST_PASSWORD
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    _, _, launch = app_vault
+    services, _ = launch()
+    gate = services.premium_authorization
+    client = Client(ui.page('/review-premium-switch-sync'))
+    try:
+        with client:
+            shell = DemoShell(services)
+            try:
+                off_dispatched = []
+
+                async def record_off():
+                    off_dispatched.append(True)
+
+                monkeypatch.setattr(shell.borrow_dialog, 'request_disable', record_off)
+                epoch = gate.begin_prompt()
+                gate.authenticate(TEST_PASSWORD, expected_epoch=epoch)
+                shell.sync_borrow()
+                await asyncio.sleep(0)
+                assert shell.borrow_switch.value is True
+                with gate.verification_scope(epoch):
+                    shell.sync_borrow()
+                    await asyncio.sleep(0)
+                    assert shell.borrow_switch.value is False
+                    assert not shell.borrow_switch.enabled
+                    assert off_dispatched == []
+            finally:
+                gate.end_prompt()
+                shell.close()
+    finally:
+        client.delete()
+        services.close()
+
+
 @pytest.mark.parametrize('mode', ['off', ' OFF ', '0'])
 def test_benchmark_override_never_starts_service_keeper(app_vault, monkeypatch, mode):
     root, protection, launch = app_vault

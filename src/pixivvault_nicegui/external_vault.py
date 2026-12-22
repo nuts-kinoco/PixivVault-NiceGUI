@@ -7,7 +7,7 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 import copy
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import hmac
 import importlib.util
@@ -372,6 +372,22 @@ class ExternalVaultService:
             raise
         self._owner=owner
         self._owner_writable=True
+
+    @contextmanager
+    def _authorization_revocation(self):
+        """Own the recognized vault root even when its generation cannot be read."""
+        with self._mutex:
+            _safe_path(self.root)
+            owner = nullcontext() if self._owner is not None else _owner_lock(self.root, create=False)
+            with owner:
+                marker = self.root/'EXTERNAL_VAULT_V1'
+                _safe_path(marker, file=True)
+                if _read_bounded(marker, 128) not in (
+                    b'PixivVault external vault sidecar v1\n',
+                    b'PixivVault external vault sidecar v2\n',
+                ):
+                    raise VaultError('foreign-root')
+                yield
 
     def _inspect_root_after_lock(self, expected):
         marker=self.root/'EXTERNAL_VAULT_V1'
@@ -896,6 +912,9 @@ class ExternalVaultService:
                 self._require_transport_healthy()
                 self._commit(candidate,self._key,self._meta,self._revision)
                 self._data=candidate;self._pages.clear();self._round=0;self._epoch+=1
+        except VaultError as error:
+            self._report_integrity_failure(error)
+            raise
         finally:self._busy.release()
     def try_auto_unlock(self,*,binding=None):
         # Explicit app startup call. Migration must be confirmed before use.
@@ -1243,8 +1262,6 @@ class ExternalVaultService:
             # quota or credential outcome already observed earlier.
             if not isinstance(error, _ScopedReadNotSent):
                 slot['consecutive_failures']=slot.get('consecutive_failures',0)+1
-            if isinstance(error,VaultError) and error.code=='not-premium':
-                slot['is_premium']=False
             retry=getattr(error,'retry_at',None)
             if type(retry) in (int,float) and math.isfinite(retry):slot['backoff_until']=max(now,retry)
             try:self._publish(epoch,data)
@@ -1281,7 +1298,16 @@ class ExternalVaultService:
             if not proactive:self._prepare_borrow(busy_held=True)
             epoch,data=self._snapshot();self._refresh(epoch,data,uid,proactive)
             return self.status()
+        except VaultError as error:
+            self._report_integrity_failure(error)
+            raise
         finally:self._busy.release()
+
+    def _report_integrity_failure(self, error):
+        gate = getattr(self, 'premium_authorization', None)
+        if gate is not None and error.code in VAULT_INTEGRITY_ERRORS:
+            gate.revoke_for_integrity_failure(error.code)
+
     def keeper_tick(self,*,_stop=None):
         self._require_running()
         if not self._busy.acquire(False):raise VaultError('busy')
@@ -1299,6 +1325,9 @@ class ExternalVaultService:
             with self._mutex:self._require_transport_healthy()
             if fetch:self._refresh(epoch,data,uid,proactive=True)
             return self._keeper_next_wait(wait) if fetch else wait
+        except VaultError as error:
+            self._report_integrity_failure(error)
+            raise
         finally:self._busy.release()
     def set_refresh_interval_provider(self,provider):
         """設定の「借用アカウント自動更新間隔（時間）」を返す呼び出し。None を返すか例外なら周期更新は行わない。"""
@@ -1656,6 +1685,9 @@ class ExternalVaultService:
             except VaultError as error:
                 if 'expired-payout' in payout_errors:error.warning='expired-payout'
                 raise
+        except VaultError as error:
+            self._report_integrity_failure(error)
+            raise
         finally:self._busy.release()
     def _cache_pages(self,epoch,rows):
         from .pixiv_read_client import _validate_destination,MAX_ARTWORK_PAGES

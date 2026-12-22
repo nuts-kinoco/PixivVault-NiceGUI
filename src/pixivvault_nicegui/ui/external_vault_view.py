@@ -329,7 +329,8 @@ class ExternalVaultView:
             self._permission_signature=(enabled,permission['remembered'],permission['error'],permission.get('verifying'))
             self.permission_status.set_text('借用プレミアム ON'+('（次回も維持）' if permission['remembered'] else '（このセッション限り）') if enabled else '借用プレミアム OFF・借用通信は行いません。')
             self.enable_borrow_button.set_visibility(not enabled)
-            self.enable_borrow_button.set_enabled(not permission.get('verifying'))
+            self.enable_borrow_button.set_enabled(
+                not (permission.get('verifying') or self.gate_dialog.verification_requested))
             # Normal activation has one password field in its ON dialog. This
             # retained field is only for a separately encrypted legacy vault.
             legacy=enabled and initialized and not opened
@@ -404,8 +405,8 @@ class ExternalVaultView:
         except Exception as exc:
             error=(exc.code if isinstance(exc,VaultError) else 'vault-permission-denied' if isinstance(exc,PermissionError) else 'vault-io-error' if isinstance(exc,OSError) else 'operation-failed')
             if error in VAULT_INTEGRITY_ERRORS and self.gate is not None:
-                try:await asyncio.to_thread(self.gate.disable)
-                except Exception:pass  # disable clears in-memory permission before persistence
+                try:await asyncio.to_thread(self.gate.revoke_for_integrity_failure,error)
+                except Exception:error='vault-io-error'
         finally:
             password=secret=uids=update_secret=update_uids='';picked_uids.clear();self.busy=False
             if not self.closed:

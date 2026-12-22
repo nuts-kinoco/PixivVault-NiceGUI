@@ -152,7 +152,7 @@ class DemoShell:
                                     self.borrow_dialog.add_clear_saved_control()
                                     # Original gui.py:859: an opened vault takes the fixed UID file at start.
                                     self._reflect_uid_once(self.borrow_dialog)
-                                self.borrow_switch=ui.switch('API切り替え',on_change=self.borrow_changed).props(
+                                self.borrow_switch=ui.switch('API切り替え',on_change=self._borrow_switch_changed).props(
                                     'dense data-testid=premium-borrow-toggle')
                                 # .props の文字列は全角括弧を含む値を捨てる（Props.parse）。完全な値を直接代入する。
                                 self.borrow_switch.props['aria-label'] = '借用プレミアム（API切り替え）'
@@ -813,7 +813,7 @@ class DemoShell:
         if getattr(self.services,'external_vault',None) is None:return
         gate=getattr(self.services,'premium_authorization',None)
         status=gate.status() if gate is not None else self.services.external_vault.status()
-        verifying=bool(status.get('verifying'))
+        verifying=bool(status.get('verifying') or getattr(self.borrow_dialog,'verification_requested',False))
         if self.borrow_switch.enabled == verifying:
             self.borrow_switch.set_enabled(not verifying)
         value = bool((status.get('enabled') or (status.get('pending') and not verifying)) if gate is not None else status.get('open'))
@@ -835,8 +835,13 @@ class DemoShell:
             update = getattr(library, 'refresh_search_scope', None)
             if callable(update):
                 update()
+    def _borrow_switch_changed(self,event):
+        # NiceGUI schedules async handlers after set_value has returned.
+        if not self._syncing_borrow:
+            return self.borrow_changed(event)
+
     async def borrow_changed(self,event):
-        if self._syncing_borrow or self.closed:return
+        if self.closed:return
         vault=self.services.external_vault
         gate=getattr(self.services,'premium_authorization',None)
         if gate is not None:

@@ -3,7 +3,7 @@ from contextlib import nullcontext
 import math
 import time
 
-from .external_vault import VaultError
+from .external_vault import VAULT_INTEGRITY_ERRORS, VaultError
 
 _LOCKED_VAULT_GUIDANCE = '上のトグルを ON にしてパスワードを入力してください。'
 BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF にしました。'
@@ -11,7 +11,7 @@ BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF に
 WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
     'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
 AVAILABILITY_CODES = WAIT_CODES | frozenset(('busy','locked','token-unavailable',
-    'payout-failed','expired-payout','short-payout','oauth-failed','not-premium',
+    'payout-failed','payout-auth-rejected','expired-payout','short-payout','oauth-failed','not-premium',
     'transport-unavailable','invalid-payout','refresh-token-rejected','premium-read-rejected',
     'borrow-accounts-unavailable','paging-account-unavailable','stale-page','invalid-grant',
     'borrow-unsupported','restart-borrowed-read'))
@@ -33,6 +33,7 @@ def unavailable_message(code, *, reason=None):
         return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
         'not-premium':'返された借用アカウントは非プレミアムです。',
+        'payout-auth-rejected':'署名キーまたは登録 UID が使えません。内容を確認してください。',
         'expired-payout':'Shaft から届いた借用アカウントは失効しています。',
         'fallback-date-range-unavailable':'本人の経路では期間指定を適用できません。借用プレミアムを有効にしてください。',
         'invalid-search-date':'検索期間を YYYY-MM-DD で指定し、開始日を終了日以前にしてください。',
@@ -158,6 +159,10 @@ def require_borrow_ready(vault):
     if status.get('oauth_review_required') and callable(prepare):
         prepare()
         status = vault.status()
+    if status.get('inspection_error') in VAULT_INTEGRITY_ERRORS:
+        gate = getattr(vault, 'premium_authorization', None)
+        if gate is not None:
+            gate.revoke_for_integrity_failure(status['inspection_error'])
     _require_known_vault(status)
     if status.get('oauth_configuration_error'):
         raise VaultError(status['oauth_configuration_error'])

@@ -122,6 +122,27 @@ def test_cached_explicit_false_is_not_nonempty_search_success(activation):
     assert_off(gate)
 
 
+def test_rejected_payout_does_not_relabel_the_previous_token_or_block_retry(activation):
+    refused = VaultResponse(200, {'account': {'user': {'id': 52, 'is_premium': False}}})
+    fresh = VaultResponse(200, {'account': {'access_token': 'synthetic-other-account',
+                                             'user': {'id': 53, 'is_premium': True}},
+                               'expiresAt': 5000000})
+    vault, gate, wire, _, _, epoch = activation([refused, fresh, SEARCH_OK], cached={})
+    with pytest.raises(VaultError, match='not-premium'):
+        gate.verify_activation(epoch, True, '', '')
+    assert_off(gate)
+    gate.end_prompt()
+    epoch = gate.begin_prompt()
+    gate.authenticate(TEST_PASSWORD, expected_epoch=epoch)
+    gate.unlock_legacy('generated-password', expected_epoch=epoch)
+    cached = vault._snapshot()[1]['slots']['1']
+    assert cached['access_token'] == 'synthetic-cached-access'
+    assert 'is_premium' not in cached
+    gate.verify_activation(epoch, True, '', '')
+    assert routes(wire) == [ACCOUNT, ACCOUNT, SEARCH]
+    assert gate.status()['enabled']
+
+
 def test_expired_false_evidence_does_not_apply_to_a_new_token(activation):
     fresh = VaultResponse(200, {'account': {'access_token': 'synthetic-fresh',
                                             'user': {'id': 42, 'is_premium': True}},
