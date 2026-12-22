@@ -15,7 +15,7 @@ def test_session_only_never_persists_key_and_reopens_with_password(tmp_path):
         assert g.restore_vault() and not (root/'premium-material.dpapi').exists()
     finally:g.close();v.close()
 
-def test_existing_off_state_removes_key_left_by_previous_version(tmp_path):
+def test_existing_off_state_keeps_saved_material_until_session_only_activation(tmp_path):
     root=tmp_path/'v';protect=Protection();now=[1000]
     v,g,t=create(root,protect,now)
     enable(g,True);g.initialize_vault('1','generated-secret')
@@ -24,8 +24,9 @@ def test_existing_off_state_removes_key_left_by_previous_version(tmp_path):
     g.close();v.close()
     v,g,t=create(root,protect,now)
     try:
-        assert not g.status()['enabled'] and not (root/'premium-material.dpapi').exists()
+        assert not g.status()['enabled'] and (root/'premium-material.dpapi').exists()
         enable(g,False);assert g.restore_vault()
+        assert not (root/'premium-material.dpapi').exists()
     finally:g.close();v.close()
 
 def test_separately_password_protected_legacy_vault_remains_accessible(tmp_path):
@@ -39,13 +40,13 @@ def test_separately_password_protected_legacy_vault_remains_accessible(tmp_path)
         v.unlock('generated-legacy-password');g.remember_local_unlock()
         assert v.status()['open'] and not (root/'premium-material.dpapi').exists()
     finally:g.close();v.close()
-def test_off_removes_previously_saved_key_keeps_vault(tmp_path):
+def test_off_preserves_previously_saved_key_and_keeps_vault(tmp_path):
     root=tmp_path/'v';v,g,t=create(root,Protection(),[1000])
     try:
         enable(g,True);g.initialize_vault('1','generated-secret')
         assert (root/'premium-material.dpapi').exists()
         pointer=(root/'CURRENT').read_bytes();g.disable()
-        assert not (root/'premium-material.dpapi').exists()
+        assert (root/'premium-material.dpapi').exists()
         assert (root/'CURRENT').read_bytes()==pointer
     finally:g.close();v.close()
 

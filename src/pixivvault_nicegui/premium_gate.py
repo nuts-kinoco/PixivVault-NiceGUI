@@ -73,25 +73,21 @@ class PremiumAuthorization:
             except FileNotFoundError:
                 # A missing activation record is not authorization to modify files.
                 return
-            if self._verifier is None or getattr(self.vault, 'configuration_error', None):
-                return
-            if state == b'off\n':
-                # 明示的な OFF 記録がある場合だけ、旧版が残した保存済みの鍵を取り除く。
-                # 記録が無い場合は従来どおりファイルに触れない。
-                self._remove_material()
-                return
             if state != b'on\n':
                 return
+            if self._configuration_error() is not None:return
             proof=self._read_protected('activation.dpapi')
             if proof!={'purpose':'pv-premium-permission-v1','verifier':self._verifier_id,'enabled':True}:return
             self._enabled=self._remembered=True
-            self._load_material()
             try:
+                self._load_material()
                 self.restore_vault()
             except VaultError as error:
-                if error.code!='unlock-failed':raise
-                self._material=None
-                self._enabled=self._remembered=False;self._error='premium-material-stale'
+                if error.code in ('unlock-failed','premium-material-invalid'):
+                    self._invalidate_saved_material('premium-material-stale')
+                elif error.code in VAULT_INTEGRITY_ERRORS:
+                    self._invalidate_saved_material(error.code)
+                else:raise
         except VaultError as error:
             self._enabled=self._remembered=False
             self._error=(error.code if error.code in VAULT_INTEGRITY_ERRORS or error.code=='premium-recovery-failed'
@@ -165,10 +161,74 @@ class PremiumAuthorization:
             self._epoch+=1
             if self._pending or self._verifying:self._discard_prompt_material()
 
+    def verify_activation(self, expected_epoch, remember, uid_text, secret, *, uid_path=None):
+        from .pixiv_read_client import read_deadline_scope
+        from .premium_uid_file import apply_uid_file
+
+        with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15):
+            with self._lock:
+                self.require_verification()
+                if not self.vault.status()['initialized']:
+                    self.initialize_vault(uid_text,secret)
+                else:
+                    if not self.restore_vault():raise VaultError('premium-legacy-unlock-required')
+                    if self.vault.status()['oauth_review_required']:raise VaultError('oauth-review-required')
+                    if uid_path:
+                        if apply_uid_file(self.vault,uid_path) in ('failed','locked','pending'):
+                            raise VaultError('vault-io-error')
+                    elif secret or (uid_text and uid_text!='\n'.join(map(str,self.vault.registered_uids()))):
+                        self.vault.update_config(secret_key=secret,uid_text=uid_text)
+            self.vault.probe_premium_search()
+            self.commit_enable(remember,expected_epoch=expected_epoch)
+
     def commit_enable(self, remember, *, expected_epoch):
         with self._lock:
             self.require_verification()
             self.confirm(remember, expected_epoch=expected_epoch)
+
+    def has_saved_material(self):
+        with self._lock:
+            return native_io_path(self._path('material.dpapi')).is_file()
+
+    def prepare_saved_material(self, *, expected_epoch):
+        with self._lock:
+            if (self._closed or self._enabled or not self._prompting
+                    or expected_epoch!=self._epoch):
+                raise PremiumGateError('stale-session')
+            if not self.has_saved_material():return False
+            try:
+                self._load_material()
+                if self._material is None or not self.vault.status()['initialized']:
+                    raise PremiumGateError('premium-material-invalid')
+                self._restore_key()
+            except VaultError as error:
+                if error.code in ('premium-material-invalid','unlock-failed'):
+                    self._invalidate_saved_material('premium-material-stale')
+                    return False
+                if error.code in VAULT_INTEGRITY_ERRORS:self._invalidate_saved_material(error.code)
+                raise
+            self._error=None
+            self._pending=True
+            return True
+
+    def _invalidate_saved_material(self, code):
+        self._enabled=self._remembered=False
+        self._error=code
+        try:
+            self._persist_off()
+        finally:
+            try:self._remove_material()
+            finally:self._discard_prompt_material()
+
+    def clear_saved_material(self):
+        with self._lock:
+            if self._closed or self._prompting or self._verifying:
+                raise PremiumGateError('busy')
+            if self._enabled and self._remembered:
+                self._remembered=False
+                try:self._persist_off()
+                finally:self._remove_material()
+            else:self._remove_material()
     def begin_prompt(self):
         with self._lock:
             if self._closed or self._enabled or self._prompting or self._verifying:return None
@@ -220,9 +280,7 @@ class PremiumAuthorization:
                     self._material=dict(salt=base64.b64encode(salt).decode(),verify=base64.b64encode(verify).decode(),key=base64.b64encode(key).decode())
             except VaultError as error:
                 if error.code in VAULT_INTEGRITY_ERRORS:
-                    self._enabled=self._remembered=False;self._material=None
-                    self._error=error.code
-                    self._atomic('activation-state',b'off\n')
+                    self._invalidate_saved_material(error.code)
                 raise
             if self._error=='premium-legacy-unlock-required':
                 # Not yet fully verified: keep the earlier failure count so that
@@ -253,9 +311,7 @@ class PremiumAuthorization:
                     self._atomic('attempts.json',json.dumps(dict(failures=count,next_at=now+min(900,2**min(count-1,10)))).encode())
                     raise PremiumGateError('premium-vault-password-rejected') from None
                 if error.code in VAULT_INTEGRITY_ERRORS:
-                    self._enabled=self._remembered=False;self._material=None;self._pending=False
-                    self._error=error.code
-                    self._atomic('activation-state',b'off\n')
+                    self._invalidate_saved_material(error.code)
                 raise
             self._capture_material()
             if not self._prompting:self._resolve_pending()
@@ -269,16 +325,18 @@ class PremiumAuthorization:
             if not self._pending or self._closed or type(remember) is not bool:raise PremiumGateError('premium-confirmation-required')
             if expected_epoch is not None and expected_epoch!=self._epoch:raise PremiumGateError('stale-session')
             # Saved permission is independent of the key-custody record.
-            if not remember:self._remove_material()
             self._atomic('activation-state',b'off\n')
+            if not remember:self._remove_material()
             if remember and self._material is not None:self._write_protected('material.dpapi',self._material)
             self._write_protected('activation.dpapi',dict(purpose='pv-premium-permission-v1',verifier=self._verifier_id,enabled=remember))
             if remember:self._atomic('activation-state',b'on\n')
             self._enabled=True;self._remembered=remember;self._pending=False
     def _load_material(self):
-        record=self._read_protected('material.dpapi')
-        if record is None:return
         try:
+            record=self._read_protected('material.dpapi')
+            if record is None:
+                self._material=None
+                return
             if set(record)!={'salt','verify','key'}:raise ValueError()
             decoded={k:base64.b64decode(v,validate=True) for k,v in record.items()}
             if len(decoded['salt'])!=16 or len(decoded['verify'])!=32 or len(decoded['key'])!=32:raise ValueError()
@@ -317,7 +375,7 @@ class PremiumAuthorization:
             self.vault._resolve_pending_borrow(busy_held=busy_held)
         except VaultError as error:
             if error.code=='premium-recovery-failed':
-                try:self.disable()
+                try:self._invalidate_saved_material(error.code)
                 except Exception:pass  # The in-memory permission is already OFF.
                 self._error=error.code
             raise
@@ -332,32 +390,39 @@ class PremiumAuthorization:
             self._error=None
     def cancel(self):
         with self._lock:self._pending=False
+    def _persist_off(self):
+        state_saved=False
+        try:
+            self._atomic('activation-state',b'off\n')
+            state_saved=True
+        finally:
+            try:
+                self._write_protected('activation.dpapi',dict(purpose='pv-premium-permission-v1',verifier=self._verifier_id,enabled=False))
+            except Exception:
+                if not state_saved:
+                    # Revoking either independent ON record also prevents restoration.
+                    self.vault._ensure_writable(self.vault._revision)
+                    native_io_path(self._path('activation.dpapi')).unlink(missing_ok=True)
+                    _fsync_dir(self.root)
+                raise
     def disable(self):
         with self._lock:
             self._epoch+=1
             self._enabled=False;self._pending=False
             self._remembered=False
-            off_written = settings_saved = False
+            settings_saved=False
             try:
-                # OFF fence is authoritative even if DPAPI subsequently fails.
-                self._atomic('activation-state',b'off\n')
-                self._write_protected('activation.dpapi',dict(purpose='pv-premium-permission-v1',verifier=self._verifier_id,enabled=False))
-                off_written = True
+                self._persist_off()
+                settings_saved=True
             finally:
+                self._material=None
                 try:
-                    self._remove_material()
-                    settings_saved = off_written
-                finally:
-                    self._material=None
-                    try:
-                        initialized = self.vault.status()['initialized']
-                        if initialized:
-                            self.vault.lock_explicitly()
-                        else:
-                            self.vault.lock()
-                    except Exception as error:
-                        if isinstance(error, VaultError) and error.code == 'autounlock-revoke-failed':
-                            raise
-                        raise PremiumDisableUnconfirmed(settings_saved=settings_saved) from error
+                    initialized = self.vault.status()['initialized']
+                    if initialized:self.vault.lock_explicitly()
+                    else:self.vault.lock()
+                except Exception as error:
+                    if isinstance(error, VaultError) and error.code == 'autounlock-revoke-failed':
+                        raise
+                    raise PremiumDisableUnconfirmed(settings_saved=settings_saved) from error
     def close(self):
         with self._lock:self._closed=True;self._enabled=False;self._pending=False;self._material=None;self._epoch+=1

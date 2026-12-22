@@ -20,7 +20,7 @@ REJECTED_REFRESH = 'fixture-rejected'
 
 
 @pytest.mark.asyncio
-async def test_on_prompt_resolves_pending_without_replaying(tmp_path, monkeypatch):
+async def test_on_prompt_leaves_pending_review_off_without_replaying(tmp_path, monkeypatch):
     h = Harness(tmp_path, monkeypatch)
     try:
         dialog = h.open_dialog(None)
@@ -31,15 +31,15 @@ async def test_on_prompt_resolves_pending_without_replaying(tmp_path, monkeypatc
         old_generation = h.vault.root / 'generations' / h.vault._revision / 'vault.enc'
         old_bytes = old_generation.read_bytes()
         h.gate.disable()
+        h.transport.calls.clear()
 
         await h.submit(TEST_PASSWORD)
 
-        assert h.gate.status()['enabled'] and h.gate.status()['remembered']
-        assert not h.vault.status()['oauth_review_required']
-        require_borrow_ready(h.vault)
-        assert 'refresh_token' not in h.vault._snapshot()[1]['slots']['12345']
+        assert not h.gate.status()['enabled'] and not h.gate.status()['remembered']
+        assert not h.vault.status()['open']
         assert h.transport.calls == [] and old_generation.read_bytes() == old_bytes
-        assert dialog.notice.text == ON_CONFIRMED
+        assert not h.keeper[1:]
+        assert dialog.notice.text == '停止中のため確認できません'
         assert not hasattr(dialog, 'recovery_dialog') and not hasattr(dialog, 'off_choices')
     finally:
         h.close()

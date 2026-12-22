@@ -100,7 +100,7 @@ async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vaul
     try:
         assert not services.premium_authorization.status()['enabled']
         assert services.external_vault._keeper is None and transport.calls == []
-        assert not (root / 'premium-material.dpapi').exists()
+        assert (root / 'premium-material.dpapi').exists()
     finally:
         vault = services.external_vault
         services.close()
