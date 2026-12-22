@@ -25,6 +25,7 @@ async def test_dialog_initializes_updates_and_rejects_wrong_password(tmp_path, m
     async def submit(password, secret, payload, remember=False):
         task=asyncio.create_task(dialog.request_enable()); await asyncio.sleep(0)
         dialog.password.set_value(password); dialog.secret.set_value(secret)
+        dialog.remember.set_value(remember)
         assert dialog._load_uid_bytes(payload)
         dialog.password_dialog.submit(True)
         for _ in range(500):
@@ -43,6 +44,7 @@ async def test_dialog_initializes_updates_and_rejects_wrong_password(tmp_path, m
         assert vault._snapshot()[1]['shaft_uids']==[54321]
         assert vault._snapshot()[1]['secret_key']=='second-key'
         gate.disable()
+        before=list(transport.calls)
         task=asyncio.create_task(dialog.request_enable()); await asyncio.sleep(0)
         dialog.password.set_value('incorrect'); dialog.secret.set_value('bad-key')
         assert dialog._load_uid_bytes(b'99999')
@@ -53,7 +55,7 @@ async def test_dialog_initializes_updates_and_rejects_wrong_password(tmp_path, m
         assert not task.done() and 'パスワードが違います' in dialog.dialog_error.text
         assert not gate.status()['enabled'] and not vault.status()['open']
         dialog.password_dialog.submit(False); await asyncio.wait_for(task, 10)
-        assert not transport.calls
+        assert transport.calls==before
         assert not dialog._load_uid_bytes(b'12345\nsecret-value')
         assert '2' in dialog.uid_notice.text and 'secret-value' not in dialog.uid_notice.text
     finally:

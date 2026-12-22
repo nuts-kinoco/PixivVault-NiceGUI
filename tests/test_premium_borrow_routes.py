@@ -249,7 +249,7 @@ def test_tag_ranking_retains_next_page():
     page=RankingSource(own,premium).fetch(RankingQuery(tag='sample'),page=2)
     assert len(page.items)==1 and premium.calls[0][2]['offset']==30
 
-@pytest.mark.parametrize('error',['rate-limited','backoff','payout-failed'])
+@pytest.mark.parametrize('error',['rate-limited','backoff','payout-failed','payout-auth-rejected'])
 def test_borrow_unavailable_falls_back_to_own_with_honest_order(error):
     from pixivvault_nicegui.premium_read import BorrowedReadUnavailable
 

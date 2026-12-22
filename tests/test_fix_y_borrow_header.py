@@ -6,8 +6,9 @@ from pixivvault_nicegui.ui.shell import DemoShell
 
 
 class Switch:
-    def __init__(self): self.value = False
+    def __init__(self): self.value = False; self.enabled = True
     def set_value(self, value): self.value = value
+    def set_enabled(self, enabled): self.enabled = enabled
 
 
 class Gate:

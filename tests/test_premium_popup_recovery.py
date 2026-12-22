@@ -45,6 +45,7 @@ class Harness:
         await asyncio.sleep(0)
         d.password.set_value(password)
         d.secret.set_value(secret)
+        d.remember.set_value(remember)
         if payload is not None:
             assert d._load_uid_bytes(payload)
         d.password_dialog.submit(True)

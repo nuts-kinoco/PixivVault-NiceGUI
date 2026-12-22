@@ -1,4 +1,4 @@
-"""One activation-password popup; ON is always kept for the next launch (original)."""
+"""Borrow activation, local unlock, and bounded premium verification."""
 import asyncio
 import math
 from pathlib import Path
@@ -6,7 +6,7 @@ from nicegui import ui
 
 from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
-from .action_controls import dialog_actions, dialog_card, outlined_input, primary_button, secondary_button
+from .action_controls import dialog_actions, dialog_card, notify_action, outlined_input, primary_button, secondary_button
 from ..external_vault import VaultError, VAULT_INTEGRITY_ERRORS
 from ..premium_gate import ATTEMPT_STATE_UNAVAILABLE, PremiumDisableUnconfirmed
 from ..premium_uid_file import DEFAULT_UID_PATH, read_uid_file, uid_text_errors, apply_uid_file
@@ -15,7 +15,8 @@ from ..premium_read import BORROW_STATE_ERROR, borrow_wait_message, unavailable_
 SETUP_REQUIREMENTS = '初期設定には、Shaft 署名キーと UID 一覧の両方が必要です。'
 OFF_SAVE_UNCONFIRMED = '次回も OFF にする設定を保存できませんでした。'
 DISCONNECT_UNCONFIRMED = '借用接続の終了を確認できませんでした。'
-ON_CONFIRMED = '借用プレミアムを ON にしました。'
+ON_CONFIRMED = '借用プレミアムを有効化できました。'
+VERIFYING = '確認中…'
 CURRENTLY_OFF = '借用プレミアムの現在の設定は OFF です。'
 CURRENT_SETTING_UNCONFIRMED = '借用プレミアムの現在の設定を確認できませんでした。'
 ON_CONNECTION_UNCONFIRMED = '借用プレミアムの設定は ON ですが、借用接続の準備を確認できませんでした。'
@@ -25,6 +26,27 @@ WAIT_UNKNOWN = '待機時間を確認できません。しばらくしてから�
 PROMPT_UNAVAILABLE = '新しい確認を開始できませんでした。別の画面で確認中の場合は、そちらを完了してください。'
 PROMPT_FAILED = '借用プレミアムの確認を開始できませんでした。もう一度操作してください。'
 ACTIVATION_FAILED = '借用プレミアムの確認を完了できませんでした。'
+
+def verification_error_message(code):
+    if code in ('pixiv-network-stopped','borrow-stop-unverified','socket-shutdown-unverified',
+                'oauth-review-required','pixiv-outcome-uncertain','shared-stop-migration-required'):
+        return '停止中のため確認できません'
+    if code in ('rate-limited','payout-limit','backoff','account-cooldown','borrowed-rate-limited',
+                'borrow-accounts-cooling-down','busy','pixiv-network-busy'):
+        return '制限中のため確認できません。しばらく待ってからもう一度試してください。'
+    if code=='payout-auth-rejected':
+        return unavailable_message(code)
+    if code=='not-premium':
+        return '借用アカウントがプレミアムではないため有効化できません。'
+    if code=='premium-evidence-unavailable':
+        return 'プレミアムを確認できませんでした。'
+    if code in ('premium-probe-unverified','premium-read-rejected'):
+        return 'プレミアム検索の結果を確認できなかったため有効化できません。'
+    if code in ('transport-failed','transport-unavailable','payout-failed','search-failed','oauth-failed',
+                'invalid-grant','expired-payout','short-payout','invalid-payout','invalid-response',
+                'token-unavailable','read-deadline','refresh-token-rejected'):
+        return '通信できないため確認できませんでした。接続状態を確認してもう一度試してください。'
+    return vault_unlock_error_message(code)
 
 def vault_unlock_error_message(code):
     if code == ATTEMPT_STATE_UNAVAILABLE:
@@ -53,8 +75,12 @@ def dialog_error_message(code):
 class PremiumGateDialog:
     def __init__(self,gate,*,on_change=None, default_uid_path=DEFAULT_UID_PATH):
         self.gate=gate;self.on_change=on_change;self.closed=False
+        self.client=ui.context.client
         self._wait_task=None;self._notice_wait_task=None
         self._setup_mode=False
+        self._prompt_epoch=None
+        self.clear_button=None
+        self.clear_dialog=None
         self.default_uid_path=default_uid_path;self._uids=[];self._pick_epoch=0;self._uid_error=False
         with managed_dialog().props('persistent no-shake data-testid=premium-activation-dialog') as self.password_dialog:
             self.password_dialog.on('keydown.esc.stop', self.cancel_password_prompt)
@@ -93,6 +119,8 @@ class PremiumGateDialog:
                         new MutationObserver(namePicker).observe(el, {childList:true, subtree:true});
                     }''')
                     self.uid_notice=ui.label('').classes('pv-field-hint pv-compact-status').props('role=status data-testid=premium-uid-count')
+                    self.remember=ui.checkbox('この端末に保存して、次回から入力しない',value=True).props(
+                        'dense data-testid=premium-remember-key')
                 with dialog_actions():
                     secondary_button('キャンセル', self.cancel_password_prompt)
                     self.confirm_button=primary_button('有効にする', lambda:self.password_dialog.submit(True), testid='premium-password-confirm')
@@ -102,11 +130,53 @@ class PremiumGateDialog:
 
     def sync_success_notice(self, status):
         """Retire just the previous success notice when the observed state changes."""
-        if self.closed or self.notice.text != ON_CONFIRMED:
+        if self.closed:return
+        if self.clear_button is not None:
+            try:saved=self.gate.has_saved_material()
+            except Exception:saved=False
+            self.clear_button.set_visibility(saved)
+            self.clear_button.set_enabled(not (status.get('verifying') or self.verification_requested))
+        if status.get('verifying'):
+            self.notice.set_text(VERIFYING)
             return
+        if self.notice.text==VERIFYING and self._prompt_epoch is None:self.notice.set_text('')
+        if self.notice.text != ON_CONFIRMED:return
         enabled = status.get('enabled')
         if enabled is not True:
             self.notice.set_text(CURRENTLY_OFF if enabled is False else CURRENT_SETTING_UNCONFIRMED)
+
+    def add_clear_saved_control(self):
+        with managed_dialog() as self.clear_dialog, dialog_card(classes='pv-settings-modal'):
+            title=ui.label('保存した解錠情報を削除しますか？').classes('pv-dialog-title')
+            self.clear_dialog.props['aria-labelledby']=title.html_id
+            with dialog_actions():
+                secondary_button('キャンセル',lambda:self.clear_dialog.submit(False))
+                primary_button('削除',lambda:self.clear_dialog.submit(True),testid='premium-clear-saved-confirm')
+        self.clear_button=secondary_button('保存した解錠情報を削除',self.request_clear_saved_material,
+                                           testid='premium-clear-saved-key').props('dense')
+
+    @property
+    def verification_requested(self):
+        return self._prompt_epoch is not None and self.notice.text == VERIFYING
+
+    def _show_verifying(self):
+        self.notice.set_text(VERIFYING)
+        if self.clear_button is not None:self.clear_button.set_enabled(False)
+        if self.on_change:self.on_change()
+
+    async def request_clear_saved_material(self):
+        if self.closed or self.verification_requested or self.gate.status().get('verifying'):return
+        if not await self.clear_dialog or self.closed:return
+        try:
+            await asyncio.to_thread(self.gate.clear_saved_material)
+        except Exception:
+            message='保存した解錠情報を削除できませんでした。'
+        else:
+            message='保存した解錠情報を削除しました。'
+        if not self.closed:
+            self.notice.set_text(message)
+            self.sync_success_notice(self.gate.status())
+            if self.on_change:self.on_change()
 
     async def request_disable(self):
         if self.closed:return
@@ -224,11 +294,11 @@ class PremiumGateDialog:
             self.secret.set_value('')
         self.secret_slot.clear()
         with self.secret_slot:
-            label = 'Shaft 署名キー（初期設定）' if setup else 'Shaft 署名キー（任意）'
+            label = 'Shaft 署名キー（初期設定）' if setup else 'Shaft 署名キー（変更するときだけ入力）'
             self.secret=outlined_input(label,password=True).props(
                 'autocomplete=off data-testid=premium-secret').classes('w-full pv-management-input')
             if not setup:
-                ui.label('借用に使うキーです。変更しない場合は空欄にしてください。').classes('pv-field-hint').props(
+                ui.label('空欄のままで、保存済みの鍵を使います。').classes('pv-field-hint').props(
                     'data-testid=premium-optional-hint')
     def _reset_legacy(self,create=False):
         if self.legacy is not None:
@@ -301,6 +371,22 @@ class PremiumGateDialog:
             if self.closed or not self.default_uid_path or not self.gate.status()['enabled']:return 'skipped'
             return apply_uid_file(self.gate.vault,self.default_uid_path)
         except Exception:return 'failed'
+
+    def _finish_activation(self):
+        if self.closed:return
+        if self.gate.status().get('enabled') is True:
+            self.gate.vault.start_keeper()
+        try:
+            enabled=self.gate.status().get('enabled')
+        except Exception:
+            enabled=None
+        if self.closed:return
+        if enabled is True:
+            self.notice.set_text(ON_CONFIRMED)
+            with self.client:notify_action(ON_CONFIRMED,type='positive')
+        else:
+            self.notice.set_text(CURRENTLY_OFF if enabled is False else CURRENT_SETTING_UNCONFIRMED)
+
     async def request_enable(self):
         if self.closed:
             return
@@ -310,8 +396,10 @@ class PremiumGateDialog:
             self.notice.set_text(PROMPT_FAILED)
             return
         if epoch is None:
-            self.notice.set_text(PROMPT_UNAVAILABLE)
+            if self.notice.text != VERIFYING:
+                self.notice.set_text(PROMPT_UNAVAILABLE)
             return
+        self._prompt_epoch=epoch
         self._stop_notice_wait_timer()
         self.notice.set_text('')
         password='';legacy_password='';keeper_step=False;failure=ACTIVATION_FAILED
@@ -328,9 +416,18 @@ class PremiumGateDialog:
             if state.get('error') in ('premium-verifier-unconfigured','vault-key-unconfigured'):
                 self.notice.set_text(vault_unlock_error_message(state['error']))
                 return
+            saved=await asyncio.to_thread(self.gate.prepare_saved_material,expected_epoch=epoch) if self.gate.has_saved_material() else False
+            if self.closed:return
+            if saved:
+                self._show_verifying()
+                await asyncio.to_thread(self.gate.verify_activation,epoch,True,'','',uid_path=self.default_uid_path)
+                keeper_step=True
+                self._finish_activation()
+                return
             setup = not vault_state.get('initialized', True) and not vault_state.get('inspection_error')
             self._setup_mode = setup
             self._show_legacy(False);self._reset_password();self._reset_secret(setup=setup);self._set_dialog_error('')
+            self.remember.set_value(True)
             # The fixed UID file is read every time the popup opens (original).
             self._load_default_uids()
             if setup and not self._uids and not self._uid_error:
@@ -368,6 +465,7 @@ class PremiumGateDialog:
             self._reset_password()
             # The original strips the signing key before saving it (gui.py:989).
             secret=str(self.secret.value or '').strip();self._reset_secret()
+            remember=bool(self.remember.value)
             uid_list=list(self._uids);uid_text='\n'.join(map(str,uid_list));self._clear_uids()
             self._close_password_dialog()
             vault_status=self.gate.vault.status()
@@ -388,48 +486,21 @@ class PremiumGateDialog:
                 self.notice.set_text(SETUP_REQUIREMENTS)
                 return
             if self.closed:return
-            # The original always keeps ON for the next launch: no separate question.
-            failure='借用プレミアムの ON の設定を保存できませんでした。'
-            self.notice.set_text('借用プレミアムの設定を確認しています。')
-            await asyncio.to_thread(self.gate.confirm,True,expected_epoch=epoch)
-            try:
-                if not self.gate.vault.status()['initialized']:
-                    failure='借用プレミアムの保管庫を準備できませんでした。'
-                    self.notice.set_text('借用プレミアムの保管庫を準備しています。')
-                    await asyncio.to_thread(self.gate.initialize_vault,uid_text,secret)
-                else:
-                    failure='借用プレミアムの保管庫を確認できませんでした。'
-                    self.notice.set_text('借用プレミアムの保管庫を確認しています。')
-                    ready=await asyncio.to_thread(self.gate.restore_vault)
-                    if not ready:raise VaultError('premium-legacy-unlock-required')
-                    change_uids=bool(uid_list) and uid_list!=self.gate.vault.registered_uids()
-                    if secret or change_uids:
-                        kwargs={}
-                        if secret:kwargs['secret_key']=secret
-                        if change_uids:kwargs['uid_text']=uid_text
-                        failure='借用プレミアムの保管庫の設定を保存できませんでした。'
-                        self.notice.set_text('借用プレミアムの設定を保存しています。')
-                        await asyncio.to_thread(self.gate.vault.update_config,**kwargs)
-            except Exception:
-                await asyncio.to_thread(self.gate.disable)
-                raise
+            failure=ACTIVATION_FAILED
+            self._show_verifying()
+            await asyncio.to_thread(self.gate.verify_activation,epoch,remember,uid_text,secret)
             secret=uid_text=''
             failure='借用接続の準備を確認できませんでした。'
             self.notice.set_text('借用接続を準備しています。')
             keeper_step=True
-            self.gate.vault.start_keeper()
-            if not self.closed:
-                try:
-                    enabled = self.gate.status().get('enabled')
-                except Exception:
-                    enabled = None
-                if not self.closed:
-                    self.notice.set_text(ON_CONFIRMED if enabled is True else
-                                         CURRENTLY_OFF if enabled is False else CURRENT_SETTING_UNCONFIRMED)
+            self._finish_activation()
+        except asyncio.CancelledError:
+            self.gate.cancel_prompt(epoch)
+            raise
         except Exception as error:
             if self.closed:return
             code=getattr(error,'code',None) if isinstance(error,VaultError) else None
-            message=vault_unlock_error_message(code) or failure
+            message=verification_error_message(code) or failure
             self.notice.set_text(message)
             try:
                 state=self.gate.status()
@@ -444,13 +515,19 @@ class PremiumGateDialog:
             if not self.closed:
                 self._close_password_dialog();self._set_dialog_error('');self.dialog_progress.set_text('')
                 self._show_legacy(False);self._clear_uids();self._reset_password();self._reset_legacy();self._reset_secret()
+            self._prompt_epoch=None
             self.gate.end_prompt()
-            if self.on_change and not self.closed:self.on_change()
+            if not self.closed:
+                if self.clear_button is not None:
+                    self.sync_success_notice(self.gate.status())
+                if self.on_change:self.on_change()
     def close(self):
         if self.closed:return
         self._stop_wait_timer()
         self._stop_notice_wait_timer()
         self.closed=True;self.password.set_value('');self.secret.set_value('')
+        if self._prompt_epoch is not None:self.gate.cancel_prompt(self._prompt_epoch)
         if self.legacy is not None:self.legacy.set_value('')
         self._clear_uids()
         self.password_dialog.submit(False)
+        if self.clear_dialog is not None:self.clear_dialog.submit(False)

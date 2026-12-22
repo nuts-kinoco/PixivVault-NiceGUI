@@ -109,7 +109,7 @@ class ExternalVaultView:
         if self.closed or not self.active or self.vault is None or self.busy:return
         status=self.vault.status()
         permission=self.gate.status() if self.gate is not None else {}
-        signature=(permission.get('enabled'),permission.get('remembered'),permission.get('error'))
+        signature=(permission.get('enabled'),permission.get('remembered'),permission.get('error'),permission.get('verifying'))
         try:pool_signature=tuple((s['payouts'],s['borrowed'],int(s['wait'])) for s in self.vault.premium_pool_status())
         except Exception:pool_signature=('unavailable',)
         if self._status_signature!=self._signature(status) or signature!=self._permission_signature or pool_signature!=self._pool_signature:
@@ -326,9 +326,11 @@ class ExternalVaultView:
         if self.gate is not None:
             permission=self.gate.status();enabled=permission['enabled']
             self.gate_dialog.sync_success_notice(permission)
-            self._permission_signature=(enabled,permission['remembered'],permission['error'])
+            self._permission_signature=(enabled,permission['remembered'],permission['error'],permission.get('verifying'))
             self.permission_status.set_text('借用プレミアム ON'+('（次回も維持）' if permission['remembered'] else '（このセッション限り）') if enabled else '借用プレミアム OFF・借用通信は行いません。')
             self.enable_borrow_button.set_visibility(not enabled)
+            self.enable_borrow_button.set_enabled(
+                not (permission.get('verifying') or self.gate_dialog.verification_requested))
             # Normal activation has one password field in its ON dialog. This
             # retained field is only for a separately encrypted legacy vault.
             legacy=enabled and initialized and not opened
@@ -403,8 +405,8 @@ class ExternalVaultView:
         except Exception as exc:
             error=(exc.code if isinstance(exc,VaultError) else 'vault-permission-denied' if isinstance(exc,PermissionError) else 'vault-io-error' if isinstance(exc,OSError) else 'operation-failed')
             if error in VAULT_INTEGRITY_ERRORS and self.gate is not None:
-                try:await asyncio.to_thread(self.gate.disable)
-                except Exception:pass  # disable clears in-memory permission before persistence
+                try:await asyncio.to_thread(self.gate.revoke_for_integrity_failure,error)
+                except Exception:error='vault-io-error'
         finally:
             password=secret=uids=update_secret=update_uids='';picked_uids.clear();self.busy=False
             if not self.closed:

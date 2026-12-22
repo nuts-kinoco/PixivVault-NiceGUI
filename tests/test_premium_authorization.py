@@ -35,6 +35,7 @@ class Protection:
 
 def create(root,protection,now):
     t=FixtureTransport();v=ExternalVaultService(root,crypto=FixtureCrypto(),transport=t,clock=lambda:now[0])
+    t.response={'illusts':[{'id':1,'total_bookmarks':1500}]}
     gate=PremiumAuthorization(v,protect=protection,clock=lambda:now[0],verifier=CHECK)
     v.premium_authorization=gate
     return v,gate,t
@@ -161,24 +162,27 @@ def test_currentuser_dpapi_real_roundtrip_uses_generated_credentials(tmp_path):
     finally:gate.close();v.close()
 
 @pytest.mark.asyncio
-async def test_ui_one_password_then_save_choice_and_no_off_network(tmp_path,monkeypatch):
+async def test_ui_session_only_save_choice_and_no_off_network(tmp_path,monkeypatch):
     from nicegui import Client,ui,core
     from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
     v,g,t=create(tmp_path/'v',Protection(),[1000])
+    v.initialize(TEST_PASSWORD,'1','generated-signing-key');v.lock()
+    monkeypatch.setattr(v,'start_keeper',lambda:None)
     client=Client(ui.page('/_premium_permission'));dialog=None;task=None
     try:
-        with client:dialog=PremiumGateDialog(g)
+        with client:dialog=PremiumGateDialog(g,default_uid_path=None)
         assert not g.status()['enabled'] and t.calls==[]
         task=asyncio.create_task(dialog.request_enable());await asyncio.sleep(0)
-        assert len([x for x in dialog.password_dialog.descendants() if isinstance(x,ui.input)])==1
+        assert len([x for x in dialog.password_slot.descendants() if isinstance(x,ui.input)])==1
+        assert dialog.remember.value is True
+        dialog.remember.set_value(False)
         dialog.password.set_value(TEST_PASSWORD);dialog.password_dialog.submit(True)
-        for _ in range(300):
-            if g.status()['pending'] and dialog.save_dialog.value:break
-            await asyncio.sleep(.01)
-        assert g.status()['pending'] and not g.status()['enabled'] and dialog.password.value==''
-        dialog.save_dialog.submit(False);await asyncio.wait_for(task,5)
-        assert g.status()['enabled'] and not g.status()['remembered'] and t.calls==[]
+        await asyncio.wait_for(task,5)
+        assert g.status()['enabled'] and not g.status()['remembered'] and dialog.password.value==''
+        assert not g.has_saved_material()
+        assert g._path('activation-state').read_bytes()==b'off\n'
+        assert [call[0] for call in t.calls]==['refresh','search']
     finally:
         if dialog:dialog.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)

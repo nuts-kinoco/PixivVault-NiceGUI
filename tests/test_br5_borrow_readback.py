@@ -10,7 +10,7 @@ from nicegui import Client, core, ui
 
 from pixivvault_nicegui.external_vault import VaultError
 from pixivvault_nicegui.premium_gate import ATTEMPT_STATE_UNAVAILABLE
-from pixivvault_nicegui.ui.premium_gate_view import PremiumGateDialog
+from pixivvault_nicegui.ui.premium_gate_view import ON_CONFIRMED, PremiumGateDialog
 
 
 def text(dialog, include_progress=True):
@@ -40,8 +40,7 @@ class Double:
         self.resume = threading.Event()
         self.deadline = time.monotonic()+3 if scenario == 'initial-wait' else 0
         self.status_error = False
-        self.vault = SimpleNamespace(status=self.vault_status, registered_uids=self.registered_uids,
-                                     start_keeper=self.start_keeper, update_config=self.update_config)
+        self.vault = SimpleNamespace(status=self.vault_status, start_keeper=self.start_keeper)
 
     def begin_prompt(self):
         self.calls.append('begin')
@@ -82,34 +81,23 @@ class Double:
             raise OSError(self.secret)
         self.pending = True
 
-    def confirm(self, remember, *, expected_epoch):
-        self.calls.append('confirm')
-        assert remember is True and expected_epoch == 67 and self.pending
-        self.enabled = True
+    def has_saved_material(self):
+        return False
+
+    def cancel_prompt(self, expected_epoch):
+        assert expected_epoch == 67
         self.pending = False
 
-    def initialize_vault(self, uids, secret):
-        self.calls.append('initialize')
+    def verify_activation(self, expected_epoch, remember, uids, secret):
+        self.calls.append('verify')
+        assert remember is True and expected_epoch == 67 and self.pending
         if uids != '\n'.join(map(str,self.uids)) or secret != self.secret:
-            raise AssertionError('synthetic initialization values changed')
-        if self.scenario=='initialize-error':
+            raise AssertionError('synthetic activation values changed')
+        if self.scenario in ('initialize-error','update-error'):
             raise OSError(self.secret)
         self.initialized = True
-
-    def restore_vault(self):
-        self.calls.append('restore')
-        return self.initialized and self.enabled
-
-    def registered_uids(self):
-        self.calls.append('registered')
-        return []
-
-    def update_config(self, **kwargs):
-        self.calls.append('update')
-        if kwargs != dict(secret_key=self.secret, uid_text='\n'.join(map(str,self.uids))):
-            raise AssertionError('synthetic update values changed')
-        if self.scenario == 'update-error':
-            raise OSError(self.secret)
+        self.enabled = True
+        self.pending = False
 
     def start_keeper(self):
         self.calls.append('keeper')
@@ -174,17 +162,16 @@ async def test_visible_progress_during_blocked_local_authentication(widget,by):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario,expected',[('initialize',['begin','authenticate','confirm','initialize','keeper','end']),
-                                            ('update',['begin','authenticate','confirm','restore','registered','update','keeper','end'])])
-async def test_verified_success_notified_after_existing_calls(widget,scenario,expected):
+@pytest.mark.parametrize('scenario',['initialize','update'])
+async def test_verified_success_notified_after_existing_calls(widget,scenario):
     client,g,d=widget(scenario)
     task=asyncio.create_task(d.request_enable())
     await until(lambda:d.password_dialog.value)
     fill_and_submit(client,g,d,'click')
     await asyncio.wait_for(task,2)
-    assert g.calls==expected
+    assert g.calls==['begin','authenticate','verify','keeper','end']
     assert g.enabled and not d.password_dialog.value
-    assert 'ON にしました' in d.notice.text
+    assert d.notice.text == ON_CONFIRMED
     assert_no_secrets(g,d)
 
 
@@ -222,7 +209,7 @@ async def test_regular_denial_wait_does_not_authorize(widget,scenario,phrase):
             await until(lambda:d.password_dialog.value)
             fill_and_submit(client,g,d,'enter')
         await until(lambda:phrase in text(d))
-        assert not g.enabled and 'confirm' not in g.calls
+        assert not g.enabled and 'verify' not in g.calls
         assert_no_secrets(g,d)
     finally:
         d.close()
@@ -230,16 +217,16 @@ async def test_regular_denial_wait_does_not_authorize(widget,scenario,phrase):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scenario,operation',[('initialize-error','initialize'),('update-error','update'),('keeper-error','keeper')])
+@pytest.mark.parametrize('scenario,operation',[('initialize-error','verify'),('update-error','verify'),('keeper-error','keeper')])
 async def test_failure_never_presented_as_verified_on(widget,scenario,operation):
     client,g,d=widget(scenario)
     task=asyncio.create_task(d.request_enable())
     await until(lambda:d.password_dialog.value)
     fill_and_submit(client,g,d,'click')
     await asyncio.wait_for(task,2)
-    assert operation in g.calls and text(d).strip() and 'ON にしました' not in text(d)
+    assert operation in g.calls and text(d).strip() and ON_CONFIRMED not in text(d)
     if operation!='keeper':
-        assert 'disable' in g.calls and not g.enabled
+        assert 'keeper' not in g.calls and not g.enabled
     else:
         assert g.enabled and '設定は ON' in text(d) and '接続の準備を確認できません' in text(d)
         assert 'disable' not in g.calls
@@ -267,7 +254,7 @@ async def test_expired_retry_before_first_poll_still_reports_manual_retry(widget
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('observed,expected',[
-    (True, '借用プレミアムを ON にしました。'),
+    (True, ON_CONFIRMED),
     (False, '借用プレミアムの現在の設定は OFF です。'),
     (None, '借用プレミアムの現在の設定を確認できませんでした。'),
     ('unreadable', '借用プレミアムの現在の設定を確認できませんでした。'),
@@ -291,7 +278,7 @@ async def test_completion_requires_confirmed_current_setting(widget, observed, e
     fill_and_submit(client,g,d,'click')
     await asyncio.wait_for(task,2)
     assert d.notice.text == expected
-    assert g.calls == ['begin','authenticate','confirm','restore','registered','update','keeper','end']
+    assert g.calls == ['begin','authenticate','verify','keeper','end']
     assert g.enabled and not d.password_dialog.value
     assert_no_secrets(g,d)
 

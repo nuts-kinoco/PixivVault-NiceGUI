@@ -15,14 +15,18 @@ class MemoryGate:
         self.calls = []
         self.failures = 0
         self.deadline = 0
+        self.enabled = False
         self.vault = SimpleNamespace(status=lambda: {'initialized': True, 'open': True},
                                      registered_uids=lambda: [], start_keeper=lambda: None)
 
     def status(self):
-        return {'retry_after': max(0, self.deadline - time.monotonic()), 'error': None}
+        return {'retry_after': max(0, self.deadline - time.monotonic()), 'error': None,
+                'enabled': self.enabled}
 
     def begin_prompt(self): return 1
     def end_prompt(self): pass
+    def has_saved_material(self): return False
+    def cancel_prompt(self, expected_epoch): assert expected_epoch == 1
 
     def authenticate(self, password, *, expected_epoch):
         self.calls.append(password)
@@ -33,8 +37,9 @@ class MemoryGate:
             self.deadline = time.monotonic() + .5
             raise VaultError('premium-password-rejected')
 
-    def confirm(self, remember, *, expected_epoch): pass
-    def restore_vault(self): return True
+    def verify_activation(self, expected_epoch, remember, uid_text, secret):
+        assert expected_epoch == 1 and remember is True and not uid_text and not secret
+        self.enabled = True
 
 
 async def until(predicate, timeout=2):

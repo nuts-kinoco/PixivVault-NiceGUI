@@ -59,6 +59,33 @@ def app_vault(tmp_path, monkeypatch):
     return root, protection, launch
 
 
+def test_off_service_start_keeps_the_saved_key_without_taking_the_vault_owner(app_vault, monkeypatch):
+    from pixivvault_nicegui import external_vault
+
+    root, protection, launch = app_vault
+    vault, gate, _ = create(root, protection, [1000])
+    try:
+        enable(gate, True)
+        gate.initialize_vault('1', 'synthetic-signing-key')
+        gate.disable()
+    finally:
+        gate.close()
+        vault.close()
+
+    def unexpected_owner(*args, **kwargs):
+        pytest.fail('OFF application startup attempted to acquire the vault owner')
+
+    monkeypatch.setattr(external_vault, '_owner_lock', unexpected_owner)
+    services, transport = launch()
+    try:
+        assert not services.premium_authorization.status()['enabled']
+        assert services.premium_authorization.has_saved_material()
+        assert not services.external_vault.status()['open']
+        assert services.external_vault._keeper is None and not transport.calls
+    finally:
+        services.close()
+
+
 @pytest.mark.asyncio
 async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vault):
     root, protection, launch = app_vault
@@ -100,12 +127,51 @@ async def test_shell_toggle_off_stops_real_service_keeper_and_stays_off(app_vaul
     try:
         assert not services.premium_authorization.status()['enabled']
         assert services.external_vault._keeper is None and transport.calls == []
-        assert not (root / 'premium-material.dpapi').exists()
+        assert (root / 'premium-material.dpapi').exists()
     finally:
         vault = services.external_vault
         services.close()
         if vault._keeper is not None:
             await asyncio.to_thread(vault._keeper.join, 5)
+
+
+@pytest.mark.asyncio
+async def test_switch_sync_during_verification_does_not_dispatch_off(app_vault, monkeypatch):
+    from nicegui import core
+    from test_premium_authorization import TEST_PASSWORD
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    _, _, launch = app_vault
+    services, _ = launch()
+    gate = services.premium_authorization
+    client = Client(ui.page('/review-premium-switch-sync'))
+    try:
+        with client:
+            shell = DemoShell(services)
+            try:
+                off_dispatched = []
+
+                async def record_off():
+                    off_dispatched.append(True)
+
+                monkeypatch.setattr(shell.borrow_dialog, 'request_disable', record_off)
+                epoch = gate.begin_prompt()
+                gate.authenticate(TEST_PASSWORD, expected_epoch=epoch)
+                shell.sync_borrow()
+                await asyncio.sleep(0)
+                assert shell.borrow_switch.value is True
+                with gate.verification_scope(epoch):
+                    shell.sync_borrow()
+                    await asyncio.sleep(0)
+                    assert shell.borrow_switch.value is False
+                    assert not shell.borrow_switch.enabled
+                    assert off_dispatched == []
+            finally:
+                gate.end_prompt()
+                shell.close()
+    finally:
+        client.delete()
+        services.close()
 
 
 @pytest.mark.parametrize('mode', ['off', ' OFF ', '0'])

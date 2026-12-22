@@ -37,17 +37,16 @@ def test_off_record_without_material_does_not_take_the_vault_write_lock(tmp_path
     v2.close()
 
 
-def test_off_record_with_leftover_material_still_removes_it(tmp_path):
+def test_off_record_with_saved_material_preserves_it(tmp_path):
     now = [1000]
     prot = P.Protection()
     v, g, _ = P.create(tmp_path / "v", prot, now)
     P.enable(g, True)
-    material = g._read_protected("material.dpapi")
     g.disable()
-    g._write_protected("material.dpapi", material)
     v.close()
     v2, g2, _ = P.create(tmp_path / "v", prot, now)
-    assert not g2._path("material.dpapi").exists() and g2.status()["error"] is None
+    assert g2._path("material.dpapi").exists() and g2.status()["error"] is None
+    assert not g2.status()["enabled"] and not v2.status()["open"]
     v2.close()
 
 

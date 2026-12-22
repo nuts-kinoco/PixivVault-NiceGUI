@@ -37,6 +37,14 @@ class FixtureTransport:
         self.calls.append(('refresh',uid))
         if self.error:raise self.error
         return {'access_token':'synthetic-access-'+str(uid),'refresh_token':'synthetic-refresh','expires_in':3600,'token_expires_at_ms':(now+3600)*1000,'account_uid':uid+100}
+    def fetch_probe_account(self,uid,secret,slot,now):
+        result=self.fetch_account(uid,secret,slot,now)
+        premium=getattr(self,'probe_premium',True)
+        if premium is not None:result['is_premium']=premium
+        return result
+    def check_premium_probe(self):pass
+    @contextmanager
+    def borrowed_account(self,account):yield
     @contextmanager
     def session_guard(self,valid):
         if not valid():raise VaultError('stale-session')
