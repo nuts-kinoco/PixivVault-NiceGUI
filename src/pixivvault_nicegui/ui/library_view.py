@@ -1077,7 +1077,9 @@ class LibraryView(ViewerController):
         self._sync_saved_tag_status()
 
     def _sync_saved_tag_status(self):
-        self.saved_tag_status_label.set_text(self.services.saved_tag_status())
+        text = self.services.saved_tag_status()
+        self.saved_tag_status_label.set_text(text)
+        self.saved_tag_status_label.set_visibility(bool(text))
         preferences = getattr(self.services, 'preferences', None)
         enabled = preferences is not None and preferences.get_setting('local_saved_tag_backfill_enabled', '0') == '1'
         self.saved_tag_pause_button.set_visibility(enabled)

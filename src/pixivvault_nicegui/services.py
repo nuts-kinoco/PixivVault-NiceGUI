@@ -1827,7 +1827,7 @@ class ApplicationServices:
 
     def saved_tag_status(self):
         if self.preferences is None or self.preferences.get_setting('local_saved_tag_backfill_enabled', '0') != '1':
-            return '一時停止中'
+            return ''
         if self._saved_tag_error:
             return '再確認が必要'
         if self.local_tagger is None or getattr(self.local_tagger, 'status', None) != '利用可能':
@@ -1836,7 +1836,7 @@ class ApplicationServices:
             if self._saved_tag_backfill is None:
                 return '再確認が必要'
             completed, total, paused = self._saved_tag_backfill.progress()
-            return '一時停止中' if paused else f'AIタグ補完：{completed}／{total}件'
+            return 'AIタグ補完：一時停止中' if paused else f'AIタグ補完：{completed}／{total}件'
 
     def _unread_account(self):
         binding = self._verified_visual_account()

@@ -711,7 +711,8 @@ class PreferencesView:
                 self.tagger_enabled=ui.switch('タグ補完を自動で使う', value=self.snapshot.values['local_tagger_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=tagger-enabled')
                 self.saved_tag_backfill=ui.switch('タグが無い既存保存作品をバックグラウンドで補完（既定OFF）',
                     value=self.snapshot.values['local_saved_tag_backfill_enabled']=='1').classes('pv-filter-switch pv-hit28').props('data-testid=saved-tag-backfill')
-                self.saved_tag_effective=ui.label('一時停止中').props('role=status data-testid=saved-tag-status')
+                self.saved_tag_effective=ui.label('').props('role=status data-testid=saved-tag-status')
+                self.saved_tag_effective.set_visibility(False)
                 self.tagger_effective=ui.label('状態 検証中').props('role=status data-testid=tagger-effective')
                 self.tagger_status=ui.label('検証中').props('data-testid=tagger-status')
                 self.tagger_runtime_hint=ui.label('推論ランタイム（onnxruntime）未導入のため無効').classes('pv-field-hint')
@@ -872,8 +873,12 @@ class PreferencesView:
 
     def _display_tagger_status(self, result):
         if self.saved_tag_status is not None:
-            try:self.saved_tag_effective.set_text(self.saved_tag_status())
-            except Exception:self.saved_tag_effective.set_text('再確認が必要')
+            try:
+                text = self.saved_tag_status()
+            except Exception:
+                text = '再確認が必要' if self.snapshot.values['local_saved_tag_backfill_enabled'] == '1' else ''
+            self.saved_tag_effective.set_text(text)
+            self.saved_tag_effective.set_visibility(bool(text))
         configured = self.snapshot.values['local_tagger_enabled'] == '1'
         usable = getattr(self.tagger, 'usable', configured and result == '利用可能')
         state = '検証中' if result == '検証中' else ('有効' if usable and result == '利用可能' else '無効')
