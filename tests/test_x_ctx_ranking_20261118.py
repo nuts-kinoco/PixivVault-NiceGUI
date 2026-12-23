@@ -307,15 +307,18 @@ async def test_bookmark_and_queue_disabled_without_their_services(tmp_path, monk
 
 @pytest.mark.asyncio
 async def test_queue_item_uses_existing_explicit_save_with_stable_operation(tmp_path, monkeypatch):
+    from pixivvault_nicegui.explicit_queue import QueueAdmission
+
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services, _ = make(tmp_path)
     accepted = []
 
-    async def save(work_id, operation=None, *, is_current=None):
-        accepted.append((work_id, operation, is_current()))
-        return object()
+    async def queue(work_id, operation, *, is_current, explicit_retry_id=None):
+        accepted.append((work_id, operation, is_current(), explicit_retry_id))
+        return QueueAdmission(NS(job_id='opaque-job', state='queued'), len(accepted) == 1, operation)
+
     services.managed_downloads = NS(close=lambda: None)
-    services.save_explicit_work = save
+    services.queue_explicit_work = queue
     client = Client(ui.page('/_x_ctx_rank_queue'))
     try:
         with client:
@@ -325,14 +328,61 @@ async def test_queue_item_uses_existing_explicit_save_with_stable_operation(tmp_
             item = by_key(view.gallery.cards['123'], '123', 'queue')
             assert item['enabled']
             await card_click(view, '123', item['key'])
+            assert view.action_status.text == 'ダウンロードキューへ積みました。'
             await card_click(view, '123', item['key'])
             assert [a[0] for a in accepted] == ['123', '123'] and accepted[0][1] == accepted[1][1]
-            assert accepted[0][2] is True
-            assert view.action_status.text == 'ダウンロードキューへ積みました。'
+            assert accepted[0][2] is accepted[1][2] is True
+            assert accepted[0][3] is None and accepted[1][3] not in (None, accepted[0][1])
+            assert view.action_status.text == '既存のキュー項目を使用します。新規追加はありません。'
             view.close()
     finally:
         client.delete()
         services.close()
+
+
+@pytest.mark.parametrize(('change', 'expected'), [
+    ('non-target-rerender', True),
+    ('same-query-reload', True),
+    ('selection-retargeted', False),
+    ('conditions-changed', False),
+    ('route-changed', False),
+    ('view-closed', False),
+])
+def test_pending_queue_pins_logical_ranking_scope_not_render_objects(change, expected):
+    from dataclasses import replace
+
+    from pixivvault_nicegui.ranking_source import RankingItem, RankingPage, RankingQuery
+
+    current_query = RankingQuery()
+    raw = NS(work_id='1', remote_id='1', author_id='2', kind='illustration', visibility='public',
+             created_at='', x_restrict=0, illustration_type=0, page_count=1, page_count_known=True)
+    card = NS(work_id='1', author_id='2')
+    source = NS(reader=object(), vault=None)
+    view = object.__new__(RankingView)
+    view.closed = False
+    view.services = NS(ranking_source=source)
+    view.gallery = NS(_card_artworks={'1': card}, _unavailable_works=set())
+    view.query = lambda: current_query
+    view.page = page = RankingPage(current_query, 1, (RankingItem(raw, rank=1),), False, '')
+    allowed = view._queue_selection_current(card)
+    assert allowed()
+
+    if change == 'non-target-rerender':
+        view.gallery._card_artworks = {'1': NS(**vars(card))}
+    elif change == 'same-query-reload':
+        view.page = replace(page, items=(RankingItem(NS(**vars(raw)), rank=7),))
+        view.gallery._card_artworks = {'1': NS(**vars(card))}
+    elif change == 'selection-retargeted':
+        updated = NS(**{**vars(raw), 'x_restrict': 1})
+        view.page = replace(page, items=(RankingItem(updated, rank=1),))
+    elif change == 'conditions-changed':
+        current_query = RankingQuery(mode='weekly')
+        view.page = replace(page, query=current_query)
+    elif change == 'route-changed':
+        view.page = replace(page, route='borrowed')
+    else:
+        view.closed = True
+    assert allowed() is expected
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,8 @@ from nicegui import ui
 from .management_dialog import bind_menu_open_focus, managed_dialog
 
 from ..hidden_works import HideUnavailable, read_hidden, set_hidden
+from ..personal_ranking import PersonalPage
+from ..ranking_source import RankingPage
 from ..viewer_metadata import pixiv_url
 from .card_actions import CardActions
 from .card_context_menu import MenuEntry
@@ -309,14 +311,78 @@ class RankingCardMenus:
         return True
 
     # ---- カードの右クリック ------------------------------------------
+    def _queue_page_scope(self, page):
+        if not isinstance(page, (RankingPage, PersonalPage)) or page.route not in ('own', 'own-once', 'borrowed'):
+            return None
+        if isinstance(page, RankingPage):
+            try:
+                if page.query != self.query():
+                    return None
+            except ValueError:
+                return None
+            return (RankingPage, page.query, page.route, page.borrow_epoch, page.page_session)
+        if page.remote_error or page.key != self._server_key():
+            return None
+        return (PersonalPage, page.key, page.route, page.page_session)
+
+    def _queue_source(self, page):
+        source = self.source if isinstance(page, PersonalPage) else self.services.ranking_source
+        adapter = getattr(source, 'vault', None) if isinstance(page, PersonalPage) else source
+        return source, adapter, getattr(adapter, 'reader', None), getattr(adapter, 'vault', None)
+
+    @staticmethod
+    def _queue_page_target(page, work_id):
+        if isinstance(page, RankingPage):
+            rows = page.items
+        elif isinstance(page, PersonalPage):
+            rows = (row['item'] for row in page.rows)
+        else:
+            return None
+        selected = [item for item in rows if item.record.work_id == work_id]
+        if len(selected) != 1 or selected[0].unavailable:
+            return None
+        record = selected[0].record
+        if record.kind != 'illustration':
+            return None
+        # The display projection omits media type and visibility. Pin the
+        # source record's acceptance fields, not its title/rank or object id.
+        return (record.work_id, record.remote_id, record.author_id, record.kind,
+                record.visibility, record.created_at, record.x_restrict,
+                record.illustration_type, record.page_count, record.page_count_known)
+
     def _queue_selection_current(self, art):
         page = self.page
         revision = getattr(self, '_queue_selection_revision', 0)
-        source = self.services.ranking_source
-        return lambda: (not self.closed and self.page is page
-                        and getattr(self, '_queue_selection_revision', 0) == revision
-                        and self.services.ranking_source is source
-                        and self.gallery._card_artworks.get(art.work_id) is art)
+        work_id, author_id = art.work_id, art.author_id
+        scope = self._queue_page_scope(page)
+        sources = self._queue_source(page)
+        source, _, reader, vault = sources
+        authority = getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)
+        target = self._queue_page_target(page, work_id)
+        gallery = self.gallery
+        selected = gallery._card_artworks.get(work_id) is art
+        # An older borrowed provider may omit the provenance token. Do not
+        # treat a newly published page from that provider as the same scope.
+        unbound_borrow = scope is not None and page.route == 'borrowed' and page.page_session is None
+
+        def current():
+            if (not selected or scope is None or target is None or source is None or self.closed
+                    or self.gallery is not gallery or getattr(getattr(gallery, 'root', None), 'is_deleted', False)
+                    or revision != getattr(self, '_queue_selection_revision', 0)):
+                return False
+            # GalleryState itself is retired during render; that is not
+            # destruction of the hosted view. Validate the current selection.
+            page_now = self.page
+            card = gallery._card_artworks.get(work_id)
+            return (not (unbound_borrow and page_now is not page)
+                    and card is not None and card.work_id == work_id and card.author_id == author_id
+                    and work_id not in getattr(gallery, '_unavailable_works', ())
+                    and self._queue_page_scope(page_now) == scope
+                    and all(now is then for now, then in zip(self._queue_source(page_now), sources))
+                    and (getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)) == authority
+                    and self._queue_page_target(page_now, work_id) == target)
+
+        return current
 
     def ranking_card_menu(self, art):
         """元 ranking_tab.py:763-790 の 5 項目。"""
