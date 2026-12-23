@@ -203,23 +203,28 @@ def _set_status_alert(label, active, *, normal_role=None):
 def _reveal_control_js(html_id):
     """Scroll to and focus a control the settings dialog was asked to show.
 
-    Its expansion mounts the content only after opening and the dialog takes
-    focus when its transition ends, so one frame is not enough. Retry for a few
-    seconds, stop once focus holds, and give way to the user's own input.
+    The expansion mounts its content only after opening, more content can arrive
+    above the control seconds later, and the dialog takes focus when its
+    transition ends. So keep the control focused and inside its scroll box for a
+    few seconds, and stop as soon as the user presses, clicks or scrolls.
     """
-    return ("(() => { let tries = 0, held = 0;"
-            " const stop = () => { tries = 99; };"
+    return ("(() => { let tries = 0, done = false;"
+            " const stop = () => { done = true; };"
             " addEventListener('keydown', stop, {once: true, capture: true});"
             " addEventListener('pointerdown', stop, {once: true, capture: true});"
             " addEventListener('wheel', stop, {once: true, capture: true, passive: true});"
             " addEventListener('touchmove', stop, {once: true, capture: true, passive: true});"
-            f" const go = () => {{ const el = document.getElementById('{html_id}');"
+            f" const go = () => {{ if (done) return; const el = document.getElementById('{html_id}');"
             " const t = el && (el.matches('input,[tabindex]') ? el : el.querySelector('input,[tabindex=\\'0\\']'));"
-            " if (tries < 99 && t && t.offsetParent !== null) {"
+            " if (t && t.offsetParent !== null) {"
+            " let box = el.parentElement;"
+            " while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;"
+            " const view = box ? box.getBoundingClientRect() : {top: 0, bottom: innerHeight};"
             " const r = el.getBoundingClientRect();"
-            " if (document.activeElement === t && r.top >= 0 && r.bottom <= innerHeight) { if (++held >= 3) return; }"
-            " else { held = 0; el.scrollIntoView({block: 'center'}); t.focus({preventScroll: true}); } }"
-            " if (++tries < 50) setTimeout(go, 100); };"
+            " const shown = r.top >= Math.max(0, view.top) && r.bottom <= Math.min(innerHeight, view.bottom);"
+            " if (document.activeElement !== t || !shown) {"
+            " el.scrollIntoView({block: 'center'}); t.focus({preventScroll: true}); } }"
+            " if (++tries < 80) setTimeout(go, 100); };"
             " requestAnimationFrame(go); })()")
 
 
