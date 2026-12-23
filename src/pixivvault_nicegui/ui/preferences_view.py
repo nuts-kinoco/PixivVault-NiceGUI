@@ -211,6 +211,8 @@ def _reveal_control_js(html_id):
             " const stop = () => { tries = 99; };"
             " addEventListener('keydown', stop, {once: true, capture: true});"
             " addEventListener('pointerdown', stop, {once: true, capture: true});"
+            " addEventListener('wheel', stop, {once: true, capture: true, passive: true});"
+            " addEventListener('touchmove', stop, {once: true, capture: true, passive: true});"
             f" const go = () => {{ const el = document.getElementById('{html_id}');"
             " const t = el && (el.matches('input,[tabindex]') ? el : el.querySelector('input,[tabindex=\\'0\\']'));"
             " if (tries < 99 && t && t.offsetParent !== null) {"

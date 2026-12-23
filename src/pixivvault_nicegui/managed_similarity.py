@@ -826,6 +826,7 @@ class CombinedSimilaritySource:
         self._search_seq = 0
         self._cache_lock = Lock()
         self._cache = None
+        self._signature_memo = None
         self._cache_max_bytes = cache_max_bytes
         self._prepare_lock = Lock()
         self._legacy_cpu_prepared = False
@@ -983,7 +984,13 @@ class CombinedSimilaritySource:
                 if (current is None or (current.revision == cached_sig[0]
                                         and len(current.receipts) == cached_sig[1])):
                     return cached_index, cached_sig
-            sig = self._snapshot_signature(current)
+            # One hash per snapshot object: an author search asks for every
+            # candidate work while it holds the index lock.
+            memo = self._signature_memo
+            if (memo is None or memo[0] is not current
+                    or memo[1][:2] != (current.revision, len(current.receipts))):
+                memo = self._signature_memo = (current, self._snapshot_signature(current))
+            sig = memo[1]
             if sig == cached_sig:
                 return cached_index, sig
             return None, sig
@@ -996,6 +1003,7 @@ class CombinedSimilaritySource:
     def _clear_cache(self):
         with self._cache_lock:
             self._cache = None
+            self._signature_memo = None
 
     def _read_version(self, base_key):
         # The managed-only search reads inside one index snapshot, so the index

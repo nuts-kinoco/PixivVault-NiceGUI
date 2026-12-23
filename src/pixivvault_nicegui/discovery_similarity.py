@@ -112,12 +112,9 @@ class VerifiedSimilaritySearch:
         if verification_state(self.writer) is not state:
             raise SimilaritySourceChanged()
         work_ids = {wid for wid, _ in proof[1]}
-        # A used work found corrupt is an integrity failure, not a moving target:
-        # report it instead of answering again without it.
-        status = getattr(state, 'status', None)
-        if status is not None and any(status('image', wid) == CORRUPT for wid in work_ids):
-            raise SimilaritySourceError()
         later = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
+        # Checked after that read: it can be what discovers the damage.
+        self._fail_on_corrupt(state, work_ids)
         if not self._proof_contained(proof, later):
             raise SimilaritySourceChanged()
         current_library = self.library_snapshot()
@@ -130,6 +127,14 @@ class VerifiedSimilaritySearch:
             if ({wid: tags for wid, tags in current_derived.items() if wid in work_ids}
                     != {wid: tags for wid, tags in derived.items() if wid in work_ids}):
                 raise SimilaritySourceChanged()
+
+    @staticmethod
+    def _fail_on_corrupt(state, work_ids):
+        """A used work found corrupt is an integrity failure, not a moving
+        target: report it instead of answering again without it."""
+        status = getattr(state, 'status', None)
+        if status is not None and any(status('image', wid) == CORRUPT for wid in work_ids):
+            raise SimilaritySourceError()
 
     @staticmethod
     def _retry(call):
@@ -208,10 +213,15 @@ class VerifiedSimilaritySearch:
             options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
             if is_cancelled is not None:
                 options['cancelled'] = is_cancelled
-            if author_ids is None:
-                result = page_search(work_id, page, **options)
-            else:
-                result = author_search(author_ids, work_id, **options)
+            try:
+                if author_ids is None:
+                    result = page_search(work_id, page, **options)
+                else:
+                    result = author_search(author_ids, work_id, **options)
+            except SimilaritySourceChanged:
+                # The layer below may notice the change first and ask to retry.
+                self._fail_on_corrupt(state, {wid for wid, _ in allowed})
+                raise
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
             self._check_current(state, library, proof, derived, include_ai)

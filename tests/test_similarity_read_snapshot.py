@@ -19,6 +19,7 @@ from pixivvault_nicegui.library_filters import LibraryFilters
 from pixivvault_nicegui.managed_similarity import (
     COMPOSITION, EGARA_BB_SHA256, MODEL, STYLE, CombinedSimilaritySource, ManagedSimilarityIndex,
 )
+from pixivvault_nicegui.saved_media_guard import CORRUPT, VERIFIED, MediaVerificationState
 from pixivvault_nicegui.similar_saved import SearchCancelled, SimilaritySourceError
 
 ANALYSABLE = ('no_query_embedding', 'empty_pool')
@@ -418,3 +419,63 @@ def test_cancelled_scan_rolls_back_and_releases_the_index_at_once():
         assert result['status'] == 'ok'
     finally:
         con.close()
+
+
+@pytest.mark.parametrize('turn_at', [2, 3, 4])
+def test_work_turning_corrupt_fails_even_when_the_change_is_noticed_below(turn_at):
+    vectors = _Vectors()
+    index, con = _small(vectors)
+    try:
+        state = MediaVerificationState()
+        works = ('1', '2', '3', '4', '5')
+        for wid in works:
+            state.mark('image', wid, VERIFIED, generation=(f'r/{wid}', _rec(wid)))
+        calls = []
+
+        def catalog(**_):
+            calls.append(1)
+            if len(calls) == turn_at:          # found corrupt while another download lands
+                state.mark('image', '3', CORRUPT, generation=('r/3', _rec('3')))
+            added = works if len(calls) >= turn_at else works[:4]
+            return _small_catalog(tuple(w for w in added if state.status('image', w) != CORRUPT))
+
+        writer = SimpleNamespace(catalog_snapshot_tolerant=catalog, _media_verification=state)
+        search = VerifiedSimilaritySearch(CombinedSimilaritySource(None, index, writer=writer),
+                                          writer, lambda: SimpleNamespace(works=()))
+        with pytest.raises(SimilaritySourceError):
+            search.search('1', 1, LibraryFilters())
+    finally:
+        con.close()
+
+
+def test_author_search_hashes_the_catalog_once_per_snapshot(monkeypatch):
+    vectors = _Vectors()
+    index, con = _small(vectors)
+    try:
+        unanalysed = tuple(str(n) for n in range(100, 160))
+        wids = ('1', '2', '3', '4') + unanalysed
+        source = CombinedSimilaritySource(None, index, writer=SimpleNamespace(
+            catalog_snapshot_tolerant=lambda **_: _small_catalog(wids)))
+        allowed = {(wid, 1) for wid in wids}
+        source.search('1', allowed_page_keys=allowed, verified_only=True)      # warm the cache
+        original = CombinedSimilaritySource._snapshot_signature
+        hashed = []
+
+        def counting(current):
+            hashed.append(1)
+            return original(current)
+
+        monkeypatch.setattr(CombinedSimilaritySource, '_snapshot_signature', staticmethod(counting))
+        chosen, result = source.search_author(unanalysed, unanalysed[0],
+                                              allowed_page_keys=allowed, verified_only=True)
+        assert result['status'] in ANALYSABLE
+        assert len(hashed) <= 4, len(hashed)
+    finally:
+        con.close()
+
+
+def test_settings_reveal_gives_way_to_every_kind_of_user_input():
+    from pixivvault_nicegui.ui.preferences_view import _reveal_control_js
+    script = _reveal_control_js('c1')
+    for event in ('keydown', 'pointerdown', 'wheel', 'touchmove'):
+        assert f"addEventListener('{event}'" in script, event
