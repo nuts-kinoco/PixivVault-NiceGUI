@@ -413,18 +413,19 @@ class ViewHistoryView:
             return
         self.grid.publish([])
         shape = tuple((row['work_id'], sources.get(row['work_id'])) for row in visible)
-        if self._history_return_order and shape == self._list_shape:
-            # A delayed history write can update the facts after focus has
-            # returned. Do not retire its button just to update row values.
-            for row in visible:
-                title, author, facts, badge = self._list_labels[row['work_id']]
-                self._update_list_labels(row, title, author, facts, badge)
-            self.sync()
-            return
-        self._list_shape = shape
-        self._list_labels.clear()
-        self.list_body.clear()
-        for row in visible:
+        kept = len(self._list_shape)
+        # Existing widgets are reusable only for the exact same ordered IDs and
+        # image sources. A reorder, removal or thumbnail change needs a rebuild.
+        if kept and shape[:kept] == self._list_shape and (len(shape) > kept or self._history_return_order):
+            for row in visible[:kept]:
+                self._update_list_labels(row, *self._list_labels[row['work_id']])
+        else:
+            kept = 0
+            self._list_labels.clear()
+            self.list_body.clear()
+        # An interrupted build must not advertise a complete, reusable prefix.
+        self._list_shape = ()
+        for row in visible[kept:]:
             wid = row['work_id']
             with self.list_body, ui.row().classes('pv-tone-b-history-row').props(
                     'data-testid=view-history-row') as item:
@@ -452,6 +453,7 @@ class ViewHistoryView:
                 if target:
                     ui.button('Pixivで開く…', color=None, on_click=lambda _, url=target: ui.navigate.to(url, new_tab=True)).props(
                         'flat dense no-caps').classes('pv-tone-b-history-external pv-hit28')
+        self._list_shape = shape
         self.sync()
 
     def _update_list_labels(self, row, title, author, facts, badge):
