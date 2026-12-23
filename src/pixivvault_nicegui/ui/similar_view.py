@@ -45,6 +45,7 @@ class SimilarView:
         self._result_pages={}
         self._setting_filters=False
         self._tag_ai_mode=False
+        self._issued_filter_key=None
         self.analyze=analyze
         self.analysis_status=analysis_status
         self._analysis_controls={'start':start_analysis,'pause':pause_analysis,
@@ -153,8 +154,21 @@ class SimilarView:
                     other.set_value(kept)
                 finally:
                     self._setting_filters=False
-        if self.origin and self._valid():
-            await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+        # NiceGUI delivers the change of the side updated above as its own,
+        # later event; one user choice must still run exactly one search.
+        if not (self.origin and self._valid()):
+            return
+        key=self._filter_key()
+        if key == self._issued_filter_key:
+            return
+        self._issued_filter_key=key
+        await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+
+    def _filter_key(self):
+        return (self.origin,
+                frozenset(normalize_tag(t) for t in (self.filter_include.value or ())),
+                frozenset(normalize_tag(t) for t in (self.filter_exclude.value or ())),
+                bool(self.filter_unread.value), bool(self.filter_ai.value))
 
     async def _clear_filters(self):
         self._setting_filters=True
@@ -395,6 +409,7 @@ class SimilarView:
                     self._tag_ai_mode=ai_mode
                 finally:
                     self._setting_filters=False
+            self._issued_filter_key=self._filter_key()
             filters=LibraryFilters(include=frozenset(self.filter_include.value or ()),
                                    exclude=frozenset(self.filter_exclude.value or ()),
                                    unread_only=bool(self.filter_unread.value))

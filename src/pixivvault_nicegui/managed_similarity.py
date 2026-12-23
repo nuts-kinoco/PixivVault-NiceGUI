@@ -860,11 +860,15 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
-    @staticmethod
-    def _retry_changed(call):
+    def _retry_changed(self, call):
+        # One sequence number per user search: a retry must never supersede a
+        # newer search that was accepted while this one was running.
+        with self._lock:
+            self._search_seq += 1
+            seq = self._search_seq
         for attempt in range(_SOURCE_CHANGED_ATTEMPTS):
             try:
-                return call()
+                return call(seq)
             except SimilaritySourceChanged:
                 if attempt == _SOURCE_CHANGED_ATTEMPTS - 1:
                     raise
@@ -872,10 +876,10 @@ class CombinedSimilaritySource:
     def search(self, work_id, page=1, *, candidate_work_ids=None,
                allowed_page_keys=None, verified_only=False, cancelled=None):
         key = normalize_key((work_id, page))
-        return self._retry_changed(lambda: self._search(
+        return self._retry_changed(lambda seq: self._search(
             key, candidate_work_ids=candidate_work_ids,
             allowed_page_keys=allowed_page_keys, verified_only=verified_only,
-            cancelled=cancelled))
+            cancelled=cancelled, _seq=seq))
 
     def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
                       allowed_page_keys=None, verified_only=False, cancelled=None):
@@ -883,10 +887,10 @@ class CombinedSimilaritySource:
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
-        return self._retry_changed(lambda: self._search(
+        return self._retry_changed(lambda seq: self._search(
             (representative_id, 1), candidates=work_ids,
             candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-            verified_only=verified_only, cancelled=cancelled))
+            verified_only=verified_only, cancelled=cancelled, _seq=seq))
 
     @staticmethod
     def _snapshot_signature(current):
@@ -1341,7 +1345,7 @@ class CombinedSimilaritySource:
                     connection.close()
 
     def _search(self, origin, *, candidates=None, candidate_work_ids=None,
-                allowed_page_keys=None, verified_only=False, cancelled=None):
+                allowed_page_keys=None, verified_only=False, cancelled=None, _seq=None):
         if verified_only and (allowed_page_keys is None or self.writer is None):
             raise SimilaritySourceError()
         if allowed_page_keys is not None:
@@ -1349,8 +1353,11 @@ class CombinedSimilaritySource:
         if candidate_work_ids is not None:
             candidate_work_ids = frozenset(str(wid) for wid in candidate_work_ids)
         with self._lock:
-            self._search_seq += 1
-            my_seq = self._search_seq
+            if _seq is None:
+                self._search_seq += 1
+                my_seq = self._search_seq
+            else:
+                my_seq = _seq
 
         def is_cancelled():
             return (self._closing.is_set() or self._search_seq != my_seq

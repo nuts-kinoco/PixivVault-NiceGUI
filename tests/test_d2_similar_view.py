@@ -203,3 +203,38 @@ def test_similar_view_cancels_previous_search_when_superseded():
             asyncio.run(exercise())
     finally:
         client.delete()
+
+
+def test_one_filter_choice_runs_one_search_through_real_event_dispatch():
+    """NiceGUI dispatches the other side's programmatic change later (Dots review 12-23)."""
+    from nicegui import core
+    calls = []
+    class Search:
+        def available_tags(self, **_):
+            return ['ｂｌｕｅ', 'Blue', 'ＢＬＵＥ', 'red']
+        def search(self, work, page, filters, **kwargs):
+            calls.append((sorted(filters.include), sorted(filters.exclude)))
+            return {'status': 'ok', 'pool_size': 2, 'results': []}
+    client = Client(ui.page('/_d2_similar_real_dispatch'))
+    try:
+        with client:
+            view = SimilarView(SimpleNamespace(), lambda *_: None, verified_search=Search())
+            async def idle():
+                for _ in range(20):
+                    await asyncio.sleep(0)
+            async def exercise():
+                core.loop = asyncio.get_running_loop()
+                await view.show('1', 'Example', 1)
+                view.filter_include.set_value(['ｂｌｕｅ', 'red']); await idle()
+                calls.clear()
+                view.filter_exclude.set_value(['Blue']); await idle()
+                assert calls == [(['red'], ['blue'])]
+                assert view.filter_include.value == ['red']
+                calls.clear()
+                view.filter_include.set_value(['red', 'ＢＬＵＥ']); await idle()
+                assert calls == [(['blue', 'red'], [])]
+                assert view.filter_exclude.value == []
+                view.close()
+            asyncio.run(exercise())
+    finally:
+        client.delete()

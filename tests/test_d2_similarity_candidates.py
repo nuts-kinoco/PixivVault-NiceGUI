@@ -907,3 +907,28 @@ def test_catalog_that_keeps_moving_still_reports_source_error():
         assert next(counter) == 2 * _SOURCE_CHANGED_ATTEMPTS
     finally:
         con.close()
+
+
+def test_retry_never_supersedes_a_newer_search():
+    """A retried search keeps its own sequence number (Dots review 12-23)."""
+    import pytest
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource
+    from pixivvault_nicegui.similar_saved import SearchCancelled
+    index, snapshot, con = _three_work_index()
+    try:
+        calls = []
+        moved = SimpleNamespace(receipts=snapshot.receipts, source_pages=snapshot.source_pages,
+                                revision='rev2')
+        def catalog(**_):
+            calls.append(1)
+            if len(calls) == 2:
+                source._search_seq += 1          # a newer search is accepted meanwhile
+                return moved                     # and this one has to retry
+            return snapshot
+        source = CombinedSimilaritySource(None, index, writer=SimpleNamespace(catalog_snapshot_tolerant=catalog))
+        with pytest.raises(SearchCancelled):
+            source.search('1', allowed_page_keys={('1', 1), ('2', 1), ('3', 1)}, verified_only=True)
+        assert source._search_seq == 2           # the retry did not take the newer search's turn
+    finally:
+        con.close()
