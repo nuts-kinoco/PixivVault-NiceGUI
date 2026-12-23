@@ -289,6 +289,14 @@ class RecommendView:
         opened = not self.settings_panel.visible
         self.settings_panel.set_visibility(opened)
         self.settings_toggle.props['aria-expanded'] = str(opened).lower()
+        if not opened and self._order_controls_key is not None:
+            # A closed panel is not a mutation target. Drop only its ephemeral
+            # sort controls; reopening materializes the latest order/capability.
+            self.order_rows.clear()
+            self._order_controls_key = None
+            if self.busy:
+                self._busy_buttons = [(button, enabled) for button, enabled in self._busy_buttons
+                                      if not button.is_deleted]
         if opened and self.data is not None:
             self._render_order_controls(self.data, self._has_material(self.data))
             if self.busy:
