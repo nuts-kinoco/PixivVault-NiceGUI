@@ -8,7 +8,7 @@ with the original 1-based page identity, not the GUI's zero-based index.
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from hashlib import sha256
 import math
@@ -20,6 +20,7 @@ from threading import Condition, Event, Lock, RLock, get_ident
 from time import monotonic
 from typing import NamedTuple
 
+from .discovery_similarity import SimilaritySourceChanged, ranking_works, retry_changed, verified_catalog
 from .egara_inference import EGARA_BB_SHA256, MODEL, STYLE, COMPOSITION
 from .fs_paths import native_io_path, sqlite_readonly_uri
 from .managed_downloads import _safe_path, _write, _read_bounded
@@ -47,16 +48,6 @@ MEDIA_REFRESH_SECONDS = 30.0
 
 class ManagedSimilarityError(ValueError):
     pass
-
-
-class SimilaritySourceChanged(SimilaritySourceError):
-    """The verified catalog or a chunked index read moved during one search; retry."""
-
-
-# Background analysis commits a page every few seconds, so a search can see the
-# catalog or a chunked read move under it. Retry a few times before reporting.
-_SOURCE_CHANGED_ATTEMPTS = 3
-_QUERY_NOT_LOOKED_UP = object()
 
 
 class SimilarityPreparationBusy(SimilaritySourceError):
@@ -641,7 +632,7 @@ class ManagedSimilarityIndex:
                         yield result
             return
 
-        # Legacy file/ZIP identity I/O runs outside self._lock via keyset chunks.
+        # Keyset chunks also support standalone scans without an outer read snapshot.
         if tokens is None:
             tokens = legacy.search_tokens(cancelled=cancelled)
         last_key = None
@@ -791,24 +782,6 @@ class ManagedSimilarityIndex:
                 self._conn.close()
 
 
-def _catalog_contains(before, after):
-    """True when every verified receipt and page read before is unchanged after.
-
-    A finished download only adds works and never invalidates an answer; a
-    removed, quarantined or regenerated work does, and the search is retried.
-    """
-    if before is None or after is before or after.revision == before.revision:
-        return True
-    later = {receipt['work_id']: (relative, checksum)
-             for relative, receipt, checksum in after.receipts}
-    for relative, receipt, checksum in before.receipts:
-        wid = receipt['work_id']
-        if (later.get(wid) != (relative, checksum)
-                or tuple(after.source_pages.get(wid, ())) != tuple(before.source_pages[wid])):
-            return False
-    return True
-
-
 class CombinedSimilaritySource:
     """Read immutable legacy vectors and owned newly generated vectors together."""
     def __init__(self, frozen_db, managed_index, *, writer=None, legacy=None,
@@ -894,46 +867,65 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
-    def _retry_changed(self, call):
-        # One sequence number per user search: a retry must never supersede a
-        # newer search that was accepted while this one was running.
+    def _ordered(self, call, *, verified=True):
+        # Allocate once, so a retry cannot overtake a newer user request.
         with self._lock:
             self._search_seq += 1
             seq = self._search_seq
-        for attempt in range(_SOURCE_CHANGED_ATTEMPTS):
-            try:
-                return call(seq)
-            except SimilaritySourceChanged:
-                if attempt == _SOURCE_CHANGED_ATTEMPTS - 1:
-                    raise
+        return retry_changed(lambda: call(seq), verified=verified)
 
     def _search_page_once(self, work_id, page=1, *, candidate_work_ids=None,
-                          allowed_page_keys=None, verified_only=False, cancelled=None, _seq):
+                          allowed_page_keys=None, verified_only=False, cancelled=None, catalog=None, _seq):
         return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
                             allowed_page_keys=allowed_page_keys, verified_only=verified_only,
-                            cancelled=cancelled, _seq=_seq)
+                            cancelled=cancelled, catalog=catalog, _seq=_seq)
 
     def _search_author_once(self, work_ids, representative_id, *, candidate_work_ids=None,
-                            allowed_page_keys=None, verified_only=False, cancelled=None, _seq):
+                            allowed_page_keys=None, verified_only=False, cancelled=None, catalog=None, _seq):
         work_ids = tuple(str(value) for value in work_ids)
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
         return self._search((representative_id, 1), candidates=work_ids,
                             candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                            verified_only=verified_only, cancelled=cancelled, _seq=_seq)
+                            verified_only=verified_only, cancelled=cancelled, catalog=catalog, _seq=_seq)
 
     def search(self, work_id, page=1, *, candidate_work_ids=None,
                allowed_page_keys=None, verified_only=False, cancelled=None):
-        return self._retry_changed(lambda seq: self._search_page_once(
+        if verified_only:
+            return self._direct_verified(work_id, page, None, candidate_work_ids, allowed_page_keys, cancelled)
+        return self._ordered(lambda seq: self._search_page_once(
             work_id, page, candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-            verified_only=verified_only, cancelled=cancelled, _seq=seq))
+            cancelled=cancelled, _seq=seq), verified=False)
 
     def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
                       allowed_page_keys=None, verified_only=False, cancelled=None):
-        return self._retry_changed(lambda seq: self._search_author_once(
-            work_ids, representative_id, candidate_work_ids=candidate_work_ids,
-            allowed_page_keys=allowed_page_keys, verified_only=verified_only, cancelled=cancelled, _seq=seq))
+        if verified_only:
+            return self._direct_verified(representative_id, 1, tuple(work_ids), candidate_work_ids,
+                                         allowed_page_keys, cancelled)
+        return self._ordered(lambda seq: self._search_author_once(
+            work_ids, representative_id, candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+            cancelled=cancelled, _seq=seq), verified=False)
+
+    def _direct_verified(self, work_id, page, author_ids, candidates, allowed, cancelled):
+        """Standalone callers supply their own page allowlist, without discovery filters."""
+        if allowed is None:
+            raise SimilaritySourceError()
+        allowed = _normalize_allowed(allowed)
+        if candidates is not None:
+            candidates = frozenset(map(str, candidates))
+        history = set()
+
+        def attempt(page_search, author_search, is_cancelled):
+            with verified_catalog(self.writer, history, allowed_page_keys=allowed) as (catalog, pages, used):
+                used.update(ranking_works(pages, candidates, work_id, author_ids))
+                options = dict(candidate_work_ids=candidates, allowed_page_keys=pages,
+                               verified_only=True, cancelled=is_cancelled, catalog=catalog)
+                if author_ids is None:
+                    return page_search(work_id, page, **options)
+                return author_search(author_ids, work_id, **options)
+
+        return self.run_verified_search(attempt, cancelled=cancelled)
 
     def run_verified_search(self, operation, *, cancelled=None):
         """Retry catalog proof and index reads as one ordered search, not nested searches."""
@@ -953,7 +945,7 @@ class CombinedSimilaritySource:
                 raise SearchCancelled()
             return result
 
-        return self._retry_changed(attempt)
+        return self._ordered(attempt)
 
     @staticmethod
     def _snapshot_signature(current):
@@ -1006,21 +998,11 @@ class CombinedSimilaritySource:
             self._signature_memo = None
 
     def _read_version(self, base_key):
-        # The managed-only search reads inside one index snapshot, so the index
-        # cannot move under it; only legacy-combined reads still pin a version.
+        # Legacy keyset chunks additionally check their initial version.
         return None if self.legacy is None else base_key[0]
 
-    def _probe_managed_origin(self, kind, origin, *, current, live, tokens, base_key):
-        cached, _ = self._get_cached_kind(kind, base_key, current)
-        if cached is not None:
-            return cached.has_key(origin), _QUERY_NOT_LOOKED_UP
-        blob = self.new.point_lookup(kind, *origin, current, live=live, tokens=tokens,
-                                     read_version=self._read_version(base_key))
-        return blob is not None, blob
-
     def _search_managed_kind(self, kind, origin, *, current, live, tokens,
-                             candidate_work_ids, allowed_page_keys, verified_only,
-                             base_key, is_cancelled, origin_blob=_QUERY_NOT_LOOKED_UP):
+                             candidate_work_ids, allowed_page_keys, base_key, is_cancelled):
         """Verified-generation-pinned chunked scan and cache for pure managed index."""
         np_mod = _numpy()
         can_cache = self.legacy is None
@@ -1037,10 +1019,9 @@ class CombinedSimilaritySource:
             raise SearchCancelled()
 
         # O(1) origin lookup before streaming so scoring happens in one pass.
-        if origin_blob is _QUERY_NOT_LOOKED_UP:
-            origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
-                                                self.legacy, live=live, tokens=tokens,
-                                                read_version=self._read_version(base_key))
+        origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
+                                            self.legacy, live=live, tokens=tokens,
+                                            read_version=self._read_version(base_key))
         origin_allowed = (origin_blob is not None
                           and (allowed_page_keys is None or origin in allowed_page_keys))
         origin_vec = (_prepare_query_vector(origin_blob, 1024, np_mod=np_mod)
@@ -1176,45 +1157,33 @@ class CombinedSimilaritySource:
         return result, None
 
     def _search_managed_snapshot(self, origin, *, candidates, candidate_work_ids,
-                                 allowed_page_keys, current, is_cancelled):
-        """Managed index only: every read of one search in one index snapshot.
-
-        Choosing the author origin, the origin vectors, counts, scans and the
-        COMPOSITION to STYLE switch share one read transaction held under the
-        index lock, so analysis commits wait and nothing has to be retried
-        because of them. Cancellation leaves the scan and releases at once.
-        """
-        live = ManagedSimilarityIndex._live_map(current)
-        cache_payload = None
-        with self.new.read_snapshot():
-            start_version = getattr(self.new, '_mutation_version', 0)
-            base_key = (start_version, getattr(self.new, '_db_identity', None), None, True)
-            if candidates is not None:
-                chosen = self._find_managed_author_origin(
-                    origin, candidates, current=current, live=live, tokens=None,
-                    allowed_page_keys=allowed_page_keys, base_key=base_key,
-                    is_cancelled=is_cancelled)
-                if chosen is None:
-                    # Nothing analysed yet: offer analysis on the first verified work.
-                    chosen = next(((wid, 1) for wid in (origin[0], *candidates)
-                                   if (wid, 1) in allowed_page_keys), None)
-                if chosen is not None:
-                    origin = chosen
-            kind = COMPOSITION
+                                 allowed_page_keys, current, live, tokens, start_version, is_cancelled):
+        """Choose the author origin and scan both kinds in the caller's read transaction."""
+        base_key = (start_version, getattr(self.new, '_db_identity', None), None, True)
+        if candidates is not None:
+            chosen = self._find_managed_author_origin(
+                origin, candidates, current=current, live=live, tokens=tokens,
+                allowed_page_keys=allowed_page_keys, base_key=base_key,
+                is_cancelled=is_cancelled)
+            if chosen is None:
+                # Nothing analysed yet: offer analysis on the first verified work.
+                chosen = next(((wid, 1) for wid in (origin[0], *candidates)
+                               if (wid, 1) in allowed_page_keys), None)
+            if chosen is not None:
+                origin = chosen
+        kind = COMPOSITION
+        outcome = self._search_managed_kind(
+            COMPOSITION, origin, current=current, live=live, tokens=tokens,
+            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+            base_key=base_key, is_cancelled=is_cancelled)
+        result, cache_payload = outcome if isinstance(outcome, tuple) else (outcome, None)
+        if result['status'] == STATUS_NO_QUERY_EMBEDDING:
             outcome = self._search_managed_kind(
-                COMPOSITION, origin, current=current, live=live, tokens=None,
+                STYLE, origin, current=current, live=live, tokens=tokens,
                 candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
+                base_key=base_key, is_cancelled=is_cancelled)
             result, cache_payload = outcome if isinstance(outcome, tuple) else (outcome, None)
-            if result['status'] == STATUS_NO_QUERY_EMBEDDING:
-                outcome = self._search_managed_kind(
-                    STYLE, origin, current=current, live=live, tokens=None,
-                    candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                    verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
-                result, cache_payload = outcome if isinstance(outcome, tuple) else (outcome, None)
-                kind = STYLE
-            if getattr(self.new, '_mutation_version', 0) != start_version:
-                cache_payload = None   # never seed the cache from a moved version
+            kind = STYLE
         return origin, dict(result, kind=kind), cache_payload
 
     def _find_managed_author_origin(self, origin, candidates, *, current, live,
@@ -1474,8 +1443,8 @@ class CombinedSimilaritySource:
                     connection.close()
 
     def _search(self, origin, *, candidates=None, candidate_work_ids=None,
-                allowed_page_keys=None, verified_only=False, cancelled=None, _seq=None):
-        if verified_only and (allowed_page_keys is None or self.writer is None):
+                allowed_page_keys=None, verified_only=False, cancelled=None, catalog=None, _seq=None):
+        if verified_only and (allowed_page_keys is None or catalog is None):
             raise SimilaritySourceError()
         if allowed_page_keys is not None:
             allowed_page_keys = _normalize_allowed(allowed_page_keys)
@@ -1497,127 +1466,40 @@ class CombinedSimilaritySource:
                 raise SearchCancelled()
             tokens = self.legacy.search_tokens(cancelled=is_cancelled) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
-            def catalog():
-                return (self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
-                        if verified_only else self.writer.catalog_snapshot(verify_pages=False))
-            current = catalog() if self.writer is not None else None
+            current = catalog
+            if not verified_only and self.writer is not None:
+                current = self.writer.catalog_snapshot(verify_pages=False)
             shared_source = (self.old is not None and self.legacy is not None
                              and self.old is self.legacy.source)
             if self.legacy is not None:
                 self.legacy.check(cancelled=is_cancelled)
 
-            # Real ManagedSimilarityIndex with verified_only=True uses bounded
-            # chunked loading, bulk decode, early filtering and generation cache.
-            if (verified_only and self.old is None and self.legacy is None
-                    and hasattr(self.new, 'read_snapshot')):
-                origin, result, cache_payload = self._search_managed_snapshot(
-                    origin, candidates=candidates, candidate_work_ids=candidate_work_ids,
-                    allowed_page_keys=allowed_page_keys, current=current,
-                    is_cancelled=is_cancelled)
-                if self.writer is not None and not _catalog_contains(current, catalog()):
-                    self._clear_cache()
-                    raise SimilaritySourceChanged()
-                if is_cancelled():
-                    raise SearchCancelled()
-                if cache_payload is not None:
-                    self._set_cached_kind(*cache_payload)
-                return (origin[0], result) if candidates is not None else result
-
             if verified_only and hasattr(self.new, 'iter_validated_blocks'):
-                start_version = getattr(self.new, '_mutation_version', 0)
                 live = ManagedSimilarityIndex._live_map(current)
-                cache_payload = None
-                if self.old is None:
-                    base_key = (start_version, getattr(self.new, '_db_identity', None), None, True)
-                    origin_blob = _QUERY_NOT_LOOKED_UP
-                    missing_at_start = False
-                    if candidates is not None:
-                        chosen = self._find_managed_author_origin(
-                            origin, candidates, current=current, live=live,
-                            tokens=tokens, allowed_page_keys=allowed_page_keys,
-                            base_key=base_key, is_cancelled=is_cancelled)
-                        if chosen is not None:
-                            origin = chosen
-                        elif self.legacy is None and origin in allowed_page_keys:
-                            missing_at_start = True
-                    elif self.legacy is None and origin in allowed_page_keys:
-                        has_composition, origin_blob = self._probe_managed_origin(
-                            COMPOSITION, origin, current=current, live=live, tokens=tokens,
-                            base_key=base_key)
-                        if not has_composition:
-                            has_style, _ = self._probe_managed_origin(
-                                STYLE, origin, current=current, live=live, tokens=tokens,
-                                base_key=base_key)
-                            missing_at_start = not has_style
-                    outcome = self._search_managed_kind(
-                        COMPOSITION, origin, current=current, live=live, tokens=tokens,
-                        candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                        verified_only=True, base_key=base_key, is_cancelled=is_cancelled,
-                        origin_blob=origin_blob)
-                    if isinstance(outcome, tuple):
-                        result, cache_payload = outcome
+                # Preparation may write. Only pin the index after it finishes,
+                # across author selection, both kinds and the frozen DB merge.
+                read_snapshot = getattr(self.new, 'read_snapshot', nullcontext)
+                with read_snapshot():
+                    if is_cancelled():
+                        raise SearchCancelled()
+                    start_version = getattr(self.new, '_mutation_version', 0)
+                    if self.old is None:
+                        origin, result, cache_payload = self._search_managed_snapshot(
+                            origin, candidates=candidates, candidate_work_ids=candidate_work_ids,
+                            allowed_page_keys=allowed_page_keys, current=current, live=live,
+                            tokens=tokens, start_version=start_version, is_cancelled=is_cancelled)
                     else:
-                        result = outcome
-                    kind = COMPOSITION
-                    if result['status'] == STATUS_NO_QUERY_EMBEDDING:
-                        try:
-                            if getattr(self.new, '_mutation_version', 0) != start_version:
-                                self._clear_cache()
-                                raise SimilaritySourceChanged()
-                            outcome = self._search_managed_kind(
-                                STYLE, origin, current=current, live=live, tokens=tokens,
-                                candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                                verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
-                        except SimilaritySourceChanged:
-                            if not missing_at_start:
-                                raise
-                            if is_cancelled():
-                                raise SearchCancelled()
-                            # The completed snapshot established no query embedding.
-                            # A later lookup can only veto that answer, not add
-                            # candidates or counts from a different version.
-                            latest_key = (getattr(self.new, '_mutation_version', 0), *base_key[1:])
-                            if candidates is not None:
-                                chosen = self._find_managed_author_origin(
-                                    origin, candidates, current=current, live=live,
-                                    tokens=tokens, allowed_page_keys=allowed_page_keys,
-                                    base_key=latest_key, is_cancelled=is_cancelled)
-                                if chosen is not None:
-                                    raise
-                            else:
-                                for origin_kind in (COMPOSITION, STYLE):
-                                    present, _ = self._probe_managed_origin(
-                                        origin_kind, origin, current=current, live=live, tokens=tokens,
-                                        base_key=latest_key)
-                                    if present:
-                                        raise
-                            cache_payload = None
-                        else:
-                            if isinstance(outcome, tuple):
-                                result, cache_payload = outcome
-                            else:
-                                result = outcome
-                            kind = STYLE
-                    result = dict(result, kind=kind)
-                else:
-                    origin, result, cache_payload = self._search_combined_streaming(
-                        origin, candidates=candidates, candidate_work_ids=candidate_work_ids,
-                        allowed_page_keys=allowed_page_keys, verified_only=True,
-                        current=current, live=live, tokens=tokens,
-                        shared_source=shared_source, start_version=start_version,
-                        is_cancelled=is_cancelled)
-
-                if self.writer is not None and catalog().revision != current.revision:
-                    self._clear_cache()
-                    raise SimilaritySourceChanged()
-                if getattr(self.new, '_mutation_version', 0) != start_version:
-                    self._clear_cache()
-                    if self.old is not None or self.legacy is not None:
-                        raise SimilaritySourceChanged()
-                    # Every scan checked start_version under its read lock, and
-                    # any kind switch also checked it. A write after the last
-                    # read is safe for this answer, but must not seed the cache.
-                    cache_payload = None
+                        origin, result, cache_payload = self._search_combined_streaming(
+                            origin, candidates=candidates, candidate_work_ids=candidate_work_ids,
+                            allowed_page_keys=allowed_page_keys, verified_only=True,
+                            current=current, live=live, tokens=tokens,
+                            shared_source=shared_source, start_version=start_version,
+                            is_cancelled=is_cancelled)
+                    if getattr(self.new, '_mutation_version', 0) != start_version:
+                        self._clear_cache()
+                        if self.old is not None or self.legacy is not None:
+                            raise SimilaritySourceChanged()
+                        cache_payload = None
                 if self.legacy is not None:
                     self.legacy.check(cancelled=is_cancelled)
                 if is_cancelled():
@@ -1699,7 +1581,8 @@ class CombinedSimilaritySource:
                                          allowed_page_keys=allowed_page_keys))
                 kind = STYLE
             result = dict(result, kind=kind)
-            if self.writer is not None and catalog().revision != current.revision:
+            if (not verified_only and self.writer is not None
+                    and self.writer.catalog_snapshot(verify_pages=False).revision != current.revision):
                 raise SimilaritySourceChanged()
             if self.old is not None and getattr(self.new, '_mutation_version', 0) != start_version:
                 raise SimilaritySourceChanged()

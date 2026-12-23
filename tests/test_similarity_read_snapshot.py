@@ -2,6 +2,7 @@
 
 Synthetic numeric index only: work IDs and float32 unit vectors, no images.
 """
+from contextlib import closing
 from hashlib import sha256
 import math
 import random
@@ -15,12 +16,13 @@ from types import SimpleNamespace
 import pytest
 
 from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
+from pixivvault_nicegui.legacy_similarity_inputs import LegacySimilarityInputs
 from pixivvault_nicegui.library_filters import LibraryFilters
 from pixivvault_nicegui.managed_similarity import (
     COMPOSITION, EGARA_BB_SHA256, MODEL, STYLE, CombinedSimilaritySource, ManagedSimilarityIndex,
 )
 from pixivvault_nicegui.saved_media_guard import CORRUPT, VERIFIED, MediaVerificationState
-from pixivvault_nicegui.similar_saved import SearchCancelled, SimilaritySourceError
+from pixivvault_nicegui.similar_saved import SavedSimilaritySource, SearchCancelled, SimilaritySourceError
 
 ANALYSABLE = ('no_query_embedding', 'empty_pool')
 AUTHOR_BASE = 500000
@@ -307,6 +309,171 @@ def _small_catalog(wids):
     return SimpleNamespace(receipts=receipts, source_pages=pages, revision='rev-' + ','.join(wids))
 
 
+@pytest.fixture
+def changing_catalog(tmp_path):
+    """Let each read change the real search inputs, including the frozen DB path."""
+    vectors = _Vectors()
+    index, con = _small(vectors)
+    state = MediaVerificationState()
+    for wid in map(str, range(1, 30)):
+        state.mark('image', wid, VERIFIED, generation=(f'r/{wid}', _rec(wid)))
+    library = SimpleNamespace(works=tuple(SimpleNamespace(artwork=SimpleNamespace(
+        work_id=wid, tags=('keep', 't' + wid), viewed=False)) for wid in '1234'))
+    calls = []
+    present = set('12346')
+    source = legacy = None
+
+    def make(change, *, mixed=False, derived_tags=lambda: {}):
+        nonlocal source, legacy
+
+        def catalog(**kwargs):
+            assert kwargs == dict(verify_pages=False, verified_only=True)
+            n = len(calls) + 1
+            unreadable = change(n, present, state)
+            snapshot = _small_catalog(sorted(present - {unreadable}))
+            snapshot.unreadable = (SimpleNamespace(work_id=unreadable),) if unreadable else ()
+            calls.append(snapshot)
+            return snapshot
+
+        writer = SimpleNamespace(catalog_snapshot_tolerant=catalog, _media_verification=state)
+        old = None
+        if mixed:
+            frozen = tmp_path / 'frozen.sqlite'
+            with closing(sqlite3.connect(frozen)) as db:
+                db.execute('CREATE TABLE work_embeddings(work_id TEXT,kind TEXT,model TEXT,'
+                           'page INTEGER,dim INTEGER,vec BLOB)')
+                db.execute('INSERT INTO work_embeddings VALUES(?,?,?,?,?,?)',
+                           ('3', COMPOSITION, MODEL, 1, 1024, vectors.blob()))
+                db.commit()
+            old = SavedSimilaritySource(frozen)
+            legacy = LegacySimilarityInputs(tmp_path, SimpleNamespace(works=()), old)
+        source = CombinedSimilaritySource(old, index, writer=writer, legacy=legacy)
+        return VerifiedSimilaritySearch(source, writer, lambda: library, derived_tags=derived_tags), calls
+
+    try:
+        yield make
+    finally:
+        if source:
+            source.close()
+        if legacy:
+            legacy.close()
+        con.close()
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+@pytest.mark.parametrize('author_ids', [None, ('1', '4')])
+@pytest.mark.parametrize('turn_at', [2, 3])
+def test_single_unreadable_before_quarantine_is_fatal(changing_catalog, mixed, author_ids, turn_at):
+    def change(n, present, state):
+        if turn_at == 3 and n == 2:
+            present.remove('2')  # force a second attempt
+        if n == turn_at:
+            return '3'
+        if n == turn_at + 1:
+            present.remove('3')
+
+    search, calls = changing_catalog(change, mixed=mixed)
+    with pytest.raises(SimilaritySourceError):
+        search.search('1', 1, LibraryFilters(include=('keep',)), author_ids=author_ids)
+    assert len(calls) == turn_at
+
+
+@pytest.mark.parametrize('damage', ['corrupt', 'unreadable'])
+def test_tags_keep_previous_contributors_on_retry(changing_catalog, damage):
+    def change(n, present, state):
+        if n == 2:
+            present.remove('4')
+        if n == 3:
+            if damage == 'unreadable':
+                return '3'
+            state.mark('image', '3', CORRUPT, generation=('r/3', _rec('3')))
+            present.remove('3')
+
+    search, calls = changing_catalog(change)
+    with pytest.raises(SimilaritySourceError):
+        search.available_tags()
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize('damage', ['corrupt', 'unreadable'])
+def test_tags_ignore_damage_to_a_work_without_labels(changing_catalog, damage):
+    def change(n, present, state):
+        if n == 2:
+            if damage == 'unreadable':
+                return '6'
+            state.mark('image', '6', CORRUPT, generation=('r/6', _rec('6')))
+            present.remove('6')
+
+    search, calls = changing_catalog(change)
+    assert search.available_tags() == ['keep', 't1', 't2', 't3', 't4']
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('prediction', ['new label', ' KEEP ', ' '])
+def test_only_ai_labels_actually_added_count_as_dependencies(changing_catalog, prediction):
+    def change(n, present, state):
+        if n == 2:
+            return '6'
+
+    search, calls = changing_catalog(change, derived_tags=lambda: {'6': ((prediction, .9),)})
+    if prediction == 'new label':
+        with pytest.raises(SimilaritySourceError):
+            search.available_tags(include_ai=True)
+    else:
+        assert search.available_tags(include_ai=True) == {tag: tag for tag in ('keep', 't1', 't2', 't3', 't4')}
+    assert len(calls) == 2
+
+
+def test_changed_receipt_at_same_revision_restarts_search(changing_catalog):
+    search, calls = changing_catalog(lambda *_: None)
+    writer = search.writer
+    read = writer.catalog_snapshot_tolerant
+
+    def regenerated(**kwargs):
+        snapshot = read(**kwargs)
+        if len(calls) > 1:
+            generation = ('r/3', _rec('new'))
+            writer._media_verification.mark('image', '3', VERIFIED, generation=generation)
+            snapshot.receipts = tuple((path, receipt, generation[1] if path == 'r/3' else digest)
+                                      for path, receipt, digest in snapshot.receipts)
+        return snapshot
+
+    writer.catalog_snapshot_tolerant = regenerated
+    result = search.search('1', 1, NO_FILTERS)
+    assert {key[0] for key, _ in result['results']} == {'2', '4'}
+    assert len(calls) == 4 and len({s.revision for s in calls}) == 1
+
+
+def test_legacy_merge_holds_one_index_snapshot_through_author_selection_and_ranking(changing_catalog):
+    search, calls = changing_catalog(lambda *_: None, mixed=True)
+    index = search.source.new
+    statements = []
+    index._conn.set_trace_callback(statements.append)
+    result = search.search('1', 1, NO_FILTERS, author_ids=('1', '4'))
+    assert result[1]['status'] == 'ok' and len(calls) == 2
+    assert statements.count('BEGIN') == statements.count('ROLLBACK') == 1
+    start, end = statements.index('BEGIN'), statements.index('ROLLBACK')
+    reads = [i for i, sql in enumerate(statements) if 'FROM work_embeddings' in sql]
+    assert len(reads) >= 3 and start < min(reads) <= max(reads) < end
+    assert not index._conn.in_transaction
+
+
+@pytest.mark.parametrize('author_ids', [None, ('1', '4')])
+def test_legacy_search_accepts_continuous_additions(changing_catalog, author_ids):
+    def change(n, present, state):
+        if n >= 2:
+            present.add(str(10 + n))
+
+    search, calls = changing_catalog(change, mixed=True)
+    result = search.search('1', 1, NO_FILTERS, author_ids=author_ids)
+    if author_ids:
+        chosen, result = result
+        assert chosen == '1'
+    assert result['status'] == 'ok'
+    assert {key[0] for key, _ in result['results']} == {'2', '3', '4'}
+    assert len(calls) == 2
+
+
 def test_download_landing_during_search_does_not_fail():
     vectors = _Vectors()
     index, con = _small(vectors)
@@ -437,6 +604,8 @@ def test_work_turning_corrupt_fails_even_when_the_change_is_noticed_below(turn_a
             if len(calls) == turn_at:          # found corrupt while another download lands
                 state.mark('image', '3', CORRUPT, generation=('r/3', _rec('3')))
             added = works if len(calls) >= turn_at else works[:4]
+            if turn_at > 2 and len(calls) >= 2:
+                added = tuple(w for w in added if w != '2')  # reads 3/4 now belong to a retry
             return _small_catalog(tuple(w for w in added if state.status('image', w) != CORRUPT))
 
         writer = SimpleNamespace(catalog_snapshot_tolerant=catalog, _media_verification=state)
@@ -444,6 +613,7 @@ def test_work_turning_corrupt_fails_even_when_the_change_is_noticed_below(turn_a
                                           writer, lambda: SimpleNamespace(works=()))
         with pytest.raises(SimilaritySourceError):
             search.search('1', 1, LibraryFilters())
+        assert len(calls) == turn_at
     finally:
         con.close()
 
@@ -490,7 +660,7 @@ def test_damage_fails_the_search_exactly_when_it_touches_a_used_work(victim, dam
     index, con = _small(vectors)          # 1-4 analysed; 6 is never analysed and filtered out
     try:
         state = MediaVerificationState()
-        works = ('1', '2', '3', '4', '6')
+        works = ('1', '2', '3', '4', '6', '8')
         for wid in works + ('5',):
             state.mark('image', wid, VERIFIED, generation=(f'r/{wid}', _rec(wid)))
         calls = []
@@ -501,6 +671,8 @@ def test_damage_fails_the_search_exactly_when_it_touches_a_used_work(victim, dam
             if hit and damage == 'corrupt':
                 state.mark('image', victim, CORRUPT, generation=(f'r/{victim}', _rec(victim)))
             present = works + (('5',) if added and hit else ())
+            if turn_at > 2 and len(calls) >= 2:
+                present = tuple(w for w in present if w != '8')  # force retry before injecting damage
             snapshot = _small_catalog(tuple(w for w in present if not (hit and w == victim)))
             snapshot.unreadable = ((SimpleNamespace(work_id=victim),)
                                    if hit and damage == 'unreadable' else ())
@@ -521,5 +693,6 @@ def test_damage_fails_the_search_exactly_when_it_touches_a_used_work(victim, dam
         else:
             with pytest.raises(SimilaritySourceError):
                 search.search('1', 1, filters)
+        assert len(calls) == (turn_at if victim != '6' else (2 if turn_at == 2 else 4))
     finally:
         con.close()

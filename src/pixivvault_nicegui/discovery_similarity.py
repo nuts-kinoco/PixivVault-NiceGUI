@@ -1,19 +1,101 @@
 """In-memory tag and history index for a pinned saved-library snapshot."""
 
+from contextlib import contextmanager
+
 from .library_filters import normalize_tag
-from .managed_similarity import SimilaritySourceChanged, _SOURCE_CHANGED_ATTEMPTS
 from .saved_media_guard import CORRUPT, verification_state
 from .similar_saved import SimilaritySourceError, SearchCancelled
+
+
+class SimilaritySourceChanged(SimilaritySourceError):
+    """Retry the whole attempt when a catalog or index read moves."""
+
+
+def retry_changed(call, *, verified=True):
+    """Only source movement can spend another attempt, never damage or cancellation."""
+    for _ in range(3):
+        try:
+            return call()
+        except SimilaritySourceChanged:
+            continue
+    if verified:
+        raise SimilaritySourceError()
+    raise SimilaritySourceChanged()
+
+
 def verified_pages(snapshot, verification):
     """Select only pages whose current receipt has a shared verification proof."""
     if verification is None:
         return set()
-    pages = set()
+    return _pages(_generations(snapshot, verification))
+
+
+def _pages(generations):
+    return frozenset((wid, page + 1) for wid, (_, _, pages) in generations.items() for page in pages)
+
+
+def _fail_on_damage(snapshot, state, relied):
+    unreadable = {item.work_id for item in getattr(snapshot, 'unreadable', ())}
+    status = getattr(state, 'status', None)
+    if relied & unreadable or (status is not None
+                               and any(status('image', wid) == CORRUPT for wid in relied)):
+        raise SimilaritySourceError()
+
+
+def _generations(snapshot, state, used=None):
+    generations = {}
     for relative, receipt, digest in snapshot.receipts:
-        work_id = receipt['work_id']
-        if verification.is_verified_generation('image', work_id, (relative, digest)):
-            pages.update((work_id, page + 1) for page in snapshot.source_pages[work_id])
-    return pages
+        wid = receipt['work_id']
+        if used is not None and wid not in used:
+            continue
+        if state is None or state.is_verified_generation('image', wid, (relative, digest)):
+            generations[wid] = (relative, digest, tuple(snapshot.source_pages[wid]))
+    return generations
+
+
+@contextmanager
+def verified_catalog(writer, history, *, allowed_page_keys=None):
+    """Pin the only catalog the index may use, then validate this attempt.
+
+    A retry can drop a removed work, but cannot forget damage to it. Only
+    current dependencies need their generation and page set to remain equal.
+    Low-level callers without a tracker supply their own allowed page keys.
+    """
+    state = verification_state(writer)
+    if writer is None or (allowed_page_keys is None and state is None):
+        raise SimilaritySourceError()
+    snapshot = writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    _fail_on_damage(snapshot, state, history)
+    before = _generations(snapshot, state)
+    allowed = _pages(before) if state is not None else allowed_page_keys
+    if state is not None and allowed_page_keys is not None:
+        allowed = allowed & allowed_page_keys
+    used = set()
+    try:
+        yield snapshot, allowed, used
+    except SimilaritySourceChanged:
+        # Even an interrupted index read must not hide transient damage.
+        moved = True
+    else:
+        moved = False
+
+    history.update(used)
+    later = writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    _fail_on_damage(later, state, history)
+    current = verification_state(writer)
+    if current is not state:
+        _fail_on_damage(later, current, history)
+        raise SimilaritySourceChanged()
+    after = _generations(later, state, used)
+    if moved or any(before[wid] != after.get(wid) for wid in used if wid in before):
+        raise SimilaritySourceChanged()
+
+
+def ranking_works(allowed, candidates, work_id, author_ids):
+    ids = {wid for wid, _ in allowed}
+    if candidates is None:
+        return ids
+    return ids & (set(candidates) | {str(work_id), *(str(wid) for wid in author_ids or ())})
 
 
 class SimilarityFilterIndex:
@@ -65,26 +147,6 @@ class VerifiedSimilaritySearch:
         self._index_cache = None
 
     @staticmethod
-    def _proof(snapshot, state):
-        pages = verified_pages(snapshot, state)
-        work_ids = {wid for wid, _ in pages}
-        receipts = frozenset((receipt['work_id'], relative, digest)
-                             for relative, receipt, digest in snapshot.receipts
-                             if receipt['work_id'] in work_ids)
-        return snapshot.revision, frozenset(pages), receipts
-
-    @staticmethod
-    def _proof_contained(before, after):
-        """A download only adds works; a removed or changed work invalidates."""
-        if before == after:
-            return True
-        _, pages, receipts = before
-        if not receipts <= after[2]:
-            return False
-        work_ids = {wid for wid, _ in pages}
-        return {key for key in after[1] if key[0] in work_ids} == pages
-
-    @staticmethod
     def _library_view(library, work_ids):
         return {work.artwork.work_id: (tuple(work.artwork.tags), work.artwork.viewed)
                 for work in library.works if work.artwork.work_id in work_ids}
@@ -92,89 +154,49 @@ class VerifiedSimilaritySearch:
     def _derived_snapshot(self):
         return {wid: tuple(tags) for wid, tags in self.derived_tags().items()}
 
-    def _capture(self, include_ai):
-        if self.writer is None:
-            raise SimilaritySourceError()
-        state = verification_state(self.writer)
-        if state is None:
-            raise SimilaritySourceError()
-        library = self.library_snapshot()
-        proof = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
-        return state, library, proof, self._derived_snapshot() if include_ai else {}
-
-    def _check_current(self, state, library, proof, derived, include_ai, relied):
-        """The answer stands while what it was built from is still current.
-
-        Works added meanwhile (a finished download) were not part of it and do
-        not invalidate it; a removed or regenerated work, or changed tags or
-        history of a work it used, makes the caller retry.
-        """
-        if verification_state(self.writer) is not state:
+    def _check_metadata(self, library, derived, used):
+        current = self.library_snapshot()
+        if (current is not library
+                and self._library_view(current, used) != self._library_view(library, used)):
             raise SimilaritySourceChanged()
-        work_ids = {wid for wid, _ in proof[1]}
-        snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
-        # Checked after that read: it can be what discovers the damage.
-        self._fail_on_damage(snapshot, state, relied)
-        later = self._proof(snapshot, state)
-        if not self._proof_contained(proof, later):
-            raise SimilaritySourceChanged()
-        current_library = self.library_snapshot()
-        if current_library is not library:
-            before = self._library_view(library, work_ids)
-            if self._library_view(current_library, set(before)) != before:
+        if derived is not None:
+            later = self._derived_snapshot()
+            if any(later.get(wid) != derived.get(wid) for wid in used):
                 raise SimilaritySourceChanged()
-        if include_ai:
-            current_derived = self._derived_snapshot()
-            if ({wid: tags for wid, tags in current_derived.items() if wid in work_ids}
-                    != {wid: tags for wid, tags in derived.items() if wid in work_ids}):
-                raise SimilaritySourceChanged()
-
-    @staticmethod
-    def _fail_on_damage(snapshot, state, relied):
-        """A work the search relied on turning out damaged is an integrity
-        failure, not a moving target: do not answer again without it. Damage to
-        works the search never used does not matter."""
-        unreadable = {item.work_id for item in getattr(snapshot, 'unreadable', ())}
-        status = getattr(state, 'status', None)
-        if relied & unreadable or (status is not None
-                                   and any(status('image', wid) == CORRUPT for wid in relied)):
-            raise SimilaritySourceError()
-
-    @staticmethod
-    def _retry(call):
-        for attempt in range(_SOURCE_CHANGED_ATTEMPTS):
-            try:
-                return call()
-            except SimilaritySourceChanged:
-                if attempt == _SOURCE_CHANGED_ATTEMPTS - 1:
-                    raise SimilaritySourceError() from None
 
     def available_tags(self, *, include_ai=False):
-        return self._retry(lambda: self._available_tags_once(include_ai))
+        history = set()
 
-    def _available_tags_once(self, include_ai):
-        state, library, proof, derived = self._capture(include_ai)
-        verified_ids = {wid for wid, _ in proof[1]}
-        labels = {}
-        for work in library.works:
-            if work.artwork.work_id in verified_ids:
-                for tag in work.artwork.tags:
-                    normalized = normalize_tag(tag)
-                    if normalized:
-                        labels.setdefault(normalized, str(tag).strip())
-        if include_ai:
-            for work_id, predictions in derived.items():
-                if work_id in verified_ids:
-                    for tag, _confidence in predictions:
-                        normalized = normalize_tag(tag)
-                        if normalized and normalized not in labels:
-                            labels[normalized] = (str(tag).strip(), True)
-        self._check_current(state, library, proof, derived, include_ai, verified_ids)
-        if include_ai:
-            return {(value[0] if isinstance(value, tuple) else value):
-                    f'{value[0]}（AI予測）' if isinstance(value, tuple) else value
-                    for key in sorted(labels) for value in (labels[key],)}
-        return [labels[key] for key in sorted(labels)]
+        def attempt():
+            library = self.library_snapshot()
+            with verified_catalog(self.writer, history) as (_, allowed, used):
+                verified_ids = {wid for wid, _ in allowed}
+                derived = self._derived_snapshot() if include_ai else None
+                labels = {}
+                for work in library.works:
+                    wid = work.artwork.work_id
+                    if wid in verified_ids:
+                        for tag in work.artwork.tags:
+                            normalized = normalize_tag(tag)
+                            if normalized and normalized not in labels:
+                                labels[normalized] = str(tag).strip()
+                                used.add(wid)
+                if include_ai:
+                    for wid, predictions in derived.items():
+                        if wid in verified_ids:
+                            for tag, _confidence in predictions:
+                                normalized = normalize_tag(tag)
+                                if normalized and normalized not in labels:
+                                    labels[normalized] = (str(tag).strip(), True)
+                                    used.add(wid)
+            self._check_metadata(library, derived, used)
+            if include_ai:
+                return {(value[0] if isinstance(value, tuple) else value):
+                        f'{value[0]}（AI予測）' if isinstance(value, tuple) else value
+                        for key in sorted(labels) for value in (labels[key],)}
+            return [labels[key] for key in sorted(labels)]
+
+        return retry_changed(attempt)
 
     def page_available(self, work_id, page):
         if self.writer is None or verification_state(self.writer) is None:
@@ -187,50 +209,42 @@ class VerifiedSimilaritySearch:
     def search(self, work_id, page, filters, *, author_ids=None, include_ai=False, cancelled=None):
         if author_ids is not None:
             author_ids = tuple(author_ids)
-        relied = set()          # works an attempt of this search could rank or start from
+        history = set()
+        run_ordered = getattr(self.source, 'run_verified_search', None)
 
         def attempt(page_search, author_search, is_cancelled):
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
-            if self.writer is None:
-                raise SimilaritySourceError()
-            state = verification_state(self.writer)
-            if state is None:
-                raise SimilaritySourceError()
             library = self.library_snapshot()
-            snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
-            self._fail_on_damage(snapshot, state, relied)
-            proof = self._proof(snapshot, state)
-            derived = self._derived_snapshot() if include_ai else {}
-            allowed = proof[1]
-            candidates = None
-            if filters.include or filters.exclude or filters.unread_only:
-                verified_ids = {wid for wid, _ in allowed}
-                derived_key = tuple(sorted(derived.items()))
-                cached = self._index_cache
-                if cached is None or cached[0] is not library or cached[1] != proof or cached[2] != derived_key:
-                    index = SimilarityFilterIndex((work.artwork for work in library.works
-                                                   if work.artwork.work_id in verified_ids), ai_tags=derived)
-                    self._index_cache = (library, proof, derived_key, index)
+            with verified_catalog(self.writer, history) as (snapshot, allowed, used):
+                derived = self._derived_snapshot() if include_ai else None
+                candidates = None
+                if filters.include or filters.exclude or filters.unread_only:
+                    cached = self._index_cache
+                    if (cached is None or cached[0] is not library
+                            or cached[1] != allowed or cached[2] != derived):
+                        verified_ids = {wid for wid, _ in allowed}
+                        index = SimilarityFilterIndex((work.artwork for work in library.works
+                                                       if work.artwork.work_id in verified_ids), ai_tags=derived)
+                        self._index_cache = (library, allowed, derived, index)
+                    else:
+                        index = cached[3]
+                    candidates = index.candidates(filters)
+                if is_cancelled is not None and is_cancelled():
+                    raise SearchCancelled()
+                used.update(ranking_works(allowed, candidates, work_id, author_ids))
+                options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
+                if run_ordered is not None:
+                    options['catalog'] = snapshot
+                if is_cancelled is not None:
+                    options['cancelled'] = is_cancelled
+                if author_ids is None:
+                    result = page_search(work_id, page, **options)
                 else:
-                    index = cached[3]
-                candidates = index.candidates(filters)
-            if is_cancelled is not None and is_cancelled():
-                raise SearchCancelled()
-            origins = {str(work_id), *(str(wid) for wid in author_ids or ())}
-            relied.update({wid for wid, _ in allowed}
-                          & (origins | (set(candidates) if candidates is not None
-                                        else {wid for wid, _ in allowed})))
-            options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
-            if is_cancelled is not None:
-                options['cancelled'] = is_cancelled
-            if author_ids is None:
-                result = page_search(work_id, page, **options)
-            else:
-                result = author_search(author_ids, work_id, **options)
-            if is_cancelled is not None and is_cancelled():
-                raise SearchCancelled()
-            self._check_current(state, library, proof, derived, include_ai, relied)
+                    result = author_search(author_ids, work_id, **options)
+                if is_cancelled is not None and is_cancelled():
+                    raise SearchCancelled()
+            self._check_metadata(library, derived, used)
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
             if author_ids is not None:
@@ -238,11 +252,7 @@ class VerifiedSimilaritySearch:
                 return chosen, dict(payload, query_verified=(chosen, 1) in allowed)
             return dict(result, query_verified=(str(work_id), page) in allowed)
 
-        run_ordered = getattr(self.source, 'run_verified_search', None)
         if run_ordered is not None:
-            try:
-                return run_ordered(attempt, cancelled=cancelled)
-            except SimilaritySourceChanged:
-                raise SimilaritySourceError() from None
-        return self._retry(lambda: attempt(getattr(self.source, 'search', None),
-                                           getattr(self.source, 'search_author', None), cancelled))
+            return run_ordered(attempt, cancelled=cancelled)
+        return retry_changed(lambda: attempt(getattr(self.source, 'search', None),
+                                             getattr(self.source, 'search_author', None), cancelled))

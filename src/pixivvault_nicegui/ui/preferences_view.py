@@ -201,31 +201,69 @@ def _set_status_alert(label, active, *, normal_role=None):
 
 
 def _reveal_control_js(html_id):
-    """Scroll to and focus a control the settings dialog was asked to show.
-
-    The expansion mounts its content only after opening, more content can arrive
-    above the control seconds later, and the dialog takes focus when its
-    transition ends. So keep the control focused and inside its scroll box for a
-    few seconds, and stop as soon as the user presses, clicks or scrolls.
-    """
-    return ("(() => { let tries = 0, done = false;"
-            " const stop = () => { done = true; };"
-            " addEventListener('keydown', stop, {once: true, capture: true});"
-            " addEventListener('pointerdown', stop, {once: true, capture: true});"
-            " addEventListener('wheel', stop, {once: true, capture: true, passive: true});"
-            " addEventListener('touchmove', stop, {once: true, capture: true, passive: true});"
-            f" const go = () => {{ if (done) return; const el = document.getElementById('{html_id}');"
-            " const t = el && (el.matches('input,[tabindex]') ? el : el.querySelector('input,[tabindex=\\'0\\']'));"
-            " if (t && t.offsetParent !== null) {"
-            " let box = el.parentElement;"
-            " while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;"
-            " const view = box ? box.getBoundingClientRect() : {top: 0, bottom: innerHeight};"
-            " const r = el.getBoundingClientRect();"
-            " const shown = r.top >= Math.max(0, view.top) && r.bottom <= Math.min(innerHeight, view.bottom);"
-            " if (document.activeElement !== t || !shown) {"
-            " el.scrollIntoView({block: 'center'}); t.focus({preventScroll: true}); } }"
-            " if (++tries < 80) setTimeout(go, 100); };"
-            " requestAnimationFrame(go); })()")
+    """Keep a deferred control visible until the user takes over or it goes away."""
+    return """(() => {
+        window.pvStopSettingsReveal?.();
+        const id = %s;
+        const controller = new AbortController();
+        const options = {capture: true, passive: true, signal: controller.signal};
+        let frame = 0, target = document.getElementById(id), rebuild = true;
+        const stop = () => {
+            controller.abort();
+            cancelAnimationFrame(frame);
+            resize.disconnect();
+            mutations.disconnect();
+            delete window.pvStopSettingsReveal;
+        };
+        const schedule = () => {
+            if (!frame && !controller.signal.aborted) frame = requestAnimationFrame(reveal);
+        };
+        const resize = new ResizeObserver(schedule);
+        const mutations = new MutationObserver(records => {
+            target ??= document.getElementById(id);
+            if (target && !target.isConnected) return stop();
+            if (records.some(record => record.type === 'childList')) rebuild = true;
+            schedule();
+        });
+        function reveal() {
+            frame = 0;
+            const el = document.getElementById(id);
+            if (target && el !== target) return stop();
+            if (!el) return;  // The expansion may not have mounted yet.
+            target = el;
+            if (rebuild) {
+                rebuild = false;
+                resize.disconnect();
+                // Earlier siblings can move the control without resizing it or the scroll box.
+                for (let node = el; node; node = node.parentElement) {
+                    resize.observe(node);
+                    for (let prev = node.previousElementSibling; prev; prev = prev.previousElementSibling)
+                        resize.observe(prev);
+                }
+            }
+            const t = el.matches('input,[tabindex]') ? el : el.querySelector('input,[tabindex="0"]');
+            if (!t || t.offsetParent === null) return;
+            let box = el.parentElement;
+            while (box && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+            const view = box ? box.getBoundingClientRect() : {top: 0, bottom: innerHeight};
+            const r = el.getBoundingClientRect();
+            if (r.top < Math.max(0, view.top) || r.bottom > Math.min(innerHeight, view.bottom))
+                el.scrollIntoView({block: 'center', behavior: 'instant'});
+            if (document.activeElement !== t) t.focus({preventScroll: true});
+        }
+        window.pvStopSettingsReveal = stop;
+        addEventListener('keydown', stop, options);
+        addEventListener('pointerdown', stop, options);
+        addEventListener('click', stop, options);
+        addEventListener('wheel', stop, options);
+        addEventListener('touchstart', stop, options);
+        addEventListener('touchmove', stop, options);
+        addEventListener('pagehide', stop, options);
+        addEventListener('focusin', schedule, options);
+        addEventListener('resize', schedule, options);
+        mutations.observe(document.documentElement, {subtree: true, childList: true, attributes: true});
+        schedule();
+    })()""" % json.dumps(html_id)
 
 
 class PreferencesView:

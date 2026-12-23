@@ -535,9 +535,12 @@ def test_low_level_saved_media_call_sites_are_audited():
     generation_gates = {
         ('managed_download_catalog.py', 'ManagedDownloadCatalog.preload_permitted'):
             {'receipt_owner', 'verification_state', 'is_verified_generation'},
-        ('discovery_similarity.py', 'verified_pages'): {'is_verified_generation'},
-        ('discovery_similarity.py', 'VerifiedSimilaritySearch.search'):
-            {'verification_state', 'catalog_snapshot_tolerant', '_proof'},
+        ('discovery_similarity.py', '_generations'): {'is_verified_generation'},
+        ('discovery_similarity.py', 'verified_pages'): {'_generations'},
+        ('discovery_similarity.py', 'verified_catalog'):
+            {'verification_state', 'catalog_snapshot_tolerant', '_generations', '_fail_on_damage'},
+        ('discovery_similarity.py', 'VerifiedSimilaritySearch.search'): {'verified_catalog'},
+        ('discovery_similarity.py', 'VerifiedSimilaritySearch.available_tags'): {'verified_catalog'},
         ('discovery_similarity.py', 'VerifiedSimilaritySearch.page_available'):
             {'verification_state', 'catalog_snapshot_tolerant', 'verified_pages'},
         ('unread_ledger.py', 'UnreadCoordinator._catalog'):
