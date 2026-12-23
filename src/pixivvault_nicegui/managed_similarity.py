@@ -56,6 +56,7 @@ class SimilaritySourceChanged(SimilaritySourceError):
 # Background analysis commits a page every few seconds, so a search can see the
 # catalog or a chunked read move under it. Retry a few times before reporting.
 _SOURCE_CHANGED_ATTEMPTS = 3
+_QUERY_NOT_LOOKED_UP = object()
 
 
 class SimilarityPreparationBusy(SimilaritySourceError):
@@ -971,9 +972,17 @@ class CombinedSimilaritySource:
         with self._cache_lock:
             self._cache = None
 
+    def _probe_managed_origin(self, kind, origin, *, current, live, tokens, base_key):
+        cached, _ = self._get_cached_kind(kind, base_key, current)
+        if cached is not None:
+            return cached.has_key(origin), _QUERY_NOT_LOOKED_UP
+        blob = self.new.point_lookup(kind, *origin, current, live=live, tokens=tokens,
+                                     read_version=base_key[0])
+        return blob is not None, blob
+
     def _search_managed_kind(self, kind, origin, *, current, live, tokens,
                              candidate_work_ids, allowed_page_keys, verified_only,
-                             base_key, is_cancelled):
+                             base_key, is_cancelled, origin_blob=_QUERY_NOT_LOOKED_UP):
         """Verified-generation-pinned chunked scan and cache for pure managed index."""
         np_mod = _numpy()
         can_cache = self.legacy is None
@@ -990,9 +999,10 @@ class CombinedSimilaritySource:
             raise SearchCancelled()
 
         # O(1) origin lookup before streaming so scoring happens in one pass.
-        origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
-                                            self.legacy, live=live, tokens=tokens,
-                                            read_version=base_key[0])
+        if origin_blob is _QUERY_NOT_LOOKED_UP:
+            origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
+                                                self.legacy, live=live, tokens=tokens,
+                                                read_version=base_key[0])
         origin_allowed = (origin_blob is not None
                           and (allowed_page_keys is None or origin in allowed_page_keys))
         origin_vec = (_prepare_query_vector(origin_blob, 1024, np_mod=np_mod)
@@ -1428,28 +1438,59 @@ class CombinedSimilaritySource:
                             origin, candidates, current=current, live=live,
                             tokens=tokens, allowed_page_keys=allowed_page_keys,
                             base_key=base_key, is_cancelled=is_cancelled)
+                    origin_blob = _QUERY_NOT_LOOKED_UP
+                    missing_at_start = False
+                    if self.legacy is None and candidates is None and origin in allowed_page_keys:
+                        has_composition, origin_blob = self._probe_managed_origin(
+                            COMPOSITION, origin, current=current, live=live, tokens=tokens,
+                            base_key=base_key)
+                        if not has_composition:
+                            has_style, _ = self._probe_managed_origin(
+                                STYLE, origin, current=current, live=live, tokens=tokens,
+                                base_key=base_key)
+                            missing_at_start = not has_style
                     outcome = self._search_managed_kind(
                         COMPOSITION, origin, current=current, live=live, tokens=tokens,
                         candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                        verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
+                        verified_only=True, base_key=base_key, is_cancelled=is_cancelled,
+                        origin_blob=origin_blob)
                     if isinstance(outcome, tuple):
                         result, cache_payload = outcome
                     else:
                         result = outcome
                     kind = COMPOSITION
                     if result['status'] == STATUS_NO_QUERY_EMBEDDING:
-                        if getattr(self.new, '_mutation_version', 0) != start_version:
-                            self._clear_cache()
-                            raise SimilaritySourceChanged()
-                        outcome = self._search_managed_kind(
-                            STYLE, origin, current=current, live=live, tokens=tokens,
-                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                            verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
-                        if isinstance(outcome, tuple):
-                            result, cache_payload = outcome
+                        try:
+                            if getattr(self.new, '_mutation_version', 0) != start_version:
+                                self._clear_cache()
+                                raise SimilaritySourceChanged()
+                            outcome = self._search_managed_kind(
+                                STYLE, origin, current=current, live=live, tokens=tokens,
+                                candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+                                verified_only=True, base_key=base_key, is_cancelled=is_cancelled)
+                        except SimilaritySourceChanged:
+                            if not missing_at_start:
+                                raise
+                            if is_cancelled():
+                                raise SearchCancelled()
+                            # Both origins and the no-result status were established
+                            # in the completed snapshot. Later point lookups can only
+                            # veto that answer if the queried page itself was analysed;
+                            # they never contribute candidates or counts to it.
+                            latest_key = (getattr(self.new, '_mutation_version', 0), *base_key[1:])
+                            for origin_kind in (COMPOSITION, STYLE):
+                                present, _ = self._probe_managed_origin(
+                                    origin_kind, origin, current=current, live=live, tokens=tokens,
+                                    base_key=latest_key)
+                                if present:
+                                    raise
+                            cache_payload = None
                         else:
-                            result = outcome
-                        kind = STYLE
+                            if isinstance(outcome, tuple):
+                                result, cache_payload = outcome
+                            else:
+                                result = outcome
+                            kind = STYLE
                     result = dict(result, kind=kind)
                 else:
                     origin, result, cache_payload = self._search_combined_streaming(
