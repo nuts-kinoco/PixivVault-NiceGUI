@@ -61,6 +61,10 @@ def classify_native(records, services):
         elif storage and storage._candidates(aid):
             skipped += 1
             difference = Difference.SKIPPED
+        elif kind == 'novel' and getattr(services, '_novel_writer_unavailable', False):
+            # Do not consult the absent writer or classify it as eligible.
+            # This is a local classification hold, not a change to list scope.
+            difference = Difference.UNKNOWN
         elif kind == 'illustration':
             from . import bookmark_local
             account = getattr(getattr(services, 'save_exports', None), 'account', None)
