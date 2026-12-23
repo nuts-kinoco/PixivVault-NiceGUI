@@ -102,7 +102,7 @@ class VerifiedSimilaritySearch:
         proof = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
         return state, library, proof, self._derived_snapshot() if include_ai else {}
 
-    def _check_current(self, state, library, proof, derived, include_ai):
+    def _check_current(self, state, library, proof, derived, include_ai, relied):
         """The answer stands while what it was built from is still current.
 
         Works added meanwhile (a finished download) were not part of it and do
@@ -112,9 +112,10 @@ class VerifiedSimilaritySearch:
         if verification_state(self.writer) is not state:
             raise SimilaritySourceChanged()
         work_ids = {wid for wid, _ in proof[1]}
-        later = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
+        snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
         # Checked after that read: it can be what discovers the damage.
-        self._fail_on_corrupt(state, work_ids)
+        self._fail_on_damage(snapshot, state, relied)
+        later = self._proof(snapshot, state)
         if not self._proof_contained(proof, later):
             raise SimilaritySourceChanged()
         current_library = self.library_snapshot()
@@ -129,11 +130,14 @@ class VerifiedSimilaritySearch:
                 raise SimilaritySourceChanged()
 
     @staticmethod
-    def _fail_on_corrupt(state, work_ids):
-        """A used work found corrupt is an integrity failure, not a moving
-        target: report it instead of answering again without it."""
+    def _fail_on_damage(snapshot, state, relied):
+        """A work the search relied on turning out damaged is an integrity
+        failure, not a moving target: do not answer again without it. Damage to
+        works the search never used does not matter."""
+        unreadable = {item.work_id for item in getattr(snapshot, 'unreadable', ())}
         status = getattr(state, 'status', None)
-        if status is not None and any(status('image', wid) == CORRUPT for wid in work_ids):
+        if relied & unreadable or (status is not None
+                                   and any(status('image', wid) == CORRUPT for wid in relied)):
             raise SimilaritySourceError()
 
     @staticmethod
@@ -165,7 +169,7 @@ class VerifiedSimilaritySearch:
                         normalized = normalize_tag(tag)
                         if normalized and normalized not in labels:
                             labels[normalized] = (str(tag).strip(), True)
-        self._check_current(state, library, proof, derived, include_ai)
+        self._check_current(state, library, proof, derived, include_ai, verified_ids)
         if include_ai:
             return {(value[0] if isinstance(value, tuple) else value):
                     f'{value[0]}（AI予測）' if isinstance(value, tuple) else value
@@ -183,6 +187,7 @@ class VerifiedSimilaritySearch:
     def search(self, work_id, page, filters, *, author_ids=None, include_ai=False, cancelled=None):
         if author_ids is not None:
             author_ids = tuple(author_ids)
+        relied = set()          # works an attempt of this search could rank or start from
 
         def attempt(page_search, author_search, is_cancelled):
             if is_cancelled is not None and is_cancelled():
@@ -193,7 +198,9 @@ class VerifiedSimilaritySearch:
             if state is None:
                 raise SimilaritySourceError()
             library = self.library_snapshot()
-            proof = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
+            snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+            self._fail_on_damage(snapshot, state, relied)
+            proof = self._proof(snapshot, state)
             derived = self._derived_snapshot() if include_ai else {}
             allowed = proof[1]
             candidates = None
@@ -210,21 +217,20 @@ class VerifiedSimilaritySearch:
                 candidates = index.candidates(filters)
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
+            origins = {str(work_id), *(str(wid) for wid in author_ids or ())}
+            relied.update({wid for wid, _ in allowed}
+                          & (origins | (set(candidates) if candidates is not None
+                                        else {wid for wid, _ in allowed})))
             options = dict(candidate_work_ids=candidates, allowed_page_keys=allowed, verified_only=True)
             if is_cancelled is not None:
                 options['cancelled'] = is_cancelled
-            try:
-                if author_ids is None:
-                    result = page_search(work_id, page, **options)
-                else:
-                    result = author_search(author_ids, work_id, **options)
-            except SimilaritySourceChanged:
-                # The layer below may notice the change first and ask to retry.
-                self._fail_on_corrupt(state, {wid for wid, _ in allowed})
-                raise
+            if author_ids is None:
+                result = page_search(work_id, page, **options)
+            else:
+                result = author_search(author_ids, work_id, **options)
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
-            self._check_current(state, library, proof, derived, include_ai)
+            self._check_current(state, library, proof, derived, include_ai, relied)
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
             if author_ids is not None:

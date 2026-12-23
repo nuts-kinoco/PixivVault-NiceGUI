@@ -479,3 +479,47 @@ def test_settings_reveal_gives_way_to_every_kind_of_user_input():
     script = _reveal_control_js('c1')
     for event in ('keydown', 'pointerdown', 'wheel', 'touchmove'):
         assert f"addEventListener('{event}'" in script, event
+
+
+@pytest.mark.parametrize('turn_at', [2, 3, 4])
+@pytest.mark.parametrize('added', [False, True])
+@pytest.mark.parametrize('damage', ['corrupt', 'unreadable'])
+@pytest.mark.parametrize('victim', ['1', '3', '6'])      # origin, candidate, excluded by the filter
+def test_damage_fails_the_search_exactly_when_it_touches_a_used_work(victim, damage, added, turn_at):
+    vectors = _Vectors()
+    index, con = _small(vectors)          # 1-4 analysed; 6 is never analysed and filtered out
+    try:
+        state = MediaVerificationState()
+        works = ('1', '2', '3', '4', '6')
+        for wid in works + ('5',):
+            state.mark('image', wid, VERIFIED, generation=(f'r/{wid}', _rec(wid)))
+        calls = []
+
+        def catalog(**_):
+            calls.append(1)
+            hit = len(calls) >= turn_at
+            if hit and damage == 'corrupt':
+                state.mark('image', victim, CORRUPT, generation=(f'r/{victim}', _rec(victim)))
+            present = works + (('5',) if added and hit else ())
+            snapshot = _small_catalog(tuple(w for w in present if not (hit and w == victim)))
+            snapshot.unreadable = ((SimpleNamespace(work_id=victim),)
+                                   if hit and damage == 'unreadable' else ())
+            return snapshot
+
+        library = SimpleNamespace(works=tuple(
+            SimpleNamespace(artwork=SimpleNamespace(
+                work_id=wid, tags=('skip',) if wid == '6' else ('keep',), viewed=False))
+            for wid in works + ('5',)))
+        writer = SimpleNamespace(catalog_snapshot_tolerant=catalog, _media_verification=state)
+        search = VerifiedSimilaritySearch(CombinedSimilaritySource(None, index, writer=writer),
+                                          writer, lambda: library)
+        filters = LibraryFilters(include=('keep',))
+        if victim == '6':
+            result = search.search('1', 1, filters)
+            assert result['status'] == 'ok'
+            assert {key[0] for key, _ in result['results']} == {'2', '3', '4'}
+        else:
+            with pytest.raises(SimilaritySourceError):
+                search.search('1', 1, filters)
+    finally:
+        con.close()
