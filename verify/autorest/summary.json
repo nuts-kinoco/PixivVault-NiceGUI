@@ -1,0 +1,61 @@
+{
+  "start_jst": "2026-12-23T12:31:01+09:00",
+  "finished_jst": "2026-12-23T12:36:22.951597+09:00",
+  "base": "e98d553fd8b3010276b5e199f3a1073a9cd6a20b",
+  "source": "S:\\Work\\PV\\uc-scenarios-20261222",
+  "source_sha256": {
+    "auto-results.csv": "9e019e366c7ae8b88b8c84addd6af6da2864cbf4b300068a478eaaa009975c2a",
+    "drop-review.csv": "e6bf46a8faf204997055c9074b95c4da6b2c08b8d5af7aa4e63ef6755de913fd",
+    "auto112-results.csv": "dd4a9c65c895b4a49212dd058f43608bc183f7c75a720f2e5c4521d443f14bc1",
+    "OPEN-ROWS.csv": "ce7092e4efb27f8ba1c53bd4c4d3b9f0bd338a5ec0cfcec9f81f87295c9bd3a5",
+    "scenarios.csv": "c8bbeff6a71f9dc03ab0c5aa220937aede27082acfb99af4f1a25d578c55a7c6",
+    "auto112-evidence-9fae1409/coverage.csv": "2d613bcfbfcdae0bb001bfd0f4070f85a93b2e80ebd5c9152c0237010ae8710f",
+    "auto112-evidence-9fae1409/local.jsonl": "eee3f2a2e0238ce52d4e842562847c06d56b0474175cb652b2d61f6afb5530de",
+    "auto112-evidence-9fae1409/REPORT.md": "8e54700694e7e68066185cf28f66e41c64fea1e8d8935aaf0e933e54e6eb4f9e"
+  },
+  "scope": [
+    112,
+    48
+  ],
+  "input_other": {
+    "auto_pass": 21,
+    "drop_previously_valid": 38,
+    "drop_previously_restore": 36
+  },
+  "auto": {
+    "合格": 23,
+    "判定不能": 89
+  },
+  "drop_proposal_only": {
+    "判定不能": 40,
+    "不合格": 8
+  },
+  "auto_by_evidence": {
+    "候補J実行（追加UI試験）": 4,
+    "データ前提": 5,
+    "画面連携": 2,
+    "処理連携": 7,
+    "既存データ前提": 3,
+    "既存限定試験の再利用": 18,
+    "台帳矛盾": 1,
+    "書込み対象なし": 3,
+    "ブラウザ表示": 2,
+    "素材前提": 4,
+    "要求と実装の対応要確認": 2,
+    "素材・ブラウザ前提": 2,
+    "対象外：借用・認証・共有通信・STOP": 58,
+    "候補J実行（既存UC0701試験の再実行）": 1
+  },
+  "drop_by_reason": {
+    "除外同等性が未証明・行を残す": 25,
+    "除外提案を不採用（行を残す）": 8,
+    "借用・認証・保護は分類のみ": 15
+  },
+  "output_sha256": {
+    "auto-rest.csv": "309ab1da17fdc31d0fecaa3c8b004b92b20bfaf73c1f0cd0c8a1ac097c055870",
+    "drop-rest.csv": "d7b1873dab8705c547bf4fa6888cce59d5046506862bc964d509c079bdae82a4",
+    "widget-result.txt": "c89a045f16e04cc52fed120cc2005a7414020305504dbafc06ef93e71f96857c",
+    "author-result.txt": "c006fda3c01318a2da0839ce98e166f87842c92360e39b0c05da5f3ebe889407",
+    "uc0701-log.txt": "40b3f046244fb2cef7437433c979868de1ce044382be8be20eb060863603b28b"
+  }
+}
