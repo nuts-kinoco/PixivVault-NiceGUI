@@ -330,6 +330,7 @@ class LibraryView(ViewerController):
         self._bookmark_projection_pending = False
         self._bookmark_open_epoch = 0
         self._resolved_bookmark_artwork = {}
+        self._search_event_serial = 0
         self._zip_export_busy = False
         self._zip_export_epoch = uuid4().hex
         self.similarity = None
@@ -352,11 +353,10 @@ class LibraryView(ViewerController):
                         ).classes('pv-hit28').props("flat dense no-caps data-testid=library-subview-bookmarks")
                 self.search_input = ui.input(
                     placeholder="タイトル・作者・タグを検索",
-                    on_change=lambda event: self.search(event.value),
                 ).props("outlined dense clearable debounce=50 data-testid=library-search").classes(
                     "pv-library-search")
                 self.search_input.props['aria-label'] = 'タイトル・作者・タグを検索'
-                self.search_input.on("keydown.enter", self._submit_search)
+                self._bind_search_input()
                 self.pixiv_submit = ui.button('pixiv本体を検索', color=None, on_click=self.retry_pixiv_search).classes(
                     'pv-hit28').props('flat dense no-caps data-testid=library-search-pixiv')
                 self.pixiv_submit.set_visibility(False)
@@ -1307,7 +1307,10 @@ class LibraryView(ViewerController):
         author = self.state.selected_author_id
         artwork = self._viewer_state.selected_artwork
         bookmark_id = artwork.work_id if artwork is not None and self.subview == 'bookmarks' else None
-        super().close_viewer(restore_focus=restore_focus and not returns_to_redraw)
+        focus_unread_origin = (was_open and unread_tour and restore_focus and self.active and not self.closed)
+        # The generic close and an exact tour restore must not compete in two
+        # queued frames. The first valid restore would claim focus for itself.
+        super().close_viewer(restore_focus=restore_focus and not (returns_to_redraw or focus_unread_origin))
         if self._bookmark_projection_pending and not self.closed and self.active:
             self._bookmark_projection_pending = False
             self._refresh_bookmark_projection()
@@ -1316,10 +1319,13 @@ class LibraryView(ViewerController):
                 self.set_search_scope('library')
             elif self._reload_after_viewer:
                 self.reload(preserve=True, history_only=self._history_only_after_viewer)
-        if returns_to_redraw:
+        if focus_unread_origin and not self.closed and self.active:
+            self.viewer.focus_after_close(
+                self.new_unread_button,
+                opener=f"document.getElementById({json.dumps(self.new_unread_button.html_id)})",
+            )
+        elif returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
-        if unread_tour and restore_focus and not self.closed and self.active:
-            self.viewer.focus_after_close(self.new_unread_button)
 
     def _focus_rebuilt_opener(self, page_key, author, bookmark_id):
         if self.closed or not self.active:
@@ -2317,9 +2323,52 @@ class LibraryView(ViewerController):
         self.page_counter.set_text(
             f"{self.state.shown_page_count} / {self.state.total_page_count} 枚表示")
 
-    def _submit_search(self, _event) -> None:
+    def _bind_search_input(self) -> None:
+        host_id = json.dumps(self.search_input.html_id)
+        send = f"""const host = document.getElementById({host_id});
+            if (!host) return;
+            const serial = (host.__pvSearchSerial || 0) + 1;
+            host.__pvSearchSerial = serial;
+            emit({{value: current, serial}});"""
+        self.search_input.on('update:model-value', self._search_input_changed, js_handler=f"""value => {{
+            // Quasar can publish a debounced value after a later native key event.
+            // Check the DOM after its render, including the null clear-button value.
+            requestAnimationFrame(() => {{
+                const item = document.getElementById({host_id});
+                const input = item?.matches('input') ? item : item?.querySelector('input');
+                const current = input?.value;
+                if (typeof current !== 'string' || current !== (value ?? '')) return;
+                {send}
+            }});
+        }}""")
+        self.search_input.on('keydown.enter', self._submit_search, js_handler=f"""event => {{
+            if (event.isComposing || event.keyCode === 229) return;
+            const current = event.target?.value;
+            if (typeof current !== 'string') return;
+            {send}
+        }}""")
+
+    def _take_search_input(self, event) -> str | None:
+        args = event.args
+        if not isinstance(args, dict):
+            return None
+        value, serial = args.get('value'), args.get('serial')
+        if not isinstance(value, str) or type(serial) is not int or serial <= self._search_event_serial:
+            return None
+        self._search_event_serial = serial
+        return value
+
+    def _search_input_changed(self, event) -> None:
+        value = self._take_search_input(event)
+        if value is not None:
+            self.search(value)
+
+    def _submit_search(self, event) -> None:
+        value = self._take_search_input(event)
+        if value is None:
+            return
         previous = self.state.query
-        self.search(self.search_input.value)
+        self.search(value)
         if self.search_scope == 'pixiv' and (self.navigation_view is not None or self.state.query == previous):
             self.retry_pixiv_search()
 

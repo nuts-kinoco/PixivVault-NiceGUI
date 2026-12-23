@@ -1023,12 +1023,23 @@ class RecommendView:
                 or not self._has_material(previous) or not self._has_material(data)):
             return None
         changed = []
+        boost_changed = (set(dict(previous.get('boosted', ())))
+                         ^ set(dict(data.get('boosted', ()))))
         for kind in data['order']:
+            # The menu is published with the grid. Use its currently rendered
+            # identities, not the base shelf: visual ordering can move a card
+            # from a different author into this shelf.
+            boost_menu_changed = boost_changed and any(
+                work.author_id in boost_changed
+                for binding in self._action_bindings.get(kind, ())
+                for work, _menu in binding.records.values()
+            )
             extras = {'trend': ('trends', 'added_tags'), 'trend_added': ('added_tags',),
                       'boosted': ('boosted',), 'certain': ('certain_group_collapsed',)}.get(kind, ())
             before = {k: v for k, v in previous.get('errors', {}).items() if k.startswith(kind + ':')}
             after = {k: v for k, v in data.get('errors', {}).items() if k.startswith(kind + ':')}
-            if (previous['sections'].get(kind) != data['sections'].get(kind)
+            if (boost_menu_changed
+                    or previous['sections'].get(kind) != data['sections'].get(kind)
                     or (kind in previous['collapsed']) != (kind in data['collapsed'])
                     or (kind in previous['unavailable']) != (kind in data['unavailable'])
                     or any(previous.get(field) != data.get(field) for field in extras)
