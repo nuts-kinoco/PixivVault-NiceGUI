@@ -1137,8 +1137,9 @@ class CombinedSimilaritySource:
             return result, (kind, base_key, current, current_sig, built)
         return result, None
 
-    def _choose_managed_author_origin(self, origin, candidates, *, current, live,
-                                      tokens, allowed_page_keys, base_key, is_cancelled):
+    def _find_managed_author_origin(self, origin, candidates, *, current, live,
+                                    tokens, allowed_page_keys, base_key, is_cancelled):
+        # None means no eligible first page had either embedding at this version.
         for wid in (origin[0], *candidates):
             if is_cancelled():
                 raise SearchCancelled()
@@ -1155,7 +1156,7 @@ class CombinedSimilaritySource:
                 if self.new.point_lookup(kind, wid, 1, current, self.legacy,
                                          live=live, tokens=tokens, read_version=base_key[0]) is not None:
                     return key
-        return origin
+        return None
 
     def _search_combined_streaming(self, origin, *, candidates, candidate_work_ids,
                                    allowed_page_keys, verified_only, current, live,
@@ -1433,14 +1434,18 @@ class CombinedSimilaritySource:
                 cache_payload = None
                 if self.old is None:
                     base_key = (start_version, getattr(self.new, '_db_identity', None), None, True)
+                    origin_blob = _QUERY_NOT_LOOKED_UP
+                    missing_at_start = False
                     if candidates is not None:
-                        origin = self._choose_managed_author_origin(
+                        chosen = self._find_managed_author_origin(
                             origin, candidates, current=current, live=live,
                             tokens=tokens, allowed_page_keys=allowed_page_keys,
                             base_key=base_key, is_cancelled=is_cancelled)
-                    origin_blob = _QUERY_NOT_LOOKED_UP
-                    missing_at_start = False
-                    if self.legacy is None and candidates is None and origin in allowed_page_keys:
+                        if chosen is not None:
+                            origin = chosen
+                        elif self.legacy is None and origin in allowed_page_keys:
+                            missing_at_start = True
+                    elif self.legacy is None and origin in allowed_page_keys:
                         has_composition, origin_blob = self._probe_managed_origin(
                             COMPOSITION, origin, current=current, live=live, tokens=tokens,
                             base_key=base_key)
@@ -1473,17 +1478,24 @@ class CombinedSimilaritySource:
                                 raise
                             if is_cancelled():
                                 raise SearchCancelled()
-                            # Both origins and the no-result status were established
-                            # in the completed snapshot. Later point lookups can only
-                            # veto that answer if the queried page itself was analysed;
-                            # they never contribute candidates or counts to it.
+                            # The completed snapshot established no query embedding.
+                            # A later lookup can only veto that answer, not add
+                            # candidates or counts from a different version.
                             latest_key = (getattr(self.new, '_mutation_version', 0), *base_key[1:])
-                            for origin_kind in (COMPOSITION, STYLE):
-                                present, _ = self._probe_managed_origin(
-                                    origin_kind, origin, current=current, live=live, tokens=tokens,
-                                    base_key=latest_key)
-                                if present:
+                            if candidates is not None:
+                                chosen = self._find_managed_author_origin(
+                                    origin, candidates, current=current, live=live,
+                                    tokens=tokens, allowed_page_keys=allowed_page_keys,
+                                    base_key=latest_key, is_cancelled=is_cancelled)
+                                if chosen is not None:
                                     raise
+                            else:
+                                for origin_kind in (COMPOSITION, STYLE):
+                                    present, _ = self._probe_managed_origin(
+                                        origin_kind, origin, current=current, live=live, tokens=tokens,
+                                        base_key=latest_key)
+                                    if present:
+                                        raise
                             cache_payload = None
                         else:
                             if isinstance(outcome, tuple):
