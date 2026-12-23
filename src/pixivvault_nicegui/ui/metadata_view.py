@@ -13,6 +13,7 @@ from nicegui import ui
 
 from .action_controls import outlined_input, primary_button, secondary_button
 from .network_stop_message import stop_message
+from .view_lifetime import activate_reused_detail_timer
 
 
 def _feedback(label, text, *, error=False):
@@ -112,10 +113,14 @@ class MetadataView:
     def set_detail_active(self, active):
         if self.closed or active == self._detail_active:
             return
+        if active:
+            timer = activate_reused_detail_timer(self.root, self._timer, 5.0, self._tick)
+            if timer is None:
+                return
+            self._timer = timer
         self._detail_active = active
         self._detail_epoch += 1
         if active:
-            self._timer.activate()
             if ui.context.client.has_socket_connection:
                 ui.timer(0, self._tick, once=True)
         else:

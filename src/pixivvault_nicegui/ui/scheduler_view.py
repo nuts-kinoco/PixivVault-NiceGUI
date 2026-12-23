@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from threading import Event
 from uuid import uuid4
 from .artwork_status import DETAIL_UNCONFIRMED
-from .view_lifetime import register_view_cleanup
+from .view_lifetime import activate_reused_detail_timer, register_view_cleanup
 from .network_stop_message import FORBIDDEN_SCOPE
 from ..account_scope import AccountMismatch, require_same_account
 from ..following_sync import subscribe_owner_on_loop
@@ -135,6 +135,11 @@ class SchedulerView:
     def set_detail_active(self, active):
         if self.closed or active == self._detail_active:
             return
+        if active and self._startup_preferences is None:
+            timer = activate_reused_detail_timer(self.root, self._timer, 5.0, self.refresh)
+            if timer is None:
+                return
+            self._timer = timer
         self._detail_active = active
         self._detail_epoch += 1
         if active:
@@ -142,7 +147,6 @@ class SchedulerView:
                 if not self._settings_dirty:
                     self._load_startup_preferences()
                 return
-            self._timer.activate()
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
