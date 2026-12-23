@@ -57,6 +57,12 @@ class LibraryFilters:
         object.__setattr__(self, "exclude", excluded)
 
     def matches(self, tags) -> bool:
+        # No tag predicate: normalization cannot change acceptance. Other
+        # artwork filters (author, dates, unread, etc.) still run normally.
+        # Keep legacy handling for malformed/non-DTO inputs (and iterators).
+        if (not self.include and not self.exclude
+                and type(tags) in (tuple, list) and all(type(tag) is str for tag in tags)):
+            return True
         actual = _normalize_tags(tags)
         if self.include:
             if self.mode == "and" and not self.include.issubset(actual):

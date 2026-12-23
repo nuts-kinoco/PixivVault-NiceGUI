@@ -228,6 +228,7 @@ class RecommendView:
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
         self._action_bindings={};self._render_generation=0
         self._shelf_boxes={};self._shelf_media={};self._shelf_generations={}
+        self._order_controls_key=None
         self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
         self._resolved_details={}
@@ -288,6 +289,10 @@ class RecommendView:
         opened = not self.settings_panel.visible
         self.settings_panel.set_visibility(opened)
         self.settings_toggle.props['aria-expanded'] = str(opened).lower()
+        if opened and self.data is not None:
+            self._render_order_controls(self.data, self._has_material(self.data))
+            if self.busy:
+                self._lock_rendered_buttons()
 
     def _set_notice(self, text):
         if hasattr(self, '_open_actions'):
@@ -299,8 +304,17 @@ class RecommendView:
         self.notice.set_text(text)
 
     def _render_order_controls(self, data, has_material):
+        # These rows live in a closed-by-default panel. Building their buttons
+        # and tooltips on first paint delays publication of every visible shelf.
+        if not self.settings_panel.visible:
+            return
+        key = (tuple(data['order']), bool(data['writable'])) if has_material else ()
+        if key == self._order_controls_key:
+            return
+        self._order_controls_key = None
         self.order_rows.clear()
         if not has_material:
+            self._order_controls_key = key
             return
         with self.order_rows:
             for index, kind in enumerate(data['order']):
@@ -313,6 +327,7 @@ class RecommendView:
                         label = '上へ移動' if delta < 0 else '下へ移動'
                         control_tooltip(button, f'{LABELS[kind]}を{label}')
                         button.set_enabled(data['writable'] and 0 <= index + delta < len(data['order']))
+        self._order_controls_key = key
 
     def _lock_rendered_buttons(self):
         # Preserve capability restrictions when restoring after a mutation.
