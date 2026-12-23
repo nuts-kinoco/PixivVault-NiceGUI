@@ -200,6 +200,27 @@ def _set_status_alert(label, active, *, normal_role=None):
     label.props.set_optional('role', 'alert' if active else normal_role)
 
 
+def _reveal_control_js(html_id):
+    """Scroll to and focus a control the settings dialog was asked to show.
+
+    Its expansion mounts the content only after opening and the dialog takes
+    focus when its transition ends, so one frame is not enough. Retry for a few
+    seconds, stop once focus holds, and give way to the user's own input.
+    """
+    return ("(() => { let tries = 0, held = 0;"
+            " const stop = () => { tries = 99; };"
+            " addEventListener('keydown', stop, {once: true, capture: true});"
+            " addEventListener('pointerdown', stop, {once: true, capture: true});"
+            f" const go = () => {{ const el = document.getElementById('{html_id}');"
+            " const t = el && (el.matches('input,[tabindex]') ? el : el.querySelector('input,[tabindex=\\'0\\']'));"
+            " if (tries < 99 && t && t.offsetParent !== null) {"
+            " const r = el.getBoundingClientRect();"
+            " if (document.activeElement === t && r.top >= 0 && r.bottom <= innerHeight) { if (++held >= 3) return; }"
+            " else { held = 0; el.scrollIntoView({block: 'center'}); t.focus({preventScroll: true}); } }"
+            " if (++tries < 50) setTimeout(go, 100); };"
+            " requestAnimationFrame(go); })()")
+
+
 class PreferencesView:
     def __init__(self, store, *, enabled_keys=(), unavailable_reasons=None, on_change=None, desktop=None, clear_cache=None, extension_status=None, export_legacy=None, export_metadata=None, create_backup=None, pick_backup_folder=None, native_profile=None, following_sync=None, pixiv_actions_mode='readonly', extension_counts=None, extension_reasons=None, extension_snapshot=None, similarity_status=None, resume_similarity=None, tagger=None, on_tagger_change=None, visual_service=None, build_automation=None, build_learning_reset=None, pick_external_viewer=None, readonly_reason=None, saved_tag_status=None, novel_notice=None, backup_unavailable_reason=''):
         if pixiv_actions_mode not in ('readonly', 'enabled', 'preferences'):
@@ -418,18 +439,11 @@ class PreferencesView:
         if focus_key == 'local_saved_tag_backfill_enabled' and hasattr(self, 'saved_tag_backfill'):
             self.tagger_group.open()
             if self.dialog.client.has_socket_connection:
-                target = self.saved_tag_backfill
-                ui.run_javascript(
-                    f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
-                    "el?.scrollIntoView({block:'center'}); el?.querySelector('input')?.focus({preventScroll:true}); })")
+                ui.run_javascript(_reveal_control_js(self.saved_tag_backfill.html_id))
         if focus_key in NETWORK_DETAIL_KEYS and self.network_details is not None:
             self.network_details.open()
         if focus_key is not None and focus_key in self.controls and self.dialog.client.has_socket_connection:
-            target = self.controls[focus_key]
-            ui.run_javascript(
-                f"requestAnimationFrame(() => {{ const el = document.getElementById('{target.html_id}'); "
-                "const input = el?.matches('input') ? el : el?.querySelector('input'); "
-                "el?.scrollIntoView({block:'center'}); input?.focus({preventScroll:true}); })")
+            ui.run_javascript(_reveal_control_js(self.controls[focus_key].html_id))
 
     def _build_settings(self, epoch):
         if not self.readonly_reason:
