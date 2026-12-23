@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import secrets
 from threading import Event
+from typing import NamedTuple
 from nicegui import Client, ui
 
 from .view_lifetime import register_view_cleanup
@@ -12,6 +13,20 @@ from .action_controls import retry_button, secondary_button
 from .card_grid import CardGrid
 from ..library_filters import LibraryFilters, normalize_tag
 from ..similar_saved import SimilaritySourceError, SearchCancelled
+
+class _Selection(NamedTuple):
+    include: tuple[str, ...] = ()
+    exclude: tuple[str, ...] = ()
+    unread_only: bool = False
+    include_ai: bool = False
+
+
+class _SearchRequest(NamedTuple):
+    generation: int
+    origin: tuple
+    candidates: tuple
+    selection: _Selection
+
 
 class SimilarView:
     PHASE_LABELS = {'idle':'待機中', 'running':'実行中', 'paused':'一時停止中',
@@ -43,9 +58,11 @@ class SimilarView:
         self.work_title = work_title
         self.verified_search=verified_search
         self._result_pages={}
-        self._setting_filters=False
-        self._tag_ai_mode=False
-        self._issued_filter_key=None
+        self._selection=_Selection()
+        self._tag_ai_mode=None
+        self._requested_key=None
+        self._pending_search=None
+        self._search_task=None
         self.analyze=analyze
         self.analysis_status=analysis_status
         self._analysis_controls={'start':start_analysis,'pause':pause_analysis,
@@ -70,16 +87,16 @@ class SimilarView:
             self.notice=ui.label().props('role=status data-testid=similar-status')
             ui.label('このページを基準').classes('pv-subtitle')
             with ui.expansion('絞り込み').classes('w-full'):
-                self.filter_include=ui.select([],label='含むタグ',multiple=True,on_change=self._filter_changed).props('use-chips use-input')
-                self.filter_exclude=ui.select([],label='除外タグ',multiple=True,on_change=self._filter_changed).props('use-chips use-input')
-                self.filter_unread=ui.checkbox('未読のみ（閲覧済み除外）',on_change=self._filter_changed)
-                self.filter_ai=ui.checkbox('AIタグも検索に含める',on_change=self._filter_changed)
+                self.filter_include=ui.select([],label='含むタグ',multiple=True,on_change=self._receive_filter).props('use-chips use-input')
+                self.filter_exclude=ui.select([],label='除外タグ',multiple=True,on_change=self._receive_filter).props('use-chips use-input')
+                self.filter_unread=ui.checkbox('未読のみ（閲覧済み除外）',on_change=self._receive_filter)
+                self.filter_ai=ui.checkbox('AIタグも検索に含める',on_change=self._receive_filter)
                 if self.verified_search is None:self.filter_ai.disable()
             self.clear_filters=ui.button('条件をクリア',on_click=self._clear_filters).props('flat no-caps')
             self.clear_filters.set_visibility(False)
             self.results=CardGrid(self._grid_event).classes('pv-grid w-full').props('layout=library-page data-testid=similar-results')
             with ui.row():
-                self.retry=retry_button(self.retry_search,testid='similar-retry')
+                self.retry=retry_button(self._receive_retry,testid='similar-retry')
                 self.analyze_button=ui.button('保存済み画像を解析して検索').props(
                     'flat data-testid=similar-analyze')
                 self.analyze_button.on('click',self.analyze_current,js_handler="""event => {
@@ -128,6 +145,8 @@ class SimilarView:
             self._search_cancel=None
     def _revoke(self):
         self.generation+=1
+        self._pending_search=None
+        self._requested_key=None
         self._cancel_inflight_search()
         self._analysis_token=None
         self._control_tokens.clear()
@@ -137,50 +156,62 @@ class SimilarView:
     def _hide(self,*_):
         self._revoke()
 
-    async def _filter_changed(self, event):
-        if self._setting_filters:
-            return
-        # The library filter panel's rule: a tag lives on one side only, and the
-        # latest choice wins (LibraryFilters rejects a tag on both sides).
-        sender=getattr(event,'sender',None)
-        if sender is self.filter_include or sender is self.filter_exclude:
-            other=self.filter_exclude if sender is self.filter_include else self.filter_include
-            chosen={normalize_tag(tag) for tag in (sender.value or ())}
-            current=list(other.value or ())
-            kept=[tag for tag in current if normalize_tag(tag) not in chosen]
-            if len(kept)!=len(current):
-                self._setting_filters=True
-                try:
-                    other.set_value(kept)
-                finally:
-                    self._setting_filters=False
-        # NiceGUI delivers the change of the side updated above as its own,
-        # later event; one user choice must still run exactly one search.
-        if not (self.origin and self._valid()):
-            return
-        key=self._filter_key()
-        if key == self._issued_filter_key:
-            return
-        self._issued_filter_key=key
-        await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+    def _receive_filter(self, event):
+        self._on_filter_value(event)
+
+    def _on_filter_value(self, event):
+        # NiceGUI invokes a synchronous on_change in delivery order. Read the
+        # captured event value, not a widget value that a later callback changed.
+        sender=getattr(event, 'sender', None)
+        for control, field in ((self.filter_include,'include'), (self.filter_exclude,'exclude'),
+                               (self.filter_unread,'unread_only'), (self.filter_ai,'include_ai')):
+            if sender is control:
+                break
+        else:
+            return self._search_task
+        raw=event.value
+        value=tuple(raw or ()) if field in ('include','exclude') else bool(raw)
+        if value==getattr(self._selection,field):
+            return self._search_task  # an echo of the already accepted state
+        changes={field:value}
+        if field in ('include','exclude'):
+            other='exclude' if field=='include' else 'include'
+            chosen={normalize_tag(tag) for tag in value}
+            changes[other]=tuple(tag for tag in getattr(self._selection,other)
+                                 if normalize_tag(tag) not in chosen)
+        self._selection=self._selection._replace(**changes)
+        self._sync_filter_controls()
+        return self._request_search()
+
+    def _sync_filter_controls(self):
+        # Publish canonical values before the widgets emit any changes. Their
+        # callbacks see the new state already; no timing flag is necessary.
+        selection=self._selection
+        self.filter_include.set_value(list(selection.include))
+        self.filter_exclude.set_value(list(selection.exclude))
+        self.filter_unread.set_value(selection.unread_only)
+        self.filter_ai.set_value(selection.include_ai)
 
     def _filter_key(self):
-        return (self.origin,
-                frozenset(normalize_tag(t) for t in (self.filter_include.value or ())),
-                frozenset(normalize_tag(t) for t in (self.filter_exclude.value or ())),
-                bool(self.filter_unread.value), bool(self.filter_ai.value))
+        selection=self._selection
+        return (self.origin, self._query_candidates,
+                frozenset(filter(None, map(normalize_tag,selection.include))),
+                frozenset(filter(None, map(normalize_tag,selection.exclude))),
+                selection.unread_only, selection.include_ai)
+
+    @staticmethod
+    async def _wait_for_search(task):
+        if task is not None:
+            await asyncio.shield(task)
+
+    async def _filter_changed(self, event):
+        task=self._request_search() if event is None else self._on_filter_value(event)
+        await self._wait_for_search(task)
 
     async def _clear_filters(self):
-        self._setting_filters=True
-        try:
-            self.filter_include.set_value([])
-            self.filter_exclude.set_value([])
-            self.filter_unread.set_value(False)
-            self.filter_ai.set_value(False)
-        finally:
-            self._setting_filters=False
-        if self.origin and self._valid():
-            await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+        self._selection=_Selection()
+        self._sync_filter_controls()
+        await self._wait_for_search(self._request_search())
 
     async def _grid_event(self, event):
         args=event.args
@@ -357,22 +388,56 @@ class SimilarView:
         return self._valid(generation)
     async def show(self,work_id,title='',page=1,*,query_candidates=(),is_current=None):
         if self.closed or not self.active or (is_current is not None and not is_current()):return
-        candidates=tuple(query_candidates)
+        origin=(work_id,title,page)
+        fresh=self.origin!=origin or not self.dialog.value
+        self.origin=origin
+        self._query_candidates=tuple(query_candidates)
+        self._is_current=is_current
+        if fresh:
+            self._selection=_Selection()
+            self._tag_ai_mode=None
+            self._sync_filter_controls()
+            self.dialog.open()
+        await self._wait_for_search(self._request_search(force=fresh))
+
+    def _request_search(self, *, force=False):
+        if self.origin is None or not self._valid():
+            return self._search_task
+        key=self._filter_key()
+        if not force and key==self._requested_key:
+            return self._search_task
+        self._requested_key=key
+        self._cancel_inflight_search()
+        self.generation+=1
+        self._pending_search=_SearchRequest(self.generation,self.origin,self._query_candidates,self._selection)
         self._analysis_token=None
         self._analysis_available=False
         self._control_tokens.clear()
-        fresh=self.origin!=(work_id,title,page) or not self.dialog.value
-        self.origin=(work_id,title,page);self._query_candidates=candidates;self._is_current=is_current
-        self._cancel_inflight_search()
-        cancel_event=Event();self._search_cancel=cancel_event
-        self.generation+=1;generation=self.generation
+        work_id,title,_=self.origin
         self.title.set_text(f'「{title or work_id}」に似た絵')
         self._result_pages={};self.results.publish([]);self.clear_filters.set_visibility(False)
         self.notice.classes(remove='pv-alert-banner');self.notice.set_text('保存済み作品を絞り込み中…');self.retry.set_visibility(False)
         self.analyze_button.set_visibility(False)
-        self.dialog.open()
-        await self.refresh_analysis_status()
-        if self._valid(generation):self._ensure_status_timer()
+        if self._search_task is None:
+            self._search_task=asyncio.get_running_loop().create_task(self._drain_searches())
+        return self._search_task
+
+    async def _drain_searches(self):
+        try:
+            while self._pending_search is not None:
+                request,self._pending_search=self._pending_search,None
+                if self._valid(request.generation):
+                    await self._run_search(request)
+        finally:
+            self._search_task=None
+
+    async def _run_search(self, request):
+        generation=request.generation
+        work_id,_,page=request.origin
+        candidates=request.candidates
+        selection=request.selection
+        cancel_event=Event()
+        self._search_cancel=cancel_event
         def _accepts_cancelled(fn):
             try:
                 params=inspect.signature(fn).parameters
@@ -394,25 +459,21 @@ class SimilarView:
             kw={'cancelled':cancel_event.is_set} if _accepts_cancelled(self.source.search) else {}
             return work_id,self.source.search(work_id,page,**kw)
         try:
-            ai_mode=False if fresh else bool(self.filter_ai.value)
-            if self.verified_search is not None and (fresh or ai_mode != self._tag_ai_mode):
+            await self.refresh_analysis_status()
+            if not self._valid(generation):
+                return
+            self._ensure_status_timer()
+            ai_mode=selection.include_ai
+            if self.verified_search is not None and ai_mode!=self._tag_ai_mode:
                 tags=(await asyncio.to_thread(self.verified_search.available_tags,include_ai=True)
                       if ai_mode else await asyncio.to_thread(self.verified_search.available_tags))
-                if not self._valid(generation):return
-                self._setting_filters=True
-                try:
-                    self.filter_include.set_options(tags,value=[] if fresh else self.filter_include.value)
-                    self.filter_exclude.set_options(tags,value=[] if fresh else self.filter_exclude.value)
-                    if fresh:
-                        self.filter_unread.set_value(False)
-                        self.filter_ai.set_value(False)
-                    self._tag_ai_mode=ai_mode
-                finally:
-                    self._setting_filters=False
-            self._issued_filter_key=self._filter_key()
-            filters=LibraryFilters(include=frozenset(self.filter_include.value or ()),
-                                   exclude=frozenset(self.filter_exclude.value or ()),
-                                   unread_only=bool(self.filter_unread.value))
+                if not self._valid(generation):
+                    return
+                self.filter_include.set_options(tags,value=list(selection.include))
+                self.filter_exclude.set_options(tags,value=list(selection.exclude))
+                self._tag_ai_mode=ai_mode
+            filters=LibraryFilters(include=frozenset(selection.include),exclude=frozenset(selection.exclude),
+                                   unread_only=selection.unread_only)
             chosen,result=await asyncio.to_thread(search,filters,ai_mode)
             if not self._valid(generation):
                 if not self.closed and generation==self.generation:self.invalidate()
@@ -426,7 +487,7 @@ class SimilarView:
                 if result.get('query_verified',True):self._offer_analysis()
             elif not result['results']:
                 self.notice.set_text('条件に合う保存作品がありません')
-                self.clear_filters.set_visibility(bool(self.filter_include.value or self.filter_exclude.value or self.filter_unread.value))
+                self.clear_filters.set_visibility(bool(selection.include or selection.exclude or selection.unread_only or selection.include_ai))
             else:self.notice.set_text(f"絵柄順・保存済み・確認済み {len(result['results'])}枚（確認できない解析 {result.get('omitted_unverified',0)}枚を除外）")
             cards=[]
             for (wid,pageno),score in result['results']:
@@ -446,9 +507,21 @@ class SimilarView:
                 if isinstance(exc, SimilaritySourceError):
                     self.notice.classes(add='pv-alert-banner')
                 self.notice.set_text('保存済み解析データを確認できません。再試行してください。');self.retry.set_visibility(True)
+        finally:
+            if self._search_cancel is cancel_event:
+                self._search_cancel=None
+
+    def _receive_retry(self):
+        self._on_retry()
+
+    def _on_retry(self):
+        # A delayed click from a retired result cannot restart a newer search.
+        if self.retry.visible:
+            return self._request_search(force=True)
+        return self._search_task
+
     async def retry_search(self):
-        if self.origin and self._valid():
-            await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
+        await self._wait_for_search(self._on_retry())
     async def analyze_current(self,event):
         payload=getattr(event,'args',None)
         if (self.analyze is None or not self.origin or not self._valid()
@@ -465,10 +538,8 @@ class SimilarView:
         self._analysis_token=None  # One-use consumption precedes any await.
         self._analysis_busy=True
         run=object();self._analysis_run=run
-        work_id,title,page=self.origin
+        work_id,_,page=self.origin
         generation=self.generation
-        candidates=self._query_candidates
-        is_current=self._is_current
         origin=self.origin
         self.analyze_button.set_enabled(False)
         self.notice.set_text('保存済みの原画像を解析しています…')
@@ -492,7 +563,7 @@ class SimilarView:
             if self._valid() and self._analysis_available:
                 self._new_analysis_token()
         if self._valid(generation) and self.origin==origin:
-            await self.show(work_id,title,page,query_candidates=candidates,is_current=is_current)
+            await self._wait_for_search(self._request_search(force=True))
             return True
         return False
     async def select(self,work_id,page,generation=None):

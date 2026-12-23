@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import contextmanager
+from functools import partial
 from hashlib import sha256
 import math
 from pathlib import Path
@@ -564,7 +565,7 @@ class ManagedSimilarityIndex:
 
     def iter_validated_blocks(self, kind, current=None, legacy=None, *,
                               live=None, tokens=None, chunk_size=DEFAULT_CHUNK_ROWS,
-                              cancelled=None, np_mod=None):
+                              cancelled=None, np_mod=None, read_version=None):
         """Stream validated float32 vector blocks in fixed-size chunks.
 
         Preserves exact generation/receipt verification and unit-norm checks
@@ -574,7 +575,8 @@ class ManagedSimilarityIndex:
             live = self._live_map(current)
         if np_mod is None:
             np_mod = _numpy()
-        start_version = getattr(self, '_mutation_version', 0)
+        start_version = (getattr(self, '_mutation_version', 0)
+                         if read_version is None else read_version)
 
         def _filter_and_validate(batch):
             keys = []
@@ -600,6 +602,8 @@ class ManagedSimilarityIndex:
             # No external file/ZIP I/O per row: stream in one read transaction.
             with self._lock:
                 self._check()
+                if getattr(self, '_mutation_version', 0) != start_version:
+                    raise SimilaritySourceChanged()
                 self._conn.execute('BEGIN')
                 try:
                     cursor = self._conn.execute(
@@ -873,24 +877,53 @@ class CombinedSimilaritySource:
                 if attempt == _SOURCE_CHANGED_ATTEMPTS - 1:
                     raise
 
-    def search(self, work_id, page=1, *, candidate_work_ids=None,
-               allowed_page_keys=None, verified_only=False, cancelled=None):
-        key = normalize_key((work_id, page))
-        return self._retry_changed(lambda seq: self._search(
-            key, candidate_work_ids=candidate_work_ids,
-            allowed_page_keys=allowed_page_keys, verified_only=verified_only,
-            cancelled=cancelled, _seq=seq))
+    def _search_page_once(self, work_id, page=1, *, candidate_work_ids=None,
+                          allowed_page_keys=None, verified_only=False, cancelled=None, _seq):
+        return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
+                            allowed_page_keys=allowed_page_keys, verified_only=verified_only,
+                            cancelled=cancelled, _seq=_seq)
 
-    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
-                      allowed_page_keys=None, verified_only=False, cancelled=None):
+    def _search_author_once(self, work_ids, representative_id, *, candidate_work_ids=None,
+                            allowed_page_keys=None, verified_only=False, cancelled=None, _seq):
         work_ids = tuple(str(value) for value in work_ids)
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
-        return self._retry_changed(lambda seq: self._search(
-            (representative_id, 1), candidates=work_ids,
-            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+        return self._search((representative_id, 1), candidates=work_ids,
+                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+                            verified_only=verified_only, cancelled=cancelled, _seq=_seq)
+
+    def search(self, work_id, page=1, *, candidate_work_ids=None,
+               allowed_page_keys=None, verified_only=False, cancelled=None):
+        return self._retry_changed(lambda seq: self._search_page_once(
+            work_id, page, candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
             verified_only=verified_only, cancelled=cancelled, _seq=seq))
+
+    def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
+                      allowed_page_keys=None, verified_only=False, cancelled=None):
+        return self._retry_changed(lambda seq: self._search_author_once(
+            work_ids, representative_id, candidate_work_ids=candidate_work_ids,
+            allowed_page_keys=allowed_page_keys, verified_only=verified_only, cancelled=cancelled, _seq=seq))
+
+    def run_verified_search(self, operation, *, cancelled=None):
+        """Retry catalog proof and index reads as one ordered search, not nested searches."""
+        if cancelled is not None and cancelled():
+            raise SearchCancelled()
+
+        def attempt(seq):
+            def superseded():
+                return (self._closing.is_set() or seq != self._search_seq
+                        or (cancelled is not None and cancelled()))
+
+            if superseded():
+                raise SearchCancelled()
+            result = operation(partial(self._search_page_once, _seq=seq),
+                               partial(self._search_author_once, _seq=seq), superseded)
+            if superseded():
+                raise SearchCancelled()
+            return result
+
+        return self._retry_changed(attempt)
 
     @staticmethod
     def _snapshot_signature(current):
@@ -979,7 +1012,7 @@ class CombinedSimilaritySource:
 
         for chunk_keys, vec_block in self.new.iter_validated_blocks(
                 kind, current, self.legacy, live=live, tokens=tokens,
-                cancelled=is_cancelled, np_mod=np_mod):
+                cancelled=is_cancelled, np_mod=np_mod, read_version=base_key[0]):
             if is_cancelled():
                 raise SearchCancelled()
             n_chunk = len(chunk_keys)
@@ -1056,7 +1089,7 @@ class CombinedSimilaritySource:
                 b_idx = 0
                 for chunk_keys, vec_block in self.new.iter_validated_blocks(
                         kind, current, self.legacy, live=live, tokens=tokens,
-                        cancelled=is_cancelled, np_mod=np_mod):
+                        cancelled=is_cancelled, np_mod=np_mod, read_version=base_key[0]):
                     if is_cancelled():
                         raise SearchCancelled()
                     sel_idx = []
@@ -1145,7 +1178,7 @@ class CombinedSimilaritySource:
                     """Yield (wid, page, dim, blob) in sorted (str(wid), int(page)) order in chunks."""
                     new_iter = self.new.iter_validated_blocks(
                         kind, current, self.legacy, live=live, tokens=tokens,
-                        cancelled=is_cancelled, np_mod=np_mod)
+                        cancelled=is_cancelled, np_mod=np_mod, read_version=start_version)
                     # Convert validated blocks back to sorted key+vec items without loading all rows.
                     def new_items():
                         for chunk_keys, vec_block in new_iter:
@@ -1400,6 +1433,9 @@ class CombinedSimilaritySource:
                         result = outcome
                     kind = COMPOSITION
                     if result['status'] == STATUS_NO_QUERY_EMBEDDING:
+                        if getattr(self.new, '_mutation_version', 0) != start_version:
+                            self._clear_cache()
+                            raise SimilaritySourceChanged()
                         outcome = self._search_managed_kind(
                             STYLE, origin, current=current, live=live, tokens=tokens,
                             candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
@@ -1425,10 +1461,9 @@ class CombinedSimilaritySource:
                     self._clear_cache()
                     if self.old is not None or self.legacy is not None:
                         raise SimilaritySourceChanged()
-                    # The managed-only scan reads every block in one transaction
-                    # under the index lock, so a page analysed after that read
-                    # does not make this answer inconsistent. Return it, but do
-                    # not let it seed the cache.
+                    # Every scan checked start_version under its read lock, and
+                    # any kind switch also checked it. A write after the last
+                    # read is safe for this answer, but must not seed the cache.
                     cache_payload = None
                 if self.legacy is not None:
                     self.legacy.check(cancelled=is_cancelled)
@@ -1438,7 +1473,8 @@ class CombinedSimilaritySource:
                     self._set_cached_kind(*cache_payload)
                 return (origin[0], result) if candidates is not None else result
 
-            # Compatibility path for test stubs or non-verified_only callers.
+            # Compatibility path: both kinds are read in one index snapshot.
+            start_version = getattr(self.new, '_mutation_version', 0)
             new_rows = self.new.snapshot_rows(current, self.legacy, tokens=tokens)
             replaced = ({receipt['work_id'] for _, receipt, _ in current.receipts}
                         if current is not None else set())
@@ -1511,7 +1547,9 @@ class CombinedSimilaritySource:
                 kind = STYLE
             result = dict(result, kind=kind)
             if self.writer is not None and catalog().revision != current.revision:
-                raise SimilaritySourceError()
+                raise SimilaritySourceChanged()
+            if self.old is not None and getattr(self.new, '_mutation_version', 0) != start_version:
+                raise SimilaritySourceChanged()
             if self.legacy is not None:
                 self.legacy.check(cancelled=is_cancelled)
             if is_cancelled():

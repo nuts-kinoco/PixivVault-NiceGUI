@@ -169,12 +169,10 @@ def test_page_allowlist_requires_current_verified_generation():
 
 def test_search_coordinator_uses_verified_pages_and_rejects_stale_results():
     from types import SimpleNamespace
-    import pytest
     from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
     from pixivvault_nicegui.library_filters import LibraryFilters
     from pixivvault_nicegui.models import Artwork
     from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED, PENDING
-    from pixivvault_nicegui.similar_saved import SimilaritySourceError
 
     verification = MediaVerificationState()
     verification.mark('image', 'q', VERIFIED, generation=('q-receipt', 'q-sha'))
@@ -201,14 +199,22 @@ def test_search_coordinator_uses_verified_pages_and_rejects_stale_results():
     assert result['query_verified'] is True
 
     class ChangedSource(Source):
-        def search(self, work, page, **kwargs):
-            result = super().search(work, page, **kwargs)
-            verification.mark('image', 'a', PENDING, generation=('a-receipt', 'a-sha'))
-            return result
+        calls = 0
 
-    with pytest.raises(SimilaritySourceError):
-        VerifiedSimilaritySearch(ChangedSource(), writer, lambda: library).search(
-            'q', 1, LibraryFilters(include=frozenset({'blue'})))
+        def search(self, work, page, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                result = super().search(work, page, **kwargs)
+                verification.mark('image', 'a', PENDING, generation=('a-receipt', 'a-sha'))
+                return result
+            assert kwargs['allowed_page_keys'] == {('q', 1)}
+            assert kwargs['candidate_work_ids'] == {'q'}
+            return {'status': 'ok', 'results': []}
+
+    changed = ChangedSource()
+    result = VerifiedSimilaritySearch(changed, writer, lambda: library).search(
+        'q', 1, LibraryFilters(include=frozenset({'blue'})))
+    assert changed.calls == 2 and result['results'] == [] and result['query_verified'] is True
 
 
 def test_catalog_verified_subset_skips_pending_and_untracked_without_reading():
