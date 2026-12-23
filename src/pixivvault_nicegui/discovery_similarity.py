@@ -2,7 +2,7 @@
 
 from .library_filters import normalize_tag
 from .managed_similarity import SimilaritySourceChanged, _SOURCE_CHANGED_ATTEMPTS
-from .saved_media_guard import verification_state
+from .saved_media_guard import CORRUPT, verification_state
 from .similar_saved import SimilaritySourceError, SearchCancelled
 def verified_pages(snapshot, verification):
     """Select only pages whose current receipt has a shared verification proof."""
@@ -111,10 +111,15 @@ class VerifiedSimilaritySearch:
         """
         if verification_state(self.writer) is not state:
             raise SimilaritySourceChanged()
+        work_ids = {wid for wid, _ in proof[1]}
+        # A used work found corrupt is an integrity failure, not a moving target:
+        # report it instead of answering again without it.
+        status = getattr(state, 'status', None)
+        if status is not None and any(status('image', wid) == CORRUPT for wid in work_ids):
+            raise SimilaritySourceError()
         later = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
         if not self._proof_contained(proof, later):
             raise SimilaritySourceChanged()
-        work_ids = {wid for wid, _ in proof[1]}
         current_library = self.library_snapshot()
         if current_library is not library:
             before = self._library_view(library, work_ids)
