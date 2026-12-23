@@ -895,12 +895,11 @@ def test_catalog_revision_moving_once_is_retried():
         con.close()
 
 
-def test_catalog_that_keeps_moving_still_reports_source_error():
+def test_catalog_revision_moving_with_same_content_answers_without_retry():
+    """Only added works move the revision; the answer's receipts are unchanged (12-24)."""
     import itertools
-    import pytest
     from types import SimpleNamespace
-    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, _SOURCE_CHANGED_ATTEMPTS
-    from pixivvault_nicegui.similar_saved import SimilaritySourceError
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource
     index, snapshot, con = _three_work_index()
     try:
         counter = itertools.count()
@@ -908,9 +907,9 @@ def test_catalog_that_keeps_moving_still_reports_source_error():
             return SimpleNamespace(receipts=snapshot.receipts, source_pages=snapshot.source_pages,
                                    revision=f'rev{next(counter)}')
         source = CombinedSimilaritySource(None, index, writer=SimpleNamespace(catalog_snapshot_tolerant=catalog))
-        with pytest.raises(SimilaritySourceError):
-            source.search('1', allowed_page_keys={('1', 1), ('2', 1), ('3', 1)}, verified_only=True)
-        assert next(counter) == 2 * _SOURCE_CHANGED_ATTEMPTS
+        result = source.search('1', allowed_page_keys={('1', 1), ('2', 1), ('3', 1)}, verified_only=True)
+        assert [k for k, _ in result['results']] == [('2', 1), ('3', 1)]
+        assert next(counter) == 2
     finally:
         con.close()
 

@@ -73,6 +73,22 @@ class VerifiedSimilaritySearch:
                              if receipt['work_id'] in work_ids)
         return snapshot.revision, frozenset(pages), receipts
 
+    @staticmethod
+    def _proof_contained(before, after):
+        """A download only adds works; a removed or changed work invalidates."""
+        if before == after:
+            return True
+        _, pages, receipts = before
+        if not receipts <= after[2]:
+            return False
+        work_ids = {wid for wid, _ in pages}
+        return {key for key in after[1] if key[0] in work_ids} == pages
+
+    @staticmethod
+    def _library_view(library, work_ids):
+        return {work.artwork.work_id: (tuple(work.artwork.tags), work.artwork.viewed)
+                for work in library.works if work.artwork.work_id in work_ids}
+
     def _derived_snapshot(self):
         return {wid: tuple(tags) for wid, tags in self.derived_tags().items()}
 
@@ -87,10 +103,28 @@ class VerifiedSimilaritySearch:
         return state, library, proof, self._derived_snapshot() if include_ai else {}
 
     def _check_current(self, state, library, proof, derived, include_ai):
-        if (self.library_snapshot() is not library or verification_state(self.writer) is not state
-                or self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state) != proof
-                or (include_ai and self._derived_snapshot() != derived)):
+        """The answer stands while what it was built from is still current.
+
+        Works added meanwhile (a finished download) were not part of it and do
+        not invalidate it; a removed or regenerated work, or changed tags or
+        history of a work it used, makes the caller retry.
+        """
+        if verification_state(self.writer) is not state:
             raise SimilaritySourceChanged()
+        later = self._proof(self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True), state)
+        if not self._proof_contained(proof, later):
+            raise SimilaritySourceChanged()
+        work_ids = {wid for wid, _ in proof[1]}
+        current_library = self.library_snapshot()
+        if current_library is not library:
+            before = self._library_view(library, work_ids)
+            if self._library_view(current_library, set(before)) != before:
+                raise SimilaritySourceChanged()
+        if include_ai:
+            current_derived = self._derived_snapshot()
+            if ({wid: tags for wid, tags in current_derived.items() if wid in work_ids}
+                    != {wid: tags for wid, tags in derived.items() if wid in work_ids}):
+                raise SimilaritySourceChanged()
 
     @staticmethod
     def _retry(call):
