@@ -129,6 +129,11 @@ body {
 }
 .pv-nav .q-btn.pv-tab { background:transparent !important; border:0 !important; color:var(--pv-on-surface) !important; }
 .pv-nav .q-btn.pv-tab.pv-tab-active { background:var(--pv-nav-selected-bg) !important; color:var(--pv-nav-selected-text) !important; }
+/* Keep the selected page recognizable without relying on the pill color.
+   Label-only decoration preserves the measured tab footprint and the keyboard focus ring. */
+.pv-nav .pv-tab[aria-current="page"] .q-btn__content > .block {
+  text-decoration-line:underline; text-decoration-thickness:2px; text-underline-offset:3px;
+}
 .pv-tab-disabled { opacity:.48; cursor:not-allowed; }
 .pv-toolbar { background:var(--pv-surface); padding:16px; border-radius:12px; width:100%; display:flex; flex-wrap:wrap; align-items:center; gap:12px; flex-shrink:0; }
 .pv-search { flex:1 1 240px; min-width:160px; }

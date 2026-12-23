@@ -396,9 +396,8 @@ class QueueView:
                     with ui.column().classes("gap-0 pv-focus-ring").props(
                             'tabindex=0 role=button aria-label=ログ表示切替 data-testid=queue-heading') as self.queue_heading:
                         ui.label("現在のジョブ（アプリ連携）").classes("pv-library-heading pv-serif-heading")
-                        ui.label(f"{int(self.REFRESH_INTERVAL_SECONDS)}秒毎に自動更新").classes("pv-subtitle").style(
-                            "font-size:10.5px")
-                        ui.label('一覧かタイトルのダブルクリックでログと切替').classes('pv-subtitle').style('font-size:10.5px')
+                        ui.label(f"{int(self.REFRESH_INTERVAL_SECONDS)}秒毎に自動更新").classes("pv-subtitle")
+                        ui.label('一覧かタイトルのダブルクリックでログと切替').classes('pv-subtitle')
                     self.queue_heading.on('dblclick', self.toggle_log)
                     self.queue_heading.on('keydown', self.toggle_log,
                         js_handler="e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); emit(); } }")
