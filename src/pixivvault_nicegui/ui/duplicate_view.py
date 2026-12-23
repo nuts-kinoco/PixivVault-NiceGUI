@@ -128,6 +128,7 @@ class DuplicateView:
                     ui.space()
                     self.plan_button=ui.button('移動する対象を確認',on_click=self.plan).props('outline dense no-caps data-testid=duplicate-plan')
                     self.move_button=primary_button('選んだものをごみ箱へ移す…',on_click=lambda _:self.confirm(),testid='duplicate-move')
+                    self.move_button.props['data-pv-focus-key'] = 'duplicate-move'
         register_view_cleanup(self.client, self.close)
         self._progress_timer=ui.timer(.2,self.refresh_scan_progress)
         self.render_undecidable()
@@ -1218,10 +1219,8 @@ class DuplicateView:
                 idx = group_order.index(group_id)
                 neighbors = tuple(group_order[i] for i in (idx + 1, idx - 1) if 0 <= i < len(group_order))
             self._confirm_focus_target = (group_id, neighbors)
-            if group_id is not None:
-                dialog.props['data-pv-focus-origin-key'] = f'duplicate-group-move:{group_id}'
-            else:
-                dialog.props.pop('data-pv-focus-origin-key', None)
+            dialog.props['data-pv-focus-origin-key'] = ('duplicate-move' if group_id is None
+                                                        else f'duplicate-group-move:{group_id}')
             dialog.open()
         except Exception:
             if not self.closed and self.active and generation==self.generation:
