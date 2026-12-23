@@ -224,6 +224,7 @@ class RankingView(RankingCardMenus):
     def changed(self,*,refresh=False):
         if self.closed or self._syncing_controls:return
         self.epoch+=1
+        self._queue_selection_revision = getattr(self, '_queue_selection_revision', 0) + 1
         self._clear_ranking_choice()
         self._condition_pending=False
         self._close_calendar()

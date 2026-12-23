@@ -309,6 +309,15 @@ class RankingCardMenus:
         return True
 
     # ---- カードの右クリック ------------------------------------------
+    def _queue_selection_current(self, art):
+        page = self.page
+        revision = getattr(self, '_queue_selection_revision', 0)
+        source = self.services.ranking_source
+        return lambda: (not self.closed and self.page is page
+                        and getattr(self, '_queue_selection_revision', 0) == revision
+                        and self.services.ranking_source is source
+                        and self.gallery._card_artworks.get(art.work_id) is art)
+
     def ranking_card_menu(self, art):
         """元 ranking_tab.py:763-790 の 5 項目。"""
         actions = self._card_actions()
@@ -327,7 +336,9 @@ class RankingCardMenus:
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=bm_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
-                      lambda: self._guarded(actions.enqueue(art.work_id, is_current=current)),
+                      lambda: self._guarded(actions.enqueue(
+                          art.work_id, is_current=current,
+                          queue_current=self._queue_selection_current(art), source='ランキング')),
                       enabled=actions.can_enqueue()),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._guarded(self.hide_work(art.work_id, art.title)),

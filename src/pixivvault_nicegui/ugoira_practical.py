@@ -90,7 +90,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if saved is None and self.retained_lookup is not None:
             saved = self.retained_lookup(wid, aid, output, update_date=spec.get('update_date'))
         return UgoiraSelection(spec,saved)
-    def enqueue_selection(self,selection,operation_id,*,reuse_saved=False):
+    def enqueue_selection(self,selection,operation_id,*,reuse_saved=False,return_created=False):
         if type(selection) is not UgoiraSelection: raise ManagedUgoiraError()
         if type(operation_id) is not str or not 1<=len(operation_id)<=128 or any(ord(c)<32 for c in operation_id): raise ManagedUgoiraError()
         spec=deepcopy(selection.spec)
@@ -101,7 +101,7 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             for job in self.jobs.snapshot():
                 if operation_id in self.jobs.operation_ids(job.job_id):
                     if job.target_id!=key: raise ManagedUgoiraError()
-                    return job
+                    return (job, False) if return_created else job
             current=self.current(spec['work_id'],spec['output'])
             if reuse_saved and current is not None:
                 previous = current['spec']
@@ -109,7 +109,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                     raise ManagedUgoiraError()
                 if all(previous.get(key) == spec.get(key)
                        for key in (previous.keys() | spec.keys()) - {'predecessor'}):
-                    return self.jobs.retained_job(current['job_id'])
+                    job=self.jobs.retained_job(current['job_id'])
+                    return (job, False) if return_created and job is not None else job
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
             for job in self.jobs.snapshot():
                 other=self._spec(job.target_id)
@@ -126,7 +127,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
                     storage._publish_directory(stage,target)
                     _fsync_dir(self.requests)
             self._spec(key)
-            return self.jobs.enqueue('ugoira-'+spec['output'],key,
+            submit=self.jobs.enqueue_with_status if return_created else self.jobs.enqueue
+            return submit('ugoira-'+spec['output'],key,
                 title=f"うごイラ · {FORMATS[spec['output']]} · ID {spec['work_id']}",operation_id=operation_id)
     def _load(self,key,checkpoint=lambda:None):
         spec=self._spec(key)

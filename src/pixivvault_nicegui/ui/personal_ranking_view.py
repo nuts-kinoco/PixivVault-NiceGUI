@@ -659,6 +659,7 @@ class PersonalRankingView(RankingView):
 
     def changed(self):
         self.epoch+=1;self._refresh_chips()
+        self._queue_selection_revision = getattr(self, '_queue_selection_revision', 0) + 1
         self._clear_borrow_choice()
         self._search_failure_notice = None
         if self.page is not None:

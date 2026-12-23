@@ -212,13 +212,13 @@ class _RecommendGridBinding:
 
 
 class RecommendView:
-    def __init__(self,services,*,on_open=None,on_enqueue=None,card_size="large",on_size_change=None,on_navigate_to_learning=None,on_search_tag=None):
+    def __init__(self,services,*,on_open=None,on_enqueue=None,on_queue=None,card_size="large",on_size_change=None,on_navigate_to_learning=None,on_search_tag=None):
         self.services=services
         self._on_search_tag=on_search_tag
         self._on_navigate_to_learning=on_navigate_to_learning
         self.card_size=card_size;self._on_size_change=on_size_change
         self.controller=getattr(services,'recommendations',None)
-        self.on_open=on_open;self.on_enqueue=on_enqueue
+        self.on_open=on_open;self.on_enqueue=on_enqueue;self.on_queue=on_queue
         self.active=False;self.closed=False;self.busy=False;self.epoch=0
         self._acquisition_refusal=None
         # Each shelf initially displays two rows at the selected card size.
@@ -890,7 +890,8 @@ class RecommendView:
                     and browser.gallery.grid.render_epoch == render_epoch
                     and art.work_id in browser.gallery.cards)
         work=RecommendationWork(art.work_id,art.title,art.author_id,art.author,tags=art.tags)
-        return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current)
+        return self._card_menu_entries('author-overlay',work,None,self.data,card_current=current,
+                                       queue_current=browser._queue_selection_current(art))
 
     async def open_work(self,work_id,*,generation,work_ids=None,navigating=False):
         if (self.closed or not self.active or self.busy
@@ -1507,7 +1508,7 @@ class RecommendView:
         }}""")
         return menu
 
-    def _card_menu_entries(self,kind,work,generation,data,*,card_current=None):
+    def _card_menu_entries(self,kind,work,generation,data,*,card_current=None,queue_current=None):
         """元 recommend_tab.py:815-876 の右クリック 12 項目（取り下げるは SuperLike の棚だけ）。"""
         wid=work.work_id;aid=work.author_id;name=work.author_name
         writable=bool(data['writable']);actions=self._card_actions
@@ -1528,6 +1529,17 @@ class RecommendView:
         def open_author():
             if card_current is not None:return self._show_author_page(aid,name)
             return self.open_author_page(wid,generation=generation)
+        def queue():
+            call = getattr(self, 'on_queue', None)
+            if call is None:
+                return self.save_work(wid, card_current=current, wait_for_save=False)
+            eligible = queue_current if card_current is not None else lambda: self._card_generation_current(generation)
+            return actions.enqueue(wid, is_current=current,
+                                   queue_current=lambda: not self.closed and self.on_queue is call
+                                   and eligible is not None and eligible(),
+                                   source='おすすめ' if card_current is None else 'おすすめ・作者ページ',
+                                   submit_queue=call)
+
         from .pixiv_action_buttons import pixiv_actions_unavailable_reason
         write_reason=(None if actions.can_write() and bool(aid) else
                       pixiv_actions_unavailable_reason(self.services) if not actions.can_write() else
@@ -1554,7 +1566,7 @@ class RecommendView:
             MenuEntry('hide','出さない','visibility_off',guard(lambda:self.hide('work',wid,is_current=current)),enabled=writable),
             MenuEntry('hide-reason','出さない（理由をつける）','edit_note',
                       guard(lambda:self.ask_hide_reason(wid,card_current=current)),enabled=writable),
-            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(lambda:self.save_work(wid,card_current=current,wait_for_save=False)),
+            MenuEntry('queue','ダウンロードキューへ積む','download_for_offline',guard(queue),
                       enabled=self.on_enqueue is not None),
             MenuEntry('boost','もっと見る登録を解除' if registered else 'この作者をもっと見る',
                       'person_remove' if registered else 'person_add_alt',

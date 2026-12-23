@@ -14,6 +14,8 @@ from nicegui import ui
 
 from ..bookmark_state import BOOKMARK_WAIT_MESSAGES, BookmarkState, BookmarkCard
 from ..retained_save import RetainedAlreadySaved
+from ..explicit_queue import (CHANGED, NEW, REUSED, QueueAdmission, queue_owner, queue_result, report_queue)
+from .queue_feedback import queue_failure
 from .grid_layout import MAX_COLUMNS
 from .card_size_control import labeled_size_buttons, update_size_buttons
 from .card_grid import CardGrid, MoreCell
@@ -44,6 +46,7 @@ class BookmarkView:
     def __init__(self, state: BookmarkState, *, on_refresh: Callable[[], None] | None = None,
                  on_open: Callable[[str], None] | None = None,
                  on_enqueue: Callable | None = None,
+                 queue_services=None,
                  on_similar: Callable[[str], object] | None = None,
                  on_author: Callable | None = None,
                  image_url: Callable[[str], str] | None = None,
@@ -57,6 +60,7 @@ class BookmarkView:
         self.on_refresh = on_refresh
         self.on_open = on_open
         self.on_enqueue = on_enqueue
+        self.queue_services = queue_services
         self.on_similar = on_similar
         self.on_author = on_author
         self.image_url = image_url
@@ -294,36 +298,66 @@ class BookmarkView:
             return False
         self._download_busy=True
         self.refresh()
-        accepted=0;retained=0;failed=0;interrupted=False
+        services = getattr(self, 'queue_services', None)
+        submit = getattr(services, 'queue_explicit_work', None)
+        tracked = callable(submit)
+        current = queue_owner(services, lambda: not self.state.closed)
+        accepted=0;retained=0;reused=0;failed=0;interrupted=False
+        reasons = []
         self.download_status.set_text(f"選択した {len(chosen)} 件を保存キューへ受け付けています")
         try:
             for wid in chosen:
-                if self.state.closed:
+                if not current():
                     interrupted=True
+                    reasons.append(CHANGED)
                     break
                 operation=self._download_operations.setdefault(wid,uuid4().hex)
                 try:
-                    result=self.on_enqueue(wid,operation,
-                        is_current=lambda:not self.state.closed)
+                    result=(submit if tracked else self.on_enqueue)(wid,operation,is_current=current)
                     job=await result if inspect.isawaitable(result) else result
                 except RetainedAlreadySaved:
                     self._download_operations.pop(wid, None)
                     retained+=1
-                except Exception:
+                except Exception as error:
                     failed+=1
+                    if tracked:
+                        reason, stop = queue_failure(error)
+                        reasons.append(reason)
+                        if stop:
+                            interrupted=True
+                            break
                 else:
                     if job is None:
                         interrupted=True
+                        reasons.append(CHANGED)
                         break
-                    accepted+=1
+                    code = queue_result(job) if tracked else NEW
+                    if tracked and isinstance(job, QueueAdmission):
+                        self._download_operations[wid] = job.operation_id
+                    if code == NEW:
+                        accepted+=1
+                    elif code == REUSED:
+                        reused+=1
+                    else:
+                        failed+=1
+                        reasons.append(code)
         finally:
             self._download_busy=False
+            message=(f"保存キュー新規受付 {accepted} 件" if tracked else f"保存キュー受付 {accepted} 件")
+            if reused: message+=f"・既存項目の利用 {reused} 件"
+            if retained: message+=f"・以前の保存先に保存済み {retained} 件"
+            if failed: message+=f"・受付できなかった作品 {failed} 件（選択は保持）"
+            if interrupted: message+="・受付が中断されました"
+            message+="。保存完了・失敗はキューで確認してください。"
+            if reasons:
+                message += ' 理由：' + '／'.join(dict.fromkeys(reasons))
+            if tracked:
+                level = 'error' if failed or interrupted else 'normal'
+                report_queue(services, 'ブックマーク', message, level=level)
+                if self.state.closed or not self.state.active:
+                    from .queue_feedback import notify_detached_queue
+                    notify_detached_queue(message, level=level)
             if not self.state.closed:
-                message=f"保存キュー受付 {accepted} 件"
-                if retained: message+=f"・以前の保存先に保存済み {retained} 件"
-                if failed: message+=f"・受付できなかった作品 {failed} 件（選択は保持）"
-                if interrupted: message+="・受付が中断されました"
-                message+="。保存完了・失敗はキューで確認してください。"
                 self.download_status.set_text(message)
                 self.refresh()
         return failed==0 and not interrupted

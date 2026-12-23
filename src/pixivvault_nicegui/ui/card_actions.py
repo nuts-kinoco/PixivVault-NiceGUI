@@ -13,6 +13,8 @@ from uuid import uuid4
 
 from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
 from ..retained_save import RetainedAlreadySaved
+from ..explicit_queue import (BUSY, CHANGED, NEW, REUSED, TERMINAL, UNAVAILABLE, UNKNOWN,
+                              QueueAdmission, queue_owner, queue_result, report_queue)
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
@@ -126,9 +128,15 @@ class CardActions:
             self._busy.discard(key)
         return False
 
-    async def enqueue(self, work_id: str, *, is_current=None, wait_for_save=False) -> bool:
-        """Queue an explicit save while the originating card is current."""
+    async def enqueue(self, work_id: str, *, is_current=None, wait_for_save=False,
+                      queue_current=None, source=None, submit_queue=None) -> bool:
+        """Keep legacy save flows; tracked queue clicks freeze their authorized scope."""
         current = self._operation_current(is_current)
+        submit = submit_queue if submit_queue is not None else getattr(self.services, 'queue_explicit_work', None)
+        if not wait_for_save and source is not None and callable(submit):
+            if not current():
+                return False  # Stale events must never establish ownership.
+            return await self._enqueue_received(work_id, submit, current, queue_current, source)
 
         def notify(message):
             if current():
@@ -172,6 +180,57 @@ class CardActions:
             notify(DETAIL_UNCONFIRMED)
         except Exception:
             notify('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
+        finally:
+            self._busy.discard(key)
+        return False
+
+    async def _enqueue_received(self, work_id, submit, view_current, queue_current, source):
+        owner_current = queue_owner(self.services, queue_current)
+        key = ('queue', work_id)
+
+        def say(message, *, level='normal'):
+            report_queue(self.services, source, message, level=level)
+            if view_current():
+                try:
+                    self._say(message)
+                except Exception:
+                    pass  # The queue log already has the final result.
+            else:
+                from .queue_feedback import notify_detached_queue
+                notify_detached_queue(message, level=level)
+
+        if not self.can_enqueue() or not _id(work_id):
+            say(UNAVAILABLE, level='error')
+            return False
+        if key in self._busy:
+            say(BUSY)
+            return False
+        self._busy.add(key)
+        previous = self._save_operations.get(work_id)
+        operation = previous or uuid4().hex
+        self._save_operations[work_id] = operation
+        try:
+            if not owner_current():
+                say(CHANGED, level='error')
+                return False
+            admission = await submit(
+                work_id, operation, is_current=owner_current,
+                explicit_retry_id=uuid4().hex if previous is not None else None)
+            message = queue_result(admission)
+            if isinstance(admission, QueueAdmission):
+                self._save_operations[work_id] = admission.operation_id
+            say(message, level='normal' if message in (NEW, REUSED) else 'error')
+            return message in (NEW, REUSED)
+        except RetainedAlreadySaved:
+            self._save_operations.pop(work_id, None)
+            say(RETAINED_SAVE_NOTICE)
+            return True
+        except ArtworkDetailUnconfirmed:
+            say(DETAIL_UNCONFIRMED, level='error')
+        except Exception as error:
+            from .queue_feedback import queue_failure
+            reason, _stop_batch = queue_failure(error)
+            say(reason, level='error')
         finally:
             self._busy.discard(key)
         return False

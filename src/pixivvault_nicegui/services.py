@@ -2714,7 +2714,14 @@ class ApplicationServices:
             return self.desktop.open_saved(target)
         return await asyncio.to_thread(open_target)
 
-    async def save_explicit_work(self, work_id, operation_id=None, *, is_current=None):
+    async def queue_explicit_work(self, work_id, operation_id, *, is_current=None, explicit_retry_id=None):
+        """Return the original admission and the atomic new/reused distinction."""
+        return await self.save_explicit_work(
+            work_id, operation_id, is_current=is_current, _queue_receipt=True,
+            _explicit_retry_id=explicit_retry_id)
+
+    async def save_explicit_work(self, work_id, operation_id=None, *, is_current=None,
+                                 _queue_receipt=False, _explicit_retry_id=None):
         """Dispatch one explicit artwork save, retaining durable operation identity.
 
         Discovery IDs share the illustration/ugoira namespace. Novel IDs are
@@ -2723,6 +2730,7 @@ class ApplicationServices:
         """
         from uuid import uuid4
         from .pixiv_read_client import _identifier
+        from .explicit_queue import QueueAdmission
         wid = _identifier(work_id)
         operation = operation_id or uuid4().hex
         if self.closing or self.live_client is None:
@@ -2750,8 +2758,24 @@ class ApplicationServices:
                         return job
             return None
         existing = await asyncio.to_thread(replay)
-        if existing is not None:return existing
+        if _queue_receipt and not current():return None
+        if existing is not None:
+            if not (_queue_receipt and _explicit_retry_id and existing.state in ('error', 'stopped')):
+                return QueueAdmission(existing, False, operation) if _queue_receipt else existing
+            # This ID belongs to the current explicit click, not an automatic
+            # retry of an operation that failed during this call.
+            if (type(_explicit_retry_id) is not str or not 1 <= len(_explicit_retry_id) <= 128
+                    or any(ord(c)<32 for c in _explicit_retry_id)):
+                raise ValueError('invalid operation ID')
+            operation = _explicit_retry_id
         if not current():return None
+
+        def receipt(result):
+            if result is None or not _queue_receipt:
+                return result
+            job, created = result
+            return QueueAdmission(job, created, operation)
+
         if self.ugoira is not None:
             info = await self._run_save_read(reader, reader.get_discovery_work, wid, is_current=current)
             if not current():return None
@@ -2764,8 +2788,10 @@ class ApplicationServices:
                 selection = await self.preview_ugoira_save(
                     wid, _identifier(info.get('user_id')), output, is_current=current)
                 if not current():return None
-                accepted=asyncio.create_task(asyncio.to_thread(enqueue,self.enqueue_ugoira_selection,selection,operation))
-                try:return await asyncio.shield(accepted)
+                options = {'return_created': True} if _queue_receipt else {}
+                accepted=asyncio.create_task(asyncio.to_thread(
+                    enqueue,self.enqueue_ugoira_selection,selection,operation,**options))
+                try:return receipt(await asyncio.shield(accepted))
                 except asyncio.CancelledError:
                     await accepted
                     raise
@@ -2778,10 +2804,11 @@ class ApplicationServices:
             # batch. A shared bookmark DTO for the same ID may have different
             # metadata and must not shadow the freshly verified candidate.
             self.remember_managed_author_batch(owner, (record,))
+            options = {'return_created': True} if _queue_receipt else {}
             accepted = asyncio.create_task(asyncio.to_thread(
-                enqueue, self.enqueue_managed_download, record, operation, owner=owner))
+                enqueue, self.enqueue_managed_download, record, operation, owner=owner, **options))
             try:
-                return await asyncio.shield(accepted)
+                return receipt(await asyncio.shield(accepted))
             except asyncio.CancelledError:
                 await accepted
                 raise
@@ -2983,7 +3010,7 @@ class ApplicationServices:
             from .legacy_retry_errors import DownloadQueueCapacityReached
             raise DownloadQueueCapacityReached('download queue capacity reached')
 
-    def enqueue_ugoira_selection(self, selection, operation_id, *, reuse_saved=False):
+    def enqueue_ugoira_selection(self, selection, operation_id, *, reuse_saved=False, return_created=False):
         self._require_save_admission()
         if self.closing or self.ugoira is None:
             raise RuntimeError('ugoira download unavailable')
@@ -2998,7 +3025,8 @@ class ApplicationServices:
                 raise RetainedAlreadySaved()
             self._assert_media_capacity(self.ugoira.jobs, operation_id,
                 'ugoira-'+selection.spec['output'], digest(_json(selection.spec)))
-            return self.ugoira.enqueue_selection(selection, operation_id, reuse_saved=reuse_saved)
+            options = {'return_created': True} if return_created else {}
+            return self.ugoira.enqueue_selection(selection, operation_id, reuse_saved=reuse_saved, **options)
 
     def preferred_ranking_tags_base(self):
         if self.discovery is not None:
@@ -3841,8 +3869,10 @@ class ApplicationServices:
             try:
                 self._managed_requests.store(operation_id, record)
                 stage = 'enqueue'
-                accepted = self.static_jobs.enqueue("pixiv-illust", selection.work_id,
-                                             title=selection.title, operation_id=operation_id)
+                submit = self.static_jobs.enqueue_with_status if return_created else self.static_jobs.enqueue
+                result = submit("pixiv-illust", selection.work_id,
+                                title=selection.title, operation_id=operation_id)
+                accepted, created = result if return_created else (result, False)
             except Exception as error:
                 import logging
                 logging.getLogger(__name__).warning('managed admission failure stage=%s type=%s',
@@ -3852,7 +3882,7 @@ class ApplicationServices:
             live_ids = {job.job_id for job in self.static_jobs.snapshot()}
             self._managed_job_records = {key: value for key, value in self._managed_job_records.items()
                                          if key in live_ids}
-            return (accepted, existing is None) if return_created else accepted
+            return (accepted, created) if return_created else accepted
 
     def configure_legacy_capacity(self, reader, cache):
         """Attach explicit capacity dependencies; caller owns their lifecycle."""

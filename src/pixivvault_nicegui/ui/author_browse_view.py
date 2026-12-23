@@ -722,6 +722,15 @@ class AuthorBrowseView:
             lambda: self._guarded(epoch, actions.enqueue(art.work_id, is_current=current, wait_for_save=True)),
             enabled=actions.can_enqueue(), testid='author-browse-save'))
 
+    def _queue_selection_current(self, art):
+        generation = self._public_read_generation
+        author, reader = self.author_id, self.reader
+        source = self._borrowed_read
+        return lambda: (not self.closed and self._public_read_generation == generation
+                        and self.author_id == author and self.reader is reader
+                        and self._borrowed_read is source and art.work_id not in self.unavailable_works
+                        and self.gallery._card_artworks.get(art.work_id) is art)
+
     def _default_card_menu(self, art):
         epoch = self.epoch
         render_epoch = self.gallery.grid.render_epoch
@@ -743,7 +752,9 @@ class AuthorBrowseView:
                       enabled=actions.can_write() and bool(author_id),
                       disabled_reason=write_reason),
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
-                      lambda: self._guarded(epoch, actions.enqueue(art.work_id, is_current=current)),
+                      lambda: self._guarded(epoch, actions.enqueue(
+                          art.work_id, is_current=current,
+                          queue_current=self._queue_selection_current(art), source='作者ページ')),
                       enabled=actions.can_enqueue()),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._hide_work(art.work_id, art.title, epoch),

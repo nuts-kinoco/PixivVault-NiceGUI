@@ -536,6 +536,7 @@ class LibraryView(ViewerController):
                     on_open=self.open_bookmark,
                     on_author=self._open_author_art,
                     on_enqueue=services.save_explicit_work if services.managed_downloads is not None else None,
+                    queue_services=services,
                     on_similar=(self.search_bookmark_similar
                                 if getattr(services,'similarity_source',None) is not None else None),
                     image_url=lambda work_id: self._image_provider.bookmark_url(work_id),
