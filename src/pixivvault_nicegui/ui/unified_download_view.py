@@ -1748,9 +1748,12 @@ class UnifiedDownloadView:
             kinds.extend(("イラスト", "漫画"))
             if native:
                 kinds.append("うごイラ")
-        if native and self.target_type != "illust":
+        wants_novels = native and self.target_type != "illust"
+        novels_held = wants_novels and getattr(self.services, "_novel_writer_unavailable", False)
+        if wants_novels and not novels_held:
             kinds.append("小説")
-        self.bm_scope.set_text("対象：" + ("・".join(kinds) or "なし"))
+        hold_note = "（小説の保存は保留）" if novels_held else ""
+        self.bm_scope.set_text("対象：" + ("・".join(kinds) or "なし") + hold_note)
         type_label = TYPE_TOOLTIPS[self.target_type]
         self.type_button.props.update({
             "title": type_label,

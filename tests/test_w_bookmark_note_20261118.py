@@ -31,3 +31,23 @@ async def test_bookmark_note_matches_candidates_after_type_change(tmp_path, nati
         assert label.text == "対象：" + expected
     finally:
         finish(services, client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('target', 'expected'), (
+    ('both', '対象：イラスト・漫画・うごイラ（小説の保存は保留）'),
+    ('novel', '対象：なし（小説の保存は保留）'),
+    ('illust', '対象：イラスト・漫画・うごイラ'),
+))
+async def test_bookmark_note_marks_unavailable_novel_writer(tmp_path, target, expected):
+    services, client, view = make(tmp_path)
+    try:
+        services.managed_downloads = SimpleNamespace(author_storage=object())
+        services._novel_writer_unavailable = True
+        view.set_mode("bookmark")
+        while view.target_type != target:
+            view.cycle_type()
+        label = next(n for n in client.elements.values() if n.props.get("data-testid") == "unified-bm-scope")
+        assert label.text == expected
+    finally:
+        finish(services, client)
