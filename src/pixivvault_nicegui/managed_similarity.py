@@ -48,6 +48,15 @@ class ManagedSimilarityError(ValueError):
     pass
 
 
+class SimilaritySourceChanged(SimilaritySourceError):
+    """The verified catalog or a chunked index read moved during one search; retry."""
+
+
+# Background analysis commits a page every few seconds, so a search can see the
+# catalog or a chunked read move under it. Retry a few times before reporting.
+_SOURCE_CHANGED_ATTEMPTS = 3
+
+
 class SimilarityPreparationBusy(SimilaritySourceError):
     """Retryable: another explicit search is preparing the owned proof cache."""
     def __init__(self):
@@ -622,7 +631,7 @@ class ManagedSimilarityIndex:
             with self._lock:
                 self._check()
                 if getattr(self, '_mutation_version', 0) != start_version:
-                    raise SimilaritySourceError()
+                    raise SimilaritySourceChanged()
                 if last_key is None:
                     batch = self._conn.execute(
                         'SELECT e.work_id,e.page,e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
@@ -851,11 +860,22 @@ class CombinedSimilaritySource:
             tokens = self.legacy.search_tokens(cancelled=self._closing.is_set) if self.legacy else None
             self._prepare_legacy_cpu(tokens)
 
+    @staticmethod
+    def _retry_changed(call):
+        for attempt in range(_SOURCE_CHANGED_ATTEMPTS):
+            try:
+                return call()
+            except SimilaritySourceChanged:
+                if attempt == _SOURCE_CHANGED_ATTEMPTS - 1:
+                    raise
+
     def search(self, work_id, page=1, *, candidate_work_ids=None,
                allowed_page_keys=None, verified_only=False, cancelled=None):
-        return self._search(normalize_key((work_id, page)), candidate_work_ids=candidate_work_ids,
-                            allowed_page_keys=allowed_page_keys, verified_only=verified_only,
-                            cancelled=cancelled)
+        key = normalize_key((work_id, page))
+        return self._retry_changed(lambda: self._search(
+            key, candidate_work_ids=candidate_work_ids,
+            allowed_page_keys=allowed_page_keys, verified_only=verified_only,
+            cancelled=cancelled))
 
     def search_author(self, work_ids, representative_id, *, candidate_work_ids=None,
                       allowed_page_keys=None, verified_only=False, cancelled=None):
@@ -863,9 +883,10 @@ class CombinedSimilaritySource:
         representative_id = str(representative_id)
         if not work_ids or representative_id not in work_ids:
             raise ValueError('invalid author similarity origin')
-        return self._search((representative_id, 1), candidates=work_ids,
-                            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
-                            verified_only=verified_only, cancelled=cancelled)
+        return self._retry_changed(lambda: self._search(
+            (representative_id, 1), candidates=work_ids,
+            candidate_work_ids=candidate_work_ids, allowed_page_keys=allowed_page_keys,
+            verified_only=verified_only, cancelled=cancelled))
 
     @staticmethod
     def _snapshot_signature(current):
@@ -1392,10 +1413,16 @@ class CombinedSimilaritySource:
 
                 if self.writer is not None and catalog().revision != current.revision:
                     self._clear_cache()
-                    raise SimilaritySourceError()
+                    raise SimilaritySourceChanged()
                 if getattr(self.new, '_mutation_version', 0) != start_version:
                     self._clear_cache()
-                    raise SimilaritySourceError()
+                    if self.old is not None or self.legacy is not None:
+                        raise SimilaritySourceChanged()
+                    # The managed-only scan reads every block in one transaction
+                    # under the index lock, so a page analysed after that read
+                    # does not make this answer inconsistent. Return it, but do
+                    # not let it seed the cache.
+                    cache_payload = None
                 if self.legacy is not None:
                     self.legacy.check(cancelled=is_cancelled)
                 if is_cancelled():

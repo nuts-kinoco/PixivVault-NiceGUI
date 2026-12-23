@@ -830,3 +830,80 @@ def test_verified_similarity_search_early_tag_unread_filter_and_cancel(monkeypat
             service.search('1', 1, filters, cancelled=lambda: True)
     finally:
         con.close()
+
+
+def _three_work_index():
+    import random
+    from pixivvault_nicegui.managed_similarity import COMPOSITION, STYLE
+    rng = random.Random(7)
+    q_blob, q_vec = _unit_blob_1024(rng)
+    a_blob, _ = _unit_blob_1024(rng, base=q_vec, weight=0.9)
+    b_blob, _ = _unit_blob_1024(rng, base=q_vec, weight=0.8)
+    return _make_memory_managed_index([
+        ('1', 1, COMPOSITION, q_blob), ('1', 1, STYLE, q_blob),
+        ('2', 1, COMPOSITION, a_blob), ('2', 1, STYLE, a_blob),
+        ('3', 1, COMPOSITION, b_blob), ('3', 1, STYLE, b_blob),
+    ])
+
+
+def test_page_analysed_after_the_read_does_not_fail_the_search(monkeypatch):
+    """Background analysis commits pages while the user searches (live run 12-23)."""
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource
+    index, snapshot, con = _three_work_index()
+    try:
+        writer = SimpleNamespace(catalog_snapshot_tolerant=lambda **_: snapshot)
+        source = CombinedSimilaritySource(None, index, writer=writer)
+        allowed = {('1', 1), ('2', 1), ('3', 1)}
+        scans = []
+        original_iter = index.iter_validated_blocks
+        def iter_then_commit(*args, **kwargs):
+            scans.append(1)
+            yield from original_iter(*args, **kwargs)
+            index._mutation_version += 1   # the worker commits right after the read
+        monkeypatch.setattr(index, 'iter_validated_blocks', iter_then_commit)
+        first = source.search('1', allowed_page_keys=allowed, verified_only=True)
+        assert [k for k, _ in first['results']] == [('2', 1), ('3', 1)]
+        assert source._cache is None          # a moved snapshot never seeds the cache
+        source.search('1', allowed_page_keys=allowed, verified_only=True)
+        assert len(scans) == 2
+    finally:
+        con.close()
+
+
+def test_catalog_revision_moving_once_is_retried():
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource
+    index, snapshot, con = _three_work_index()
+    try:
+        calls = []
+        moved = SimpleNamespace(receipts=snapshot.receipts, source_pages=snapshot.source_pages,
+                                revision='rev2')
+        def catalog(**_):
+            calls.append(1)
+            return snapshot if len(calls) == 1 else moved   # a download lands mid-search once
+        source = CombinedSimilaritySource(None, index, writer=SimpleNamespace(catalog_snapshot_tolerant=catalog))
+        result = source.search('1', allowed_page_keys={('1', 1), ('2', 1), ('3', 1)}, verified_only=True)
+        assert [k for k, _ in result['results']] == [('2', 1), ('3', 1)]
+    finally:
+        con.close()
+
+
+def test_catalog_that_keeps_moving_still_reports_source_error():
+    import itertools
+    import pytest
+    from types import SimpleNamespace
+    from pixivvault_nicegui.managed_similarity import CombinedSimilaritySource, _SOURCE_CHANGED_ATTEMPTS
+    from pixivvault_nicegui.similar_saved import SimilaritySourceError
+    index, snapshot, con = _three_work_index()
+    try:
+        counter = itertools.count()
+        def catalog(**_):
+            return SimpleNamespace(receipts=snapshot.receipts, source_pages=snapshot.source_pages,
+                                   revision=f'rev{next(counter)}')
+        source = CombinedSimilaritySource(None, index, writer=SimpleNamespace(catalog_snapshot_tolerant=catalog))
+        with pytest.raises(SimilaritySourceError):
+            source.search('1', allowed_page_keys={('1', 1), ('2', 1), ('3', 1)}, verified_only=True)
+        assert next(counter) == 2 * _SOURCE_CHANGED_ATTEMPTS
+    finally:
+        con.close()
