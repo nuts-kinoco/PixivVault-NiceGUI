@@ -17,6 +17,10 @@ async def test_duplicate_toolbar_original_presentation_and_modes():
         assert 'pv-btn-primary' in view.scan_button.classes
         details = next(n for n in nodes if n.props.get('data-testid') == 'toolbar-dedup')
         assert not details.props.get('open')
+        folded = set(details.descendants())
+        assert not {view.search, *view.size_buttons.values(), view.low_button} & folded
+        assert not view.low_button.enabled  # 未スキャンでは一括操作を有効にしない
+
         assert view.mode_counts['undecidable'].text == '1'
         assert view.mode_counts['near'].text == '–'
         assert view.mode_buttons['undecidable'].props['aria-label'] == '自動判定できないもの（1）'

@@ -409,7 +409,7 @@ class UnifiedDownloadView:
         """マイブックマーク面（元 bookmark_pane）: 含めるブックマーク / 保存方式 / 未フォロー作者を確認。"""
         with ui.element("div").classes("pv-ud-bmbox"):
             ui.label("対象の選び方はありません").classes("pv-ud-sub")
-            ui.label("小説・うごイラのブックマークは対象外です").classes("pv-ud-sub")
+            self.bm_scope = ui.label().classes("pv-ud-sub").props("data-testid=unified-bm-scope")
             ui.label("含めるブックマーク").classes("cap")
             with ui.column().classes("gap-0"):
                 self.bm_checks = {}
@@ -1740,6 +1740,17 @@ class UnifiedDownloadView:
         self.pause_button.update()
         self.type_icon.props["name"] = TYPE_ICONS[self.target_type]
         self.type_icon.update()
+        # Show the candidates allowed by the selected route and the bookmark classifier.
+        native = bool(getattr(getattr(self.services, "managed_downloads", None), "author_storage", None)
+                      or getattr(self.services, "author_media", None))
+        kinds = []
+        if self.target_type != "novel":
+            kinds.extend(("イラスト", "漫画"))
+            if native:
+                kinds.append("うごイラ")
+        if native and self.target_type != "illust":
+            kinds.append("小説")
+        self.bm_scope.set_text("対象：" + ("・".join(kinds) or "なし"))
         type_label = TYPE_TOOLTIPS[self.target_type]
         self.type_button.props.update({
             "title": type_label,

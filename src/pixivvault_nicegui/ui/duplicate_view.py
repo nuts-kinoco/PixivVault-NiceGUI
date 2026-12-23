@@ -91,10 +91,8 @@ class DuplicateView:
                 self.trash_button=ui.button('ごみ箱',on_click=self.open_trash).props('flat dense no-caps data-testid=duplicate-trash')
                 self.size_buttons=size_buttons(self.change_thumb_size, prefix='duplicate', small_first=True)
                 update_size_buttons(self.size_buttons,self.thumb_size)
-            _, _, dedup_options = manual_toolbar(tools, 'dedup', (self.search, *self.size_buttons.values()),
-                                                 title='絞り込み・注意事項')
-            with dedup_options:
                 self.low_button=ui.button('画質の低い方を一括で選ぶ',on_click=self.select_low).props('flat dense no-caps data-testid=duplicate-bulk-low')
+            _, _, dedup_options = manual_toolbar(tools, 'dedup', (), title='注意事項')
             with ui.row().classes('pv-dedup-status w-full items-center gap-2'):
                 self.notice=ui.label('まだスキャンしていません。').classes('pv-subtitle').props('role=status data-testid=duplicate-status')
                 self.scan_progress=ui.label('').classes('pv-subtitle').props('role=status data-testid=duplicate-progress')
