@@ -10,7 +10,7 @@ from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
 from .action_controls import retry_button, secondary_button
 from .card_grid import CardGrid
-from ..library_filters import LibraryFilters
+from ..library_filters import LibraryFilters, normalize_tag
 from ..similar_saved import SimilaritySourceError, SearchCancelled
 
 class SimilarView:
@@ -136,8 +136,24 @@ class SimilarView:
     def _hide(self,*_):
         self._revoke()
 
-    async def _filter_changed(self, _event):
-        if not self._setting_filters and self.origin and self._valid():
+    async def _filter_changed(self, event):
+        if self._setting_filters:
+            return
+        # The library filter panel's rule: a tag lives on one side only, and the
+        # latest choice wins (LibraryFilters rejects a tag on both sides).
+        sender=getattr(event,'sender',None)
+        if sender is self.filter_include or sender is self.filter_exclude:
+            other=self.filter_exclude if sender is self.filter_include else self.filter_include
+            chosen={normalize_tag(tag) for tag in (sender.value or ())}
+            current=list(other.value or ())
+            kept=[tag for tag in current if normalize_tag(tag) not in chosen]
+            if len(kept)!=len(current):
+                self._setting_filters=True
+                try:
+                    other.set_value(kept)
+                finally:
+                    self._setting_filters=False
+        if self.origin and self._valid():
             await self.show(*self.origin,query_candidates=self._query_candidates,is_current=self._is_current)
 
     async def _clear_filters(self):

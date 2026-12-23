@@ -77,6 +77,45 @@ def test_similar_dialog_applies_filters_and_rejects_unverified_click():
         client.delete()
 
 
+def test_similar_filter_tag_moves_to_latest_side_instead_of_failing():
+    calls = []
+    class Search:
+        def available_tags(self):
+            return ['blue', 'red']
+        def search(self, work, page, filters, **kwargs):
+            calls.append(filters)
+            return {'status': 'ok', 'pool_size': 2, 'results': []}
+    client = Client(ui.page('/_d2_similar_filter_conflict'))
+    try:
+        with client:
+            view = SimilarView(SimpleNamespace(), lambda *_: None, verified_search=Search())
+            def choose(select, value):
+                view._setting_filters = True
+                try:
+                    select.set_value(value)
+                finally:
+                    view._setting_filters = False
+                return SimpleNamespace(sender=select, value=value)
+            async def exercise():
+                await view.show('1', 'Example', 1)
+                await view._filter_changed(choose(view.filter_include, ['blue', 'red']))
+                assert calls[-1].include == {'blue', 'red'}
+                # Same tag (different case) chosen as an exclusion: it leaves the include side.
+                await view._filter_changed(choose(view.filter_exclude, ['Blue']))
+                assert view.filter_include.value == ['red']
+                assert calls[-1].include == {'red'} and calls[-1].exclude == {'blue'}
+                assert view.notice.text == '条件に合う保存作品がありません'
+                assert view.clear_filters.visible
+                # And back again: choosing it as an include removes the exclusion.
+                await view._filter_changed(choose(view.filter_include, ['red', 'blue']))
+                assert view.filter_exclude.value == []
+                assert calls[-1].include == {'red', 'blue'} and not calls[-1].exclude
+                view.close()
+            asyncio.run(exercise())
+    finally:
+        client.delete()
+
+
 def test_unverified_reference_never_offers_analysis():
     class Search:
         def available_tags(self):
