@@ -534,12 +534,15 @@ class ManagedSimilarityIndex:
                 'WHERE e.model=? AND e.kind=? AND p.model_sha256=?',
                 (MODEL, kind, EGARA_BB_SHA256)).fetchone()[0])
 
-    def point_lookup(self, kind, work_id, page, current=None, legacy=None, *, live=None, tokens=None):
+    def point_lookup(self, kind, work_id, page, current=None, legacy=None, *,
+                     live=None, tokens=None, read_version=None):
         """O(1) verified lookup for a single query page embedding."""
         if live is None and current is not None:
             live = self._live_map(current)
         with self._lock:
             self._check()
+            if read_version is not None and getattr(self, '_mutation_version', 0) != read_version:
+                raise SimilaritySourceChanged()
             row = self._conn.execute(
                 'SELECT e.dim,e.vec,p.source_sha256,p.receipt_sha256 '
                 'FROM work_embeddings e JOIN pages p '
@@ -988,7 +991,8 @@ class CombinedSimilaritySource:
 
         # O(1) origin lookup before streaming so scoring happens in one pass.
         origin_blob = self.new.point_lookup(kind, origin[0], origin[1], current,
-                                            self.legacy, live=live, tokens=tokens)
+                                            self.legacy, live=live, tokens=tokens,
+                                            read_version=base_key[0])
         origin_allowed = (origin_blob is not None
                           and (allowed_page_keys is None or origin in allowed_page_keys))
         origin_vec = (_prepare_query_vector(origin_blob, 1024, np_mod=np_mod)
@@ -1139,7 +1143,7 @@ class CombinedSimilaritySource:
                             return key
                         continue
                 if self.new.point_lookup(kind, wid, 1, current, self.legacy,
-                                         live=live, tokens=tokens) is not None:
+                                         live=live, tokens=tokens, read_version=base_key[0]) is not None:
                     return key
         return origin
 
@@ -1250,7 +1254,8 @@ class CombinedSimilaritySource:
                         found_p1 = False
                         for kind in (COMPOSITION, STYLE):
                             if self.new.point_lookup(kind, wid, 1, current, self.legacy,
-                                                     live=live, tokens=tokens) is not None:
+                                                     live=live, tokens=tokens,
+                                                     read_version=start_version) is not None:
                                 found_p1 = True
                                 break
                             if wid not in replaced and (wid, 1) not in suppressed:
