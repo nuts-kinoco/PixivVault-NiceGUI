@@ -239,7 +239,7 @@ export default {
           </div>
           <div class="pv-recommend-menu-anchor" style="position:absolute;top:4px;right:4px;z-index:1">
             <q-btn icon="more_vert" flat dense round class="pv-hit28 pv-focus-ring pv-recommend-menu-trigger"
-                   aria-haspopup="menu" :aria-expanded="String(menuSession?.card === card)"
+                   aria-haspopup="menu" :aria-expanded="String(recommendMenuExpanded(card))"
                    :aria-label="'「' + card.title + '」の操作'" :data-testid="card.menu_id + '-open'"
                    :disable="!grid_active || !card.menu?.length" @click.stop="contextMenu($event, card)" />
           </div>
@@ -497,6 +497,14 @@ export default {
         event.stopPropagation();
         this.openCard(card);
       }
+    },
+    recommendMenuExpanded(card) {
+      const session = this.menuSession;
+      // A props update can replace the card object without replacing its menu session.
+      return this.grid_active && !!session && session.epoch === this.render_epoch &&
+             !!card.key && card.key === session.card.key &&
+             !!card.menu_id && card.menu_id === session.card.menu_id &&
+             card.work_id === session.card.work_id;
     },
     async contextMenu(event, card, x = event.clientX, y = event.clientY) {
       if (!this.grid_active || !card.menu?.length) return;

@@ -931,7 +931,10 @@ class JobService:
                 if (job.paused_from or 'queued') == 'queued':
                     self.start_forwarded_jobs()
             elif action == "stop" and job.state in {"queued", "running", "paused"}:
-                self._replace(job, state="stopping", paused_from=None)
+                # A never-started attempt has no runner to acknowledge cancellation.
+                waiting = job.state == "queued" or (job.state == "paused" and job.paused_from == "queued")
+                active = self._active == (job.job_id, job.attempt)
+                self._replace(job, state="stopped" if waiting and not active else "stopping", paused_from=None)
             elif action == "retry" and job.state == "error":
                 if any(other.job_id != job_id and other.kind == job.kind and other.target_id == job.target_id
                        and other.state in UNFINISHED for other in self._jobs.values()):
