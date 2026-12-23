@@ -220,8 +220,10 @@ def test_one_filter_choice_runs_one_search_through_real_event_dispatch():
         with client:
             view = SimilarView(SimpleNamespace(), lambda *_: None, verified_search=Search())
             async def idle():
-                for _ in range(20):
-                    await asyncio.sleep(0)
+                # Allow event dispatch and wait for the actual search worker, not for
+                # an arbitrary number of loop ticks while a worker thread is starting.
+                await asyncio.sleep(0)
+                await asyncio.wait_for(view._wait_for_search(view._search_task), timeout=2)
             async def exercise():
                 core.loop = asyncio.get_running_loop()
                 await view.show('1', 'Example', 1)

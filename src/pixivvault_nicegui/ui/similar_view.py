@@ -92,7 +92,7 @@ class SimilarView:
                 self.filter_unread=ui.checkbox('未読のみ（閲覧済み除外）',on_change=self._receive_filter)
                 self.filter_ai=ui.checkbox('AIタグも検索に含める',on_change=self._receive_filter)
                 if self.verified_search is None:self.filter_ai.disable()
-            self.clear_filters=ui.button('条件をクリア',on_click=self._clear_filters).props('flat no-caps')
+            self.clear_filters=ui.button('条件をクリア',on_click=self._receive_clear).props('flat no-caps')
             self.clear_filters.set_visibility(False)
             self.results=CardGrid(self._grid_event).classes('pv-grid w-full').props('layout=library-page data-testid=similar-results')
             with ui.row():
@@ -208,10 +208,16 @@ class SimilarView:
         task=self._request_search() if event is None else self._on_filter_value(event)
         await self._wait_for_search(task)
 
-    async def _clear_filters(self):
+    def _receive_clear(self):
+        self._request_clear()
+
+    def _request_clear(self):
         self._selection=_Selection()
         self._sync_filter_controls()
-        await self._wait_for_search(self._request_search())
+        return self._request_search()
+
+    async def _clear_filters(self):
+        await self._wait_for_search(self._request_clear())
 
     async def _grid_event(self, event):
         args=event.args
