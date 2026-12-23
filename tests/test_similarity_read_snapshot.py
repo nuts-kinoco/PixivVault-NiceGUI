@@ -138,6 +138,7 @@ class _Writer(threading.Thread):
         self.index, self.keys, self.vectors = index, list(keys), vectors
         self.stop = threading.Event()
         self.commits = 0
+        self.wrote = threading.Event()
         self.error = None
         self.rng = random.Random(5)
 
@@ -150,6 +151,7 @@ class _Writer(threading.Thread):
                 self.index.commit(wid, page, _img(wid, page), _rec(wid),
                                   {STYLE: blob, COMPOSITION: blob})
                 self.commits += 1
+                self.wrote.set()
         except BaseException as error:   # pragma: no cover - reported by the test
             self.error = error
 
@@ -168,7 +170,7 @@ def _run_with_writer(index, pending, vectors, body):
     writer = _Writer(index, pending, vectors)
     writer.start()
     try:
-        time.sleep(.06)
+        assert writer.wrote.wait(5)   # search only once analysis is already writing
         body()
     finally:
         writer.stop.set()
@@ -268,8 +270,10 @@ def test_page_entry_with_filters_never_fails_and_releases_the_read(scenario):
             for _ in range(15):
                 outcomes.append(search.search(origin, 1, filters))
                 outcomes.append(search.search(origin, 1, NO_FILTERS))
+                time.sleep(.02)   # fast empty-pool searches must still overlap later writes
 
-        _run_with_writer(index, pending, vectors, body)
+        writer = _run_with_writer(index, pending, vectors, body)
+        assert writer.commits > 1
         assert len(outcomes) == 30
         for result in outcomes:
             assert result['status'] == expected and result['query_verified'] is True
