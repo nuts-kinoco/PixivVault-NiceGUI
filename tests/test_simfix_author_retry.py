@@ -1,4 +1,8 @@
-"""Regression for author similarity; opaque verified-index control data only."""
+"""Regression for author similarity; opaque verified-index control data only.
+
+One search reads inside one index snapshot, so a concurrent analysis write waits
+for the search and is seen by the next one.
+"""
 from threading import Event, RLock, Thread
 from time import monotonic
 import struct
@@ -93,22 +97,27 @@ class ControlIndex(ms.ManagedSimilarityIndex):
                 self.request_tick.clear()
                 self.tick_done.set()
 
-    def await_tick(self):
+    def assert_writer_held(self):
         self.tick_done.clear()
         self.request_tick.set()
-        assert self.tick_done.wait(4), 'concurrent writer did not run'
+        assert not self.tick_done.wait(0.5), 'a write landed inside the search snapshot'
 
 
-def make_source(index, *, revisions=None):
+def make_source(index, *, revisions=None, removed_after_first_read=()):
     allowed = frozenset((wid, 1) for wid in (*index.ids, REP, SIB, OTHER))
     receipts = tuple(('opaque', {'work_id': wid, 'files': ({'sha256': PROOF[0]},)}, PROOF[1])
                      for wid, _ in allowed)
     pages = {wid: (0,) for wid, _ in allowed}
 
+    reads = []
+
     def snapshot(**kwargs):
         assert kwargs == {'verify_pages': False, 'verified_only': True}
+        reads.append(1)
+        gone = set(removed_after_first_read) if len(reads) > 1 else set()
         return NS(revision=next(revisions) if revisions is not None else 1,
-                  receipts=receipts, source_pages=pages)
+                  receipts=tuple(item for item in receipts if item[1]['work_id'] not in gone),
+                  source_pages={wid: nums for wid, nums in pages.items() if wid not in gone})
 
     return ms.CombinedSimilaritySource(None, index, writer=NS(catalog_snapshot_tolerant=snapshot),
                                         cache_max_bytes=0), allowed
@@ -119,7 +128,7 @@ def search_author(source, allowed, **kwargs):
 
 
 def test_author_unanalysed_during_15000_page_scan_with_point_two_second_writer():
-    index = ControlIndex(15_000, lambda item: item.await_tick())
+    index = ControlIndex(15_000, lambda item: item.assert_writer_held())
     source, allowed = make_source(index)
     thread = Thread(target=index.worker, name='isolated-similarity-metadata-writer')
     ms._numpy()
@@ -145,6 +154,7 @@ def test_author_unanalysed_during_15000_page_scan_with_point_two_second_writer()
             })
         assert chosen == REP and result['status'] == ms.STATUS_NO_QUERY_EMBEDDING
         assert result['results'] == [] and result['pool_size'] == 15_000
+        assert index.tick_done.wait(4), 'the held write did not resume after the search'
         assert index.attempts == 1 and len(index.writes) > writes_before_search
         assert all(wid == OTHER for wid, _, _ in index.writes)
         assert sum(index.composition_batches) == 15_000 and len(index.composition_batches) > 1
@@ -159,35 +169,46 @@ def test_author_unanalysed_during_15000_page_scan_with_point_two_second_writer()
 
 @pytest.mark.parametrize('target,kind', [(REP, ms.STYLE), (SIB, ms.COMPOSITION)])
 def test_author_reselects_when_either_eligible_first_page_is_analysed(target, kind):
-    def write_once(index):
+    def analyse():
         with index._lock:
-            if not index.writes:
-                index.vectors[kind].add(target)
-                index._mutation_version += 1
-                index.writes.append(target)
+            assert not index.reading
+            index.vectors[kind].add(target)
+            index._mutation_version += 1
+            index.writes.append(target)
 
-    index = ControlIndex(2, write_once)
+    writer = Thread(target=analyse)
+
+    def land_during_the_search(item):
+        item.update = None
+        writer.start()
+        writer.join(0.3)
+        assert writer.is_alive() and not item.writes     # held until the search is done
+
+    index = ControlIndex(2, land_during_the_search)
     source, allowed = make_source(index)
     try:
         chosen, result = search_author(source, allowed)
-        assert chosen == target and result['status'] == 'ok'
-        assert result['results'] and index.writes == [target] and index.attempts == 2
+        assert chosen == REP and result['status'] == ms.STATUS_NO_QUERY_EMBEDDING
+        writer.join(4)
+        assert index.writes == [target] and index.attempts == 1
+        chosen, result = search_author(source, allowed)  # the next search starts from it
+        assert chosen == target and result['status'] == 'ok' and result['results']
     finally:
         source.close()
         index.close()
 
 
-def test_author_true_catalog_generation_change_still_restarts_read():
-    def unrelated(index):
-        index.write_style()
-    index = ControlIndex(2, unrelated)
-    # Both author checks prove only their pinned catalog generation, never
-    # reuse an absent result from an older proof when the catalog changes.
-    source, allowed = make_source(index, revisions=iter((1, 2, 2, 2)))
+@pytest.mark.parametrize('removed,attempts', [((), 1), ((OTHER,), 2)])
+def test_author_true_catalog_generation_change_still_restarts_read(removed, attempts):
+    index = ControlIndex(2, lambda item: None)
+    # A new revision with the same works keeps the answer; a work that is gone
+    # restarts the read and never reuses a result from the older proof.
+    source, allowed = make_source(index, revisions=iter((1, 2, 2, 2)),
+                                  removed_after_first_read=removed)
     try:
         chosen, result = search_author(source, allowed)
         assert chosen == REP and result['status'] == ms.STATUS_NO_QUERY_EMBEDDING
-        assert index.attempts == 2 and len(index.writes) == 2
+        assert index.attempts == attempts
         assert source._cache is None
     finally:
         source.close()
@@ -215,18 +236,24 @@ def test_author_real_failure_or_cancel_during_style_is_not_converted(cancel):
 
 
 def test_author_retry_does_not_overtake_later_page_query():
-    newer = []
+    newer, threads = [], []
 
-    def add_unrelated_and_start_newer(item):
+    def start_newer(item):
         item.update = None
-        item.write_style()
-        newer.append(source.search(item.ids[0], 1, allowed_page_keys=allowed, verified_only=True))
+        threads.append(Thread(target=lambda: newer.append(
+            source.search(item.ids[0], 1, allowed_page_keys=allowed, verified_only=True))))
+        threads[0].start()
+        deadline = monotonic() + 4
+        while source._search_seq < 2 and monotonic() < deadline:
+            threads[0].join(0.01)
+        assert source._search_seq == 2
 
-    index = ControlIndex(2, add_unrelated_and_start_newer)
+    index = ControlIndex(2, start_newer)
     source, allowed = make_source(index)
     try:
         with pytest.raises(SearchCancelled):
             search_author(source, allowed)
+        threads[0].join(4)
         assert len(newer) == 1 and newer[0]['status'] == 'ok'
         assert source._search_seq == 2 and index.attempts == 1
     finally:
