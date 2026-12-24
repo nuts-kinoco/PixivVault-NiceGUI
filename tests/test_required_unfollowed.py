@@ -122,6 +122,52 @@ async def test_next_authors_only_load_new_images_and_profile_failure_is_local():
         client.delete()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', [401, 403, 429, 'managed', 'process'])
+async def test_unfollowed_stop_cancels_remaining_images_and_later_pages(reason):
+    from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+    from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = Reader()
+    rows = [row(str(100 + i), str(200 + i), thumb=False) for i in range(101)]
+    start = 50 if reason == 'managed' else 0
+    for item in rows[start:]:
+        item['profile_img_url' if reason == 401 else 'thumb_url'] = 'https://i.pximg.net/test.png'
+    reader.routes['illustration', 'show'] = rows
+    images = []
+
+    def refused(url):
+        images.append(url)
+        if reason == 'managed':
+            raise ManagedNetworkStopped(429)
+        if reason == 'process':
+            raise RemoteRateStopped()
+        raise HTTPStatusRejected(reason)
+
+    reader.get_display_image_bytes = refused
+    client = Client(ui.page('/_unfollowed_stop_' + str(reason)))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            await view.refresh()
+            if start:
+                assert not images
+                await view.show_more()
+            assert 1 <= len(images) <= 8  # only the already dispatched group
+            guidance = '再起動' if reason == 'process' else '取得停止の確認・回復'
+            assert guidance in view.notice.text
+            assert '読込中' not in [getattr(n, 'text', '') for n in view.rows.descendants()]
+            count = len(images)
+            await view.show_more()
+            assert len(images) == count and guidance in view.notice.text
+            view.close()
+    finally:
+        client.delete()
+
+
 def test_routes_dedupe_following_and_missing_preview():
     reader=Reader()
     reader.routes={('illustration','show'):[row('10'),row('11'),row('0'),row('12',name='-----'),row('13',thumb=False)],

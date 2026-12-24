@@ -386,7 +386,9 @@ def test_pending_queue_pins_logical_ranking_scope_not_render_objects(change, exp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('mode', ['default', 'retry_txt', 'no_writer', 'changed_author'])
+@pytest.mark.parametrize('mode', ['default', 'retry_txt', 'no_writer', 'changed_author',
+                                  'managed_stop', 'process_stop', 'change_format', 'pending',
+                                  'replay_during_stop'])
 async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, mode):
     from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
     from test_managed_download_services import terminal
@@ -430,6 +432,30 @@ async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, 
                 assert not services.static_jobs.snapshot() and not reads
                 return
             assert enabled
+            if mode in ('managed_stop', 'process_stop'):
+                from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+                from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
+                from pixivvault_nicegui.managed_novel_jobs import NovelJobIntent
+                from pixivvault_nicegui.ui.network_stop_message import PROCESS_RATE_STOP_MESSAGE, FORBIDDEN_NOTICE
+
+                if mode == 'managed_stop':
+                    gate = ManagedNetworkStopGate(tmp_path / 'stop' / 'gate.sqlite3')
+                    gate.trip(403)
+                    monkeypatch.setattr(services, 'managed_network_stop', gate)
+                    expected, message = ManagedNetworkStopped, FORBIDDEN_NOTICE
+                else:
+                    monkeypatch.setattr(services, '_request_retry', NS(_rate_stopped=True))
+                    expected, message = RemoteRateStopped, PROCESS_RATE_STOP_MESSAGE
+                await card_click(view, work_id, 'queue')
+                assert view.action_status.text == message
+                with pytest.raises(expected):
+                    services.enqueue_novel_export(NovelJobIntent('123', '98'), 'direct')
+                assert not services.novel_jobs.jobs.accepted_operations() and not reads
+                return
+            if mode == 'pending':
+                def fail_activation(*args):
+                    raise OSError('fixture publication failure')
+                monkeypatch.setattr(services.novel_jobs, '_activate', fail_activation)
             if mode == 'changed_author':
                 from dataclasses import replace
                 item, = view.page.items
@@ -443,6 +469,16 @@ async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, 
             job, = services.novel_jobs.jobs.snapshot()
             fmt = 'TXT' if mode == 'retry_txt' else 'EPUB'
             assert (job.kind, job.target_id) == ('novel-export', '123:' + fmt)
+            if mode == 'pending':
+                jobs = services.novel_jobs.jobs
+                await asyncio.to_thread(terminal, jobs, job.job_id, 'error')
+                assert services.novel_jobs._journal['jobs'][job.job_id]['pending']
+                operation, = jobs.operation_ids(job.job_id)
+                await card_click(view, work_id, 'queue')
+                assert view.action_status.text == '既存のキュー項目は失敗または停止済みです。キューを確認してください。'
+                assert view._card_actions()._save_operations[work_id] == operation
+                assert jobs.operation_count == 1 and reads == [('123', '98')]
+                return
             if mode == 'retry_txt':
                 await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id, 'error')
                 await card_click(view, work_id, 'queue')
@@ -450,6 +486,11 @@ async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, 
                 assert failed.state == 'error'
             await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id)
             assert services.novel_jobs.current('123', fmt).author_id == '98'
+            if mode == 'change_format':
+                services.preferences.update({'novel_save_format': 'txt'},
+                                            expected_revision=services.preferences.snapshot().revision)
+            if mode == 'replay_during_stop':
+                monkeypatch.setattr(services, '_request_retry', NS(_rate_stopped=True))
             await card_click(view, work_id, 'queue')
             assert view.action_status.text == '既存のキュー項目を使用します。新規追加はありません。'
             count = 2 if mode == 'retry_txt' else 1

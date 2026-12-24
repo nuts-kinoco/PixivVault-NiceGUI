@@ -3057,6 +3057,11 @@ class ApplicationServices:
             if result is None:
                 return None
             job, created = result
+            if not created:
+                # A pending publication can veto a fresh retry. Only remember
+                # an ID actually accepted for the returned job, even if retired.
+                operation = next(op for op, jid, *_ in owner.jobs.accepted_operations()
+                                 if jid == job.job_id)
             return QueueAdmission(job, created, operation)
 
         return await asyncio.to_thread(enqueue)
@@ -3068,12 +3073,19 @@ class ApplicationServices:
             raise RuntimeError("managed novel fixture mode is unavailable")
         from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
         with self._media_admission_lock:
-            if (intent.expected_relative_receipt is None
-                    and not has_accepted_operation(self.novel_jobs.jobs, operation_id) and retained_save(
+            accepted = has_accepted_operation(self.novel_jobs.jobs, operation_id)
+            if (intent.expected_relative_receipt is None and not accepted and retained_save(
                     self, 'novel', intent.work_id, intent.author_id,
                     output_format=intent.output_format, chapter_ids=intent.chapter_ids) is not None):
                 raise RetainedAlreadySaved()
             self._assert_media_capacity(self.novel_jobs.jobs, operation_id, 'novel-export', intent.target)
+            if not accepted:
+                gate = getattr(self, 'managed_network_stop', None)
+                if gate is not None:
+                    gate.require_allowed()
+                if getattr(self, 'process_rate_stopped', False):
+                    from .acquisition_stop import RemoteRateStopped
+                    raise RemoteRateStopped()
             if queue_current is not None:
                 if not queue_current():
                     return None

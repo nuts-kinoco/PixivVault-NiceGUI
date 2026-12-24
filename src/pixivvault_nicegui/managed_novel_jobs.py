@@ -524,6 +524,7 @@ class ManagedNovelJobs:
             with self._lock:
                 _require(not self._closing and not self._closed and not self._faulted)
                 existing = []
+                replay = None
                 for jid, identifiers in operations.items():
                     specs = [self._journal["intents"].get(_hash(op.encode("utf-8")))
                              for op in identifiers]
@@ -542,9 +543,14 @@ class ManagedNovelJobs:
                         # Even a different output format must not bypass an
                         # unresolved publication for this same work.
                         return job, False
+                    # A repeated click keeps the originally accepted format.
+                    if operation_id in identifiers and (job.state in UNFINISHED or job.state == 'done'):
+                        replay = job
                     if prior.target == intent.target and (job.state in UNFINISHED or
                             (active is not None and active["job_id"] == job.job_id)):
                         existing.append(job)
+                if replay is not None:
+                    return replay, False
                 if existing:
                     return existing[0], False
             # The same acceptance mutex covers the inventory and enqueue.

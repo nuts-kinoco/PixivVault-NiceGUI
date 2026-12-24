@@ -11,7 +11,8 @@ from nicegui import ui
 from ..image_budget import open_bounded_image
 from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
-from ..pixiv_read_client import IMAGE_LIMIT, ReadDeadlineExceeded, read_display_image
+from .network_stop_message import is_network_stop, network_stop_message
+from ..pixiv_read_client import HTTPStatusRejected, IMAGE_LIMIT, ReadDeadlineExceeded, read_display_image
 from ..unfollowed_authors import (
     UnfollowedAuthorFetchError,
     UnfollowedAuthorsCancelled,
@@ -132,6 +133,7 @@ class UnfollowedAuthorsView:
         self.closed=False;self.visible=False;self.busy=False;self.epoch=0
         self.authors=();self.shown=50;self._cancel=Event();self._wakeup=None
         self._semaphore=asyncio.Semaphore(8)
+        self._images_stopped = Event()
         self._account=None;self._reader=None
         self.follow_actions=[]
         with managed_dialog().props('data-testid=unfollowed-dialog') as self.dialog:
@@ -215,6 +217,7 @@ class UnfollowedAuthorsView:
         if reader is None:
             self._set_notice('認証済みの読取接続が必要です。', error=True);return False
         self.epoch+=1;epoch=self.epoch
+        self._images_stopped = Event()
         self._cancel.set();cancel=Event();wakeup=asyncio.Event();self._cancel=cancel;self._wakeup=wakeup
         kinds=('illustration','novel') if self.kind.value=='both' else (self.kind.value,)
         rests=('show','hide') if self.visibility.value=='both' else (self.visibility.value,)
@@ -367,20 +370,39 @@ class UnfollowedAuthorsView:
                     status=ui.label('プレビューなし' if not item.thumbnail else '読込中').classes('pv-subtitle pv-tone-b-author-preview')
                     if item.thumbnail:targets.append((item.thumbnail,image,status))
         self.more.set_visibility(self.shown<len(self.authors))
+        stopped = self._images_stopped
+
+        def load(url):
+            if stopped.is_set():
+                return None, None
+            try:
+                return _thumbnail(reader, url), None
+            except Exception as error:
+                if is_network_stop(error) or (
+                        isinstance(error, HTTPStatusRejected) and error.status_code in (401, 403, 429)):
+                    # Stop queued workers immediately, including later pages of this list.
+                    stopped.set()
+                    return None, network_stop_message(error)
+                return None, None
+
         async def fill(url,image,status):
             async with self._semaphore:
-                try:
-                    if not self._current(epoch,reader,account):return
-                    data=await asyncio.to_thread(_thumbnail,reader,url)
-                    if not self._current(epoch,reader,account):return
+                if not self._current(epoch, reader):
+                    return
+                data = notice = None
+                if not stopped.is_set() and self._current(epoch, reader, account):
+                    data, notice = await asyncio.to_thread(load, url)
+                if not self._current(epoch, reader):
+                    return
+                if notice:
+                    self._set_notice(notice, error=True)
+                if data and self._current(epoch, reader, account):
                     image.set_source(data)
                     if status is not None:status.set_text('')
-                except Exception:
-                    if self._current(epoch,reader):
-                        if status is None:
-                            image.set_visibility(False)
-                            return
-                        status.set_text('プレビューを取得できません')
+                elif status is None:
+                    image.set_visibility(False)
+                else:
+                    status.set_text('プレビューを取得できません')
         await asyncio.gather(*(fill(*target) for target in targets))
 
     async def show_more(self):
