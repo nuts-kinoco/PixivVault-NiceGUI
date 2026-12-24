@@ -173,6 +173,7 @@ class RankingView(RankingCardMenus):
                 self.tag=ui.input('Pixivタグ検索', placeholder='タグを入力してEnter').props(
                     'outlined dense data-testid=ranking-tag')
                 self.fetch_button=refresh_button(self.refresh,label='取得・更新',testid='ranking-fetch')
+                self.fetch_button.set_text('取得・更新').props('no-caps')
                 self.sort=ui.select(SORTS,value='rank',label='並び順',on_change=lambda _:self.render()).props('outlined dense data-testid=ranking-sort')
                 self._build_hide_manager()
             self.fetch_button.move(fixed)

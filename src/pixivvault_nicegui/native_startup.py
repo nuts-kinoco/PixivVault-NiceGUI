@@ -710,6 +710,12 @@ class NativeProfileBinding:
         identity = None
         if self._closed or getattr(services, 'closing', False):
             runtime = 'closing'
+        elif getattr(services, 'offline_profile_recovery', False):
+            # The recovery shell has no active service to apply settings to.
+            # Preserve observed failures/stops, but do not leave a check pending.
+            if status.level == 'checking':
+                from .auth_status import UNCHECKED
+                status = UNCHECKED
         elif (self._applying_profile or self._pending_cookie_profile is not None or
               getattr(self, '_shared_event_services', None) is not services):
             runtime = 'applying'

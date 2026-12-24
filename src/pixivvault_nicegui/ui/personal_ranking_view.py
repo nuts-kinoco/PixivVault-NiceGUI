@@ -602,7 +602,7 @@ class PersonalRankingView(RankingView):
             elif status.get('crypto_available'):
                 guidance = '借用アカウントはOFFです。ヘッダーの「API切り替え」をONにしてください。'
             else:
-                guidance = '借用アカウント検索は未設定、または暗号化依存が利用できません。'
+                guidance = '借用アカウント検索を利用できません。設定を確認してください。'
         if not guidance:
             guidance = self._wait_guidance()
         requestable = ready and not guidance
