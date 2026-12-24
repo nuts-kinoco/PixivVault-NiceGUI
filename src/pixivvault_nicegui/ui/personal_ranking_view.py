@@ -2,6 +2,7 @@
 import asyncio
 import math
 import time
+from datetime import datetime
 from pathlib import Path
 from .view_lifetime import register_view_cleanup
 from .navigation_labels import PERSONAL_RANKING_LABEL
@@ -167,6 +168,7 @@ class PersonalRankingView(RankingView):
         self.source=PersonalRankingSource(PremiumSearch(self.vault,reader,preserve_expiry=True)) if self.vault or reader else None
         self.active=False;self.closed=False;self.busy=False;self.epoch=0;self._open_generation=0;self.page=None;self.pin=None
         self._image_records = {}
+        self._fetched_at = None
         self._image_reader = None
         self._failed_vault_epoch=None
         self._borrow_wait_until = None
@@ -792,7 +794,7 @@ class PersonalRankingView(RankingView):
         dates = {key: value for key, value in zip(('start_date','end_date'), self._server_dates()) if value}
         self.busy=True;self.fetch_button.disable();self.gallery.more_button.disable();self.notice.set_text('取得中…')
         provider=None;old_pin,old_page,old_images=self.pin,self.page,self.proxy.images
-        published = False
+        old_fetched_at = self._fetched_at
         try:
             pending = self._context_task
             if pending is None or pending.done():
@@ -825,6 +827,7 @@ class PersonalRankingView(RankingView):
             if provider is not None:
                 self.pin = self.proxy.images = provider
             self.page = candidate
+            self._fetched_at = None if candidate.remote_error else datetime.now()
             self.render()
             if retry_thumbnails:
                 self.gallery.grid.retry_failed_images()
@@ -832,8 +835,9 @@ class PersonalRankingView(RankingView):
                 old_pin.close()
             self._image_records, self._image_reader = records, reader
             provider = None
-            published = True
         except Exception as error:
+            # The failure notice below describes the retained results.
+            self.page, self._fetched_at = old_page, old_fetched_at
             if not self.closed and self.active and epoch==self.epoch:
                 code=getattr(error,'code',None)
                 gate = self._header_gate()
@@ -868,8 +872,6 @@ class PersonalRankingView(RankingView):
         finally:
             if provider is not None:
                 self.pin,self.proxy.images=old_pin,old_images;provider.close()
-            if not published:
-                self.page = old_page
             self.busy=False
             if not self.closed:self.availability(update_notice=False)
     def _show_search_failure(self, message):
@@ -879,7 +881,7 @@ class PersonalRankingView(RankingView):
     def _render_search_failure(self):
         message = self._search_failure_notice
         if self.page is not None and not self.page.remote_error:
-            message += f' 直前の検索結果を表示しています。{self.page.order_label}'
+            message += f' 直前の検索結果を表示しています。{self._timed_order_label("借用アカウント")}'
             self.gallery.counter.set_text('前の検索結果')
             self.gallery.more_cell.set_visibility(False)
         self.notice.set_text(message)
@@ -896,7 +898,7 @@ class PersonalRankingView(RankingView):
         self.gallery.replace_artworks(tuple(r['item'].record.as_artwork() for r in rows))
         self.gallery.more_cell.set_visibility(current and not self.page.exhausted)
         self.gallery.empty.set_text('条件に一致する作品は0件です。条件を変更してください。')
-        self.notice.set_text(f'{self.page.order_label or "借用アカウント"}・{len(rows)}件表示 / {dropped}件を条件で除外'+('・これで全部' if self.page.exhausted else ''))
+        self.notice.set_text(f'{self._timed_order_label("借用アカウント")}・{len(rows)}件表示 / {dropped}件を条件で除外'+('・これで全部' if self.page.exhausted else ''))
         if self.page.remote_error:
             self.notice.set_text((unavailable_message(self.page.remote_error) or 'pixivの検索結果を取得できませんでした。')
                 +' pixiv側は0件として扱います。ローカルライブラリは引き続き利用できます。')

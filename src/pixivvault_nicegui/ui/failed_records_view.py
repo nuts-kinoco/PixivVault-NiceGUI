@@ -27,7 +27,7 @@ from ..legacy_retry_batch import retry_batch_scope, RETRY_CAPACITY_WAIT_SECONDS
 from ..managed_network_stop_gate import ManagedNetworkStopped
 from .network_stop_message import is_network_stop, network_stop_message
 from .job_views import _accepted_call
-from .action_controls import danger_button, retry_button, page_navigation
+from .action_controls import control_tooltip, danger_button, retry_button, page_navigation
 from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
 
 
@@ -147,7 +147,8 @@ class FailedRecordsView:
                     'flat dense data-testid=failed-retry-cancel')
                 self.cancel_retry_button.set_visibility(False)
                 with ui.button(icon="more_vert", color=None).props(
-                        "flat dense aria-label=その他の操作 data-testid=failed-menu"):
+                        "flat dense aria-label=その他の操作 data-testid=failed-menu") as menu_button:
+                    control_tooltip(menu_button, "その他の操作")
                     with bind_menu_open_focus(ui.menu()):
                         self.export_item = ui.menu_item(auto_close=False).props(
                             "role=menuitem data-testid=failed-export")
@@ -348,6 +349,7 @@ class FailedRecordsView:
                         else:
                             retry.disable()
                         remove = ui.button(icon="close", color=None).props("flat dense aria-label=キューから削除 data-testid=failed-row-delete")
+                        control_tooltip(remove, "キューから削除")
                         remove.props["data-pv-focus-key"] = f"failed-record:{record.work_id}:delete"
                         if can_remove:
                             self._wire(remove, 'click', lambda row=record: self.request_remove((row,)))

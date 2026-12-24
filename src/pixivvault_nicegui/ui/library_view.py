@@ -14,7 +14,7 @@ from .view_lifetime import register_view_cleanup
 
 from nicegui import ui
 
-from .action_controls import notify_action, retry_button, secondary_button
+from .action_controls import control_tooltip, notify_action, retry_button, secondary_button
 from .management_dialog import focus_region
 
 from ..bookmark_state import BOOKMARK_TIMEOUT_MESSAGE, BookmarkState, observe_bookmark_refresh
@@ -425,6 +425,7 @@ class LibraryView(ViewerController):
                     self.filter_toggle = ui.button("絞り込み ›").classes('pv-hit28').props(
                         "flat dense no-caps data-testid=library-filter-toggle")
                     self.capacity_button = ui.button("容量を再計測", on_click=self.measure_capacity).classes('pv-hit28').props("flat dense data-testid=library-capacity-measure")
+                    control_tooltip(self.capacity_button, "表示中の作者（先頭50人まで）の容量を計測し直します")
                     self.capacity_status = ui.label("").props("role=status data-testid=library-capacity-status")
                     self.legacy_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-status')
                     self.legacy_auto_capacity_status = ui.label('').props('role=status data-testid=library-legacy-capacity-auto-status')
@@ -467,6 +468,7 @@ class LibraryView(ViewerController):
                         js_handler=f"() => {{const d=document.getElementById('{self.root.html_id}').dataset;emit({{epoch:d.zipExportEpoch}})}}")
                     detail_close = ui.button(icon="close", color=None).classes('pv-hit28').props(
                         "flat dense round aria-label=作者一覧へ戻る data-testid=library-detail-close")
+                    control_tooltip(detail_close, "作者一覧へ戻る")
                 self.zip_export_status = ui.label().classes('pv-subtitle').props(
                     'role=status data-testid=library-legacy-zip-status')
                 self.unknown_note = ui.label().classes("pv-library-unknown").props(
@@ -2116,6 +2118,7 @@ class LibraryView(ViewerController):
             saved = '保存日 不明'
         count = work.artwork.bookmark_count
         source = self._image_provider.url(work.work_id, page.page_no, variant)
+        saved_thumb = bool(source) and variant == 'thumb' and self._saved_thumbnail(work.work_id)
         can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
                         and self._image_provider.can_open_external(work.work_id))
         can_similar = bool(source) and self.similarity is not None
@@ -2133,7 +2136,8 @@ class LibraryView(ViewerController):
         return dict(work_id=f'{work.work_id}/{page.page_no}', artwork_id=work.work_id,
                     page_no=page.page_no, title=work.artwork.title,
                     src=source,
-                    saved_thumb=bool(source) and variant == 'thumb' and self._saved_thumbnail(work.work_id),
+                    saved_thumb=saved_thumb,
+                    missing_label="この枚の画像は見つかりませんでした" if saved_thumb and page.page_no > 0 else None,
                     disabled=not source or not self._image_provider.can_open(work.work_id),
                     info=f'p.{page.page_no + 1} ／ {saved}',
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),

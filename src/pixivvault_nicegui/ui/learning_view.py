@@ -24,7 +24,7 @@ from ..discovery_summary_fetch import fetch_summary, SummaryFetchFailed, Summary
 from nicegui import background_tasks, ui
 
 from .management_dialog import dismiss_focus_js
-from .action_controls import label_compact_select, page_navigation
+from .action_controls import control_tooltip, label_compact_select, page_navigation
 
 from ..image_events import source_matches
 from ..learning import LearningState, MemoryJudgmentLedger, SaveCommand
@@ -256,6 +256,8 @@ class LearningView:
                             self.summary_next=ui.button(icon='chevron_right',
                                 on_click=lambda:self.step_summary(1)).props(
                                 'flat dense round aria-label=次の頁 data-testid=learning-summary-next')
+                            control_tooltip(self.summary_prev, '前の頁')
+                            control_tooltip(self.summary_next, '次の頁')
                 self.summary_board.set_visibility(False)
                 self.summary_pager.set_visibility(False)
             # 探索枠から出た候補にだけ添える小さなピル（元 discovery_tab.py:2918-2926）。確実枠・枠なし・画像失敗では出さない。
@@ -2808,7 +2810,7 @@ class LearningView:
         stopped=policy.armed and policy.gave_up and not self.candidate_status_stage.visible and not self._stop_notice
         if stopped and not self._refill_notice_shown:
             self._refill_notice_shown=self.toast.show_gave_up(
-                '候補を取りにいけませんでした' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした',
+                f'候補を取りにいけませんでした（{policy.failed_rounds}回とも失敗）' if policy.failed_rounds else 'しばらく新しい候補が見つかりませんでした',
                 '通信を確かめてから、「候補を取得」で再開できます。' if policy.failed_rounds else '「候補を取得」で再開できます。',
                 heavy=True,key='refill')
         elif not stopped and self._refill_notice_shown:

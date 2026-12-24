@@ -106,7 +106,7 @@ async def test_refill_gave_up_shows_heavy_notice_once_and_clears_when_resumed(dv
     view._refill.failed_rounds = 3
     view._render_refill_status()
     assert view.toast.heavy and view.toast.heavy_key == 'refill'
-    assert '候補を取りにいけませんでした' in band_texts(view)
+    assert '候補を取りにいけませんでした（3回とも失敗）' in band_texts(view)
     assert any('候補を取得' in t for t in band_texts(view))
     click(band_button(view, 'learning-toast-close'))
     view._render_refill_status()                                  # 同じ停止状態の間は出し直さない

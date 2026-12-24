@@ -18,8 +18,8 @@ const CardThumbnail = {
       <div v-else-if="failed || src === null" class="pv-grid-image-error column flex-center q-pa-sm"
            role="status" data-testid="thumbnail-unavailable">
         <q-icon name="broken_image" size="32px" />
-        <span class="text-caption text-center">画像を取得できませんでした</span>
-        <q-tooltip>通信の混雑や取得失敗で画像を表示できません。処理が終わってから画面を再表示してください。</q-tooltip>
+        <span class="text-caption text-center">{{ saved && missing_label || '画像を取得できませんでした' }}</span>
+        <q-tooltip>{{ saved && missing_label || '通信の混雑や取得失敗で画像を表示できません。処理が終わってから画面を再表示してください。' }}</q-tooltip>
       </div>
     </div>
   `,
@@ -159,7 +159,8 @@ export default {
              :data-page-no="card.page_no" @click="openCard(card)" @keydown="onKey($event, card)"
              @contextmenu="contextMenu($event, card)">
           <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
-                             :saved="card.saved_thumb" :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                             :saved="card.saved_thumb" :missing_label="card.missing_label"
+                             :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
           <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
           <div class="pv-library-card-info" :title="card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }} ／ {{ card.downloaded ? '保存済み' : '未保存' }}</div>
           <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="library-page-bookmark-count">
