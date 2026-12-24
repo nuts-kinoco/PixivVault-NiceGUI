@@ -24,6 +24,165 @@ def setup():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('shared_cache', [True, False])
+async def test_return_to_daily_restores_merged_pages_without_ranking_reads(shared_cache):
+    from io import BytesIO
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from PIL import Image
+    from pixivvault_nicegui.media_routes import register_media_routes
+    from pixivvault_nicegui.shared_image_cache import SharedImageCache
+
+    services = ApplicationServices(1)
+    if shared_cache:
+        services.images.bind_shared_cache(SharedImageCache(max_bytes=16 * 1024 * 1024))
+    reader = Reader()
+    reader.close = lambda: None
+    def image(url):
+        reader.calls.append(('image', url))
+        data = BytesIO()
+        Image.new('RGB', (12, 12)).save(data, format='PNG')
+        return data.getvalue()
+    reader.get_display_image_bytes = image
+    services.ranking_source = RankingSource(reader)
+    client = Client(ui.page('/_ranking_return_daily'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            services.live_client = reader
+            await view.load()
+            second_url = 'https://i.pximg.net/second.png'
+            reader.rows = [dict(row(124), url=second_url)]
+            await view.load(append=True)
+            fetched = view._fetched_at
+            if shared_cache:
+                thumb = view.pin.get('123', 0, 'thumb')
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'125'}
+            before = reader.calls.copy()
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert reader.calls == before
+            assert set(view.gallery.cards) == {'123', '124'}
+            assert view._fetched_at == fetched and view.page.page == 2
+            if shared_cache:
+                assert view.pin.get('123', 0, 'thumb').data == thumb.data
+                assert reader.calls == before
+            # Page two was off screen before switching to weekly.
+            app = FastAPI()
+            register_media_routes(app, services.images)
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://localhost') as http:
+                second = await http.get(view.gallery.cards['124'].data['src'])
+            assert second.status_code == 200 and second.headers['content-type'] == 'image/png'
+            assert second.content.startswith(b'\x89PNG')
+            assert view.pin.get('124', 0, 'thumb').data == second.content
+            assert reader.calls == before + [('image', second_url)]
+            reader.rows = []
+            await view.load(append=True)
+            assert reader.calls[-1][1]['page'] == 3
+            assert view.page.exhausted
+            reader.rows = [row(126)]
+            await view.refresh()
+            assert set(view.gallery.cards) == {'126'} and view.page.page == 1
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_restored_thumbnail_obeys_stop_before_image_request(tmp_path, status):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
+    from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
+    from test_managed_network_stop_reader import _cookie
+
+    gate = ManagedNetworkStopGate(tmp_path / 'generated-root' / 'stop.sqlite')
+    sent = []
+    services = ApplicationServices(1)
+    reader = Reader()
+    services.ranking_source = RankingSource(reader)
+    client = Client(ui.page('/_ranking_return_image_stop'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            services.live_client = create_exact_managed_read_client(
+                _cookie(tmp_path), gate, transport=lambda *_: sent.append('image'))
+            await view.load()
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            before = reader.calls.copy()
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'123'} and reader.calls == before
+            gate.trip(status)
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                view.pin.get('123', 0, 'thumb')
+            assert stopped.value.status_code == status and sent == []
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_return_after_auth_change_does_not_reuse_daily():
+    services, reader, pins = setup()
+    client = Client(ui.page('/_ranking_return_auth'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            await view.load()
+            view.mode.set_value('weekly')
+            await view._condition_task
+            reader._auth_epoch = 1
+            reader.rows = [row(127)]
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'127'}
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+async def test_return_does_not_publish_stopped_or_stale_daily(monkeypatch):
+    from pixivvault_nicegui.premium_read import VaultError
+    services, reader, pins = setup()
+    client = Client(ui.page('/_ranking_return_stale'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            await view.load()
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            before = reader.calls.copy()
+            view._remember_ranking_stop('停止中')
+            view.mode.set_value('daily')
+            assert not view.fetch_button.enabled and view.page.query.mode == 'weekly'
+            view._remember_ranking_stop(None)
+            def reject(page):
+                raise VaultError('stale-page')
+            monkeypatch.setattr(services.ranking_source, 'require_current', reject)
+            view.changed(refresh=True)
+            await view._condition_task
+            assert reader.calls == before and set(view.gallery.cards) == {'125'}
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['monthly', 'rookie'])
 async def test_unsupported_r18_explanation_survives_successful_period_fetch(mode):
     services,reader,pins=setup();client=Client(ui.page('/_ranking_r18_reason_'+mode))

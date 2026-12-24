@@ -1838,6 +1838,13 @@ class LivePixivReadClient:
                     "tags": tag_names, "thumb_url": thumb, "create_date": created,
                     "x_restrict": restrict,
                 }
+                if not for_save and work.get("profileImageUrl"):
+                    try:
+                        _validate_destination(work["profileImageUrl"], "image")
+                    except DestinationRejected:
+                        pass  # An unavailable avatar must not discard the bookmark.
+                    else:
+                        row["profile_img_url"] = work["profileImageUrl"]
                 if not novel:
                     illust_type = work.get("illustType", work.get("type", 0))
                     if illust_type == 'ugoira':

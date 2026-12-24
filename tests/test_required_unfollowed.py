@@ -37,6 +37,91 @@ def fetch(reader,**kw):
     return fetch_unfollowed_authors(reader,**kw)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['illustration', 'novel'])
+async def test_author_row_uses_bookmark_title_and_profile_without_detail_lookup(kind):
+    from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = LivePixivReadClient.__new__(LivePixivReadClient)
+    fixture = Reader()
+    reader._ensure_open = lambda: None
+    reader.verify_identity = reader.require_identity = lambda: '7'
+    reader.get_following_users = fixture.get_following_users
+    work = dict(id='21', userId='91', userName='作者', title='代表の題名',
+                url='https://i.pximg.net/work.png', profileImageUrl='https://i.pximg.net/profile.png')
+    pages = iter([[work], []])
+    requests, images = [], []
+    def response(route, url, *, deadline):
+        requests.append(route)
+        return {'works': next(pages)}
+    def image(url):
+        images.append(url)
+        return fixture.get_image_bytes(url)
+    reader._json = response
+    reader.get_display_image_bytes = image
+    client = Client(ui.page('/_unfollowed_profile_' + kind))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            view.kind.set_value(kind)
+            view.visibility.set_value('show')
+            assert await view.refresh()
+            nodes = list(view.rows.descendants())
+            assert '代表作: 代表の題名' in [getattr(n, 'text', '') for n in nodes]
+            assert requests == ['bookmarks', 'bookmarks']
+            assert sorted(images) == sorted([work['url'], work['profileImageUrl']])
+            for testid in ('unfollowed-thumb', 'unfollowed-profile'):
+                node, = [n for n in nodes if n.props.get('data-testid') == testid]
+                assert node.source.startswith('data:image/jpeg;base64,')
+            view.close()
+    finally:
+        client.delete()
+
+
+def test_invalid_profile_does_not_drop_representative_work():
+    reader = Reader()
+    reader.routes['illustration', 'show'] = [
+        dict(row('91'), title='作品', profile_img_url='file:///invalid')]
+    author, = fetch(reader).authors
+    assert author.work_title == '作品' and not author.profile_img_url
+
+
+@pytest.mark.asyncio
+async def test_next_authors_only_load_new_images_and_profile_failure_is_local():
+    from pixivvault_nicegui.ui.unfollowed_authors_view import UnfollowedAuthorsView
+
+    reader = Reader()
+    rows = [row(str(100 + i), str(200 + i), thumb=False) for i in range(51)]
+    rows[0].update(row('100'), profile_img_url='https://i.pximg.net/unavailable.png')
+    rows[50]['profile_img_url'] = 'https://i.pximg.net/last.png'
+    reader.routes['illustration', 'show'] = rows
+    images = []
+    def image(url):
+        images.append(url)
+        if url.endswith('unavailable.png'):
+            raise OSError()
+        return reader.get_image_bytes(url)
+    reader.get_display_image_bytes = image
+    client = Client(ui.page('/_unfollowed_more_images'))
+    try:
+        with client:
+            view = UnfollowedAuthorsView(SimpleNamespace(live_client=reader))
+            view.show()
+            assert await view.refresh()
+            assert len(images) == 2
+            await view.show_more()
+            assert len(view.follow_actions) == 51 and not view.more.visible
+            assert len(images) == 3 and images[-1] == rows[50]['profile_img_url']
+            thumb = next(n for n in view.rows.descendants()
+                         if n.props.get('data-testid') == 'unfollowed-thumb')
+            assert thumb.source.startswith('data:image/jpeg;base64,')
+            view.close()
+    finally:
+        client.delete()
+
+
 def test_routes_dedupe_following_and_missing_preview():
     reader=Reader()
     reader.routes={('illustration','show'):[row('10'),row('11'),row('0'),row('12',name='-----'),row('13',thumb=False)],
