@@ -170,8 +170,8 @@ class PinnedLibraryImages:
     def append_author_records(self, records) -> None:
         self.registry.append_author_records(self, records)
 
-    def reuse_ranking_thumbnails(self, previous=None) -> None:
-        self.registry.link_ranking_thumbnails(self, previous)
+    def reuse_ranking_thumbnails(self, previous=None, *, cached_only=False) -> None:
+        self.registry.link_ranking_thumbnails(self, previous, cached_only=cached_only)
 
     def reuse_list_thumbnails(self, previous=None) -> None:
         self.registry.link_list_thumbnails(self, previous)
@@ -284,7 +284,7 @@ class LibraryImageRegistry:
                 raise ValueError('author image snapshot unavailable')
             remote.append_author_records(records)
 
-    def link_ranking_thumbnails(self, pin, previous) -> None:
+    def link_ranking_thumbnails(self, pin, previous, *, cached_only=False) -> None:
         from .remote_media import RemoteBookmarkImages
 
         with self._lock:
@@ -293,6 +293,7 @@ class LibraryImageRegistry:
             if (pin.closed or pin.token == self._current or not isinstance(remote, RemoteBookmarkImages)
                     or version.local is not None):
                 raise ValueError("ranking thumbnail snapshot unavailable")
+            remote.cached_thumbnails_only = cached_only
             self.link_list_thumbnails(pin, previous, mode='ranking')
 
     def link_list_thumbnails(self, pin, previous, *, mode='list') -> None:

@@ -143,6 +143,9 @@ class _RankingGallery(GalleryView):
         super().open(work_id,page_no)
 
 class RankingView(RankingCardMenus):
+    # PersonalRankingView shares the task and image lifecycle, but always fetches.
+    _reuse_conditions = False
+    _cached_thumbnails_only = False
     _auto_loaded=False;_auto_task=None  # first-open fetch state (see _schedule_first_load)
     _preferred=frozenset();_preferred_built=False  # 好みタグ印の集合（元 ranking_tab.py:453, 519-544）
     _date_before_apply = ()  # A one-item tuple preserves the previous date, including the default None.
@@ -156,6 +159,8 @@ class RankingView(RankingCardMenus):
         self._calendar_token=None;self.calendar_dialog=None;self.calendar_picker=None
         self._ranking_date = None
         self._fetched_at = None
+        self._official_pages = {}
+        self._official_scope = None
         self._image_records = {}
         self._image_reader = None
         self.client=ui.context.client
@@ -189,8 +194,9 @@ class RankingView(RankingCardMenus):
             self.gallery.owner=self
             # Initial no-request state is not a successful empty response.
             self.gallery.empty.set_text('ランキングは未取得です。条件を選び「取得・更新」を押してください。')
-        for control in (self.mode,self.content,self.r18,self.ai):
+        for control in (self.mode,self.content,self.r18):
             control.on_value_change(lambda _:self.changed(refresh=True))
+        self.ai.on_value_change(lambda _:self.changed(refresh=True, force=True))
         # Original tag entry is a submit operation, unlike selecting a date,
         # category or checkbox. Do not send a request for every typed letter.
         self.tag.on_value_change(lambda _:self.changed())
@@ -223,7 +229,7 @@ class RankingView(RankingCardMenus):
         if not self.closed and self.active and self.page is not None:
             self.gallery.refresh_hearts()
 
-    def changed(self,*,refresh=False):
+    def changed(self,*,refresh=False,force=False):
         if self.closed or self._syncing_controls:return
         self.epoch+=1
         self._queue_selection_revision = getattr(self, '_queue_selection_revision', 0) + 1
@@ -246,6 +252,7 @@ class RankingView(RankingCardMenus):
         self._sync_result_controls()
         if refresh and self.active and not self._ranking_stop_notice:
             self._condition_pending=True
+            self._reuse_conditions = not force
             if self._condition_task is None or self._condition_task.done():
                 self._condition_task=asyncio.create_task(self._load_changed_conditions())
     async def _load_changed_conditions(self):
@@ -261,7 +268,10 @@ class RankingView(RankingCardMenus):
                 await asyncio.sleep(.025)
                 continue
             self._condition_pending=False
-            await self.load()
+            if self._reuse_conditions:
+                await self.load(reuse_conditions=True)
+            else:
+                await self.load()
     def _sync_date_button(self):
         selected = self._ranking_date
         self.date_button.set_text(f'{selected.isoformat()}…' if selected else '今日…')
@@ -522,18 +532,18 @@ class RankingView(RankingCardMenus):
         return any(normalize_tag(t) in preferred for t in tags or ())
     def preferred_work(self,work_id):
         return False if self.page is None else any(i.record.work_id==work_id and self.preferred_tags_in(i.record.tags) for i in self.page.items)
-    def _ranking_image_candidate(self, records):
+    def _ranking_image_candidate(self, records, *, cached_only=False):
         from ..library_media_registry import PinnedLibraryImages
 
         reader = getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)
         previous = self.pin
         if (previous is not None and not previous.closed and reader is self._image_reader
-                and records == self._image_records):
+                and records == self._image_records and cached_only == self._cached_thumbnails_only):
             return None, reader
         pin = self.services.acquire_ranking_images(tuple(records.values()))
         try:
             if isinstance(pin, PinnedLibraryImages):
-                pin.reuse_ranking_thumbnails(previous)
+                pin.reuse_ranking_thumbnails(previous, cached_only=cached_only)
         except BaseException:
             pin.close()
             raise
@@ -577,7 +587,8 @@ class RankingView(RankingCardMenus):
                 'outline no-caps data-testid=ranking-own-once')
         self._own_controls.set_visibility(True)
 
-    async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False):
+    async def load(self,*,append=False,refresh_preferences=False,own_once=False,borrow_only=False,
+                   reuse_conditions=False):
         if not self.active or self.closed or self.busy:return
         if self.services.ranking_source is None:
             return
@@ -608,6 +619,13 @@ class RankingView(RankingCardMenus):
         source = self.services.ranking_source
         reader = getattr(source, 'reader', None)
         auth_epoch = getattr(reader, '_auth_epoch', None)
+        vault = getattr(source, 'vault', None)
+        scope = (source, reader, vault, getattr(self.services, 'live_client', None),
+                 getattr(self.services, '_vault_images', None))
+        if (self._official_scope is None or self._official_scope[1] != auth_epoch
+                or any(a is not b for a, b in zip(scope, self._official_scope[0]))):
+            self._official_pages.clear()
+            self._official_scope = (scope, auth_epoch)
 
         def check_current():
             if (self.closed or not self.active or epoch!=self.epoch or getattr(self.services,'closing',False)
@@ -616,25 +634,34 @@ class RankingView(RankingCardMenus):
                 raise VaultError('stale-page')
 
         try:
-            candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
-                read_checkpoint=check_current,
-                **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
-                **({'borrow_only':True} if borrow_only else {}))
+            cached = self._official_pages.get(query) if reuse_conditions and not query.tag else None
+            if cached is None:
+                candidate=await asyncio.to_thread(self._fetch_with_hidden,query,self.page.page+1 if append else 1,
+                    read_checkpoint=check_current,
+                    **({'previous':self.page} if append else {}), **({'own_once':True} if own_once else {}),
+                    **({'borrow_only':True} if borrow_only else {}))
+            else:
+                candidate, fetched_at = cached
             if self.closed or not self.active or epoch!=self.epoch:return
             check_current()
             require_current = getattr(self.services.ranking_source, 'require_current', None)
             if require_current is not None:
-                require_current(candidate)
-            merged=merge_pages(self.page if append else None,candidate)
+                try:
+                    require_current(candidate)
+                except VaultError:
+                    self._official_pages.pop(query, None)
+                    raise
+            merged=candidate if cached else merge_pages(self.page if append else None,candidate)
             records = {item.record.work_id: item.record for item in merged.items}
-            candidate_provider, reader = self._ranking_image_candidate(records)
+            candidate_provider, image_reader = self._ranking_image_candidate(records, cached_only=bool(cached))
             if candidate_provider is not None:
                 self.pin = self.proxy.images = candidate_provider
             self.page=merged
             visible_items = self.render()
             if candidate_provider is not None and old_pin is not None:
                 old_pin.close()
-            self._image_records, self._image_reader = records, reader
+            self._image_records, self._image_reader = records, image_reader
+            self._cached_thumbnails_only = bool(cached)
             candidate_provider=None
             published = True
             self._date_before_apply = ()
@@ -643,7 +670,9 @@ class RankingView(RankingCardMenus):
             # explanation immediately. Keep the reason visible with results.
             r18_note=(' · このランキングでは R-18 指定を利用できません。日間・週間またはタグ検索で指定してください。'
                       if query.mode in ('monthly','rookie') and not query.tag else '')
-            if query.tag:
+            if cached:
+                self._fetched_at = fetched_at
+            elif query.tag:
                 self._fetched_at = None
             elif not append:
                 self._fetched_at = datetime.now()
@@ -651,6 +680,10 @@ class RankingView(RankingCardMenus):
                 previous_items = {item.record.work_id: item for item in old_page.items}
                 if any(previous_items.get(item.record.work_id) != item for item in visible_items or ()):
                     self._fetched_at = datetime.now()
+            if merged.route == 'own-once':
+                self._official_pages.pop(query, None)
+            elif not query.tag:
+                self._official_pages[query] = (merged, self._fetched_at)
             self.notice.set_text(f'{self._timed_order_label()} · {len(merged.items)} 件'
                 +(' · これ以上のページはありません' if merged.exhausted and not query.tag else '')
                 +r18_note + self._borrowed_ranking_note(merged))
@@ -869,6 +902,8 @@ class RankingView(RankingCardMenus):
     def close(self):
         if self.closed:return
         self.closed=True;self.active=False;self.epoch+=1;self._condition_pending=False
+        self._official_pages = {}
+        self._official_scope = None
         timer=getattr(self, '_local_revision_timer', None)
         if timer is not None:timer.cancel()
         self._close_calendar();self.gallery.close()
