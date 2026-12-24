@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 
 from .library_filters import normalize_tag
-from .saved_media_guard import CORRUPT, verification_state
+from .saved_media_guard import verification_state
 from .similar_saved import SimilaritySourceError, SearchCancelled
 
 
@@ -12,7 +12,7 @@ class SimilaritySourceChanged(SimilaritySourceError):
 
 
 def retry_changed(call, *, verified=True):
-    """Only source movement can spend another attempt, never damage or cancellation."""
+    """Retry a changed catalog or index, never a cancellation or a store failure."""
     for _ in range(3):
         try:
             return call()
@@ -34,14 +34,6 @@ def _pages(generations):
     return frozenset((wid, page + 1) for wid, (_, _, pages) in generations.items() for page in pages)
 
 
-def _fail_on_damage(snapshot, state, relied):
-    unreadable = {item.work_id for item in getattr(snapshot, 'unreadable', ())}
-    status = getattr(state, 'status', None)
-    if relied & unreadable or (status is not None
-                               and any(status('image', wid) == CORRUPT for wid in relied)):
-        raise SimilaritySourceError()
-
-
 def _generations(snapshot, state, used=None):
     generations = {}
     for relative, receipt, digest in snapshot.receipts:
@@ -54,49 +46,41 @@ def _generations(snapshot, state, used=None):
 
 
 @contextmanager
-def verified_catalog(writer, history, *, allowed_page_keys=None):
-    """Pin the only catalog the index may use, then validate this attempt.
-
-    A retry can drop a removed work, but cannot forget damage to it. Only
-    current dependencies need their generation and page set to remain equal.
-    Low-level callers without a tracker supply their own allowed page keys.
-    """
+def verified_catalog(writer, excluded, *, allowed_page_keys=None):
+    """Retry changed dependencies without admitting a damaged work on retry."""
     state = verification_state(writer)
     if writer is None or (allowed_page_keys is None and state is None):
         raise SimilaritySourceError()
-    # Reuse verified receipt bytes only before ranking. After any work has
-    # contributed, every subsequent read must check disk for damage.
     ranking = getattr(writer, '_ranking_snapshot', None) if state is not None else None
 
-    def read(*, recheck):
-        if ranking is not None:
-            return ranking(recheck=recheck)
-        return writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    def read(*, provisional=False):
+        snapshot = (ranking(provisional=provisional) if ranking is not None
+                    else writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
+        excluded.update(item.work_id for item in getattr(snapshot, 'unreadable', ()))
+        return snapshot
 
-    snapshot = read(recheck=bool(history))
-    _fail_on_damage(snapshot, state, history)
+    snapshot = read(provisional=not excluded)
     before = _generations(snapshot, state)
     allowed = _pages(before) if state is not None else allowed_page_keys
     if state is not None and allowed_page_keys is not None:
         allowed = allowed & allowed_page_keys
+    if excluded:
+        allowed = frozenset(key for key in allowed if key[0] not in excluded)
     used = set()
     try:
         yield snapshot, allowed, used
     except SimilaritySourceChanged:
-        # Even an interrupted index read must not hide transient damage.
         moved = True
     else:
         moved = False
 
-    history.update(used)
-    later = read(recheck=True)
-    _fail_on_damage(later, state, history)
-    current = verification_state(writer)
-    if current is not state:
-        _fail_on_damage(later, current, history)
+    later = read()
+    if verification_state(writer) is not state or used & excluded:
         raise SimilaritySourceChanged()
-    after = _generations(later, state, used)
-    if moved or any(before[wid] != after.get(wid) for wid in used if wid in before):
+    # A provisional catalog may also have counted works outside the tag filter.
+    dependencies = before.keys() if ranking is not None else used
+    after = _generations(later, state, dependencies)
+    if moved or any(before[wid] != after.get(wid) for wid in dependencies if wid in before):
         raise SimilaritySourceChanged()
 
 
@@ -174,11 +158,11 @@ class VerifiedSimilaritySearch:
                 raise SimilaritySourceChanged()
 
     def available_tags(self, *, include_ai=False):
-        history = set()
+        excluded = set()
 
         def attempt():
             library = self.library_snapshot()
-            with verified_catalog(self.writer, history) as (_, allowed, used):
+            with verified_catalog(self.writer, excluded) as (_, allowed, used):
                 derived = self._derived_snapshot() if include_ai else None
                 tags = self._tag_options(library, allowed, derived, used)
             self._check_metadata(library, derived, used)
@@ -216,7 +200,7 @@ class VerifiedSimilaritySearch:
             return False
         state = verification_state(self.writer)
         ranking = getattr(self.writer, '_ranking_snapshot', None)
-        snapshot = (ranking(recheck=True) if ranking is not None
+        snapshot = (ranking() if ranking is not None
                     else self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
         return (verification_state(self.writer) is state
                 and (work_id, page) in verified_pages(snapshot, state))
@@ -225,14 +209,14 @@ class VerifiedSimilaritySearch:
                with_tags=False):
         if author_ids is not None:
             author_ids = tuple(author_ids)
-        history = set()
+        excluded = set()
         run_ordered = getattr(self.source, 'run_verified_search', None)
 
         def attempt(page_search, author_search, is_cancelled):
             if is_cancelled is not None and is_cancelled():
                 raise SearchCancelled()
             library = self.library_snapshot()
-            with verified_catalog(self.writer, history) as (snapshot, allowed, used):
+            with verified_catalog(self.writer, excluded) as (snapshot, allowed, used):
                 derived = self._derived_snapshot() if include_ai else None
                 # Tag contributors and ranking inputs must survive the same
                 # post-search verification, including any retry.

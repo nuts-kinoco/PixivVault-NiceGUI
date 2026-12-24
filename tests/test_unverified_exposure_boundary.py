@@ -346,6 +346,7 @@ def test_newly_published_generation_replaces_corrupt_state():
     owner = SimpleNamespace(_media_verification=state)
     state.mark('image', '1', CORRUPT, generation=('old', 'digest'))
     published_verified(owner, 'image', '1', ('new', 'digest'))
+    state.reject_verified('image', '1', ('old', 'digest'))
     assert media_status(owner, 'image', '1', generation=('new', 'digest')) == VERIFIED
     assert media_status(owner, 'image', '1', generation=('old', 'digest')) == PENDING
 
@@ -437,7 +438,7 @@ def test_low_level_saved_media_call_sites_are_audited():
     } | {
         ('managed_downloads.py', 'ManagedPixivDownloads.' + name) for name in (
             # Compare only receipt.json with the already verified generation before ranking.
-            '_ranking_files_match',
+            '_ranking_snapshot.include',
             '__init__', '_verify_receipt', 'measure_active_receipt_bytes', '_read_saved_page_proof',
             '_recover_unindexed_author', '_remove_recovery_witness', '_cleanup_job_partials', '_run_locked')
     } | {
@@ -542,7 +543,10 @@ def test_low_level_saved_media_call_sites_are_audited():
         ('discovery_similarity.py', '_generations'): {'is_verified_generation'},
         ('discovery_similarity.py', 'verified_pages'): {'_generations'},
         ('discovery_similarity.py', 'verified_catalog'):
-            {'verification_state', 'catalog_snapshot_tolerant', '_generations', '_fail_on_damage'},
+            {'verification_state', 'catalog_snapshot_tolerant', '_generations', 'read'},
+        ('discovery_similarity.py', 'verified_catalog.read'): {'update', 'catalog_snapshot_tolerant'},
+        ('managed_downloads.py', 'ManagedPixivDownloads._ranking_snapshot'):
+            {'state_snapshot', 'verification_state', 'is_verified_generation', '_check_ranking_locations'},
         ('discovery_similarity.py', 'VerifiedSimilaritySearch.search'): {'verified_catalog'},
         ('discovery_similarity.py', 'VerifiedSimilaritySearch.available_tags'): {'verified_catalog'},
         ('discovery_similarity.py', 'VerifiedSimilaritySearch.page_available'):

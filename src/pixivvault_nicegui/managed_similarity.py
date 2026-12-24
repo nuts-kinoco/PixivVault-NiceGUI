@@ -914,10 +914,10 @@ class CombinedSimilaritySource:
         allowed = _normalize_allowed(allowed)
         if candidates is not None:
             candidates = frozenset(map(str, candidates))
-        history = set()
+        excluded = set()
 
         def attempt(page_search, author_search, is_cancelled):
-            with verified_catalog(self.writer, history, allowed_page_keys=allowed) as (catalog, pages, used):
+            with verified_catalog(self.writer, excluded, allowed_page_keys=allowed) as (catalog, pages, used):
                 used.update(ranking_works(pages, candidates, work_id, author_ids))
                 options = dict(candidate_work_ids=candidates, allowed_page_keys=pages,
                                verified_only=True, cancelled=is_cancelled, catalog=catalog)

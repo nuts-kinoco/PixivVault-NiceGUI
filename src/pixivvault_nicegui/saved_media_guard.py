@@ -105,6 +105,13 @@ class MediaVerificationState:
             self.require_available()
             return self._states.get((kind, key)) in ((VERIFIED, generation), (CORRUPT, generation))
 
+    def reject_verified(self, kind, key, generation):
+        """A failed read of a pinned page cannot disqualify a newer generation."""
+        with self._lock:
+            if self._states.get((kind, key)) == (VERIFIED, generation):
+                self._states[kind, key] = (CORRUPT, generation)
+                self._revision += 1
+
     def finish_pending(self, kind, key, generation, state):
         """Complete only the generation that was actually checked."""
         if state not in (VERIFIED, CORRUPT):

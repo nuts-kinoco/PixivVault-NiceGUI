@@ -806,6 +806,10 @@ def linked_pair(first, second):
     return info.st_dev, info.st_ino, info.st_nlink
 
 
+class PublishedContentChanged(ValueError):
+    """Bytes no longer match the published page."""
+
+
 def read_member(parent, container, member, size, digest, *, master=None):
     path = _target(parent, container, member)
     if master is not None:
@@ -823,12 +827,14 @@ def read_member(parent, container, member, size, digest, *, master=None):
                     raise ValueError('member size changed')
                 with archive.open(member) as stream:
                     data = stream.read(size + 1)
-        except (BadZipFile, KeyError, RuntimeError, EOFError, zlib.error):
+        except (BadZipFile, EOFError, zlib.error):
+            raise PublishedContentChanged('author ZIP unreadable') from None
+        except (KeyError, RuntimeError):
             raise ValueError('author ZIP unreadable') from None
     else:
         data = _read_bounded(path, size)
     if len(data) != size or sha256(data).hexdigest() != digest:
-        raise ValueError('published content changed')
+        raise PublishedContentChanged('published content changed')
     return data
 
 
@@ -1078,6 +1084,8 @@ class AuthorStorage:
                         or not isinstance(value, list) or len(value) != 2):
                     raise ValueError('invalid author proof')
                 container, members = value
+                if not isinstance(container, str):
+                    raise ValueError('invalid author destination')
                 _component(container)
                 if (not container.lower().endswith((f'({aid}).zip', f'({aid})'))
                         and not re.fullmatch(r'☆ブックマーク\([1-9][0-9]{0,19}\)', container)):
@@ -1085,6 +1093,8 @@ class AuthorStorage:
                 if not isinstance(members, list) or not members:
                     raise ValueError('invalid member list')
                 for name in members:
+                    if not isinstance(name, str):
+                        raise ValueError('invalid author member')
                     _member(name)
             cached = key, rows
             self._cache[aid] = cached

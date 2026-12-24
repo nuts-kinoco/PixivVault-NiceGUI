@@ -369,7 +369,7 @@ def test_card_urls_share_one_generation_but_reads_still_check_quarantine(tmp_pat
             for wid in ('123', '124'):
                 assert catalog.url(wid, 0, 'view')
                 assert catalog.url(wid, 1, 'thumb')
-            assert reads == [{'recover': False}]
+            assert reads == [{'verify_quarantine_payloads': False, 'recover': False}]
             assert catalog.get('123', 1, 'thumb').data
             assert len(reads) > 1
             source.execute(plan_for(source, '123:2'), operation_id='c' * 32)
@@ -384,7 +384,7 @@ def test_card_urls_share_one_generation_but_reads_still_check_quarantine(tmp_pat
 
 
 @pytest.mark.parametrize('damage,mode', [
-    ('zip_move', 'tags'), ('zip_corrupt', 'plain'),
+    ('zip_move', 'tags'), ('zip_corrupt', 'plain'), ('zip_bad_member', 'tags'),
     ('image_delete', 'plain'), ('image_corrupt', 'tags'),
     ('receipt_delete', 'tags'), ('receipt_corrupt', 'plain'), ('receipt_rewrite', 'filtered'),
     ('zip_move', 'filtered'), ('image_delete', 'empty_pool'),
@@ -422,12 +422,19 @@ def test_similarity_skips_damage_before_search_and_on_retry(tmp_path, damage, mo
             search = VerifiedSimilaritySearch(source, writer, lambda: library)
             filters = LibraryFilters() if mode in ('tags', 'plain') else LibraryFilters(include=('keep',))
             victim = paths['125']
-            if damage.startswith('zip'):
+            if damage == 'zip_bad_member':
+                victim = writer.author_storage.ledger / '125.json'
+            elif damage.startswith('zip'):
                 victim = tmp_path / 'tester(125).zip'
             elif damage.startswith('image'):
                 victim = next(victim.parent.glob('*.png'))
             original = victim.read_bytes()
-            if damage == 'receipt_rewrite':
+            if damage == 'zip_bad_member':
+                import json
+                entries = json.loads(original)
+                entries[sha256(paths['125'].read_bytes()).hexdigest()][1][0] = None
+                victim.write_text(json.dumps(entries), encoding='utf-8')
+            elif damage == 'receipt_rewrite':
                 info = victim.stat()
                 changed = original.replace(b'tester', b'edited')
                 assert changed != original
@@ -458,34 +465,26 @@ def test_similarity_skips_damage_before_search_and_on_retry(tmp_path, damage, mo
 
 
 @pytest.mark.parametrize('damage', ['receipt', 'zip'])
-def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, monkeypatch, damage):
-    from pixivvault_nicegui.discovery_similarity import verified_catalog
+def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, damage):
+    from pixivvault_nicegui.discovery_similarity import verified_catalog, SimilaritySourceChanged
     from pixivvault_nicegui.saved_media_guard import MediaVerificationState
-    from pixivvault_nicegui.similar_saved import SimilaritySourceError
 
     writer = open_writer(tmp_path)
     writer._media_verification = MediaVerificationState()
     try:
         relative = writer.run(Job(), Context())
         writer.catalog_snapshot_tolerant()
-        calls = []
-        read = writer._receipt
-
-        def track(*args, **kwargs):
-            calls.append(args[0])
-            return read(*args, **kwargs)
-
-        monkeypatch.setattr(writer, '_receipt', track)
-        with verified_catalog(writer, set()) as (_, allowed, used):
-            assert allowed == {('123', 1), ('123', 2)}
-            used.add('123')
-            assert not calls
-        assert calls == [relative]
-        with pytest.raises(SimilaritySourceError):
-            with verified_catalog(writer, set()) as (_, _, used):
+        assert writer._receipt_cache[relative][3]
+        excluded = set()
+        with pytest.raises(SimilaritySourceChanged):
+            with verified_catalog(writer, excluded) as (_, allowed, used):
+                assert allowed == {('123', 1), ('123', 2)}
                 used.add('123')
                 victim = writer.root / relative if damage == 'receipt' else tmp_path / 'tester(456).zip'
                 victim.write_bytes(b'{}')
+        assert excluded == {'123'}
+        with verified_catalog(writer, excluded) as (snapshot, allowed, _):
+            assert not allowed and not snapshot.receipts
     finally:
         writer.close()
 
