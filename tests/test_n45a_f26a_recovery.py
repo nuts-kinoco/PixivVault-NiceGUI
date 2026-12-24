@@ -79,8 +79,7 @@ async def test_failed_then_correct_authentication_discards_old_input(tmp_path,mo
         dialog.password_dialog.submit(True)
         await asyncio.wait_for(task,5)
         assert dialog.password.value==''
-        assert gate.status()['enabled']
-        assert [call[0] for call in transport.calls] == ['refresh', 'search']
+        assert gate.status()['enabled'] and not transport.calls
     finally:
         dialog.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)
