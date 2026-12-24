@@ -170,7 +170,8 @@ async def test_cancelled_learning_request_does_not_offer_retry_during_process_st
                 header.refresh()
                 assert '再起動' in view.candidate_status_body.text
                 assert not view.candidate_status_retry.visible
-                assert 'HTTP 429' in header.label.text and header.restart_guidance.visible
+                assert 'アクセス制限' in header.label.text and header.restart_guidance.visible
+                assert 'HTTP 429' in header.stop_reason.text
                 assert header.progress.visible and '中止しました' in header.progress.text
                 assert 'もう一度' not in header.progress.text
                 assert '再起動' in header.progress.text
@@ -199,7 +200,7 @@ async def test_durable_stop_does_not_turn_cancellation_into_process_restart(
         with view.client:
             header = RequestStatusView(SimpleNamespace(progress_snapshot=lambda: records), compact=True)
             try:
-                assert f'HTTP {status}' in header.label.text and not header.restart_guidance.visible
+                assert f'HTTP {status}' in header.stop_reason.text and not header.restart_guidance.visible
                 assert 'もう一度' in header.progress.text and '再起動' not in header.progress.text
             finally:
                 header.close()
