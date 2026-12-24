@@ -30,6 +30,62 @@ def _order_event(view: QueueView, job_id: str, action: str):
     })
 
 
+def test_pre_timestamp_queue_still_loads_and_invalid_timestamps_are_rejected(tmp_path):
+    from contextlib import closing
+    from pixivvault_nicegui.job_service import JobStorageError
+    from test_managed_download_services import terminal
+
+    path = tmp_path / 'old.sqlite'
+    with closing(JobService(lambda *_: 'saved', path)) as jobs:
+        original = jobs.enqueue('novel-export', '123:EPUB', operation_id='old-operation')
+        terminal(jobs, original.job_id)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE jobs SET payload=json_remove(payload, '$.enqueued_ns')")
+        db.execute("UPDATE job_history SET payload=json_remove(payload, '$.enqueued_ns')")
+    with closing(JobService(lambda *_: pytest.fail('unexpected replay'), path)) as jobs:
+        old, = jobs.snapshot()
+        assert old.job_id == original.job_id and old.state == 'done' and old.enqueued_ns == 0
+        assert jobs.enqueue('novel-export', '123:EPUB', operation_id='old-operation') == old
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE jobs SET payload=json_set(payload, '$.enqueued_ns', 'invalid')")
+    with pytest.raises(JobStorageError):
+        JobService(lambda *_: 'saved', path)
+
+
+@pytest.mark.asyncio
+async def test_new_completed_novel_precedes_old_images_across_pages_and_restart(tmp_path, monkeypatch):
+    from contextlib import closing
+    from pixivvault_nicegui.media_jobs import MediaJobs
+    from test_managed_download_services import terminal
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    client = Client(ui.page('/_queue_novel_history'))
+
+    def runner(job, context):
+        return 'saved'
+
+    try:
+        for restart in (False, True):
+            with closing(JobService(runner, tmp_path / 'images.sqlite')) as images, \
+                    closing(JobService(runner, tmp_path / 'novels.sqlite')) as novels:
+                if not restart:
+                    for number in range(QueueView.PAGE_SIZE):
+                        image = images.enqueue('pixiv-illust', str(100 + number))
+                        terminal(images, image.job_id)
+                    novel = novels.enqueue('novel-export', '123:EPUB', '小説')
+                    terminal(novels, novel.job_id)
+                services = SimpleNamespace(jobs=MediaJobs(images, novels), artworks=(), queue_log=None)
+                with client, closing(QueueView(services)) as view:
+                    assert next(iter(view.rows)) == novel.job_id
+                    if restart:
+                        latest = images.enqueue('pixiv-illust', '999')
+                        terminal(images, latest.job_id)
+                        view.refresh()
+                        assert list(view.rows)[:2] == [latest.job_id, novel.job_id]
+    finally:
+        client.delete()
+
+
 @pytest.mark.asyncio
 async def test_move_second_queued_forward_changes_display_and_execution_order(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "loop", asyncio.get_running_loop())

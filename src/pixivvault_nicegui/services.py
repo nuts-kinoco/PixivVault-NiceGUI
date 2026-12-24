@@ -547,6 +547,7 @@ class ApplicationServices:
         self.managed_schedule_runner = None
         self._automation_scheduler_completion = None
         self._automation_scheduler_owner = None
+        self._automation_initial_schedule = None
         self._automation_metadata_result = None
         self._automation_serial = 0
         # The author batch run ("実行 1 回") engine and its ledger: provisioned by enable_batch_runs.
@@ -6608,8 +6609,23 @@ class ApplicationServices:
             return False
         ledger = self.managed_scheduler
         try:
-            scope = AccountScope(ledger._bound_account(), self.live_client) if getattr(ledger, '_account_guard', False) else None
-            if scope is not None:
+            scope = None
+            if getattr(ledger, '_account_guard', False):
+                bound = ledger._bound_account()
+                if bound is None:
+                    # Before the first dispatch there is no history owner.
+                    # Allow only this pristine schedule to be displayed. Do not
+                    # bind the ledger or authorize receipts or notifications.
+                    state = ledger.snapshot()
+                    owner = None
+                    if (not ledger._unbound_unknown_schedule and state.last_status == 'never'
+                            and state.last_due_utc is None):
+                        account = getattr(self.live_client, '_verified_identity', None)
+                        owner = _scheduler_output_owner(ledger, self, account)
+                    self._automation_initial_schedule = (state, owner) if owner is not None else None
+                    return False
+                self._automation_initial_schedule = None
+                scope = AccountScope(bound, self.live_client)
                 scope.verify_current(self)
         except AccountMismatch:
             return False

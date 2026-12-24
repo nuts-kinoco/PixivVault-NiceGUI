@@ -20,7 +20,8 @@ def novel(action_stack, no_network):
     remote = SimpleNamespace(
         detail=dict(id='123', userId='456', title='Novel', userName='Author',
                     content='Text', bookmarkData=None),
-        reads=[], posts=[], response=WriteHTTPResponse(200, b'{"error":false,"body":{}}'))
+        reads=[], posts=[], delete_response=None,
+        response=WriteHTTPResponse(200, b'{"error":false,"body":{}}'))
 
     def get(request, *args):
         path = urlsplit(request.full_url).path
@@ -38,6 +39,8 @@ def novel(action_stack, no_network):
                 raise TimeoutError()
             return remote.response
         assert path == '/ajax/novels/bookmarks/delete'
+        if remote.delete_response is not None:
+            return remote.delete_response
         remote.detail['bookmarkData'] = None
         return WriteHTTPResponse(200, b'{"error":false}')
 
@@ -131,6 +134,30 @@ async def test_stopped_add_does_not_read_back_or_repeat(action_stack, novel, sta
     with pytest.raises(ActionNeedsReconciliation):
         await actions.execute(intent('add-novel-0002'))
     assert len(novel.reads) == len(novel.posts) == 1
+
+
+async def test_rejected_novel_delete_keeps_bookmark_and_does_not_replay(action_stack, novel):
+    novel.detail['bookmarkData'] = {'id': 9876543210}
+    novel.delete_response = WriteHTTPResponse(200, b'{"error":true}')
+    actions = action_stack.actions
+    remove = WriteIntent('delete-novel-0001', '7', '123', 'bookmark_delete', 'novel', '456', 0)
+    outcome = await actions.execute(remove)
+    assert outcome.status == 'rejected' and outcome.remote_state is True
+    assert (await actions.execute(remove)) == outcome
+    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'bookmark_id=9876543210')]
+
+
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_stopped_novel_delete_uses_original_form_once(action_stack, novel, status):
+    novel.detail['bookmarkData'] = {'id': 9876543210}
+    novel.delete_response = WriteHTTPResponse(status, b'{}')
+    actions = action_stack.actions
+    remove = WriteIntent('delete-novel-0001', '7', '123', 'bookmark_delete', 'novel', '456', 0)
+    outcome = await actions.execute(remove)
+    assert outcome.status == 'indeterminate' and outcome.write_result.http_status == status
+    with pytest.raises(ActionNeedsReconciliation):
+        await actions.execute(WriteIntent('delete-novel-0002', '7', '123', 'bookmark_delete', 'novel', '456', 0))
+    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'bookmark_id=9876543210')]
 
 
 @pytest.mark.parametrize('invalid', [True, 0, -1, 1.0, '01', 10**20, None])

@@ -579,28 +579,25 @@ class PreferencesView:
                             for guide_line in guide_lines:
                                 ui.label(guide_line).classes('pv-field-hint whitespace-pre-wrap break-all')
             self._sync_backup_controls()
-        if self.native_profile is None or self.export_legacy is not None or self.export_metadata is not None:
-            with settings_group('エクスポート', heading_testid='preferences-export-heading',
-                                collapsible=self.native_profile is not None, default_open=False) as export_section:
-                if export_section is not None:
-                    export_section.props['data-testid'] = 'preferences-export-details'
-                self.export_metadata_button = secondary_button(
-                    'DBを書き出す', self.run_metadata_export, icon='archive', outline=True, testid='preferences-export-metadata')
-                self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
-                ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
-                self.export_images = ui.expansion('画像付きエクスポート').props(
-                    'dense header-class=pv-focus-ring data-testid=preferences-export-images').classes('w-full pv-settings-expansion')
-                with self.export_images, DeferredSlot().mount_when_expanded(self.export_images):
-                    ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
-                    ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
-                    self.export_button = secondary_button(
-                        'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', outline=True, testid='preferences-export-db')
-                    self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
-                    self.export_unavailable = ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
-                with ui.column().classes('w-full gap-0 pv-hide-empty'):
-                    self.export_status=ui.label(self.export_message).classes('pv-compact-status').props('data-testid=preferences-export-status role=status')
-                    self.export_notices=ui.column().classes('w-full gap-0 pv-hide-empty')
-                self._sync_export_controls()
+        with settings_group('エクスポート', heading_testid='preferences-export-heading',
+                            collapsible=self.native_profile is not None, default_open=False) as export_section:
+            if export_section is not None:
+                export_section.props['data-testid'] = 'preferences-export-details'
+            self.export_metadata_button = secondary_button(
+                'DBを書き出す', self.run_metadata_export, icon='archive', outline=True, testid='preferences-export-metadata')
+            ui.label('作品メタデータを含むZIPを保存します（画像なし）。').classes('pv-field-hint')
+            self.export_images = ui.expansion('画像付きエクスポート').props(
+                'dense header-class=pv-focus-ring data-testid=preferences-export-images').classes('w-full pv-settings-expansion')
+            with self.export_images, DeferredSlot().mount_when_expanded(self.export_images):
+                ui.label('参照用データベース、作品メタデータ、指定した画像フォルダーをZIPに保存します。').classes('pv-field-hint')
+                ui.label('重複画像は1回だけ保存します。元のパスに戻す手順はZIP内の RESTORE_IMAGES.txt にあります。').classes('pv-field-hint')
+                self.export_button = secondary_button(
+                    'DBと画像をZIPへ保存', self.run_legacy_export, icon='archive', outline=True, testid='preferences-export-db')
+                self.export_unavailable = ui.label('この起動では参照用データベースと専用設定保存先の両方が必要です。').classes('pv-field-hint')
+            with ui.column().classes('w-full gap-0 pv-hide-empty'):
+                self.export_status=ui.label(self.export_message).classes('pv-compact-status').props('data-testid=preferences-export-status role=status')
+                self.export_notices=ui.column().classes('w-full gap-0 pv-hide-empty')
+            self._sync_export_controls()
 
         self._build_preference_group('詳細設定', groups.pop('詳細設定', ()))
         with settings_group('ブラウザ拡張機能', collapsible=True, default_open=False):
@@ -1008,9 +1005,16 @@ class PreferencesView:
 
     def _sync_export_controls(self):
         self.export_button.set_enabled(self.export_legacy is not None and not self.export_busy)
-        self.export_metadata_button.set_enabled(self.export_metadata is not None and not self.export_busy)
+        self.export_metadata_button.set_enabled(
+            not self.export_busy and (self.export_metadata is not None or self._missing_native_export_source()))
         self.export_unavailable.set_visibility(
             self.export_legacy is None and (self.startup_options is None or self._can_edit()))
+
+    def _missing_native_export_source(self):
+        # A dialog opened during startup can lose its callbacks on a
+        # generation change. Keep its actions disabled until reconnected.
+        return (self.startup_options is None and self.native_profile is not None and self._can_edit()
+                and self.export_metadata is None and self.export_legacy is None)
 
     async def _pick_backup_destination(self):
         if not self._can_edit() or self.backup_busy or self._backup_picking or self.pick_backup_folder is None or self.create_backup is None:
@@ -1165,7 +1169,9 @@ class PreferencesView:
     async def run_legacy_export(self, *, include_images=True):
         """Use one in-flight export per view for both archive choices."""
         export = self.export_legacy if include_images else self.export_metadata
-        if not self._can_edit() or self.export_busy or export is None:
+        if not self._can_edit() or self.export_busy:
+            return
+        if export is None and (include_images or not self._missing_native_export_source()):
             return
         self.export_busy=True
         self.export_notices.clear()
@@ -1176,6 +1182,8 @@ class PreferencesView:
         succeeded=False
         cleanup_warning=False
         try:
+            if export is None:
+                raise LegacyMetadataExportError("データベースファイルが見つかりません（db_path=''）")
             result=await asyncio.to_thread(export)
             cleanup_warning=bool(getattr(result,'cleanup_warning',False))
             prefix='[完了・一時フォルダーの後始末要確認]' if cleanup_warning else '[完了]'

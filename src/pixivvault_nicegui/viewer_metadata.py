@@ -17,6 +17,9 @@ class _PlainText(HTMLParser):
 
 
 def pixiv_url(identity, *, author=False):
+    if not author and type(identity) is str and identity.startswith('novel:'):
+        value = positive_id(identity.removeprefix('novel:'))
+        return f'https://www.pixiv.net/novel/show.php?id={value}' if value else None
     value=positive_id(identity)
     return ('https://www.pixiv.net/users/' if author else 'https://www.pixiv.net/artworks/')+value if value else None
 

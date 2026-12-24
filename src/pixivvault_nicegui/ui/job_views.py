@@ -669,6 +669,9 @@ class QueueView:
         if not self.failed_only:
             unfinished = [job for job in reversed(jobs) if job.state in UNFINISHED]
             finished = [job for job in jobs if job.state not in UNFINISHED]
+            # Match the original newest-first history across media, keeping
+            # dispatch order and the relative order of legacy rows intact.
+            finished.sort(key=lambda job: getattr(job, 'enqueued_ns', 0), reverse=True)
             return unfinished + finished
         return jobs
 

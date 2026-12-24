@@ -135,6 +135,41 @@ def test_failed_star_write_is_visible_and_keeps_download_star(tmp_path, monkeypa
         assert result is False and view.authors[0]["is_favorite"] is True and notices
 
 
+async def test_first_schedule_summary_after_verified_following_before_any_run(tmp_path):
+    from pixivvault_nicegui.ui.automation_dialog import summaries
+    from test_ac_library_search_20261119 import until
+
+    reader = Reader(A)
+    reader.close = lambda: None
+    services = ApplicationServices(live_client=reader, pixiv_download_root=tmp_path / 'managed',
+                                   following_sync_root=tmp_path / 'following', scheduler_wait_for_auth=True)
+    try:
+        waiting = '認証・フォロー情報の確認待ち'
+        assert summaries(services)['scheduler'].state == waiting
+        following = services.following_sync
+        assert not services.start_managed_scheduler_after_auth(A, following, reader=reader)
+        following.sync(reader)
+        assert services.start_managed_scheduler_after_auth(A, following, reader=reader)
+        runner = services.managed_schedule_runner
+        runner.settings_changed()
+        await until(lambda: runner.display_state is not None)
+        summary = summaries(services)['scheduler']
+        assert summary.state == '予定待ち'
+        assert summary.last is None and summary.next and not summary.failure
+        assert services.managed_scheduler._bound_account() is None
+        reader._verified_identity = B
+        assert summaries(services)['scheduler'].state == waiting
+        assert services.reconcile_managed_scheduler() is False
+        assert summaries(services)['scheduler'].state == waiting
+        reader._verified_identity = A
+        services.reconcile_managed_scheduler()
+        assert summaries(services)['scheduler'].state == '予定待ち'
+        reader._auth_epoch = 1
+        assert summaries(services)['scheduler'].state == waiting
+    finally:
+        services.close()
+
+
 def test_default_schedule_recovers_from_first_due_identity_failure_after_reopen(tmp_path):
     with resources(tmp_path) as (root, store, ledger, reader, svc):
         store.sync(reader)

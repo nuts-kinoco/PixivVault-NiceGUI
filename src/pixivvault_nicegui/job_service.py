@@ -16,7 +16,7 @@ import re
 import sqlite3
 import stat
 from threading import Condition, RLock, Thread, current_thread
-from time import monotonic
+from time import monotonic, time_ns
 from uuid import uuid4
 from .fs_paths import native_io_path, sqlite_readonly_uri
 
@@ -78,12 +78,20 @@ class JobSnapshot:
     paused_from: str | None = None
     control_revision: int = 1
     recovery_account: str | None = None
+    # Separate media ledgers have independent ordinals. Older rows have no timestamp.
+    enqueued_ns: int = 0
+
+    def __post_init__(self):
+        if type(self.enqueued_ns) is not int or not 0 <= self.enqueued_ns < 2**63:
+            raise ValueError("invalid job enqueue time")
 
 
 def _job_payload(job):
     fields = asdict(job)
     if job.recovery_account is None:
-        del fields['recovery_account']  # unchanged encoding for non-recovered jobs
+        del fields['recovery_account']
+    if not job.enqueued_ns:
+        del fields['enqueued_ns']
     return json.dumps(fields, ensure_ascii=True)
 
 
@@ -642,7 +650,7 @@ class JobService:
                 if terminal is None:
                     raise JobServiceError("job queue is full")
                 del jobs[terminal]
-            job = JobSnapshot(uuid4().hex, kind, target_id, title)
+            job = JobSnapshot(uuid4().hex, kind, target_id, title, enqueued_ns=time_ns())
             jobs[job.job_id] = job
             operations = dict(self._operations)
             if operation_id is not None:

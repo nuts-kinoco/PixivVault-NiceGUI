@@ -54,9 +54,14 @@ def summaries(services):
     ledger = services.managed_scheduler
     if schedule is not None and getattr(ledger, '_account_guard', False):
         owner = getattr(services, '_automation_scheduler_owner', None)
+        initial = getattr(services, '_automation_initial_schedule', None)
+        if initial is not None and initial[0] == schedule[0] and scheduler.display_failure is None:
+            owner = initial[1]
         following = services.following_sync
         if (owner is None or owner.following is not following or owner.epoch != following._owner_epoch
                 or owner.scope.reader is not services.live_client
+                or getattr(services.live_client, '_closed', False)
+                or owner.scope.epoch != getattr(services.live_client, '_auth_epoch', 0)
                 or owner.account_id != getattr(services.live_client, '_verified_identity', None)):
             schedule = None
     if services.managed_scheduler is None:

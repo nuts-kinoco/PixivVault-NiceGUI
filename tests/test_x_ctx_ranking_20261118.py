@@ -425,6 +425,8 @@ async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, 
             view.set_active(True)
             await view.load()
             work_id = 'novel:123'
+            link = by_key(view.gallery.cards[work_id], work_id, 'pixiv')
+            assert link['enabled'] and link['href'] == 'https://www.pixiv.net/novel/show.php?id=123'
             enabled = by_key(view.gallery.cards[work_id], work_id, 'queue')['enabled']
             if mode == 'no_writer':
                 assert not enabled
@@ -486,6 +488,10 @@ async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, 
                 assert failed.state == 'error'
             await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id)
             assert services.novel_jobs.current('123', fmt).author_id == '98'
+            if mode == 'default':
+                from pixivvault_nicegui.ui.job_views import QueueView
+                with closing(QueueView(services)) as queue:
+                    assert job.job_id in queue.rows
             if mode == 'change_format':
                 services.preferences.update({'novel_save_format': 'txt'},
                                             expected_revision=services.preferences.snapshot().revision)

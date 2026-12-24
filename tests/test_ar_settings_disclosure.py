@@ -150,7 +150,8 @@ async def test_cancelled_backup_chooser_never_starts_or_reuses_a_backup(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_native_expert_export_is_available_without_competing_with_backup(tmp_path, monkeypatch):
+@pytest.mark.parametrize('has_source', [True, False])
+async def test_native_expert_export_is_available_without_competing_with_backup(tmp_path, monkeypatch, has_source):
     from pixivvault_nicegui.native_profile import NativeProfileStore
     from pixivvault_nicegui.native_startup import NativeProfileBinding
 
@@ -162,9 +163,11 @@ async def test_native_expert_export_is_available_without_competing_with_backup(t
     try:
         with client:
             view = PreferencesView(services.preferences, native_profile=binding.create_view(allow_auth=False),
-                                   create_backup=services.create_lightweight_backup, export_metadata=lambda: None)
+                                   create_backup=services.create_lightweight_backup,
+                                   export_metadata=(lambda: None) if has_source else None)
             view.open()
             details = _find(view, 'preferences-export-details')
+            assert _find(view, 'preferences-export-heading').text == 'エクスポート'
             assert not details.value
             assert view.backup_button not in details.descendants()
             assert view.export_metadata_button in details.descendants()
@@ -173,6 +176,12 @@ async def test_native_expert_export_is_available_without_competing_with_backup(t
             details.open()
             assert view.export_metadata_button.enabled
             assert not view.export_images.value
+            if not has_source:
+                assert not view.export_button.enabled
+                await view.run_metadata_export()
+                assert view.export_status.text == "[失敗] データベースファイルが見つかりません（db_path=''）"
+                assert view.export_metadata_button.enabled
+                assert not (tmp_path / 'preferences' / 'exports').exists()
     finally:
         client.delete()
         binding.close()
