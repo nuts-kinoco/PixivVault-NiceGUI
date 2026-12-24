@@ -1043,6 +1043,8 @@ CSS += """
     color:#717780 !important;
   }
 }
+/* Light mode: muted is close to the normal text, so disabled controls need a paler one. */
+body.body--light :is(.q-btn, .q-item):is(:disabled, .disabled, [aria-disabled=true]) { --pv-muted:#717780; }
 """
 
 CSS += """
