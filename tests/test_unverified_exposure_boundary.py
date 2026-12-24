@@ -436,6 +436,8 @@ def test_low_level_saved_media_call_sites_are_audited():
             'novel_snapshot', 'ugoira_snapshot', 'export_media', 'export_media.verify')
     } | {
         ('managed_downloads.py', 'ManagedPixivDownloads.' + name) for name in (
+            # Compare only receipt.json with the already verified generation before ranking.
+            '_ranking_files_match',
             '__init__', '_verify_receipt', 'measure_active_receipt_bytes', '_read_saved_page_proof',
             '_recover_unindexed_author', '_remove_recovery_witness', '_cleanup_job_partials', '_run_locked')
     } | {

@@ -383,7 +383,82 @@ def test_card_urls_share_one_generation_but_reads_still_check_quarantine(tmp_pat
         writer.close()
 
 
-def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, monkeypatch):
+@pytest.mark.parametrize('damage,mode', [
+    ('zip_move', 'tags'), ('zip_corrupt', 'plain'),
+    ('image_delete', 'plain'), ('image_corrupt', 'tags'),
+    ('receipt_delete', 'tags'), ('receipt_corrupt', 'plain'), ('receipt_rewrite', 'filtered'),
+    ('zip_move', 'filtered'), ('image_delete', 'empty_pool'),
+    ('receipt_corrupt', 'no_query_embedding'),
+])
+def test_similarity_skips_damage_before_search_and_on_retry(tmp_path, damage, mode):
+    from contextlib import closing
+    import os
+    import sqlite3
+    import struct
+    from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
+    from pixivvault_nicegui.library_filters import LibraryFilters
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState
+    from pixivvault_nicegui.similar_saved import MODEL, SavedSimilaritySource
+
+    writer = open_writer(tmp_path, native=damage.startswith('zip'))
+    writer.resolve_record = lambda wid: replace(record(), remote_id=wid, author_id=wid)
+    writer._media_verification = MediaVerificationState()
+    with closing(writer):
+        ids = ('123', '124', '125')
+        paths = {wid: writer.root / writer.run(Job(wid), Context()) for wid in ids}
+        assert len(writer.catalog_snapshot_tolerant().receipts) == 3
+        library = SimpleNamespace(works=[SimpleNamespace(artwork=SimpleNamespace(
+            work_id=wid, tags=('broken' if wid == '125' else 'keep',), viewed=False)) for wid in ids])
+        embedded = {'empty_pool': ids[2:], 'no_query_embedding': ids[1:]}.get(mode, ids)
+        db = tmp_path / 'frozen.sqlite'
+        with closing(sqlite3.connect(db)) as con:
+            con.execute('CREATE TABLE work_embeddings(work_id TEXT,page INTEGER,kind TEXT,'
+                        'model TEXT,dim INTEGER,vec BLOB)')
+            con.executemany('INSERT INTO work_embeddings VALUES(?,1,?,?,2,?)',
+                            [(wid, kind, MODEL, struct.pack('<2f', 1., 0.))
+                             for wid in embedded for kind in ('composition', 'style')])
+            con.commit()
+        with closing(SavedSimilaritySource(db)) as source:
+            search = VerifiedSimilaritySearch(source, writer, lambda: library)
+            filters = LibraryFilters() if mode in ('tags', 'plain') else LibraryFilters(include=('keep',))
+            victim = paths['125']
+            if damage.startswith('zip'):
+                victim = tmp_path / 'tester(125).zip'
+            elif damage.startswith('image'):
+                victim = next(victim.parent.glob('*.png'))
+            original = victim.read_bytes()
+            if damage == 'receipt_rewrite':
+                info = victim.stat()
+                changed = original.replace(b'tester', b'edited')
+                assert changed != original
+                victim.write_bytes(changed)
+                os.utime(victim, ns=(info.st_atime_ns, info.st_mtime_ns))
+            elif damage.endswith('move'):
+                victim.rename(victim.with_suffix('.moved'))
+            elif damage.endswith('delete'):
+                victim.unlink()
+            else:
+                victim.write_bytes(b'{}')
+            for _ in range(2):
+                result = search.search('123', 1, filters, with_tags=mode == 'tags')
+                assert result['status'] == (mode if mode in ('empty_pool', 'no_query_embedding') else 'ok')
+                assert result['omitted_unverified'] == 1
+                assert result['pool_size'] == len(embedded) - 1
+                if mode == 'tags':
+                    assert result['tag_options'] == ['keep']
+                if result['status'] == 'ok':
+                    assert [key for key, _ in result['results']] == [('124', 1)]
+            assert search.page_available('124', 1)
+            assert not search.page_available('125', 1)
+            victim.write_bytes(original)
+            restored = search.search('123', 1, LibraryFilters(), with_tags=True)
+            assert restored['omitted_unverified'] == 0
+            assert restored['pool_size'] == len(embedded)
+            assert restored['tag_options'] == ['broken', 'keep']
+
+
+@pytest.mark.parametrize('damage', ['receipt', 'zip'])
+def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, monkeypatch, damage):
     from pixivvault_nicegui.discovery_similarity import verified_catalog
     from pixivvault_nicegui.saved_media_guard import MediaVerificationState
     from pixivvault_nicegui.similar_saved import SimilaritySourceError
@@ -409,7 +484,8 @@ def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, mo
         with pytest.raises(SimilaritySourceError):
             with verified_catalog(writer, set()) as (_, _, used):
                 used.add('123')
-                (writer.root / relative).write_bytes(b'{}')
+                victim = writer.root / relative if damage == 'receipt' else tmp_path / 'tester(456).zip'
+                victim.write_bytes(b'{}')
     finally:
         writer.close()
 

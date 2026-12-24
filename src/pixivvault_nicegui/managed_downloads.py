@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
+from functools import lru_cache
 import hashlib
 import json
 import logging
@@ -222,11 +223,20 @@ class ManagedPageIdentity:
     work_state_token: str
 
 
+@lru_cache(maxsize=1024)
+def _path_chain(absolute: str):
+    # Cache only path construction, never a stat or a trust decision.
+    # Key by exact spelling (Windows Path equality folds case).
+    path = native_io_path(absolute)
+    return (path, *path.parents)
+
+
 def _safe_path(path: Path, *, file: bool = False) -> None:
     # Validate the same spelling used by filesystem I/O. Long native paths
     # still traverse every parent through lstat and retain the reparse fence.
-    path = native_io_path(path)
-    for item in (path, *path.parents):
+    spelling = os.fspath(path)
+    chain = _path_chain(spelling if os.path.isabs(spelling) else str(Path(path).absolute()))
+    for item in chain:
         try:
             info = item.lstat()
         except FileNotFoundError:
@@ -235,11 +245,18 @@ def _safe_path(path: Path, *, file: bool = False) -> None:
             raise ManagedDownloadError("managed storage link rejected")
         if getattr(info, "st_file_attributes", 0) & 0x400:
             raise ManagedDownloadError("managed storage reparse point rejected")
-        if item == path and file:
+        if item is chain[0] and file:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ManagedDownloadError("managed file rejected")
         elif not stat.S_ISDIR(info.st_mode):
             raise ManagedDownloadError("managed directory rejected")
+
+
+def _matches_file_stat(path, expected):
+    info = os.lstat(path)
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and not getattr(info, 'st_file_attributes', 0) & 0x400
+            and (info.st_size, info.st_mtime_ns, info.st_ino) == tuple(expected))
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -1270,15 +1287,50 @@ class ManagedPixivDownloads:
             self.flush_verify_cache()
         return verified, tuple(unreadable), interrupted
 
-    def _ranking_inputs(self):
-        """Tentative input only. verified_catalog must re-read the files before publication."""
+    def _ranking_files_match(self, relative, cached):
+        """Reject stale inputs before ranking, even outside the current filter.
+
+        Probe only the files from the full verification. The publication
+        pass still checks the complete listing and resolves live bindings.
+        """
+        (mtime, files), bound = cached[0]
+        path = native_io_path(self.root / relative)
+        try:
+            # Receipt edits can preserve both size and modification time.
+            if _read_bounded(path, MAX_RECEIPT_BYTES) != cached[1]:
+                return False
+            if path.parent.lstat().st_mtime_ns != mtime:
+                return False
+            for name, *expected in files:
+                if name != 'receipt.json' and not _matches_file_stat(path.parent / name, expected):
+                    return False
+            # A multi-page ZIP has one physical file. Linked bookmark
+            # pairs need their normal ownership check.
+            if any(len(row) != 7 for row in bound):
+                return False
+            for source, *expected in {row[3:] for row in bound}:
+                if not _matches_file_stat(source, expected):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _ranking_snapshot(self, *, recheck):
+        """Revalidate changed files only for already verified generations.
+
+        Keep startup verification and persistence separate. A metadata-only
+        read would treat a rewritten receipt as a pending generation and
+        accept changed image bytes without checking their digest.
+        """
         snapshot, _ = self._catalog_snapshot_tolerant(
-            verify_pages=False, verified_only=True, ranking_inputs=True)
+            verify_pages=False, verified_only=True, ranking=True, recheck=recheck)
         return snapshot
 
     def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False,
-                                   ranking_inputs=False):
+                                   ranking=False, recheck=False):
         from .saved_media_guard import verification_state
+        ranking_inputs = ranking and not recheck
+        check_pages = verify_pages or ranking
         verification = verification_state(self) if verified_only else None
         for _ in range(3):
             if self.closed:
@@ -1311,7 +1363,8 @@ class ManagedPixivDownloads:
                     # Decode a private copy, never share a mutable receipt.
                     cached = (getattr(self, '_receipt_cache', {}).get(relative)
                               if ranking_inputs else None)
-                    if cached and cached[3] and cached[2] == generation[1]:
+                    if (cached and cached[3] and cached[2] == generation[1]
+                            and self._ranking_files_match(relative, cached)):
                         receipt = json.loads(cached[1], object_pairs_hook=_json_unique)
                         digest, present = cached[2], True
                     else:
@@ -1321,7 +1374,7 @@ class ManagedPixivDownloads:
                                 relative, wid, before['exclusions'].get(wid, {}))
                         else:
                             receipt, digest = self._receipt(
-                                relative, verify_pages=verify_pages, use_cache=True,
+                                relative, verify_pages=check_pages, use_cache=True,
                                 persist_cache=bool(verify_pages))
                             present = True
                 except ManagedDownloadError as error:
@@ -1331,7 +1384,7 @@ class ManagedPixivDownloads:
                         raise
                     if type(error) is not ManagedDownloadError or getattr(error, 'store_level', False):
                         raise
-                    if verify_pages:
+                    if check_pages:
                         self._invalidate_disk_verify_entry(relative)
                     unreadable.append(UnreadableManagedWork(wid, _unreadable_reason(error), rel_text))
                     continue
@@ -1342,7 +1395,7 @@ class ManagedPixivDownloads:
                 if verified_only and not verification.is_verified_generation('image', wid, generation):
                     continue
                 if receipt['work_id'] != wid or digest != entry.get('sha256'):
-                    if verify_pages:
+                    if check_pages:
                         self._invalidate_disk_verify_entry(relative)
                     unreadable.append(UnreadableManagedWork(wid, '領収書不整合', rel_text))
                     continue
@@ -1351,8 +1404,8 @@ class ManagedPixivDownloads:
                 else:
                     unreadable.append(UnreadableManagedWork(wid, 'ページ欠損', rel_text))
                     repairable.append((relative, receipt, digest))
-            # A private decode from one copy-on-write journal view cannot
-            # mix revisions. Disk reads still need both ends of the scan.
+            # Probing the pinned files cannot add rows from another
+            # revision. A fallback receipt lookup needs both ends of the scan.
             after = before if pinned_only else self._generations.state_snapshot()
             if self.closed:
                 raise ManagedDownloadError('managed catalog snapshot changed')

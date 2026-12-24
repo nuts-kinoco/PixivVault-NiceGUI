@@ -66,9 +66,14 @@ def verified_catalog(writer, history, *, allowed_page_keys=None):
         raise SimilaritySourceError()
     # Reuse verified receipt bytes only before ranking. After any work has
     # contributed, every subsequent read must check disk for damage.
-    inputs = getattr(writer, '_ranking_inputs', None)
-    snapshot = (inputs() if inputs is not None and state is not None and not history
-                else writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
+    ranking = getattr(writer, '_ranking_snapshot', None) if state is not None else None
+
+    def read(*, recheck):
+        if ranking is not None:
+            return ranking(recheck=recheck)
+        return writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+
+    snapshot = read(recheck=bool(history))
     _fail_on_damage(snapshot, state, history)
     before = _generations(snapshot, state)
     allowed = _pages(before) if state is not None else allowed_page_keys
@@ -84,7 +89,7 @@ def verified_catalog(writer, history, *, allowed_page_keys=None):
         moved = False
 
     history.update(used)
-    later = writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    later = read(recheck=True)
     _fail_on_damage(later, state, history)
     current = verification_state(writer)
     if current is not state:
@@ -210,7 +215,9 @@ class VerifiedSimilaritySearch:
         if self.writer is None or verification_state(self.writer) is None:
             return False
         state = verification_state(self.writer)
-        snapshot = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+        ranking = getattr(self.writer, '_ranking_snapshot', None)
+        snapshot = (ranking(recheck=True) if ranking is not None
+                    else self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
         return (verification_state(self.writer) is state
                 and (work_id, page) in verified_pages(snapshot, state))
 
