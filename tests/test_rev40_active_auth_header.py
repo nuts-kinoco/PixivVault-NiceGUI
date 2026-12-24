@@ -164,8 +164,9 @@ async def test_saved_extension_selection_does_not_make_old_same_account_reader_r
     binding._configured_cookie = lambda: Path('new-generated-selection')
     binding.cookie_replaced_since_launch = lambda: True
 
-    async def fake_existing_auth_check(cookie, *, imported):
+    async def fake_existing_auth_check(cookie, *, imported, ordinary_startup, startup_followup):
         assert imported
+        assert not ordinary_startup and startup_followup == []
         binding._publish_auth(NativeAuthResult('verified'),True,identity=('17',29))
         return NativeAuthResult('verified'), None
     monkeypatch.setattr(binding,'_check_authentication_with_identity',fake_existing_auth_check)
