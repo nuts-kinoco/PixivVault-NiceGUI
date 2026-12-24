@@ -245,7 +245,7 @@ def test_bookmark_media_jobs(tmp_path, kind):
     services.managed_downloads = writer
     services._media_admission_lock = RLock()
     services.jobs = None
-    for name in ('_save_read_checkpoint', '_assert_media_capacity', '_media_capacity_available',
+    for name in ('_require_save_admission', '_save_read_checkpoint', '_assert_media_capacity', '_media_capacity_available',
                  'enqueue_novel_export', 'enqueue_ugoira_selection'):
         setattr(services, name, getattr(ApplicationServices, name).__get__(services))
     services.author_media = object.__new__(AuthorMediaService)
