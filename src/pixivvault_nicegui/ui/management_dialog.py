@@ -131,7 +131,7 @@ def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediat
         const origin = window.pvFocus.originOf(surface);
         const atViewport = window.pvFocus.viewportVersion();
         const restore = () => {{
-            const rect = origin?.getBoundingClientRect();
+            const rect = surface?.pvPreserveOriginScroll ? origin?.getBoundingClientRect() : null;
             if (surface?.pvPreserveOriginScroll && window.pvFocus.valid(origin) && rect &&
                 rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth) {{
                 origin.focus({{preventScroll:true}});
