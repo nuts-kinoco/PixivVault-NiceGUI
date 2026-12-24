@@ -45,14 +45,16 @@ async def test_library_viewer_author_from_legacy_database(tmp_path, author_id):
             view.open_page('demo-0001', 0)
             assert view._viewer_state.viewer_open
             handler = next(x.handler for x in view.viewer.author_button._event_listeners.values() if x.type == 'click')
-            assert view.viewer.author_button.enabled
-            await handler(None)
             if author_id:
-                assert view._author_browser is not None and view._author_browser.visible
-                assert reader.authors == [('91', 'interactive')]
+                assert view.viewer.author_button.enabled
+                await handler(None)
+                assert not view._viewer_state.viewer_open
+                assert view.state.selected_author_id == '91'
+                assert reader.authors == []
             else:
-                assert '作者IDが不明' in view.viewer.action_status.text
-                assert view.viewer.action_status.visible
+                assert not view.viewer.author_button.enabled
+                assert view._viewer_state.viewer_open
+                assert reader.authors == []
             view.close()
     finally:
         client.delete()
@@ -79,8 +81,9 @@ async def test_library_viewer_opens_saved_author_without_public_reader(tmp_path)
             assert view.viewer.author_button.enabled
             handler = next(x.handler for x in view.viewer.author_button._event_listeners.values() if x.type == 'click')
             await handler(None)
-            assert view._author_browser is not None and view._author_browser.visible
-            assert view._author_browser._shelf_mode == 'saved'
+            assert not view._viewer_state.viewer_open
+            assert view.state.selected_author_id == '91'
+            assert view._author_browser is None
             view.close()
     finally:
         client.delete()
@@ -128,8 +131,8 @@ def test_library_author_click_in_edge(tmp_path):
                 page.get_by_test_id('library-author-open').first.click(timeout=10000)
                 page.locator('.pv-library-page-card').first.click(timeout=10000)
                 page.get_by_test_id('viewer-author-open').click(timeout=10000)
-                page.get_by_test_id('author-browse-overlay').wait_for(state='visible', timeout=10000)
-                assert page.get_by_test_id('author-tab-saved').get_attribute('aria-pressed') == 'true'
+                page.locator('.pv-viewer-overlay').wait_for(state='hidden', timeout=10000)
+                page.locator('.pv-library-page-card').first.wait_for(state='visible', timeout=10000)
             finally:
                 browser.close()
     finally:

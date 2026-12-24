@@ -56,7 +56,7 @@ async def test_library_selection_pins_fresh_detail_without_replacing_bookmarks(t
             assert chosen == [source.detail]
             assert services._managed_job_records[job.job_id] == source.detail
             assert services.download_candidates() == (bookmark,)
-            assert not services._direct_download_candidates and not services._author_owned_pins
+            assert not services._direct_download_candidates and not services._author_download_candidates
             before = len(source.calls)
             replay = await services.save_explicit_work('202', view._download_operations['202'])
             assert replay.job_id == job.job_id and len(source.calls) == before

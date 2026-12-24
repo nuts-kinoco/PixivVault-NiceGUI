@@ -205,7 +205,7 @@ def test_similar_view_cancels_previous_search_when_superseded():
         client.delete()
 
 
-def test_one_filter_choice_runs_one_search_through_real_event_dispatch():
+def test_one_filter_choice_runs_one_search_through_real_event_dispatch(monkeypatch):
     """NiceGUI dispatches the other side's programmatic change later (Dots review 12-23)."""
     from nicegui import core
     calls = []
@@ -225,7 +225,7 @@ def test_one_filter_choice_runs_one_search_through_real_event_dispatch():
                 await asyncio.sleep(0)
                 await asyncio.wait_for(view._wait_for_search(view._search_task), timeout=2)
             async def exercise():
-                core.loop = asyncio.get_running_loop()
+                monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
                 await view.show('1', 'Example', 1)
                 view.filter_include.set_value(['ｂｌｕｅ', 'red']); await idle()
                 calls.clear()
