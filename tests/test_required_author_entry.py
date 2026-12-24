@@ -88,7 +88,7 @@ async def test_gallery_context_opens_author_and_rejects_hidden_card():
     try:
         with client:
             view=GalleryView(s)
-            buttons=[x for x in view.cards[art.work_id].descendants() if x.props.get('data-testid')=='gallery-author-open']
+            buttons=[entry for entry in view.cards[art.work_id].data['menu'] if entry['testid']=='gallery-author-open' and entry['enabled']]
             assert len(buttons)==1
             await view.open_card_author(art,view.state)
             assert view._author_browser.author_id=='91'
@@ -110,7 +110,7 @@ async def test_bookmark_author_context_uses_only_current_visible_card():
             state=BookmarkState(local=(),cached_remote=(art,))
             view=BookmarkView(state,on_author=lambda item:opened.append(item))
             view.render()
-            assert any(x.props.get('data-testid')=='bookmark-author-open' for x in view.cards[art.work_id].descendants())
+            assert any(entry['testid']=='bookmark-author-open' and entry['enabled'] for entry in view.cards[art.work_id]['menu'])
             token=view._session
             assert await view.open_author(art.work_id,token)
             assert opened==[art]

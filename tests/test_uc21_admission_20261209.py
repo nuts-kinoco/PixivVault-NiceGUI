@@ -24,9 +24,10 @@ async def test_orphan_and_eight_operations_allow_five_page_bookmark(tmp_path):
         record = replace(original, remote_id='204', page_count=5)
         services._managed_requests.store('orphan', record)
         assert len(services.static_jobs.accepted_operations()) == 8
-        # Admission validation uses the same selected bookmark candidate path.
-        services.download_candidates = lambda owner=None: (record,)
-        job = await asyncio.to_thread(services.enqueue_managed_download, record, 'orphan')
+        # Register the selected record through the real owner admission path.
+        owner = 'a' * 32
+        services.remember_managed_work_id(owner, record)
+        job = await asyncio.to_thread(services.enqueue_managed_download, record, 'orphan', owner=owner)
         assert job.target_id == record.work_id
         assert len(services.static_jobs.accepted_operations()) == 9
     finally:
@@ -74,7 +75,7 @@ async def test_pre_admission_failure_logs_stage_without_private_text(tmp_path, m
         elif stage == 'source':
             services.legacy_author_bridge = SimpleNamespace(assert_source_unchanged=fail)
         elif stage == 'candidate':
-            monkeypatch.setattr(services, 'download_candidates', lambda **_: ())
+            monkeypatch.setattr(services, 'bookmark_download_candidates', lambda: ())
         else:
             await asyncio.to_thread(services.enqueue_managed_download, record, 'previous')
             monkeypatch.setattr(services._managed_requests, 'equivalent', lambda *_: False)

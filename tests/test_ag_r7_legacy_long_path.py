@@ -22,7 +22,7 @@ def test_independent_long_root_get_services(tmp_path):
     from pixivvault_nicegui.services import get_services, _APP_KEY
     (tmp_path / 'legacy').mkdir()
     source = tmp_path / 'legacy' / 'source.sqlite'
-    root = tmp_path / ('l' * 110)
+    root = tmp_path / ('l' * max(110, 181 - len(str(tmp_path))))
     images = tmp_path / 'images'
     root.mkdir()
     images.mkdir()

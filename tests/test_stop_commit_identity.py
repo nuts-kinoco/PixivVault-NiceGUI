@@ -52,7 +52,8 @@ def test_pre_send_failure_does_not_revoke_identity(tmp_path, monkeypatch, failur
             reader, local, shared, paths, _):
         proof = AccountScope('55', reader)
 
-        def refuse():
+        def refuse(*, recoverable_read=False):
+            assert recoverable_read is True
             raise failure('synthetic refusal before dispatch')
 
         monkeypatch.setattr(shared, '_begin_inflight', refuse)

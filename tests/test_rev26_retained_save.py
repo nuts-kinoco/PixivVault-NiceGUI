@@ -149,6 +149,7 @@ def test_direct_retained_novel_ugoira_and_exact_replay_do_not_share_predecessor(
           novel_jobs=S(jobs=owner,enqueue=lambda intent,op:queued.append(('novel',op))),
           ugoira=S(jobs=owner,enqueue_selection=lambda sel,op,**kw:queued.append(('ugoira',op))),
           **retained_services())
+    svc._require_save_admission = ApplicationServices._require_save_admission.__get__(svc)
     novel=S(work_id='2',author_id='1',expected_relative_receipt=None,output_format='EPUB',
             chapter_ids=(),target='novel target')
     active=S(spec=dict(work_id='2',author_id='1',output='gif',update_date=PAYLOAD['update_date'],

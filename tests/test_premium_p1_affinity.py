@@ -18,7 +18,11 @@ def stack(tmp_path):
             offset=params.get('offset',0)
             account=int(token.rsplit('-',1)[1])
             return {'illusts':[row(account*1000+offset+i) for i in range(30)],'next_url':'next'}
-        def ranking(self, token, **params): return self.search(token,params)
+        def ranking(self, token, **params):
+            result = self.search(token, params)
+            offset = params.get('offset', 0)
+            result['next_url'] = f'https://app-api.pixiv.net/v1/illust/ranking?offset={offset + 30}'
+            return result
     transport=Transport()
     service=ExternalVaultService(tmp_path/'v',crypto=FixtureCrypto(),transport=transport,clock=lambda:1000)
     service.initialize('synthetic-password','1\n2','synthetic-signing')

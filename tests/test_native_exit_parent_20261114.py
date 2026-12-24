@@ -77,6 +77,7 @@ def test_parent_to_real_executor_and_dedicated_pipe(monkeypatch):
     from nicegui import core
     from nicegui.native import native, native_mode
     from pixivvault_nicegui.native_tray_exit import install_owned_tray_exit
+    monkeypatch.setattr("pixivvault_nicegui.native_tray_exit._confirm_exit", lambda window, *, active: window.create_confirmation_dialog(active))
     class Native:
         def __init__(self):self.start_args={};self.main_window=object();self.events={}
         def on(self,name,callback):self.events[name]=callback

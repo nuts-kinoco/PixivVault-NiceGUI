@@ -58,7 +58,7 @@ async def test_restarted_locked_vault_shows_choices_and_unlock_instructions(tmp_
     vault = services.external_vault = ExternalVaultService(
         root, crypto=FixtureCrypto(), transport=transport, clock=lambda: 1000)
     vault.premium_authorization = SimpleNamespace(
-        status=lambda: {'enabled': True}, require_enabled=lambda: None)
+        status=lambda: {'enabled': True}, require_enabled=lambda: None, require_borrow_authorized=lambda: None)
 
     class Own(OwnReader):
         def close(self):

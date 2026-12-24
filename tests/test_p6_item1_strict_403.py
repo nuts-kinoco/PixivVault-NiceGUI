@@ -156,7 +156,7 @@ def test_unknown_403_has_already_stopped_on_late_cleanup(tmp_path, monkeypatch):
         return 403, "application/json", b'{"error":true}', {}
 
     with session(tmp_path, monkeypatch, refuse) as (reader, local, shared, paths, _):
-        request = shared.request
+        request = shared._plain_read_request
         injections = []
 
         @contextmanager
@@ -171,7 +171,7 @@ def test_unknown_403_has_already_stopped_on_late_cleanup(tmp_path, monkeypatch):
                 raise
 
         with monkeypatch.context() as patch:
-            patch.setattr(shared, "request", inject)
+            patch.setattr(shared, "_plain_read_request", inject)
             with pytest.raises(ManagedNetworkStopped) as stopped:
                 get(reader)
         assert injections == [403]

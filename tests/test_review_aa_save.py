@@ -36,14 +36,14 @@ async def test_resume_bookmarks_waits_for_real_list_get(tmp_path, monkeypatch, h
     port = BookmarkPort([remote('101')], hold=True)
     engine, ledger, following, _ = engine_for(tmp_path, port)
     services.batch_runs = engine
-    load = reader.get_bookmarked_works
+    load = reader.bookmark_save_rows
 
     def after_preflight(*args, **kwargs):
         reached_list.set()
         assert allow_get.wait(5)
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(reader, 'get_bookmarked_works', after_preflight)
+    monkeypatch.setattr(reader, 'bookmark_save_rows', after_preflight)
     port.verify_author_scope = lambda scope: scope.verify_current(services)
     refused = observe_busy(monkeypatch)
     if handoff == 'fresh-loop-context':

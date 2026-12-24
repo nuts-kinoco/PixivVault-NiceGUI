@@ -145,9 +145,9 @@ async def test_seven_states_with_real_ranking_view(monkeypatch):
             (False, False, False, True, False, False, False, False, 'OFF'),
             (False, True, False, True, False, True, False, False, '資格を確認中'),
             (True, False, False, True, False, True, False, False, '接続状態を確認'),
-            (True, False, True, False, False, True, False, True, ''),
-            (True, False, True, True, False, True, True, True, ''),
-            (True, False, True, True, True, True, True, True, ''),
+            (True, False, True, False, False, True, False, False, ''),
+            (True, False, True, True, False, True, True, False, ''),
+            (True, False, True, True, True, True, True, False, ''),
             (False, False, False, True, False, False, False, False, 'OFF'),
         ]
         for enabled, pending, ready, tag, page, header, fetch, r18, guidance in cases:
