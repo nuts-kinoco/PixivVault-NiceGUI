@@ -78,20 +78,31 @@ class JobSnapshot:
     paused_from: str | None = None
     control_revision: int = 1
     recovery_account: str | None = None
-    # Separate media ledgers have independent ordinals. Older rows have no timestamp.
-    enqueued_ns: int = 0
 
-    def __post_init__(self):
-        if type(self.enqueued_ns) is not int or not 0 <= self.enqueued_ns < 2**63:
-            raise ValueError("invalid job enqueue time")
+
+def _new_job_id():
+    # Time-ordered (UUIDv7 layout) so queues can be merged across media ledgers
+    # without changing the stored row format.
+    millis, rest = divmod(time_ns(), 1_000_000)
+    return f"{millis:012x}7{rest * 4096 // 1_000_000:03x}{uuid4().hex[16:]}"
+
+
+def job_created_order(job_id):
+    """Sort key of a job id; ids issued before time ordering sort as oldest."""
+    return int(job_id[:12] + job_id[13:16], 16) if job_id[12] == "7" else 0
+
+
+def _decode_job(payload):
+    fields = json.loads(payload)
+    if type(fields) is dict:
+        fields.pop('enqueued_ns', None)  # written only by unreleased 2026-12-25 builds
+    return JobSnapshot(**fields)
 
 
 def _job_payload(job):
     fields = asdict(job)
     if job.recovery_account is None:
-        del fields['recovery_account']
-    if not job.enqueued_ns:
-        del fields['enqueued_ns']
+        del fields['recovery_account']  # unchanged encoding for non-recovered jobs
     return json.dumps(fields, ensure_ascii=True)
 
 
@@ -223,7 +234,7 @@ class _Store:
             for job_id, payload in self.connection.execute("SELECT job_id,payload FROM jobs ORDER BY ordinal"):
                 if len(payload) > 8192:
                     raise ValueError()
-                job = JobSnapshot(**json.loads(payload))
+                job = _decode_job(payload)
                 if (job.job_id != job_id or not re.fullmatch(r"[a-f0-9]{32}", job_id)
                         or job.state not in STATES or type(job.attempt) is not int or job.attempt < 1
                         or type(job.revision) is not int or job.revision < 1
@@ -246,7 +257,7 @@ class _Store:
             bound={jid for jid,_ in bindings}
             for jid,payload in self.connection.execute('SELECT job_id,payload FROM job_history'):
                 if len(payload)>8192:raise ValueError()
-                item=JobSnapshot(**json.loads(payload))
+                item=_decode_job(payload)
                 if (item.job_id!=jid or jid not in bound or item.state not in ('done','error','stopped')
                     or type(item.attempt) is not int or item.attempt<1
                     or type(item.revision) is not int or item.revision<1
@@ -650,7 +661,7 @@ class JobService:
                 if terminal is None:
                     raise JobServiceError("job queue is full")
                 del jobs[terminal]
-            job = JobSnapshot(uuid4().hex, kind, target_id, title, enqueued_ns=time_ns())
+            job = JobSnapshot(_new_job_id(), kind, target_id, title)
             jobs[job.job_id] = job
             operations = dict(self._operations)
             if operation_id is not None:

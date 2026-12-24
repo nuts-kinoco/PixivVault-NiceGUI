@@ -30,26 +30,26 @@ def _order_event(view: QueueView, job_id: str, action: str):
     })
 
 
-def test_pre_timestamp_queue_still_loads_and_invalid_timestamps_are_rejected(tmp_path):
+def test_queue_rows_keep_the_stored_format_and_old_rows_sort_oldest(tmp_path):
     from contextlib import closing
-    from pixivvault_nicegui.job_service import JobStorageError
+    from pixivvault_nicegui.job_service import job_created_order
     from test_managed_download_services import terminal
 
     path = tmp_path / 'old.sqlite'
     with closing(JobService(lambda *_: 'saved', path)) as jobs:
-        original = jobs.enqueue('novel-export', '123:EPUB', operation_id='old-operation')
-        terminal(jobs, original.job_id)
+        first = jobs.enqueue('novel-export', '123:EPUB', operation_id='first')
+        terminal(jobs, first.job_id)
+        second = jobs.enqueue('novel-export', '124:EPUB', operation_id='second')
+        terminal(jobs, second.job_id)
+    assert job_created_order(second.job_id) > job_created_order(first.job_id) > 0
+    assert job_created_order('0123456789ab4def8123456789abcdef') == 0
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("UPDATE jobs SET payload=json_remove(payload, '$.enqueued_ns')")
-        db.execute("UPDATE job_history SET payload=json_remove(payload, '$.enqueued_ns')")
+        keys = {row[0] for row in db.execute("SELECT key FROM jobs, json_each(jobs.payload)")}
+        assert keys == {'job_id', 'kind', 'target_id', 'title', 'state', 'done', 'total', 'revision',
+                        'attempt', 'error_code', 'result', 'paused_from', 'control_revision'}
+        db.execute("UPDATE jobs SET payload=json_set(payload, '$.enqueued_ns', 1)")
     with closing(JobService(lambda *_: pytest.fail('unexpected replay'), path)) as jobs:
-        old, = jobs.snapshot()
-        assert old.job_id == original.job_id and old.state == 'done' and old.enqueued_ns == 0
-        assert jobs.enqueue('novel-export', '123:EPUB', operation_id='old-operation') == old
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute("UPDATE jobs SET payload=json_set(payload, '$.enqueued_ns', 'invalid')")
-    with pytest.raises(JobStorageError):
-        JobService(lambda *_: 'saved', path)
+        assert {job.job_id for job in jobs.snapshot()} == {first.job_id, second.job_id}
 
 
 @pytest.mark.asyncio

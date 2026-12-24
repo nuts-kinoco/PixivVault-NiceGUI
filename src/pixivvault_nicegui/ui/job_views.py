@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from nicegui import ui
 
-from ..job_service import UNFINISHED
+from ..job_service import UNFINISHED, job_created_order
 from ..media_jobs import MediaJobs
 from ..job_failure import job_failure_text
 from ..failed_records_state import CATEGORIES, classify_reason, _csv_safe
@@ -671,7 +671,7 @@ class QueueView:
             finished = [job for job in jobs if job.state not in UNFINISHED]
             # Match the original newest-first history across media, keeping
             # dispatch order and the relative order of legacy rows intact.
-            finished.sort(key=lambda job: getattr(job, 'enqueued_ns', 0), reverse=True)
+            finished.sort(key=lambda job: job_created_order(job.job_id), reverse=True)
             return unfinished + finished
         return jobs
 
