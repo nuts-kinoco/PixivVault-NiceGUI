@@ -180,7 +180,8 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             spec=self._spec(job.target_id)
             current=self.current(spec['work_id'],spec['output'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
-            result=super().run(job,context)
+            # Publish the verified mark only after this owner's own checks below.
+            result=self._run_generation(job,context)
             context.checkpoint()
             current=self.current(spec['work_id'],spec['output'])
             if (None if current is None else current['proof'])!=spec['predecessor']: raise ManagedUgoiraError()
