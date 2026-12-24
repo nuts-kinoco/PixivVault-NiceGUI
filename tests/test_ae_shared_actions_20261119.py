@@ -16,7 +16,7 @@ async def test_owned_cache_clear_reports_disk_count_empty_and_regeneration(tmp_p
     from pixivvault_nicegui.remote_media import RemoteBookmarkImages
     from pixivvault_nicegui.shared_image_cache import DiskThumbnailCache, SharedImageCache
     from pixivvault_nicegui.ui.preferences_view import PreferencesView
-    from test_viewer_review_20261129 import CountingClient, _record
+    from test_viewer_speed_cache_20261128 import CountingClient, _record
 
     image = BytesIO()
     Image.new('RGB', (2, 2)).save(image, format='PNG')
