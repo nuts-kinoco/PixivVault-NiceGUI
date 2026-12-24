@@ -287,6 +287,12 @@ def test_near_duplicate_five_medium_images_are_visible_in_one_row(browser_page, 
     group = panel.get_by_test_id('duplicate-near-group').first
     thumbnails = group.get_by_test_id('duplicate-thumbnail')
     expect(thumbnails).to_have_count(5)
+    assert group.evaluate('''node => {
+        for (let e = node; e; e = e.parentElement) {
+            if (e.scrollWidth > e.clientWidth + 1) return false;
+        }
+        return true;
+    }''')
     assert '+5枚' in group.inner_text()
     boxes = thumbnails.evaluate_all('nodes => nodes.map(node => node.getBoundingClientRect().toJSON())')
     assert len(boxes) == 5
