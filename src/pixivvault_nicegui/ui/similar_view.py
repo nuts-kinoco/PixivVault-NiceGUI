@@ -578,7 +578,6 @@ class SimilarView:
             try: available=await asyncio.to_thread(self.verified_search.page_available,work_id,page)
             except Exception: available=False
             if not available or not self._valid(generation):return
-        self.invalidate()
         result=self.on_select(work_id,page)
         if inspect.isawaitable(result):await result
     def set_active(self,active):

@@ -329,6 +329,7 @@ class LibraryView(ViewerController):
         self._bookmark_refreshing = False
         self._bookmark_projection_pending = False
         self._bookmark_open_epoch = 0
+        self._similar_origin_epoch = None
         self._resolved_bookmark_artwork = {}
         self._search_event_serial = 0
         self._zip_export_busy = False
@@ -585,7 +586,7 @@ class LibraryView(ViewerController):
             self.similarity=SimilarView(
                 services.similarity_source,self._open_similar,
                 verified_search=VerifiedSimilaritySearch(services.similarity_source,
-                    services.managed_downloads,lambda:self.state.snapshot,
+                    services.managed_downloads,self._projected_library_snapshot,
                     derived_tags=services.saved_tag_snapshot),
                 image_url=self._similar_image_url,
                 work_title=self._similar_title,
@@ -1295,7 +1296,12 @@ class LibraryView(ViewerController):
         self._acknowledge_managed_save()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
+        similar_current = (self._viewer_state.viewer_open and self.similarity is not None
+                           and self.similarity._valid())
         self._bookmark_open_epoch += 1
+        # Closing this viewer alone must not retire its still-current result list.
+        if similar_current and self._similar_origin_epoch is not None:
+            self._similar_origin_epoch[0] = self._bookmark_open_epoch
         unread_tour = self._unread_tour is not None
         self._unread_tour = None
         self._unread_tour_owner = None
@@ -2222,7 +2228,7 @@ class LibraryView(ViewerController):
             getLogger(__name__).warning('External viewing history write failed (%s)', type(error).__name__)
 
     def _similar_work(self,work_id,page):
-        work=self.state.snapshot.work_for_id(work_id)
+        work=self._projected_library_snapshot().work_for_id(work_id)
         if (work is None or type(page) is not int or not 1<=page<=work.page_count
                 or not self._image_provider.can_open(work_id)):
             return None
@@ -2232,19 +2238,20 @@ class LibraryView(ViewerController):
         return self._image_provider.url(work_id,page-1,'thumb') if self._similar_work(work_id,page) else None
 
     def _similar_title(self, work_id):
-        work = self.state.snapshot.work_for_id(work_id)
+        work = self._projected_library_snapshot().work_for_id(work_id)
         return work.artwork.title if work is not None else ''
 
     async def search_similar_author(self,author_id,session,menu=None):
-        state=self.state;provider=self._image_provider;epoch=self._bookmark_open_epoch
+        state=self.state;provider=self._image_provider;epoch=[self._bookmark_open_epoch]
         def current():
             return (not self.closed and self.active and not self.services.closing
                     and self.similarity is not None and not self.load_error
                     and self.subview=='downloaded' and self.state is state
                     and self.state.selected_author_id is None
                     and self._author_session is session and author_id in self.author_cards
-                    and self._image_provider is provider and self._bookmark_open_epoch==epoch)
+                    and self._image_provider is provider and self._bookmark_open_epoch==epoch[0])
         if not current():return
+        self._similar_origin_epoch=epoch
         author=next((item for item in state.visible_authors if item.author_id==author_id),None)
         if author is None:return
         if menu is not None:menu.close()
@@ -2255,7 +2262,7 @@ class LibraryView(ViewerController):
 
     async def search_bookmark_similar(self,work_id):
         state=self.bookmark_state;session=self.bookmarks._session
-        provider=self._image_provider;epoch=self._bookmark_open_epoch;fetch_epoch=state.epoch
+        provider=self._image_provider;fetch_epoch=state.epoch;epoch=[self._bookmark_open_epoch]
         def current():
             return (not self.closed and self.active and not self.services.closing
                     and self.similarity is not None and not self.load_error
@@ -2263,10 +2270,11 @@ class LibraryView(ViewerController):
                     and state.active and not state.closed and not state.loading
                     and state.epoch==fetch_epoch and self.bookmarks._session is session
                     and work_id in self.bookmarks.cards
-                    and self._image_provider is provider and self._bookmark_open_epoch==epoch)
+                    and self._image_provider is provider and self._bookmark_open_epoch==epoch[0])
         if not current():return
         item=next((item for item in state.visible_items if item.work_id==work_id),None)
         if item is None:return
+        self._similar_origin_epoch=epoch
         # An unsaved query is allowed to report its missing embedding. It must
         # never enter the remote bookmark-detail/image resolution path.
         await self.similarity.show(work_id,item.artwork.title,1,is_current=current)
@@ -2279,11 +2287,11 @@ class LibraryView(ViewerController):
         if work is None:return
         await self.similarity.show(work_id,work.artwork.title,page_no+1)
 
-    def open_saved_work(self,work_id,page=1) -> bool:
+    def open_saved_work(self,work_id,page=1, *, keep_subview=False) -> bool:
         """Open an already available saved page; never resolves remote metadata."""
         if self.closed or not self.active or self.load_error:return False
         if self._similar_work(work_id,page) is None:return False
-        self.show_subview('downloaded')
+        if not keep_subview:self.show_subview('downloaded')
         self._viewer_focus_page = None
         self._build_viewer_state()
         super().open(work_id,page-1)
@@ -2291,7 +2299,7 @@ class LibraryView(ViewerController):
 
     def _open_similar(self,work_id,page):
         if self.closed or not self.active:return
-        if not self.open_saved_work(work_id,page) and self.similarity is not None:
+        if not self.open_saved_work(work_id,page,keep_subview=True) and self.similarity is not None:
             self.similarity.notice.set_text('この保存画像を参照できません。ライブラリを更新してください。')
             self.similarity.dialog.open()
 
