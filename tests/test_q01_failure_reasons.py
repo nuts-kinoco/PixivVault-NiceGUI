@@ -35,6 +35,7 @@ def run_failure(factory, *, managed=False, storage=None):
         # Exercise the actual product catch boundary before any external I/O.
         writer = object.__new__(ManagedPixivDownloads)
         writer._writer = Lock()
+        writer._writer_active = False
         writer.closed = False
         writer.resolve_record = fail
         runner = writer.run
