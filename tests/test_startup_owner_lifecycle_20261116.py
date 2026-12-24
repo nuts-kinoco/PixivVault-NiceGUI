@@ -216,7 +216,7 @@ def test_uncertain_get_survives_restart(isolated, cookie, remote):
 @pytest.mark.parametrize('condition,expected', [
     ('missing-owner','owner_absent'), ('bad-cookie','cookie_unreadable'),
     ('stopped','stopped'), ('uncertain','uncertain'),
-        ('denied','remote_denied'), ('anonymous','identity_unverified'), ('rate-limit','rate_limited')])
+        ('denied','remote_denied'), ('anonymous','identity_unverified'), ('rate-limit','process_rate_stopped')])
 def test_authentication_diagnostics_are_distinct(isolated, cookie, remote, monkeypatch, condition, expected):
     from pixivvault_nicegui.pixiv_read_client import LivePixivReadClient, HTTPStatusRejected, AuthenticationMissing
     store = NativeProfileStore(isolated/'profile')
@@ -247,6 +247,9 @@ def test_authentication_diagnostics_are_distinct(isolated, cookie, remote, monke
         result = asyncio.run(binding.check_authentication(cookie))
         assert result.code == expected and not result.ok
         if condition not in ('denied','anonymous','rate-limit'): assert remote == []
+        if condition == 'rate-limit':
+            assert remote == ['generated refusal'] * 3
+            assert '\u901a\u4fe1\u3092\u505c\u6b62' in result.message
         assert str(cookie) not in result.message and '55_generated' not in result.message
     finally: binding.close()
 

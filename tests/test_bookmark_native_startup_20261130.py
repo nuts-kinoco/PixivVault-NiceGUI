@@ -36,7 +36,7 @@ from test_stage5_r1_native_storage_binding import _cookie, _profile
 from test_ad_i09_action_boundary_20261119 import payload as learning_payload
 from test_ranking_source import row as ranking_row
 from test_x_ctx_ranking_20261118 import card_click, click as click_menu
-from test_x_ctx_recommend_20261118 import item as recommend_item, open_view as open_recommendation
+from test_x_ctx_recommend_20261118 import click as recommend_click, item as recommend_item, open_view as open_recommendation
 from z_learning_support_20261118 import candidate, seed_candidates, settled
 from pixivvault_nicegui.managed_network_stop_storage_binding import bind_new_native_storage
 
@@ -312,23 +312,12 @@ async def exercise_entry(entrance, services, wire, monkeypatch):
         view = await open_recommendation(services, on_open=lambda _work: None)
         try:
             assert not wire.requests
-            if entrance == 'recommend-menu':
-                menu_id = f'recommend-pixiv-context-superlike-{WORK}'
-                opener = next(node for node in view.body.descendants()
-                              if node.props.get('data-testid') == f'{menu_id}-open')
-                menu = next(node for node in view.body.descendants()
-                            if node.props.get('data-testid') == menu_id)
-                for label in ('ブックマークする', 'pixivでフォローする'):
-                    await click_menu(opener)
-                    item = recommend_item(view, 'superlike', WORK, label)
-                    assert item.parent_slot.parent is menu
-                    await click_menu(item, args=item.props['data-action-token'])
-                return ['/ajax/illusts/bookmarks/add', '/bookmark_add.php']
-            buttons = {node.props.get('data-testid'): node for node in view.body.descendants()}
-            prefix = f'recommend-action-superlike-{WORK}-'
-            for kind in ('bookmark', 'follow'):
-                button = buttons[prefix + kind]
-                await click_menu(button, args=button.props['data-action-token'])
+            # The former inline actions now live in the same CardGrid menu.
+            # Drive its actual event boundary for both historical entry cases.
+            for label in ('ブックマークする', 'pixivでフォローする'):
+                item = recommend_item(view, 'superlike', WORK, label)
+                assert item.enabled
+                await recommend_click(item, args=item.props['data-action-token'])
             return ['/ajax/illusts/bookmarks/add', '/bookmark_add.php']
         finally:
             view.close()

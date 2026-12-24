@@ -176,7 +176,7 @@ def test_refused_get_stays_fixed_while_busy_then_clears_after_admission(tmp_path
             raise gates.ManagedNetworkGateBusy(authority='shared')
 
         with monkeypatch.context() as fault:
-            fault.setattr(shared.gate, 'request', refuse)
+            fault.setattr(shared.gate, '_plain_read_request', refuse)
             with pytest.raises(gates.ManagedNetworkGateBusy):
                 reader.get_image_bytes(IMAGE)
         fixed = policy.progress_snapshot()

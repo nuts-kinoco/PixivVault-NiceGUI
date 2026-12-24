@@ -493,7 +493,7 @@ def test_owned_403_cleanup_failure_denies_relaxation(tmp_path, monkeypatch):
 def test_late_shared_gate_cleanup_stops_both_owners(tmp_path, monkeypatch):
     with session(tmp_path, monkeypatch, lambda _: (403, 'application/json', DENIED, {})) as (
             reader, local, shared, paths, _):
-        request = shared.request
+        request = shared._plain_read_request
         injected = []
 
         @contextmanager
@@ -507,7 +507,7 @@ def test_late_shared_gate_cleanup_stops_both_owners(tmp_path, monkeypatch):
                 _attach_gate_cleanup(error, ManagedNetworkGateStorageError('synthetic unlock failure'))
                 raise
 
-        monkeypatch.setattr(shared, 'request', fail_after_shared_decision)
+        monkeypatch.setattr(shared, '_plain_read_request', fail_after_shared_decision)
         with pytest.raises(ManagedNetworkStopped):
             get(reader)
         assert injected == [403]

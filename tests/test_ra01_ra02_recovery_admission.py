@@ -107,6 +107,9 @@ def test_ra01_missing_zip_still_blocks_all_bound_works(tmp_path,monkeypatch,reop
             patch.setattr(legacy,'_checkpoint',crash)
             with pytest.raises(PowerLoss):
                 source.execute(plan,operation_id=uuid4().hex,mode='move',confirmed_move=True)
+        # Current physical quarantine retains the source until atomic replacement.
+        # Simulate the missing-source condition without deleting test data.
+        archive.rename(archive.with_suffix('.zip.offline'))
         assert not archive.exists()
         if reopen:
             source.close()

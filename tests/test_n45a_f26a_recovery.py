@@ -57,6 +57,7 @@ async def test_prompt_replaces_even_an_already_empty_server_value(tmp_path,monke
 async def test_failed_then_correct_authentication_discards_old_input(tmp_path,monkeypatch):
     monkeypatch.setattr(core,'loop',asyncio.get_running_loop())
     password,now,vault,gate,transport=fixture(tmp_path)
+    transport.response={'illusts':[{'id':1,'total_bookmarks':1500}]}
     monkeypatch.setattr(vault,'start_keeper',lambda *a,**k:None)  # the keeper's own refresh is not under test here
     client=Client(ui.page('/_n45_failed'));task=None
     try:
@@ -78,7 +79,8 @@ async def test_failed_then_correct_authentication_discards_old_input(tmp_path,mo
         dialog.password_dialog.submit(True)
         await asyncio.wait_for(task,5)
         assert dialog.password.value==''
-        assert gate.status()['enabled'] and not transport.calls
+        assert gate.status()['enabled']
+        assert [call[0] for call in transport.calls] == ['refresh', 'search']
     finally:
         dialog.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)

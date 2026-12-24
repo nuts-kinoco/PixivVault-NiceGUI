@@ -238,7 +238,7 @@ async def test_read_failure_is_not_empty_and_retry_recovers(library, monkeypatch
     monkeypatch.setattr(services, "library_snapshot", lambda: LibrarySnapshot(()))
     view.reload()
     assert not view.load_error and view.empty.visible
-    assert view.empty.text == "保存済み作品がありません"
+    assert view.empty.text == "ダウンロード済みの作品がまだありません。ダウンロードタブから作品を保存すると、ここに作者ごとに並びます。"
 
 
 @pytest.mark.asyncio
@@ -252,6 +252,7 @@ async def test_two_clients_keep_private_library_state_and_share_sizes_only_insid
                 shells.append(DemoShell(services))
         first, second = shells
         with clients[0]:
+            first.show("ranking")
             first.gallery.change_size("small")
             first.show("library")
             left = first.library

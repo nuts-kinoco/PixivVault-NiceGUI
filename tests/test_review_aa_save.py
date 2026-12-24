@@ -3,7 +3,7 @@ import asyncio
 from contextvars import Context
 from threading import Event
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import pytest
@@ -34,16 +34,22 @@ async def test_resume_bookmarks_waits_for_real_list_get(tmp_path, monkeypatch, h
     services = ApplicationServices(live_client=reader, managed_network_stop_scope=owner,
                                    shared_network_stop_scope=shared)
     port = BookmarkPort([remote('101')], hold=True)
+    listed_inputs = []
+    original_list = port.list_bookmarks
+    def capture_list(visibility, records):
+        listed_inputs.append((visibility, tuple(record.remote_id for record in records) if records is not None else ()))
+        return original_list(visibility, records)
+    port.list_bookmarks = capture_list
     engine, ledger, following, _ = engine_for(tmp_path, port)
     services.batch_runs = engine
-    load = reader.get_bookmarked_works
+    load = reader.bookmark_save_rows
 
     def after_preflight(*args, **kwargs):
         reached_list.set()
         assert allow_get.wait(5)
         return load(*args, **kwargs)
 
-    monkeypatch.setattr(reader, 'get_bookmarked_works', after_preflight)
+    monkeypatch.setattr(reader, 'bookmark_save_rows', after_preflight)
     port.verify_author_scope = lambda scope: scope.verify_current(services)
     refused = observe_busy(monkeypatch)
     if handoff == 'fresh-loop-context':
@@ -75,10 +81,17 @@ async def test_resume_bookmarks_waits_for_real_list_get(tmp_path, monkeypatch, h
             assert not any('/bookmarks' in url for _, url, *_ in wire.requests)
         assert await asyncio.to_thread(engine.join, 5)
         assert ledger.run(resumed.run_id).state == 'done'
-        assert [row.remote_id for row in services._remote_records] == [WORK]
+        assert not services._remote_records  # Scoped input must not replace the complete library.
+        assert any(visibility == 'show' and WORK in ids for visibility, ids in listed_inputs)
         list_requests = [(method, url) for method, url, *_ in wire.requests
                          if '/bookmarks' in urlsplit(url).path]
-        assert len(list_requests) == 5 and all(method == 'GET' for method, _ in list_requests)
+        assert len(list_requests) == 3 and all(method == 'GET' for method, _ in list_requests)
+        assert [(urlsplit(url).path, parse_qs(urlsplit(url).query)['offset'],
+                 parse_qs(urlsplit(url).query)['rest']) for _, url in list_requests] == [
+            (f'/ajax/user/{ACCOUNT}/illusts/bookmarks', ['0'], ['show']),
+            (f'/ajax/user/{ACCOUNT}/illusts/bookmarks', ['48'], ['show']),
+            (f'/ajax/user/{ACCOUNT}/novels/bookmarks', ['0'], ['show']),
+        ]
         assert len({url for _, url in list_requests}) == len(list_requests)
     finally:
         allow_get.set()

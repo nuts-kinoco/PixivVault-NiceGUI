@@ -415,8 +415,8 @@ def serve_port(port, nonce, *, fixed_queue=True, configure_services=None):
         instance.saved_author_counts = lambda: {SYNTHETIC_ACCOUNT: len(records), "2001": 2 * len(records)}
         if instance.ranking_source is not None:
             instance.ranking_source = RankingSource(ranking)
-            instance.acquire_ranking_images = lambda records: instance.images.acquire_catalog(
-                RemoteBookmarkImages(ranking, tuple(records)))
+            instance.acquire_ranking_images = lambda records, *, is_current=None: instance.images.acquire_catalog(
+                RemoteBookmarkImages(ranking, tuple(records), is_current=is_current))
         if configure_services is not None:
             configure_services(instance)
         return instance
