@@ -42,10 +42,14 @@ class UgoiraDownloadView:
     def valid(self,epoch=None): return self.active and not self.closed and (epoch is None or epoch==self.epoch)
     def invalidate(self, *, format_changed=False):
         self.revision+=1
+        had_confirmation = self.selection is not None and self.notice.text in (
+            '保存済み。ライブラリから確認できます。', '確認済み。追加後にZIP取得・保存します。')
         self.selection=self.operation=None
         self.preview.set_text('')
         if format_changed:
             self.notice.set_text('保存形式を変更しました。もう一度作品を確認してください')
+        elif had_confirmation:
+            self.notice.set_text('入力を変更しました。もう一度作品を確認してください')
         self.sync()
     def sync(self):
         self.lookup_button.set_enabled(self.valid() and not self.busy)
