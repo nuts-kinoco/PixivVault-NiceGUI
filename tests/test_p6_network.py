@@ -135,7 +135,10 @@ def test_following_page_respects_both_owned_stop_gates(tmp_path, monkeypatch, wh
     reader = create_shared_profile_reader(local, credential, shared,
                                           transport=lambda *args: sent.append(True))
     try:
-        monkeypatch.setattr(reader, '_assert_identity', lambda account: account)
+        def observed_identity(account, *, list_kind):
+            assert list_kind == 'following'
+            return account
+        monkeypatch.setattr(reader, '_assert_identity', observed_identity)
         (local.gate if which == 'local' else shared).trip(429)
         with pytest.raises(ManagedNetworkStopped):
             reader.get_following_users('55')
