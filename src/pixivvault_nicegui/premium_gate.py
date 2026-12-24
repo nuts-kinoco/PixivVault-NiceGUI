@@ -206,11 +206,15 @@ class PremiumAuthorization:
                     except VaultError as error:
                         handled = True
                         error.premium_diagnostic = classify(diagnostic, error.code)
-                        record(self.diagnostic_root, self.root, error.code, diagnostic)
-                        if error.code in VAULT_INTEGRITY_ERRORS:
-                            with self._lock:
-                                if expected_epoch == self._epoch:
-                                    self.revoke_for_integrity_failure(error.code)
+                        # Revoke first: diagnostic I/O must not leave a window in
+                        # which a cancel moves the epoch and skips the revocation.
+                        try:
+                            if error.code in VAULT_INTEGRITY_ERRORS:
+                                with self._lock:
+                                    if expected_epoch == self._epoch:
+                                        self.revoke_for_integrity_failure(error.code)
+                        finally:
+                            record(self.diagnostic_root, self.root, error.code, diagnostic)
                         raise
                     except Exception:
                         handled = True

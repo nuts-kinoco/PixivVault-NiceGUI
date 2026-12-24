@@ -61,3 +61,25 @@ def test_every_limit_message_keeps_the_retry_guidance():
         for diagnostic in (None, 'not-sent', 'sent-no-response', 'http-429', 'not-sent-after-429'):
             message = verification_error_message(reason, diagnostic)
             assert message.endswith('しばらく待ってからもう一度試してください。')
+
+
+def test_integrity_revocation_does_not_wait_for_the_diagnostic_write(activation, tmp_path, monkeypatch):
+    from pixivvault_nicegui import premium_diagnostic
+
+    vault, gate, wire, scope, policy, epoch = activation([])
+    gate.diagnostic_root = tmp_path
+    order = []
+
+    def broken():
+        raise VaultError('invalid-vault')
+
+    def slow_record(*_args):
+        order.append('record')
+        gate.cancel_prompt(epoch)  # The dialog closes while the file is written.
+
+    monkeypatch.setattr(vault, 'probe_premium_search', broken)
+    monkeypatch.setattr(premium_diagnostic, 'record', slow_record)
+    monkeypatch.setattr(gate, 'revoke_for_integrity_failure', lambda code: order.append(code))
+    with pytest.raises(VaultError):
+        gate.verify_activation(epoch, False, '', '')
+    assert order == ['invalid-vault', 'record']
