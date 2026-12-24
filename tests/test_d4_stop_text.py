@@ -27,6 +27,7 @@ def test_durable_stop_explains_reason_and_conditional_recovery(status, reason):
 
 def assert_viewing_scope(text):
     assert '保存済み' in text and '閲覧できます' in text
+    assert '前回の一覧も端末に残っていれば閲覧できます' not in text
     assert '再読込できます' not in text and '通信状態を確認して再試行' not in text
 
 

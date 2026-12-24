@@ -17,6 +17,7 @@ from ..retained_save import RetainedAlreadySaved
 from ..explicit_queue import (CHANGED, NEW, REUSED, QueueAdmission, queue_owner, queue_result, report_queue)
 from .queue_feedback import queue_failure
 from .grid_layout import MAX_COLUMNS
+from .network_stop_message import VIEWING_SCOPE
 from .card_size_control import labeled_size_buttons, update_size_buttons
 from .card_grid import CardGrid, MoreCell
 from .action_controls import refresh_button, secondary_button
@@ -243,6 +244,9 @@ class BookmarkView:
         if status == "fetch_failed":
             if self.state.fetch_refusal_notice:
                 message = self.state.fetch_refusal_notice
+                if not visible:
+                    # A saved snapshot may still be waiting for account verification.
+                    message = message.replace(VIEWING_SCOPE, '')
                 if visible:
                     message += " 現在のブックマーク一覧を表示しています。"
                 elif self.state.items and not matches:
@@ -250,7 +254,7 @@ class BookmarkView:
                 elif self.state.has_remote_cache:
                     message += " ブックマークはありません。"
                 else:
-                    message += " 手元のキャッシュがないため一覧を表示できません。"
+                    message += " 現在、ブックマーク一覧を表示できません。"
                 messages["fetch_failed"] = message
             elif visible:
                 if persistence_unconfirmed:

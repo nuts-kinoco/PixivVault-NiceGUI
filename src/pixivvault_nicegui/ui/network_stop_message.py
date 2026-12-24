@@ -4,7 +4,7 @@ from ..acquisition_stop import stop_code
 from ..job_failure import job_failure_text
 
 SAVED_VIEWING = '保存済みの作品は閲覧できます。'
-VIEWING_SCOPE = SAVED_VIEWING + '前回の一覧も端末に残っていれば閲覧できます。'
+VIEWING_SCOPE = SAVED_VIEWING + '前回の一覧は端末に残っていても表示できない場合があります。'
 PROCESS_RATE_STOP_MESSAGE = ('取得停止中です（アクセス制限）。' + VIEWING_SCOPE
                              + '取得を再開するにはアプリの再起動が必要です。')
 _CHECK_STOP = '「取得停止の確認・回復」が使える場合は、状態を確認してください。'
