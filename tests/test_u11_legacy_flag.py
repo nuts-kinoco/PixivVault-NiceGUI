@@ -79,6 +79,9 @@ def test_legacy_new_author_zip_default_reaches_managed_archive(
         settings = repo.settings_values(('auto_archive_new_users',))
         with (closing(PreferencesStore(preferences_path, legacy_settings=settings)) as preferences,
               generated_exports(tmp_path, False, override) as fixture):
+            # Keep the global ZIP setting matching generated_exports(..., False, ...)
+            # after replacing its synthetic preferences with the real store.
+            preferences.set_setting('zip_all_after_download', '0')
             fixture.exports.s.preferences = preferences
             fixture.exports.s.library_repository = repo
             fixture.exports.s._assert_legacy_library_source = lambda: None
