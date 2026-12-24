@@ -89,7 +89,9 @@ def _new_job_id():
 
 def job_created_order(job_id):
     """Sort key of a job id; ids issued before time ordering sort as oldest."""
-    return int(job_id[:12] + job_id[13:16], 16) if job_id[12] == "7" else 0
+    if not re.fullmatch(r"[a-f0-9]{12}7[a-f0-9]{19}", job_id):
+        return 0
+    return int(job_id[:12] + job_id[13:16], 16)
 
 
 def _decode_job(payload):

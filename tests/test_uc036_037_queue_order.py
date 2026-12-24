@@ -43,6 +43,7 @@ def test_queue_rows_keep_the_stored_format_and_old_rows_sort_oldest(tmp_path):
         terminal(jobs, second.job_id)
     assert job_created_order(second.job_id) > job_created_order(first.job_id) > 0
     assert job_created_order('0123456789ab4def8123456789abcdef') == 0
+    assert job_created_order('short') == job_created_order('z' * 12 + '7' + 'z' * 19) == 0
     with closing(sqlite3.connect(path)) as db, db:
         keys = {row[0] for row in db.execute("SELECT key FROM jobs, json_each(jobs.payload)")}
         assert keys == {'job_id', 'kind', 'target_id', 'title', 'state', 'done', 'total', 'revision',
@@ -50,6 +51,7 @@ def test_queue_rows_keep_the_stored_format_and_old_rows_sort_oldest(tmp_path):
         db.execute("UPDATE jobs SET payload=json_set(payload, '$.enqueued_ns', 1)")
     with closing(JobService(lambda *_: pytest.fail('unexpected replay'), path)) as jobs:
         assert {job.job_id for job in jobs.snapshot()} == {first.job_id, second.job_id}
+        assert jobs.enqueue('novel-export', '123:EPUB', operation_id='first').job_id == first.job_id
 
 
 @pytest.mark.asyncio
