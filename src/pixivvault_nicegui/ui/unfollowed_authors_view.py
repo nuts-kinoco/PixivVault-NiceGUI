@@ -5,6 +5,7 @@ from io import BytesIO
 import logging
 from threading import Event, Lock
 from time import monotonic
+from uuid import uuid4
 from nicegui import ui
 
 from ..image_budget import open_bounded_image
@@ -58,6 +59,66 @@ def _thumbnail(reader,url):
         opened.thumbnail((180,180));image=opened.convert('RGB')
     out=BytesIO();image.save(out,format='JPEG',quality=80)
     return 'data:image/jpeg;base64,'+base64.b64encode(out.getvalue()).decode('ascii')
+
+
+class _UnfollowedActions(PixivActionButtons):
+    """Only an explicit confirmation of this row may start a new follow."""
+
+    def __init__(self, services, *, prefix):
+        self._pending_follow = None
+        super().__init__(services, prefix=prefix)
+        with ui.row().classes('pv-tone-b-author-follow items-center no-wrap gap-1') as controls:
+            self.follow.move(controls)
+            self.confirm = ui.button('確定', color=None)
+            self.cancel = ui.button('やめる', color=None)
+            for button, name in ((self.confirm, 'confirm'), (self.cancel, 'cancel')):
+                button.props(f'flat dense no-caps data-testid={prefix}-follow-{name}')
+                button.set_visibility(False)
+                button.on('click', self._finish_confirmation, js_handler=f"""event => {{
+                    const button = document.getElementById('{button.html_id}');
+                    if (button) emit(button.dataset.actionToken);
+                }}""")
+
+    def _dismiss_confirmation(self):
+        self._pending_follow = None
+        self.confirm.set_visibility(False)
+        self.cancel.set_visibility(False)
+        self.follow.set_visibility(True)
+        self._message('')
+
+    def refresh(self):
+        super().refresh()
+        if (not self._closed and self._pending_follow is not None
+                and self._pending_follow is not self._selections.get('follow')):
+            self._dismiss_confirmation()
+
+    async def click(self, kind, token):
+        self.refresh()
+        selection = self._selections.get(kind)
+        if kind != 'follow' or selection is None or selection.action != 'follow':
+            return await super().click(kind, token)
+        if (token != selection.token or not self.follow.enabled or self._pending_follow is not None
+                or not self._visible(selection.epoch)):
+            return False
+        self._pending_follow = selection
+        self.follow.set_visibility(False)
+        # A delayed click from a cancelled prompt cannot confirm a later one.
+        prompt = uuid4().hex
+        for button in (self.confirm, self.cancel):
+            button.props['data-action-token'] = prompt
+            button.set_visibility(True)
+        self._message('「確定」でpixivへフォローします')
+        return False
+
+    async def _finish_confirmation(self, event):
+        self.refresh()
+        selection = self._pending_follow
+        if self._closed or selection is None or event.args != self.confirm.props['data-action-token']:
+            return False
+        self._dismiss_confirmation()
+        if event.sender is not self.confirm:
+            return False
+        return await super().click('follow', selection.token)
 
 
 class UnfollowedAuthorsView:
@@ -292,8 +353,7 @@ class UnfollowedAuthorsView:
                             targets.append((item.profile_img_url, profile, None))
                         ui.label(f'{item.name} ({item.author_id})')
                     ui.link('作者ページ',f'https://www.pixiv.net/users/{item.author_id}',new_tab=True).classes('pv-tone-b-author-link')
-                    binding=PixivActionButtons(self.services,prefix=f'unfollowed-{item.author_id}')
-                    binding.follow.classes('pv-tone-b-author-follow')
+                    binding=_UnfollowedActions(self.services,prefix=f'unfollowed-{item.author_id}')
                     binding.notice.classes('pv-tone-b-author-notice')
                     binding.bookmark.set_visibility(False)
                     binding.bind(None,item.author_id,author_name=item.name,
