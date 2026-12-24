@@ -37,6 +37,17 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
+def subprocess_candidate_imports(monkeypatch):
+    """Use this checkout for child interpreters, including test helper imports."""
+    root = Path(__file__).resolve().parent.parent
+    paths = [str(root / 'src'), str(root / 'tests')]
+    inherited = os.environ.get('PYTHONPATH')
+    if inherited:
+        paths.append(inherited)
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(paths))
+
+
+@pytest.fixture(autouse=True)
 def isolated_metadata_process_latch(monkeypatch):
     # Tests are isolated process simulations; production never clears the latch.
     from pixivvault_nicegui import request_policy
