@@ -139,7 +139,8 @@ def test_active_get_is_not_mistaken_for_an_abandoned_marker(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_real_ranking_notice_and_confirmed_ui_recovery(tmp_path):
+@pytest.mark.parametrize('observe_on_open', [False, True])
+async def test_real_ranking_notice_and_confirmed_ui_recovery(tmp_path, observe_on_open):
     from pixivvault_nicegui.ui.shared_get_recovery_view import SharedGetRecoveryView
     from pixivvault_nicegui.ui.ranking_view import RankingView
     from pixivvault_nicegui.ranking_source import RankingSource
@@ -147,12 +148,18 @@ async def test_real_ranking_notice_and_confirmed_ui_recovery(tmp_path):
     scope, reader, calls, _ = owned_reader(tmp_path)
     services, _, _ = setup()
     services.ranking_source = RankingSource(reader)
+    if observe_on_open:
+        services.managed_network_stop = scope
     client = Client(ui.page('/_shared_get_ui'))
     try:
         with client:
             view = RankingView(services)
             view.set_active(True)
             recovery = SharedGetRecoveryView(scope)
+            if observe_on_open:
+                recovery.on_recovered = lambda _: view.reconcile_shared_get_recovery()
+                await view._stop_observation_task
+                assert not view.fetch_button.enabled
             await recovery.inspect_summary()
             assert recovery.summary.visible and '前の取得の結果が不確か' in recovery.summary.text
             await view.load()
@@ -166,6 +173,8 @@ async def test_real_ranking_notice_and_confirmed_ui_recovery(tmp_path):
             await recovery.recover()
             assert calls == [] and not scope.gate.inflight_path.exists()
             assert not recovery.summary.visible
+            if observe_on_open:
+                assert view.fetch_button.enabled and view._auto_task is None
             await view.load()
             assert len(view.page.items)==50 and len(view.gallery.cards)==50
             assert calls==['generated-ranking-200']

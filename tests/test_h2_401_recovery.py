@@ -101,7 +101,7 @@ def test_explicit_check_saves_and_clears_401(recovery, where):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('remaining_stop', (None, 401, 403))
+@pytest.mark.parametrize('remaining_stop', (None, 401, 403, 429))
 async def test_interrupted_get_recovery_reconciles_shell_notices(recovery, remaining_stop):
     from nicegui import Client, ui
     from pixivvault_nicegui.ranking_source import RankingSource
@@ -137,6 +137,8 @@ async def test_interrupted_get_recovery_reconciles_shell_notices(recovery, remai
             ranking = shell.gallery
             await ranking.load()
             assert ranking_sends == sends == []
+            assert not ranking.fetch_button.enabled
+            assert '前の取得の結果が不確か' in ranking.notice.text
             stop = shell.get_recovery_view
             await stop.inspect_summary()
             assert stop.summary_reason.visible
@@ -146,10 +148,16 @@ async def test_interrupted_get_recovery_reconciles_shell_notices(recovery, remai
             await stop.open()
             await stop.recover()  # acknowledgement is still unchecked
             assert shared.gate.inflight_path.exists() and '通信停止中' in shell.auth_label.text
+            assert not ranking.fetch_button.enabled
             stop.acknowledge.set_value(True)
             await stop.recover()
             assert not shared.gate.inflight_path.exists()
             assert ranking_sends == sends == []
+            assert ranking.fetch_button.enabled is (remaining_stop is None)
+            assert '前の取得の結果が不確か' not in ranking.notice.text
+            assert '前の取得の結果が不確か' not in ranking.gallery.empty.text
+            if remaining_stop is not None:
+                assert '取得停止中' in ranking.notice.text
 
             await ranking.load()
             shell.request_status_view.refresh()

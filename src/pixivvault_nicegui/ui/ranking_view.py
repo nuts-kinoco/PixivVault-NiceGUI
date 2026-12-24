@@ -14,6 +14,7 @@ from ..ranking_source import (RankingPage, RankingQuery, RankingReadFailed, Rank
 from ..premium_read import BorrowedReadUnavailable, VaultError
 from .artwork_page import PageLabel
 from .gallery import GalleryView
+from .shared_get_recovery_view import UNCERTAIN_MESSAGE
 from .ranking_card_menus import RankingCardMenus
 from .network_stop_message import (PROCESS_RATE_STOP_MESSAGE, is_network_stop, network_stop_message,
                                    refusal_kind, refusal_message, stop_message)
@@ -403,9 +404,17 @@ class RankingView(RankingCardMenus):
         # observation only; never run admission, clear a stop, or make a GET.
         scopes = tuple(getattr(self.services, '_pixiv_actions_stop_scopes', ()) or ())
         scopes += (getattr(self.services, 'managed_network_stop', None),)
+        if previous == UNCERTAIN_MESSAGE:
+            profile = getattr(self.services, 'native_profile', None)
+            scopes += (getattr(profile, 'managed_network_stop_scope', None),
+                       getattr(profile, 'shared_network_stop_scope', None))
+            # A standalone shared reader can own the only stop record.
+            if not any(scopes):
+                reader = getattr(self.services.ranking_source, 'reader', None)
+                scopes = (getattr(getattr(reader, '_transport', None), 'scope', None),)
         seen = set()
         statuses = set()
-        unreadable = busy = observed = False
+        uncertain = unreadable = busy = observed = False
         for scope in scopes:
             if scope is None:
                 continue
@@ -422,7 +431,9 @@ class RankingView(RankingCardMenus):
                 if state.blocked:
                     statuses.add(state.status_code)
             except Exception as error:
-                if refusal_kind(error) == 'busy':
+                if getattr(error, 'code', None) == 'shared-get-outcome-uncertain':
+                    uncertain = True
+                elif refusal_kind(error) == 'busy':
                     busy = True
                 else:
                     unreadable = True
@@ -432,6 +443,10 @@ class RankingView(RankingCardMenus):
             return stop_message('network_stopped', 429), False
         if unreadable:
             return stop_message('network_gate_unavailable'), False
+        if uncertain:
+            return previous or UNCERTAIN_MESSAGE, False
+        if previous == UNCERTAIN_MESSAGE and 401 in statuses:
+            return stop_message('network_stopped', 401), False
         # Contention, an unrelated stop, and missing observations never prove recovery.
         if not observed or busy or statuses:
             return previous, busy
@@ -567,9 +582,13 @@ class RankingView(RankingCardMenus):
         if self.services.ranking_source is None:
             return
         self._clear_ranking_choice()
+        epoch=self.epoch
+        if self._ranking_stop_notice == UNCERTAIN_MESSAGE:
+            await self.reconcile_shared_get_recovery()
+            if self.closed or not self.active or self.busy or self.epoch != epoch:
+                return
         if self._sync_ranking_stop():
             return
-        epoch=self.epoch
         try:query=self.query()
         except ValueError:
             self._restore_date_after_failure()
@@ -657,7 +676,6 @@ class RankingView(RankingCardMenus):
                     if self.page is None:
                         self.gallery.empty.set_text(message)
                 elif code == 'shared-get-outcome-uncertain':
-                    from .shared_get_recovery_view import UNCERTAIN_MESSAGE
                     message = UNCERTAIN_MESSAGE
                 elif isinstance(display_error, VaultError) and code == 'pixiv-network-stopped':
                     # Borrowed transport can surface this code for a stop or an unreadable record.
@@ -769,6 +787,10 @@ class RankingView(RankingCardMenus):
             self.notice.set_text('作品情報が変わりました。「取得・更新」から作品を選び直してください。')
             return
         self.gallery.open_resolved_artwork(artwork)
+    async def reconcile_shared_get_recovery(self):
+        if self._ranking_stop_notice == UNCERTAIN_MESSAGE:
+            await self._refresh_ranking_stop(self.epoch, UNCERTAIN_MESSAGE)
+
     async def _refresh_ranking_stop(self, epoch, previous):
         def current():
             return (not self.closed and self.active and self.epoch == epoch
@@ -794,7 +816,8 @@ class RankingView(RankingCardMenus):
             self._sync_result_controls()
         else:
             self._sync_ranking_stop()
-        self._schedule_first_load()
+        if not previous:
+            self._schedule_first_load()
 
     def set_viewer_active(self,active):self.set_active(active)
     def set_active(self,active):

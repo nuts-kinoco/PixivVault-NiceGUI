@@ -506,6 +506,9 @@ class DemoShell:
             view = self.request_status_view
             await asyncio.to_thread(view.policy.confirm_gate_notices, recovered_shared_get=scope.gate)
             view.refresh()
+        reconcile = getattr(self.gallery, 'reconcile_shared_get_recovery', None)
+        if not self.closed and reconcile is not None:
+            await reconcile()
 
     def _attach_auth_status(self):
         if self.get_recovery_view is not None:
