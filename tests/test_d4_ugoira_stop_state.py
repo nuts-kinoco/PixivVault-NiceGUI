@@ -9,6 +9,30 @@ from pixivvault_nicegui.ui.ugoira_view import UgoiraDownloadView
 
 
 @pytest.mark.asyncio
+async def test_ugoira_format_change_requires_fresh_preview():
+    async def preview(wid, aid, fmt, **kwargs):
+        return SimpleNamespace(saved=None, spec=dict(title='Work', author='Author', frames=[{'delay': 50}]))
+
+    client = Client(ui.page('/_ugoira_format_change'))
+    with client:
+        view = UgoiraDownloadView(SimpleNamespace(preview_ugoira_save=preview), navigate=lambda _: None)
+        try:
+            view.work.set_value('123')
+            await view.lookup()
+            assert 'GIF' in view.preview.text and view.submit_button.enabled
+            view.format.set_value('mp4')
+            assert not view.preview.text and not view.submit_button.enabled
+            assert view.selection is None and view.operation is None
+            assert view.notice.text == '保存形式を変更しました。もう一度作品を確認してください'
+            await view.lookup()
+            assert 'MP4' in view.preview.text and view.submit_button.enabled
+            assert '確認済み' in view.notice.text
+        finally:
+            view.close()
+            client.delete()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('error, expected', [
     (ManagedNetworkStopped(403), 'アプリから解除できません'),
     (RemoteRateStopped(), '再起動が必要'),

@@ -36,13 +36,16 @@ class UgoiraDownloadView:
             with ui.row().classes('pv-toolbar'):
                 self.submit_button=primary_button('キューへ追加',self.submit,testid='ugoira-submit')
                 ui.button('キューを開く',on_click=lambda:navigate('queue')).props('flat')
-            for control in (self.work,self.author,self.format): control.on_value_change(lambda _:self.invalidate())
+            for control in (self.work,self.author): control.on_value_change(lambda _:self.invalidate())
+            self.format.on_value_change(lambda _:self.invalidate(format_changed=True))
         self.sync()
     def valid(self,epoch=None): return self.active and not self.closed and (epoch is None or epoch==self.epoch)
-    def invalidate(self):
+    def invalidate(self, *, format_changed=False):
         self.revision+=1
         self.selection=self.operation=None
         self.preview.set_text('')
+        if format_changed:
+            self.notice.set_text('保存形式を変更しました。もう一度作品を確認してください')
         self.sync()
     def sync(self):
         self.lookup_button.set_enabled(self.valid() and not self.busy)

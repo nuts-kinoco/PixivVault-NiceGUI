@@ -27,7 +27,7 @@ from .pixiv_read_client import (
 )
 from .pixiv_write_client import (
     PixivWriteClient, WriteIntent, WriteResult, WriteBusy, WriteOperationConflict,
-    _validate as _validate_write_intent, pixiv_failure_reason,
+    _bookmark_data_id, _validate as _validate_write_intent, pixiv_failure_reason,
 )
 from .request_policy import request_scope
 
@@ -464,8 +464,7 @@ class PixivActions:
             bookmark = body['bookmarkData']
             if bookmark is None:
                 observation = _Observation(False)
-            elif type(bookmark) is dict:
-                _identifier(bookmark.get('id'))
+            elif _bookmark_data_id(kind, bookmark) is not None:
                 private = bookmark.get('private')
                 observation = _Observation(True, int(private) if type(private) is bool else None)
             else:

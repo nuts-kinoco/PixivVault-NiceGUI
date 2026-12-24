@@ -126,6 +126,16 @@ def _safe_id(value):
     return result if result and result[0] != '0' else None
 
 
+def _bookmark_data_id(work_kind, bookmark):
+    """Normalize a numeric novel receipt only at the detail response boundary."""
+    if type(bookmark) is not dict:
+        return None
+    value = bookmark.get('id')
+    if work_kind == 'novel' and type(value) is int:
+        return positive_id(value)
+    return _safe_id(value)
+
+
 def _validate(intent):
     if (not isinstance(intent,WriteIntent) or type(intent.operation_id) is not str
             or _OP_ID.fullmatch(intent.operation_id) is None
@@ -477,8 +487,7 @@ class PixivWriteClient:
         if (type(body) is not dict or str(body.get('id')) != intent.target_id
                 or str(body.get('userId')) != intent.author_id):
             return None
-        bookmark = body.get('bookmarkData')
-        return _safe_id(bookmark.get('id')) if isinstance(bookmark, dict) else None
+        return _bookmark_data_id(intent.work_kind, body.get('bookmarkData'))
 
     def _request(self,intent,csrf,bookmark_id):
         headers=dict(_JSON_HEADERS)
@@ -654,7 +663,7 @@ class PixivWriteClient:
                 return None
             value=body['bookmarkData']
             if value is None:return False
-            if type(value) is not dict or _safe_id(value.get('id')) is None:
+            if _bookmark_data_id(resource, value) is None:
                 return None
             return True
 
