@@ -1027,6 +1027,7 @@ class ManagedPixivDownloads:
         """Explicit full verification. Pinned page reads keep their cheap receipt proof."""
         if verify_pages:
             self.__dict__.get('_receipt_cache', {}).clear()
+            self.__dict__.get('_ranking_page_proofs', {}).clear()
         return tuple((relative, receipt, digest)
                      for relative, receipt, digest, _ in self.saved_receipts_with_dates(
                          verify_pages=verify_pages, use_cache=not verify_pages, persist_cache=bool(verify_pages),
@@ -1212,6 +1213,7 @@ class ManagedPixivDownloads:
         if type(relative) is not str:
             return
         self.__dict__.get('_receipt_cache', {}).pop(relative, None)
+        self.__dict__.get('_ranking_page_proofs', {}).pop(relative, None)
         disk = self.__dict__.get('_disk_verify_cache')
         if isinstance(disk, dict) and relative in disk:
             disk.pop(relative, None)
@@ -1286,6 +1288,111 @@ class ManagedPixivDownloads:
         if flush:
             self.flush_verify_cache()
         return verified, tuple(unreadable), interrupted
+
+    @staticmethod
+    def _loose_file_stat(path):
+        """(size, mtime_ns, ino, nlink) of a regular file; hard links allowed."""
+        io_path = native_io_path(path)
+        _safe_path(io_path, file=True)
+        info = os.lstat(io_path)
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or (getattr(info, 'st_file_attributes', 0) & 0x400)):
+            raise ValueError('not a regular file')
+        return int(info.st_size), int(info.st_mtime_ns), int(info.st_ino), int(info.st_nlink)
+
+    def _loose_page_signature(self, relative):
+        """File-state identity for works the receipt cache cannot hold.
+
+        Covers relocated (quarantined) pages and hard-linked pages. Any change
+        to the receipt bytes, the folder listing, a page, a relocation proof
+        or a bound source changes the signature. None means "do not cache".
+        """
+        try:
+            if relative.startswith('author-zip/'):
+                if self.author_storage is None:
+                    return None
+                wid = relative.split('/')[1].split('-')[1]
+                current = self.author_storage.external.get(wid)
+                if current is None or current[0] != relative:
+                    return None
+                receipt, digest = current[1], current[2]
+                head = ('author-zip', digest)
+                local = set()
+            else:
+                path = native_io_path(self.root / relative)
+                folder = path.parent
+                raw = _read_bounded(path, MAX_RECEIPT_BYTES)
+                digest = hashlib.sha256(raw).hexdigest()
+                receipt = json.loads(raw, object_pairs_hook=_json_unique)
+                _safe_path(folder)
+                info = os.lstat(folder)
+                if not stat.S_ISDIR(info.st_mode) or (getattr(info, 'st_file_attributes', 0) & 0x400):
+                    return None
+                items = []
+                with os.scandir(folder) as listing:
+                    for entry in listing:
+                        items.append((entry.name,) + self._loose_file_stat(Path(entry.path)))
+                local = {row[0] for row in items}
+                head = (raw, int(info.st_mtime_ns), tuple(sorted(items)))
+            entries = receipt.get('files')
+            if type(entries) is not list:
+                return None
+            bound = []
+            binding = self.author_binding(receipt, digest) if self.author_storage is not None else None
+            bound_idx = set()
+            if binding:
+                if len(binding[1]) != len(entries):
+                    return None
+                for idx, member in enumerate(binding[1]):
+                    if member is None:
+                        continue
+                    bound_idx.add(idx)
+                    source = (self.author_storage.location(binding, idx) if len(binding) == 2
+                              else self.author_storage.checked_location(binding, idx))
+                    row = (idx, str(source)) + self._loose_file_stat(source)
+                    if len(binding) == 3:
+                        master = self.author_storage.location(binding[2], idx)
+                        row += (str(master),) + self._loose_file_stat(master)
+                    bound.append(row)
+            moved = []
+            if not relative.startswith('author-zip/'):
+                missing = [idx for idx, entry in enumerate(entries)
+                           if idx not in bound_idx and type(entry) is dict and entry.get('name') not in local]
+                if missing:
+                    proofs = self._generations.relocation_proofs(recover=False)
+                    for idx in missing:
+                        proof = proofs.get((relative, idx))
+                        if proof is None:
+                            return None
+                        state = proof['state']
+                        item = tuple(sorted(proof['item'].items()))
+                        pstat = (None if state == 'purged'
+                                 else self._loose_file_stat(Path(proof['path'])))
+                        moved.append((idx, state, str(proof['path']), item, pstat))
+            return head, tuple(bound), tuple(moved), digest
+        except Exception:
+            return None
+
+    def _ranking_receipt(self, relative):
+        """Fully verify a ranking input once, then reuse while its files are unchanged.
+
+        _receipt_cache refuses relocated and hard-linked works; without this
+        every search re-read, hashed and decoded all of their pages.
+        """
+        proofs = self.__dict__.setdefault('_ranking_page_proofs', {})
+        before = self._loose_page_signature(relative)
+        hit = proofs.get(relative)
+        if (before is not None and hit is not None and hit[0] == before
+                and time.monotonic() - hit[1] < _RECEIPT_RECHECK_SECONDS):
+            return deepcopy(hit[2]), before[3]
+        proofs.pop(relative, None)
+        receipt, digest = self._receipt(relative, verify_pages=True, use_cache=True, persist_cache=False)
+        after = self._loose_page_signature(relative)
+        if before is not None and after == before and before[3] == digest:
+            if len(proofs) >= 250_000:
+                proofs.clear()
+            proofs[relative] = (before, time.monotonic(), deepcopy(receipt))
+        return receipt, digest
 
     def _ranking_files_match(self, relative, cached):
         """Reject stale inputs before ranking, even outside the current filter.
@@ -1373,9 +1480,12 @@ class ManagedPixivDownloads:
                             receipt, digest, present = self._receipt_with_repair_status(
                                 relative, wid, before['exclusions'].get(wid, {}))
                         else:
-                            receipt, digest = self._receipt(
-                                relative, verify_pages=check_pages, use_cache=True,
-                                persist_cache=bool(verify_pages))
+                            if ranking and not verify_pages:
+                                receipt, digest = self._ranking_receipt(relative)
+                            else:
+                                receipt, digest = self._receipt(
+                                    relative, verify_pages=check_pages, use_cache=True,
+                                    persist_cache=bool(verify_pages))
                             present = True
                 except ManagedDownloadError as error:
                     if not getattr(error, 'failure_reason', None) and str(error) not in (
@@ -1809,6 +1919,7 @@ class ManagedPixivDownloads:
                 relative = proof['relative_receipt']
                 # Force fresh full hashing even if this object has cached the receipt.
                 self.__dict__.setdefault('_receipt_cache', {}).pop(relative, None)
+                self.__dict__.get('_ranking_page_proofs', {}).pop(relative, None)
                 receipt, digest = self._receipt(relative)
                 if (digest != proof['sha256'] or receipt['work_id'] != record.remote_id
                         or receipt['author_id'] != record.author_id
