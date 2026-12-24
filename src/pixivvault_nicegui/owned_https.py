@@ -11,6 +11,8 @@ from contextvars import ContextVar
 from functools import lru_cache
 import http.client
 import io
+from itertools import zip_longest
+from math import inf
 import re
 from select import select
 import socket
@@ -30,6 +32,21 @@ _context_lock = RLock()
 _trust_clock = time.monotonic
 _TRUST_REFRESH_SECONDS = 300
 _IDLE_SECONDS = 30
+_CONNECT_FALLBACK_SECONDS = 3.0
+
+
+def connect_candidates(addresses):
+    """Alternate families in resolver preference order, keeping each family's order."""
+    families = {}
+    for info in addresses:
+        families.setdefault(info[0], []).append(info)
+    pending = len(addresses)
+    for group in zip_longest(*families.values()):
+        for info in group:
+            if info is not None:
+                pending -= 1
+                # Only TCP connect is capped, and only while another address remains.
+                yield info, _CONNECT_FALLBACK_SECONDS if pending else inf
 
 
 def status_line_unverified(owner):
@@ -423,7 +440,7 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
             raise OSError('HTTPS destination unavailable')
         self.auto_open = 0  # One connection path; never replay a sent request.
         raw = None
-        for family, kind, protocol, unused, address in owner.addresses():
+        for (family, kind, protocol, unused, address), cap in connect_candidates(owner.addresses()):
             owner.check()
             candidate = socket.socket(family, kind, protocol)
             owner.sockets.append(candidate)
@@ -431,7 +448,7 @@ class OwnedHTTPSConnection(ObservedHTTPSConnection):
             registration.__enter__()
             owner.registrations.append(registration)
             try:
-                candidate.settimeout(owner.remaining())
+                candidate.settimeout(min(owner.remaining(), cap))
                 candidate.connect(address)
             except OSError:
                 owner.release_candidate(candidate, registration)

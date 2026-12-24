@@ -961,7 +961,7 @@ class UrlopenVaultRequest:
                        observe_status=None,observe_send=None):
         import socket, ssl
         from .managed_network_stop_gate import STOP_STATUSES
-        from .owned_https import ObservedHTTPSConnection, status_line_unverified
+        from .owned_https import ObservedHTTPSConnection, connect_candidates, status_line_unverified
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
         route=url.split('?',1)[0]
@@ -1018,13 +1018,13 @@ class UrlopenVaultRequest:
             fence.require_healthy(epoch)
             addresses=socket.getaddrinfo(host,443,0,socket.SOCK_STREAM)
             last_error=None
-            for family,kind,proto,_,address in addresses:
+            for (family,kind,proto,_,address),cap in connect_candidates(addresses):
                 validate()
                 fence.require_healthy(epoch)
                 candidate_socket=socket.socket(family,kind,proto)
                 candidate_registration=None
                 try:
-                    candidate_socket.settimeout(remaining())
+                    candidate_socket.settimeout(min(remaining(),cap))
                     candidate=fence.register(candidate_socket,epoch)
                     candidate.__enter__();candidate_registration=candidate
                     validate()
@@ -1058,8 +1058,8 @@ class UrlopenVaultRequest:
             connection = ObservedHTTPSConnection(
                 host, 443, timeout=remaining(), context=tls, owner=owner,
                 pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
-            if limit_socket_timeout:
-                raw.settimeout(remaining())
+            # Restore the normal TLS timeout even without a scoped read deadline.
+            raw.settimeout(remaining())
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
             raw=None  # SSLSocket owns the original handle; the fence owns its duplicate.
             if limit_socket_timeout:
