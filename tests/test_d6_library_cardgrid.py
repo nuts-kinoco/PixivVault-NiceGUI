@@ -118,12 +118,11 @@ def test_still_view_is_not_queued_behind_thumbnail_but_writers_are(tmp_path, mon
     source, store, owner, snapshot, _, _ = setup(tmp_path)
     _, catalog = store.project(snapshot)
     thumbnail_started, release = Event(), Event()
-    old_read = catalog.leaf._read_source_bytes
+    old_read = catalog.leaf._read_thumbnail_source
 
     def hold(*args, **kwargs):
-        if kwargs['with_token'] is False:
-            thumbnail_started.set()
-            assert release.wait(6)
+        thumbnail_started.set()
+        assert release.wait(6)
         return old_read(*args, **kwargs)
 
     def view():
@@ -138,7 +137,7 @@ def test_still_view_is_not_queued_behind_thumbnail_but_writers_are(tmp_path, mon
             return False
 
     try:
-        monkeypatch.setattr(catalog.leaf,'_read_source_bytes',hold)
+        monkeypatch.setattr(catalog.leaf,'_read_thumbnail_source',hold)
         with ThreadPoolExecutor(2) as pool:
             thumb = pool.submit(catalog.get,'2',0,'thumb')
             try:
@@ -173,17 +172,19 @@ def test_thumbnail_failure_keeps_writers_out_until_other_readers_return(tmp_path
     old_read = catalog.leaf._read_source_bytes
 
     def coordinate(*args, **kwargs):
-        if not kwargs['with_token']:
-            started.set()
-            assert fail.wait(6)
-            failed.set()
-            raise MediaUnavailable('generated thumbnail failure')
         other_started.set()
         assert release.wait(6)
         return old_read(*args, **kwargs)
 
+    def fail_thumbnail(*args, **kwargs):
+        started.set()
+        assert fail.wait(6)
+        failed.set()
+        raise MediaUnavailable('generated thumbnail failure')
+
     try:
         monkeypatch.setattr(catalog.leaf,'_read_source_bytes',coordinate)
+        monkeypatch.setattr(catalog.leaf,'_read_thumbnail_source',fail_thumbnail)
         with ThreadPoolExecutor(2) as pool:
             thumb = pool.submit(catalog.get,'1',0,'thumb')
             try:
@@ -222,14 +223,16 @@ def test_nested_thumbnail_never_admits_outsiders_through_writer(tmp_path, monkey
     _, catalog = store.project(snapshot)
     entered, reading = Event(), Event()
     original = catalog.leaf._read_source_bytes
+    original_thumb = catalog.leaf._read_thumbnail_source
 
     def read(*args, **kwargs):
-        if not kwargs['with_token']:
-            entered.set()
-            assert not reading.wait(.2)
-        else:
-            reading.set()
+        reading.set()
         return original(*args, **kwargs)
+
+    def read_thumb(*args, **kwargs):
+        entered.set()
+        assert not reading.wait(.2)
+        return original_thumb(*args, **kwargs)
 
     def outside():
         assert entered.wait(3)
@@ -237,6 +240,7 @@ def test_nested_thumbnail_never_admits_outsiders_through_writer(tmp_path, monkey
 
     try:
         monkeypatch.setattr(catalog.leaf, '_read_source_bytes', read)
+        monkeypatch.setattr(catalog.leaf, '_read_thumbnail_source', read_thumb)
         with ThreadPoolExecutor(1) as pool:
             with writer_fence(owner.root),writer_fence(store.catalog.root):
                 view = pool.submit(outside)
@@ -261,7 +265,7 @@ def test_guest_rechecks_exclusion_and_fails_closed_on_source_errors(tmp_path, mo
     source, store, owner, snapshot, _, _ = setup(tmp_path)
     _, catalog = store.project(snapshot)
     started, release = Event(), Event()
-    original = catalog.leaf._read_source_bytes
+    original = catalog.leaf._read_thumbnail_source
 
     def hold(*args, **kwargs):
         started.set()
@@ -275,7 +279,7 @@ def test_guest_rechecks_exclusion_and_fails_closed_on_source_errors(tmp_path, mo
         assert source.execute(select(source, {'2'}), operation_id=uuid4().hex).committed
         assert store.purge(expected_count=1, confirmed=True).removed == 1
         with ThreadPoolExecutor(1) as pool:
-            monkeypatch.setattr(catalog.leaf, '_read_source_bytes', hold)
+            monkeypatch.setattr(catalog.leaf, '_read_thumbnail_source', hold)
             other = pool.submit(catalog.get, '1', 0, 'thumb')
             try:
                 assert started.wait(3)
