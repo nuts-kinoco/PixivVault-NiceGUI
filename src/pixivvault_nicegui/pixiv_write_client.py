@@ -515,7 +515,10 @@ class PixivWriteClient:
                                 ensure_ascii=False,separators=(',',':')).encode('utf-8')
             else:
                 headers['Content-Type']='application/x-www-form-urlencoded'
-                data=urlencode({'bookmark_id':bookmark_id}).encode()
+                # The original novel form was rejected; PixivBatchDownloader uses del and book_id.
+                values=({'bookmark_id':bookmark_id} if intent.work_kind=='illust'
+                        else {'del':1,'book_id':bookmark_id})
+                data=urlencode(values).encode()
         else:
             headers['Referer']=f'{API_ORIGIN}/users/{intent.target_id}'
             headers['Content-Type']='application/x-www-form-urlencoded'

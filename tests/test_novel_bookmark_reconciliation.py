@@ -103,7 +103,7 @@ async def test_result_check_then_remove_without_replaying_add(action_stack, nove
             assert await click(view), view.pixiv_actions.notice.text
             assert view.pixiv_actions.bookmark.text == 'ブクマ'
             assert len(novel.posts) == 2 and novel.posts[1][0] == '/ajax/novels/bookmarks/delete'
-            assert parse_qs(novel.posts[1][1].decode()) == {'bookmark_id': ['9876543210']}
+            assert parse_qs(novel.posts[1][1].decode()) == {'del': ['1'], 'book_id': ['9876543210']}
             novel.response = WriteHTTPResponse(200, b'{"error":false,"body":{}}')
             assert await click(view)
             assert view.pixiv_actions.bookmark.text == 'ブクマ解除'
@@ -144,11 +144,11 @@ async def test_rejected_novel_delete_keeps_bookmark_and_does_not_replay(action_s
     outcome = await actions.execute(remove)
     assert outcome.status == 'rejected' and outcome.remote_state is True
     assert (await actions.execute(remove)) == outcome
-    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'bookmark_id=9876543210')]
+    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'del=1&book_id=9876543210')]
 
 
 @pytest.mark.parametrize('status', [401, 403, 429])
-async def test_stopped_novel_delete_uses_original_form_once(action_stack, novel, status):
+async def test_stopped_novel_delete_uses_novel_form_once(action_stack, novel, status):
     novel.detail['bookmarkData'] = {'id': 9876543210}
     novel.delete_response = WriteHTTPResponse(status, b'{}')
     actions = action_stack.actions
@@ -157,7 +157,7 @@ async def test_stopped_novel_delete_uses_original_form_once(action_stack, novel,
     assert outcome.status == 'indeterminate' and outcome.write_result.http_status == status
     with pytest.raises(ActionNeedsReconciliation):
         await actions.execute(WriteIntent('delete-novel-0002', '7', '123', 'bookmark_delete', 'novel', '456', 0))
-    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'bookmark_id=9876543210')]
+    assert novel.posts == [('/ajax/novels/bookmarks/delete', b'del=1&book_id=9876543210')]
 
 
 @pytest.mark.parametrize('invalid', [True, 0, -1, 1.0, '01', 10**20, None])

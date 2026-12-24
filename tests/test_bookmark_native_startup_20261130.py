@@ -465,8 +465,8 @@ def test_native_profile_cold_actions(tmp_path, monkeypatch, failure, message, po
             assert post[2]['referer'] == 'https://www.pixiv.net' + referer
             if kind != 'user':
                 assert json.loads(post[3]) == {f'{kind}_id': WORK, 'restrict': 0, 'tags': [], 'comment': ''}
-        for post in wire.posts[1:4:2]:
-            assert parse_qs(post[3].decode()) == {'bookmark_id': [RECEIPT]}
+        assert parse_qs(wire.posts[1][3].decode()) == {'bookmark_id': [RECEIPT]}
+        assert parse_qs(wire.posts[3][3].decode()) == {'del': ['1'], 'book_id': [RECEIPT]}
         assert parse_qs(wire.posts[-1][3].decode()) == {
             'mode': ['add'], 'type': ['user'], 'user_id': [AUTHOR], 'restrict': ['0'], 'format': ['json'],
         }
