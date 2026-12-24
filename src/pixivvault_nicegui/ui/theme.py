@@ -1022,10 +1022,22 @@ CSS += """
   outline-offset:2px;
   box-shadow:var(--pv-focus-ring-shadow) !important;
 }
+.q-input:has(.q-field__native:focus-visible) {
+  outline:2px solid var(--pv-primary) !important;
+  outline-offset:2px;
+  box-shadow:none !important;
+}
+.q-input .q-field__native:focus-visible {
+  outline:0 !important;
+  box-shadow:none !important;
+}
 @layer quasar_importants {
   .q-btn.q-btn.q-btn:is(:disabled, .disabled, [aria-disabled=true]) {
     color:var(--pv-muted) !important;
     opacity:1 !important;
+  }
+  body.body--light .q-btn.q-btn:is(.pv-hbtn, .pv-tab):is(:disabled, .disabled, [aria-disabled=true]) {
+    color:#717780 !important;
   }
 }
 """

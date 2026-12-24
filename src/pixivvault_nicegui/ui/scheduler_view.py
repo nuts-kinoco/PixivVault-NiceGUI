@@ -557,6 +557,10 @@ class SchedulerView:
         try:
             ledger = self.services.managed_scheduler
             if ledger is None:
+                if (getattr(self.services, 'profile_root', None) is not None
+                        and self.services.preferences is None and self.services.managed_downloads is None):
+                    self._show_status('定期状態: 利用できません')
+                    return
                 initialize = getattr(self.services, 'enable_managed_scheduler', None)
                 if initialize is None:
                     self._show_status('定期状態: 利用できません')
