@@ -713,6 +713,7 @@ def test_owned_transport_classifies_failed_get_without_socket(
     wire = client._OwnedReadTransport()
     owner = SimpleNamespace(send_started=True, response_started=response_started,
                             connections=[], remaining=lambda: 1.0, deadline=time.monotonic() + 2)
+    owner.active_deadline = lambda: owner.deadline
     monkeypatch.setattr(wire, 'session', lambda **_: nullcontext(owner))
 
     def fail(*_, observe_status, **__):
@@ -856,6 +857,7 @@ def test_ordinary_owned_get_failure_leaves_no_shared_intent(recovery, monkeypatc
     _, _, shared, saved, _, sends, _, success = recovery
     wire = reads._OwnedReadTransport()
     owner = SimpleNamespace(send_started=True, connections=[], remaining=lambda: 1.0, deadline=time.monotonic() + 2)
+    owner.active_deadline = lambda: owner.deadline
     monkeypatch.setattr(wire, 'session', lambda **_: nullcontext(owner))
     entered = []
 
