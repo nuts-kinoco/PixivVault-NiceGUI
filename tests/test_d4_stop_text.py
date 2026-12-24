@@ -60,6 +60,9 @@ async def test_stopped_shell_keeps_viewing_guidance_across_tabs_and_automation(t
                 recovery = shell.get_recovery_view
                 await recovery.inspect_summary()
                 assert not recovery.summary_reason.visible
+                shell.automation.open()
+                assert not any(label.visible for label in shell.automation.recovery_reasons.values())
+                shell.automation.dialog.close()
                 scope.gate.trip(status)
                 await recovery.inspect_summary()
                 for tab in ('download', 'queue', 'ranking', 'personal', 'bookmarks', 'recommend'):

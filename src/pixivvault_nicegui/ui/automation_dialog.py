@@ -165,7 +165,8 @@ class AutomationDialog:
         current = summaries(self.services)
         previous = self.current
         if current == previous:
-            if self.dialog is not None and self.dialog.value:
+            # The shared stop can change while the dialog is closed and both schedules are off.
+            if self.dialog is not None:
                 self.render_recovery_actions()
             return
         self.current = current
@@ -281,8 +282,6 @@ class AutomationDialog:
             return
         if self.dialog is None:
             self.build()
-        else:
-            self.render_recovery_actions()
         self.return_button = self.settings_button if from_settings else self.button
         self.dialog.props['data-pv-focus-origin'] = self.return_button.html_id
         self.button.props['aria-controls'] = self.dialog.html_id

@@ -190,6 +190,7 @@ async def test_recheck_view_receives_unpublished_recovery(recovery, monkeypatch)
             view, = views
             await view.inspect_summary()
             assert '選択したCookieの認証を確認' in view.summary.text
+            assert '閲覧できます' not in view.summary_reason.text + view.summary.text
             monkeypatch.setattr(binding, 'check_selected_authentication', original_check)
             assert (await profile_view.verify_auth(chosen)).ok
             await asyncio.sleep(0)

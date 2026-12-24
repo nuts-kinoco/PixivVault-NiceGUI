@@ -9,8 +9,9 @@ PROCESS_RATE_STOP_MESSAGE = ('取得停止中です（アクセス制限）。' 
                              + '取得を再開するにはアプリの再起動が必要です。')
 _CHECK_STOP = '「取得停止の確認・回復」が使える場合は、状態を確認してください。'
 
-FORBIDDEN_SCOPE = ('特定の作品だけへの拒否か判別できず、取得全体を停止しました。'
-                   '停止後の新しい取得は未処理です。' + VIEWING_SCOPE)
+FORBIDDEN_REASON = ('特定の作品だけへの拒否か判別できず、取得全体を停止しました。'
+                    '停止後の新しい取得は未処理です。')
+FORBIDDEN_SCOPE = FORBIDDEN_REASON + VIEWING_SCOPE
 FORBIDDEN_NOTICE = ('取得停止中です（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
                     + 'この停止はアプリから解除できません。'
                       '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')

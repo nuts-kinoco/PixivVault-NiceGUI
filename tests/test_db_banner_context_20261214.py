@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from nicegui import Client, ui
 
-from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected, TransportFailed
 from pixivvault_nicegui.request_policy import RequestRetryPolicy
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.test_owner_runtime import isolated_test_workspace
@@ -101,6 +101,26 @@ async def test_isolation_is_named_in_the_accessible_detail_and_full_path(tmp_pat
                    for n in dialog.descendants())
         assert any(n.props.get('data-testid') == 'db-warning-close' and n.enabled
                    for n in dialog.descendants())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [HTTPStatusRejected(503), TransportFailed()], ids=['503', 'transport'])
+async def test_exhausted_request_does_not_announce_a_global_stop(tmp_path, error):
+    with _shell(tmp_path, isolated=False, managed=True) as shell:
+        view = shell.request_status_view
+        policy = view.policy
+
+        def reject():
+            raise error
+
+        with pytest.raises(type(error)):
+            policy.execute(reject, deadline=policy.clock() + 30)
+        view.refresh()
+        shell.automation.open()
+        assert not any(label.visible for label in shell.automation.recovery_reasons.values())
+        assert view.label.visible and '試行 1/1で取得を終了' in view.label.text
+        assert not view.stop_details.visible
+        assert policy.execute(lambda: 'ok', deadline=policy.clock() + 30) == 'ok'
 
 
 @pytest.mark.asyncio

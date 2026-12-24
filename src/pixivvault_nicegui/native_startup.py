@@ -1595,7 +1595,7 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                 from .ui.shared_get_recovery_view import SharedGetRecoveryView
                 recovery = SharedGetRecoveryView(binding.shared_network_stop_scope,
                     getattr(binding, 'recovered_401', None),
-                    can_check_auth=allow_manual_auth)
+                    can_check_auth=allow_manual_auth, can_browse=False)
                 ui.context.client.on_delete(recovery.close)
             view = binding.create_view(allow_auth=allow_manual_auth)
             # Saving a Cookie here must not start an automatic authentication GET.

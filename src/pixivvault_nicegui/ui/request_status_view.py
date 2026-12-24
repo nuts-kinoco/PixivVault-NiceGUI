@@ -316,7 +316,8 @@ class RequestStatusView:
 
     def _render_stop_details(self, displayed, can_confirm):
         alerts = [record for record in displayed if _important(record)]
-        stops = [record for record in alerts if is_pinned_notice(record) or record['phase'] == 'stopped']
+        # Exhausting a single request's retries also ends in phase 'stopped'.
+        stops = [record for record in alerts if is_pinned_notice(record) or is_rate_stop_notice(record)]
         rate_stop = any(map(is_rate_stop_notice, stops))
         _set_prop(self.label, 'data-rate-stop', str(rate_stop).lower())
         self.stop_details.set_visibility(bool(stops or can_confirm))
