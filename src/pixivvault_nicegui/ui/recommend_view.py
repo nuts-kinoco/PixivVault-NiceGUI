@@ -66,6 +66,9 @@ class _CardActionMenuItem(ui.menu_item):
 class _GridActionButtons(PixivActionButtons):
     """One active menu borrows the existing Pixiv action state machine."""
 
+    bookmark_add_icon = 'bookmark_add'
+    bookmark_remove_icon = 'bookmark_remove'
+
     def __init__(self, *args, **kwargs):
         self.on_state = None
         super().__init__(*args, **kwargs)

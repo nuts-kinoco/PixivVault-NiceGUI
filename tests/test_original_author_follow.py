@@ -251,6 +251,7 @@ async def test_unfollowed_requires_confirmation_and_cancel_discards_it(action_st
             assert not await press(binding.confirm, current)
             assert len(stack.http.posts) == 1 and stack.http.posts[0]['user_id'] == ['91']
             assert binding.follow.visible and binding.follow.text == 'フォロー解除'
+            assert 'フォローを解除' in binding._tooltips['follow'].text
             view.close()
     finally:
         client.delete()
@@ -273,6 +274,8 @@ async def test_unfollowed_inline_follow_explicit_and_unknown_reconciles_without_
             stack.http.unknown = True
             assert not await confirmed_follow(binding)
             assert '結果を確認' in binding.follow.text
+            assert 'フォロー結果を確認' in binding._tooltips['follow'].text
+            assert binding.follow.text in binding.notice.text
             assert len(stack.http.posts) == 1
             stack.http.following['91'] = 1
             assert await binding.click('follow', token(binding))

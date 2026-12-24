@@ -77,7 +77,8 @@ class NovelDownloadView:
             if self.presentation.practical:
                 with ui.row().classes('pv-toolbar'):
                     self.author_input = ui.input('作者ID').props('outlined dense data-testid=novel-author-id')
-                    self.chapters_input = ui.input('シリーズ章ID（入力順・カンマ区切り、省略可）').props('outlined dense data-testid=novel-chapter-ids')
+                    self.chapters_input = ui.input('シリーズ章ID（入力順・カンマ区切り、省略可）').props(
+                        'outlined dense data-testid=novel-chapter-ids').style('width: min(26rem, 100%)')
                     self.series_input = ui.input('シリーズ題名').props('outlined dense data-testid=novel-series-title')
                 with ui.row().classes('pv-toolbar'):
                     ui.button('作者の小説一覧', on_click=lambda: self.load_catalog('author')).props('flat data-testid=novel-author-list')

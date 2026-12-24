@@ -70,6 +70,15 @@ def _serve():
         deleted: bool = False
         unavailable: bool = False
 
+    @ui.page('/novel-input')
+    def novel_input():
+        from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
+        from pixivvault_nicegui.ui.novel_save_view import NovelDownloadView
+        ui.add_css(CSS)
+        services = SimpleNamespace(closing=False, novel_fixture_source=PinnedNovelSource(None, {}), novel_jobs=object())
+        with ui.column().classes('pv-content w-full'):
+            NovelDownloadView(services, navigate=lambda _: None)
+
     @ui.page('/shelf')
     def shelf(kind: str = 'superlike'):
         from pixivvault_nicegui.services import ApplicationServices
@@ -440,6 +449,29 @@ def test_idle_shell_queue_dom_mutations_over_real_time(page):
     assert mutations == 0, f'idle DOM mutations: {mutations}'
 
 
+def test_novel_chapter_instructions_fit_before_input(page):
+    page, expect = page
+    page.goto(ORIGIN + '/novel-input')
+    label = page.locator('.q-field__label').filter(has_text='シリーズ章ID')
+    expect(label).to_have_text('シリーズ章ID（入力順・カンマ区切り、省略可）')
+    for width, height in ((1280, 800), (1920, 1080)):
+        page.set_viewport_size(dict(width=width, height=height))
+        expect(label).to_be_visible()
+        assert label.evaluate('el => el.scrollWidth <= el.clientWidth')
+
+
+@pytest.mark.parametrize('observed,icon', [(False, 'bookmark_add'), (True, 'bookmark_remove')])
+def test_recommend_right_click_distinguishes_bookmark_from_preference(page, observed, icon):
+    page, expect = page
+    page.goto(ORIGIN + '/shelf-actions?observed=' + str(observed).lower())
+    page.get_by_test_id('recommend-work-superlike-1002').click(button='right')
+    bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
+    expect(bookmark).to_be_enabled()
+    expect(bookmark.locator('.pv-menu-icon')).to_have_text(icon)
+    prefer = page.get_by_role('menuitem', name='好み（保存してSuperLikeから取り下げる）')
+    expect(prefer.locator('.pv-menu-icon')).to_have_text('favorite_border')
+
+
 def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
     page, expect = page
     page.goto(ORIGIN + '/shelf-actions')
@@ -447,6 +479,7 @@ def test_actual_shelf_uses_bound_pixiv_action_for_the_current_frame(page):
     bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
     expect(bookmark).to_have_accessible_name('ブックマークする')
     expect(bookmark).to_be_enabled()
+    expect(bookmark.locator('.pv-menu-icon')).to_have_text('bookmark_add')
     bookmark.click()
     expect(page.get_by_test_id('fake-action-result')).to_have_text('bookmark_add:1002:92')
 
@@ -497,6 +530,7 @@ def test_actual_shelf_preserves_remove_and_unfollow_actions(page):
     trigger.click()
     bookmark = page.get_by_test_id('recommend-action-superlike-1002-bookmark')
     expect(bookmark).to_have_accessible_name('ブックマークを解除する')
+    expect(bookmark.locator('.pv-menu-icon')).to_have_text('bookmark_remove')
     bookmark.click()
     expect(page.get_by_test_id('fake-action-result')).to_have_text('bookmark_delete:1002:92')
     trigger.click()

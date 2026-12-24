@@ -41,6 +41,7 @@ async def test_bookmark_result_updates_button_and_releases_busy(monkeypatch, res
         with client:
             controls = module.PixivActionButtons(services)
             controls.bind('123', '456')
+            assert 'ブックマークします' in controls._tooltips['bookmark'].text
             token = controls.bookmark.props['data-action-token']
             assert await controls.click('bookmark', token) is (result == 'success')
             assert controls.bookmark.enabled
@@ -113,6 +114,8 @@ async def test_indeterminate_bookmark_reconciles_without_resending(action_stack,
             controls.bind('123', '456')
             assert not await controls.click('bookmark', controls.bookmark.props['data-action-token'])
             assert controls._selections['bookmark'].action == 'reconcile'
+            assert 'ブックマーク結果を確認' in controls._tooltips['bookmark'].text
+            assert controls.bookmark.text in controls.notice.text
             assert posts == ['/ajax/illusts/bookmarks/add']
             before = len(reads)
             present[0] = True
@@ -120,6 +123,7 @@ async def test_indeterminate_bookmark_reconciles_without_resending(action_stack,
             assert len(reads) > before
             assert posts == ['/ajax/illusts/bookmarks/add']
             assert controls.bookmark.text == '\u30d6\u30af\u30de\u89e3\u9664'
+            assert 'ブックマークを解除' in controls._tooltips['bookmark'].text
             controls.close()
     finally:
         client.delete()
