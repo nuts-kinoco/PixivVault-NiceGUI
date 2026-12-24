@@ -130,8 +130,16 @@ def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediat
         const fallback = {json.dumps(fallback)};
         const origin = window.pvFocus.originOf(surface);
         const atViewport = window.pvFocus.viewportVersion();
-        const restore = () => window.pvFocus.restore({{origin, excluded: surface, near, retiring: true,
-            alternatives: fallback ? [document.querySelector(fallback)] : [], fallbackFor: surface, atViewport}});
+        const restore = () => {{
+            const rect = origin?.getBoundingClientRect();
+            if (surface?.pvPreserveOriginScroll && window.pvFocus.valid(origin) && rect &&
+                rect.bottom > 0 && rect.top < innerHeight && rect.right > 0 && rect.left < innerWidth) {{
+                origin.focus({{preventScroll:true}});
+                if (document.activeElement === origin) return;
+            }}
+            window.pvFocus.restore({{origin, excluded: surface, near, retiring: true,
+                alternatives: fallback ? [document.querySelector(fallback)] : [], fallbackFor: surface, atViewport}});
+        }};
         if ({str(hide_immediately).lower()} && surface && window.did_handshake && window.socket?.connected) {{
             surface.classList.add('hidden');
             requestAnimationFrame(() => {{
@@ -144,13 +152,19 @@ def dismiss_focus_js(surface, *, return_focus=None, fallback=None, hide_immediat
     }}'''
 
 
-def remember_focus(surface):
+def remember_focus(surface, *, origin_viewer=None):
     if surface.client.has_socket_connection:
         surface.client.run_javascript(f'''(() => {{
-            const origin = document.activeElement;
+            const viewer = document.getElementById({json.dumps(getattr(origin_viewer, 'html_id', None))});
+            const origin = viewer?.pvAuthorOrigin ?? document.activeElement;
+            const preserveScroll = !!viewer?.pvAuthorOrigin;
+            if (viewer) viewer.pvAuthorOrigin = null;
             requestAnimationFrame(() => {{
                 const surface = document.getElementById({json.dumps(surface.html_id)});
-                if (surface && !surface.contains(origin)) surface.pvFocusOrigin = origin;
+                if (surface && !surface.contains(origin)) {{
+                    surface.pvFocusOrigin = origin;
+                    surface.pvPreserveOriginScroll = preserveScroll;
+                }}
             }});
         }})()''')
 

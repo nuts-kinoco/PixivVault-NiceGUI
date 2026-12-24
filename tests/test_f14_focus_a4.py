@@ -31,8 +31,13 @@ def serve(port):
     @ui.page('/{entry}')
     async def page(entry: str, history_update: str = '', history_count: int = 3, history_transition: int = 300):
         ui.add_head_html('<style>' + CSS + '</style>')
-        if entry == 'ranking':
-            services, _, _ = setup()
+        if entry in ('ranking', 'ranking-author'):
+            services, reader, _ = setup()
+            if entry == 'ranking-author':
+                from test_ranking_source import row
+                from test_p3_viewer_author import Reader
+                reader.rows = [row(1000+i) for i in range(72)]
+                services.live_client = Reader()
             view = RankingView(services)
             view.active = True
             await view.load()
@@ -40,12 +45,23 @@ def serve(port):
             services = ApplicationServices(120)
             view = LibraryView(services)
             view.open_author('demo-author-01')
-        elif entry == 'recommend':
+        elif entry in ('recommend', 'recommend-author'):
             work = Path(os.environ['PV_F14_A4_DIR']) / uuid4().hex
             work.mkdir()
             services = make(work)
+            if entry == 'recommend-author':
+                from pixivvault_nicegui.recommendation_state import (RecommendationWork, RecommendationGroup,
+                    RecommendationSnapshot, RecommendationController)
+                from test_p3_viewer_author import Reader
+                works = tuple(RecommendationWork(str(1000+i), f'Work {i}', '91', 'Author') for i in range(72))
+                services.recommendations = RecommendationController(SimpleNamespace(load=lambda: RecommendationSnapshot(
+                    sections=(('superlike', (RecommendationGroup('g', 'Works', works),)),))))
+                services.live_client = Reader()
+                services.acquire_ranking_images = lambda records: Images()
             view = RecommendView(services)
             view.active = True
+            if entry == 'recommend-author':
+                view.visible[('superlike', 'g')] = 72
             await view.refresh()
             media = view._media
             media.needs_detail = lambda _: False
@@ -386,3 +402,37 @@ def test_history_scrolled_opener_remains_visible_after_close(browser_app, mode):
 
 if __name__ == '__main__':
     serve(int(sys.argv[1]))
+
+
+@pytest.mark.parametrize('entry', ['recommend', 'ranking'])
+def test_viewer_author_return_preserves_card_and_scroll(browser_app, entry):
+    with component_page(browser_app, f'{entry}-author-return') as (page, origin, expect, release_media):
+        page.goto(f'{origin}/{entry}-author', wait_until='domcontentloaded')
+        cards = (page.locator('[data-testid^=recommend-open-]') if entry == 'recommend' else
+                 page.get_by_test_id('gallery-scroll').first.locator('.pv-card[role=button]'))
+        if entry == 'recommend':
+            expect(cards).to_have_count(72)
+        else:
+            expect(cards.nth(30)).to_be_visible()
+        identities = cards.evaluate_all('(nodes) => nodes.map(node => node.dataset.testid || node.dataset.workId)')
+        release_media()
+        opener = cards.nth(55 if entry == 'recommend' else 30)
+        opener.scroll_into_view_if_needed()
+        opener.focus()
+        before = opener.bounding_box()['y']
+        page.keyboard.press('Enter')
+        viewer = page.get_by_test_id('recommend-viewer' if entry == 'recommend' else 'gallery-viewer')
+        expect(viewer).to_have_attribute('aria-hidden', 'false')
+        opened = opener.bounding_box()['y']
+        viewer.get_by_test_id('viewer-author-open').click()
+        author = page.get_by_test_id('author-browse-overlay')
+        expect(author).to_be_visible()
+        expect(page.get_by_test_id('author-tab-public')).to_have_attribute('aria-pressed', 'true')
+        expect(author.locator('.pv-card[role=button]').first).to_be_visible()
+        during = opener.bounding_box()['y']
+        page.get_by_test_id('author-browse-close').click()
+        expect(author).to_be_hidden()
+        expect(opener).to_be_focused()
+        assert abs(opener.bounding_box()['y'] - opened) < 3, (before, opened, during, opener.bounding_box()['y'])
+        assert abs(opened - before) < 25
+        assert cards.evaluate_all('(nodes) => nodes.map(node => node.dataset.testid || node.dataset.workId)') == identities

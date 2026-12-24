@@ -1391,11 +1391,24 @@ class ViewerController:
         before_navigation = getattr(self, '_before_author_navigation', None)
         if callable(before_navigation):
             before_navigation()
+        self._remember_author_origin()
         self.close_viewer(restore_focus=False)
         if saved_first:
-            self._author_browser.show_saved(art.author_id, art.author)
+            self._author_browser.show_saved(art.author_id, art.author, origin_viewer=self.viewer.root)
         else:
-            await self._author_browser.show(art.author_id,art.author)
+            await self._author_browser.show(art.author_id,art.author, origin_viewer=self.viewer.root)
+
+    def _remember_author_origin(self):
+        if not self.viewer.client.has_socket_connection:
+            return
+        self.viewer.client.run_javascript(f'''(() => {{
+            const viewer = document.getElementById('{self.viewer.root.html_id}');
+            if (viewer) {{
+                viewer.pvAuthorOrigin = viewer.pvFocusOrigin;
+                if (window.pvFocus.valid(viewer.pvAuthorOrigin))
+                    viewer.pvAuthorOrigin.focus({{preventScroll:true}});
+            }}
+        }})()''')
 
     def _on_key(self, event) -> None:
         if (not self._viewer_active or not self._viewer_state.viewer_open
