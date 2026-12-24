@@ -47,7 +47,8 @@ def verification_error_message(code, diagnostic=None):
             detail = 'HTTP ' + diagnostic[5:] + ' の応答を受信'
         if prior_429:
             detail = (detail or '') + '。その前に HTTP 429 を受信'
-        return labels[code] + 'のため確認できません。' + (detail or '通信状況は不明') + '。'
+        return (labels[code] + 'のため確認できません。' + (detail or '通信状況は不明') + '。'
+                'しばらく待ってからもう一度試してください。')
     if code=='payout-auth-rejected':
         return unavailable_message(code)
     if code=='not-premium':

@@ -51,3 +51,13 @@ def test_activation_reason_path(activation, tmp_path, monkeypatch, case, code,
     if not os.environ.get('UC0518_BASELINE'):
         entry = json.loads((tmp_path / 'premium-verification-diagnostic.json').read_text(encoding='utf8'))[-1]
         assert (entry['reason'], entry['stage'], entry['communication'], entry['http_status']) == (code, stage, communication, status)
+
+
+def test_every_limit_message_keeps_the_retry_guidance():
+    from pixivvault_nicegui.premium_diagnostic import REASONS
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+
+    for reason in REASONS:
+        for diagnostic in (None, 'not-sent', 'sent-no-response', 'http-429', 'not-sent-after-429'):
+            message = verification_error_message(reason, diagnostic)
+            assert message.endswith('しばらく待ってからもう一度試してください。')
