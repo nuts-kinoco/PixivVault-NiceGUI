@@ -344,6 +344,95 @@ def test_explicit_zip_keeps_direct_author_folder(tmp_path):
     writer.close()
 
 
+def test_card_urls_share_one_generation_but_reads_still_check_quarantine(tmp_path, monkeypatch):
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+    from pixivvault_nicegui.managed_download_catalog import managed_card_urls
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState
+    from test_managed_quarantine import ManagedDuplicateInspection, plan_for
+
+    writer = open_writer(tmp_path)
+    writer._media_verification = MediaVerificationState()
+    writer.run(Job(), Context())
+    writer.run(Job('124'), Context())
+    _, catalog, _ = build_managed_library(writer)
+    source = ManagedDuplicateInspection(writer)
+    try:
+        reads = []
+        snapshot = writer._generations.state_snapshot
+
+        def count(**kwargs):
+            reads.append(kwargs)
+            return snapshot(**kwargs)
+
+        monkeypatch.setattr(writer._generations, 'state_snapshot', count)
+        with managed_card_urls():
+            for wid in ('123', '124'):
+                assert catalog.url(wid, 0, 'view')
+                assert catalog.url(wid, 1, 'thumb')
+            assert reads == [{'recover': False}]
+            assert catalog.get('123', 1, 'thumb').data
+            assert len(reads) > 1
+            source.execute(plan_for(source, '123:2'), operation_id='c' * 32)
+            with pytest.raises(MediaUnavailable):
+                catalog.get('123', 1, 'thumb')
+        with managed_card_urls(), pytest.raises(MediaUnavailable):
+            catalog.url('123', 1, 'thumb')
+    finally:
+        source.close()
+        catalog.close()
+        writer.close()
+
+
+def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, monkeypatch):
+    from pixivvault_nicegui.discovery_similarity import verified_catalog
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState
+    from pixivvault_nicegui.similar_saved import SimilaritySourceError
+
+    writer = open_writer(tmp_path)
+    writer._media_verification = MediaVerificationState()
+    try:
+        relative = writer.run(Job(), Context())
+        writer.catalog_snapshot_tolerant()
+        calls = []
+        read = writer._receipt
+
+        def track(*args, **kwargs):
+            calls.append(args[0])
+            return read(*args, **kwargs)
+
+        monkeypatch.setattr(writer, '_receipt', track)
+        with verified_catalog(writer, set()) as (_, allowed, used):
+            assert allowed == {('123', 1), ('123', 2)}
+            used.add('123')
+            assert not calls
+        assert calls == [relative]
+        with pytest.raises(SimilaritySourceError):
+            with verified_catalog(writer, set()) as (_, _, used):
+                used.add('123')
+                (writer.root / relative).write_bytes(b'{}')
+    finally:
+        writer.close()
+
+
+def test_verified_catalog_keeps_verified_archive_only_pages(tmp_path):
+    from pixivvault_nicegui.discovery_similarity import verified_catalog
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+
+    writer = open_writer(tmp_path)
+    writer._media_verification = MediaVerificationState()
+    try:
+        with ZipFile(tmp_path / 'old(456).zip', 'w') as archive:
+            archive.writestr('title(123).png', png())
+        relative, receipt, digest = writer.author_storage.discover({})[0]
+        writer._media_verification.mark('image', receipt['work_id'], VERIFIED,
+                                        generation=(relative, digest))
+        with verified_catalog(writer, set()) as (_, allowed, used):
+            assert allowed == {('123', 1)}
+            used.add('123')
+    finally:
+        writer.close()
+
+
 def test_similarity_index_and_quarantine(tmp_path):
     import struct
     from pixivvault_nicegui.managed_similarity import ManagedSimilarityIndex, EGARA_BB_SHA256, STYLE, COMPOSITION

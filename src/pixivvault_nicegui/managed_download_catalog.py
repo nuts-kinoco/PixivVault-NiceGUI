@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
-from threading import BoundedSemaphore, RLock
+from threading import BoundedSemaphore, RLock, local
 from types import MappingProxyType
 import hashlib
 import re
@@ -25,6 +26,18 @@ _PATH = re.compile(r"(?:outputs|generations|author-zip)/work-([1-9][0-9]{0,19})-
 _DECODE = BoundedSemaphore(2)
 _CACHE_LIMIT = 32 * 1024 * 1024
 _MAX_SOURCE = IMAGE_LIMIT
+_card_batch = local()
+
+
+@contextmanager
+def managed_card_urls():
+    """One generation read per owner in a synchronous grid render, never in get/peek."""
+    previous = getattr(_card_batch, 'owners', None)
+    _card_batch.owners = {}
+    try:
+        yield
+    finally:
+        _card_batch.owners = previous
 
 
 def _receipt(relative, receipt, digest):
@@ -172,13 +185,21 @@ class ManagedDownloadCatalog:
             raise MediaMissing("image not found")
         return self._entries[work_id], self.source_pages[work_id][page_no]
 
-    def _check_visibility(self, work_id, source_page):
-        guard = getattr(self._writer, 'assert_page_visible', None)
-        if callable(guard):
-            try:
+    def _check_visibility(self, work_id, source_page, *, url_entry=None):
+        try:
+            if url_entry is not None and self.snapshot is not None:
+                batch = getattr(_card_batch, 'owners', None)
+                if batch is not None:
+                    owner = self.receipt_owner(url_entry[0], url_entry[2])
+                    check = getattr(owner, 'assert_card_visible', None)
+                    if check is not None:
+                        check(url_entry, source_page, batch)
+                        return
+            guard = getattr(self._writer, 'assert_page_visible', None)
+            if callable(guard):
                 guard(work_id, source_page)
-            except (OSError, ValueError) as error:
-                raise MediaUnavailable('saved page access changed') from error
+        except (OSError, ValueError) as error:
+            raise MediaUnavailable('saved page access changed') from error
 
     def _check(self, work_id, page_no, variant, *, check_visibility=True):
         entry, source_page = self._entry(work_id, page_no, variant)
@@ -229,8 +250,8 @@ class ManagedDownloadCatalog:
 
     def url(self, work_id: str, page_no: int = 0, variant: str = "view") -> str:
         with self._lock:
-            _, source_page = self._entry(work_id, page_no, variant)
-        self._check_visibility(work_id, source_page)
+            entry, source_page = self._entry(work_id, page_no, variant)
+        self._check_visibility(work_id, source_page, url_entry=entry)
         with self._lock:
             if self._closed:
                 raise MediaUnavailable("catalog closed")

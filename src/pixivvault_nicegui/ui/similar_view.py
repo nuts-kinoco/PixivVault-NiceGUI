@@ -11,6 +11,7 @@ from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
 from .action_controls import retry_button, secondary_button
 from .card_grid import CardGrid
+from ..managed_download_catalog import managed_card_urls
 from ..library_filters import LibraryFilters, normalize_tag
 from ..similar_saved import SimilaritySourceError, SearchCancelled
 
@@ -469,15 +470,19 @@ class SimilarView:
         selection=request.selection
         cancel_event=Event()
         self._search_cancel=cancel_event
-        def _accepts_cancelled(fn):
+        def _parameters(fn):
             try:
-                params=inspect.signature(fn).parameters
+                return inspect.signature(fn).parameters
             except (TypeError,ValueError):
-                return False
+                return {}
+        def _accepts_cancelled(fn):
+            params=_parameters(fn)
             return 'cancelled' in params or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in params.values())
         def search(filters,include_ai):
             if self.verified_search is not None:
                 kw={'include_ai':include_ai}
+                if combine_tags:
+                    kw['with_tags']=True
                 if _accepts_cancelled(self.verified_search.search):
                     kw['cancelled']=cancel_event.is_set
                 if candidates:
@@ -495,20 +500,25 @@ class SimilarView:
                 return
             self._ensure_status_timer()
             ai_mode=selection.include_ai
-            if self.verified_search is not None and ai_mode!=self._tag_ai_mode:
+            need_tags=self.verified_search is not None and ai_mode!=self._tag_ai_mode
+            combine_tags=need_tags and 'with_tags' in _parameters(self.verified_search.search)
+            if need_tags and not combine_tags:
                 tags=(await asyncio.to_thread(self.verified_search.available_tags,include_ai=True)
                       if ai_mode else await asyncio.to_thread(self.verified_search.available_tags))
                 if not self._valid(generation):
                     return
-                self.filter_include.set_options(tags,value=list(selection.include))
-                self.filter_exclude.set_options(tags,value=list(selection.exclude))
-                self._tag_ai_mode=ai_mode
             filters=LibraryFilters(include=frozenset(selection.include),exclude=frozenset(selection.exclude),
                                    unread_only=selection.unread_only)
             chosen,result=await asyncio.to_thread(search,filters,ai_mode)
             if not self._valid(generation):
                 if not self.closed and generation==self.generation:self.invalidate()
                 return
+            if need_tags:
+                if combine_tags:
+                    tags=result['tag_options']
+                self.filter_include.set_options(tags,value=list(selection.include))
+                self.filter_exclude.set_options(tags,value=list(selection.exclude))
+                self._tag_ai_mode=ai_mode
             if candidates:self.title.set_text(f'「{dict(candidates).get(chosen) or chosen}」に似た絵')
             if result['status']=='empty_pool':
                 self.notice.set_text('保存済みの解析データがありません。')
@@ -521,15 +531,16 @@ class SimilarView:
                 self.clear_filters.set_visibility(bool(selection.include or selection.exclude or selection.unread_only or selection.include_ai))
             else:self.notice.set_text(f"絵柄順・保存済み・確認済み {len(result['results'])}枚（確認できない解析 {result.get('omitted_unverified',0)}枚を除外）")
             cards=[]
-            for (wid,pageno),score in result['results']:
-                url=self.image_url(wid,pageno) if self.image_url is not None else None
-                title=self.work_title(wid) if self.work_title is not None else ''
-                key=f'{wid}/{pageno}'
-                self._result_pages[key]=(wid,pageno)
-                cards.append(dict(work_id=key,artwork_id=wid,page_no=pageno-1,title=title or wid,
-                                  src=url,saved_thumb=bool(url),disabled=not url and self.image_url is not None,
-                                  open_without_image=self.image_url is None,info=f'p.{pageno}・類似度 {score:.2f}',
-                                  downloaded=True,count=None,external=False,similar=False,menu=[]))
+            with managed_card_urls():
+                for (wid,pageno),score in result['results']:
+                    url=self.image_url(wid,pageno) if self.image_url is not None else None
+                    title=self.work_title(wid) if self.work_title is not None else ''
+                    key=f'{wid}/{pageno}'
+                    self._result_pages[key]=(wid,pageno)
+                    cards.append(dict(work_id=key,artwork_id=wid,page_no=pageno-1,title=title or wid,
+                                      src=url,saved_thumb=bool(url),disabled=not url and self.image_url is not None,
+                                      open_without_image=self.image_url is None,info=f'p.{pageno}・類似度 {score:.2f}',
+                                      downloaded=True,count=None,external=False,similar=False,menu=[]))
             self.results.publish(cards,action_fields=('src','disabled'))
         except SearchCancelled:
             return

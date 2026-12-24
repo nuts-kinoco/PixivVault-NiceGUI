@@ -90,6 +90,13 @@ class MediaVerificationState:
             self.require_available()
             return self._states.get((kind, key)) == (VERIFIED, generation)
 
+    def has_verified_outside(self, kind, keys):
+        """Can discovery add anything to a verified-only catalog?"""
+        with self._lock:
+            self.require_available()
+            return any(k == kind and status == VERIFIED and key not in keys
+                       for (k, key), (status, _) in self._states.items())
+
     def is_checked_generation(self, kind, key, generation):
         """A complete baseline requires a terminal proof for this generation."""
         if generation is None:

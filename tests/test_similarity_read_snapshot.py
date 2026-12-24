@@ -428,6 +428,24 @@ def test_only_ai_labels_actually_added_count_as_dependencies(changing_catalog, p
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize('author_ids', [None, ('1', '4')])
+def test_filter_options_and_ranking_use_one_verified_read_pair(changing_catalog, author_ids):
+    search, calls = changing_catalog(lambda *_: None, derived_tags=lambda: {'2': [('sky', .9)]})
+    result = search.search('1', 1, NO_FILTERS, author_ids=author_ids, include_ai=True, with_tags=True)
+    payload = result[1] if author_ids else result
+    assert len(calls) == 2
+    assert payload['tag_options'] == search.available_tags(include_ai=True)
+    assert payload['tag_options']['sky'] == 'sky（AI予測）'
+    plain = search.search('1', 1, NO_FILTERS, author_ids=author_ids, include_ai=True)
+    assert payload['results'] == (plain[1] if author_ids else plain)['results']
+
+
+def test_combined_search_checks_tag_contributors_outside_ranking_filter(changing_catalog):
+    search, _ = changing_catalog(lambda n, *_: '2' if n == 2 else None)
+    with pytest.raises(SimilaritySourceError):
+        search.search('1', 1, LibraryFilters(include=frozenset({'t3'})), with_tags=True)
+
+
 def test_changed_receipt_at_same_revision_restarts_search(changing_catalog):
     search, calls = changing_catalog(lambda *_: None)
     writer = search.writer

@@ -227,12 +227,12 @@ def _safe_path(path: Path, *, file: bool = False) -> None:
     # still traverse every parent through lstat and retain the reparse fence.
     path = native_io_path(path)
     for item in (path, *path.parents):
-        if item.is_symlink():
-            raise ManagedDownloadError("managed storage link rejected")
         try:
             info = item.lstat()
         except FileNotFoundError:
             continue
+        if stat.S_ISLNK(info.st_mode):
+            raise ManagedDownloadError("managed storage link rejected")
         if getattr(info, "st_file_attributes", 0) & 0x400:
             raise ManagedDownloadError("managed storage reparse point rejected")
         if item == path and file:
@@ -508,16 +508,24 @@ class ManagedPixivDownloads:
             return None
         from .startup_verify_cache import file_stat_tuple
         items = []
+        archive = len(binding) == 2 and binding[0].lower().endswith('.zip')
+        stat_info = None
         for idx, member in enumerate(binding[1]):
             if member is None:
                 continue
             try:
-                source = self.author_storage.checked_location(binding, idx)
+                # location validates each member. file_stat_tuple checks the
+                # complete path; linked pairs need their extra ownership check.
+                source = (self.author_storage.location(binding, idx) if len(binding) == 2
+                          else self.author_storage.checked_location(binding, idx))
             except Exception:
                 return None
-            stat_info = file_stat_tuple(source)
-            if stat_info is None:
-                return None
+            # A ZIP binding has one physical file, even for a multi-page
+            # work. Keep each member in the signature, stat its container once.
+            if not archive or stat_info is None:
+                stat_info = file_stat_tuple(source)
+                if stat_info is None:
+                    return None
             row = [idx, binding[0], member, str(source), stat_info[0], stat_info[1], stat_info[2]]
             if len(binding) == 3:
                 try:
@@ -610,8 +618,7 @@ class ManagedPixivDownloads:
         if use_cache and not allow_missing_pages and folder_sig is not None:
             path = folder / "receipt.json"
             try:
-                _safe_path(folder)
-                _safe_path(path, file=True)
+                # _read_bounded checks the file and every parent before open.
                 preloaded_raw = _read_bounded(path, MAX_RECEIPT_BYTES)
                 if 0 < len(preloaded_raw) <= MAX_RECEIPT_BYTES:
                     preloaded_digest = hashlib.sha256(preloaded_raw).hexdigest()
@@ -1263,7 +1270,14 @@ class ManagedPixivDownloads:
             self.flush_verify_cache()
         return verified, tuple(unreadable), interrupted
 
-    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False):
+    def _ranking_inputs(self):
+        """Tentative input only. verified_catalog must re-read the files before publication."""
+        snapshot, _ = self._catalog_snapshot_tolerant(
+            verify_pages=False, verified_only=True, ranking_inputs=True)
+        return snapshot
+
+    def _catalog_snapshot_tolerant(self, *, verify_pages, for_diff=False, verified_only=False,
+                                   ranking_inputs=False):
         from .saved_media_guard import verification_state
         verification = verification_state(self) if verified_only else None
         for _ in range(3):
@@ -1281,6 +1295,7 @@ class ManagedPixivDownloads:
             rows = []
             repairable = []
             unreadable = []
+            pinned_only = ranking_inputs and legacy_before is None
             for wid, entry in sorted(active.items()):
                 if type(entry) is not dict or wid != entry.get('work_id'):
                     raise ManagedDownloadError('active receipt index rejected')
@@ -1291,14 +1306,24 @@ class ManagedPixivDownloads:
                         'image', wid, generation)):
                     continue
                 try:
-                    if for_diff:
-                        receipt, digest, present = self._receipt_with_repair_status(
-                            relative, wid, before['exclusions'].get(wid, {}))
+                    # The verification tracker above and the active journal
+                    # must agree with the immutable bytes from a full check.
+                    # Decode a private copy, never share a mutable receipt.
+                    cached = (getattr(self, '_receipt_cache', {}).get(relative)
+                              if ranking_inputs else None)
+                    if cached and cached[3] and cached[2] == generation[1]:
+                        receipt = json.loads(cached[1], object_pairs_hook=_json_unique)
+                        digest, present = cached[2], True
                     else:
-                        receipt, digest = self._receipt(
-                            relative, verify_pages=verify_pages, use_cache=True,
-                            persist_cache=bool(verify_pages))
-                        present = True
+                        pinned_only = False
+                        if for_diff:
+                            receipt, digest, present = self._receipt_with_repair_status(
+                                relative, wid, before['exclusions'].get(wid, {}))
+                        else:
+                            receipt, digest = self._receipt(
+                                relative, verify_pages=verify_pages, use_cache=True,
+                                persist_cache=bool(verify_pages))
+                            present = True
                 except ManagedDownloadError as error:
                     if not getattr(error, 'failure_reason', None) and str(error) not in (
                             'managed storage link rejected', 'managed storage reparse point rejected',
@@ -1326,7 +1351,9 @@ class ManagedPixivDownloads:
                 else:
                     unreadable.append(UnreadableManagedWork(wid, 'ページ欠損', rel_text))
                     repairable.append((relative, receipt, digest))
-            after = self._generations.state_snapshot()
+            # A private decode from one copy-on-write journal view cannot
+            # mix revisions. Disk reads still need both ends of the scan.
+            after = before if pinned_only else self._generations.state_snapshot()
             if self.closed:
                 raise ManagedDownloadError('managed catalog snapshot changed')
             if before['revision'] != after['revision']:
@@ -1351,28 +1378,35 @@ class ManagedPixivDownloads:
                             state.mark('image', wid, VERIFIED, generation=generation)
             if verify_pages:
                 self.flush_verify_cache()
+            # Discovery excludes active works. A new archive-only work has no
+            # verification proof until the normal library scan admits it.
             if self.author_storage and not for_diff:
-                rows.extend(self.author_storage.discover(active))
+                if (verified_only and verification is not None
+                        and not verification.has_verified_outside('image', active)):
+                    self.author_storage._check()
+                else:
+                    pinned_only = False
+                    rows.extend(self.author_storage.discover(active))
             if verified_only:
                 rows = [(relative, receipt, digest) for relative, receipt, digest in rows
                         if verification is not None and verification.is_verified_generation(
                             'image', receipt['work_id'], (relative, digest))]
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
-            pages = {
-                receipt['work_id']: tuple(
+            pages = {}
+            for _, receipt, _ in rows_tuple:
+                wid = receipt['work_id']
+                hidden = _stand_in_pages(receipt)
+                pages[wid] = tuple(
                     number for number in range(receipt['page_count'])
-                    if str(number) not in before['exclusions'].get(receipt['work_id'], {})
-                    and f"{receipt['work_id']}:{number+1}" not in legacy_excluded
-                    and number not in _stand_in_pages(receipt))
-                for _, receipt, _ in rows_tuple
-            }
+                    if str(number) not in before['exclusions'].get(wid, {})
+                    and f"{wid}:{number+1}" not in legacy_excluded and number not in hidden)
             tokens = {wid: self._generations._work_token(before, wid) for wid in pages}
             snapshot = ManagedReceiptSnapshot(
-                deepcopy(rows_tuple), MappingProxyType(pages), MappingProxyType(tokens),
+                rows_tuple if pinned_only else deepcopy(rows_tuple), MappingProxyType(pages), MappingProxyType(tokens),
                 before['revision'], tuple(unreadable))
             observer = getattr(self, '_unreadable_observer', None)
-            if observer is not None:
+            if observer is not None and not ranking_inputs:
                 observer(snapshot.unreadable, verify_pages)
             return snapshot, tuple(repairable)
         raise ManagedDownloadError('managed catalog snapshot changed')
@@ -1446,11 +1480,37 @@ class ManagedPixivDownloads:
         if page_no in _stand_in_pages(receipt):
             raise ManagedPageQuarantined('managed page is quarantined')
 
+    def assert_card_visible(self, entry, page_no: int, batch) -> None:
+        """Only for URL construction. Actual media requests always check live state."""
+        from .saved_media_guard import verification_state
+        if self.closed:
+            raise ManagedDownloadError('managed download is closed')
+        relative, receipt, digest = entry
+        work_id = receipt['work_id']
+        if self not in batch:
+            batch[self] = self._generations.state_snapshot(recover=False)
+        state = batch[self]
+        current = state['entries'].get(work_id)
+        verification = verification_state(self)
+        if (state['operations'] or state['exclusions'] or self.legacy_quarantine is not None
+                or current is None or current['relative_receipt'] != relative or current['sha256'] != digest
+                or verification is None or not verification.is_verified_generation('image', work_id, (relative, digest))):
+            self.assert_page_visible(work_id, page_no)
+            return
+        if page_no in _stand_in_pages(receipt):
+            raise ManagedPageQuarantined('managed page is quarantined')
+
     def assert_page_visible(self, work_id: str, page_no: int) -> None:
         if self.closed:
             raise ManagedDownloadError('managed download is closed')
-        self._generations.assert_page_visible(work_id, page_no, recover=False)
+        if (type(work_id) is not str or not _ID.fullmatch(work_id)
+                or type(page_no) is not int or not 0 <= page_no < MAX_PAGES):
+            raise ManagedDownloadError('managed page identity rejected')
         state = self._generations.state_snapshot(recover=False)
+        # The snapshot already validates the journal and exclusion map.
+        # Keep the additional manifest/source watches for quarantine operations.
+        if state['operations'] or state['exclusions']:
+            self._generations.assert_page_visible(work_id, page_no, recover=False)
         self._assert_not_stand_in(state, work_id, page_no, recover=False)
         if (self.legacy_quarantine is not None
                 and page_no in self.legacy_quarantine.excluded_pages(work_id, recover=False)):

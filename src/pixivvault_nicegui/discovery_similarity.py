@@ -64,7 +64,11 @@ def verified_catalog(writer, history, *, allowed_page_keys=None):
     state = verification_state(writer)
     if writer is None or (allowed_page_keys is None and state is None):
         raise SimilaritySourceError()
-    snapshot = writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+    # Reuse verified receipt bytes only before ranking. After any work has
+    # contributed, every subsequent read must check disk for damage.
+    inputs = getattr(writer, '_ranking_inputs', None)
+    snapshot = (inputs() if inputs is not None and state is not None and not history
+                else writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
     _fail_on_damage(snapshot, state, history)
     before = _generations(snapshot, state)
     allowed = _pages(before) if state is not None else allowed_page_keys
@@ -170,33 +174,37 @@ class VerifiedSimilaritySearch:
         def attempt():
             library = self.library_snapshot()
             with verified_catalog(self.writer, history) as (_, allowed, used):
-                verified_ids = {wid for wid, _ in allowed}
                 derived = self._derived_snapshot() if include_ai else None
-                labels = {}
-                for work in library.works:
-                    wid = work.artwork.work_id
-                    if wid in verified_ids:
-                        for tag in work.artwork.tags:
-                            normalized = normalize_tag(tag)
-                            if normalized and normalized not in labels:
-                                labels[normalized] = str(tag).strip()
-                                used.add(wid)
-                if include_ai:
-                    for wid, predictions in derived.items():
-                        if wid in verified_ids:
-                            for tag, _confidence in predictions:
-                                normalized = normalize_tag(tag)
-                                if normalized and normalized not in labels:
-                                    labels[normalized] = (str(tag).strip(), True)
-                                    used.add(wid)
+                tags = self._tag_options(library, allowed, derived, used)
             self._check_metadata(library, derived, used)
-            if include_ai:
-                return {(value[0] if isinstance(value, tuple) else value):
-                        f'{value[0]}（AI予測）' if isinstance(value, tuple) else value
-                        for key in sorted(labels) for value in (labels[key],)}
-            return [labels[key] for key in sorted(labels)]
+            return tags
 
         return retry_changed(attempt)
+
+    @staticmethod
+    def _tag_options(library, allowed, derived, used):
+        verified_ids = {wid for wid, _ in allowed}
+        labels = {}
+        for work in library.works:
+            wid = work.artwork.work_id
+            if wid in verified_ids:
+                for tag in work.artwork.tags:
+                    normalized = normalize_tag(tag)
+                    if normalized and normalized not in labels:
+                        labels[normalized] = str(tag).strip()
+                        used.add(wid)
+        if derived is not None:
+            for wid, predictions in derived.items():
+                if wid in verified_ids:
+                    for tag, _confidence in predictions:
+                        normalized = normalize_tag(tag)
+                        if normalized and normalized not in labels:
+                            labels[normalized] = (str(tag).strip(), True)
+                            used.add(wid)
+            return {(value[0] if isinstance(value, tuple) else value):
+                    f'{value[0]}（AI予測）' if isinstance(value, tuple) else value
+                    for key in sorted(labels) for value in (labels[key],)}
+        return [labels[key] for key in sorted(labels)]
 
     def page_available(self, work_id, page):
         if self.writer is None or verification_state(self.writer) is None:
@@ -206,7 +214,8 @@ class VerifiedSimilaritySearch:
         return (verification_state(self.writer) is state
                 and (work_id, page) in verified_pages(snapshot, state))
 
-    def search(self, work_id, page, filters, *, author_ids=None, include_ai=False, cancelled=None):
+    def search(self, work_id, page, filters, *, author_ids=None, include_ai=False, cancelled=None,
+               with_tags=False):
         if author_ids is not None:
             author_ids = tuple(author_ids)
         history = set()
@@ -218,6 +227,11 @@ class VerifiedSimilaritySearch:
             library = self.library_snapshot()
             with verified_catalog(self.writer, history) as (snapshot, allowed, used):
                 derived = self._derived_snapshot() if include_ai else None
+                # Tag contributors and ranking inputs must survive the same
+                # post-search verification, including any retry.
+                extra = {}
+                if with_tags:
+                    extra['tag_options'] = self._tag_options(library, allowed, derived, used)
                 candidates = None
                 if filters.include or filters.exclude or filters.unread_only:
                     cached = self._index_cache
@@ -249,8 +263,8 @@ class VerifiedSimilaritySearch:
                 raise SearchCancelled()
             if author_ids is not None:
                 chosen, payload = result
-                return chosen, dict(payload, query_verified=(chosen, 1) in allowed)
-            return dict(result, query_verified=(str(work_id), page) in allowed)
+                return chosen, dict(payload, query_verified=(chosen, 1) in allowed, **extra)
+            return dict(result, query_verified=(str(work_id), page) in allowed, **extra)
 
         if run_ordered is not None:
             return run_ordered(attempt, cancelled=cancelled)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from logging import getLogger
 from time import monotonic
@@ -1936,9 +1936,12 @@ class LibraryView(ViewerController):
                              ('管理保存 容量未計測' if author_id in self._managed_capacity_failed else None)),
                     menu_id='library-author-similar-context', menu=menu)
 
+    @contextmanager
     def _card_urls(self):
+        from ..managed_download_catalog import managed_card_urls
         legacy = getattr(self.services, 'legacy_quarantine', None)
-        return getattr(legacy, 'card_urls', nullcontext)()
+        with managed_card_urls(), getattr(legacy, 'card_urls', nullcontext)():
+            yield
 
     async def _on_author_grid_event(self, event):
         await self._author_grid_event(event.args)
