@@ -396,7 +396,7 @@ def test_low_level_saved_media_call_sites_are_audited():
         ('managed_downloads.py', 'ManagedPixivDownloads._run_locked', '_read_saved_page_proof'),
         ('managed_quarantine.py', 'ManagedQuarantine.verify_repair_exclusions', '_verify_receipt'),
         ('managed_quarantine.py', 'ManagedQuarantine.restore', '_read_saved_page_proof'),
-        ('managed_ugoira.py', 'ManagedUgoiraJobs.run', '_verified_result'),
+        ('managed_ugoira.py', 'ManagedUgoiraJobs._run_generation', '_verified_result'),
         ('managed_ugoira.py', 'ManagedUgoiraJobs._recover_one_job', '_verified_result'),
         ('ugoira_practical.py', 'PracticalUgoiraJobs.entry', '_verified_result'),
         ('duplicate_inspection.py', 'ManagedDuplicateInspection.scan', 'read_saved_page'),
@@ -511,6 +511,8 @@ def test_low_level_saved_media_call_sites_are_audited():
     assert publications == {
         ('managed_downloads.py', 'ManagedPixivDownloads._recover_unindexed_author'),
         ('managed_downloads.py', 'ManagedPixivDownloads._run_locked'),
+        # Publishes only the result _run_generation() re-verified (A1 fallback notice).
+        ('managed_ugoira.py', 'ManagedUgoiraJobs.run'),
         ('ugoira_practical.py', 'PracticalUgoiraJobs.run'),
     }
     assert producer_calls == {

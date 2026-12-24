@@ -883,6 +883,14 @@ class ManagedUgoiraJobs:
         return f'mp4s/{token}/receipt.json'
 
     def run(self, job, context):
+        result = self._run_generation(job, context)
+        # The result was re-verified by _verified_result(); record that proof
+        # so this session's consumers (fallback notice, queue) see it at once.
+        from .saved_media_guard import published_verified
+        published_verified(self, 'ugoira', job.job_id, result)
+        return result
+
+    def _run_generation(self, job, context):
         operation='load_ugoira_source'
         try:
             context.checkpoint()
