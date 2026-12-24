@@ -278,14 +278,19 @@ class UnfollowedAuthorsView:
             if worker.done():
                 finished(worker)
 
-    async def _render(self,epoch):
+    async def _render(self,epoch, start=0):
         reader,account=self._reader,self._account
-        self._clear_rows();targets=[]
+        targets=[]
         with self.rows:
-            for item in self.authors[:self.shown]:
+            for item in self.authors[start:self.shown]:
                 with ui.row().classes('pv-tone-b-author-row'):
                     image=loading_image(awaiting_source=bool(item.thumbnail)).classes('pv-tone-b-thumb').props('data-testid=unfollowed-thumb')
-                    ui.label(f'{item.name} ({item.author_id})').classes('pv-tone-b-author-name')
+                    with ui.row().classes('pv-tone-b-author-name items-center no-wrap gap-2'):
+                        if item.profile_img_url:
+                            profile = ui.image().classes('shrink-0').style('width:28px;height:28px').props(
+                                'data-testid=unfollowed-profile')
+                            targets.append((item.profile_img_url, profile, None))
+                        ui.label(f'{item.name} ({item.author_id})')
                     ui.link('作者ページ',f'https://www.pixiv.net/users/{item.author_id}',new_tab=True).classes('pv-tone-b-author-link')
                     binding=PixivActionButtons(self.services,prefix=f'unfollowed-{item.author_id}')
                     binding.follow.classes('pv-tone-b-author-follow')
@@ -294,19 +299,23 @@ class UnfollowedAuthorsView:
                     binding.bind(None,item.author_id,author_name=item.name,
                         is_current=lambda:self._follow_current(epoch,reader,account))
                     self.follow_actions.append(binding)
-                    ui.label('代表: '+('小説' if item.kind=='novel' else '画像')).classes('pv-subtitle pv-tone-b-author-kind')
+                    ui.label(f'代表作: {item.work_title}').classes('pv-subtitle pv-tone-b-author-kind').style('overflow-wrap:anywhere')
                     status=ui.label('プレビューなし' if not item.thumbnail else '読込中').classes('pv-subtitle pv-tone-b-author-preview')
-                    if item.thumbnail:targets.append((item,image,status))
+                    if item.thumbnail:targets.append((item.thumbnail,image,status))
         self.more.set_visibility(self.shown<len(self.authors))
-        async def fill(item,image,status):
+        async def fill(url,image,status):
             async with self._semaphore:
                 try:
                     if not self._current(epoch,reader,account):return
-                    data=await asyncio.to_thread(_thumbnail,reader,item.thumbnail)
+                    data=await asyncio.to_thread(_thumbnail,reader,url)
                     if not self._current(epoch,reader,account):return
-                    image.set_source(data);status.set_text('')
+                    image.set_source(data)
+                    if status is not None:status.set_text('')
                 except Exception:
                     if self._current(epoch,reader):
+                        if status is None:
+                            image.set_visibility(False)
+                            return
                         image.classes(remove='pv-image-awaiting')
                         status.set_text('プレビューを取得できません')
         await asyncio.gather(*(fill(*target) for target in targets))
@@ -318,7 +327,8 @@ class UnfollowedAuthorsView:
         epoch=self.epoch
         self.busy=True
         try:
-            self.shown+=50;await self._render(epoch)
+            start = self.shown
+            self.shown+=50;await self._render(epoch, start)
         finally:
             if self.epoch==epoch:self.busy=False
 
