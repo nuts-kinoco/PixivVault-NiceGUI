@@ -31,6 +31,8 @@ PROFILE_DB = 'profile.sqlite3'
 STORAGE_FOLDER = 'PixivVault-NiceGUI'
 JOBS_BUSY = '処理中または待機中のジョブがあります。完了するか、ジョブ一覧で停止してからもう一度お試しください。'
 FOLDER_ERRORS = {
+    'folder_held': 'この保存先には結果不明の旧ジョブが保留されています。設定の「旧保存先の保留ジョブ」で対象を確認し、'
+                   '「確認して手動再試行を準備」を押してから、保存先を選び直してください。自動では再実行しません。',
     'folder_stopped': '保存先を変更できませんでした。元の保存先を使います（取得停止中）',
     'folder_cookie': 'Cookieを読み込めないため保存先を変更できません。Cookieファイルを選び直してください。',
     'folder_storage': '取得停止履歴または保存先の所有を確認できません。元の設定を維持しました。別のフォルダを選んでください。',
@@ -61,6 +63,10 @@ class NativeProfileError(ValueError):
 
 class NativeProfileConflict(NativeProfileError):
     """The same profile was changed by another window/process."""
+
+
+class NativeSaveDestinationHeld(NativeProfileError):
+    """An unresolved old save generation still owns this destination."""
 
 
 class NativeProfileReferenceUnavailable(NativeProfileError):
@@ -878,7 +884,7 @@ class NativeProfileStore:
         except FileNotFoundError:
             identity = None
         if any(drain.parent == destination or drain.identity == identity for drain in isolated):
-            raise NativeProfileError('この保存先には結果不明の旧ジョブが保留されています。別の保存先を選択してください。')
+            raise NativeSaveDestinationHeld(FOLDER_ERRORS['folder_held'])
 
     @contextmanager
     def pinned_snapshot(self, *, include_adoptions=False):

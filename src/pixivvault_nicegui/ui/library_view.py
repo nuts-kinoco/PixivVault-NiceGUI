@@ -24,6 +24,7 @@ from ..library_filters import LibraryFilters, normalize_tag
 from ..library_media_registry import PinnedLibraryImages
 from ..library_models import AuthorSummary, LibrarySnapshot, LibraryWork, PageRef
 from ..library_state import LibraryState
+from ..preferences import PreferencesError
 from ..services import ApplicationServices
 from ..state import GalleryState
 from ..viewer_metadata import author_browse_available, pixiv_url
@@ -1106,7 +1107,8 @@ class LibraryView(ViewerController):
             values, epoch = await asyncio.to_thread(self.services.saved_tag_snapshot_with_epoch)
         except Exception:
             values, epoch = None, None
-        if (self.closed or not self.active or request != self._ai_tags_request or self.state is not state
+        if (self.closed or self._save_generation_retired() or not self.active
+                or request != self._ai_tags_request or self.state is not state
                 or not self.filters.include_ai_tags):
             return
         if epoch is None or epoch != self.services.saved_tag_epoch():
@@ -1149,7 +1151,7 @@ class LibraryView(ViewerController):
             values = await asyncio.to_thread(self.services.new_unread_snapshot)
         except Exception:
             values = None
-        if (self.closed or request != self._new_unread_request or
+        if (self.closed or self._save_generation_retired() or request != self._new_unread_request or
                 owner != self.services._unread_account()):
             return
         if values is None:
@@ -1750,10 +1752,27 @@ class LibraryView(ViewerController):
             if self._managed_save_failed is not None and self._managed_save_failed <= self._managed_save_seen:
                 self._managed_save_failed = None
 
+    def _save_generation_retired(self):
+        # A busy old root may still be draining accepted jobs after the switch.
+        return self.services.closing or getattr(self.services, '_save_drain_admission', None) is not None
+
+    def _stop_retired_refresh(self):
+        if not self._save_generation_retired():
+            return False
+        if self._managed_refresh_timer is not None:
+            self._managed_refresh_timer.cancel()
+        return True
+
     async def _refresh_after_managed_save(self):
-        if self.closed or not self.active or self._refreshing:
+        if self.closed or self._stop_retired_refresh() or not self.active or self._refreshing:
             return
-        self._sync_saved_tag_status()
+        try:
+            self._sync_saved_tag_status()
+        except PreferencesError:
+            # close() runs in a worker and may race the initial check.
+            if not self._stop_retired_refresh():
+                raise
+            return
         if (self.filters.include_ai_tags and not self._viewer_state.viewer_open
                 and self._ai_tags_epoch != self.services.saved_tag_epoch()):
             self._schedule_ai_tag_refresh()
@@ -1771,6 +1790,8 @@ class LibraryView(ViewerController):
             self._new_unread_seen_revision = unread_revision
             self._new_unread_seen_verification = verification_revision
             await self._refresh_new_unread()
+            if self.closed or self._stop_retired_refresh() or not self.active:
+                return
         revision = self.services.settled_managed_save_revision()
         if revision is not None and revision not in (self._managed_save_seen, self._managed_save_failed):
             deferred = self._bookmark_projection_pending or (
@@ -1799,12 +1820,13 @@ class LibraryView(ViewerController):
             else:
                 await self.services.refresh_library_snapshot(pending_only=True)
         except Exception:
-            if not self.closed and self.active and self.state is state and epoch == self._refresh_epoch:
+            if (not self.closed and not self._save_generation_retired() and self.active
+                    and self.state is state and epoch == self._refresh_epoch):
                 self._managed_save_failed = managed_revision
                 self.refresh_error = True
                 self._sync_panels()
         else:
-            if (not self.closed and self.active and self.state is state and
+            if (not self.closed and not self._save_generation_retired() and self.active and self.state is state and
                     epoch == self._refresh_epoch):
                 # Keep searches/selections made while disk I/O was in progress.
                 # A full reload or tab leave still invalidates state/epoch ownership.

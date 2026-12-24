@@ -95,6 +95,64 @@ def work_ids(snapshot):
     return {work.work_id for work in snapshot.works}
 
 
+async def test_old_timer_stops_before_reading_closed_preferences(tmp_path):
+    services = ApplicationServices(live_client=Source(), pixiv_download_root=tmp_path / 'managed',
+                                   preferences_root=tmp_path / 'preferences')
+    client = Client(ui.page('/_retired_library'))
+    try:
+        with client:
+            library = LibraryView(services, navigation_view='downloaded')
+            timer = library._managed_refresh_timer
+            await asyncio.to_thread(services.close)
+            assert services.closed and library.active and not library.closed
+            # Call directly so NiceGUI cannot intercept PreferencesError.
+            await timer.callback()
+            assert timer._is_canceled
+    finally:
+        client.delete()
+        if not services.closed:
+            await asyncio.to_thread(services.close)
+
+
+async def test_old_timer_rechecks_generation_after_unread_wait(managed, monkeypatch):
+    services, _, client, _, library = managed
+    services._unread_revision += 1
+
+    async def switch():
+        await asyncio.sleep(0)
+        monkeypatch.setattr(services, '_save_drain_admission', object(), raising=False)
+
+    monkeypatch.setattr(library, '_refresh_new_unread', switch)
+    monkeypatch.setattr(services, 'settled_managed_save_revision',
+                        lambda: pytest.fail('read retired generation'))
+    with client:
+        await library._managed_refresh_timer.callback()
+        assert library._managed_refresh_timer._is_canceled
+
+
+async def test_timer_only_ignores_preferences_error_if_close_raced_read(managed, monkeypatch):
+    from pixivvault_nicegui.preferences import PreferencesError
+
+    services, _, client, _, library = managed
+    timer = library._managed_refresh_timer
+
+    def failed_read():
+        raise PreferencesError('synthetic')
+
+    def closing_read():
+        services.close()
+        failed_read()
+
+    with client:
+        monkeypatch.setattr(services, 'saved_tag_status', failed_read)
+        with pytest.raises(PreferencesError):
+            await timer.callback()
+        assert not timer._is_canceled
+        monkeypatch.setattr(services, 'saved_tag_status', closing_read)
+        await timer.callback()
+        assert timer._is_canceled
+
+
 async def test_work_id_queue_publication_appears_on_return(managed):
     services, _, client, download, library = managed
     with client:

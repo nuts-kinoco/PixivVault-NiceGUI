@@ -170,17 +170,26 @@ async def test_normal_shutdown_isolates_only_interrupted_job_and_allows_next_swi
         with client:
             view = NativeProfileView(store)
             view.decide_isolated_save_drain = activation.decide_isolated_save_drain
+            view.save_profile_settings = activation.save
+            view.change_save_folder = activation.save_folder
             view.open()
             identifier = run_id if unknown is None else unknown.job_id
             assert any(identifier in getattr(item, 'text', '') for item in client.elements.values())
             assert {'native-drain-prepare-retry', 'native-drain-discard'} <= {
                 item.props.get('data-testid') for item in client.elements.values()}
+            view.draft_parent = old
+            assert not await view._save_folder()
+            assert '結果不明' in view.status.text and '書き込み権限' not in view.status.text
+            assert '旧保存先の保留ジョブ' in view.status.text
+            assert '確認して手動再試行を準備' in view.status.text
+            assert store.snapshot() == updated and store.isolated_save_drains() == (parked,)
             view.close()
     finally:
         client.delete()
 
     assert '手動で再試行' in await activation.decide_isolated_save_drain(parked.generation, updated.revision, retry=True)
     assert store.isolated_save_drains() == () and store.snapshot().save_parent == next_root
+    activation._preflight_save_folder(updated, old)
     assert calls == ['102']
     reopened = JobService(lambda job, _context: calls.append(job.target_id), root / 'jobs.sqlite3')
     try:
@@ -190,6 +199,22 @@ async def test_normal_shutdown_isolates_only_interrupted_job_and_allows_next_swi
         assert calls == ['102']
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_save_preflight_logs_only_type_and_location(drain_profile, monkeypatch, caplog):
+    store, scope, first, (_, current, _) = drain_profile
+    activation, _ = _recover_activation(store, scope, first)
+
+    def rejected(*_):
+        raise PermissionError('sensitive-example', str(current))
+
+    monkeypatch.setattr(activation, '_preflight_save_folder', rejected)
+    assert await activation.save_folder(pytest.fail, destination=current) == 'folder_failed'
+    record, = [r for r in caplog.records if r.name == NativeProfileActivation.__module__]
+    assert 'PermissionError' in record.message and 'rejected' in record.message
+    assert 'sensitive-example' not in caplog.text and str(current) not in caplog.text
+    assert record.exc_info is None and store.snapshot() == first
 
 
 @pytest.mark.asyncio

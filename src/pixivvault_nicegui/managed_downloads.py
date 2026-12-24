@@ -76,9 +76,14 @@ def _warn_save_failure(stage: _SaveStage, error: Exception) -> None:
         if type(stage) is not _SaveStage or isinstance(error, (JobCancelled, JobRequestPaused)):
             return
         from . import pixiv_read_client as read
+        from .account_scope import AccountMismatch
         from .managed_network_stop_gate import (
             ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
         )
+        from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain, SharedStopOwnerAbsent
+        from .managed_network_stop_transport import StaleCredentialReader
+        from .native_get_drain import NativeGetDrainInProgress
+        from .preferences import PreferencesError
 
         # Exact identities only: a third-party subclass may expose arbitrary
         # class names or a status property backed by untrusted response data.
@@ -100,6 +105,14 @@ def _warn_save_failure(stage: _SaveStage, error: Exception) -> None:
             (read.DestinationRejected, "DestinationRejected"),
             (read.ApiRejected, "ApiRejected"),
             (read.AuthenticationMissing, "AuthenticationMissing"),
+            (read.CookieSourceRejected, "CookieSourceRejected"),
+            (read._ReadCookieAdvanced, "_ReadCookieAdvanced"),
+            (AccountMismatch, "AccountMismatch"),
+            (PreferencesError, "PreferencesError"),
+            (StaleCredentialReader, "StaleCredentialReader"),
+            (SharedGetOutcomeUncertain, "SharedGetOutcomeUncertain"),
+            (SharedStopOwnerAbsent, "SharedStopOwnerAbsent"),
+            (NativeGetDrainInProgress, "NativeGetDrainInProgress"),
             (read.ClientClosed, "ClientClosed"),
             (ManagedNetworkGateBusy, "ManagedNetworkGateBusy"),
             (ManagedNetworkGateStorageError, "ManagedNetworkGateStorageError"),

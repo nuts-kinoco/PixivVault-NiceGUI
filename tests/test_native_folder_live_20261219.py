@@ -86,8 +86,9 @@ async def download(services):
 
 
 @pytest.mark.parametrize('case', [
-    'busy', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
+    'busy', 'busy-coordinator', 'keep', 'move', 'foreign', 'open-failure', 'move-failure', 'startup-failure', 'convert',
     'd3-batch', 'd3-stopped', 'd3-restart', 'd3-restart-batch', 'd3-restart-locked', 'd3-restart-unknown',
+    'd3-restart-unknown-coordinator',
 ])
 def test_live_folder(tmp_path, monkeypatch, case):
     register = bootstrap.register_pages
@@ -105,6 +106,18 @@ def test_live_folder(tmp_path, monkeypatch, case):
     first.mkdir()
     second.mkdir()
     restart_job = {}
+    coordinated = case.endswith('-coordinator')
+    if coordinated:
+        # Isolated launches normally omit the coordinator. Use only the
+        # synthetic selection below, without installing a browser source.
+        from pixivvault_nicegui.extension_cookie_store import ExtensionCookieStore
+
+        def wire_store(binding, store):
+            binding.cookie_store_factory = lambda: ExtensionCookieStore(
+                tmp_path / 'generated-store', profile=store)
+
+        monkeypatch.setattr(bootstrap, '_wire_cookie_store', wire_store)
+        case = case.removesuffix('-coordinator')
 
     async def exercise():
         monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
@@ -159,6 +172,8 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 await activation.build_page()
                 if restart_job:
                     assert initial.managed_downloads.root.is_relative_to(second)
+                    if coordinated:
+                        assert initial.live_client._expiry_coordinator is not None
                     if initial.media_startup is not None:
                         initial.media_startup.start(initial)
                         await initial.media_startup.drain(include_background=True)
@@ -196,6 +211,10 @@ def test_live_folder(tmp_path, monkeypatch, case):
                 panel().pick_file = lambda: cookie
                 await panel().choose_cookie()
                 old = await check(first)
+                if coordinated:
+                    coordinator = old.live_client._expiry_coordinator
+                    assert coordinator is not None
+                    generation = coordinator.published_generation()
                 if case.startswith('d3-restart'):
                     if case == 'd3-restart-unknown':
                         entered, release = Event(), Event()
@@ -402,6 +421,9 @@ def test_live_folder(tmp_path, monkeypatch, case):
                         assert jobs.snapshot()[0].state == 'queued'
                         assert await asyncio.wait_for(change(second), timeout=10)
                         await check(second)
+                        if coordinated:
+                            assert not coordinator.matches_generation(generation)
+                            assert coordinator.published_generation()[0] == binding.store.snapshot()
                         assert binding.store.snapshot().previous_save_parents == (first,)
                         assert jobs.snapshot()[0].state == 'queued'
                         assert binding.store.snapshot().revision == before.revision + 1
@@ -418,6 +440,9 @@ def test_live_folder(tmp_path, monkeypatch, case):
                     archive = first / f'Test({AUTHOR}).zip'
                     assert result.state == 'done' and archive.is_file()
                     new = await check(second)
+                    if coordinated:
+                        assert new.live_client._expiry_coordinator is coordinator
+                        assert coordinator.published_generation()[0] == binding.store.snapshot()
                     assert new.managed_downloads.root.is_relative_to(second)
                     assert not (second / archive.name).exists()
                     assert binding.launch_snapshot.previous_save_parents == (first,)
