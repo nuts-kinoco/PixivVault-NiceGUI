@@ -177,35 +177,49 @@ class PremiumAuthorization:
         from .external_vault import _check_scoped_read_before_send
         from .pixiv_read_client import _READ_DEADLINE, read_deadline_scope
         from .premium_uid_file import apply_uid_file
-        from .premium_diagnostic import observation, classify, record, REASONS
+        from .premium_diagnostic import observation, classify, record, stage
 
-        with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15), observation() as diagnostic:
+        with observation() as diagnostic:
+            handled = False
             try:
-                with self._lock:
-                    self.require_verification()
-                    if not self.vault.status()['initialized']:
-                        self.initialize_vault(uid_text, secret)
-                    else:
-                        if not self.restore_vault():
-                            raise VaultError('premium-legacy-unlock-required')
-                        if self.vault.status()['oauth_review_required']:
-                            raise VaultError('oauth-review-required')
-                        if uid_path:
-                            if apply_uid_file(self.vault, uid_path) in ('failed', 'locked', 'pending'):
-                                raise VaultError('vault-io-error')
-                        elif secret or (uid_text and uid_text != '\n'.join(map(str, self.vault.registered_uids()))):
-                            self.vault.update_config(secret_key=secret, uid_text=uid_text)
-                self.vault.probe_premium_search()
-                _check_scoped_read_before_send(_READ_DEADLINE.get())
-                self.commit_enable(remember, expected_epoch=expected_epoch)
-            except VaultError as error:
-                if error.code in REASONS:
-                    error.premium_diagnostic = classify(diagnostic, error.code)
-                    record(self.diagnostic_root, self.root, error.code, diagnostic)
-                if error.code in VAULT_INTEGRITY_ERRORS:
-                    with self._lock:
-                        if expected_epoch == self._epoch:
-                            self.revoke_for_integrity_failure(error.code)
+                with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15):
+                    try:
+                        with self._lock:
+                            self.require_verification()
+                            if not self.vault.status()['initialized']:
+                                self.initialize_vault(uid_text, secret)
+                            else:
+                                if not self.restore_vault():
+                                    raise VaultError('premium-legacy-unlock-required')
+                                if self.vault.status()['oauth_review_required']:
+                                    raise VaultError('oauth-review-required')
+                                if uid_path:
+                                    if apply_uid_file(self.vault, uid_path) in ('failed', 'locked', 'pending'):
+                                        raise VaultError('vault-io-error')
+                                elif secret or (uid_text and uid_text != '\n'.join(map(str, self.vault.registered_uids()))):
+                                    self.vault.update_config(secret_key=secret, uid_text=uid_text)
+                        stage("probe")
+                        self.vault.probe_premium_search()
+                        _check_scoped_read_before_send(_READ_DEADLINE.get())
+                        stage("commit")
+                        self.commit_enable(remember, expected_epoch=expected_epoch)
+                    except VaultError as error:
+                        handled = True
+                        error.premium_diagnostic = classify(diagnostic, error.code)
+                        record(self.diagnostic_root, self.root, error.code, diagnostic)
+                        if error.code in VAULT_INTEGRITY_ERRORS:
+                            with self._lock:
+                                if expected_epoch == self._epoch:
+                                    self.revoke_for_integrity_failure(error.code)
+                        raise
+                    except Exception:
+                        handled = True
+                        record(self.diagnostic_root, self.root, "other-error", diagnostic)
+                        raise
+            except Exception as error:
+                if not handled:
+                    code = error.code if isinstance(error, VaultError) else "other-error"
+                    record(self.diagnostic_root, self.root, code, diagnostic)
                 raise
 
     def commit_enable(self, remember, *, expected_epoch):

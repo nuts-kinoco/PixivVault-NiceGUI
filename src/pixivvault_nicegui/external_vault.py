@@ -1378,7 +1378,9 @@ class ExternalVaultService:
         """Verify one slot and one search without paging, caching, or retries."""
         from .external_vault_transport import search_params
         from .pixiv_read_client import _READ_DEADLINE
+        from .premium_diagnostic import stage
 
+        stage("probe")
         gate = self.premium_authorization
         gate.require_verification()
         transport = self.transport
@@ -1411,8 +1413,10 @@ class ExternalVaultService:
             fetch = verified is None
             budget = self._request_budget
             if budget is not None:
+                stage("budget")
                 budget.check_probe(uid, slot, fetch=fetch)
             if fetch:
+                stage("refresh")
                 _check_scoped_read_before_send(_READ_DEADLINE.get())
                 self._refresh(epoch, data, uid, probe=True)
                 current_epoch, data = self._snapshot()
@@ -1423,6 +1427,7 @@ class ExternalVaultService:
                 raise VaultError('not-premium')
             if slot.get('is_premium') is not True:
                 raise VaultError('premium-evidence-unavailable')
+            stage("search")
             check()
             _check_scoped_read_before_send(_READ_DEADLINE.get())
 

@@ -82,9 +82,10 @@ def test_diagnostic_payout_429_persists_without_secrets(activation, tmp_path):
     assert 'HTTP 429' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
     assert routes(wire) == [ACCOUNT]
     assert_off(gate)
-    record = json.loads((tmp_path / 'premium-verification-diagnostic.json').read_text(encoding='utf-8'))
-    assert record['category'] == 'http-429' and record['http_status'] == 'present'
-    assert set(record) == {'time', 'stage', 'reason', 'category', 'http_status'}
+    record = json.loads((tmp_path / 'premium-verification-diagnostic.json').read_text(encoding='utf-8'))[-1]
+    assert record['communication'] == 'http-response' and record['http_status'] == 429
+    assert record['stage'] == 'payout' and record['reason'] == 'rate-limited'
+    assert set(record) == {'time', 'stage', 'reason', 'communication', 'http_status', 'received_429'}
     assert 'synthetic' not in str(record)
     assert (tmp_path / 'premium-verification-diagnostic.json').stat().st_size < 512
     assert not scope.gate.snapshot().blocked
@@ -113,8 +114,8 @@ def test_diagnostic_unknown_and_failed_record_leave_exception_unchanged(activati
     with pytest.raises(VaultError) as failure:
         gate.verify_activation(epoch, True, '', '')
     assert failure.value.code == 'borrowed-rate-limited'
-    assert failure.value.premium_diagnostic == 'unknown'
-    assert '判別できません' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
+    assert failure.value.premium_diagnostic == 'not-sent'
+    assert '送信前' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
     assert not wire.calls
     assert_off(gate)
 
@@ -124,7 +125,8 @@ def test_diagnostic_received_429_dominates_later_local_refusal():
     with observation() as state:
         status_observed(429)
         local_refusal('rate-limited')
-        assert classify(state, 'rate-limited') == 'http-429'
+        assert classify(state, 'rate-limited') == 'not-sent-after-429'
+        assert state['received_429']
 
 
 def test_diagnostic_never_writes_inside_vault(activation):
@@ -285,3 +287,111 @@ def test_oauth_failure_never_retries_profile_or_reports_during_probe(activation,
         gate.verify_activation(epoch, True, '', '')
     assert routes(wire) == [ACCOUNT, OAUTH]
     assert_off(gate)
+
+
+@pytest.mark.parametrize("reason", ["rate-limited", "payout-limit", "backoff", "account-cooldown",
+    "borrowed-rate-limited", "borrow-accounts-cooling-down", "busy", "pixiv-network-busy"])
+def test_diagnostic_reason_matrix(activation, tmp_path, monkeypatch, reason):
+    import json
+    from pixivvault_nicegui.premium_diagnostic import stage
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+    vault, gate, wire, scope, policy, epoch = activation([])
+    gate.diagnostic_root = tmp_path
+    def fail():
+        stage("probe")
+        raise VaultError(reason)
+    monkeypatch.setattr(vault, "probe_premium_search", fail)
+    with pytest.raises(VaultError) as caught:
+        gate.verify_activation(epoch, True, "", "")
+    entry = json.loads((tmp_path / "premium-verification-diagnostic.json").read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["reason"], entry["communication"], entry["http_status"]) == ("probe", reason, "not-sent", None)
+    assert caught.value.code == reason and not wire.calls and not scope.gate.snapshot().blocked
+    assert verification_error_message(reason, caught.value.premium_diagnostic)
+
+
+def test_diagnostic_unknown_exception_and_history_bound(activation, tmp_path, monkeypatch):
+    import json
+    from pixivvault_nicegui.premium_diagnostic import observation, stage, record
+    vault, gate, wire, scope, policy, epoch = activation([])
+    gate.diagnostic_root = tmp_path
+    def fail():
+        stage("refresh")
+        raise RuntimeError("synthetic-private-secret")
+    monkeypatch.setattr(vault, "probe_premium_search", fail)
+    with pytest.raises(RuntimeError, match="synthetic-private-secret"):
+        gate.verify_activation(epoch, True, "", "")
+    path = tmp_path / "premium-verification-diagnostic.json"
+    entry = json.loads(path.read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["reason"], entry["communication"]) == ("refresh", "other-error", "not-sent")
+    assert "synthetic-private-secret" not in path.read_text(encoding="utf-8")
+    with observation() as state:
+        for _ in range(25):
+            record(tmp_path, vault.root, "busy", state)
+    assert len(json.loads(path.read_text(encoding="utf-8"))) == 20
+
+
+def test_diagnostic_wire_sent_without_response(activation, tmp_path):
+    import json
+    vault, gate, wire, scope, policy, epoch = activation([RuntimeError("synthetic-secret")])
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(VaultError) as caught:
+        gate.verify_activation(epoch, True, "", "")
+    entry = json.loads((tmp_path / "premium-verification-diagnostic.json").read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["communication"], entry["http_status"]) == ("payout", "sent-no-response", None)
+    assert len(wire.calls) == 1 and not scope.gate.snapshot().blocked
+    assert "synthetic-secret" not in str(entry)
+
+
+def test_diagnostic_oauth_429_persists_shared_stop(activation, tmp_path):
+    import json
+    vault, gate, wire, scope, policy, epoch = activation([payout(), VaultResponse(429, {})])
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(VaultError):
+        gate.verify_activation(epoch, True, "", "")
+    entry = json.loads((tmp_path / "premium-verification-diagnostic.json").read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["communication"], entry["http_status"]) == ("oauth", "http-response", 429)
+    assert routes(wire) == [ACCOUNT, OAUTH] and scope.gate.snapshot().status_code == 429
+
+
+@pytest.mark.parametrize("response,communication,status,calls", [
+    (("presend", VaultError("transport-failed")), "not-sent", None, 0),
+    (VaultResponse(503, {}), "http-response", 503, 1),
+])
+def test_diagnostic_wire_observed_states(activation, tmp_path, response, communication, status, calls):
+    import json
+    vault, gate, wire, scope, policy, epoch = activation([response])
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(VaultError):
+        gate.verify_activation(epoch, True, "", "")
+    entry = json.loads((tmp_path / "premium-verification-diagnostic.json").read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["communication"], entry["http_status"]) == ("payout", communication, status)
+    assert len(wire.calls) == calls and not scope.gate.snapshot().blocked
+
+
+def test_previous_diagnostic_survives_first_new_failure(tmp_path):
+    import json
+    from pixivvault_nicegui.premium_diagnostic import observation, record
+    path = tmp_path / "premium-verification-diagnostic.json"
+    path.write_text(json.dumps({"time": "2026-12-24T00:00:00Z", "stage": "verification",
+        "reason": "busy", "category": "unknown", "http_status": "not-observed"}), encoding="utf-8")
+    with observation() as state:
+        record(tmp_path, tmp_path / "vault", "backoff", state)
+    old, new = json.loads(path.read_text(encoding="utf-8"))
+    assert (old["reason"], old["stage"], old["communication"]) == ("busy", "legacy-verification", "undetermined")
+    assert new["reason"] == "backoff"
+
+
+def test_shared_stop_message_shows_observed_429():
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+    assert "HTTP 429" in verification_error_message("pixiv-network-stopped", "http-429")
+
+
+def test_scope_entry_exception_is_recorded(activation, tmp_path):
+    import json
+    vault, gate, wire, scope, policy, epoch = activation([])
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(Exception):
+        gate.verify_activation(epoch + 1, True, "", "")
+    entry = json.loads((tmp_path / "premium-verification-diagnostic.json").read_text(encoding="utf-8"))[-1]
+    assert (entry["stage"], entry["communication"], entry["reason"]) == ("setup", "not-sent", "other-error")
+    assert not wire.calls

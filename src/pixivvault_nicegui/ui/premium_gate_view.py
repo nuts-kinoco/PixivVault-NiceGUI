@@ -30,13 +30,24 @@ ACTIVATION_FAILED = '借用プレミアムの確認を完了できませんで�
 def verification_error_message(code, diagnostic=None):
     if code in ('pixiv-network-stopped','borrow-stop-unverified','socket-shutdown-unverified',
                 'oauth-review-required','pixiv-outcome-uncertain','shared-stop-migration-required'):
+        if diagnostic == 'http-429':
+            return 'HTTP 429 の応答を受信し、停止中のため確認できません'
         return '停止中のため確認できません'
     if code in ('rate-limited','payout-limit','backoff','account-cooldown','borrowed-rate-limited',
                 'borrow-accounts-cooling-down','busy','pixiv-network-busy'):
-        return {'http-429': 'HTTP 429 の応答を受けたため確認できません。',
-                'not-sent': '処理は送信前に止まりました。',
-                'unknown': '確認できませんでした。通信状況は判別できません。'}.get(
-                    diagnostic, '確認できませんでした。通信状況は判別できません。')
+        labels = {'rate-limited': '払い出し制限', 'payout-limit': '払い出し回数の上限',
+                  'backoff': '更新の待機中', 'account-cooldown': 'アカウントの待機中',
+                  'borrowed-rate-limited': '借用通信の制限', 'borrow-accounts-cooling-down': '借用アカウントの待機中',
+                  'busy': '別の処理が実行中', 'pixiv-network-busy': '通信処理が実行中'}
+        prior_429 = isinstance(diagnostic, str) and diagnostic.endswith('-after-429')
+        if prior_429:
+            diagnostic = diagnostic[:-10]
+        detail = {'not-sent': '送信前に停止', 'sent-no-response': '送信後に応答なし'}.get(diagnostic)
+        if isinstance(diagnostic, str) and diagnostic.startswith('http-') and diagnostic[5:].isdigit():
+            detail = 'HTTP ' + diagnostic[5:] + ' の応答を受信'
+        if prior_429:
+            detail = (detail or '') + '。その前に HTTP 429 を受信'
+        return labels[code] + 'のため確認できません。' + (detail or '通信状況は不明') + '。'
     if code=='payout-auth-rejected':
         return unavailable_message(code)
     if code=='not-premium':

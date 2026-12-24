@@ -395,6 +395,9 @@ class ShaftTransport:
         Only direct Pixiv responses can latch Pixiv STOP. Shaft responses
         still drive the existing payout and report retry/quotas.
         """
+        from .premium_diagnostic import stage
+        route_for_diagnostic = url.split("?", 1)[0]
+        stage("payout" if route_for_diagnostic == ACCOUNT else "oauth" if route_for_diagnostic == OAUTH else "search")
         self._check_send_admission()
         if self._premium_authorized is not None:self._premium_authorized()
         elif type(self.request) is UrlopenVaultRequest:raise VaultError('premium-disabled')

@@ -17,20 +17,21 @@ from test_premium_popup_recovery import Harness
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('evidence,expected', [
-    ('http-429', 'HTTP 429'), ('not-sent', '送信前'), ('unknown', '判別できません'),
+    ('http-429', 'HTTP 429'), ('not-sent', '送信前'), ('sent-no-response', '応答なし'),
 ])
 async def test_activation_notice_uses_attempt_evidence(tmp_path, monkeypatch, evidence, expected):
     import json
     from pixivvault_nicegui.external_vault import VaultError
-    from pixivvault_nicegui.premium_diagnostic import local_refusal, status_observed
+    from pixivvault_nicegui.premium_diagnostic import local_refusal, status_observed, send_started
     harness = Harness(tmp_path, monkeypatch)
     harness.gate.diagnostic_root = tmp_path
     def fail_probe():
         if evidence == 'http-429':
             status_observed(429)
-            local_refusal('rate-limited')
         elif evidence == 'not-sent':
             local_refusal('rate-limited')
+        elif evidence == 'sent-no-response':
+            send_started()
         raise VaultError('rate-limited')
     monkeypatch.setattr(harness.vault, 'probe_premium_search', fail_probe)
     try:
@@ -41,7 +42,7 @@ async def test_activation_notice_uses_attempt_evidence(tmp_path, monkeypatch, ev
     finally:
         harness.close()
     path = tmp_path / 'premium-verification-diagnostic.json'
-    assert json.loads(path.read_text(encoding='utf-8'))['category'] == evidence
+    assert json.loads(path.read_text(encoding='utf-8'))[-1]['communication'] == ('http-response' if evidence == 'http-429' else evidence)
 
 
 @pytest.mark.asyncio
