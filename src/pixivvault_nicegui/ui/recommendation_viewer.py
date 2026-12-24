@@ -143,8 +143,9 @@ class RecommendationViewer(ViewerController):
         art = state.selected_artwork
         if art is None or not art.author_id or state.closed or not self._viewer_active:
             return
+        self._remember_author_origin()
         self.close_viewer(restore_focus=False)
-        await self._on_author(art.author_id, art.author)
+        await self._on_author(art.author_id, art.author, origin_viewer=self.viewer.root)
 
     def _after_viewer_hide(self, art, hidden):
         if self._on_hidden is not None:self._on_hidden(art.work_id)

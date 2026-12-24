@@ -225,7 +225,7 @@ class LibraryView(ViewerController):
             self._viewer_say('作者IDが不明なため操作できません。')
             return
         if self.state.selected_author_id == art.author_id:
-            self.close_viewer(restore_focus=False)
+            self.close_viewer()
             return
         if any(author.author_id == art.author_id for author in self.state.visible_authors):
             if self.state.selected_author_id is not None:

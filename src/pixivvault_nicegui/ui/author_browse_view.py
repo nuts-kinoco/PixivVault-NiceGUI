@@ -213,7 +213,7 @@ class AuthorBrowseView:
         self._public_read_generation += 1
         self.pending.clear()
 
-    def show_saved(self, author_id, name):
+    def show_saved(self, author_id, name, *, origin_viewer=None):
         if self.closed or getattr(self.services, 'closing', False):
             return
         # Changing tabs invalidates pending remote events before any local UI
@@ -225,7 +225,7 @@ class AuthorBrowseView:
         self.root.props['data-author-epoch'] = str(self.epoch)
         self.root.props['data-author-id'] = author_id
         if not self.visible:
-            remember_focus(self.root)
+            remember_focus(self.root, origin_viewer=origin_viewer)
         self.visible = True
         self.root.classes(remove='hidden')
         self.title.set_text(f'{name} ({author_id})')
@@ -313,7 +313,7 @@ class AuthorBrowseView:
             if task.done() and self.pending.get(author_id) is task:
                 self.pending.pop(author_id)
 
-    async def show(self, author_id, name, *, own_once=False, borrow_only=False, refresh=False):
+    async def show(self, author_id, name, *, own_once=False, borrow_only=False, refresh=False, origin_viewer=None):
         if (self.closed or getattr(self.services, 'closing', False)
                 or getattr(self.services, 'live_client', None) is not self._bound_live_reader):
             return
@@ -364,7 +364,7 @@ class AuthorBrowseView:
             self.author_download.set_active(True)
         self.root.props['data-author-id'] = author_id
         self.root.props['data-author-epoch'] = str(epoch)
-        remember_focus(self.root)
+        remember_focus(self.root, origin_viewer=origin_viewer)
         self.root.classes(remove='hidden')
         self.title.set_text(f'{name} ({author_id})')
         self.retry.set_visibility(False)

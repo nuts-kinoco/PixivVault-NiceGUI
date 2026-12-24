@@ -56,7 +56,7 @@ async def test_saved_viewer_returns_to_current_author_shelf():
                            state=SimpleNamespace(selected_author_id='91'),
                            close_viewer=lambda **kw: closed.append(kw))
     await LibraryView._open_author(view)
-    assert closed == [{'restore_focus': False}]
+    assert closed == [{}]
 
 
 @pytest.mark.asyncio

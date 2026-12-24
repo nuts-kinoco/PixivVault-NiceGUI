@@ -867,7 +867,7 @@ class RecommendView:
         if work is None or not work.author_id:return
         await self._show_author_page(work.author_id,work.author_name)
 
-    async def _show_author_page(self,author_id,author_name):
+    async def _show_author_page(self,author_id,author_name, *, origin_viewer=None):
         from ..viewer_metadata import author_browse_available
         reader=self._recommend_viewer._viewer_reader()
         if not author_browse_available(self.services, reader, author_id):
@@ -879,7 +879,7 @@ class RecommendView:
             with self.client:
                 self._author_browser=AuthorBrowseView(self.services,reader,card_size=self.card_size,
                     build_card_menu=self._author_card_menu)
-        await self._author_browser.show(author_id,author_name)
+        await self._author_browser.show(author_id,author_name, origin_viewer=origin_viewer)
 
     def _author_card_menu(self,art,browser):
         epoch = browser.epoch
