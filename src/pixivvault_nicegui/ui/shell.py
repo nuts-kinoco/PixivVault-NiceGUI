@@ -905,6 +905,7 @@ class DemoShell:
         profile = getattr(services, 'profile_root', None) is not None
         return (tab in AVAILABLE_TABS and
                 (tab != 'history' or getattr(services, 'save_exports', None) is not None
+                 or getattr(services, 'managed_backup_history_available', False)
                  or getattr(services, 'legacy_backup_history_available', False)) and
                 (tab != 'bookmarks' or services.managed_downloads is not None
                  or (services.novel_jobs is None and services.ugoira is None)) and

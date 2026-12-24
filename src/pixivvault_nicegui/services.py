@@ -618,8 +618,10 @@ class ApplicationServices:
         self._managed_unreadable_works = ()
         self._last_logged_unreadable_works = ()
         self._managed_library_snapshot = LibrarySnapshot(())
+        self._backup_works = None
         self._managed_local_bookmarks = ()
         self._legacy_library_snapshot = None
+        self._legacy_backup_snapshot = None
         self.legacy_quarantine = None
         self._legacy_local_bookmarks = ()
         self._library_composition = None
@@ -2405,7 +2407,7 @@ class ApplicationServices:
         return await asyncio.to_thread(open_target)
 
     async def open_external_saved(self, work_id, page=1, *, catalog_token=None,
-                                  author_id=None, is_current=None):
+                                  author_id=None, is_current=None, containing_folder=False):
         desktop = self.desktop
         if self.closing or desktop is None or type(page) is not int or page<1 or not catalog_token:
             raise RuntimeError('external viewer unavailable')
@@ -2445,6 +2447,10 @@ class ApplicationServices:
                         preferred = None
                     # An indexed ZIP can also have become unsettled since lookup.
                     target = preferred or checked_legacy_archive(target)
+                elif containing_folder and selection is None and target.suffix.lower() != '.zip':
+                    # Retained roots authorize only the selected file. Ordinary
+                    # saves can open their containing folder through the desktop guard.
+                    target = target.parent
             if self.closing or self.desktop is not desktop or (is_current is not None and not is_current()):
                 raise RuntimeError('saved selection changed')
             return (desktop.open_saved(target, retained_selection=selection) if selection is not None
@@ -2566,10 +2572,52 @@ class ApplicationServices:
             await accepted
             raise
 
-    async def recent_viewer_backups(self):
-        if self.closing or self.save_exports is None:return (),()
+    @property
+    def managed_backup_history_available(self):
+        return not self.closing and self._managed_catalog_reader is not None
+
+    async def recent_backup_tiles(self, pins):
+        """Keep both selected catalogs alive until the view replaces the grid."""
+        rows, errors = await self.recent_viewer_backups(pins=pins)
+        if not self.legacy_backup_history_available:
+            return rows, len(errors)
+        from .legacy_backup_history import merge_legacy_rows
+        legacy, _, images, snapshot = await self._read_legacy_backup_authors()
+        pins.callback(images.close)
+        rows, missing = merge_legacy_rows(rows, snapshot, legacy, images)
+        return rows, len(errors) + missing
+
+    async def recent_viewer_backups(self, *, pins=None):
+        """Group full-work saves and individual publications before the UI limit."""
+        if self.closing:
+            return (), ()
+        from .legacy_backup_history import managed_backup_rows, recent_managed_works, recent_rows
         from .viewer_exports import recent
-        return await asyncio.to_thread(recent,self.save_exports)
+        if self._managed_save_revision != self._managed_library_revision:
+            await self.refresh_library_snapshot(pending_only=True)
+        individual, errors = (), ()
+        if self.save_exports is not None:
+            individual, errors = await asyncio.to_thread(recent, self.save_exports)
+        if not self.managed_backup_history_available:
+            return individual, errors
+
+        # Pin the exact publication paired with these receipt timestamps. Keep
+        # only the latest 60 representatives, never an extra copy of the catalog.
+        snapshot = self._managed_library_snapshot
+        images = self.acquire_library_images()
+        if pins is not None:
+            pins.callback(images.close)
+        try:
+            works = self._backup_works
+            if works is None:
+                works = await asyncio.to_thread(recent_managed_works, snapshot)
+                if snapshot is self._managed_library_snapshot:
+                    self._backup_works = works
+            managed, missing = await asyncio.to_thread(managed_backup_rows, works, images)
+            return recent_rows(individual, managed), errors + missing
+        finally:
+            if pins is None:
+                images.close()
 
     async def open_viewer_backup(self,manifest):
         if self.closing or self.save_exports is None or self.desktop is None:
@@ -2665,6 +2713,10 @@ class ApplicationServices:
         Own the matching image snapshot until the caller closes the returned
         pin; old tabs keep their own URLs through any later library refresh.
         """
+        rows, missing, images, _ = await self._read_legacy_backup_authors()
+        return rows, missing, images
+
+    async def _read_legacy_backup_authors(self):
         if not self.legacy_backup_history_available:
             raise RuntimeError('legacy backup history unavailable')
         from .legacy_backup_history import backup_history_snapshot, legacy_backup_authors
@@ -2673,9 +2725,10 @@ class ApplicationServices:
             if self._legacy_initial_stat is None:
                 return backup_history_snapshot(self._read_legacy_source('library_snapshot'))
             self._assert_legacy_library_source()
-            snapshot = backup_history_snapshot(self._legacy_library_snapshot)
+            if self._legacy_backup_snapshot is None:
+                self._legacy_backup_snapshot = backup_history_snapshot(self._legacy_library_snapshot)
             self._assert_legacy_library_source()
-            return snapshot
+            return self._legacy_backup_snapshot
 
         async with self._library_refresh_lock:
             if not self.legacy_backup_history_available:
@@ -2695,7 +2748,7 @@ class ApplicationServices:
                 legacy_backup_authors, snapshot, images, self.library_image_root, catalog)
             if self.closing:
                 raise RuntimeError('application closing')
-            return rows, missing, images
+            return rows, missing, images, snapshot
         except BaseException:
             images.close()
             raise
@@ -4105,6 +4158,8 @@ class ApplicationServices:
         self._library_composition = composition
         self._legacy_library_snapshot = legacy_snapshot
         self._legacy_local_bookmarks = tuple(legacy_local)
+        if snapshot is not self._managed_library_snapshot:
+            self._backup_works = None
         self._managed_library_snapshot = snapshot
         self._managed_local_bookmarks = tuple(local)
         self._managed_receipts = receipts

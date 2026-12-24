@@ -9,6 +9,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 from .bookmark_projection import publish_bytes, arcname
+from .legacy_backup_history import backup_time, recent_rows
 from .legacy_zip_export import legacy_filename, _INVALID_FILENAME, EXPORT_MARKER, EXPORT_IDENTITY
 from .managed_downloads import (ManagedPageQuarantined, _read_bounded, _safe_path,
                                 _json_unique, MAX_RECEIPT_BYTES)
@@ -164,6 +165,7 @@ def _publish_identity(ex,root,identity):
         prior=read(ex,path.name)
         if prior['identity']!=identity or prior['output']!=output:raise ValueError('viewer export collision')
     publish_bytes(manifest,encoded,existing)
+    ex._recent_viewer_index = None
     read(ex,manifest.name)
     return manifest.name
 
@@ -190,6 +192,10 @@ def _publish_legacy_page(ex, storage, identity, meta, data, relative, body_sha):
 
 
 def read(ex,name):
+    return _read_entry(ex, name)[0]
+
+
+def _read_entry(ex, name):
     if type(name) is not str or re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',name) is None:
         raise ValueError('viewer export manifest name rejected')
     _owned(ex)
@@ -203,23 +209,40 @@ def read(ex,name):
     meta,data,date,ext=source(ex.s.managed_downloads,value['identity'])
     expected=dict(relative=destination(value['identity'],meta,ext,value['author_folder']),bytes=len(data),sha256=sha256(data).hexdigest())
     if value['output']!=expected:raise ValueError('viewer export binding rejected')
-    return value
+    return value, meta, data
 
 
 def recent(ex):
     """Original author grouping / latest timestamp / 60 authors; partial != complete."""
+    _owned(ex)
+    directory = native_io_path(ex.root)
+    stamp = directory.stat().st_mtime_ns
+    revision = getattr(getattr(ex.s, '_managed_catalog_snapshot', None), 'revision', None)
+    cached = getattr(ex, '_recent_viewer_index', None)
+    # Publications are immutable. Recheck the selected proofs (including
+    # quarantine) on every display, without walking all previous exports.
+    if cached and cached[:2] == (stamp, revision):
+        rows, errors = _recent_entries(ex, cached[2])
+        if not errors and tuple(row['manifest'] for row in rows) == cached[2]:
+            return rows, cached[3]
+    rows, errors = _recent_entries(ex, (p.name for p in directory.glob('*.viewer-export.json')))
+    ex._recent_viewer_index = stamp, revision, tuple(row['manifest'] for row in rows), errors
+    return rows, errors
+
+
+def _recent_entries(ex, names):
     import base64
     from io import BytesIO
     from .image_budget import open_bounded_image
-    root=_owned(ex);authors={};errors=[]
-    for path in native_io_path(ex.root).glob('*.viewer-export.json'):
+    authors={};errors=[]
+    for name in names:
         try:
-            value=read(ex,path.name);meta,data,_,_=source(ex.s.managed_downloads,value['identity'])
+            value,meta,data=_read_entry(ex,name)
             aid=meta['author_id'];old=authors.get(aid)
-            if old is not None and old['saved_at']>=value['saved_at']:continue
+            if old is not None and backup_time(old['saved_at'])>=backup_time(value['saved_at']):continue
             with open_bounded_image(data) as image:
                 image.thumbnail((192,192));out=BytesIO();image.convert('RGBA').save(out,format='PNG')
-            authors[aid]=dict(meta,manifest=path.name,saved_at=value['saved_at'],
+            authors[aid]=dict(meta,manifest=name,saved_at=value['saved_at'],
                 thumbnail='data:image/png;base64,'+base64.b64encode(out.getvalue()).decode('ascii'),
                 relative=value['output']['relative'])
         except ManagedPageQuarantined:
@@ -228,8 +251,8 @@ def recent(ex):
             continue
         except (OSError,ValueError,KeyError,TypeError):
             # Corruption is explicit and local; no raw title/path in public errors.
-            errors.append(path.name if re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',path.name) else 'invalid-manifest')
-    return tuple(sorted(authors.values(),key=lambda v:v['saved_at'],reverse=True)[:60]),tuple(errors)
+            errors.append(name if re.fullmatch(r'[a-f0-9]{64}\.viewer-export\.json',name) else 'invalid-manifest')
+    return recent_rows(authors.values()),tuple(errors)
 
 
 def saved_folder(ex,manifest):
