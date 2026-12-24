@@ -849,7 +849,7 @@ def test_failed_shared_only_stop_commit_still_fences_new_owner(recovery, monkeyp
 
 
 @pytest.mark.parametrize('failure', ['deadline', 'closed', 'destination'])
-def test_ordinary_owned_get_failure_leaves_no_shared_intent(recovery, monkeypatch, failure):
+def test_owned_get_failure_preserves_only_unanswered_shutdown_intent(recovery, monkeypatch, failure):
     from contextlib import nullcontext
     from urllib.request import Request
     from pixivvault_nicegui import pixiv_read_client as reads
@@ -874,13 +874,21 @@ def test_ordinary_owned_get_failure_leaves_no_shared_intent(recovery, monkeypatc
         'destination': (reads.DestinationRejected, 'http://www.pixiv.net/'),
     }[failure]
     try:
-        with pytest.raises(error), shared.gate.request():
+        with pytest.raises(error) as rejected, shared.gate.request():
             wire(Request(url), 1.0, 100, time.monotonic() + 2)
         assert entered == ([] if failure == 'destination' else [True])
-        assert not shared.gate.inflight_path.exists()
-        with shared.create_reader(saved, transport=success) as reader:
-            assert reader.require_identity() == '55'
-        assert sends == [HOME, IDENTITY]
+        if failure == 'closed':
+            from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+            assert rejected.value.stop_status_unverified
+            assert shared.gate.inflight_path.exists()
+            with pytest.raises(SharedGetOutcomeUncertain):
+                shared.require_allowed()
+            assert sends == []
+        else:
+            assert not shared.gate.inflight_path.exists()
+            with shared.create_reader(saved, transport=success) as reader:
+                assert reader.require_identity() == '55'
+            assert sends == [HOME, IDENTITY]
     finally:
         wire.close()
 
