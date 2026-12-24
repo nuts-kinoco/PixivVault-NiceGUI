@@ -35,8 +35,8 @@ def dual_reader(root, monkeypatch, *, policy):
     admissions = []
     begin = shared.gate._begin_inflight
 
-    def record():
-        proof = begin()
+    def record(*args, **kwargs):
+        proof = begin(*args, **kwargs)
         admissions.append(proof)
         return proof
 
