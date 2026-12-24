@@ -79,6 +79,7 @@ def test_fallback_done_shows_failure_reasons_in_queue(tmp_path, monkeypatch):
     try:
         owner.enqueue('notify-fallback', *archive(), output='mp4')
         job = terminal(owner)
+        owner._recover()  # Verify the durable generation through the real startup path.
         assert job.state == 'done' and job.result.startswith('gifs/')
         notice = queue_result(owner, job)
         assert 'MP4' in notice and 'GIF' in notice
@@ -168,6 +169,7 @@ def test_shell_warns_after_durable_fallback_once_and_not_after_restart(tmp_path)
                 shell.show('download')
                 owner.enqueue('warning', *archive(), output='mp4')
                 job = terminal(owner)
+                owner._recover()  # Verify the durable generation through the real startup path.
                 assert job.state == 'done'
                 shell._notify_ugoira_fallback()
                 shell._notify_ugoira_fallback()
@@ -365,6 +367,7 @@ def test_backend_reasons_survive_receipt_restart_and_user_notifications(tmp_path
     try:
         owner.enqueue('distinct-errors', *archive(), output='mp4')
         job = terminal(owner)
+        owner._recover()  # Verify the durable generation through the real startup path.
         assert job.state == 'done'
         packet = json.loads((owner.root / job.result).read_text(encoding='utf-8'))
         assert packet['mp4_fallback'] == {'opencv': 'unavailable', 'imageio': 'failed'}

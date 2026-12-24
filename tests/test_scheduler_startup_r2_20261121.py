@@ -355,6 +355,6 @@ def test_busy_during_admission_reports_phase_without_retry(tmp_path, monkeypatch
         with pytest.raises(ManagedNetworkGateBusy):
             services.managed_schedule_runner.dispatch('fixture-slot', Event())
         message = services.shared_log.snapshot()[-1].message
-        assert 'チェックの受付・実行' in message and 'ManagedNetworkGateBusy' in message
+        assert 'チェックの受付・実行' in message and '取得停止ゲートが使用中です' in message
         assert message in caplog.text and 'synthetic private fixture' not in caplog.text
         assert reader.attempts == 1

@@ -117,6 +117,63 @@ def _backup_sqlite_readonly():
     assert not _backup_sql_references(tree, 'other.py')
 
 
+def _sidecar_sql_references(tree, relative):
+    # Exempt only these read-only SQLite calls, not other uses of execute.
+    if relative != 'discovery_sidecars.py':
+        return {}
+    expected = {
+        ('require_main_bootstrap', "connection.execute('PRAGMA journal_mode')"),
+        ('validate', "conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")"),
+        ('validate', "conn.execute(f'SELECT kind FROM {self.identity_table} LIMIT 2')"),
+    }
+    found = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in {'require_main_bootstrap', 'validate'}:
+            continue
+        if fn.name == 'require_main_bootstrap':
+            if len(fn.args.args) != 1 or ast.unparse(fn.args.args[0]) != 'connection: sqlite3.Connection':
+                continue
+            scope, name = fn, 'connection'
+        else:
+            contexts = [block for block in ast.walk(fn) if isinstance(block, ast.With)
+                        and len(block.items) == 1
+                        and ast.unparse(block.items[0].context_expr) ==
+                        'closing(sqlite3.connect(sqlite_readonly_uri(database, immutable=True), uri=True))'
+                        and ast.unparse(block.items[0].optional_vars) == 'conn']
+            if len(contexts) != 1:
+                continue
+            scope, name = contexts[0], 'conn'
+        if any(isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Store)
+               for stmt in scope.body for node in ast.walk(stmt)):
+            continue
+        for node in ast.walk(scope):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            key = (fn.name, ast.unparse(node))
+            if key in expected:
+                found[node.func] = key
+    return found
+
+
+def test_sidecar_sql_exempts_only_direct_read_calls_in_the_owned_connection():
+    source = """
+def validate(self, database):
+    with closing(sqlite3.connect(sqlite_readonly_uri(database, immutable=True), uri=True)) as conn:
+        conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        callback = conn.execute
+        conn.execute('DELETE FROM unrelated')
+"""
+    tree = ast.parse(source)
+    allowed = _sidecar_sql_references(tree, 'discovery_sidecars.py')
+    references = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.Attribute) and node.attr == 'execute']
+    assert len(allowed) == 1
+    assert len([node for node in references if node not in allowed]) == 2
+    reassigned = ast.parse(source.replace("        callback = conn.execute", "        conn = other\n        callback = conn.execute"))
+    assert not _sidecar_sql_references(reassigned, 'discovery_sidecars.py')
+    assert not _sidecar_sql_references(tree, 'other.py')
+
+
 def test_only_shared_action_request_can_call_pixiv_execute():
     root = Path(__file__).resolve().parents[1] / 'src' / 'pixivvault_nicegui'
     # SQL receivers are allowed only in their current owners. Match the other
@@ -163,13 +220,18 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         'reconcile_from_reader': {'pixiv_actions.py': 'self._writer'},
     }
     backup_calls = []
+    sidecar_calls = []
     raw_calls = []
     for path in root.rglob('*.py'):
         relative = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_bytes(), filename=str(path))
         backup_sql = _backup_sql_references(tree, relative)
+        sidecar_sql = _sidecar_sql_references(tree, relative)
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr in expected:
+                if node in sidecar_sql:
+                    sidecar_calls.append(sidecar_sql[node])
+                    continue
                 if node in backup_sql:
                     backup_calls.append(backup_sql[node])
                     continue
@@ -191,6 +253,11 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         (*copy, 'dst', 'PRAGMA integrity_check'),
         (*verify, 'conn', 'PRAGMA query_only=ON'),
         (*verify, 'conn', 'PRAGMA integrity_check'),
+    ])
+    assert sorted(sidecar_calls) == sorted([
+        ('require_main_bootstrap', "connection.execute('PRAGMA journal_mode')"),
+        ('validate', "conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")"),
+        ('validate', "conn.execute(f'SELECT kind FROM {self.identity_table} LIMIT 2')"),
     ])
     assert sorted(raw_calls) == sorted((method, path, receiver)
         for method, owners in expected.items() for path, receivers in owners.items()

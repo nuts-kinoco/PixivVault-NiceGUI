@@ -51,6 +51,7 @@ _ROOT_CONSUMERS = {
     'desktop_saved_roots', 'get_services', 'load_rebuilt_ledger', 'logical_path', 'maintenance.allows',
     'native_io_path', 'publish_rebuilt_ledger', 'rebuild_undecidable_ledger', 'replace',
     'require_no_unmigrated_root_stop', 'resolve_rebuilt_group', 'validate_media_roots', 'writer_fence',
+    'require_native_storage_binding',  # Read-only ownership validation before folder handoff.
     'source.is_relative_to',  # viewer_folders: a read-only check against the managed root.
     'lightweight_backup.py:protect(managed_root)',  # Disallow backups in the artwork tree.
 }
@@ -229,7 +230,11 @@ def test_indexless_artwork_root_with_real_sibling_owners(tmp_path):
     assert {name: site for name, site in consumers.items() if name not in _ROOT_CONSUMERS} == {}
     assert set(consumers) == _ROOT_CONSUMERS
     allowed = generations._SHARED_ROOT_FILES | generations._SHARED_ROOT_DIRS
-    assert allowed - _SQLITE_TRANSIENTS <= generated
+    from pixivvault_nicegui.startup_verify_cache import RECEIPT_VERIFY_CACHE_FILE, RECEIPT_VERIFY_CACHE_TMP
+    optional_cache = {RECEIPT_VERIFY_CACHE_FILE, RECEIPT_VERIFY_CACHE_TMP}
+    assert optional_cache <= allowed
+    assert allowed - _SQLITE_TRANSIENTS - optional_cache <= generated
+    assert RECEIPT_VERIFY_CACHE_TMP not in generated
     assert ManagedGenerations(root).entries() == {}
     assert {name: value for name, value in snapshot(root).items() if name in before} == before
     assert source.calls == []

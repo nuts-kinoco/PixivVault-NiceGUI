@@ -146,7 +146,8 @@ def _serve():
                 automation_button.on_click(automation.open)
 
                 gate_stub = SimpleNamespace(status=lambda: {'error': None, 'retry_after': 0},
-                                            begin_prompt=lambda: 1, end_prompt=lambda: None)
+                                            begin_prompt=lambda: 1, end_prompt=lambda: None,
+                                            has_saved_material=lambda: False)
                 gate = PremiumGateDialog(gate_stub, default_uid_path=None)
                 ui.button('借用確認', on_click=gate.request_enable).props('data-testid=premium-opener')
 

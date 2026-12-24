@@ -46,7 +46,7 @@ global.document = {baseURI: url.href};
 global.window = {};
 global.requestAnimationFrame = () => { throw new Error('cold reveal waited a frame'); };
 const renderer = {
-    ...component.methods,
+    ...component.data(), ...component.methods,
     version: 0, src: url.href, auto_reveal: true, frames: [],
     $el: {closest: () => overlay}, imageNodes: new Map([[1, image]]),
     startLoading() {},

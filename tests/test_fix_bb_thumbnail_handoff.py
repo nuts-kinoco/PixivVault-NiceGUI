@@ -79,8 +79,8 @@ async def test_delayed_thumbnail_after_update_and_repeated_more_clicks(tmp_path,
             view = await open_view(services)
 
             def card_url(wid):
-                return next(n.props['src'] for n in _rendered(view)
-                            if n.props['data-testid'] == f'recommend-thumb-certain-{wid}')
+                return next(card['src'] for card in _rendered(view)
+                            if card['work_id'] == wid)
 
             def expand():
                 return next(n for n in view.body.descendants()
@@ -293,9 +293,11 @@ def test_recommendation_search_uses_interactive_lane_without_changing_learning_l
         require_identity = staticmethod(lambda: calls.append(('identity', current_lane())))
         _json = staticmethod(fetch)
 
+    from pixivvault_nicegui.request_policy import read_operation_owner
     reader = Reader()
-    assert PixivRecommendationAdapter(reader).search('tag', 1, 'all')['total'] == 0
-    with lane_scope('background'):
-        assert reader.search_recommendation_illusts('tag')['total'] == 0
+    with read_operation_owner(lambda: True):
+        assert PixivRecommendationAdapter(reader).search('tag', 1, 'all')['total'] == 0
+        with lane_scope('background'):
+            assert reader.search_recommendation_illusts('tag')['total'] == 0
     assert calls == [('identity', 'interactive'), ('recommendation_search', 'interactive'),
                      ('identity', 'background'), ('recommendation_search', 'background')]

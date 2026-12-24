@@ -160,7 +160,7 @@ def test_request_safety_survives_two_profile_replacements(tmp_path, monkeypatch,
             if in_flight is None:
                 assert (first_activation_sends, len(wire.requests)) == (0, 0)
                 assert binding.auth_status.status.level == 'stopped'
-                assert '429' in binding.auth_status.status.text
+                assert 'この起動でのアクセス制限に達したため、通信を停止' in binding.auth_status.status.text
                 with pytest.raises(HTTPStatusRejected) as failure:
                     await asyncio.to_thread(third.live_client.verify_identity)
                 assert failure.value.status_code == 429
