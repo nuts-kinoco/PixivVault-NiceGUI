@@ -2443,7 +2443,8 @@ class LearningView:
             state = self.state
             generation = state.generation
             revision = self._refill_merge_revision
-            prefix, pending = state.artworks[:state.index], state.artworks[state.index:]
+            # The card on screen stays put; a judgment must apply to what the user sees.
+            prefix, pending = state.artworks[:state.index+1], state.artworks[state.index+1:]
             if not pending:
                 return
             try:
