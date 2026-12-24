@@ -65,7 +65,8 @@ def build_startup_stop_recheck(binding, notice, view):
         from .shared_get_recovery_view import SharedGetRecoveryView
         with actions:
             recovery = SharedGetRecoveryView(scope, getattr(binding, 'recovered_401', None),
-                                             can_check_auth=lambda: view.verify_auth is not None)
+                                             can_check_auth=lambda: view.verify_auth is not None,
+                                             can_browse=False)
         client.on_delete(recovery.close)
 
     async def check():

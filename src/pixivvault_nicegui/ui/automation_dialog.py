@@ -165,7 +165,8 @@ class AutomationDialog:
         current = summaries(self.services)
         previous = self.current
         if current == previous:
-            if self.dialog is not None and self.dialog.value:
+            # The shared stop can change while the dialog is closed and both schedules are off.
+            if self.dialog is not None:
                 self.render_recovery_actions()
             return
         self.current = current
@@ -248,12 +249,20 @@ class AutomationDialog:
             reason = shared.busy_reason.text
         else:
             reason = 'この画面で再確認できる通信記録がありません。画面上部の停止の詳細を確認してください。'
+        # The modal covers the shared header, even when both schedules are off.
+        notice = status.stop_summary if status is not None else ''
+        if shared is not None and shared.summary_reason.visible:
+            notice = shared.summary_reason.text
+            if available and not any(item.stopped for item in self.current.values()):
+                notice += '画面上部の「取得停止の確認・回復」で状態を確認できます。'
         for key, button in self.recover_buttons.items():
             stopped = self.current[key].stopped
             button.set_visibility(stopped)
             button.set_enabled(available)
-            self.recovery_reasons[key].set_text(reason if stopped and not available else '')
-            self.recovery_reasons[key].set_visibility(stopped and not available)
+            message = notice + (reason if stopped and not available else '')
+            self.recovery_reasons[key].set_text(message)
+            self.recovery_reasons[key].set_visibility(bool(message))
+            notice = ''  # Show the common notice once.
 
     def acknowledge(self, key):
         if self.current[key].failure:

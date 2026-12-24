@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from nicegui import Client, ui
 
-from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected, TransportFailed
 from pixivvault_nicegui.request_policy import RequestRetryPolicy
 from pixivvault_nicegui.services import ApplicationServices
 from pixivvault_nicegui.test_owner_runtime import isolated_test_workspace
@@ -104,6 +104,26 @@ async def test_isolation_is_named_in_the_accessible_detail_and_full_path(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('error', [HTTPStatusRejected(503), TransportFailed()], ids=['503', 'transport'])
+async def test_exhausted_request_does_not_announce_a_global_stop(tmp_path, error):
+    with _shell(tmp_path, isolated=False, managed=True) as shell:
+        view = shell.request_status_view
+        policy = view.policy
+
+        def reject():
+            raise error
+
+        with pytest.raises(type(error)):
+            policy.execute(reject, deadline=policy.clock() + 30)
+        view.refresh()
+        shell.automation.open()
+        assert not any(label.visible for label in shell.automation.recovery_reasons.values())
+        assert view.label.visible and '試行 1/1で取得を終了' in view.label.text
+        assert not view.stop_details.visible
+        assert policy.execute(lambda: 'ok', deadline=policy.clock() + 30) == 'ok'
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('isolated', [False, True], ids=['ordinary', 'test-owner'])
 async def test_managed_label_and_real_policy_stop_remain_distinct(tmp_path, isolated):
     with _shell(tmp_path, isolated=isolated, managed=True) as shell:
@@ -130,8 +150,13 @@ async def test_managed_label_and_real_policy_stop_remain_distinct(tmp_path, isol
         assert 'pv-alert-banner' in view.label.classes
         assert view.label.text == 'アクセス制限。再起動後に手動再開'
         assert '取得停止中（HTTP 429・1/1）' in view.stop_reason.text
+        assert '保存済み' in view.stop_reason.text and '閲覧できます' in view.stop_reason.text
         assert view.stop_details.visible and view.restart_guidance.visible
         assert '再起動' in view.restart_guidance.text and '手動' in view.restart_guidance.text
+        shell.automation.open()
+        assert any(label.visible and '保存済み' in label.text and '再起動' in label.text
+                   for label in shell.automation.recovery_reasons.values())
+        shell.automation.dialog.close()
         if isolated:
             assert banner.visible and _summary(banner) == before
         else:

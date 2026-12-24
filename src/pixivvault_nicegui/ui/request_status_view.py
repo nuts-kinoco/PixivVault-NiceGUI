@@ -4,7 +4,7 @@ import asyncio
 from nicegui import ui
 
 from ..job_failure import job_failure_text
-from .network_stop_message import FORBIDDEN_SCOPE
+from .network_stop_message import FORBIDDEN_SCOPE, SAVED_VIEWING, VIEWING_SCOPE
 from ..request_policy import is_pinned_notice, is_rate_stop_notice
 from .action_controls import notice_role, secondary_button, status_label
 from .management_dialog import focus_region, remember_focus
@@ -96,15 +96,15 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
                 401: 'ログイン情報を確認してください。',
                 429: 'アクセスが制限されました。取得停止の理由を確認してください。',
             }.get(status, '取得停止の理由を確認してください。')
-            messages.append('通信を止めています。' + guidance)
+            messages.append('通信を止めています。' + guidance + VIEWING_SCOPE)
         elif record.get('stop_cause') == 'gate_busy':
             messages.append('別の通信が実行中か確認と競合したため、今回の取得で状態を確認できませんでした。')
         elif phase=='stopped' and record.get('stop_cause')=='gate_unverified':
             subject = '前の通信結果' if record.get('gate_problem') == 'uncertain' else '通信の状態'
             messages.append(f'{subject}を確認できないため、取得を止めています。'
-                            '取得停止の理由を確認してください。' + _storage_authority_text(record))
+                            + VIEWING_SCOPE + '取得停止の理由を確認してください。' + _storage_authority_text(record))
         elif phase=='stopped' and status==429:
-            messages.append(_rate_stop_reason(record) + (_RATE_STOP_NEXT if compact else
+            messages.append(_rate_stop_reason(record) + VIEWING_SCOPE + (_RATE_STOP_NEXT if compact else
                             _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST))
         elif phase in ('stopped','failed'):
             messages.append(f'{reason}: 試行 {attempt}/{attempt_limit}で取得を終了しました。')
@@ -168,6 +168,7 @@ class RequestStatusView:
         self.policy = policy
         self.compact = compact
         self.shared_recovery_available = shared_recovery_available
+        self.stop_summary = ''
         self._closed = False
         self._dismissed = set()
         self._acknowledged = {}
@@ -315,7 +316,8 @@ class RequestStatusView:
 
     def _render_stop_details(self, displayed, can_confirm):
         alerts = [record for record in displayed if _important(record)]
-        stops = [record for record in alerts if is_pinned_notice(record) or record['phase'] == 'stopped']
+        # Exhausting a single request's retries also ends in phase 'stopped'.
+        stops = [record for record in alerts if is_pinned_notice(record) or is_rate_stop_notice(record)]
         rate_stop = any(map(is_rate_stop_notice, stops))
         _set_prop(self.label, 'data-rate-stop', str(rate_stop).lower())
         self.stop_details.set_visibility(bool(stops or can_confirm))
@@ -328,14 +330,16 @@ class RequestStatusView:
         self.stop_reason.set_text('\n'.join(
             ('確認済み　' if record.get('notice_id') in self._acknowledged else '')
             + (_stop_details_heading(record) + '：' if record in stops else '')
-            + (_rate_stop_reason(record) if is_rate_stop_notice(record) else retry_status_text([record]))
+            + (_rate_stop_reason(record) + VIEWING_SCOPE if is_rate_stop_notice(record) else retry_status_text([record]))
             for record in alerts
         ) if stops else '')
         if not stops:
+            self.stop_summary = ''
             return ''
         # Prefer the shared authority whenever it needs the explicit recovery route.
         record = next((record for record in stops if 'shared' in record.get('gate_owners', ())), stops[0])
         heading = _stop_heading(record)
+        self.stop_summary = '' if record.get('stop_cause') == 'gate_busy' else heading + '。' + SAVED_VIEWING
         if record.get('notice_id') in self._acknowledged:
             heading = '確認済み　' + heading
         return heading + (f'＋{len(alerts) - 1}件' if len(alerts) > 1 else '')
