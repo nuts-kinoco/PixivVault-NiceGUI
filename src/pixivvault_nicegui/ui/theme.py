@@ -893,7 +893,8 @@ CSS += """
   height:auto; min-height:0; max-height:none; overflow:visible;
 }
 .pv-tone-learning .pv-trend-layout[data-mode=rail] .pv-trend-viewport { flex:none; overflow:visible; }
-.pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] { grid-template-rows:auto auto minmax(0,1fr) auto auto; min-height:var(--pv-learning-stage-height,0px); row-gap:6px; }
+/* Give the full stop notice room to wrap while preserving space for the artwork. */
+.pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] { grid-template-columns:minmax(0,1fr) clamp(440px,calc(100% - 332px),560px); grid-template-rows:auto auto minmax(0,1fr) auto auto; min-height:var(--pv-learning-stage-height,0px); row-gap:6px; }
 .pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] > .pv-trend-main { display:contents; }
 .pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] > .pv-trend-main > * { grid-column:2; }
 .pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] .pv-learning-intro { grid-row:1; }
