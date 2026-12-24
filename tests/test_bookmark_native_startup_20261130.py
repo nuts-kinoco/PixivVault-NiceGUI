@@ -353,7 +353,14 @@ async def exercise_entry(entrance, services, wire, monkeypatch):
         assert await view.refresh(), view.notice.text
         assert not wire.posts
         binding, = view.follow_actions
-        assert await click(binding, 'follow'), binding.notice.text
+        assert not await click(binding, 'follow')
+        assert binding.confirm.visible
+        assert not wire.posts
+        confirm_handler, = (event.handler for event in binding.confirm._event_listeners.values()
+                            if event.type == 'click')
+        assert await confirm_handler(SimpleNamespace(
+            sender=binding.confirm, args=binding.confirm.props['data-action-token'])), binding.notice.text
+        assert len(wire.posts) == 1
     finally:
         view.close()
     return ['/bookmark_add.php']

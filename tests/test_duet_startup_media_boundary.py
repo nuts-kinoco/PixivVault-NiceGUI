@@ -267,6 +267,7 @@ def test_partial_catalog_does_not_emit_a_final_corruption_count():
     unreadable = (downloads.UnreadableManagedWork('1', 'ページ欠損', 'receipt'),)
     catalog = SimpleNamespace(receipts=(), snapshot=object(), _writer=object(), unreadable_works=unreadable)
     services = SimpleNamespace(media_startup=startup, images=SimpleNamespace(publish=lambda *_: None),
+        _managed_library_snapshot=object(), _backup_works=None,
         _remote_images=lambda *_args, **_kwargs: None, _legacy_preview_images=lambda *_args, **_kwargs: None,
         _last_logged_unreadable_works=(), shared_log=SimpleNamespace(
             append=lambda text, **kwargs: messages.append((text, kwargs))),
