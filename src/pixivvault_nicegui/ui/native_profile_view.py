@@ -22,23 +22,13 @@ from .action_controls import (
 )
 
 from ..native_profile import (
+    FolderRejection, folder_error_message, plain_storage_message as _plain_storage_message,
     previous_save_parents_after_change,
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError,
 )
 from ..native_storage_move import (
     StorageMoveError, format_bytes, inspect_storage_move,
 )
-
-
-def _plain_storage_message(message: str) -> str:
-    for detail, label in (
-        ('ハッシュ検証', 'ファイル内容の照合'),
-        ('reparse point', '特殊なファイルやフォルダー'),
-        ('ハードリンク', '別の場所と共有されているファイル'),
-        ('所有バインディング', '保存先の管理記録'),
-    ):
-        message = message.replace(detail, label)
-    return message
 
 
 class NativeProfileView:
@@ -891,7 +881,7 @@ class NativeProfileView:
             return True
         elif result == 'conflict':
             self._show_conflict()
-        elif result in FOLDER_ERRORS:
+        elif isinstance(result, FolderRejection) or result in FOLDER_ERRORS:
             if result != 'folder_restore_failed':
                 self._set_snapshot(self.store.snapshot())
                 self.draft_parent = self.snapshot.save_parent
@@ -899,7 +889,7 @@ class NativeProfileView:
                     self.draft_cookie = self.snapshot.cookie_file
                 self._activation_pending = False
                 self._sync_values()
-            self.status.set_text(FOLDER_ERRORS[result])
+            self.status.set_text(folder_error_message(result))
             notify_action(self.status.text, type='warning', important=True)
         elif result == 'save_failed':
             notify_action(self.status.text, type='warning', important=True)

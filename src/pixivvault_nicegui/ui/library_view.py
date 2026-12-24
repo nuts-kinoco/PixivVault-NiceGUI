@@ -10,7 +10,7 @@ from dataclasses import replace
 from logging import getLogger
 from time import monotonic
 from uuid import uuid4
-from .view_lifetime import register_view_cleanup
+from .view_lifetime import register_view_cleanup, save_generation_retired
 
 from nicegui import ui
 
@@ -1753,8 +1753,7 @@ class LibraryView(ViewerController):
                 self._managed_save_failed = None
 
     def _save_generation_retired(self):
-        # A busy old root may still be draining accepted jobs after the switch.
-        return self.services.closing or getattr(self.services, '_save_drain_admission', None) is not None
+        return save_generation_retired(self.services)
 
     def _stop_retired_refresh(self):
         if not self._save_generation_retired():

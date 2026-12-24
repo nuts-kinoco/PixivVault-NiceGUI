@@ -9,8 +9,11 @@ import pytest
 
 from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
 from pixivvault_nicegui.ui.managed_download_view import ManagedDownloadView
-from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+from pixivvault_nicegui.managed_network_stop_gate import (
+    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+)
 from pixivvault_nicegui.acquisition_stop import RemoteRateStopped
+from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected
 
 
 def record(index, illustration_type=0, kind="illustration"):
@@ -108,6 +111,42 @@ async def test_refresh_stop_keeps_current_view_without_suggesting_update(error, 
             assert expected in view.notice.text
             assert '更新してください' not in view.notice.text
             assert len(calls) == 1 and not view.records
+    finally:
+        client.delete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error, expected', [
+    (ManagedNetworkStopped(403), 'アプリから解除できません'),
+    (ManagedNetworkStopped(429), '取得停止中です（アクセス制限）'),
+    (RemoteRateStopped(), '再起動が必要'),
+    (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
+    (ManagedNetworkGateBusy(), '少し待って'),
+    (HTTPStatusRejected(403, single_work_denied=True), 'IDと接続状態を確認してください'),
+    (HTTPStatusRejected(429), 'IDと接続状態を確認してください'),
+    (RuntimeError('private detail'), 'IDと接続状態を確認してください'),
+])
+async def test_author_add_refusal_preserves_selection(error, expected):
+    services = FakeServices([])
+    calls = []
+
+    def lookup(user_id):
+        calls.append(user_id)
+        raise error
+
+    services.live_client = SimpleNamespace(get_author_artworks=lookup)
+    client = Client(ui.page('/_managed_author_refusal'))
+    try:
+        with client:
+            view = ManagedDownloadView(services)
+            view.author_input.value = '123'
+            await view._author_add_event(SimpleNamespace(args={'epoch': str(view.epoch)}))
+            assert calls == ['123'] and not view.author_targets and not services.accepted
+            assert view.author_add_button.enabled and not view.author_loading
+            assert expected in view.author_status_label.text
+            assert 'private detail' not in view.author_status_label.text
+            assert ('IDと接続状態' in view.author_status_label.text) == ('IDと接続状態' in expected)
+            view.close()
     finally:
         client.delete()
 

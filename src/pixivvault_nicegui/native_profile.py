@@ -57,6 +57,28 @@ _UNSET = object()
 _MAX_PREVIOUS_SAVE_PARENTS = 64
 
 
+@dataclass(frozen=True, slots=True)
+class FolderRejection:
+    """A selection-specific reason shared by settings and the reloaded shell."""
+
+    message: str
+
+
+def folder_error_message(result: str | FolderRejection) -> str:
+    return result.message if isinstance(result, FolderRejection) else FOLDER_ERRORS.get(result, JOBS_BUSY)
+
+
+def plain_storage_message(message: str) -> str:
+    for detail, label in (
+        ('ハッシュ検証', 'ファイル内容の照合'),
+        ('reparse point', '特殊なファイルやフォルダー'),
+        ('ハードリンク', '別の場所と共有されているファイル'),
+        ('所有バインディング', '保存先の管理記録'),
+    ):
+        message = message.replace(detail, label)
+    return message
+
+
 class NativeProfileError(ValueError):
     """User-safe fixed diagnostic; never includes a filesystem path or secret."""
 
@@ -321,7 +343,10 @@ def plan_storage(snapshot: NativeProfileSnapshot, profile_root: Path) -> dict[st
         validate_readonly_boundaries((base, profile), readonly)
         validate_media_roots(base, profile)
     except ValueError:
-        raise NativeProfileError('設定領域、元データ、保存先が重なっています。') from None
+        message = '設定領域、元データ、保存先が重なっています。'
+        if snapshot.cookie_file is not None:
+            message += 'Cookieファイルのあるフォルダとその中のフォルダも保存先には使えません。'
+        raise NativeProfileError(message) from None
     return paths
 
 

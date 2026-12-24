@@ -3,7 +3,7 @@ import asyncio
 import math
 import time
 from pathlib import Path
-from .view_lifetime import register_view_cleanup
+from .view_lifetime import register_view_cleanup, save_generation_retired
 from .navigation_labels import PERSONAL_RANKING_LABEL
 
 from nicegui import ui
@@ -306,6 +306,9 @@ class PersonalRankingView(RankingView):
         self._start_context_refresh()
 
     def _sync_local_context(self):
+        if save_generation_retired(self.services):
+            self._local_revision_timer.cancel()
+            return
         local = getattr(self.services, 'local_tag_view', None)
         if self.closed or not self.active or local is None or self._context_revision == local.revision():
             return
@@ -456,7 +459,7 @@ class PersonalRankingView(RankingView):
         return self._context_task
 
     async def _drain_context_refresh(self):
-        while self.active and not self.closed:
+        while self.active and not self.closed and not save_generation_retired(self.services):
             self._context_refresh_pending = False
             context = await self._refresh_context()
             if context is not None and not self._context_refresh_pending:
@@ -471,23 +474,32 @@ class PersonalRankingView(RankingView):
         paired_reader = getattr(self.services, 'personal_ranking_contexts', None)
 
         def read():
+            if save_generation_retired(self.services):
+                return None
             before = local.revision() if local is not None else None
             if local is not None and discovery is not None and callable(paired_reader):
                 base, context = paired_reader()
             else:
                 base = base_reader() if local is not None and callable(base_reader) else None
+                if save_generation_retired(self.services):
+                    return None
                 context = self._read_context()
+            if save_generation_retired(self.services):
+                return None
             after = local.revision() if local is not None else None
             return before, after, base, context
 
         try:
-            before, after, base, context = await asyncio.to_thread(read)
+            result = await asyncio.to_thread(read)
+            if result is None:
+                return None
+            before, after, base, context = result
             if before != after:
                 return None
             revision = after
         except Exception:
             context, base, revision = {}, {}, None
-        if (self.closed or not self.active or self.epoch != epoch
+        if (self.closed or not self.active or self.epoch != epoch or save_generation_retired(self.services)
                 or request != self._context_request or self._context_refresh_pending):
             return None
         self._context_base = context if base is None else base

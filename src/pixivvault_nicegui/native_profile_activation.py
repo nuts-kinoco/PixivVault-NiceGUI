@@ -15,9 +15,10 @@ from .managed_network_stop_storage_binding import (
 )
 from .native_profile import (
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, NativeSaveDestinationHeld, NativeSaveWriter,
-    ROOT_NAMES, _assert_chain, _existing,
+    ROOT_NAMES, FolderRejection, _assert_chain, _existing, folder_error_message, plain_storage_message,
     default_save_parent, previous_save_parents_after_change, provision_storage,
 )
+from .native_save_drain import SaveRootLeaseUnavailable
 from .native_startup import validate_profile_boundaries
 from .services import _APP_KEY
 
@@ -26,6 +27,17 @@ def _warn_folder_failure(error):
     last = traceback.extract_tb(error.__traceback__)[-1]
     logging.getLogger(__name__).warning('Save generation activation failed at %s:%s (%s)',
                                         last.name, last.lineno, type(error).__name__)
+
+
+def _folder_rejection(error):
+    if isinstance(error, SaveRootLeaseUnavailable):
+        return FolderRejection(
+            '保存先への書き込みを確保できません。同じ保存先を使う PixivVault が開いていれば、'
+            '作業を終えて通常終了してから、もう一度選んでください。')
+    if isinstance(error, NativeProfileError):
+        return FolderRejection(plain_storage_message(str(error)) + '別のフォルダを選んでください。')
+    _warn_folder_failure(error)
+    return None
 
 
 class NativeMediaStartup:
@@ -626,8 +638,7 @@ class NativeProfileActivation:
                 except NativeSaveDestinationHeld:
                     return 'folder_held'
                 except Exception as error:
-                    _warn_folder_failure(error)
-                    return 'folder_failed'
+                    return _folder_rejection(error) or 'folder_failed'
                 if self._stopping or self.binding._closed:
                     return 'closed'
                 writer_args = {}
@@ -841,12 +852,12 @@ class NativeProfileActivation:
         except NativeSaveDestinationHeld:
             return 'applied' if published else 'folder_held'
         except Exception as error:
-            _warn_folder_failure(error)
             if published:
+                _warn_folder_failure(error)
                 binding.set_profile_notice('保存先の復旧を確認できません。設定を再読込してください。', tone='warning')
                 self._reload_shells(previous)
                 return 'applied'
-            return 'folder_failed'
+            return _folder_rejection(error) or 'folder_failed'
         finally:
             if replacement is not None and not published:
                 await replacement.drain_startup_discovery()
@@ -1197,7 +1208,7 @@ class NativeProfileActivation:
                                     await self._clear_exact_queue_rollback(original, handoff[0], previous)
                         if result not in ('applied', 'unchanged') and not previous.closed:
                             message = ('別の画面で変更された設定を再読込しました。' if result == 'conflict'
-                                       else FOLDER_ERRORS.get(result, JOBS_BUSY))
+                                       else folder_error_message(result))
                             binding.set_profile_notice(message, tone='warning')
                             self._reload_shells(previous)
                         return
@@ -1528,7 +1539,7 @@ class NativeProfileActivation:
                     return result, MOVE_KEEP_ORIGINAL_NOTICE
                 if result == 'conflict':
                     return result, '別の画面で設定が変わりました。再読込してください。'
-                return 'move_failed', FOLDER_ERRORS[result]
+                return 'move_failed', folder_error_message(result)
 
     async def _restore_folder(self, original, saved, previous, failure, *, queued_restored=False):
         """Undo our own selection; keep unresolved source/destination authority visible."""
@@ -1582,6 +1593,7 @@ class NativeProfileActivation:
             return 'unchanged'
 
         binding._applying_profile = True
+        rejection = None
         try:
             try:
                 values = await asyncio.to_thread(self._settings_for, snapshot)
@@ -1601,7 +1613,7 @@ class NativeProfileActivation:
                 failure = 'storage'
             except Exception as error:
                 if changing_folder:
-                    _warn_folder_failure(error)
+                    rejection = _folder_rejection(error)
                 failure = 'failed'
             else:
                 failure = None
@@ -1614,6 +1626,8 @@ class NativeProfileActivation:
                 except Exception as error:
                     _warn_folder_failure(error)
                     return 'folder_restore_failed'
+                if failure == 'folder_failed' and rejection is not None:
+                    failure = rejection
                 if not previous.closed:
                     return failure
         finally:
@@ -1622,7 +1636,7 @@ class NativeProfileActivation:
         if failure == 'conflict':
             binding.set_profile_notice('別の画面で変更された設定を再読込しました。', tone='warning')
         elif failure:
-            binding.set_profile_notice(FOLDER_ERRORS[failure], tone='warning')
+            binding.set_profile_notice(folder_error_message(failure), tone='warning')
         elif moved:
             if on_saved is not None:
                 on_saved(snapshot)

@@ -14,7 +14,7 @@ from nicegui import background_tasks, ui
 
 from .artwork_status import DETAIL_UNCONFIRMED, RETAINED_SAVE_NOTICE
 from ..retained_save import RetainedAlreadySaved
-from .view_lifetime import register_view_cleanup
+from .view_lifetime import register_view_cleanup, save_generation_retired
 from ..failed_records_fixtures import build_failed_records_fixture
 from ..failed_records_state import CATEGORIES, MAX_RECORDS, PAGE_SIZE, FailedRecordsState, classify_reason, csv_bytes
 from ..job_service import JobServiceError
@@ -186,8 +186,8 @@ class FailedRecordsView:
         self._wire(self.clear_all_item, 'click', self.request_remove)
         self._wire(self.search_input, "update:model-value", self.search, value=True)
         self._invalidate()
-        self.render()
         self._retry_timer = ui.timer(0.5, self._refresh_retry_states)
+        self.render()
         register_view_cleanup(self.client, self.close)
 
     def _allowed(self) -> bool:
@@ -363,6 +363,9 @@ class FailedRecordsView:
                 row.retry_count, row.title, row.error_reason)
 
     def _refresh_retry_states(self):
+        if save_generation_retired(self.services):
+            self._retry_timer.cancel()
+            return
         if self.closed or not self.active or not self._retry_ops:
             return
         jobs = getattr(self.services, 'jobs', None)

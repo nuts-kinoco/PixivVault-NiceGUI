@@ -8,15 +8,18 @@ import sys
 from threading import Event
 from time import sleep
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pixivvault_nicegui.batch_runs import BatchRunLedger
 from pixivvault_nicegui.job_service import JobAdmissionDeferred, JobService, JobStorageError
-from pixivvault_nicegui.native_profile import NativeProfileConflict, NativeProfileStore, ROOT_NAMES, STORAGE_FOLDER
+from pixivvault_nicegui.native_profile import (
+    NativeProfileConflict, NativeProfileError, NativeProfileStore, ROOT_NAMES, STORAGE_FOLDER,
+)
 from pixivvault_nicegui.native_profile_activation import NativeProfileActivation
 from pixivvault_nicegui.native_save_drain import (
-    DrainAdmission, SaveDrain, SaveDrainError, SaveRootLease, accepted_save_parent,
+    DrainAdmission, SaveDrain, SaveDrainError, SaveRootLease, SaveRootLeaseUnavailable, accepted_save_parent,
     confirmed_queued_jobs, recovery_queue_records,
 )
 from pixivvault_nicegui.services import _APP_KEY
@@ -199,6 +202,99 @@ async def test_normal_shutdown_isolates_only_interrupted_job_and_allows_next_swi
         assert calls == ['102']
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case, busy, reason, action', [
+    ('overlap', False, '重なっています', '別のフォルダ'),
+    ('drive', False, 'ドライブの直下', 'フォルダ'),
+    ('drive', True, 'ドライブの直下', 'フォルダ'),
+    ('lease', True, '同じ保存先を使う PixivVault', '終了'),
+    ('lease', False, '同じ保存先を使う PixivVault', '終了'),
+    ('reparse', False, '特殊なファイルやフォルダー', '別のフォルダ'),
+])
+async def test_folder_refusal_reaches_settings_and_preserves_selection(
+        drain_profile, tmp_path, case, busy, reason, action):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.ui.native_profile_view import NativeProfileView
+
+    store, scope, first, (old, destination, _) = drain_profile
+    if case == 'overlap':
+        destination = tmp_path / 'downloads'
+        destination.mkdir()
+        cookie = destination / 'cookies.txt'
+        cookie.touch()
+        first = store.update(expected_revision=first.revision, cookie_file=cookie)
+    elif case == 'drive':
+        destination = Path(tmp_path.anchor)
+    activation, current = _recover_activation(store, scope, first)
+    current.closed = False
+    if busy:
+        current._native_save_lease = current.managed_downloads = object()
+        current._download_busy = lambda: True
+    notices = []
+    activation.binding.set_profile_notice = lambda text, **kw: notices.append(text)
+    lease = None
+    if case == 'lease' and busy:
+        activation._settings_for = Mock(return_value={})
+        lease = SaveRootLease(destination, scope)
+    reopen = case in ('lease', 'reparse') and not busy
+    if reopen:
+        # Fail only the new generation. Restore the original via the real profile CAS.
+        activation._settings_for = Mock(return_value={})
+        current.drain_startup_discovery = AsyncMock()
+        current.close = lambda: setattr(current, 'closed', True)
+        activation.binding.drain_profile_checks = AsyncMock()
+        activation.binding.reset_profile_reader = Mock()
+        activation._restart_auth_after_reopen = Mock()
+        activation._reload_shells = Mock()
+        error = (SaveRootLeaseUnavailable('private detail') if case == 'lease' else
+                 NativeProfileError('リンクやreparse pointは使用できません。'))
+        activation._reopen_services = AsyncMock(side_effect=[error, None])
+
+    client = Client(ui.page('/_save_folder_refusal'))
+    try:
+        with client:
+            view = NativeProfileView(store)
+            view.save_profile_settings = activation.save
+            view.change_save_folder = activation.save_folder
+            view.open()
+            view.draft_parent = destination
+            assert not await view._save_folder()
+            after = store.snapshot()
+            assert after.save_parent == view.draft_parent == old
+            assert after.save_generation == first.save_generation
+            if reopen:
+                assert [call.args[0].save_parent for call in activation._reopen_services.await_args_list] == [
+                    destination, old]
+                assert notices == [view.status.text]
+            else:
+                assert after == first
+            assert reason in view.status.text and action in view.status.text
+            if case == 'overlap':
+                assert 'Cookieファイルのあるフォルダ' in view.status.text
+            assert '書き込み権限' not in view.status.text and 'private detail' not in view.status.text
+            view.close()
+    finally:
+        client.delete()
+        if lease is not None:
+            lease.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('restore_error, expected', [
+    (NativeProfileConflict(), 'conflict'),
+    (OSError(), 'folder_restore_failed'),
+])
+async def test_folder_rejection_does_not_mask_rollback_failure(drain_profile, monkeypatch, restore_error, expected):
+    store, scope, first, (_, destination, _) = drain_profile
+    activation, current = _recover_activation(store, scope, first)
+    current.closed = False
+    saved = store.update(save_parent=destination, expected_revision=first.revision)
+    activation._settings_for = Mock(side_effect=NativeProfileError('選択先を確認できません。'))
+    monkeypatch.setattr(store, 'update', Mock(side_effect=restore_error))
+    assert await activation._apply(saved, current, original=first, folder_selected=True) == expected
+    assert store.snapshot() == saved
 
 
 @pytest.mark.asyncio

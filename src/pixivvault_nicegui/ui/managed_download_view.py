@@ -726,10 +726,10 @@ class ManagedDownloadView:
                 await asyncio.to_thread(lookup, raw)
             else:
                 await save_read(reader, lookup, raw)
-        except Exception:
-            if self._valid(issued_epoch):
-                self.author_status_label.set_text(
-                    f'作者 {raw} を確認できません。IDと接続状態を確認してください')
+        except Exception as error:
+            if self._valid(issued_epoch) and issued_revision == self.author_revision:
+                self.author_status_label.set_text(_refusal_or(
+                    error, f'作者 {raw} を確認できません。IDと接続状態を確認してください'))
             return
         finally:
             self._set_author_loading(False)

@@ -1,6 +1,12 @@
 """Associate a shell-owned view's fallback cleanup with its current shell."""
 
 
+def save_generation_retired(services):
+    # A busy old root stays open for already accepted jobs after a switch.
+    return (getattr(services, 'closing', False) or getattr(services, 'closed', False)
+            or getattr(services, '_save_drain_admission', None) is not None)
+
+
 def register_view_cleanup(client, close):
     client.on_delete(close)
     owned = getattr(client, 'pixivvault_view_delete_handlers', None)
