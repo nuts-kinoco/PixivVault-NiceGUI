@@ -491,11 +491,12 @@ class RankingView(RankingCardMenus):
         self.gallery.empty.set_visibility(not self.busy and not self.gallery.cards)
         self.gallery.counter.set_visibility(not self.busy or bool(self.gallery.cards))
         self._sync_ranking_stop()
-    def _timed_order_label(self):
+    def _timed_order_label(self, fallback=''):
+        label = self.page.order_label or fallback
         fetched_at = getattr(self, '_fetched_at', None)
         if fetched_at is None:
-            return self.page.order_label
-        return f'取得時刻: {fetched_at:%H:%M} · {self.page.order_label}'
+            return label
+        return f'取得時刻: {fetched_at:%H:%M} · {label}'
 
     def _retained_notice(self,text):
         return text+(f' 前の一覧を保持しています。{self._timed_order_label()}' if self.page is not None else '')

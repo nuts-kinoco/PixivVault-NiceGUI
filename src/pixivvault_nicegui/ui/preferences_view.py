@@ -760,6 +760,16 @@ class PreferencesView:
                     ui.label('内訳: ' + (' / '.join(f'{status} {labels.get(reason, "理由不明")} {count}' for (status,reason),count in sorted(reasons.items())) or '応答なし')).props('data-testid=extension-reasons')
         if protocol_available:
             self.uri_button = secondary_button('ブラウザ拡張機能の自動起動を設定', self._uri_prompt, outline=True, testid='preferences-uri')
+            self.uri_status = ui.label().props('role=status data-testid=preferences-uri-status')
+            self._refresh_uri_status()
+
+    def _refresh_uri_status(self):
+        try:
+            registered = self.desktop.protocol.is_registered()
+        except Exception:
+            self.uri_status.set_text('自動起動の登録状態を確認できません。')
+            return
+        self.uri_status.set_text('有効 ─ 自動起動は登録済みです' if registered else '無効 ─ 自動起動は未登録です')
 
     def _build_tagger_settings(self, epoch):
         if self.tagger is not None:
@@ -791,7 +801,7 @@ class PreferencesView:
 
     def _build_similarity_settings(self):
         if self.similarity_status is not None:
-            self.similarity_status_label=ui.label('').props('role=status data-testid=preferences-similarity-status')
+            self.similarity_status_label=ui.label('').classes('whitespace-pre-line').props('role=status data-testid=preferences-similarity-status')
             self.similarity_resume_button=secondary_button('いま推論する', self._resume_similarity, outline=True, testid='preferences-similarity-resume')
             self._refresh_similarity_status()
             self._similarity_timer=ui.timer(1.0, self._refresh_similarity_status)
@@ -1443,6 +1453,7 @@ class PreferencesView:
                     result.set_text('有効にしました。' if enabled else '登録前の自動起動設定に戻しました。')
                 except Exception:
                     result.set_text('登録状態を変更できません。')
+                self._refresh_uri_status()
             with dialog_actions():
                 secondary_button('キャンセル', dialog.close).props('data-autofocus')
                 secondary_button('無効にする', lambda:apply(False))
@@ -1512,16 +1523,27 @@ class PreferencesView:
         from .similar_view import SimilarView
         try:
             status=self.similarity_status()
+            phase = status.get('phase')
+            lines = []
+            if status.get('started') is False:
+                if status.get('auto'):
+                    lines.append('まだ推論していません（ダウンロードすると自動で始まります）')
+            elif phase in SimilarView.PHASE_LABELS:
+                # These counters span scans. They are not library totals or per-page retry counts.
+                lines.append(f"絵柄・構図: {SimilarView.PHASE_LABELS[phase]}（今回の累計: "
+                             f"解析済み {SimilarView._display_number(status, 'indexed')} ページ ／ "
+                             f"エラー {SimilarView._display_number(status, 'errors')} 件）")
+            if status.get('auto') is False:
+                lines.append('自動実行は OFF です。' + ('手動で推論を実行中です' if phase == 'running'
+                                                      else '『いま推論する』で手動実行できます'))
             reason=SimilarView.STOP_REASONS.get(status.get('last_stopped_reason'))
-            if reason and status.get('phase') == 'failed':
-                text=reason
+            if reason and phase == 'failed':
+                lines.append(reason)
             elif reason and status.get('auto') is True:
-                text=f'前回は次の理由で止まりました: {reason}。ダウンロードのたびに再挑戦しています'
+                lines.append(f'前回は次の理由で止まりました: {reason}。ダウンロードのたびに再挑戦しています')
             elif reason:
-                text=f'前回は次の理由で止まりました: {reason}。『いま推論する』で再開できます'
-            else:
-                text=''
-            self.similarity_status_label.set_text(text)
+                lines.append(f'前回は次の理由で止まりました: {reason}。『いま推論する』で再開できます')
+            self.similarity_status_label.set_text('\n'.join(lines))
             self.similarity_resume_button.set_enabled(self.resume_similarity is not None)
         except Exception:
             self.similarity_status_label.set_text('推論の状態を確認できません。')

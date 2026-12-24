@@ -989,6 +989,7 @@ class BatchRunEngine:
 
         run_id = handle.run_id
         inflight, failed, done_count, unsettled = {}, 0, 0, 0
+        positions = {}  # Only in-flight jobs. Completion order can differ from queue order.
         pending = list(queue)
         drain_since = pending_operation = gate_busy_since = None
         generation = self._pause_generation
@@ -1063,8 +1064,9 @@ class BatchRunEngine:
                     pending.pop(0)
                     pending_operation = None
                     progressed = True
+                    positions[job_id] = len(queue) - len(pending)
                     self._emit(handle, 'work_info', index=index, total=total, author_id=author_id,
-                               title=getattr(candidate, 'title', '') or '')
+                               position=positions[job_id], queued=len(queue), title=getattr(candidate, 'title', '') or '')
                     ref = JobRef(candidate.kind, job_id, operation_id)
                     inflight[job_id] = (ref, candidate)
                     self.ledger.record_items(run_id, author_id, (
@@ -1087,6 +1089,7 @@ class BatchRunEngine:
                             raise RunFailed('saved_works_limit')  # the store is full: never a per-work failure
                         if state in _TERMINAL_JOBS or state == 'lost':
                             finished.append((ref, candidate, state))
+                            last_position = positions.pop(job_id)
                             del inflight[job_id]
                     if finished:
                         progressed = True
@@ -1104,9 +1107,10 @@ class BatchRunEngine:
                             self._settled.append(ref)
                         self.ledger.record_items(run_id, author_id, rows, account_id=handle.account_id)
                         self.ledger.update_author(run_id, author_id, counters={'n_failed': failed}, account_id=handle.account_id)
+                        current = next(reversed(positions.values()), last_position)
                         self._emit(handle, 'work_progress', index=index, total=total, author_id=author_id,
                                    done=done_count, queued=len(queue), failed=failed,
-                                   title=getattr(finished[-1][1], 'title', '') or '')
+                                   position=current, title=getattr(queue[current - 1], 'title', '') or '')
                 if not progressed and (pending or inflight):
                     self._sleep(self.poll_seconds)
         except (RunStopped, JobCancelled, RunFailed, AccountMismatch):

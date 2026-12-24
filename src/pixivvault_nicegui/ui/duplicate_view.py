@@ -1059,7 +1059,8 @@ class DuplicateView:
         selected={key for keys in self.selections.values() for key in keys}
         items=tuple(p for g in self.scan_result.groups for p in g.items if p.key in selected) if self.scan_result else ()
         groups=sum(bool(keys) for keys in self.selections.values())
-        self.summary.set_text(f'{groups}組・{len(items)}枚選択中・{sum(p.file_size for p in items)} bytes');self.sync()
+        size = format_trash_size(sum(p.file_size for p in items))
+        self.summary.set_text(f'{groups}組・{len(items)}枚選択中・{size}');self.sync()
     async def recover_legacy(self):
         if self.closed or not self.active or self.busy:return
         callback=getattr(self.source,'recover_legacy',None)
@@ -1115,7 +1116,7 @@ class DuplicateView:
         try:
             plan=await asyncio.to_thread(self.source.plan,self.scan_result,{g:set(v) for g,v in self.selections.items()},self.query)
             if self.closed or not self.active or generation!=self.generation or revision!=self.selection_revision:return
-            self.summary.set_text(f'{len(plan.remaining)}組・{len(plan.items)}枚・{plan.bytes_count} bytes の隔離候補。ファイルは移動していません。')
+            self.summary.set_text(f'{len(plan.remaining)}組・{len(plan.items)}枚・{format_trash_size(plan.bytes_count)} の隔離候補。ファイルは移動していません。')
             self.notice.set_text(f'移動対象 {len(plan.items)}枚・ファイルは移動していません。')
         except Exception:
             if not self.closed and self.active and generation==self.generation:self.notice.set_text('選択または保存結果が変わりました。再スキャンしてください。')

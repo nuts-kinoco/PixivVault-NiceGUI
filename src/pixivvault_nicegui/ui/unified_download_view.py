@@ -142,7 +142,7 @@ CSS = """
 .pv-ud-bmrow .pv-ud-mode { height:36px; flex:1 1 0; }
 .pv-ud-hr { height:1px; background:var(--pv-border); flex:0 0 1px; }
 .pv-ud-band-top { display:flex; flex-direction:row; align-items:center; gap:8px; min-height:19px; }
-.pv-ud-band-status { font-size:13px; font-weight:700; color:var(--pv-text); line-height:19px; flex:1 1 auto; }
+.pv-ud-band-status { font-size:13px; font-weight:700; color:var(--pv-text); line-height:19px; flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .pv-ud-bar { height:6px; flex:0 0 6px; border-radius:3px; background:var(--pv-raised); overflow:hidden; }
 .pv-ud-bar > div { height:100%; background:#0096FA; }
 .pv-ud-bar[data-mode=indeterminate] > div { width:30% !important; animation:pv-ud-slide 1.2s linear infinite; }
@@ -188,6 +188,7 @@ class UnifiedDownloadView:
         self._details_opener = None
         self.mode = "followed"
         self.authors: list[dict] = []
+        self._band_author = None
         self.work_counts: dict[str, int] = {}
         self.targets: list[dict] = []
         self.query = ""
@@ -800,6 +801,7 @@ class UnifiedDownloadView:
         self.render_all()
 
     def _replace_authors(self, rows, account):
+        self._band_author = None
         previous = ({str(row['user_id']): row for row in self.authors}
                     if getattr(self, 'author_snapshot_account', None) == account else {})
         self.author_snapshot_account = account
@@ -1877,6 +1879,15 @@ class UnifiedDownloadView:
                 text = f'取得できなかった作者が {len(progress.failed_authors)} 人います。'
             if progress.kind == "bookmarks" and self.band_state == "running":
                 text = self._bookmark_text() or text
+            elif self.band_state == "running" and progress.current and progress.total:
+                if self._band_author is None or self._band_author[0] != progress.current:
+                    author = U.find_author(self.authors, progress.current)
+                    self._band_author = progress.current, (author or {}).get("name") or progress.current
+                name = self._band_author[1]
+                text = f"{index} / {progress.total} 人目 {name} を処理しています…"
+                if progress.work_title and progress.work_total > 0:
+                    position = progress.work_position or min(max(1, progress.work_idx), progress.work_total)
+                    text += f"（作品 {position}/{progress.work_total}: {progress.work_title}）"
         interrupted = self.resumable is not None and not self.running
         if interrupted and self.band_state == "idle":
             code = getattr(self.resumable, "error_code", "")
@@ -1891,6 +1902,7 @@ class UnifiedDownloadView:
             if account_unknown:
                 text = "要確認（アカウント不明）。破棄して新規実行してください。"
         self.band_status.set_text(text)
+        self.band_status.props["title"] = text
         self.resume_button.set_visibility(interrupted and not account_unknown)
         self.discard_button.set_visibility(interrupted)
         if self.mode == "bookmark" or progress.kind == "bookmarks" and self.running:
