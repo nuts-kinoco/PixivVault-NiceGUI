@@ -58,6 +58,7 @@ class SimilarView:
         self.work_title = work_title
         self.verified_search=verified_search
         self._result_pages={}
+        self.viewer_origin=None
         self._selection=_Selection()
         self._tag_ai_mode=None
         self._requested_key=None
@@ -145,6 +146,7 @@ class SimilarView:
             self._search_cancel=None
     def _revoke(self):
         self.generation+=1
+        self.viewer_origin=None
         self._pending_search=None
         self._requested_key=None
         self._cancel_inflight_search()
@@ -229,6 +231,29 @@ class SimilarView:
     def invalidate(self):
         self._revoke()
         self.dialog.close()
+
+    def suspend_for_viewer(self, work_id, page):
+        # Keep the cards mounted without Quasar's backdrop, focus trap or Esc
+        # handler. Closing the dialog would also revoke this search on hide.
+        self.viewer_origin=(self.generation, work_id, page-1)
+        self.dialog.props('seamless')
+        self.dialog.set_visibility(False)
+
+    def _show_results(self):
+        self.viewer_origin=None
+        self.dialog.props(remove='seamless')
+        self.dialog.set_visibility(True)
+        self.dialog.open()
+
+    def resume_from_viewer(self, restore):
+        if self.viewer_origin is None:return None
+        generation,work_id,page_no=self.viewer_origin
+        if not restore or not self._valid(generation):
+            self.invalidate()
+            return None
+        self._show_results()
+        return work_id,page_no
+
     def _valid(self,generation=None):
         return (not self.closed and self.active
                 and self.client.id in Client.instances and not self.client.is_deleted
@@ -403,7 +428,7 @@ class SimilarView:
             self._selection=_Selection()
             self._tag_ai_mode=None
             self._sync_filter_controls()
-            self.dialog.open()
+            self._show_results()
         await self._wait_for_search(self._request_search(force=fresh))
 
     def _request_search(self, *, force=False):
@@ -573,11 +598,11 @@ class SimilarView:
             return True
         return False
     async def select(self,work_id,page,generation=None):
-        if not self._valid(generation):return
+        if self.viewer_origin is not None or not self._valid(generation):return
         if self.verified_search is not None:
             try: available=await asyncio.to_thread(self.verified_search.page_available,work_id,page)
             except Exception: available=False
-            if not available or not self._valid(generation):return
+            if not available or self.viewer_origin is not None or not self._valid(generation):return
         result=self.on_select(work_id,page)
         if inspect.isawaitable(result):await result
     def set_active(self,active):

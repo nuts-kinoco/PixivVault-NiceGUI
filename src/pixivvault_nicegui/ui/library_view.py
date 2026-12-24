@@ -1296,8 +1296,9 @@ class LibraryView(ViewerController):
         self._acknowledge_managed_save()
 
     def close_viewer(self, *, restore_focus=True, apply_deferred=True):
-        similar_current = (self._viewer_state.viewer_open and self.similarity is not None
-                           and self.similarity._valid())
+        similar = getattr(self, 'similarity', None)
+        suspended = similar is not None and similar.viewer_origin is not None
+        similar_current = suspended and self._viewer_state.viewer_open and similar._valid()
         self._bookmark_open_epoch += 1
         # Closing this viewer alone must not retire its still-current result list.
         if similar_current and self._similar_origin_epoch is not None:
@@ -1315,9 +1316,9 @@ class LibraryView(ViewerController):
         artwork = self._viewer_state.selected_artwork
         bookmark_id = artwork.work_id if artwork is not None and self.subview == 'bookmarks' else None
         focus_unread_origin = (was_open and unread_tour and restore_focus and self.active and not self.closed)
-        # The generic close and an exact tour restore must not compete in two
-        # queued frames. The first valid restore would claim focus for itself.
-        super().close_viewer(restore_focus=restore_focus and not (returns_to_redraw or focus_unread_origin))
+        # Let only one queued restore claim focus, including the exact result card.
+        super().close_viewer(restore_focus=restore_focus and not (
+            returns_to_redraw or focus_unread_origin or suspended))
         if self._bookmark_projection_pending and not self.closed and self.active:
             self._bookmark_projection_pending = False
             self._refresh_bookmark_projection()
@@ -1326,6 +1327,11 @@ class LibraryView(ViewerController):
                 self.set_search_scope('library')
             elif self._reload_after_viewer:
                 self.reload(preserve=True, history_only=self._history_only_after_viewer)
+        if suspended:
+            key = similar.resume_from_viewer(restore_focus and similar_current)
+            if key is not None:
+                self.viewer.focus_after_close(similar.results, opener=self._page_opener(key, similar.results))
+                return
         if focus_unread_origin and not self.closed and self.active:
             self.viewer.focus_after_close(
                 self.new_unread_button,
@@ -2141,9 +2147,10 @@ class LibraryView(ViewerController):
         elif action == 'similar' and card['similar']:
             await self.search_similar(*position)
 
-    def _page_opener(self, page_key):
+    def _page_opener(self, page_key, grid=None):
         work_id, page_no = page_key
-        return (f"[...(document.getElementById('{self.page_grid.html_id}')"
+        grid = self.page_grid if grid is None else grid
+        return (f"[...(document.getElementById('{grid.html_id}')"
                 f"?.querySelectorAll('[data-work-id][data-page-no]') || [])]"
                 f".find(card => card.dataset.workId === {json.dumps(work_id)}"
                 f" && card.dataset.pageNo === {json.dumps(str(page_no))})")
@@ -2242,17 +2249,19 @@ class LibraryView(ViewerController):
         return work.artwork.title if work is not None else ''
 
     async def search_similar_author(self,author_id,session,menu=None):
-        state=self.state;provider=self._image_provider;epoch=[self._bookmark_open_epoch]
+        provider=self._image_provider;epoch=[self._bookmark_open_epoch]
         def current():
+            # History-only updates replace LibraryState. The author card session
+            # survives them unless the grid retires its actions.
             return (not self.closed and self.active and not self.services.closing
                     and self.similarity is not None and not self.load_error
-                    and self.subview=='downloaded' and self.state is state
+                    and self.subview=='downloaded'
                     and self.state.selected_author_id is None
                     and self._author_session is session and author_id in self.author_cards
                     and self._image_provider is provider and self._bookmark_open_epoch==epoch[0])
         if not current():return
         self._similar_origin_epoch=epoch
-        author=next((item for item in state.visible_authors if item.author_id==author_id),None)
+        author=next((item for item in self.state.visible_authors if item.author_id==author_id),None)
         if author is None:return
         if menu is not None:menu.close()
         representative=self._author_card_work(author)
@@ -2298,10 +2307,11 @@ class LibraryView(ViewerController):
         return True
 
     def _open_similar(self,work_id,page):
-        if self.closed or not self.active:return
-        if not self.open_saved_work(work_id,page,keep_subview=True) and self.similarity is not None:
+        if self.closed or not self.active or self.similarity is None:return
+        if self.open_saved_work(work_id,page,keep_subview=True) and self._viewer_state.viewer_open:
+            self.similarity.suspend_for_viewer(work_id, page)
+        else:
             self.similarity.notice.set_text('この保存画像を参照できません。ライブラリを更新してください。')
-            self.similarity.dialog.open()
 
     def render_pages(self) -> None:
         author = self.state.selected_author

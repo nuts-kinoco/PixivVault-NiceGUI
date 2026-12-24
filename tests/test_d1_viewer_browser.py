@@ -1,6 +1,7 @@
 """Exercise D1 through the real viewer on an isolated loopback page."""
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -20,9 +21,14 @@ def serve(port):
     services = ApplicationServices(120)
 
     @ui.page('/')
-    def index():
+    def index(entry: str = ''):
         ui.add_head_html('<style>' + CSS + '</style>')
         with ui.column().classes('pv-content').style('height:90vh'):
+            if entry:
+                from test_parity_a_similarity import similarity_view
+                with pytest.MonkeyPatch.context() as patch:
+                    similarity_view(services, entry, patch)
+                return
             view = LibraryView(services, navigation_view='downloaded')
             view.open_author('demo-author-01')
 
@@ -30,7 +36,7 @@ def serve(port):
 
 
 @pytest.fixture
-def viewer_page(tmp_path):
+def viewer_page(tmp_path, request):
     from playwright.sync_api import sync_playwright
 
     with socket.socket() as sock:
@@ -80,7 +86,7 @@ def viewer_page(tmp_path):
                     context.route_web_socket('**/*', lambda route: route.connect_to_server()
                                              if route.url.startswith('ws' + origin[4:] + '/') else route.close())
                     page = context.new_page()
-                    page.goto(origin, wait_until='domcontentloaded')
+                    page.goto(origin + getattr(request, 'param', ''), wait_until='domcontentloaded')
                     yield page, failures, landscape
         finally:
             if server.poll() is None:
@@ -161,6 +167,56 @@ def test_spread_toggle_after_wide_page_load_keeps_navigation(viewer_page):
     expect(page.get_by_text('この画像は単ページで表示しています')).to_be_visible()
     page.keyboard.press('ArrowRight')
     expect(frames.first).to_have_attribute('data-pv-page', '3')
+
+
+@pytest.mark.parametrize('viewer_page,opener,action', [
+    ('/?entry=page', OPENER, 'library-page-ctx-demo-0060-1-similar'),
+    ('/?entry=author', '[data-author-id="demo-author-01"] [data-testid=library-author-open]',
+     'library-author-similar-open'),
+    ('/?entry=bookmarks', '[data-testid=bookmark-open]', 'bookmark-similar-open'),
+    ('/?entry=combined_bookmarks', '[data-testid=bookmark-open]', 'bookmark-similar-open'),
+], indirect=['viewer_page'], ids=['page', 'author', 'bookmarks', 'combined_bookmarks'])
+def test_similarity_viewer_front_and_return(viewer_page, opener, action):
+    from playwright.sync_api import expect
+
+    page, _, _ = viewer_page
+    page.locator(opener).first.click(button='right')
+    page.get_by_test_id(action).click()
+    results = page.get_by_test_id('similar-results')
+    cards = results.locator('.pv-library-page-card')
+    expect(cards).to_have_count(3)
+    dialog = page.locator('.q-dialog').filter(has=results)
+    dialog.get_by_text('絞り込み', exact=True).click()
+    unread = dialog.get_by_role('checkbox', name='未読のみ（閲覧済み除外）')
+    unread.click()
+    expect(cards).to_have_count(2)
+    viewer = page.locator('[data-testid=library-viewer], [data-testid=bookmark-viewer]')
+    close = viewer.get_by_test_id('viewer-close')
+    for index, work in enumerate(('demo-0059', 'demo-0058')):
+        card = cards.nth(index)
+        expect(card).to_have_attribute('data-work-id', work)
+        card.click()
+        expect(viewer).to_have_attribute('aria-hidden', 'false')
+        expect(viewer.locator('img[data-pv-displayed=true]')).to_have_attribute(
+            'src', re.compile(f'/media/{work}/0/view[.]png'))
+        # Visibility alone also passes for a viewer underneath a modal backdrop.
+        assert viewer.evaluate("""node => {
+            const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+            return node.contains(hit) ? 'viewer' : hit.closest('.q-dialog') ? 'dialog' : hit.tagName;
+        }""") == 'viewer'
+        expect(close).to_be_focused()
+        viewer.get_by_test_id('viewer-zoom-in').click()
+        expect(viewer.get_by_test_id('viewer-zoom-value')).to_have_text('125%')
+        if index == 0:
+            page.keyboard.press('Escape')
+        else:
+            close.click()
+        expect(viewer).to_have_attribute('aria-hidden', 'true')
+        expect(card).to_be_focused()
+        expect(unread).to_be_checked()
+        expect(cards).to_have_count(2)
+    page.keyboard.press('Escape')
+    expect(results).to_be_hidden()
 
 
 if __name__ == '__main__':
