@@ -782,9 +782,18 @@ class NativeProfileActivation:
                     binding.auth_status.status.user_id if binding.auth_status.status.ok else None,
                     original.save_generation)
                 admission = DrainAdmission(previous, binding.store, witness, owners)
+                # Both generations already use the same coordinator. Do not
+                # wait for a reader while holding the job conditions.
+                coordinator = getattr(binding, '_cookie_expiry_coordinator', None)
+                if coordinator is not None:
+                    if not coordinator.lock.acquire(blocking=False):
+                        return 'jobs_busy'
+                    locks.callback(coordinator.lock.release)
                 snapshot = persist(save_drain=witness.encode())
                 if snapshot is None:
                     return 'save_failed'
+                if coordinator is not None:
+                    coordinator.advance_save_snapshot(original, snapshot)
                 previous._save_drain_admission = admission
                 previous._borrowed_save_sidecars.update(replacement._borrowed_save_sidecars)
                 replacement._borrowed_save_sidecars.clear()
@@ -811,7 +820,6 @@ class NativeProfileActivation:
                 replacement._configure_save_vault_preferences()
             else:
                 replacement._start_save_generation_vault()
-            binding.reset_profile_reader()
             _wire_followup(binding, replacement)
             if previous.extension_bridge is not None:
                 await asyncio.to_thread(previous.extension_bridge.close)
@@ -929,8 +937,7 @@ class NativeProfileActivation:
             if witness is not None and not handed_off and not self._stopping and not binding._closed:
                 try:
                     async with self._transition:
-                        settled = binding.store.isolate_save_drain(witness)
-                        self._publish_save_drain_settlement(current, selected=snapshot, settled=settled)
+                        self._settle_save_drain(current, snapshot, witness, isolate=True)
                 except (OSError, ValueError, RuntimeError, sqlite3.Error):
                     binding.set_profile_notice('旧保存先の引継ぎ記録を確認できません。', tone='warning')
                 else:
@@ -977,13 +984,11 @@ class NativeProfileActivation:
                                     or job.error_code == 'interrupted'
                                     or ((kind, job_id) in uncertain and job.state != 'done')):
                                 jobs.append((kind, job_id, attempt))
-                    if damaged or jobs or batch_unresolved:
-                        settled = self.binding.store.isolate_save_drain(active,
-                            jobs=None if damaged else jobs, keep_batch=damaged or batch_unresolved)
+                    isolate = bool(damaged or jobs or batch_unresolved)
+                    self._settle_save_drain(replacement, selected, active, isolate=isolate,
+                        jobs=None if damaged else jobs, keep_batch=damaged or batch_unresolved)
+                    if isolate:
                         self._announce_isolated_save_drain()
-                    else:
-                        settled = self.binding.store.finish_save_drain(witness.generation)
-                    self._publish_save_drain_settlement(replacement, selected=selected, settled=settled)
             finally:
                 if previous.closed:
                     lease.close()
@@ -1001,8 +1006,16 @@ class NativeProfileActivation:
         if history is not None:
             history.set_draining_parent(parent)
 
-    def _publish_save_drain_settlement(self, services, *, selected, settled):
+    def _settle_save_drain(self, services, selected, witness, *, isolate, jobs=None, keep_batch=True):
         binding = self.binding
+        coordinator = getattr(binding, '_cookie_expiry_coordinator', None)
+        with coordinator.lock if coordinator is not None else nullcontext():
+            if isolate:
+                settled = binding.store.isolate_save_drain(witness, jobs=jobs, keep_batch=keep_batch)
+            else:
+                settled = binding.store.finish_save_drain(witness.generation)
+            if coordinator is not None:
+                coordinator.advance_save_snapshot(selected, settled)
         # A concurrent settings revision may belong to a different writer.
         # Only the handoff field was applied to this running generation.
         if binding.launch_snapshot.save_drain == selected.save_drain:

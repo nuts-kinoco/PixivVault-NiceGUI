@@ -120,6 +120,57 @@ def test_external_cookie_selection_change_prevents_send(tmp_path):
         client.close(); coordinator.close(); store.close(); profile.close()
 
 
+@pytest.mark.parametrize('change', ['selection', 'contents', 'settings', 'renewal'])
+def test_save_switch_preserves_only_verified_renewal(tmp_path, change):
+    from pixivvault_nicegui.native_save_drain import SaveDrain
+    from pixivvault_nicegui.pixiv_read_client import CookieSourceRejected
+
+    expiry, cookie, profile, store, initial = setup(tmp_path)
+    initial.close()
+    old, new = tmp_path / 'old', tmp_path / 'new'
+    old.mkdir()
+    new.mkdir()
+    original = profile.update(save_parent=old, expected_revision=profile.snapshot().revision)
+    coordinator = CookieExpiryCoordinator(profile, lambda: store)
+    headers = (['PHPSESSID=777_old; Domain=.pixiv.net; Path=/; Secure; Expires='
+                + formatdate(expiry + 3600, usegmt=True)] if change == 'renewal' else [])
+    client, sent = reader(cookie, coordinator, headers)
+    try:
+        witness = SaveDrain(old, original.revision + 1, (1, 2), (('image', 'a' * 32, 1),),
+                            None, '777', original.save_generation)
+        changes = {}
+        if change == 'selection':
+            other = cookie.with_name('other.txt')
+            other.write_bytes(cookie.read_bytes())
+            changes['cookie_file'] = other
+        elif change == 'settings':
+            changes['similarity_provider'] = 'cpu'
+        elif change == 'contents':
+            cookie.write_bytes(cookie.read_bytes() + b'\n')
+        with coordinator.lock:
+            selected = profile.update(save_parent=new, previous_save_parents=(old,),
+                save_drain=witness.encode(), expected_revision=original.revision, **changes)
+            coordinator.advance_save_snapshot(original, selected)
+        if change == 'renewal':
+            # A renewal may commit after read_save_drain but before settlement.
+            fetch(client)
+            assert profile.snapshot().cookie_file != cookie
+            with coordinator.lock:
+                settled = profile.finish_save_drain(witness.generation)
+                coordinator.advance_save_snapshot(selected, settled)
+            fetch(client)
+            assert len(sent) == 2
+            return
+        with pytest.raises(CookieSourceRejected):
+            fetch(client)
+        assert sent == []
+    finally:
+        client.close()
+        coordinator.close()
+        store.close()
+        profile.close()
+
+
 def test_rotation_rebinds_second_reader_before_its_next_send(tmp_path):
     expiry, cookie, profile, store, coordinator = setup(tmp_path)
     rotate = 'PHPSESSID=777_new; Domain=.pixiv.net; Path=/; Secure; Max-Age=7200'

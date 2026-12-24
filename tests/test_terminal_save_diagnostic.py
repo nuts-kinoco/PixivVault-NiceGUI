@@ -4,10 +4,15 @@ import logging
 import pytest
 
 from pixivvault_nicegui import managed_downloads as downloads
+from pixivvault_nicegui.account_scope import AccountMismatch
 from pixivvault_nicegui.job_service import JobCancelled, JobRequestPaused
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+from pixivvault_nicegui.managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+from pixivvault_nicegui.managed_network_stop_transport import StaleCredentialReader
+from pixivvault_nicegui.native_get_drain import NativeGetDrainInProgress
+from pixivvault_nicegui.preferences import PreferencesError
 from pixivvault_nicegui.pixiv_read_client import (
-    HTTPStatusRejected, ReadDeadlineExceeded, ResponseRejected, TransportFailed,
+    CookieSourceRejected, HTTPStatusRejected, ReadDeadlineExceeded, ResponseRejected, TransportFailed,
     _InterruptedRead, _PooledConnectionLost,
 )
 from test_q01_failure_reasons import run_failure
@@ -41,6 +46,12 @@ def test_real_cancel_is_not_a_save_failure(caplog):
 
 
 @pytest.mark.parametrize('stage,error,fields', [
+    ('IDENTITY', CookieSourceRejected(), 'type=CookieSourceRejected'),
+    ('IDENTITY', AccountMismatch(), 'type=AccountMismatch'),
+    ('IDENTITY', StaleCredentialReader('sensitive'), 'type=StaleCredentialReader'),
+    ('IDENTITY', SharedGetOutcomeUncertain(), 'type=SharedGetOutcomeUncertain'),
+    ('IDENTITY', NativeGetDrainInProgress(), 'type=NativeGetDrainInProgress'),
+    ('IDENTITY', PreferencesError('sensitive'), 'type=PreferencesError'),
     ('PAGE_LOOKUP', HTTPStatusRejected(403), 'type=HTTPStatusRejected status=403'),
     ('ORIGINAL_REQUEST', HTTPStatusRejected(429), 'type=HTTPStatusRejected status=429'),
     ('ORIGINAL_REQUEST', TransportFailed(), 'type=TransportFailed'),

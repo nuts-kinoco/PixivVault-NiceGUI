@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 from email.utils import mktime_tz, parsedate_tz
 import os
 from http.cookies import CookieError, SimpleCookie
@@ -338,6 +339,29 @@ class CookieExpiryCoordinator:
         """Return the in-memory selection proof, without opening a Cookie or profile file."""
         with self.lock:
             return None if self._closed else (self._snapshot, self._proof)
+
+    def advance_save_snapshot(self, previous, current):
+        """Called under lock across the save-only commit. Never replace the Cookie proof."""
+        if self._closed:
+            return
+        if previous.save_drain is None:
+            if (self._snapshot != previous or current.save_drain is None
+                    or current.save_parent == previous.save_parent):
+                return
+            expected = replace(previous, revision=previous.revision + 1,
+                               save_generation=previous.revision + 1, save_parent=current.save_parent,
+                               previous_save_parents=current.previous_save_parents, save_drain=current.save_drain)
+        else:
+            # A verified renewal may have advanced our own snapshot since
+            # the drain was read. Only its exact handoff may be removed.
+            if self._snapshot.save_drain != previous.save_drain:
+                return
+            expected = replace(self._snapshot, save_drain=None)
+        if current != expected:
+            return  # Any other edit remains subject to the normal stale-reader rejection.
+        self._snapshot = current
+        self._list_credential_state = ((current, self._proof), current, object())
+        self._readers = [reader for reader in self._readers if not reader._closed]
 
     def published_list_credential(self):
         # Called from send admissions: no lock, disk or credential material.
