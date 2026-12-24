@@ -37,7 +37,7 @@
 
 - `tests/test_unverified_exposure_boundary.py`: 候補 B で 8 失敗、1 合格。完了一覧・件数・ライブラリ・current と直接 entry / playback / snapshot、および検証完了時の解除をメモリ上の最小 job で調べた。payload 読み出しは失敗用の stub で検出しているため、各失敗は個別の呼び出し口に延期状態の確認がないことを示し、実際のファイル内容の露出を証明するものではない。
 - `tests/test_duet_startup_media_boundary.py tests/test_startup_media_no_images.py tests/test_a5_nonviewer_focus_browser.py`: 63 合格。Python の通信 audit とブラウザのローカル閉鎖 proxy / DNS 制限を使い、loopback 以外の通信を禁止した。
-- 使用: `S:\Projects\PixivVault-NiceGUI\.venv\Scripts\python.exe -m pytest -p no:cacheprovider --basetemp S:\Work\_tmp\PV\codex\focus-return-run\<run> ...`、`PLAYWRIGHT_BROWSERS_PATH=C:\Users\nat\AppData\Local\ms-playwright`。
+- 使用: `S:\Projects\PixivVault-NiceGUI\.venv\Scripts\python.exe -m pytest -p no:cacheprovider --basetemp S:\Work\_tmp\PV\codex\focus-return-run\<run> ...`、`PLAYWRIGHT_BROWSERS_PATH=%USERPROFILE%\AppData\Local\ms-playwright`。
 - 製品コードの修正・単一問い合わせ口・静止画を含む全消費箇所の構造試験・修正版合格は未実施。棚卸しと回帰試験も未完で、これは原受入ではない。
 
 ## 実装後の対応表

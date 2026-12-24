@@ -7,7 +7,7 @@
       "exit": 0,
       "seconds": 0.56,
       "command": [
-        "C:\\Users\\nat\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
         "-I",
         "-B",
         "-S",
@@ -18,7 +18,7 @@
       "exit": 0,
       "seconds": 0.213,
       "command": [
-        "C:\\Users\\nat\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
         "-I",
         "-B",
         "-S",
@@ -29,7 +29,7 @@
       "exit": 0,
       "seconds": 0.204,
       "command": [
-        "C:\\Users\\nat\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
         "-I",
         "-B",
         "-S",
@@ -40,7 +40,7 @@
       "exit": 0,
       "seconds": 2.618,
       "command": [
-        "C:\\Users\\nat\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
         "-I",
         "-B",
         "-S",
@@ -54,7 +54,7 @@
       "exit": 0,
       "seconds": 2.989,
       "command": [
-        "C:\\Users\\nat\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
+        "%USERPROFILE%\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
         "-I",
         "-B",
         "-S",
