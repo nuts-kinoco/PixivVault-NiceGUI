@@ -44,7 +44,10 @@ def unavailable_message(code, *, reason=None):
             '借用の取得枠かアカウントを利用できないため、通信を止めました。'
             'しばらくしてから再試行してください。'),
         'premium-budget-unavailable':'借用の利用回数を確認できませんでした。',
-        'vault-state-unavailable':'借用プレミアムの状態を確認できませんでした。',
+        'vault-state-unavailable':(
+            '借用プレミアムの状態を確認できませんでした。保存先の読み書きを確認し、'
+            '「API切り替え」を ON にしてパスワードを入力してください。'
+            '入力画面が出ない場合は「保存した解錠情報を削除」してから再度お試しください。'),
         'premium-verifier-unconfigured':'検証値が未設定です。利用者環境の設定を確認してください。',
         'vault-key-unconfigured':'保管庫の鍵導出設定が未設定です。利用者環境の設定を確認してください。',
         'oauth-profile-unconfigured':'借用アカウントの認証設定が未設定です。利用者環境の設定を確認してください。',

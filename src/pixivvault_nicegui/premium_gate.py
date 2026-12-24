@@ -175,6 +175,7 @@ class PremiumAuthorization:
 
     def verify_activation(self, expected_epoch, remember, uid_text, secret, *, uid_path=None):
         from .external_vault import _check_scoped_read_before_send
+        from .premium_read import _require_known_vault
         from .pixiv_read_client import _READ_DEADLINE, read_deadline_scope
         from .premium_uid_file import apply_uid_file
         from .premium_diagnostic import observation, classify, record, stage
@@ -191,8 +192,10 @@ class PremiumAuthorization:
                             else:
                                 if not self.restore_vault():
                                     raise VaultError('premium-legacy-unlock-required')
-                                if self.vault.status()['oauth_review_required']:
+                                status=self.vault.status()
+                                if status['oauth_review_required']:
                                     raise VaultError('oauth-review-required')
+                                _require_known_vault(status)
                                 if uid_path:
                                     if apply_uid_file(self.vault, uid_path) in ('failed', 'locked', 'pending'):
                                         raise VaultError('vault-io-error')

@@ -21,6 +21,7 @@ import time
 import uuid
 from .managed_downloads import ManagedDownloadError, _safe_path, _read_bounded, _write, _fsync_dir
 from .fs_paths import native_io_path
+from .external_vault_autounlock import AutoUnlockUnprotectError
 from .ugoira_storage import _owner_lock
 from .external_vault_rejections import (RejectedRefreshArchive, RejectionHistoryError,
     ARCHIVE_FIELD, SEND_RESERVE, WRITE_RESERVE, valid_pointer, payload_size)
@@ -626,6 +627,19 @@ class ExternalVaultService:
     def _write_auto(self,enabled,*,key=None,inherited=False):
         meta=self._auto_meta()
         return self._auto_record().write(meta['salt'],enabled=enabled,key=key,inherited=inherited)
+    def _remember_password_unlock(self,auto_unlock,key):
+        try:
+            state=self._disk_auto()
+        except AutoUnlockUnprotectError:
+            # A moved record and damaged protected bytes are indistinguishable.
+            # Never inherit ON or fall back to a legacy key. Publish and verify
+            # a keyless OFF only after authenticating the current generation.
+            self._write_auto(False)
+            return
+        if auto_unlock is not None:
+            self._write_auto(auto_unlock,key=key if auto_unlock else None)
+        elif state['state']=='legacy':
+            self._write_auto(True,key=key,inherited=True)
     def unlock(self,password,*,auto_unlock=None,expected_epoch=None):
         if auto_unlock is not None and type(auto_unlock) is not bool:raise VaultError('invalid-option')
         epoch=self.unlock_request_epoch() if expected_epoch is None else expected_epoch
@@ -646,12 +660,7 @@ class ExternalVaultService:
                 if epoch!=self._unlock_intent_epoch:raise VaultError('stale-session')
                 self._auto_unlock_save_failed=False
                 if remember:
-                    try:
-                        state=self._disk_auto()
-                        if auto_unlock is not None:
-                            self._write_auto(auto_unlock,key=key if auto_unlock else None)
-                        elif state['state']=='legacy':
-                            self._write_auto(True,key=key,inherited=True)
+                    try:self._remember_password_unlock(auto_unlock,key)
                     except Exception:self._auto_unlock_save_failed=True
                 self._require_transport_healthy()
                 for slot in data['slots'].values():slot['consecutive_failures']=0
