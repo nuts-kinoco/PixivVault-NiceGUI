@@ -1,9 +1,11 @@
 """Apply a saved first-use profile in the existing application and window."""
 
 import asyncio
+import logging
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 import sqlite3
+import traceback
 from threading import Event
 from .saved_media_guard import MediaVerificationState
 
@@ -12,12 +14,18 @@ from .managed_network_stop_storage_binding import (
     bind_new_native_storage, prepare_native_storage_binding,
 )
 from .native_profile import (
-    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, NativeSaveWriter,
+    FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, NativeSaveDestinationHeld, NativeSaveWriter,
     ROOT_NAMES, _assert_chain, _existing,
     default_save_parent, previous_save_parents_after_change, provision_storage,
 )
 from .native_startup import validate_profile_boundaries
 from .services import _APP_KEY
+
+
+def _warn_folder_failure(error):
+    last = traceback.extract_tb(error.__traceback__)[-1]
+    logging.getLogger(__name__).warning('Save generation activation failed at %s:%s (%s)',
+                                        last.name, last.lineno, type(error).__name__)
 
 
 class NativeMediaStartup:
@@ -615,7 +623,10 @@ class NativeProfileActivation:
                     return 'folder_stopped'
                 except ManagedNetworkGateStorageError:
                     return 'folder_storage'
-                except Exception:
+                except NativeSaveDestinationHeld:
+                    return 'folder_held'
+                except Exception as error:
+                    _warn_folder_failure(error)
                     return 'folder_failed'
                 if self._stopping or self.binding._closed:
                     return 'closed'
@@ -819,12 +830,10 @@ class NativeProfileActivation:
             return 'applied' if published else 'folder_stopped'
         except ManagedNetworkGateStorageError:
             return 'applied' if published else 'folder_storage'
+        except NativeSaveDestinationHeld:
+            return 'applied' if published else 'folder_held'
         except Exception as error:
-            import logging
-            import traceback
-            last = traceback.extract_tb(error.__traceback__)[-1]
-            logging.getLogger(__name__).warning('Save generation activation failed at %s:%s (%s)',
-                                                last.name, last.lineno, type(error).__name__)
+            _warn_folder_failure(error)
             if published:
                 binding.set_profile_notice('保存先の復旧を確認できません。設定を再読込してください。', tone='warning')
                 self._reload_shells(previous)
@@ -1577,7 +1586,9 @@ class NativeProfileActivation:
                 failure = 'conflict'
             except ManagedNetworkGateStorageError:
                 failure = 'storage'
-            except Exception:
+            except Exception as error:
+                if changing_folder:
+                    _warn_folder_failure(error)
                 failure = 'failed'
             else:
                 failure = None
@@ -1587,7 +1598,8 @@ class NativeProfileActivation:
                     return failure
                 try:
                     failure = await self._restore_folder(original, snapshot, previous, failure)
-                except Exception:
+                except Exception as error:
+                    _warn_folder_failure(error)
                     return 'folder_restore_failed'
                 if not previous.closed:
                     return failure
