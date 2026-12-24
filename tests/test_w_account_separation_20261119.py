@@ -53,6 +53,7 @@ def resources(tmp_path, *, legacy_db=None):
     svc = NS(closing=False, following_sync=with_store, live_client=reader, managed_network_stop=None,
              managed_scheduler=ledger, managed_schedule_runner=NS(settings_changed=lambda: None),
              library_readonly_db=legacy_db, _favourite_book=None)
+    svc._require_save_admission = ApplicationServices._require_save_admission.__get__(svc)
     svc.scheduler_favourite_authors = lambda **kw: ApplicationServices.scheduler_favourite_authors(svc, **kw)
     svc.favourite_book = lambda **kw: ApplicationServices.favourite_book(svc, **kw)
     ledger.attach_favourites(svc.favourite_book(scheduler=ledger))
