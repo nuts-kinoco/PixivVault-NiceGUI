@@ -12,6 +12,7 @@ import pixivvault_nicegui.external_vault_transport as transport_module
 from pixivvault_nicegui.external_vault import ExternalVaultService,VaultError
 from pixivvault_nicegui.external_vault_transport import ShaftTransport,UrlopenVaultRequest
 from test_external_vault import FixtureCrypto,profile
+from stage5_generated_shared_owner import generated_shared_scope
 from vault_tls_loopback_fixture import LoopbackTLS,CA
 
 
@@ -56,6 +57,7 @@ class Session:
             monkeypatch.setattr(ssl,'create_default_context',lambda:VerifiedContext())
             monkeypatch.setattr(transport_module,'ACCOUNT',self.destination)
             self.transport=ShaftTransport(UrlopenVaultRequest(),oauth_profiles=[profile()])
+            self.transport.bind_shared_pixiv_stop(generated_shared_scope(tmp_path))
             # Explicit synthetic permission for this localhost-only transport
             # fixture. Socket/DNS/certificate fences below remain unchanged.
             self.transport.bind_premium_authorization(lambda:None)
