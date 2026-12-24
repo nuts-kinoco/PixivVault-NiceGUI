@@ -106,6 +106,68 @@ def mount_cards(page, paths):
     }""", paths)
 
 
+def mount_saved_authors(page):
+    page.evaluate("""() => {
+        window.path_prefix = '';
+        window.props = Vue.reactive({
+            layout:'library-author', grid_active:true, render_epoch:1, retry_epoch:0,
+            cards:['a','b','c'].map(id => ({work_id:id, title:id, saved_thumb:true,
+                representative_id:'work-' + id, src:'/media/' + id})),
+        });
+        Vue.createApp({render:() => Vue.h(CardGrid, {...props, class:'pv-grid'})})
+            .use(Quasar).mount('#app');
+    }""")
+
+
+@pytest.mark.parametrize('status', [200, 404])
+def test_saved_author_cover_starts_before_siblings_and_releases_them(image_page, status):
+    page, pending, expect = image_page
+    # Keep the timeout fallback from masking a missing load/error handler.
+    page.clock.install(time=1_700_000_000)
+    page.clock.pause_at(1_700_000_010)
+    mount_saved_authors(page)
+    cards = page.locator('.pv-library-author-card')
+    assert cards.evaluate_all('nodes => nodes.map(n => n.dataset.authorId)') == ['a', 'b', 'c']
+    assert cards.locator('img').evaluate_all('nodes => nodes.map(n => n.getAttribute("src"))') == [
+        '/media/a', None, None]
+    resolve(page, pending, 'a', status)
+    for name in ('b', 'c'):
+        resolve(page, pending, name)
+    expect(cards.locator('img').nth(2)).to_have_attribute('src', '/media/c')
+    expect(cards.locator('[data-testid=thumbnail-unavailable]')).to_have_count(int(status != 200))
+
+
+def test_saved_cover_priority_does_not_bypass_a_foreground_viewer(image_page):
+    page, pending, _ = image_page
+    page.clock.install(time=1_700_000_000)
+    page.evaluate("""() => {
+        const viewer = document.createElement('div');
+        viewer.dataset.testid = 'library-viewer';
+        viewer.dataset.viewerPending = 'true';
+        document.body.append(viewer);
+    }""")
+    mount_saved_authors(page)
+    page.clock.fast_forward(300)
+    assert not page.locator('.pv-library-author-card img[src]').count()
+    assert not pending
+    page.evaluate("document.querySelector('[data-testid=library-viewer]').remove()")
+    for name in ('a', 'b', 'c'):
+        resolve(page, pending, name)
+
+
+def test_stalled_saved_cover_cannot_block_other_authors_or_a_new_search(image_page):
+    page, pending, expect = image_page
+    mount_saved_authors(page)
+    first = take_request(page, pending, 'a')
+    page.evaluate('props.cards = props.cards.slice(1); props.render_epoch++')
+    # The first remaining card starts even while the previous request is outstanding.
+    second = take_request(page, pending, 'b')
+    resolve(page, pending, 'c')
+    first.abort()
+    second.abort()
+    expect(page.locator('.pv-library-author-card')).to_have_count(2)
+
+
 def test_retired_loading_animation_stays_stopped_after_screenshot_cleanup(image_page):
     page, pending, expect = image_page
     page.evaluate("""() => {

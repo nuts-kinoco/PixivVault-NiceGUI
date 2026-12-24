@@ -131,7 +131,9 @@ export default {
                @keydown="onKey($event, card)">
             <div class="pv-library-thumb-wrap">
               <pv-card-thumbnail :key="card.src" :src="imageSource(card.src)"
-                                 :saved="card.saved_thumb" :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
+                                 :saved="card.saved_thumb" :first="index === 0 && card.saved_thumb"
+                                 :active="grid_active && (index === 0 || !pendingCover)"
+                                 :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
             </div>
             <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
             <div class="row pv-library-card-info" :title="card.work_count + '点 閲覧 ' + card.view_count + '回 ' + card.capacity">
@@ -320,9 +322,25 @@ export default {
   emits: ['card-action'],
   data() {
     return {columns: 6, resizeObserver: null, menuSession: null, menuSequence: 0,
-            ready: window.path_prefix !== undefined, deferredSiblingIds: null};
+            ready: window.path_prefix !== undefined, deferredSiblingIds: null, coverPriorityDone: false};
+  },
+  computed: {
+    pendingCover() {
+      if (this.layout !== 'library-author' || this.coverPriorityDone || !this.grid_active || !this.ready) return null;
+      const first = this.cards[0];
+      return first?.saved_thumb ? this.imageSource(first.src) : null;
+    },
   },
   watch: {
+    pendingCover: {
+      immediate: true,
+      handler(src) {
+        clearTimeout(this.coverTimer);
+        // Give the first saved cover a head start on the shared archive checks.
+        // A stalled request must not hold the rest of the grid indefinitely.
+        if (src) this.coverTimer = setTimeout(() => { this.coverPriorityDone = true; }, 200);
+      },
+    },
     cards(cards, previous) {
       this.deferredSiblingIds = null;
       const first = cards[0];
@@ -367,10 +385,14 @@ export default {
     this.thumbnailObserver?.disconnect();
     cancelAnimationFrame(this.feedbackFrame);
     clearTimeout(this.feedbackTimer);
+    clearTimeout(this.coverTimer);
   },
   methods: {
     thumbnailSettled(event, failed) {
       this.thumbnails?.get(event.target.parentElement)?.settle(failed);
+      if (this.pendingCover && event.target === this.$refs.grid.querySelector('img')) {
+        this.coverPriorityDone = true;
+      }
     },
     observeThumbnail(element, onNear, reveal, settle) {
       if (!this.thumbnailObserver) {
