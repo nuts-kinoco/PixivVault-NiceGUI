@@ -24,13 +24,18 @@ def setup():
 
 
 @pytest.mark.asyncio
-async def test_return_to_daily_restores_merged_pages_without_reads():
+@pytest.mark.parametrize('shared_cache', [True, False])
+async def test_return_to_daily_restores_merged_pages_without_ranking_reads(shared_cache):
     from io import BytesIO
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
     from PIL import Image
+    from pixivvault_nicegui.media_routes import register_media_routes
     from pixivvault_nicegui.shared_image_cache import SharedImageCache
 
     services = ApplicationServices(1)
-    services.images.bind_shared_cache(SharedImageCache(max_bytes=16 * 1024 * 1024))
+    if shared_cache:
+        services.images.bind_shared_cache(SharedImageCache(max_bytes=16 * 1024 * 1024))
     reader = Reader()
     reader.close = lambda: None
     def image(url):
@@ -38,7 +43,7 @@ async def test_return_to_daily_restores_merged_pages_without_reads():
         data = BytesIO()
         Image.new('RGB', (12, 12)).save(data, format='PNG')
         return data.getvalue()
-    reader.get_image_bytes = image
+    reader.get_display_image_bytes = image
     services.ranking_source = RankingSource(reader)
     client = Client(ui.page('/_ranking_return_daily'))
     try:
@@ -47,10 +52,12 @@ async def test_return_to_daily_restores_merged_pages_without_reads():
             view.set_active(True)
             services.live_client = reader
             await view.load()
-            reader.rows = [row(124)]
+            second_url = 'https://i.pximg.net/second.png'
+            reader.rows = [dict(row(124), url=second_url)]
             await view.load(append=True)
             fetched = view._fetched_at
-            thumb = view.pin.get('123', 0, 'thumb')
+            if shared_cache:
+                thumb = view.pin.get('123', 0, 'thumb')
             reader.rows = [row(125)]
             view.mode.set_value('weekly')
             await view._condition_task
@@ -61,10 +68,18 @@ async def test_return_to_daily_restores_merged_pages_without_reads():
             assert reader.calls == before
             assert set(view.gallery.cards) == {'123', '124'}
             assert view._fetched_at == fetched and view.page.page == 2
-            assert view.pin.get('123', 0, 'thumb').data == thumb.data
-            with pytest.raises(ValueError):
-                view.pin.get('124', 0, 'thumb')
-            assert reader.calls == before
+            if shared_cache:
+                assert view.pin.get('123', 0, 'thumb').data == thumb.data
+                assert reader.calls == before
+            # Page two was off screen before switching to weekly.
+            app = FastAPI()
+            register_media_routes(app, services.images)
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://localhost') as http:
+                second = await http.get(view.gallery.cards['124'].data['src'])
+            assert second.status_code == 200 and second.headers['content-type'] == 'image/png'
+            assert second.content.startswith(b'\x89PNG')
+            assert view.pin.get('124', 0, 'thumb').data == second.content
+            assert reader.calls == before + [('image', second_url)]
             reader.rows = []
             await view.load(append=True)
             assert reader.calls[-1][1]['page'] == 3
@@ -72,6 +87,43 @@ async def test_return_to_daily_restores_merged_pages_without_reads():
             reader.rows = [row(126)]
             await view.refresh()
             assert set(view.gallery.cards) == {'126'} and view.page.page == 1
+            view.close()
+    finally:
+        client.delete()
+        services.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_restored_thumbnail_obeys_stop_before_image_request(tmp_path, status):
+    from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopGate, ManagedNetworkStopped
+    from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
+    from test_managed_network_stop_reader import _cookie
+
+    gate = ManagedNetworkStopGate(tmp_path / 'generated-root' / 'stop.sqlite')
+    sent = []
+    services = ApplicationServices(1)
+    reader = Reader()
+    services.ranking_source = RankingSource(reader)
+    client = Client(ui.page('/_ranking_return_image_stop'))
+    try:
+        with client:
+            view = RankingView(services)
+            view.set_active(True)
+            services.live_client = create_exact_managed_read_client(
+                _cookie(tmp_path), gate, transport=lambda *_: sent.append('image'))
+            await view.load()
+            reader.rows = [row(125)]
+            view.mode.set_value('weekly')
+            await view._condition_task
+            before = reader.calls.copy()
+            view.mode.set_value('daily')
+            await view._condition_task
+            assert set(view.gallery.cards) == {'123'} and reader.calls == before
+            gate.trip(status)
+            with pytest.raises(ManagedNetworkStopped) as stopped:
+                view.pin.get('123', 0, 'thumb')
+            assert stopped.value.status_code == status and sent == []
             view.close()
     finally:
         client.delete()

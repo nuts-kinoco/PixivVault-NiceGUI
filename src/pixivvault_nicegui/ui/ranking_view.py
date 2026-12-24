@@ -145,7 +145,6 @@ class _RankingGallery(GalleryView):
 class RankingView(RankingCardMenus):
     # PersonalRankingView shares the task and image lifecycle, but always fetches.
     _reuse_conditions = False
-    _cached_thumbnails_only = False
     _auto_loaded=False;_auto_task=None  # first-open fetch state (see _schedule_first_load)
     _preferred=frozenset();_preferred_built=False  # 好みタグ印の集合（元 ranking_tab.py:453, 519-544）
     _date_before_apply = ()  # A one-item tuple preserves the previous date, including the default None.
@@ -532,18 +531,18 @@ class RankingView(RankingCardMenus):
         return any(normalize_tag(t) in preferred for t in tags or ())
     def preferred_work(self,work_id):
         return False if self.page is None else any(i.record.work_id==work_id and self.preferred_tags_in(i.record.tags) for i in self.page.items)
-    def _ranking_image_candidate(self, records, *, cached_only=False):
+    def _ranking_image_candidate(self, records):
         from ..library_media_registry import PinnedLibraryImages
 
         reader = getattr(self.services, 'live_client', None) or getattr(self.services, '_vault_images', None)
         previous = self.pin
         if (previous is not None and not previous.closed and reader is self._image_reader
-                and records == self._image_records and cached_only == self._cached_thumbnails_only):
+                and records == self._image_records):
             return None, reader
         pin = self.services.acquire_ranking_images(tuple(records.values()))
         try:
             if isinstance(pin, PinnedLibraryImages):
-                pin.reuse_ranking_thumbnails(previous, cached_only=cached_only)
+                pin.reuse_ranking_thumbnails(previous)
         except BaseException:
             pin.close()
             raise
@@ -653,7 +652,8 @@ class RankingView(RankingCardMenus):
                     raise
             merged=candidate if cached else merge_pages(self.page if append else None,candidate)
             records = {item.record.work_id: item.record for item in merged.items}
-            candidate_provider, image_reader = self._ranking_image_candidate(records, cached_only=bool(cached))
+            # Restored pages can contain lazy thumbnails that were never requested.
+            candidate_provider, image_reader = self._ranking_image_candidate(records)
             if candidate_provider is not None:
                 self.pin = self.proxy.images = candidate_provider
             self.page=merged
@@ -661,7 +661,6 @@ class RankingView(RankingCardMenus):
             if candidate_provider is not None and old_pin is not None:
                 old_pin.close()
             self._image_records, self._image_reader = records, image_reader
-            self._cached_thumbnails_only = bool(cached)
             candidate_provider=None
             published = True
             self._date_before_apply = ()

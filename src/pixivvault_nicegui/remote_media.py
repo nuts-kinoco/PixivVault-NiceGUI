@@ -71,7 +71,6 @@ class RemoteBookmarkImages:
                  verified_pages=None, is_current=None):
         self.client = client
         self._is_current = is_current
-        self.cached_thumbnails_only = False
         self.works = {record.work_id: record for record in records}
         self._lock = RLock()
         self._decode_slots = BoundedSemaphore(4)
@@ -338,7 +337,7 @@ class RemoteBookmarkImages:
     def can_prefetch_thumbnail(self, work_id):
         with self._lock:
             record = self.works.get(work_id)
-            return (not self._closed and not self.cached_thumbnails_only and record is not None and bool(record.thumbnail)
+            return (not self._closed and record is not None and bool(record.thumbnail)
                     and getattr(getattr(self.client, '_transport', None), 'cdn', None) is not None)
 
     def get_with_variant(self, work_id: str, page_no: int = 0,
@@ -443,8 +442,6 @@ class RemoteBookmarkImages:
             elif key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
-            if variant == 'thumb' and self.cached_thumbnails_only:
-                raise ValueError('ranking thumbnail not cached')
         use_listing_thumbnail = False
         # Discovery starts with a thumbnail and an explicitly unknown count.
         # Resolve that metadata before entering the decode semaphore, otherwise
