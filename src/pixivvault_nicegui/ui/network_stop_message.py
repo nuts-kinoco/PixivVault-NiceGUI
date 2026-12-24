@@ -3,10 +3,14 @@
 from ..acquisition_stop import stop_code
 from ..job_failure import job_failure_text
 
-PROCESS_RATE_STOP_MESSAGE = '取得停止中です（アクセス制限）。取得を再開するにはアプリの再起動が必要です。'
+SAVED_VIEWING = '保存済みの作品は閲覧できます。'
+VIEWING_SCOPE = SAVED_VIEWING + '前回の一覧も端末に残っていれば閲覧できます。'
+PROCESS_RATE_STOP_MESSAGE = ('取得停止中です（アクセス制限）。' + VIEWING_SCOPE
+                             + '取得を再開するにはアプリの再起動が必要です。')
+_CHECK_STOP = '「取得停止の確認・回復」が使える場合は、状態を確認してください。'
 
 FORBIDDEN_SCOPE = ('特定の作品だけへの拒否か判別できず、取得全体を停止しました。'
-                   '停止後の新しい取得は未処理です。')
+                   '停止後の新しい取得は未処理です。' + VIEWING_SCOPE)
 FORBIDDEN_NOTICE = ('取得停止中です（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
                     + 'この停止はアプリから解除できません。'
                       '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
@@ -18,7 +22,7 @@ def is_network_stop(error):
 
 def network_stop_message(error=None):
     if error is None:
-        return '取得停止中です。取得停止の確認・回復で状態を確認してください。'
+        return '取得停止中です。' + VIEWING_SCOPE + _CHECK_STOP
     return stop_message(stop_code(error), getattr(error, 'status_code', None))
 
 
@@ -28,16 +32,16 @@ def stop_message(code, status=None):
     if code == 'network_gate_busy':
         return job_failure_text(code)
     if code == 'network_gate_unavailable':
-        return '取得停止の記録を確認できません。「取得停止の確認・回復」が使える場合は、状態を確認してください。'
+        return '取得停止の記録を確認できません。' + VIEWING_SCOPE + _CHECK_STOP
     if code == 'network_stopped' and status == 403:
         return FORBIDDEN_NOTICE
     if code == 'network_stopped' and status in (401, 429):
         reason = ('取得停止中です（認証エラー）。認証を確認できないため、取得を停止しました。' if status == 401 else
                   '取得停止中です（アクセス制限）。アクセス制限のため、新しい取得を停止しました。')
-        return reason + '「取得停止の確認・回復」が使える場合は、状態を確認してください。'
+        return reason + VIEWING_SCOPE + _CHECK_STOP
     reason = {401: '認証エラー', 403: 'アクセス拒否', 429: 'アクセス制限'}.get(
         status, '通信制限')
-    return f'取得停止中です（{reason}）。取得停止の確認・回復で状態を確認してください。'
+    return f'取得停止中です（{reason}）。' + VIEWING_SCOPE + _CHECK_STOP
 
 
 # Borrowed reads report the shared stop as vault codes. These are the codes the

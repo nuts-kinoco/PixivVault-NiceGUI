@@ -4,7 +4,7 @@ from nicegui import ui
 
 from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
-from .network_stop_message import FORBIDDEN_SCOPE, PROCESS_RATE_STOP_MESSAGE
+from .network_stop_message import FORBIDDEN_SCOPE, PROCESS_RATE_STOP_MESSAGE, SAVED_VIEWING, VIEWING_SCOPE
 
 from .action_controls import danger_button, dialog_actions, dialog_card, secondary_button
 from ..managed_network_stop_gate import (
@@ -145,7 +145,7 @@ class SharedGetRecoveryView:
             self.summary.set_visibility(bool(message))
             reason = {401: '認証エラーで取得停止', 403: 'アクセス拒否で取得停止',
                       429: 'アクセス制限で取得停止'}.get(status, '前の取得結果を確認できません')
-            self.summary_reason.set_text(reason)
+            self.summary_reason.set_text(reason + '。' + SAVED_VIEWING)
             self.summary_reason.set_visibility(bool(message))
             self.summary_details.set_visibility(bool(message))
 
@@ -186,13 +186,15 @@ class SharedGetRecoveryView:
             message = f'過去のHTTP {error.status_code}（{reason}）によるSTOPが記録されています。この回復では解除できません。'
             if error.status_code == 429:
                 message += ('今回の429の設定待機・再試行とは別の永続停止履歴で、再起動しても残ります。'
-                            '停止履歴・所有情報を削除せず、確認を依頼してください。'
+                            + VIEWING_SCOPE + '停止履歴・所有情報を削除せず、確認を依頼してください。'
                             '保存元の正式移行が必要な場合は、起動時の「停止履歴を確認」で確認してください。'
                             '正式移行でもSTOPは維持されます。')
             elif error.status_code == 403:
                 message += (FORBIDDEN_SCOPE + '「取得停止の確認・回復」は状態の確認用です。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
-            elif error.status_code == 401 and can_check_auth:
-                message += '設定の「選択したCookieの認証を確認」で解除できます。'
+            elif error.status_code == 401:
+                message += VIEWING_SCOPE
+                if can_check_auth:
+                    message += '設定の「選択したCookieの認証を確認」で解除できます。'
             return message
         if isinstance(error, ManagedNetworkGateBusy):
             return '取得処理または別の画面が通信記録を使用中です。処理が終わってから再度確認してください。'

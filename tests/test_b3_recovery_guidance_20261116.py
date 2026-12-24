@@ -201,14 +201,15 @@ async def test_current_429_views_preserve_wait_and_launch_stop(tmp_path, count, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('code', [401, 403, 429])
+@pytest.mark.parametrize('code', [None, 401, 403, 429])
 async def test_offline_panel_reads_actual_history_without_changing_it(tmp_path, code):
     from pixivvault_nicegui.native_profile import NativeProfileStore
     from pixivvault_nicegui.native_startup import NativeProfileBinding
     from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
     store = NativeProfileStore(tmp_path/'profile')
     scope = ManagedProfileNetworkStopScope(store.root)
-    scope.gate.trip(code)
+    if code is not None:
+        scope.gate.trip(code)
     binding = NativeProfileBinding(store)
     before = fingerprint(tmp_path)
     client = Client(ui.page('/_b3_offline'))
@@ -218,7 +219,10 @@ async def test_offline_panel_reads_actual_history_without_changing_it(tmp_path, 
             panel = StopRecoveryPanel(binding)
             panel.open()
             await panel.check()
-            assert f'停止履歴あり（HTTP {code}）' in panel.result.text
+            if code is None:
+                assert '起動設定: この保存元の読取時点ではSTOPなし' in panel.result.text
+            else:
+                assert f'停止履歴あり（HTTP {code}）' in panel.result.text
             text = labels(panel.dialog)
             assert '今回の429の設定待機・再試行は別' in text
             assert 'STOP解除ではありません' in text

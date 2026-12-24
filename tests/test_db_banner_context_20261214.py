@@ -130,8 +130,13 @@ async def test_managed_label_and_real_policy_stop_remain_distinct(tmp_path, isol
         assert 'pv-alert-banner' in view.label.classes
         assert view.label.text == 'アクセス制限。再起動後に手動再開'
         assert '取得停止中（HTTP 429・1/1）' in view.stop_reason.text
+        assert '保存済み' in view.stop_reason.text and '閲覧できます' in view.stop_reason.text
         assert view.stop_details.visible and view.restart_guidance.visible
         assert '再起動' in view.restart_guidance.text and '手動' in view.restart_guidance.text
+        shell.automation.open()
+        assert any(label.visible and '保存済み' in label.text and '再起動' in label.text
+                   for label in shell.automation.recovery_reasons.values())
+        shell.automation.dialog.close()
         if isolated:
             assert banner.visible and _summary(banner) == before
         else:
