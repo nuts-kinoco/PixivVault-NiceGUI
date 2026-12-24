@@ -1,7 +1,15 @@
 import sys
+import pytest
 from threading import Event, Thread
 from types import SimpleNamespace
 from pixivvault_nicegui.native_tray_exit import install_owned_tray_exit
+
+
+@pytest.fixture(autouse=True)
+def fake_native_confirmation(monkeypatch):
+    from pixivvault_nicegui import native_tray_exit
+    monkeypatch.setattr(native_tray_exit, "_confirm_exit",
+                        lambda window, *, active: window.create_confirmation_dialog(active))
 
 def test_confirmation_serialized_and_cancel_retry(monkeypatch):
     entered=Event(); release=Event(); closed=Event(); calls=[]
@@ -64,6 +72,8 @@ def spawn_fake_native(sender):
         def restore(self):pass
         def create_confirmation_dialog(self,*a):return False
     window=Window();sys.modules['webview']=SimpleNamespace(windows=[window])
+    from pixivvault_nicegui import native_tray_exit
+    native_tray_exit._confirm_exit = lambda window, *, active: window.create_confirmation_dialog(active)
     from pixivvault_nicegui.native_tray_exit import install_owned_tray_exit
     install_owned_tray_exit('d'*64,sender)
     window._pixivvault_request_tray_exit('d'*64)
