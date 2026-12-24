@@ -30,8 +30,9 @@ class PremiumDisableUnconfirmed(PremiumGateError):
 
 
 class PremiumAuthorization:
-    def __init__(self,vault,*,protect=None,clock=time.time,verifier=None,local_constants=None):
+    def __init__(self,vault,*,protect=None,clock=time.time,verifier=None,local_constants=None,diagnostic_root=None):
         self.vault=vault;self.root=vault.root;self.protect=protect or _dpapi;self.clock=clock
+        self.diagnostic_root=Path(diagnostic_root) if diagnostic_root is not None else None
         self._verifier=(verifier if verifier is not None else
                         load_verifier(local_constants if local_constants is not None else LocalConstants()))
         self._binding=hashlib.sha256(b'PV-premium-gate-v1\0'+str(self.root).casefold().encode()).digest()
@@ -176,8 +177,9 @@ class PremiumAuthorization:
         from .external_vault import _check_scoped_read_before_send
         from .pixiv_read_client import _READ_DEADLINE, read_deadline_scope
         from .premium_uid_file import apply_uid_file
+        from .premium_diagnostic import observation, classify, record, REASONS
 
-        with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15):
+        with self.verification_scope(expected_epoch), read_deadline_scope(time.monotonic()+15), observation() as diagnostic:
             try:
                 with self._lock:
                     self.require_verification()
@@ -197,6 +199,9 @@ class PremiumAuthorization:
                 _check_scoped_read_before_send(_READ_DEADLINE.get())
                 self.commit_enable(remember, expected_epoch=expected_epoch)
             except VaultError as error:
+                if error.code in REASONS:
+                    error.premium_diagnostic = classify(diagnostic, error.code)
+                    record(self.diagnostic_root, self.root, error.code, diagnostic)
                 if error.code in VAULT_INTEGRITY_ERRORS:
                     with self._lock:
                         if expected_epoch == self._epoch:

@@ -16,6 +16,35 @@ from test_premium_popup_recovery import Harness
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('evidence,expected', [
+    ('http-429', 'HTTP 429'), ('not-sent', '送信前'), ('unknown', '判別できません'),
+])
+async def test_activation_notice_uses_attempt_evidence(tmp_path, monkeypatch, evidence, expected):
+    import json
+    from pixivvault_nicegui.external_vault import VaultError
+    from pixivvault_nicegui.premium_diagnostic import local_refusal, status_observed
+    harness = Harness(tmp_path, monkeypatch)
+    harness.gate.diagnostic_root = tmp_path
+    def fail_probe():
+        if evidence == 'http-429':
+            status_observed(429)
+            local_refusal('rate-limited')
+        elif evidence == 'not-sent':
+            local_refusal('rate-limited')
+        raise VaultError('rate-limited')
+    monkeypatch.setattr(harness.vault, 'probe_premium_search', fail_probe)
+    try:
+        dialog = harness.open_dialog()
+        await harness.submit(TEST_PASSWORD, 'synthetic-signing-key')
+        assert expected in dialog.notice.text
+        assert not harness.gate.status()['enabled']
+    finally:
+        harness.close()
+    path = tmp_path / 'premium-verification-diagnostic.json'
+    assert json.loads(path.read_text(encoding='utf-8'))['category'] == evidence
+
+
+@pytest.mark.asyncio
 async def test_popular_ordinary_results_without_premium_evidence_leave_borrow_off(tmp_path, monkeypatch):
     harness = Harness(tmp_path, monkeypatch)
     harness.transport.probe_premium = None

@@ -444,6 +444,8 @@ class ShaftTransport:
 
         def observe_status(status, *, complete=True):
             nonlocal status_seen, status_complete, unverified_reply, borrower_stop_observed
+            from .premium_diagnostic import status_observed
+            status_observed(status)
             if borrowed_app and status == 429 and not borrower_stop_observed:
                 borrower_stop_observed=True
                 self._observe_borrowed_app_rate_stop()
@@ -467,6 +469,8 @@ class ShaftTransport:
                 _check_scoped_read_before_send(scoped_deadline)
             if route==OAUTH:self._before_oauth_send(oauth_digest)
             send_attempted=True
+            from .premium_diagnostic import send_started
+            send_started()
 
         class _NonfatalCarrier(PixivReadError):
             """A Vault result handled by the separate Vault outcome policy."""
@@ -565,6 +569,9 @@ class ShaftTransport:
         except ManagedNetworkGateBusy:
             # A different reader owns the short-lived process/thread GET lock.
             # This is not a latched 401/403/429 and must not be reported as one.
+            if not send_attempted:
+                from .premium_diagnostic import local_refusal
+                local_refusal('pixiv-network-busy')
             raise _SharedGateBusy() from None
         except ManagedNetworkStopped:
             raise _SharedGateStopped() from None
@@ -596,6 +603,8 @@ class ShaftTransport:
                 if isinstance(self.request,UrlopenVaultRequest):raise VaultError('session-required')
                 observe_send()
                 response=self.request(method,url,headers=headers,body=body,timeout=VAULT_HTTP_TIMEOUT)
+            from .premium_diagnostic import status_observed
+            if isinstance(response,VaultResponse):status_observed(response.status)
             if not isinstance(response,VaultResponse) or type(response.body) is not dict:raise ValueError()
             # The native wire has already notified on the status line. The
             # fallback covers a bounded in-process transport result.
@@ -685,7 +694,10 @@ class ShaftTransport:
             try:self._flush_invalid_reports()
             except _SharedGateBusy:raise _FirstPayoutGateBusy() from None
         for attempt in range(1 if single_attempt else 2):
-            if slot.get('payout_not_before',0)>now:raise RateLimited(slot['payout_not_before'])
+            if slot.get('payout_not_before',0)>now:
+                from .premium_diagnostic import local_refusal
+                local_refusal('rate-limited')
+                raise RateLimited(slot['payout_not_before'])
             reserve=(lambda:self._budget('payout',request_uid)) if self._budget is not None else None
             try:
                 response=self._signed(ACCOUNT,{'uid':request_uid},secret,reserve=reserve)

@@ -69,6 +69,72 @@ def assert_off(gate):
     assert gate._path('activation-state').read_bytes() == b'off\n'
 
 
+def test_diagnostic_payout_429_persists_without_secrets(activation, tmp_path):
+    import json
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+    vault, gate, wire, scope, policy, epoch = activation([
+        VaultResponse(429, {'secret': 'synthetic-secret-should-not-appear'})])
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(VaultError) as failure:
+        gate.verify_activation(epoch, True, '', 'synthetic-signing-key')
+    assert failure.value.code == 'rate-limited'
+    assert failure.value.premium_diagnostic == 'http-429'
+    assert 'HTTP 429' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
+    assert routes(wire) == [ACCOUNT]
+    assert_off(gate)
+    record = json.loads((tmp_path / 'premium-verification-diagnostic.json').read_text(encoding='utf-8'))
+    assert record['category'] == 'http-429' and record['http_status'] == 'present'
+    assert set(record) == {'time', 'stage', 'reason', 'category', 'http_status'}
+    assert 'synthetic' not in str(record)
+    assert (tmp_path / 'premium-verification-diagnostic.json').stat().st_size < 512
+    assert not scope.gate.snapshot().blocked
+
+
+def test_diagnostic_local_budget_refusal_is_not_sent(activation, tmp_path):
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+    vault, gate, wire, scope, policy, epoch = activation([], payout_limit=0)
+    gate.diagnostic_root = tmp_path
+    with pytest.raises(VaultError) as failure:
+        gate.verify_activation(epoch, True, '', '')
+    assert failure.value.code == 'payout-limit'
+    assert failure.value.premium_diagnostic == 'not-sent'
+    assert '送信前' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
+    assert not wire.calls and not scope.gate.snapshot().blocked
+    assert_off(gate)
+
+
+def test_diagnostic_unknown_and_failed_record_leave_exception_unchanged(activation, tmp_path, monkeypatch):
+    from pixivvault_nicegui.ui.premium_gate_view import verification_error_message
+    vault, gate, wire, scope, policy, epoch = activation([])
+    gate.diagnostic_root = tmp_path / 'missing-directory'
+    def fail():
+        raise VaultError('borrowed-rate-limited')
+    monkeypatch.setattr(vault, 'probe_premium_search', fail)
+    with pytest.raises(VaultError) as failure:
+        gate.verify_activation(epoch, True, '', '')
+    assert failure.value.code == 'borrowed-rate-limited'
+    assert failure.value.premium_diagnostic == 'unknown'
+    assert '判別できません' in verification_error_message(failure.value.code, failure.value.premium_diagnostic)
+    assert not wire.calls
+    assert_off(gate)
+
+
+def test_diagnostic_received_429_dominates_later_local_refusal():
+    from pixivvault_nicegui.premium_diagnostic import observation, status_observed, local_refusal, classify
+    with observation() as state:
+        status_observed(429)
+        local_refusal('rate-limited')
+        assert classify(state, 'rate-limited') == 'http-429'
+
+
+def test_diagnostic_never_writes_inside_vault(activation):
+    vault, gate, wire, _, _, epoch = activation([], payout_limit=0)
+    gate.diagnostic_root = vault.root
+    with pytest.raises(VaultError, match='payout-limit'):
+        gate.verify_activation(epoch, True, '', '')
+    assert not (vault.root / 'premium-verification-diagnostic.json').exists()
+
+
 def test_cold_oauth_probe_uses_exactly_one_search_and_defers_reports(activation, monkeypatch):
     vault, gate, wire, scope, _, epoch = activation([
         payout(), oauth_result({'id': 42, 'is_premium': True}), SEARCH_OK,

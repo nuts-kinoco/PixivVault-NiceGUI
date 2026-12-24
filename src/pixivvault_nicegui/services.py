@@ -1109,7 +1109,8 @@ class ApplicationServices:
                     bind_app_stop=getattr(self.external_vault.transport, 'bind_borrowed_app_rate_stop', None)
                     if callable(bind_app_stop):bind_app_stop(self._request_retry.observe_borrowed_app_rate_stop)
                     from .premium_gate import PremiumAuthorization
-                    self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants)
+                    self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants,
+                                                                    diagnostic_root=profile_root)
                     self.external_vault.premium_authorization=self.premium_authorization
                     bind_permission=getattr(self.external_vault.transport,'bind_premium_authorization',None)
                     if callable(bind_permission):bind_permission(self.premium_authorization.require_borrow_authorized)

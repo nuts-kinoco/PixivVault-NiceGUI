@@ -1076,7 +1076,10 @@ class ExternalVaultService:
         slot=data['slots'][str(uid)]
         oldleft=remaining(slot,now)
         wait=proactive_wait(slot,now) if proactive else max(0,slot.get('backoff_until',0)-now)
-        if wait:raise VaultError('backoff')
+        if wait:
+            from .premium_diagnostic import local_refusal
+            local_refusal('backoff')
+            raise VaultError('backoff')
         # Preflight immutable transport capabilities before the durable
         # uncertainty marker. A missing method cannot have sent OAuth bytes;
         # falsely persisting it would lock the vault on every restart.
@@ -1383,6 +1386,8 @@ class ExternalVaultService:
         if not callable(check):
             raise VaultError('transport-unavailable')
         if not self._busy.acquire(False):
+            from .premium_diagnostic import local_refusal
+            local_refusal('busy')
             raise VaultError('busy')
         try:
             check()

@@ -27,13 +27,16 @@ PROMPT_UNAVAILABLE = '新しい確認を開始できませんでした。別の�
 PROMPT_FAILED = '借用プレミアムの確認を開始できませんでした。もう一度操作してください。'
 ACTIVATION_FAILED = '借用プレミアムの確認を完了できませんでした。'
 
-def verification_error_message(code):
+def verification_error_message(code, diagnostic=None):
     if code in ('pixiv-network-stopped','borrow-stop-unverified','socket-shutdown-unverified',
                 'oauth-review-required','pixiv-outcome-uncertain','shared-stop-migration-required'):
         return '停止中のため確認できません'
     if code in ('rate-limited','payout-limit','backoff','account-cooldown','borrowed-rate-limited',
                 'borrow-accounts-cooling-down','busy','pixiv-network-busy'):
-        return '制限中のため確認できません。しばらく待ってからもう一度試してください。'
+        return {'http-429': 'HTTP 429 の応答を受けたため確認できません。',
+                'not-sent': '処理は送信前に止まりました。',
+                'unknown': '確認できませんでした。通信状況は判別できません。'}.get(
+                    diagnostic, '確認できませんでした。通信状況は判別できません。')
     if code=='payout-auth-rejected':
         return unavailable_message(code)
     if code=='not-premium':
@@ -500,7 +503,7 @@ class PremiumGateDialog:
         except Exception as error:
             if self.closed:return
             code=getattr(error,'code',None) if isinstance(error,VaultError) else None
-            message=verification_error_message(code) or failure
+            message=verification_error_message(code, getattr(error,'premium_diagnostic',None)) or failure
             self.notice.set_text(message)
             try:
                 state=self.gate.status()
