@@ -52,7 +52,10 @@ class CardActions:
     def can_write(self) -> bool:
         return self.actions is not None
 
-    def can_enqueue(self) -> bool:
+    def can_enqueue(self, *, novel=False) -> bool:
+        if novel:
+            return (getattr(self.services, 'novel_jobs', None) is not None
+                    and callable(getattr(self.services, 'queue_explicit_novel', None)))
         return (getattr(self.services, 'managed_downloads', None) is not None
                 and callable(getattr(self.services, 'save_explicit_work', None)))
 
@@ -129,9 +132,15 @@ class CardActions:
         return False
 
     async def enqueue(self, work_id: str, *, is_current=None, wait_for_save=False,
-                      queue_current=None, source=None, submit_queue=None) -> bool:
+                      queue_current=None, source=None, submit_queue=None, novel_author_id=None) -> bool:
         """Keep legacy save flows; tracked queue clicks freeze their authorized scope."""
         current = self._operation_current(is_current)
+        if novel_author_id is not None:
+            if wait_for_save or source is None or not current():
+                return False
+            return await self._enqueue_received(
+                work_id, getattr(self.services, 'queue_explicit_novel', None),
+                current, queue_current, source, novel_author_id=novel_author_id)
         submit = submit_queue if submit_queue is not None else getattr(self.services, 'queue_explicit_work', None)
         if not wait_for_save and source is not None and callable(submit):
             if not current():
@@ -184,7 +193,8 @@ class CardActions:
             self._busy.discard(key)
         return False
 
-    async def _enqueue_received(self, work_id, submit, view_current, queue_current, source):
+    async def _enqueue_received(self, work_id, submit, view_current, queue_current, source,
+                                *, novel_author_id=None):
         owner_current = queue_owner(self.services, queue_current)
         key = ('queue', work_id)
 
@@ -199,7 +209,12 @@ class CardActions:
                 from .queue_feedback import notify_detached_queue
                 notify_detached_queue(message, level=level)
 
-        if not self.can_enqueue() or not _id(work_id):
+        # Keep the qualified ID for busy/replay tracking. Only the novel
+        # service receives the numeric ID and the selected author's pin.
+        novel = novel_author_id is not None
+        remote_id = work_id.removeprefix('novel:') if novel else work_id
+        if (not self.can_enqueue(novel=novel) or not _id(remote_id)
+                or (novel and (remote_id == work_id or not _id(novel_author_id)))):
             say(UNAVAILABLE, level='error')
             return False
         if key in self._busy:
@@ -214,8 +229,9 @@ class CardActions:
                 say(CHANGED, level='error')
                 return False
             admission = await submit(
-                work_id, operation, is_current=owner_current,
-                explicit_retry_id=uuid4().hex if previous is not None else None)
+                remote_id, operation, is_current=owner_current,
+                explicit_retry_id=uuid4().hex if previous is not None else None,
+                **({'author_id': novel_author_id} if novel else {}))
             message = queue_result(admission)
             if isinstance(admission, QueueAdmission):
                 self._save_operations[work_id] = admission.operation_id

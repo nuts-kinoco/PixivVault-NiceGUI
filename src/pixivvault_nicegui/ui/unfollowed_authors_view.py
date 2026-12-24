@@ -10,7 +10,6 @@ from nicegui import ui
 
 from ..image_budget import open_bounded_image
 from .view_lifetime import register_view_cleanup
-from .image_failure import loading_image
 from .management_dialog import managed_dialog
 from ..pixiv_read_client import IMAGE_LIMIT, ReadDeadlineExceeded, read_display_image
 from ..unfollowed_authors import (
@@ -50,6 +49,12 @@ def _failure_notice(category, stage, error_type, status_code):
     if category == 'cancelled':
         return f'取得を中断しました（{stage_label}）。'
     return f'全件を取得できませんでした（{stage_label}）。接続・利用枠を確認してから再度操作してください。'
+
+
+def _row_image(testid):
+    # Up to 100 images arrive together. QImg's per-image transitions force
+    # repeated layouts and can starve the NiceGUI heartbeat on this dialog.
+    return ui.image().props(f'tag=img alt="" data-testid={testid}').style('object-fit:cover')
 
 
 def _thumbnail(reader,url):
@@ -345,11 +350,10 @@ class UnfollowedAuthorsView:
         with self.rows:
             for item in self.authors[start:self.shown]:
                 with ui.row().classes('pv-tone-b-author-row'):
-                    image=loading_image(awaiting_source=bool(item.thumbnail)).classes('pv-tone-b-thumb').props('data-testid=unfollowed-thumb')
+                    image = _row_image('unfollowed-thumb').classes('pv-tone-b-thumb')
                     with ui.row().classes('pv-tone-b-author-name items-center no-wrap gap-2'):
                         if item.profile_img_url:
-                            profile = ui.image().classes('shrink-0').style('width:28px;height:28px').props(
-                                'data-testid=unfollowed-profile')
+                            profile = _row_image('unfollowed-profile').classes('shrink-0').style('width:28px;height:28px')
                             targets.append((item.profile_img_url, profile, None))
                         ui.label(f'{item.name} ({item.author_id})')
                     ui.link('作者ページ',f'https://www.pixiv.net/users/{item.author_id}',new_tab=True).classes('pv-tone-b-author-link')
@@ -376,7 +380,6 @@ class UnfollowedAuthorsView:
                         if status is None:
                             image.set_visibility(False)
                             return
-                        image.classes(remove='pv-image-awaiting')
                         status.set_text('プレビューを取得できません')
         await asyncio.gather(*(fill(*target) for target in targets))
 

@@ -500,7 +500,11 @@ class ManagedNovelJobs:
                                                 page_count=(1 if saved else None))
 
     def enqueue_failed_retry(self, intent: NovelJobIntent, operation_id: str):
-        """Legacy-list acceptance cannot bypass an existing publication proof.
+        job, _ = self.enqueue_if_needed(intent, operation_id)
+        return job
+
+    def enqueue_if_needed(self, intent: NovelJobIntent, operation_id: str):
+        """Explicit queue clicks cannot bypass an existing publication proof.
 
         Return the existing job for running/saved/unconfirmed results. Only a
         terminal failure with no pending proof admits a new explicit attempt.
@@ -537,13 +541,15 @@ class ManagedNovelJobs:
                             and (active is None or active["job_id"] != job.job_id)):
                         # Even a different output format must not bypass an
                         # unresolved publication for this same work.
-                        return job
+                        return job, False
                     if prior.target == intent.target and (job.state in UNFINISHED or
                             (active is not None and active["job_id"] == job.job_id)):
                         existing.append(job)
                 if existing:
-                    return existing[0]
-            return self.enqueue(intent, operation_id)
+                    return existing[0], False
+            # The same acceptance mutex covers the inventory and enqueue.
+            job = self.enqueue(intent, operation_id)
+            return job, job.job_id not in operations
 
     def enqueue(self, intent: NovelJobIntent, operation_id: str):
         _require(type(intent) is NovelJobIntent)

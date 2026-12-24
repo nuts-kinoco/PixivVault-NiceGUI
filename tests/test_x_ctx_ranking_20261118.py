@@ -386,6 +386,82 @@ def test_pending_queue_pins_logical_ranking_scope_not_render_objects(change, exp
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['default', 'retry_txt', 'no_writer', 'changed_author'])
+async def test_novel_card_queues_only_the_selected_novel(tmp_path, monkeypatch, mode):
+    from pixivvault_nicegui.managed_novel_jobs import PinnedNovelSource
+    from test_managed_download_services import terminal
+
+    monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
+    reader = Reader()
+    reader.close = lambda: None
+    reader.get_novel_ranking = lambda **kwargs: [dict(
+        id='123', user_id='98', title='小説', user_name='作者', rank=1,
+        bookmark_count=10, tag_a=[], url='https://i.pximg.net/cover.jpg',
+        restrict='0', x_restrict='0', ai_type='1')]
+    reads = []
+
+    def payload(wid, aid):
+        reads.append((wid, aid))
+        if mode == 'retry_txt' and len(reads) == 1:
+            raise OSError('fixture failure')
+        return dict(id=wid, userId=aid, userName='作者', title='小説', content='本文')
+
+    reader.get_novel_payload = payload
+    options = {} if mode == 'no_writer' else dict(
+        novel_fixture_root=tmp_path / 'novels', novel_fixture_source=PinnedNovelSource(reader, {}))
+    services = ApplicationServices(live_client=reader, pixiv_download_root=tmp_path / 'managed',
+                                   preferences_root=tmp_path / 'prefs', **options)
+    if mode == 'retry_txt':
+        services.preferences.update({'novel_save_format': 'txt'},
+                                    expected_revision=services.preferences.snapshot().revision)
+    services.ranking_source = RankingSource(reader)
+    services.acquire_ranking_images = lambda records: Pin(records)
+    client = Client(ui.page('/_ranking_novel_queue_' + mode))
+    try:
+        with client, closing(RankingView(services)) as view:
+            view.content.set_value('novel')
+            view.set_active(True)
+            await view.load()
+            work_id = 'novel:123'
+            enabled = by_key(view.gallery.cards[work_id], work_id, 'queue')['enabled']
+            if mode == 'no_writer':
+                assert not enabled
+                await card_click(view, work_id, 'queue')
+                assert not services.static_jobs.snapshot() and not reads
+                return
+            assert enabled
+            if mode == 'changed_author':
+                from dataclasses import replace
+                item, = view.page.items
+                changed = replace(item, record=replace(item.record, author_id='99'))
+                view.page = replace(view.page, items=(changed,))
+                await card_click(view, work_id, 'queue')
+                assert not services.jobs.snapshot() and not reads
+                return
+            await card_click(view, work_id, 'queue')
+            assert view.action_status.text == 'ダウンロードキューへ積みました。'
+            job, = services.novel_jobs.jobs.snapshot()
+            fmt = 'TXT' if mode == 'retry_txt' else 'EPUB'
+            assert (job.kind, job.target_id) == ('novel-export', '123:' + fmt)
+            if mode == 'retry_txt':
+                await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id, 'error')
+                await card_click(view, work_id, 'queue')
+                job, failed = services.novel_jobs.jobs.snapshot()
+                assert failed.state == 'error'
+            await asyncio.to_thread(terminal, services.novel_jobs.jobs, job.job_id)
+            assert services.novel_jobs.current('123', fmt).author_id == '98'
+            await card_click(view, work_id, 'queue')
+            assert view.action_status.text == '既存のキュー項目を使用します。新規追加はありません。'
+            count = 2 if mode == 'retry_txt' else 1
+            assert len(services.novel_jobs.jobs.snapshot()) == count
+            assert reads == [('123', '98')] * count
+            assert not services.static_jobs.snapshot()
+    finally:
+        client.delete()
+        await asyncio.to_thread(services.close)
+
+
+@pytest.mark.asyncio
 async def test_ranking_queue_accepts_new_save_after_previous_job_fails(tmp_path, monkeypatch):
     from test_f37_library_bulk_download import DetailSource
     from test_managed_download_services import terminal

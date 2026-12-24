@@ -331,7 +331,7 @@ class RankingCardMenus:
         return source, adapter, getattr(adapter, 'reader', None), getattr(adapter, 'vault', None)
 
     @staticmethod
-    def _queue_page_target(page, work_id):
+    def _queue_page_target(page, work_id, author_id):
         if isinstance(page, RankingPage):
             rows = page.items
         elif isinstance(page, PersonalPage):
@@ -342,7 +342,11 @@ class RankingCardMenus:
         if len(selected) != 1 or selected[0].unavailable:
             return None
         record = selected[0].record
-        if record.kind != 'illustration':
+        if record.kind == 'novel':
+            if (not isinstance(page, RankingPage) or page.query.content != 'novel'
+                    or record.author_id != author_id or work_id != f'novel:{record.remote_id}'):
+                return None
+        elif record.kind != 'illustration':
             return None
         # The display projection omits media type and visibility. Pin the
         # source record's acceptance fields, not its title/rank or object id.
@@ -358,7 +362,7 @@ class RankingCardMenus:
         sources = self._queue_source(page)
         source, _, reader, vault = sources
         authority = getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)
-        target = self._queue_page_target(page, work_id)
+        target = self._queue_page_target(page, work_id, author_id)
         gallery = self.gallery
         selected = gallery._card_artworks.get(work_id) is art
         # An older borrowed provider may omit the provenance token. Do not
@@ -380,7 +384,7 @@ class RankingCardMenus:
                     and self._queue_page_scope(page_now) == scope
                     and all(now is then for now, then in zip(self._queue_source(page_now), sources))
                     and (getattr(reader, '_auth_epoch', None), getattr(vault, '_epoch', None)) == authority
-                    and self._queue_page_target(page_now, work_id) == target)
+                    and self._queue_page_target(page_now, work_id, author_id) == target)
 
         return current
 
@@ -389,6 +393,7 @@ class RankingCardMenus:
         actions = self._card_actions()
         recommendations = getattr(self.services, 'recommendations', None)
         author_id = art.author_id or ''
+        novel = art.work_id.startswith('novel:')
         url = pixiv_url(art.work_id)
         current = self._action_current()
 
@@ -404,8 +409,9 @@ class RankingCardMenus:
             MenuEntry('queue', 'ダウンロードキューへ積む', 'download_for_offline',
                       lambda: self._guarded(actions.enqueue(
                           art.work_id, is_current=current,
-                          queue_current=self._queue_selection_current(art), source='ランキング')),
-                      enabled=actions.can_enqueue()),
+                          queue_current=self._queue_selection_current(art), source='ランキング',
+                          novel_author_id=author_id if novel else None)),
+                      enabled=actions.can_enqueue(novel=novel)),
             MenuEntry('hide', '出さない', 'visibility_off',
                       lambda: self._guarded(self.hide_work(art.work_id, art.title)),
                       enabled=recommendations is not None),

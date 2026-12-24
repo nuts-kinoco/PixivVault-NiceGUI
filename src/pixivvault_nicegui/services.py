@@ -3029,9 +3029,41 @@ class ApplicationServices:
             self._retire_baseline = None
             return len(retired)
 
-    def enqueue_novel_export(self, intent, operation_id):
+    async def queue_explicit_novel(self, work_id, operation_id, *, author_id, is_current,
+                                   explicit_retry_id=None):
+        """Queue one author-pinned novel without resolving an artwork of the same ID."""
+        from .bookmark_run import media_format
+        from .explicit_queue import QueueAdmission
+        from .managed_novel_jobs import NovelJobIntent
+
+        owner = self.novel_jobs
+
+        def enqueue():
+            if owner is None or self.closing or self.novel_jobs is not owner or not is_current():
+                return None
+            intent = NovelJobIntent(work_id, author_id, media_format(self, 'novel'))
+            operation = operation_id
+            for previous, job_id, _, target, _ in owner.jobs.accepted_operations():
+                if previous != operation_id:
+                    continue
+                job = owner.jobs.retained_job(job_id)
+                if job is None or target.split(':', 1)[0] != work_id:
+                    raise ValueError('novel operation changed')
+                if job.state in ('error', 'stopped') and explicit_retry_id:
+                    operation = explicit_retry_id
+                break
+            result = self.enqueue_novel_export(
+                intent, operation, queue_current=lambda: self.novel_jobs is owner and is_current())
+            if result is None:
+                return None
+            job, created = result
+            return QueueAdmission(job, created, operation)
+
+        return await asyncio.to_thread(enqueue)
+
+    def enqueue_novel_export(self, intent, operation_id, *, queue_current=None):
+        """Queue clicks reuse existing jobs. Preview exports retain their exact intent."""
         self._require_save_admission()
-        """Explicit fixture-only M3 acceptance; caller performs local I/O off-loop."""
         if self.closing or self.novel_jobs is None:
             raise RuntimeError("managed novel fixture mode is unavailable")
         from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
@@ -3042,6 +3074,10 @@ class ApplicationServices:
                     output_format=intent.output_format, chapter_ids=intent.chapter_ids) is not None):
                 raise RetainedAlreadySaved()
             self._assert_media_capacity(self.novel_jobs.jobs, operation_id, 'novel-export', intent.target)
+            if queue_current is not None:
+                if not queue_current():
+                    return None
+                return self.novel_jobs.enqueue_if_needed(intent, operation_id)
             return self.novel_jobs.enqueue(intent, operation_id)
 
     MAX_ACTIVE_MEDIA_JOBS = 50
