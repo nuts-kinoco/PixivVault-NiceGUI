@@ -15,6 +15,9 @@ from pixivvault_nicegui.discovery_similarity import VerifiedSimilaritySearch
 from pixivvault_nicegui.library_filters import LibraryFilters
 from pixivvault_nicegui.local_media_adapter import MediaUnavailable
 from pixivvault_nicegui.managed_download_catalog import build_managed_library, managed_card_urls
+from pixivvault_nicegui.managed_similarity import (
+    COMPOSITION, STYLE, CombinedSimilaritySource, ManagedSimilarityIndex,
+)
 from pixivvault_nicegui.saved_media_guard import CORRUPT, VERIFIED, MediaVerificationState
 from pixivvault_nicegui.similar_saved import MODEL, SavedSimilaritySource
 
@@ -24,7 +27,7 @@ from test_managed_quarantine import owned, plan_for
 
 
 @contextmanager
-def page_reads():
+def page_reads(attempts=None):
     """Observe real calls without replacing any reader, path check or cache."""
     reads = []
     previous = sys.getprofile()
@@ -40,6 +43,8 @@ def page_reads():
             reads.append('zip member')
         elif frame.f_code is md._image.__code__:
             reads.append('decode')
+        elif attempts is not None and frame.f_code is CombinedSimilaritySource._search.__code__:
+            attempts.append(frame.f_locals['allowed_page_keys'])
 
     sys.setprofile(observe)
     try:
@@ -51,10 +56,6 @@ def page_reads():
 def setup_search(stack, writer, tmp_path):
     writer._media_verification = MediaVerificationState()
     snapshot = writer.catalog_snapshot_tolerant()
-    for relative, receipt, digest in snapshot.receipts:
-        if relative.startswith('author-zip/'):
-            assert writer._receipt(relative, verify_pages=True) == (receipt, digest)
-            writer._media_verification.mark('image', receipt['work_id'], VERIFIED, generation=(relative, digest))
     library, catalog, _ = build_managed_library(writer, snapshot=snapshot)
     stack.enter_context(closing(catalog))
     db = tmp_path / 'frozen.sqlite'
@@ -199,6 +200,9 @@ def test_real_locations_and_failed_open(tmp_path, storage):
 
 
 def test_archive_only_search_never_discovers_or_reads_new_members(tmp_path):
+    from types import SimpleNamespace
+    from pixivvault_nicegui.derived_tags import DerivedTagStore, SavedTagBackfill
+
     with ExitStack() as stack:
         writer = stack.enter_context(closing(open_writer(tmp_path)))
         writer.run(Job('124'), Context())
@@ -206,9 +210,126 @@ def test_archive_only_search_never_discovers_or_reads_new_members(tmp_path):
         with ZipFile(archive, 'w') as z:
             z.writestr('title(125).png', png())
         search, catalog = setup_search(stack, writer, tmp_path)
+        store = stack.enter_context(closing(DerivedTagStore(tmp_path / 'tags')))
+        tagger = SimpleNamespace(try_current_fingerprint=lambda: 'test-model')
+        tags = stack.enter_context(closing(SavedTagBackfill(
+            store, writer, tagger, search.library_snapshot, lambda: True)))
+        identity = next(item for item in tags._identities(for_display=True) if item.work_id == '125')
+        assert store.publish(identity, [('blue', 0.9)])
+        search.derived_tags = tags.snapshot
         with ZipFile(archive, 'a') as z:
             z.writestr('other(126).png', png())
         check_searches(search, catalog, {'125'})
+        with page_reads() as reads:
+            result = search.search('124', 1, LibraryFilters(include=frozenset({'blue'})),
+                                   include_ai=True, with_tags=True)
+        assert not reads
+        assert [key for key, _ in result['results']] == [('125', 1)]
+        assert '126' not in writer.author_storage.external
         archive.unlink()
         result = search.search('124', 1, LibraryFilters())
         assert result['omitted_unverified'] == 1 and not result['results']
+
+
+def test_repeated_search_ranks_once_after_detecting_missing_page(tmp_path):
+    with ExitStack() as stack:
+        writer = stack.enter_context(closing(open_writer(tmp_path, native=False)))
+        for wid in ('123', '124', '125'):
+            relative = writer.run(Job(wid), Context())
+        writer._media_verification = MediaVerificationState()
+        library, catalog, _ = build_managed_library(writer)
+        stack.enter_context(closing(catalog))
+        index = stack.enter_context(closing(ManagedSimilarityIndex(tmp_path / 'index')))
+        vectors = dict.fromkeys((STYLE, COMPOSITION), struct.pack('<f', 1.) + bytes(4092))
+        for _, receipt, digest in catalog.receipts:
+            assert index.commit(receipt['work_id'], 1, receipt['files'][0]['sha256'], digest, vectors)
+        source = stack.enter_context(closing(CombinedSimilaritySource(None, index, writer=writer)))
+        search = VerifiedSimilaritySearch(source, writer, lambda: library)
+        page = (writer.root / relative).with_name('page-1.png')
+        original = page.read_bytes()
+        page.unlink()
+        counts = []
+        caches = []
+        for _ in range(3):
+            attempts = []
+            with page_reads(attempts) as reads:
+                result = search.search('124', 1, LibraryFilters(), with_tags=True)
+            assert not reads
+            assert result['status'] == 'ok' and result['pool_size'] == 2
+            assert [key for key, _ in result['results']] == [('123', 1)]
+            counts.append(len(attempts))
+            caches.append(source._cache)
+        assert counts[1:] == [1, 1], counts
+        assert caches[0] is not None and caches[0] is caches[1] is caches[2]
+        page.write_bytes(original)
+        assert search.page_available('125', 1)
+
+
+@pytest.mark.parametrize('scan', ['priority', 'tolerant'])
+def test_archive_only_cards_and_view(tmp_path, scan):
+    from pixivvault_nicegui.library_media_registry import LibraryImageRegistry
+    from pixivvault_nicegui.media import DemoImageCatalog
+
+    with closing(open_writer(tmp_path)) as writer, closing(LibraryImageRegistry(DemoImageCatalog(()))) as registry:
+        writer.run(Job('124'), Context())
+        with ZipFile(tmp_path / 'old(777).zip', 'w') as archive:
+            archive.writestr('title(125).png', png())
+        writer._media_verification = MediaVerificationState(initializing=True)
+        snapshot = (writer.catalog_snapshot_priority()[0] if scan == 'priority'
+                    else writer.catalog_snapshot_tolerant())
+        writer._media_verification.finish_initialization()
+        _, catalog, _ = build_managed_library(writer, snapshot=snapshot)
+        registry.publish(catalog, None)
+        with closing(registry.acquire()) as pin, managed_card_urls(), page_reads() as reads:
+            assert pin.url('125', 0, 'thumb') and pin.bookmark_url('125')
+            assert pin.can_open('125') and pin.url('124', 0, 'thumb')
+        assert not reads
+        assert catalog.get_fresh('125', 0, 'original').data == png()
+
+
+@pytest.mark.parametrize('grid', ['authors', 'pages', 'bookmarks'])
+@pytest.mark.parametrize('problem', ['corrupt', 'untracked'])
+async def test_pinned_library_redraw(tmp_path, grid, problem):
+    from nicegui import Client, ui
+    from pixivvault_nicegui.services import ApplicationServices
+    from pixivvault_nicegui.ui.library_view import LibraryView
+
+    with ExitStack() as stack:
+        writer = stack.enter_context(closing(open_writer(tmp_path, native=False)))
+        writer.resolve_record = lambda wid: replace(record(), remote_id=wid, author_id=wid)
+        relative = writer.run(Job('125'), Context())
+        writer._media_verification = MediaVerificationState()
+        writer.run(Job('124'), Context())
+        snapshot = writer.catalog_snapshot_tolerant(verify_pages=problem == 'corrupt')
+        library, catalog, local = build_managed_library(writer, snapshot=snapshot)
+        services = stack.enter_context(closing(ApplicationServices()))
+        services.library = library
+        services._cached_remote_bookmarks = services._cached_local_bookmarks = local
+        services.images.publish(catalog, None)
+        client = Client(ui.page('/_managed_redraw_' + grid))
+        stack.callback(client.delete)
+        with client:
+            view = LibraryView(services)
+            stack.callback(view.close)
+            if grid == 'pages':
+                view.open_author('125')
+            if problem == 'corrupt':
+                assert view.author_cards['125']['src']
+                page = (writer.root / relative).with_name('page-1.png')
+                page.write_bytes(b'!' * page.stat().st_size)
+                with pytest.raises(MediaUnavailable):
+                    catalog.get_fresh('125', 0, 'view')
+                assert writer._media_verification.status('image', '125') == CORRUPT
+            if grid == 'authors':
+                view.sort('capacity')
+                assert not view.author_cards['125']['src'] and view.author_cards['124']['src']
+            elif grid == 'pages':
+                view.render_pages()
+                assert view.page_cards['125', 0]['disabled'] and not view.page_cards['125', 0]['src']
+                view.close_author()
+                view.open_author('124')
+                assert view.page_cards['124', 0]['src']
+            else:
+                view.bookmarks.refresh()
+                assert view.bookmarks.cards['125']['disabled'] and not view.bookmarks.cards['125']['src']
+                assert view.bookmarks.cards['124']['src']

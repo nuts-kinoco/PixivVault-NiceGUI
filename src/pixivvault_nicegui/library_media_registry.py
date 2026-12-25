@@ -8,7 +8,7 @@ from uuid import uuid4
 import re
 
 from .author_shelf import shelf_identity
-from .local_media_adapter import LegacyRecoveryRequired, MediaMissing
+from .local_media_adapter import MediaMissing, MediaUnavailable
 from .media import ImageBlob
 from .image_concurrency import DisplayImageConcurrency
 from .list_thumbnail_prefetch import ListThumbnailPrefetch
@@ -738,7 +738,7 @@ class LibraryImageRegistry:
                     return f"/media/{work_id}/{page_no}/{variant}.png?catalog={token}"
             try:
                 return provider.url(work_id, page_no, variant) + f"?catalog={url_token}"
-            except LegacyRecoveryRequired:
+            except MediaUnavailable:
                 if variant in {'thumb', 'cover'}:
                     return ''  # Keep the card in the grid with its existing placeholder.
                 raise

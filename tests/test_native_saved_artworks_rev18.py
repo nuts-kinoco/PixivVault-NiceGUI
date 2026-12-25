@@ -107,6 +107,45 @@ def test_retained_zip_readback_exact_roots_and_offline_launch(tmp_path):
     assert (inventory(old), inventory(middle)) == before
 
 
+@pytest.mark.parametrize('native', [True, False])
+@pytest.mark.parametrize('operation', ['serve', 'reuse'])
+def test_changed_retained_page_after_publication(tmp_path, native, operation):
+    from pixivvault_nicegui.local_media_adapter import MediaUnavailable
+
+    old, current = tmp_path / 'old', tmp_path / 'current'
+    old.mkdir()
+    current.mkdir()
+    scope = scope_for(tmp_path / 'profile', old, current)
+    source = open_writer(old, native=native)
+    try:
+        relative = save(source, '123')
+    finally:
+        source.close()
+    history = NativeSavedArtworks(current, (old,), profile_scope=scope)
+    _, gallery, _ = history.build(None)
+    try:
+        assert history.reusable(record()) is not None
+        changed = b'!' * len(png())
+        if native:
+            path = old / 'tester(456).zip'
+            with ZipFile(path) as archive:
+                names = archive.namelist()
+            with ZipFile(path, 'w') as archive:
+                for name in names:
+                    archive.writestr(name, changed)
+        else:
+            (source.root / relative).with_name('page-1.png').write_bytes(changed)
+        before = inventory(old)
+        if operation == 'serve':
+            with pytest.raises(MediaUnavailable):
+                gallery.get('123', 0, 'view')
+        else:
+            assert history.reusable(record()) is None
+        assert inventory(old) == before
+    finally:
+        gallery.close()
+
+
 def test_unknown_and_corrupt_old_locations_never_become_valid_proofs(tmp_path):
     a, b, c = (tmp_path / name for name in ('a','b','c'))
     a.mkdir()

@@ -491,16 +491,14 @@ def test_verified_ranking_rechecks_disk_after_using_cached_receipts(tmp_path, da
 
 def test_verified_catalog_keeps_verified_archive_only_pages(tmp_path):
     from pixivvault_nicegui.discovery_similarity import verified_catalog
-    from pixivvault_nicegui.saved_media_guard import MediaVerificationState, VERIFIED
+    from pixivvault_nicegui.saved_media_guard import MediaVerificationState
 
     writer = open_writer(tmp_path)
     writer._media_verification = MediaVerificationState()
     try:
         with ZipFile(tmp_path / 'old(456).zip', 'w') as archive:
             archive.writestr('title(123).png', png())
-        relative, receipt, digest = writer.author_storage.discover({})[0]
-        writer._media_verification.mark('image', receipt['work_id'], VERIFIED,
-                                        generation=(relative, digest))
+        assert writer.catalog_snapshot_tolerant().source_pages['123'] == (0,)
         with verified_catalog(writer, set()) as (_, allowed, used):
             assert allowed == {('123', 1)}
             used.add('123')

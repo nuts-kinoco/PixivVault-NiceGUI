@@ -251,7 +251,11 @@ class SavedTagBackfill:
         fingerprint = self._model_generation(fingerprint_reader())
         if state is None or fingerprint is None:
             return ()
-        catalog = self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True)
+        # Similarity filters read saved tags during ranking. A library scan
+        # here would discover and decode new ZIP members behind the search.
+        ranking = getattr(self.writer, '_ranking_snapshot', None) if for_display else None
+        catalog = (ranking() if ranking is not None else
+                   self.writer.catalog_snapshot_tolerant(verify_pages=False, verified_only=True))
         eligible = {work.artwork.work_id for work in self.library_snapshot().works if not work.artwork.tags}
         identities = []
         for relative, receipt, generation in catalog.receipts:

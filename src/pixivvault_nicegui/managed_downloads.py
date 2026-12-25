@@ -212,6 +212,20 @@ class ManagedReceiptSnapshot:
     unreadable: tuple[UnreadableManagedWork, ...] = ()
 
 
+def _discover_archives(storage, active, verification):
+    rows = storage.discover(active)
+    if verification is not None:
+        # Discovery builds receipts from decoded members or matching archive
+        # proofs. Do not undo a failed read of the very same generation.
+        from .saved_media_guard import VERIFIED
+        for relative, receipt, digest in rows:
+            wid = receipt['work_id']
+            generation = (relative, digest)
+            if not verification.is_checked_generation('image', wid, generation):
+                verification.mark('image', wid, VERIFIED, generation=generation)
+    return rows
+
+
 @dataclass(frozen=True)
 class ManagedPageIdentity:
     work_id: str
@@ -1179,7 +1193,7 @@ class ManagedPixivDownloads:
                                       generation=(entry.get('relative_receipt'), entry.get('sha256')))
             self.flush_verify_cache()
             if self.author_storage and discover_archives:
-                rows.extend(self.author_storage.discover(active))
+                rows.extend(_discover_archives(self.author_storage, active, verification))
             rows_tuple = tuple(rows)
             legacy_excluded = legacy_before['exclusions'] if legacy_before is not None else {}
             pages = {
@@ -1329,6 +1343,9 @@ class ManagedPixivDownloads:
                 if not reuse:
                     self._check_ranking_locations(relative, receipt, digest, visible, directories)
             except (OSError, ValueError, BadZipFile, EOFError, KeyError, IndexError, TypeError, RecursionError):
+                # The next provisional pass must check this location too.
+                # Keep the generation eligible for recovery if the file returns.
+                self.__dict__.get('_receipt_cache', {}).pop(relative, None)
                 unreadable.append(UnreadableManagedWork(wid, '保存ファイル不整合', relative))
                 return
             rows.append((relative, receipt, digest))
@@ -1445,29 +1462,26 @@ class ManagedPixivDownloads:
                 continue
             if verified_only and verification_state(self) is not verification:
                 raise ManagedDownloadError('managed catalog verification changed')
-            if verify_pages and not for_diff and not verified_only:
-                from .saved_media_guard import verification_state as _verification_state, VERIFIED, CORRUPT
-                state = _verification_state(self)
-                if state is not None:
-                    state.require_available()
-                    unreadable_ids = {item.work_id for item in unreadable}
-                    verified_ids = {receipt['work_id'] for _, receipt, _ in rows}
-                    for wid, entry in active.items():
-                        generation = (entry.get('relative_receipt'), entry.get('sha256'))
-                        if wid in unreadable_ids:
-                            state.mark('image', wid, CORRUPT, generation=generation)
-                        elif wid in verified_ids:
-                            state.mark('image', wid, VERIFIED, generation=generation)
+            state = verification_state(self) if verify_pages and not for_diff and not verified_only else None
+            if state is not None:
+                from .saved_media_guard import VERIFIED, CORRUPT
+                state.require_available()
+                unreadable_ids = {item.work_id for item in unreadable}
+                verified_ids = {receipt['work_id'] for _, receipt, _ in rows}
+                for wid, entry in active.items():
+                    generation = (entry.get('relative_receipt'), entry.get('sha256'))
+                    if wid in unreadable_ids:
+                        state.mark('image', wid, CORRUPT, generation=generation)
+                    elif wid in verified_ids:
+                        state.mark('image', wid, VERIFIED, generation=generation)
             if verify_pages:
                 self.flush_verify_cache()
-            # Discovery excludes active works. A new archive-only work has no
-            # verification proof until the normal library scan admits it.
             if self.author_storage and not for_diff:
                 if (verified_only and verification is not None
                         and not verification.has_verified_outside('image', active)):
                     self.author_storage._check()
                 else:
-                    rows.extend(self.author_storage.discover(active))
+                    rows.extend(_discover_archives(self.author_storage, active, state))
             if verified_only:
                 rows = [(relative, receipt, digest) for relative, receipt, digest in rows
                         if verification is not None and verification.is_verified_generation(
