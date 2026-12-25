@@ -16,7 +16,7 @@ from .managed_network_stop_storage_binding import (
 from .native_profile import (
     FOLDER_ERRORS, JOBS_BUSY, NativeProfileConflict, NativeProfileError, NativeSaveDestinationHeld, NativeSaveWriter,
     ROOT_NAMES, FolderRejection, _assert_chain, _existing, folder_error_message, plain_storage_message,
-    default_save_parent, previous_save_parents_after_change, provision_storage,
+    default_save_parent, previous_save_parents_after_change, provision_storage, validate_new_save_parent_length,
 )
 from .native_save_drain import SaveRootLeaseUnavailable
 from .native_startup import validate_profile_boundaries
@@ -453,6 +453,8 @@ class NativeProfileActivation:
         with binding.store.pinned_snapshot() as current:
             if current != original:
                 raise NativeProfileConflict('別の画面で設定が変更されました。')
+            if destination != current.save_parent:
+                validate_new_save_parent_length(destination)
             binding.store.assert_save_destination_available(destination)
             candidate = replace(current, save_parent=destination)
             values = binding.store.native_kwargs(candidate)
@@ -1347,6 +1349,8 @@ class NativeProfileActivation:
         dest = Path(new_parent)
         candidate = replace(current, save_parent=dest)
         try:
+            if dest != current.save_parent:
+                validate_new_save_parent_length(dest)
             _check_config(candidate, binding.store.root, live_paths=True)
             values = binding.store.native_kwargs(candidate)
             validate_profile_boundaries(binding.store.root, candidate, values)

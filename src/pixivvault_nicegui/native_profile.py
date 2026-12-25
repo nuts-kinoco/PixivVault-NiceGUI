@@ -55,6 +55,18 @@ ROOT_NAMES = {
 }
 _UNSET = object()
 _MAX_PREVIOUS_SAVE_PARENTS = 64
+# Fixed product-owned children needed by native storage, including SQLite
+# sidecars on ordinary Win32 paths. User/media-specific names are not part of
+# this fixed save-folder budget.
+_WINDOWS_MAX_STORAGE_CHILD_UNITS = 259  # MAX_PATH includes the trailing NUL.
+_WINDOWS_STORAGE_CHILDREN = (
+    (STORAGE_FOLDER, STORAGE_MARKER),
+    (STORAGE_FOLDER, ROOT_NAMES['preferences_root'], 'preferences.sqlite3-journal'),
+    (STORAGE_FOLDER, ROOT_NAMES['recommendation_preferences_root'], 'preferences.sqlite3-journal'),
+    (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-managed-metadata.sqlite3-journal'),
+    (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-managed-scheduler.sqlite3-journal'),
+    (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-legacy-author-sync.sqlite3-journal'),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +93,16 @@ def plain_storage_message(message: str) -> str:
 
 class NativeProfileError(ValueError):
     """User-safe fixed diagnostic; never includes a filesystem path or secret."""
+
+
+def validate_new_save_parent_length(parent: Path | None) -> None:
+    """Reject an unusable new Windows selection without touching its files."""
+    if os.name != 'nt' or parent is None:
+        return
+    longest = max(len(str(parent.joinpath(*child)).encode('utf-16-le', errors='surrogatepass')) // 2
+                  for child in _WINDOWS_STORAGE_CHILDREN)
+    if longest > _WINDOWS_MAX_STORAGE_CHILD_UNITS:
+        raise NativeProfileError('保存先のパスが長すぎます。元の保存先は変更していません。')
 
 
 class NativeProfileConflict(NativeProfileError):
@@ -639,6 +661,8 @@ class NativeProfileStore:
                     previous.previous_save_parents if previous_save_parents is _UNSET else previous_save_parents,
                     candidate.save_parent))
                 if candidate.save_parent != previous.save_parent:
+                    if _restore_save_generation is _UNSET:
+                        validate_new_save_parent_length(candidate.save_parent)
                     self.assert_save_destination_available(candidate.save_parent)
                 writer = previous.previous_save_writer if previous_save_writer is _UNSET else previous_save_writer
                 if (previous_save_writer is _UNSET and writer is not None
