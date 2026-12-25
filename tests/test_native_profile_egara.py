@@ -78,7 +78,7 @@ def test_unconfigured_first_run_does_not_enable_analysis(tmp_path, model):
     assert 'similarity_index_root' not in native_kwargs(NativeProfileSnapshot(0), tmp_path / 'profile')
 
 
-def test_default_label_does_not_change_draft(model):
+def test_default_label_does_not_change_draft(model, nicegui_unit_client):
     from nicegui import ui
     from pixivvault_nicegui.ui.native_profile_view import NativeProfileView
 

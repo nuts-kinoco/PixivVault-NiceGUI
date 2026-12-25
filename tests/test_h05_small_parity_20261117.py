@@ -29,7 +29,7 @@ def _queue(failed_only, snapshots=()):
     return view, calls
 
 
-def test_failed_list_has_refresh_button_with_original_tooltip():
+def test_failed_list_has_refresh_button_with_original_tooltip(nicegui_unit_client):
     view, calls = _queue(True)
     try:
         button = view.refresh_button
@@ -43,7 +43,7 @@ def test_failed_list_has_refresh_button_with_original_tooltip():
         view.close()
 
 
-def test_queue_heading_and_helper_text_match_original():
+def test_queue_heading_and_helper_text_match_original(nicegui_unit_client):
     view, _ = _queue(False)
     try:
         texts = _texts(view)
@@ -55,7 +55,7 @@ def test_queue_heading_and_helper_text_match_original():
         view.close()
 
 
-def test_failed_tab_keeps_its_own_heading():
+def test_failed_tab_keeps_its_own_heading(nicegui_unit_client):
     view, _ = _queue(True)
     try:
         assert '失敗リスト' in _texts(view)

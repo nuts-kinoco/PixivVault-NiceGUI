@@ -67,7 +67,7 @@ def wait_terminal(service):
     ("bomb", "image_size_limit", "画像サイズ"),
     ("total", "download_size_limit", "合計サイズ"),
 ])
-def test_actual_image_failure_persists_and_displays(tmp_path, monkeypatch, case, code, phrase):
+def test_actual_image_failure_persists_and_displays(tmp_path, monkeypatch, case, code, phrase, nicegui_unit_client):
     data = image_bytes()
     if case == "corrupt":
         data = b"synthetic-cookie=private; token=private; S:/private/file.png"
