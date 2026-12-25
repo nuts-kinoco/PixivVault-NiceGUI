@@ -224,11 +224,13 @@ def _probe_default_parent(path):
 
 
 def native_default_save_parent(profile_root, app_folder=None):
-    from .native_profile import default_save_parent
+    from .native_profile import default_save_parent, validate_new_save_parent_length
 
     preferred = (app_folder if app_folder is not None else _application_folder()) / 'Images'
     try:
         _probe_default_parent(preferred)
+        # A deeply installed app must not offer a folder that setup then refuses.
+        validate_new_save_parent_length(preferred)
     except (OSError, ValueError):
         return default_save_parent(profile_root)
     return preferred

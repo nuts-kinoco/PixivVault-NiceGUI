@@ -103,3 +103,18 @@ def test_save_folder_limit_covers_the_longest_internal_file(tmp_path, length, ac
         assert max(len(str(cache)), len(str(vault))) <= 259
     finally:
         store.close()
+
+
+def test_deep_install_offers_a_default_folder_that_setup_accepts(tmp_path):
+    from pixivvault_nicegui.native_profile import default_save_parent, validate_new_save_parent_length
+    from pixivvault_nicegui.native_startup import native_default_save_parent
+
+    profile = tmp_path / 'p'
+    deep = tmp_path / ('a' * max(1, 170 - len(str(tmp_path))))
+    deep.mkdir()
+    chosen = native_default_save_parent(profile, deep)
+    validate_new_save_parent_length(chosen)
+    assert chosen == default_save_parent(profile)
+    shallow = tmp_path / 's'
+    shallow.mkdir()
+    assert native_default_save_parent(profile, shallow) == shallow / 'Images'
