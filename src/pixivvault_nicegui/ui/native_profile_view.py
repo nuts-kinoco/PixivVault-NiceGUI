@@ -46,7 +46,8 @@ class NativeProfileView:
         self.auto_switch = None
         self.verify_auth = verify_auth
         self.reserve_auth_button = False
-        self.lock_save_parent = False
+        self._lock_save_parent = False
+        self.save_parent_wait = None
         self.recovery_available = None
         self.recovery_observed = None
         self.auth_actions = None
@@ -498,6 +499,15 @@ class NativeProfileView:
         self.draft_cookie = value
         self._auth_revision += 1
         self._sync_values()
+
+    @property
+    def lock_save_parent(self) -> bool:
+        # A folder whose stop wait has not expired must not be left behind.
+        return self._lock_save_parent or bool(self.save_parent_wait and self.save_parent_wait())
+
+    @lock_save_parent.setter
+    def lock_save_parent(self, value) -> None:
+        self._lock_save_parent = bool(value)
 
     async def choose_folder(self) -> None:
         if self.lock_save_parent:

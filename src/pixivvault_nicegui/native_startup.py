@@ -520,6 +520,7 @@ class NativeProfileBinding:
                                  pick_folder=self.pick_folder,
                                  pick_model=self.pick_model,
                                  verify_auth=self.check_selected_authentication if allow_auth else None)
+        view.save_parent_wait = lambda: _save_folder_wait_pending(self)
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
@@ -1592,6 +1593,25 @@ class NativeProfileBinding:
         self.store.close()
 
 
+def _save_folder_wait_pending(binding):
+    """An unblocked history can still hold a wait that has not expired."""
+    from .fs_paths import path_entry_exists
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, _retry_clocks
+    from .managed_network_stop_startup import _LOCAL_GATE
+    from .native_profile import NativeProfileError
+    from .retry_after import retry_remaining
+    try:
+        return any(
+            retry_remaining(root / _LOCAL_GATE, shaft, _retry_clocks(), readonly=True) > 0
+            for kind, root in binding.create_migration_service().configured_sources()
+            if kind != 'native' and path_entry_exists(root / _LOCAL_GATE)
+            for shaft in (False, True))
+    except NativeProfileError:
+        return False  # A missing folder must stay replaceable.
+    except (OSError, ManagedNetworkGateStorageError):
+        return True
+
+
 def _offline_folder_locked(binding):
     owner = binding.shared_network_stop_scope
     histories = dict(getattr(owner, '_startup_histories', ()))
@@ -1605,9 +1625,8 @@ def _offline_folder_locked(binding):
     from .fs_paths import path_entry_exists
     from .managed_network_stop_history_readonly import read_existing_stop_history_readonly
     from .managed_network_stop_startup import _LOCAL_GATE, require_ungated_history
-    from .managed_network_stop_gate import ManagedNetworkGateStorageError, _retry_clocks
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError
     from .native_profile import NativeProfileError, NativeProfileReferenceUnavailable
-    from .retry_after import retry_remaining
     try:
         try:
             sources = binding.create_migration_service().configured_sources()
@@ -1622,11 +1641,6 @@ def _offline_folder_locked(binding):
             if selected is None and not path_entry_exists(root / _LOCAL_GATE):
                 require_ungated_history(root)
                 continue
-            # An unblocked history can still hold a wait that has not expired.
-            # Leaving this folder would drop that deadline.
-            if any(retry_remaining(root / _LOCAL_GATE, shaft, _retry_clocks(), readonly=True) > 0
-                   for shaft in (False, True)):
-                return True
             observation = read_existing_stop_history_readonly(root, owner_kind=kind)
             if observation.state != 'observed_unblocked':
                 return True
