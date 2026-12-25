@@ -3,6 +3,7 @@ from ..pixiv_actions import ActionCancelled
 
 
 _FAILURE_MESSAGES = {
+    'unexpected_html': 'PixivからJSONの代わりにHTMLが返ったため、操作を中断しました。Pixivで状態を確認してください。',
     'cookie_authentication_failed': 'Pixivのログインを確認できません。Cookieの期限を確認し、設定でログイン済みのCookieを選び直してください。',
     'api_rejected': 'Pixivが操作を拒否しました。Pixivで対象を開き、ログイン状態と操作できるかを確認してください。',
     'network_stopped': 'Pixivへの通信が停止中です。「取得停止の確認・回復」が使える場合は、状態を確認してください。',

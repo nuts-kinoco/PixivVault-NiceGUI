@@ -30,7 +30,7 @@ def network_stop_message(error=None):
 def stop_message(code, status=None):
     if code == 'process_rate_stopped':
         return PROCESS_RATE_STOP_MESSAGE
-    if code == 'network_gate_busy':
+    if code in ('network_gate_busy', 'unexpected_html'):
         return job_failure_text(code)
     if code == 'network_gate_unavailable':
         return '取得停止の記録を確認できません。' + VIEWING_SCOPE + _CHECK_STOP

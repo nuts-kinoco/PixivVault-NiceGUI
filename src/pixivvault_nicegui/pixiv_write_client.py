@@ -34,12 +34,12 @@ from pathlib import Path
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
 from .vault_socket_fence import SocketFence, SocketFenceError
 from .owned_https import (
-    OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, reject_verification_page, status_line_unverified,
+    OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified,
 )
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
-    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home,
+    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home, _read_bounded_body, UnexpectedHTML,
 )
 
 
@@ -239,6 +239,8 @@ def pixiv_failure_reason(error, default):
         return 'pixiv_action_account_changed'
     if isinstance(error, CsrfFormatChanged):
         return 'csrf_format_changed'
+    if isinstance(error, UnexpectedHTML):
+        return 'unexpected_html'
     if isinstance(error, (InvalidPayload, ResponseRejected)):
         return 'response_format_changed'
     if isinstance(error, TransportFailed):
@@ -282,43 +284,6 @@ def _csrf_from_home(html):
     raise CsrfFormatChanged()
 
 
-def _write_response_body(response, owner, limit):
-    headers = response.headers
-    if sum(len(str(key)) + len(str(value)) for key, value in headers.items()) > MAX_HEADER_BYTES:
-        raise ValueError('oversized headers')
-    if headers.get('Content-Encoding', 'identity').strip().lower() not in ('', 'identity'):
-        raise ValueError('encoded response')
-    declared = headers.get('Content-Length')
-    if declared is not None and (re.fullmatch(r'[0-9]{1,12}', declared) is None
-                                 or int(declared) > limit):
-        raise ValueError('oversized response')
-    read1 = getattr(response, 'read1', None)
-    if not callable(read1):
-        read1 = getattr(getattr(response, 'fp', None), 'read1', None)
-    if callable(read1):
-        data = bytearray()
-        while True:
-            owner.check()
-            chunk = read1(min(16384, limit + 1 - len(data)))
-            owner.check()
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > limit:
-                raise ValueError('oversized response')
-        data = bytes(data)
-    else:
-        # Compatibility for explicitly injected opener responses. Real urllib
-        # HTTPResponse/HTTPError bodies use read1; the owned socket deadline is
-        # also active for every real response.
-        owner.check()
-        data = response.read(limit + 1)
-        owner.check()
-    if len(data) > limit or (declared is not None and len(data) != int(declared)):
-        raise ValueError('incomplete or oversized response')
-    return data
-
-
 class _OwnedWriteTransport(OwnedHTTPSPool):
     def __init__(self, *, admit_send=None):
         super().__init__()
@@ -357,16 +322,16 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                 observed_status = response.getcode()
                 owner.response(response)
                 owner.check()
-                body = _write_response_body(response, owner, limit)
-                if observed_status not in (401, 403, 429):
-                    try:
-                        reject_verification_page(body)
-                    except HTTPStatusRejected:
-                        observed_status = 403
-                        raise
+                try:
+                    body = _read_bounded_body(
+                        response, response.headers, None, limit, owner.deadline, owner,
+                        status=observed_status, expected=None if observed_status in (401, 403, 429) else 'json')
+                except HTTPStatusRejected:
+                    observed_status = 403
+                    raise
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
-        except _PeerRateStopped as error:
+        except (_PeerRateStopped, UnexpectedHTML) as error:
             if self.revocation_unverified:
                 error.cleanup_failed = True
             raise
@@ -469,6 +434,8 @@ class PixivWriteClient:
         self._epoch=0
 
     def _require_process_send_open(self):
+        from .request_policy import require_batch_open
+        require_batch_open()
         # The owning services register the current process-wide policy on
         # this exact shared GET reader before creating its writer.
         policy = self._reader._retry_policy
@@ -795,7 +762,12 @@ class PixivWriteClient:
                                 self._require_process_send_open()
                                 deadline=time.monotonic()+MAX_MUTATION_SECONDS
                                 dispatched = True
-                                response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
+                                try:
+                                    response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
+                                except UnexpectedHTML:
+                                    if self._reader._retry_policy is not None:
+                                        self._reader._retry_policy.observe_unexpected_html()
+                                    raise
                                 if (self._post_admission is not None and isinstance(response, WriteHTTPResponse)
                                         and response.status in (401,403,429)):
                                     raise HTTPStatusRejected(response.status)
@@ -803,6 +775,8 @@ class PixivWriteClient:
                                 if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
                                         or type(response.status) is not int):
                                     raise TimeoutError()
+            except UnexpectedHTML:
+                return self._finish(intent,target_key,'indeterminate','unexpected_html',None,epoch)
             except _PeerRateStopped as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)

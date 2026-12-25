@@ -29,7 +29,10 @@ def stop_code(error):
     or a retryable 429 is not a signal to stop other work.
     """
     from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
-    from .pixiv_read_client import HTTPStatusRejected
+    from .pixiv_read_client import HTTPStatusRejected, UnexpectedHTML
+
+    if isinstance(error, UnexpectedHTML):
+        return 'unexpected_html'
 
     if isinstance(error, RemoteRateStopped) or (
         isinstance(error, HTTPStatusRejected) and error.status_code == 429

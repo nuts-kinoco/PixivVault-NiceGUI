@@ -9,7 +9,6 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import lru_cache
-from html.parser import HTMLParser
 import http.client
 import io
 from itertools import zip_longest
@@ -34,66 +33,6 @@ _trust_clock = time.monotonic
 _TRUST_REFRESH_SECONDS = 300
 _IDLE_SECONDS = 30
 _CONNECT_FALLBACK_SECONDS = 3.0
-
-
-_HTML_START = re.compile(rb'(?:\xef\xbb\xbf)?\s*<')
-
-
-class _VerificationPage(HTMLParser):
-    """Look for a verification prompt or active challenge, not arbitrary page text."""
-
-    challenge = False
-    tag = ''
-
-    def handle_starttag(self, tag, attrs):
-        self.tag = tag
-        fields = {key: (value or '').casefold() for key, value in attrs}
-        classes = fields.get('class', '').split()
-        if (any(c in ('g-recaptcha', 'h-captcha', 'cf-turnstile', 'captcha-container') for c in classes)
-                or fields.get('id') in ('captcha', 'captcha-container', 'cf-challenge-running')
-                or (tag in ('input', 'form', 'iframe') and
-                    any('captcha' in fields.get(key, '') for key in ('id', 'name', 'action', 'src')))
-                or (tag == 'form' and fields.get('id') == 'challenge-form')
-                or (tag == 'script' and '/cdn-cgi/challenge-platform/' in fields.get('src', ''))):
-            self.challenge = True
-
-    def handle_endtag(self, tag):
-        self.tag = ''
-
-    def handle_data(self, data):
-        if self.tag == 'script' and re.search(r'\bwindow\._cf_chl_opt\s*=', data):
-            self.challenge = True
-        if self.tag in ('script', 'style'):
-            return
-        text = ' '.join(data.casefold().split())
-        if (re.search(r"\b(?:verify|confirm|prove) (?:that )?you(?: are|'re) "
-                      r"(?:(?:a )?human|not a robot)\b", text)
-                or re.search(r'\b(?:complete|solve|enter) (?:the |a )?(?:re|h)?captcha\b', text)
-                or re.fullmatch(r'(?:are you (?:a )?human|human verification|'
-                                r'(?:re|h)?captcha (?:required|challenge|verification))[.!?]?', text)
-                or '人間であることを確認' in text or '私はロボットではありません' in text
-                or (self.tag in ('title', 'h1', 'h2', 'body', 'html')
-                    and text in ('captcha', 'recaptcha', 'hcaptcha'))):
-            self.challenge = True
-
-
-def reject_verification_page(body, *, observe_status=None):
-    """Publish a body-proven 403 inside the current request, before socket teardown."""
-    # Avoid copying large media or interpreting JSON strings as HTML.
-    if not _HTML_START.match(body, endpos=65536):
-        return
-    parser = _VerificationPage()
-    try:
-        parser.feed(body[:65536].decode('utf-8', errors='replace'))
-    except (AssertionError, ValueError):
-        # Malformed markup alone is not evidence of a challenge.
-        pass
-    if parser.challenge:
-        from .pixiv_read_client import HTTPStatusRejected
-        if observe_status is not None:
-            observe_status(403)
-        _EarlyObservedHTTPResponse._observe_stop(403)
-        raise HTTPStatusRejected(403)
 
 
 def connect_candidates(addresses):

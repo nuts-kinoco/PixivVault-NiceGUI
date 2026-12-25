@@ -449,6 +449,7 @@ class JobService:
         self._condition = Condition(RLock())
         self._jobs: dict[str, JobSnapshot] = {}
         self._published: tuple[JobSnapshot, ...] = ()
+        self._held_after_html = frozenset()
         self._operations = {}
         self._store = None
         self._thread = None
@@ -619,6 +620,13 @@ class JobService:
         self._operations = operations
         self._published = tuple(reversed(tuple(jobs.values())))
         self._condition.notify_all()
+
+    def hold_waiting_after_html(self):
+        # Called inside a network gate. Never wait for the queue lock here:
+        # its worker may be waiting at that same gate. An explicit resume or
+        # retry gets a new control revision and is a fresh admission.
+        self._held_after_html = frozenset((job.job_id, job.control_revision)
+                                          for job in self.snapshot() if job.state == "queued")
 
     def _replace(self, job, **fields):
         if any(key in fields for key in ("state", "attempt")):
@@ -903,6 +911,8 @@ class JobService:
         dst_index = queued_indices[target_position]
         src_id, src_job = entries[src_index]
         dst_id, dst_job = entries[dst_index]
+        if any((row.job_id, row.control_revision) in self._held_after_html for row in (src_job, dst_job)):
+            return False  # Reordering must not release a held request before it is paused.
         entries[src_index] = (
             dst_id,
             replace(dst_job, revision=dst_job.revision + 1, control_revision=dst_job.control_revision + 1),
@@ -1036,6 +1046,9 @@ class JobService:
                             self._replace(next_job, state="paused", paused_from="queued",
                                           error_code="admission_blocked")
                             continue
+                    if (next_job.job_id, next_job.control_revision) in self._held_after_html:
+                        self._replace(next_job, state="paused", paused_from="queued", error_code="unexpected_html")
+                        continue
                     job = self._replace(next_job, state="running", error_code="")
                     self._active = (job.job_id, job.attempt)
                 except JobStorageError:
@@ -1058,6 +1071,8 @@ class JobService:
                 outcome = "stopped"
             except Exception as error:
                 outcome, reason = "error", job_failure_code(error)
+                if reason == "unexpected_html":
+                    self.hold_waiting_after_html()
             with self._condition:
                 current = self._jobs.get(job.job_id)
                 self._active = None

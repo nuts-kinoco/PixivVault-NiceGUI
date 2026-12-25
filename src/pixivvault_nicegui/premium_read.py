@@ -11,7 +11,7 @@ BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF に
 WAIT_CODES = frozenset(('account-cooldown', 'borrowed-rate-limited',
     'borrow-accounts-cooling-down', 'payout-limit', 'rate-limited', 'backoff'))
 AVAILABILITY_CODES = WAIT_CODES | frozenset(('busy','locked','token-unavailable',
-    'payout-failed','payout-auth-rejected','expired-payout','short-payout','oauth-failed','not-premium',
+    'payout-failed','payout-auth-rejected','shaft-verification','expired-payout','short-payout','oauth-failed','not-premium',
     'transport-unavailable','invalid-payout','refresh-token-rejected','premium-read-rejected',
     'borrow-accounts-unavailable','paging-account-unavailable','stale-page','invalid-grant',
     'borrow-unsupported','restart-borrowed-read'))
@@ -32,6 +32,8 @@ def unavailable_message(code, *, reason=None):
     if code == 'borrow-accounts-unavailable' and reason == 'not-premium':
         return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
+        'shaft-verification':'借用サービスから確認画面が返ったため、借用を中断しました。',
+        'unexpected-html':'PixivからJSONの代わりにHTMLが返ったため、今回の取得を中断しました。',
         'not-premium':'返された借用アカウントは非プレミアムです。',
         'payout-auth-rejected':'署名キーまたは登録 UID が使えません。内容を確認してください。',
         'expired-payout':'Shaft から届いた借用アカウントは失効しています。',

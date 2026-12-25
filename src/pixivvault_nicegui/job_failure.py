@@ -5,6 +5,7 @@ from .acquisition_stop import stop_code
 
 
 _MESSAGES = {
+    "unexpected_html": "PixivからJSONの代わりにHTMLが返ったため、今回の取得と待機中の取得を止めました。ログイン状態を確認してから再開してください。",
     "read_deadline": "制限時間内に取得できませんでした。通信状態を確認してください。",
     "read_response_rejected": "応答を確認できず、取得に失敗しました。",
     "network_stopped": "取得停止中です。「取得停止の確認・回復」が使える場合は、状態を確認してください。",
@@ -64,13 +65,15 @@ class TargetExistsConflict(JobFailure, ValueError):
 
 def read_failure_code(error):
     """Public read diagnostics shared by request notices and the durable job."""
-    from .pixiv_read_client import ReadDeadlineExceeded, ResponseRejected
+    from .pixiv_read_client import ReadDeadlineExceeded, ResponseRejected, UnexpectedHTML
     # HTTPStatusRejected also derives from ResponseRejected. Never hide a
     # specific HTTP result, nor infer a cause from exception text or attributes.
     if type(error) is ReadDeadlineExceeded:
         return "read_deadline"
     if type(error) is ResponseRejected:
         return "read_response_rejected"
+    if type(error) is UnexpectedHTML:
+        return "unexpected_html"
     return None
 
 

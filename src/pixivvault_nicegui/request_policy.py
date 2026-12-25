@@ -16,7 +16,7 @@ import random
 from threading import Event, Lock, RLock
 import time
 from typing import TYPE_CHECKING, Callable
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 if TYPE_CHECKING:
     from .pixiv_read_client import _ReadBudget
@@ -36,6 +36,7 @@ class _Scope:
     sends: tuple=()
     wait_for_save_gate: bool=False
     wait_for_local_read_gate: bool=False
+    html_stop: Event | None = None
 
 _SCOPE=ContextVar('pixivvault_request_scope',default=_Scope())
 # Control exits may use caller-specific exceptions. Compare by identity for
@@ -326,7 +327,8 @@ def request_scope(*,checkpoint=None,allow_retry=True,before_send=None,wait_check
     sends=parent.sends+((before_send,) if before_send is not None else ())
     token=_SCOPE.set(_Scope(checkpoints,parent.allow_retry and allow_retry,sends,
                             parent.wait_for_save_gate or wait_for_save_gate,
-                            parent.wait_for_local_read_gate or wait_for_local_read_gate))
+                            parent.wait_for_local_read_gate or wait_for_local_read_gate,
+                            parent.html_stop or Event()))
     try:yield
     finally:_SCOPE.reset(token)
 
@@ -505,8 +507,26 @@ def request_gate_preflight(policy, gates, *, checks_selection=False):
             raise
 
 
+def stop_html_batch():
+    """Cancel the current operation and previously admitted peers, never a future request."""
+    stop = _SCOPE.get().html_stop
+    if stop is not None:
+        stop.set()
+    active = _SEND_ATTEMPT.get()
+    if active is not None:
+        active.policy.observe_unexpected_html()
+
+
+def require_batch_open():
+    stop = _SCOPE.get().html_stop
+    if stop is not None and stop.is_set():
+        from .pixiv_read_client import UnexpectedHTML
+        raise UnexpectedHTML()
+
+
 def request_send_checkpoint():
     """Authorize this attempt against the current stop generation."""
+    require_batch_open()
     active = _SEND_ATTEMPT.get()
     if active is not None:
         active.policy._require_rate_open(active.generation)
@@ -875,6 +895,8 @@ class _ProcessRateStop:
     def __init__(self):
         self.lock = RLock()
         self.generation = 0
+        self.html_generation = 0
+        self.media_queues = ()
         self.stopped = False
         self.by_cleanup = False
 
@@ -936,6 +958,17 @@ class RequestRetryPolicy:
     def observe_borrowed_app_rate_stop(self):
         """Close process-wide new-send admission on a parsed borrowed App 429."""
         self._latch_rate_stop(by_cleanup=False)
+
+    def bind_media_queues(self, owners):
+        with self._status_lock:
+            self._rate_stop.media_queues = tuple(ref(owner) for owner in owners)
+
+    def observe_unexpected_html(self):
+        with self._status_lock:
+            self._rate_stop.html_generation += 1
+            for owner in self._rate_stop.media_queues:
+                if (queue := owner()) is not None:
+                    queue.hold_waiting_after_html()
 
     def require_rate_open(self):
         """Apply the process stop before an authentication recovery can send."""
@@ -1355,8 +1388,16 @@ class RequestRetryPolicy:
                 raise error
             self._records={k:v for k,v in self._records.items() if v['phase'] != 'failed'}
             self._serial+=1;token=self._serial
+            generation = self._rate_stop.html_generation
+
+        def check_waiting_get():
+            if generation != self._rate_stop.html_generation:
+                from .pixiv_read_client import UnexpectedHTML
+                raise UnexpectedHTML()
+
         try:
-            return self._attempts(operation, deadline, token, count, rate_wait)
+            with request_scope(before_send=check_waiting_get):
+                return self._attempts(operation, deadline, token, count, rate_wait)
         except BaseException as error:
             with self._status_lock:
                 value = self._records.get(token)

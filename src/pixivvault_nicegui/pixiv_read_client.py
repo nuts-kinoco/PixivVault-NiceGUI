@@ -33,7 +33,8 @@ from urllib.request import (
 from .media_parity_policy import (
     MediaPayloadRejected, NovelDocument, parse_novel_detail,
 )
-from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, reject_verification_page, status_line_unverified
+from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, _EarlyObservedHTTPResponse, status_line_unverified
+from .verification_page import PREFIX_LIMIT, challenge_headers, decode_prefix, is_html, verification_markers
 
 
 COOKIE_LIMIT = 1024 * 1024
@@ -278,6 +279,10 @@ class UgoiraResponseLimitExceeded(ResponseLimitExceeded):
 
 class InvalidPayload(PixivReadError):
     message = "Pixiv payload invalid"
+
+
+class UnexpectedHTML(InvalidPayload):
+    message = "Pixiv returned HTML instead of JSON"
 
 
 class ArtworkUnavailable(InvalidPayload):
@@ -668,16 +673,38 @@ class _ReadResponse:
     auth_epoch: int | None = field(default=None, repr=False)
 
 
-def _read_bounded_body(response, headers, request, limit, deadline, owner, *, verify_framing=False):
+def _valid_home(data):
+    try:
+        _identity_from_home(data)
+        return True
+    except AuthenticationMissing:
+        from .pixiv_write_client import CsrfFormatChanged, _csrf_from_home
+        try:
+            _csrf_from_home(data)
+            return True
+        except CsrfFormatChanged:
+            return False
+
+
+def _read_bounded_body(response, headers, request, limit, deadline, owner, *, verify_framing=False,
+                       status=200, expected='json', observe_status=None, error_only=False):
+    """Read once under the caller's fence. Inspect rejected responses only up to PREFIX_LIMIT."""
+    def challenge():
+        if expected == 'shaft':
+            from .external_vault import VaultError
+            raise VaultError('shaft-verification')
+        if observe_status is not None:
+            observe_status(403)
+        _EarlyObservedHTTPResponse._observe_stop(403)
+        raise HTTPStatusRejected(403)
+
+    inspect = expected is not None and not verify_framing
+    if inspect and challenge_headers(status, headers):
+        challenge()
     if sum(len(str(k)) + len(str(v)) for k, v in headers.items()) > MAX_HEADER_BYTES:
         raise ResponseLimitExceeded()
     encoding = headers.get("Content-Encoding", "").strip().lower()
     if len(getattr(headers, "get_all", lambda *_: [])("Content-Encoding", [])) > 1:
-        raise ResponseRejected()
-    decoder = None
-    if encoding == "gzip" and request.get_header("Accept-encoding") == "gzip":
-        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    elif encoding not in ("", "identity"):
         raise ResponseRejected()
     length = headers.get("Content-Length")
     if verify_framing:
@@ -687,55 +714,125 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
                 or (encodings and (lengths or [v.strip().lower() for v in encodings] != ["chunked"]))):
             raise ResponseRejected()
         if owner is not None and not lengths and not encodings:
-            # EOF alone cannot prove a complete response on an owned socket.
             raise IncompleteRead(b'')
     if length is not None:
         if not re.fullmatch(r"[0-9]{1,12}", length.strip()):
             raise ResponseRejected()
-        if int(length) > limit:
+        length = int(length)
+    oversized = length is not None and length > limit
+    gzip_ok = encoding == "gzip" and request is not None and request.get_header("Accept-encoding") == "gzip"
+    unsupported = encoding not in ("", "identity") and not gzip_ok
+    probe = error_only or oversized or unsupported
+    if probe and not inspect:
+        if oversized:
             raise ResponseLimitExceeded()
+        raise ResponseRejected()
+
     read = getattr(response, "read1", None)
     if not callable(read):
         read = getattr(getattr(response, "fp", None), "read1", None)
-    if not callable(read):
-        read = response.read  # Compatibility for explicitly injected test responses.
+    single_read = not callable(read)
+    if single_read:
+        read = response.read  # Compatibility for explicitly injected responses.
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if gzip_ok and not probe else None
     data = io.BytesIO()
-    decoded_bytes = 0
     wire_bytes = 0
-    while True:
-        _check_time(deadline)
-        if owner is not None:
-            owner.check()
-            if getattr(owner, "idle_timeout", None) is not None:
-                _check_body_cancellation()
-        chunk = read(min(65536, limit + 1 - wire_bytes))
-        _check_time(deadline)
-        if owner is not None:
-            owner.check()
-        if not chunk:
-            break
-        if owner is not None:
-            owner.note_progress()
-        wire_bytes += len(chunk)
-        if wire_bytes > limit:
-            raise ResponseLimitExceeded()
-        if decoder is None:
-            data.write(chunk)
+    cap = PREFIX_LIMIT if probe else limit + 1
+    checked = not inspect
+    home_widget = False
+    expect_json = expected in ('json', 'shaft')
+
+    def inspect_prefix():
+        nonlocal checked, home_widget
+        checked = True
+        if probe:
+            prefix = decode_prefix(data.getvalue(), encoding)
+            if not is_html(prefix, headers, expect_json=expect_json):
+                return False
         else:
-            decoded = decoder.decompress(chunk, limit + 1 - decoded_bytes)
-            data.write(decoded)
-            decoded_bytes += len(decoded)
-            if decoded_bytes > limit:
-                raise ResponseLimitExceeded()
-            if decoder.unused_data:
+            # Do not copy the start of every ordinary image or archive.
+            if not is_html(data.getbuffer(), headers, expect_json=expect_json):
+                return False
+            prefix = data.getvalue()[:PREFIX_LIMIT]
+        strong, widget = verification_markers(prefix)
+        home = expected == 'home' and status == 200
+        if strong or (widget and not home):
+            challenge()
+        if home:
+            if probe and widget and not _valid_home(prefix):
+                challenge()
+            home_widget = widget and not probe
+            return False  # Identity/CSRF may come after the inspected prefix.
+        if status == 200 and expected == 'shaft':
+            challenge()
+        if status == 200 and expected == 'json':
+            from .request_policy import stop_html_batch
+            stop_html_batch()
+            raise UnexpectedHTML()
+        return True
+
+    try:
+        while wire_bytes < cap:
+            _check_time(deadline)
+            if owner is not None:
+                owner.check()
+                if getattr(owner, "idle_timeout", None) is not None:
+                    _check_body_cancellation()
+            size = cap - wire_bytes
+            if not single_read:
+                size = min(65536, size)
+                if not checked and not probe:
+                    size = min(size, PREFIX_LIMIT - data.tell())
+            interrupted = None
+            try:
+                chunk = read(size)
+            except IncompleteRead as error:
+                interrupted = error
+                chunk = error.partial
+            wire_bytes += len(chunk)
+            if decoder is None:
+                data.write(chunk)
+            else:
+                # Stop expansion at the inspection boundary even if a small
+                # compressed chunk represents many MiB of unexpected HTML.
+                target = limit + 1 if checked else min(PREFIX_LIMIT, limit + 1)
+                data.write(decoder.decompress(chunk, target - data.tell()))
+            if not checked and not probe and data.tell() >= PREFIX_LIMIT:
+                if inspect_prefix() and (length is None or wire_bytes < length):
+                    raise ResponseLimitExceeded()
+                if decoder is not None and decoder.unconsumed_tail and data.tell() <= limit:
+                    data.write(decoder.decompress(decoder.unconsumed_tail, limit + 1 - data.tell()))
+            if interrupted is not None:
+                raise interrupted
+            _check_time(deadline)
+            if owner is not None:
+                owner.check()
+                if chunk:
+                    owner.note_progress()
+            if not chunk or single_read:
+                break
+            if not probe and (data.tell() > limit or wire_bytes > limit):
+                if not checked and decoder is None and is_html(data.getbuffer(), headers, expect_json=expect_json):
+                    cap = PREFIX_LIMIT  # Chunked POST with no declared length.
+                else:
+                    raise ResponseLimitExceeded()
+            if decoder is not None and decoder.unused_data:
                 raise ResponseRejected()
-    if verify_framing and length is not None and wire_bytes != int(length):
-        raise IncompleteRead(b'')
-    if decoder is not None and not decoder.eof:
+    finally:
+        if not checked:
+            inspect_prefix()
+        if home_widget and not _valid_home(data.getvalue()):
+            challenge()
+    if error_only:
+        return b''
+    if oversized or data.tell() > limit or wire_bytes > limit:
+        raise ResponseLimitExceeded()
+    if unsupported or (decoder is not None and (not decoder.eof or decoder.unused_data)):
         raise ResponseRejected()
+    if (verify_framing or request is None) and length is not None and wire_bytes != length:
+        raise IncompleteRead(b'')
     if getattr(response, "length", None) not in (None, 0):
         raise ResponseRejected()
-    # CPython shares the BytesIO buffer with the returned immutable bytes.
     return data.getvalue()
 
 
@@ -765,17 +862,17 @@ def _read_response(opener, request: Request, timeout: float,
                    observe_status=None, capture_cookies=False):
     """Read a bounded response without redirects, retries or proxies."""
     def check_error_page(status, stream, headers):
-        # urllib normally raises HTTPError for a 503. Inspect it under the
-        # same gate and deadline, before the retry policy sees the status.
         from .request_policy import durable_stop_status
-        if (type(status) is not int or not 400 <= status <= 599
+        if (type(status) is not int or not 300 <= status <= 599
                 or durable_stop_status(status) or stream is None or headers is None):
             return
         try:
-            data = _read_bounded_body(stream, headers, request, min(limit, JSON_LIMIT), deadline, owner)
+            _read_bounded_body(stream, headers, request, limit, deadline, owner, status=status,
+                               observe_status=observe_status, error_only=True)
+        except HTTPStatusRejected:
+            raise
         except (ResponseRejected, ResponseLimitExceeded, OSError, IncompleteRead, zlib.error):
-            return  # Preserve the original HTTP error for unreadable bodies.
-        reject_verification_page(data, observe_status=observe_status)
+            return  # Preserve the original HTTP status for unreadable bodies.
 
     try:
         response = opener.open(request, timeout=timeout)
@@ -802,8 +899,10 @@ def _read_response(opener, request: Request, timeout: float,
                 owner.check()
                 owner.note_progress()
             headers = response.headers
-            data = _read_bounded_body(response, headers, request, limit, deadline, owner)
-            reject_verification_page(data, observe_status=observe_status)
+            expected = ('home' if request.full_url == API_ORIGIN + '/' else
+                        'media' if urlsplit(request.full_url).hostname == CDN_HOST else 'json')
+            data = _read_bounded_body(response, headers, request, limit, deadline, owner,
+                                      expected=expected, observe_status=observe_status)
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():
                 return data
             get_all = getattr(headers, 'get_all', None)

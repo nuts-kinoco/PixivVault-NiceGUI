@@ -22,11 +22,12 @@ from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSen
 from .external_public_profiles import configured_profiles, _USER_AGENT
 from .local_constants import LocalConstants
 from .pixiv_read_client import (
-    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
+    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, ResponseLimitExceeded, UnexpectedHTML,
+    _read_bounded_body, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
 )
 from .request_policy import (
     _SerialGetNotSent, borrowed_app_terminal_429, observe_metadata_auto_rate_stop,
-    serial_get_checkpoint, serial_get_wait,
+    require_batch_open, serial_get_checkpoint, serial_get_wait,
 )
 
 ACCOUNT='https://pixshaft.com/v1/account/nana7mi'
@@ -233,6 +234,7 @@ class ShaftTransport:
         from .vault_socket_fence import SocketFence
         self._socket_fence=SocketFence()
         self._app_shutdown=threading.Event()
+        self._shaft_verification = threading.Event()
         self.request=request;self.shaft_user_agent=shaft_user_agent
         self._oauth_profiles = tuple(oauth_profiles) if oauth_profiles is not None else None
         self._local_constants = local_constants
@@ -250,6 +252,7 @@ class ShaftTransport:
         self._send_admission=None
         self._process_send_admission=None
         self._borrowed_app_rate_observer=None
+        self._html_stop_observer = None
         self._borrowed_app_rate_stopped=threading.Event()
         self._budget=None
         if self._oauth_profiles is not None and (
@@ -291,6 +294,8 @@ class ShaftTransport:
     def bind_borrowed_app_rate_stop(self,observe):
         if not callable(observe):raise ValueError('borrowed App stop observation is not callable')
         self._borrowed_app_rate_observer=observe
+    def bind_html_stop(self, observe):
+        self._html_stop_observer = observe
     def _observe_borrowed_app_rate_stop(self):
         # This callback runs on the parsed status line, while the sealed gate
         # still owns the attempt. It must not wait for body or socket cleanup.
@@ -298,6 +303,10 @@ class ShaftTransport:
         self._borrowed_app_rate_stopped.set()
         observe_metadata_auto_rate_stop(429)
     def _check_process_send_admission(self):
+        try:
+            require_batch_open()
+        except UnexpectedHTML:
+            raise _ScopedReadNotSent('unexpected-html') from None
         if self._borrowed_app_rate_stopped.is_set():
             raise _ScopedReadNotSent('pixiv-network-stopped')
         if self._process_send_admission is not None:
@@ -392,8 +401,8 @@ class ShaftTransport:
     def _request(self,method,url,headers,body=None,*,reserve=None,oauth_digest=None):
         """Admit Pixiv and Shaft requests through the sealed shared STOP.
 
-        Only Pixiv status codes latch STOP. A human verification page
-        on either service stops the shared route before any retry.
+        Only a Pixiv response can trip the shared gate. A Shaft challenge
+        disables further provider sends on this transport alone.
         """
         from .premium_diagnostic import stage
         route_for_diagnostic = url.split("?", 1)[0]
@@ -413,6 +422,8 @@ class ShaftTransport:
         direct_pixiv=paced_get or route==OAUTH
         if not _allowed_route(url):
             raise VaultError('destination-rejected')
+        if not direct_pixiv and self._shaft_verification.is_set():
+            raise VaultError('shaft-verification')
         # These are deterministic local refusals, before any attempt to emit
         # HTTP. A malformed request must not leave an in-flight marker that
         # would permanently poison the user's unrelated Native/CLI GETs.
@@ -462,6 +473,8 @@ class ShaftTransport:
 
         def observe_send():
             nonlocal send_attempted
+            if not direct_pixiv and self._shaft_verification.is_set():
+                raise VaultError('shaft-verification')
             self._check_process_send_admission()
             if self._premium_authorized is not None:self._premium_authorized()
             if paced_get:
@@ -525,6 +538,14 @@ class ShaftTransport:
                                 and not send_attempted and not self.revocation_unverified
                                 and error.code=='read-deadline'):
                             error=_ScopedReadNotSent(error.code)
+                        if not direct_pixiv and error.code == 'shaft-verification':
+                            self._shaft_verification.set()
+                            # Retire all pending Shaft reports, including any
+                            # already claimed by the keeper, without cancelling
+                            # other Pixiv sockets on the same transport.
+                            self._discard_pending_reports()
+                        if direct_pixiv and error.code == 'unexpected-html' and self._html_stop_observer:
+                            self._html_stop_observer()
                         if not direct_pixiv and not self.revocation_unverified:
                             raise _NonfatalCarrier(error) from None
                         if direct_pixiv and status_seen in STOP_STATUSES and not (route==OAUTH and status_seen in (400,403)):
@@ -548,7 +569,7 @@ class ShaftTransport:
                         if (isinstance(self.request,UrlopenVaultRequest)
                                 or method == 'GET'):
                             if (send_attempted
-                                    and error.code!='stale-session'):
+                                    and error.code not in ('stale-session', 'unexpected-html')):
                                 error=VaultError('pixiv-outcome-uncertain')
                             shutdown_after_send = (owned_wire and paced_get and send_attempted
                                                    and self._app_shutdown.is_set()
@@ -649,7 +670,7 @@ class ShaftTransport:
                 # refresh through a second profile after that outcome.
                 if (single_attempt or isinstance(error, _ScopedReadNotSent)
                         or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
-                                          'pixiv-outcome-uncertain','pixiv-network-stopped',
+                                          'pixiv-outcome-uncertain','pixiv-network-stopped','unexpected-html',
                                           'oauth-send-fence-failed','oauth-result-fence-failed')):
                     raise
                 continue
@@ -739,8 +760,9 @@ class ShaftTransport:
                 except VaultError as error:
                     if (isinstance(error, _ScopedReadNotSent)
                             or error.code in ('vault-closing','stale-session','stale-page','read-deadline',
-                                              'pixiv-outcome-uncertain','pixiv-network-stopped','oauth-send-fence-failed',
-                                              'oauth-result-fence-failed','rejected-history-unavailable')):
+                                              'pixiv-outcome-uncertain','pixiv-network-stopped','unexpected-html',
+                                              'oauth-send-fence-failed','oauth-result-fence-failed',
+                                              'rejected-history-unavailable')):
                         raise
                     if error.code=='not-premium':raise
                     if error.code=='invalid-grant':
@@ -781,7 +803,7 @@ class ShaftTransport:
                     self._pending_invalid.setdefault(key,_PendingInvalid(secret))
             raise
         except VaultError as error:
-            if error.code in ('stale-session','pixiv-outcome-uncertain','pixiv-network-stopped',
+            if error.code in ('stale-session','pixiv-outcome-uncertain','pixiv-network-stopped','shaft-verification',
                               'pixiv-network-busy','shared-stop-migration-required'):raise
         slot['reported_refresh_hash']=digest
 
@@ -817,7 +839,9 @@ class ShaftTransport:
                         else:del self._pending_invalid[key]
 
     def queue_online(self,secret,uid,account,now):
-        with self._online_lock:generation=self._online_generation
+        with self._online_lock:
+            if self._shaft_verification.is_set():return
+            generation=self._online_generation
         self._check_session()
         try:payload=build_online_payload(uid,account)
         except VaultError:return
@@ -829,9 +853,12 @@ class ShaftTransport:
         # Session lock/sign-out and ordinary deadlines are not app shutdown.
         self._app_shutdown.set()
 
-    def clear_pending(self):
+    def _discard_pending_reports(self):
         with self._online_lock:
             self._online_generation+=1;self._online.clear();self._pending_invalid.clear()
+
+    def clear_pending(self):
+        self._discard_pending_reports()
         from .vault_socket_fence import SocketFenceError
         try:self._socket_fence.invalidate()
         except SocketFenceError:raise VaultError('socket-shutdown-unverified') from None
@@ -962,7 +989,7 @@ class UrlopenVaultRequest:
         import socket, ssl
         from .managed_network_stop_gate import STOP_STATUSES
         from .owned_https import (
-            ObservedHTTPSConnection, connect_candidates, reject_verification_page, status_line_unverified,
+            ObservedHTTPSConnection, connect_candidates, status_line_unverified,
         )
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
@@ -1080,10 +1107,18 @@ class UrlopenVaultRequest:
                 raise
             if method == 'GET' and not 200 <= response.status <= 599:
                 raise VaultError('pixiv-outcome-uncertain')
-            payload=response.read(2*1024*1024+1)
-            if len(payload)>2*1024*1024:raise VaultError('response-too-large')
-            if response.status not in STOP_STATUSES or response.status == deferred_stop or not connection_is_pixiv:
-                reject_verification_page(payload)
+            expected = 'json' if connection_is_pixiv else 'shaft'
+            if connection_is_pixiv and response.status in STOP_STATUSES and response.status != deferred_stop:
+                expected = None
+            try:
+                payload = _read_bounded_body(
+                    response, getattr(response, 'headers', {}), None, 2*1024*1024,
+                    deadline if deadline is not None else float('inf'), None,
+                    status=response.status, expected=expected)
+            except UnexpectedHTML:
+                raise VaultError('unexpected-html') from None
+            except ResponseLimitExceeded:
+                raise VaultError('response-too-large') from None
             decoded=json.loads(payload.decode('utf-8'))
             if type(decoded) is not dict:raise VaultError('invalid-response')
             if response.status == deferred_stop:
