@@ -616,7 +616,7 @@ class ManagedNetworkStopGate:
         self._database_identity: tuple[int, int] | None = None
         self._lock_identity: tuple[int, int] | None = None
         # A live gate cannot roll back an observed revision or forget a
-        # terminal STOP. Only a newer recovery-format revision can advance 401.
+        # STOP. Only a newer recovery-format revision can advance it.
         self._observed_stop_status: int | None = None
         self._observed_revision = 0
         # Writers own the existing gate lock. The observer reads an immutable
@@ -756,7 +756,7 @@ class ManagedNetworkStopGate:
                 or revision < observed_revision):
             raise ManagedNetworkGateStorageError("invalid managed gate state")
         if (observed_stop is not None and status != observed_stop
-                and not (observed_stop == 401 and recoverable and revision > observed_revision)):
+                and not (recoverable and revision > observed_revision)):
             raise ManagedNetworkGateStorageError("observed managed stop state changed")
         return NetworkStopState(bool(blocked), status, revision)
 
@@ -803,18 +803,21 @@ class ManagedNetworkStopGate:
         with self._exclusive():
             return self._snapshot_locked()
 
-    def _advance_401_locked(self, status):
-        """Change a confirmed 401 while owning the same lock used for sends."""
+    def _advance_stop_locked(self, status):
+        """Commit a manual confirmation outcome under the ordinary send lock."""
         if status not in (None, 403, 429):
-            raise ValueError('unsupported 401 recovery transition')
+            raise ValueError('unsupported recovery transition')
         with self._connection_locked() as conn:
-            if self._read_locked(conn).status_code != 401:
-                raise ManagedNetworkGateStorageError('expected a 401 stop')
-            self._write_401_transition(conn, status)
+            state = self._read_locked(conn)
+            if not state.blocked:
+                raise ManagedNetworkGateStorageError('expected a recorded stop')
+            if state.status_code == status:
+                return state
+            self._write_stop_transition(conn, status)
             return self._read_locked(conn)
 
     @staticmethod
-    def _write_401_transition(conn, status):
+    def _write_stop_transition(conn, status):
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(f"PRAGMA user_version={_RECOVERABLE_VERSION}")
         conn.execute(
@@ -838,7 +841,7 @@ class ManagedNetworkStopGate:
                     state = self._read_locked(conn)
                 elif self._prioritize_terminal_stop and state.status_code == 401 and status_code in (403, 429):
                     record_gate_refusal()
-                    self._write_401_transition(conn, status_code)
+                    self._write_stop_transition(conn, status_code)
                     state = self._read_locked(conn)
                 completed = state
         except ManagedNetworkGateStorageError as error:

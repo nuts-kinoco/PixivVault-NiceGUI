@@ -958,14 +958,14 @@ class RequestRetryPolicy:
                     files = frozenset((slot, new[0][slot]) for slot, _ in observed)
                     self._records[key] = {**self._records[key], 'observed_files': files}
 
-    def forget_recovered_401(self, gates):
-        """Retire only the 401 notices tied to these successfully opened gates."""
+    def forget_recovered_stops(self, gates):
+        """Retire only durable STOP notices tied to these successfully opened gates."""
         files = _gate_files(gates)
         observed = frozenset((slot, file) for slot, file in enumerate(files) if file is not None)
         with self._status_lock:
             self._observation_revision += 1
             for key, record in tuple(self._records.items()):
-                if record.get('stop_cause') != 'durable_gate' or record.get('status') != 401:
+                if record.get('stop_cause') != 'durable_gate' or record.get('status') not in (401, 403, 429):
                     continue
                 route = record.get('notice_route')
                 recorded = (frozenset((slot, file) for slot, file in enumerate(route[0]) if file is not None)

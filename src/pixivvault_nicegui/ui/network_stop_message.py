@@ -11,10 +11,10 @@ _CHECK_STOP = '「取得停止の確認・回復」が使える場合は、状�
 
 FORBIDDEN_REASON = ('特定の作品だけへの拒否か判別できず、取得全体を停止しました。'
                     '停止後の新しい取得は未処理です。')
-FORBIDDEN_SCOPE = FORBIDDEN_REASON + VIEWING_SCOPE
-FORBIDDEN_NOTICE = ('取得停止中です（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
-                    + 'この停止はアプリから解除できません。'
-                      '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
+AUTH_RECOVERY = '設定の「選択したCookieの認証を確認」で認証と保存に成功すると、停止が解除されます。'
+FORBIDDEN_SCOPE = (FORBIDDEN_REASON + VIEWING_SCOPE + _CHECK_STOP + AUTH_RECOVERY
+                   + '解決しない場合は停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
+FORBIDDEN_NOTICE = '取得停止中です（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
 
 
 def is_network_stop(error):

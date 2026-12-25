@@ -376,11 +376,12 @@ def test_busy_native_page_rechecks_locally_without_restarting(isolated, monkeypa
                 monkeypatch.setattr(startup, 'sleep', unexpected_wait)
                 await callback()
                 assert not element.enabled
-                assert auth_button.visible == (after_release in {'allowed', 'registration', 'profile'})
+                # Rechecking a known 403 enables the manual action without clearing the STOP.
+                assert auth_button.visible == (after_release in {'allowed', 'registration', 'profile', 'stopped'})
                 expected = {'allowed': '通信記録を確認できました',
                             'registration': '通信記録を確認できました',
                             'profile': '通信記録を確認できました',
-                            'stopped': '既存のSTOP記録', 'uncertain': '前回の通信結果が不明',
+                            'stopped': '通信記録を確認できました', 'uncertain': '前回の通信結果が不明',
                             'rollback': 'STOP保護または設定の保存状態を確認できません',
                             'shared-rollback': 'STOP保護または設定の保存状態を確認できません'}
                 assert any(expected[after_release] in element.text for element in labels)

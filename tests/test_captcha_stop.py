@@ -10,7 +10,7 @@ from threading import Event
 import pytest
 
 from pixivvault_nicegui import external_vault_transport as vault
-from pixivvault_nicegui.managed_network_stop_auth_recovery import recover_draft_auth_401
+from pixivvault_nicegui.managed_network_stop_auth_recovery import recover_draft_auth
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
 from pixivvault_nicegui.managed_network_stop_public_cdn import bind_public_cdn_shared_stop
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
@@ -128,7 +128,7 @@ def test_managed_routes(tmp_path, monkeypatch, limit, status, route):
     if route == 'reauth':
         local.gate.trip(401)
         with pytest.raises(HTTPStatusRejected) as denied:
-            recover_draft_auth_401(local, shared, cookie, None, lambda: None, Event())
+            recover_draft_auth(local, shared, cookie, None, lambda: None, Event())
         assert denied.value.status_code == 403
     else:
         if route.startswith('public-'):

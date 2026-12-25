@@ -4,7 +4,7 @@ import asyncio
 from nicegui import ui
 
 from ..job_failure import job_failure_text
-from .network_stop_message import FORBIDDEN_SCOPE, SAVED_VIEWING, VIEWING_SCOPE
+from .network_stop_message import AUTH_RECOVERY, FORBIDDEN_SCOPE, SAVED_VIEWING, VIEWING_SCOPE
 from ..request_policy import is_pinned_notice, is_rate_stop_notice
 from .action_controls import notice_role, secondary_button, status_label
 from .management_dialog import focus_region, remember_focus
@@ -88,13 +88,11 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             messages.append(f'取得を再試行中: 試行 {attempt}/{attempt_limit}')
         elif phase=='stopped' and record.get('stop_cause')=='durable_gate':
             if status == 403:
-                messages.append('通信を止めています（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE
-                                + 'アプリでは解除できません。'
-                                  '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
+                messages.append('通信を止めています（HTTP 403・アクセス拒否）。' + FORBIDDEN_SCOPE)
                 continue
             guidance = {
                 401: 'ログイン情報を確認してください。',
-                429: 'アクセスが制限されました。取得停止の理由を確認してください。',
+                429: 'アクセスが制限されました。取得停止の理由を確認してください。' + AUTH_RECOVERY,
             }.get(status, '取得停止の理由を確認してください。')
             messages.append('通信を止めています。' + guidance + VIEWING_SCOPE)
         elif record.get('stop_cause') == 'gate_busy':

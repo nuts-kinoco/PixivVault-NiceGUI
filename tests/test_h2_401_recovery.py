@@ -193,22 +193,21 @@ def test_recovery_checks_each_get_once_and_keeps_stop_on_failure(recovery, statu
 
 
 @pytest.mark.parametrize('blocker', ('403', '429', 'unknown-with-local-401', 'unknown-with-shared-401', 'unknown-only'))
-def test_other_stops_and_unknown_intent_are_untouched(recovery, blocker):
+def test_unknown_intent_blocks_even_recoverable_stops(recovery, blocker):
     binding, local, shared, saved, chosen, sends, _, _ = recovery
     if blocker == 'unknown-with-local-401':
         local.gate.trip(401)
     if blocker == 'unknown-with-shared-401':
         shared.gate.trip(401)
-    if blocker.startswith('unknown'):
-        shared.gate.inflight_path.write_bytes(_INFLIGHT_BYTES)
-    else:
+    if not blocker.startswith('unknown'):
         shared.gate.trip(int(blocker))
+    shared.gate.inflight_path.write_bytes(_INFLIGHT_BYTES)
+    assert not binding.can_check_auth_recovery()
     assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
     assert sends == []
     assert NativeProfileStore.peek(binding.store.root).cookie_file == saved
-    if blocker.startswith('unknown'):
-        assert shared.gate.inflight_path.read_bytes() == _INFLIGHT_BYTES
-    else:
+    assert shared.gate.inflight_path.read_bytes() == _INFLIGHT_BYTES
+    if not blocker.startswith('unknown'):
         assert shared.gate.snapshot().status_code == int(blocker)
 
 
@@ -236,7 +235,8 @@ def test_old_reader_with_same_path_cannot_send_after_recovery(recovery):
     assert not shared.gate.inflight_path.exists()
 
 
-def test_settings_button_applies_saved_cookie_to_same_account_readers(recovery):
+@pytest.mark.parametrize('status', [401, 403, 429])
+def test_settings_button_applies_saved_cookie_to_same_account_readers(recovery, status):
     from nicegui import Client
     from nicegui.page import page as Page
     from pixivvault_nicegui.cookie_expiry_refresh import CookieExpiryCoordinator
@@ -265,7 +265,7 @@ def test_settings_button_applies_saved_cookie_to_same_account_readers(recovery):
             coordinator = CookieExpiryCoordinator(binding.store, None)
             coordinator.register(reader)
             binding._cookie_expiry_coordinator = coordinator
-            shared.gate.trip(401)
+            shared.gate.trip(status)
             asyncio.run(confirm())
             assert sends == [HOME, IDENTITY]
             assert ready == [('55', store)]
@@ -328,14 +328,14 @@ def test_cancel_after_shared_commit_starts_returns_real_outcome(recovery, monkey
     binding, local, shared, _, chosen, sends, _, _ = recovery
     shared.gate.trip(401)
     reached, resume = Event(), Event()
-    advance = shared.gate._advance_401_locked
+    advance = shared.gate._advance_stop_locked
 
     def pause(status):
         reached.set()
         assert resume.wait(5)
         return advance(status)
 
-    monkeypatch.setattr(shared.gate, '_advance_401_locked', pause)
+    monkeypatch.setattr(shared.gate, '_advance_stop_locked', pause)
 
     async def cancel():
         task = asyncio.create_task(binding.check_selected_authentication(chosen))
@@ -375,7 +375,7 @@ def test_shared_clear_failure_preserves_global_stop_and_allows_retry(recovery, m
         raise ManagedNetworkGateStorageError('synthetic recovery write failure')
 
     with monkeypatch.context() as fault:
-        fault.setattr(shared.gate, '_advance_401_locked', reject)
+        fault.setattr(shared.gate, '_advance_stop_locked', reject)
         assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
     assert not local.gate.snapshot().blocked
     assert shared.gate.snapshot().status_code == 401
@@ -476,14 +476,14 @@ binding.auth_stop_required = binding.auth_shared_stop_required = True
 binding.managed_network_stop_scope = ManagedProfileNetworkStopScope(profile)
 binding.shared_network_stop_scope = ManagedUserNetworkStopScope(owner)
 gate = binding.shared_network_stop_scope.gate
-advance = gate._advance_401_locked
+advance = gate._advance_stop_locked
 
 def interrupt(status):
     if status is None:
         os._exit(71)
     return advance(status)
 
-gate._advance_401_locked = interrupt
+gate._advance_stop_locked = interrupt
 managed_network_stop_reader.create_exact_managed_read_client = lambda path, gate: LivePixivReadClient(
     path, transport=ManagedNetworkStopTransport(gate, fake))
 binding._verify_auth_result(cookie, Event(), committing=Event())
@@ -626,7 +626,7 @@ def test_reader_keeps_shared_generation_from_before_cookie_parse(recovery, monke
         # A different local gate does not participate in this reader's lock.
         with shared.gate._exclusive():
             shared.gate._trip_locked(401)
-            shared.gate._advance_401_locked(None)
+            shared.gate._advance_stop_locked(None)
         return reader
 
     monkeypatch.setattr(local, '_create_reader_locked', recover_peer)
@@ -683,7 +683,7 @@ def test_shared_clear_failure_does_not_replace_readers_or_invalidate_recheck(rec
             raise ManagedNetworkGateStorageError('synthetic shared write failure')
 
         with monkeypatch.context() as fault:
-            fault.setattr(shared.gate, '_advance_401_locked', reject)
+            fault.setattr(shared.gate, '_advance_stop_locked', reject)
             assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
         assert reader._transport.cookie_path == saved
         assert reader._transport.shared_generation == 0
@@ -786,9 +786,9 @@ def test_failed_terminal_commit_cannot_be_acknowledged_as_no_response(recovery, 
         raise ManagedNetworkGateStorageError('synthetic terminal write failure')
 
     with monkeypatch.context() as fault:
-        fault.setattr(shared.gate, '_advance_401_locked', fail)
+        fault.setattr(shared.gate, '_advance_stop_locked', fail)
         if local_fails:
-            fault.setattr(local.gate, '_advance_401_locked', fail)
+            fault.setattr(local.gate, '_advance_stop_locked', fail)
         assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
 
     assert local.gate.snapshot().status_code == (401 if local_fails else status)
@@ -904,14 +904,14 @@ def test_owned_get_failure_preserves_only_unanswered_shutdown_intent(recovery, m
 def test_shared_clear_readback_failure_keeps_restart_guidance(recovery, monkeypatch):
     binding, _, shared, _, chosen, sends, _, _ = recovery
     shared.gate.trip(401)
-    advance = shared.gate._advance_401_locked
+    advance = shared.gate._advance_stop_locked
 
     def fail_after_commit(status):
         advance(status)
         raise ManagedNetworkGateStorageError('synthetic failure after shared commit')
 
     with monkeypatch.context() as fault:
-        fault.setattr(shared.gate, '_advance_401_locked', fail_after_commit)
+        fault.setattr(shared.gate, '_advance_stop_locked', fail_after_commit)
         assert not asyncio.run(binding.check_selected_authentication(chosen)).ok
     assert not shared.gate.snapshot().blocked
     assert binding.cookie_replaced_since_launch()

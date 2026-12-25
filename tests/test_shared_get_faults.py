@@ -24,7 +24,7 @@ from pixivvault_nicegui.external_vault_transport import (
 from pixivvault_nicegui.managed_network_stop_gate import (
     ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopGate, ManagedNetworkStopped,
 )
-from pixivvault_nicegui.managed_network_stop_auth_recovery import recover_draft_auth_401
+from pixivvault_nicegui.managed_network_stop_auth_recovery import recover_draft_auth
 from pixivvault_nicegui.managed_network_stop_profile_scope import ManagedProfileNetworkStopScope
 from pixivvault_nicegui.managed_network_stop_shared_scope import (
     ManagedUserNetworkStopScope, SharedGetOutcomeUncertain, _PENDING_GET_BYTES,
@@ -111,7 +111,7 @@ def crash_during_response(root, cookie, route, status, phase):
         elif route == 'authentication':
             profile_root = NativeProfileStore(root.parent / 'profile').root
             local = ManagedProfileNetworkStopScope(profile_root)
-            recover_draft_auth_401(
+            recover_draft_auth(
                 local, scope, cookie, None, lambda: None, Event(),
             )
         else:

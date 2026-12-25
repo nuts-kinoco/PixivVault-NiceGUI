@@ -14,9 +14,10 @@ from test_h2_401_recovery import recovery, IDENTITY  # noqa: F401
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('outcome', ['recovered', 'recovered_restart', 'failed'])
-async def test_selected_recovery_event_does_not_reinspect(recovery, monkeypatch, outcome):
+@pytest.mark.parametrize('status', [401, 403, 429])
+async def test_selected_recovery_event_does_not_reinspect(recovery, monkeypatch, outcome, status):
     binding, _, shared, _, chosen, sends, responses, _ = recovery
-    shared.gate.trip(401)
+    shared.gate.trip(status)
     if outcome == 'recovered':
         binding._cookie_expiry_coordinator = SimpleNamespace(
             lock=Lock(), prepare_verified_recovery=lambda *a: nullcontext(lambda: None), close=lambda: None)
@@ -27,7 +28,7 @@ async def test_selected_recovery_event_does_not_reinspect(recovery, monkeypatch,
         with client:
             view = SharedGetRecoveryView(shared, binding.recovered_401, can_check_auth=True)
             await view.inspect_summary()
-            assert view.summary.visible
+            assert view.summary.visible and '選択したCookieの認証を確認' in view.summary.text
             calls = []
             monkeypatch.setattr(shared, 'preview_uncertain_get_recovery', lambda: calls.append('unexpected'))
             binding.auth_status.publish(binding.auth_status.status)
@@ -82,9 +83,13 @@ async def test_stale_401_read_does_not_restore_banner(recovery, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('status', [403, 429])
-async def test_clear_event_preserves_other_stop_and_client_cleanup(recovery, status):
-    binding, _, shared, _, _, _, _, _ = recovery
+async def test_clear_event_preserves_newer_stop_and_client_cleanup(recovery, status):
+    binding, _, shared, _, chosen, _, _, _ = recovery
+    # A late revision 2 notification may hide the old stop, never revision 3.
     shared.gate.trip(status)
+    assert (await binding.check_selected_authentication(chosen)).ok
+    shared.gate.trip(status)
+    assert shared.gate.snapshot().revision == 3
     client = Client(ui.page('/_401_event_403'))
     with client:
         view = SharedGetRecoveryView(shared, binding.recovered_401)
@@ -250,13 +255,13 @@ async def test_new_stop_before_recovery_notification_is_preserved(recovery, monk
     binding, _, shared, _, chosen, _, _, _ = recovery
     shared.gate.trip(401)
     finished, release = Event(), Event()
-    original = auth_recovery.recover_draft_auth_401
+    original = auth_recovery.recover_draft_auth
     def delayed(*args):
         uid = original(*args)
         finished.set()
         assert release.wait(10)
         return uid
-    monkeypatch.setattr(auth_recovery, 'recover_draft_auth_401', delayed)
+    monkeypatch.setattr(auth_recovery, 'recover_draft_auth', delayed)
     client = Client(ui.page('/_401_new_before_notification'))
     try:
         with client:

@@ -183,7 +183,7 @@ def test_owned_json_403_revokes_identity_and_blocks_next_work(tmp_path, monkeypa
         progress = retry_status_text(reader._retry_policy.progress_snapshot())
         for text in (notice, progress):
             assert '403' in text and 'アクセス拒否' in text and '取得全体' in text
-            assert '取得停止の確認・回復' in text and '解除できません' in text
+            assert '取得停止の確認・回復' in text and '選択したCookieの認証を確認' in text
             assert '停止履歴を消さず' in text
             assert all(word not in text for word in ('続けます', '復旧後', '手動で再開', '再開してください'))
             assert 'fictional response detail' not in text

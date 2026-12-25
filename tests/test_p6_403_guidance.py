@@ -51,11 +51,15 @@ async def test_403_is_explained_without_another_request(tmp_path, monkeypatch, b
     for text in notices.values():
         assert '403' in text and 'アクセス拒否' in text
         assert '作品だけ' in text and '取得全体' in text and '未処理' in text
-        assert '取得停止の確認・回復' in text and '解除できません' in text
+        assert '取得停止の確認・回復' in text and 'アプリから解除できません' not in text
         assert '停止履歴を消さず' in text
         assert 'ログイン情報とアクセス権の確認を依頼' in text
         assert not any(word in text for word in ('続けます', '非公開', '解除できます', '再起動後', '手動で再開', '復旧後', '再開してください'))
-    assert '履歴' in notices['reopened'] and '解除できません' in notices['reopened']
+    for name in ('immediate', 'scheduler', 'retry'):
+        assert '選択したCookieの認証を確認' in notices[name] and '認証と保存に成功' in notices[name]
+    # This standalone inspection dialog has no authentication action.
+    assert '履歴' in notices['reopened'] and 'この回復では解除できません' in notices['reopened']
+    assert '選択したCookieの認証を確認' not in notices['reopened']
 
 
 @pytest.mark.parametrize('status', [401, 429])

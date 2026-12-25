@@ -4,7 +4,9 @@ from nicegui import ui
 
 from .view_lifetime import register_view_cleanup
 from .management_dialog import managed_dialog
-from .network_stop_message import FORBIDDEN_REASON, PROCESS_RATE_STOP_MESSAGE, SAVED_VIEWING, VIEWING_SCOPE
+from .network_stop_message import (
+    AUTH_RECOVERY, FORBIDDEN_REASON, PROCESS_RATE_STOP_MESSAGE, SAVED_VIEWING, VIEWING_SCOPE,
+)
 
 from .action_controls import danger_button, dialog_actions, dialog_card, secondary_button
 from ..managed_network_stop_gate import (
@@ -106,7 +108,7 @@ class SharedGetRecoveryView:
             self._loop.call_soon_threadsafe(self._clear_recovered_401, generation, revision)
 
     def _clear_recovered_401(self, generation, revision):
-        if (not self.closed and not self.client.is_deleted and self._summary_status == 401
+        if (not self.closed and not self.client.is_deleted and self._summary_status in (401, 403, 429)
                 and ((self._summary_revision is not None and revision is not None
                       and self._summary_revision < revision)
                      or (self._summary_revision is None and self._summary_generation < generation))):
@@ -132,9 +134,9 @@ class SharedGetRecoveryView:
         except Exception as error:
             status = error.status_code if isinstance(error, ManagedNetworkStopped) else None
             revision = getattr(error, 'gate_revision', None)
-            can_check = await self._check_auth_availability() if status == 401 else False
+            can_check = await self._check_auth_availability() if status is not None else False
             message = self.failure_message(error, can_check_auth=can_check)
-        if status == 401 and self.recovered_401 is not None:
+        if status is not None and self.recovered_401 is not None:
             cleared = self.recovered_401.revision
             if ((revision is not None and cleared is not None and revision < cleared)
                     or (revision is None and generation != self.recovered_401.generation)):
@@ -176,10 +178,9 @@ class SharedGetRecoveryView:
     def refresh_auth_guidance(self):
         if self.closed or self.client.is_deleted:
             return
-        guidance = '設定の「選択したCookieの認証を確認」で解除できます。'
-        if self._summary_status == 401:
-            self.summary.set_text(self.summary.text.replace(guidance, ''))
-        self.notice.set_text(self.notice.text.replace(guidance, '').replace(
+        self.summary.set_text(self.summary.text.replace(AUTH_RECOVERY, ''))
+        self.action.set_text(self.action.text.replace(AUTH_RECOVERY, ''))
+        self.notice.set_text(self.notice.text.replace(AUTH_RECOVERY, '').replace(
             '設定で「選択したCookieの認証を確認」を押してください。', '認証確認が可能な画面から回復してください。'))
 
     def failure_message(self, error, *, can_check_auth=False):
@@ -196,21 +197,26 @@ class SharedGetRecoveryView:
                 message += (FORBIDDEN_REASON + viewing + '「取得停止の確認・回復」は状態の確認用です。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
             elif error.status_code == 401:
                 message += viewing
-                if can_check_auth:
-                    message += '設定の「選択したCookieの認証を確認」で解除できます。'
+            if can_check_auth:
+                message += AUTH_RECOVERY
             return message
         if isinstance(error, ManagedNetworkGateBusy):
             return '取得処理または別の画面が通信記録を使用中です。処理が終わってから再度確認してください。'
         return '通信記録または所有者を確認できません。回復は実行せず停止を維持します。保存先を変更せず確認を依頼してください。'
 
-    def _show_notice(self, message, stop_code=None):
+    def _show_notice(self, message, stop_code=None, *, can_check_auth=False):
         # A historical stop and a launch-only rate limit have different recovery paths.
         action = {
-            429: '以前のアクセス制限は再起動しても解除されません。記録を消さずに確認を依頼してください。',
-            403: ('アクセス拒否で取得を停止中です。アプリでは解除できません。'
-                  '停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。'),
-            401: '認証エラーによる停止はここでは解除できません。ログイン情報を確認してください。',
+            429: '以前のアクセス制限は再起動しても解除されません。',
+            403: 'アクセス拒否で取得を停止中です。',
+            401: '認証エラーによる停止はここでは解除できません。',
         }.get(stop_code, '')
+        if action:
+            action += AUTH_RECOVERY if can_check_auth else {
+                429: '記録を消さずに確認を依頼してください。',
+                403: '停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。',
+                401: 'ログイン情報を確認してください。',
+            }[stop_code]
         self.action.set_text(action)
         self.action.set_visibility(bool(action))
         self.failure_details.close()
@@ -233,6 +239,7 @@ class SharedGetRecoveryView:
         self.acknowledge.set_value(False)
         self.constraints.close()
         stop_code = None
+        can_check = False
         self._show_notice('送信中の記録を確認しています（通信なし）。')
         self.dialog.open()
         self.sync()
@@ -246,12 +253,12 @@ class SharedGetRecoveryView:
                 if getattr(self.request_policy, '_rate_stopped', False):
                     message += ' ' + PROCESS_RATE_STOP_MESSAGE
             except Exception as error:
-                can_check = await self._check_auth_availability() if isinstance(error, ManagedNetworkStopped) and error.status_code == 401 else False
                 stop_code = error.status_code if isinstance(error, ManagedNetworkStopped) else None
+                can_check = await self._check_auth_availability() if stop_code is not None else False
                 plan, message = None, self.failure_message(error, can_check_auth=can_check)
             if not self.closed:
                 self.plan = plan
-                self._show_notice(message, stop_code)
+                self._show_notice(message, stop_code, can_check_auth=can_check)
         finally:
             self.busy = False
             if not self.closed:
@@ -265,6 +272,7 @@ class SharedGetRecoveryView:
         self.sync()
         recovered = False
         stop_code = None
+        can_check = False
         try:
             await asyncio.to_thread(self.scope.recover_uncertain_get, plan, confirmed=True)
             recovered = True
@@ -285,7 +293,7 @@ class SharedGetRecoveryView:
                     message += '取得できる状態を確認してから、元の画面で手動でやり直してください。'
         except Exception as error:
             stop_code = error.status_code if isinstance(error, ManagedNetworkStopped) else None
-            can_check = await self._check_auth_availability() if isinstance(error, ManagedNetworkStopped) and error.status_code == 401 else False
+            can_check = await self._check_auth_availability() if stop_code is not None else False
             message = self.failure_message(error, can_check_auth=can_check)
         finally:
             self.busy = False
@@ -294,7 +302,7 @@ class SharedGetRecoveryView:
                 self.acknowledge.set_value(False)
                 self.sync()
         if not self.closed:
-            self._show_notice(message, stop_code)
+            self._show_notice(message, stop_code, can_check_auth=can_check)
             await self.inspect_summary()
         if recovered and self.on_recovered is not None:
             await self.on_recovered(self.scope)

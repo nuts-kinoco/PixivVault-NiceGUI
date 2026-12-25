@@ -92,7 +92,7 @@ async def test_d3_estimate_tracks_latest_selection_without_fetching():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('error, expected', [
-    (ManagedNetworkStopped(403), 'アプリから解除できません'),
+    (ManagedNetworkStopped(403), '選択したCookieの認証を確認'),
     (RemoteRateStopped(), '再起動が必要'),
     (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
 ])
@@ -117,7 +117,7 @@ async def test_refresh_stop_keeps_current_view_without_suggesting_update(error, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('error, expected', [
-    (ManagedNetworkStopped(403), 'アプリから解除できません'),
+    (ManagedNetworkStopped(403), '選択したCookieの認証を確認'),
     (ManagedNetworkStopped(429), '取得停止中です（アクセス制限）'),
     (RemoteRateStopped(), '再起動が必要'),
     (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),

@@ -34,7 +34,7 @@ async def test_ugoira_format_change_requires_fresh_preview():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('error, expected', [
-    (ManagedNetworkStopped(403), 'アプリから解除できません'),
+    (ManagedNetworkStopped(403), '選択したCookieの認証を確認'),
     (RemoteRateStopped(), '再起動が必要'),
     (ManagedNetworkGateStorageError(), '取得停止の記録を確認できません'),
 ])

@@ -171,7 +171,7 @@ def present_active_status(status, *, runtime, active_identity=None, observed_sto
 
 
 class Recovery401Event:
-    """A local, thread-safe signal emitted only after a 401 recovery commits."""
+    """A local, thread-safe signal emitted only after a durable stop recovery commits."""
 
     def __init__(self):
         from threading import Lock

@@ -1,11 +1,11 @@
-"""Explicit Native confirmation of a new credential under a durable 401 stop."""
+"""Explicit Native confirmation of a selected credential under a durable stop."""
 
 from contextlib import ExitStack, contextmanager
 import os
 from urllib.error import HTTPError
 
 from .managed_network_stop_gate import (
-    ManagedNetworkStopped, ManagedNetworkGateStorageError, _http_gate_rejection,
+    ManagedNetworkGateStorageError, _http_gate_rejection,
     _report_stop_authority, _attach_gate_cleanup,
 )
 from .frozen_source_pin import FrozenSourceError, _open_held
@@ -44,7 +44,7 @@ def _pin_cookie(path):
         os.close(descriptor)
 
 
-def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, commit_started):
+def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commit_started):
     """Return the verified ID, or None when ordinary authentication applies."""
     from .managed_network_stop_reader import create_exact_managed_read_client
 
@@ -57,22 +57,19 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
         _require_native_stop_owner(scope.root, scope.profile_identity)
         shared_owner._check_owner()
         local_state, shared_state = local._snapshot_locked(), shared._snapshot_locked()
-        for authority, state in (('shared', shared_state), ('local', local_state)):
-            if state.status_code in (403, 429):
-                raise ManagedNetworkStopped(state.status_code, authority=authority)
-
-        # Even a marker alongside 401 may belong to an unrelated request.
-        with _report_stop_authority('shared'):
-            shared._no_inflight()
         if not local_state.blocked and not shared_state.blocked:
+            with _report_stop_authority('shared'):
+                shared._no_inflight()
             return None
 
+        with _report_stop_authority('shared'):
+            previous = shared_owner._inspect_inflight_locked(shared_state, for_auth=True)
         # Fence other profiles before attempting confirmation. If interrupted
         # after clearing local, shared still fences every guarded route.
         if not shared_state.blocked:
-            shared_state = shared._trip_locked(401)
+            shared_state = shared._trip_locked(local_state.status_code)
         if not local_state.blocked:
-            local_state = local._trip_locked(401)
+            local_state = local._trip_locked(shared_state.status_code)
 
         check_cookie = pins.enter_context(_pin_cookie(cookie_file))
         urls = iter((API_ORIGIN + '/', API_ORIGIN + '/ajax/user/extra'))
@@ -80,6 +77,13 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
             if not any(cookie.name == 'PHPSESSID' for cookie in reader._cookies):
                 raise CookieSourceRejected()
             raw_transport = reader._transport.transport
+            if previous is not None:
+                # Make room for a new intent without losing the old response.
+                # Both gates remain blocked until verification and save succeed.
+                with _report_stop_authority('shared'):
+                    if shared_owner._inspect_inflight_locked(shared_state, for_auth=True) != previous:
+                        raise ManagedNetworkGateStorageError('shared STOP response changed')
+                    shared_owner._archive_get_locked()
 
             def confirm(request, timeout, limit, deadline):
                 if (request.get_method() != 'GET' or request.data is not None
@@ -103,15 +107,15 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
                         if status in (403, 429):
                             shared._record_observed_stop(intent, error)
                             try:
-                                shared._advance_401_locked(status)
+                                shared._advance_stop_locked(status)
                             except ManagedNetworkGateStorageError as failure:
                                 try:
                                     with _report_stop_authority('local'):
-                                        local._advance_401_locked(status)
+                                        local._advance_stop_locked(status)
                                 except ManagedNetworkGateStorageError as local_error:
                                     _attach_gate_cleanup(failure, local_error)
                                 raise
-                            local._advance_401_locked(status)
+                            local._advance_stop_locked(status)
                         else:
                             uncertain = shared._settle_failed_get(intent, error)
                             if uncertain is not None and status != 401:
@@ -143,6 +147,6 @@ def recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, c
             _require_native_stop_owner(scope.root, scope.profile_identity)
             shared_owner._check_owner()
             shared._no_inflight()
-            local._advance_401_locked(None)
-            shared._advance_401_locked(None)
+            local._advance_stop_locked(None)
+            shared._advance_stop_locked(None)
         return uid

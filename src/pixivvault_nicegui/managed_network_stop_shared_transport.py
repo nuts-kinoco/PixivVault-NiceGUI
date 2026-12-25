@@ -131,7 +131,7 @@ def _transfer_known_stop(local_gate, shared_gate, stopped):
 
 
 def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
-    if stopped.status_code == 401 and hasattr(stopped, 'gate_revision'):
+    if hasattr(stopped, 'gate_revision'):
         try:
             if stopped.authority == 'local':
                 copied = transfer_current_local_stop(
@@ -139,10 +139,10 @@ def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
             else:
                 with local_gate._exclusive(), shared_gate._exclusive():
                     state = shared_gate._snapshot_locked()
-                    copied = state.status_code == 401 and state.revision == stopped.gate_revision
+                    copied = state.status_code == stopped.status_code and state.revision == stopped.gate_revision
                     if copied:
                         with _report_stop_authority('local'):
-                            local_gate._trip_locked(401)
+                            local_gate._trip_locked(stopped.status_code)
         except ManagedNetworkGateStorageError as error:
             _attach_gate_cleanup(stopped, error)
         else:

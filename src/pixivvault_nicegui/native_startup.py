@@ -482,12 +482,11 @@ class NativeProfileBinding:
         """A lock-free hint; the actual recovery still verifies both gates."""
         local = self.managed_network_stop_scope
         shared = self.shared_network_stop_scope
-        return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) == 401
+        return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) is not None
                    for scope in (local, shared))
 
     def can_check_auth_recovery(self):
         """Inspect both STOP authorities without authorizing a request."""
-        from .managed_network_stop_gate import ManagedNetworkStopped
         local = self.managed_network_stop_scope
         shared = self.shared_network_stop_scope
         if (self._closed or not self.auth_stop_required or not self.auth_shared_stop_required
@@ -495,15 +494,7 @@ class NativeProfileBinding:
             return False
         try:
             local_state = local.gate.snapshot()
-            try:
-                plan = shared.preview_uncertain_get_recovery()
-                shared_status = None
-            except ManagedNetworkStopped as error:
-                shared_status = error.status_code
-                plan = None
-            if plan is not None or local_state.status_code in (403, 429) or shared_status in (403, 429):
-                return False
-            return 401 in (local_state.status_code, shared_status)
+            return shared.auth_stop_available() or local_state.blocked
         except Exception:
             return False
 
@@ -592,7 +583,7 @@ class NativeProfileBinding:
         return (await self.check_authentication(cookie_file)).ok
 
     async def check_selected_authentication(self, cookie_file, *, _publish=True):
-        """Only this settings action can verify a selected Cookie under 401."""
+        """Only this settings action can verify a selected Cookie under a durable stop."""
         manual = self.auth_stop_required and self.auth_shared_stop_required
         # A draft verifies the selected file, not the application's reader.
         result, identity = await self._check_authentication_with_identity(
@@ -623,7 +614,7 @@ class NativeProfileBinding:
         """Bounded GET reader through the STOP fence.
 
         Startup, saved settings and extension receipts use this ordinary path.
-        The settings button alone can confirm credentials while stopped at 401.
+        The settings button alone can confirm credentials while stopped.
         """
         result, _ = await self._check_authentication_with_identity(cookie_file, imported=_imported, publish=_publish)
         return result
@@ -1134,8 +1125,8 @@ class NativeProfileBinding:
         result, _ = self._verify_auth_result(cookie_file, stopped)
         return result.ok
 
-    def _recover_selected_401(self, scope, shared_owner, cookie_file, stopped, committing):
-        from .managed_network_stop_auth_recovery import recover_draft_auth_401
+    def _recover_selected_auth(self, scope, shared_owner, cookie_file, stopped, committing):
+        from .managed_network_stop_auth_recovery import recover_draft_auth
         from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkGateStorageError
         from .native_auth_result import NativeAuthResult
         from .pixiv_read_client import ClientClosed
@@ -1175,11 +1166,11 @@ class NativeProfileBinding:
                     self._recovery_restart_required = False
                     self._header_cookie_saved_not_applied = False
                 gates = scope.gate, shared_owner.gate
-                self.auth_retry_policy.forget_recovered_401(gates)
+                self.auth_retry_policy.forget_recovered_stops(gates)
                 services = getattr(self, '_shared_event_services', None)
                 policy = getattr(services, '_request_retry', None)
                 if policy is not None:
-                    policy.forget_recovered_401(gates)
+                    policy.forget_recovered_stops(gates)
                 if installed:
                     schedule_unread = getattr(services, 'schedule_unread_initialization', None)
                     if callable(schedule_unread) and not getattr(services, 'closing', False):
@@ -1190,7 +1181,7 @@ class NativeProfileBinding:
                 if not coordinator.lock.acquire(blocking=False):
                     raise ManagedNetworkGateBusy('credential readers busy')
                 locks.callback(coordinator.lock.release)
-            uid = recover_draft_auth_401(scope, shared_owner, cookie_file, save, checkpoint, committing)
+            uid = recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, committing)
         if uid is not None:
             try:
                 self.recovered_401.publish(cleared_shared_revision)
@@ -1324,7 +1315,7 @@ class NativeProfileBinding:
                                 return NativeAuthResult('profile_changed'), None
                     scope, shared = self.managed_network_stop_scope, self.shared_network_stop_scope
                 if committing is not None and scope is not None and shared is not None:
-                    recovered = self._recover_selected_401(scope, shared, cookie_file, stopped, committing)
+                    recovered = self._recover_selected_auth(scope, shared, cookie_file, stopped, committing)
                     if recovered is not None:
                         return recovered
 
@@ -1458,11 +1449,10 @@ class NativeProfileBinding:
                         try:
                             return scope.preview_uncertain_get_recovery()
                         except ManagedNetworkStopped as stopped:
-                            if stopped.status_code != 401 or getattr(stopped, 'gate_cleanup_errors', ()):
+                            if getattr(stopped, 'gate_cleanup_errors', ()):
                                 raise
-                            with scope.gate._exclusive():
-                                scope._check_owner()
-                                scope.gate._no_inflight()
+                            if not scope.auth_stop_available():
+                                raise
                             return None
 
                     plan = retry_startup_lock(check_recovered_owner, deadline=deadline, cancel=cancel)
