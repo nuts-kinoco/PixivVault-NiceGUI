@@ -187,11 +187,14 @@ async def test_explicit_old_queue_recovery_is_conservative(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('case', ['before-seal', 'after-seal', 'sealed', 'new-claim', 'stop', 'partial',
-                                  'old-locked', 'cas-lost', 'old-reopen-fails'])
+                                  'old-locked', 'cas-lost', 'old-reopen-fails', 'deep-old'])
 @pytest.mark.asyncio
 async def test_new_path_crash_boundary_recovers_only_exact_unclaimed_ledger(tmp_path, monkeypatch, case):
     from threading import RLock
     old, new = tmp_path/'former', tmp_path/'selected'
+    if case == 'deep-old':
+        # A folder saved before the length limit: recovery must still return to it.
+        old = tmp_path/('d' * (175 - len(str(tmp_path)) - 1))
     old.mkdir(); new.mkdir()
     store = NativeProfileStore(tmp_path/'profile')
     scope = _owner_binding(store.root, old)
