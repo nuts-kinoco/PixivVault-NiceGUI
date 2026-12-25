@@ -8,7 +8,7 @@ be replaced; one failed route invalidates the entire candidate snapshot.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, InitVar
+from dataclasses import dataclass, field
 from typing import Iterable, Protocol
 from urllib.parse import urlsplit
 import re
@@ -62,20 +62,8 @@ def _pximg_url(value: object, allowed_hosts: tuple[str, ...]) -> str:
     return value
 
 
-class _ObservedScalars:
-    __slots__ = ('_observed_ai',)
-
-
-class _ObservedAI:
-    # A local hint, not a member of legacy dataclass/asdict wire schemas.
-    # Using an InitVar with a readable descriptor also preserves the hint
-    # when dataclasses.replace constructs another in-memory selection.
-    def __get__(self, instance, owner=None):
-        return None if instance is None else instance._observed_ai
-
-
 @dataclass(frozen=True, slots=True)
-class RemoteBookmark(_ObservedScalars):
+class RemoteBookmark:
     remote_id: str
     kind: str
     visibility: str
@@ -92,10 +80,14 @@ class RemoteBookmark(_ObservedScalars):
     viewed: bool | None = None
     bookmark_count: int | None = None
     first_view_url: str | None = None
-    ai_type: InitVar[int | None] = _ObservedAI()
+    # Optional metadata, not part of selection/operation identity. Receipts and
+    # accepted request fingerprints have separate, explicit legacy schemas.
+    ai_type: int | None = field(default=None, compare=False, repr=False)
 
-    def __post_init__(self, ai_type):
-        object.__setattr__(self, '_observed_ai', ai_type if type(ai_type) is int and ai_type in (0, 1, 2) else None)
+    def __post_init__(self):
+        flag = self.ai_type
+        if flag is not None and (type(flag) is not int or flag not in (0, 1, 2)):
+            object.__setattr__(self, 'ai_type', None)
 
     @property
     def work_id(self) -> str:

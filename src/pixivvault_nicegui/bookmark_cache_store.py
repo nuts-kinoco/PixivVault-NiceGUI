@@ -45,6 +45,7 @@ def _record_to_dict(record):
         'viewed': record.viewed,
         'bookmark_count': record.bookmark_count,
         'first_view_url': record.first_view_url,
+        'ai_type': record.ai_type,
     }
 
 
@@ -130,6 +131,7 @@ def _decode_row(item):
         remote_id, kind, visibility, title, author_id, name, tags,
         preview, created, page_count, raw_type, raw_restriction,
         page_count_known=known, viewed=viewed, bookmark_count=bookmark_count,
+        ai_type=item.get('ai_type'),
     )
 
 
@@ -330,7 +332,12 @@ class BookmarkCacheStore:
         for position, record in indexed_records:
             if type(position) is not int or not 0 <= position < 200000:
                 raise ValueError('invalid displayed bookmark position')
-            payload = dumps({'account': account, 'position': position, 'record': _record_to_dict(record)},
+            row = _record_to_dict(record)
+            # Append-only displayed pages compare row bytes for the same
+            # generation/ordinal. Unknown must replay exactly as in old rows.
+            if row.get('ai_type') is None:
+                row.pop('ai_type', None)
+            payload = dumps({'account': account, 'position': position, 'record': row},
                             ensure_ascii=False, separators=(',', ':'))
             if len(payload) > 1024 * 1024:
                 raise ValueError('displayed bookmark payload exceeds limit')
