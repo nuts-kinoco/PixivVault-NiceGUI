@@ -209,7 +209,7 @@ def assert_product_429(readers, gate, calls, url):
     assert len(calls)==before+6 and not gate.snapshot().blocked
 
 
-def test_raw_429_closes_response_and_clears_both_gate_markers(tmp_path):
+def test_raw_429_closes_response_and_clears_both_gate_markers(tmp_path,monkeypatch):
     from io import BytesIO
     from urllib.error import HTTPError
     from urllib.request import Request
@@ -219,6 +219,13 @@ def test_raw_429_closes_response_and_clears_both_gate_markers(tmp_path):
     local=ManagedNetworkStopGate(tmp_path/'local.sqlite3')
     shared=generated_shared_scope(tmp_path).gate
     response=BytesIO(b'generated');attempts=[];clock=Clock();policy=clock.policy()
+    # The persisted 429 deadline is measured with real clocks; make them follow
+    # this test's fake clock so that the policy's sleep also expires it.
+    from types import SimpleNamespace
+    from pixivvault_nicegui import retry_after
+    wall,start=time.time(),clock.now
+    monkeypatch.setattr(retry_after,'time',SimpleNamespace(
+        time=lambda:wall+clock.now-start,monotonic=lambda:clock.now))
     request=Request('https://i.pximg.net/generated.png')
     def wire(*_):
         attempts.append(1)
