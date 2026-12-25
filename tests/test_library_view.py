@@ -1,5 +1,6 @@
 """合成ライブラリのイベント結線。実画面の受入は別のbrowser/native検証で行う。"""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 from nicegui import Client, ui
@@ -29,6 +30,29 @@ async def library():
 
 def event_for(view):
     return SimpleNamespace(args=view._image_url)
+
+
+@pytest.mark.asyncio
+async def test_author_name_search_includes_authors_beyond_first_page(library):
+    view, services, client = library
+    works = tuple(replace(work, author_id=str(i), author_name=f'作家 {i:02}', view_count=0)
+                  for i, work in enumerate(services.library.works[:52]))
+    with client:
+        services.library = LibrarySnapshot(works)
+        view.reload()
+        initial = list(view.author_cards)
+        assert len(initial) == 50 and '51' not in initial
+
+        def search(serial, query):
+            view._search_input_changed(SimpleNamespace(args=dict(value=query, serial=serial)))
+
+        search(1, '未登録の作家')
+        assert not view.author_grid.props['cards']
+        search(2, '')
+        assert list(view.author_cards) == initial
+        search(3, works[51].display_author_name)
+        card, = view.author_grid.props['cards']
+        assert (card['work_id'], card['representative_id']) == ('51', works[51].work_id)
 
 
 @pytest.mark.asyncio
