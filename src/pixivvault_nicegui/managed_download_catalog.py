@@ -107,7 +107,7 @@ def _receipt(relative, receipt, digest):
 class ManagedDownloadCatalog:
     """Per-client pinned receipt snapshot; owner retains writer lifetime."""
 
-    def __init__(self, writer, receipts, *, snapshot=None):
+    def __init__(self, writer, receipts, *, snapshot=None, ai_types=None):
         self._writer = writer
         receipts = tuple(receipts)
         if snapshot is None and callable(getattr(writer, 'catalog_snapshot', None)):
@@ -142,7 +142,8 @@ class ManagedDownloadCatalog:
                           page_count=len(visible), tags=tuple(receipt["tags"]),
                           aspect_ratio=first["width"] / first["height"],
                           author_id=receipt["author_id"], bookmark_count=receipt.get("bookmark_count"),
-                          create_date=receipt["created_at"] or None, x_restrict=receipt["x_restrict"])
+                          create_date=receipt["created_at"] or None, x_restrict=receipt["x_restrict"],
+                          ai_type=(ai_types or {}).get((work_id, digest)))
             works[work_id] = LibraryWork(
                 art, receipt["author_id"], last_backup=receipt["saved_at"],
                 author_name=receipt["author_name"],
@@ -450,7 +451,9 @@ def build_managed_library(writer, *, snapshot=None):
             reader = getattr(writer, 'catalog_snapshot', None)
         snapshot = reader() if callable(reader) else None
     receipts = snapshot.receipts if snapshot is not None else writer.saved_receipts()
-    catalog = ManagedDownloadCatalog(writer, receipts, snapshot=snapshot)
+    from .saved_ai_metadata import read_ai_types
+    receipts = tuple(receipts)
+    catalog = ManagedDownloadCatalog(writer, receipts, snapshot=snapshot, ai_types=read_ai_types(writer, receipts))
     ordered = tuple(sorted(catalog.works.values(), key=lambda item: item.last_backup or "", reverse=True))
     capacities = {}
     if getattr(writer, 'author_storage', None) or getattr(writer, 'receipt_owner', None):

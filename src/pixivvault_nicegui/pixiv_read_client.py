@@ -2093,6 +2093,8 @@ class LivePixivReadClient:
                     "tags": tag_names, "thumb_url": thumb, "create_date": created,
                     "x_restrict": restrict,
                 }
+                if type(work.get('aiType')) is int and work['aiType'] in (0, 1, 2):
+                    row['ai_type'] = work['aiType']
                 if not for_save and work.get("profileImageUrl"):
                     try:
                         _validate_destination(work["profileImageUrl"], "image")
@@ -2451,10 +2453,12 @@ class LivePixivReadClient:
             except DestinationRejected:
                 raise InvalidPayload() from None
         from .bookmark_remote_adapter import RemoteBookmark, optional_bookmark_count
+        from .saved_ai_metadata import known
         return RemoteBookmark(wid, "illustration", "show", title, author_id,
                               author, tuple(tags), thumb, created, int(count),
                               art_type, restrict,
-                              bookmark_count=optional_bookmark_count(body.get("bookmarkCount")))
+                              bookmark_count=optional_bookmark_count(body.get("bookmarkCount")),
+                              ai_type=known(body.get("aiType")))
 
     def get_artwork_metadata_raw(self, work_id: str, expected_author_id: str) -> dict:
         """Read a saved illustration's detail metadata; never writes any catalog.

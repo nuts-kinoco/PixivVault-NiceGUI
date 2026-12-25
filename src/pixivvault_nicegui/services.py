@@ -4305,15 +4305,23 @@ class ApplicationServices:
                 return False
         return LegacyNovelPreviewImages(reader, urls, enabled)
 
+    @staticmethod
+    def saved_page_metadata_rows(rows, cancelled):
+        from .saved_ai_metadata import partial_display_ai
+        return partial_display_ai(rows, cancelled)
+
     def _publish_images(self, snapshot, records, *, reader=_CURRENT_IMAGE_READER, preview_urls=_CURRENT_IMAGE_READER) -> None:
         from .local_media_adapter import ReadonlyLocalMediaCatalog
         if getattr(self, '_managed_catalog_reader', self.managed_downloads) is not None:
             # The immutable publication cache was prepared off-loop. Reusing
             # its receipt data must not rescan files in this UI-thread method.
             from .managed_download_catalog import ManagedDownloadCatalog
+            works = {w.work_id: w.artwork.ai_type for w in getattr(self._managed_library_snapshot, 'works', ())}
+            flags = {(r['work_id'], sha): works[r['work_id']] for _, r, sha in self._managed_receipts
+                     if works.get(r['work_id']) is not None}
             local = ManagedDownloadCatalog(getattr(self, '_managed_catalog_reader', self.managed_downloads),
                                            self._managed_receipts,
-                                           snapshot=self._managed_catalog_snapshot)
+                                           snapshot=self._managed_catalog_snapshot, ai_types=flags)
             self._publish_managed_library(self._managed_library_snapshot, local,
                 self._managed_local_bookmarks, legacy_snapshot=self._legacy_library_snapshot,
                 legacy_local=self._legacy_local_bookmarks, records=records, reader=reader, preview_urls=preview_urls)

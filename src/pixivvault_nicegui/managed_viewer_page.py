@@ -237,5 +237,7 @@ def save_page(owner, work_id, page_no, page_count, author_id, load_record):
             folder.rename(final)
             _fsync_dir(pages)
             _, digest = _read(final, work_id, page_no, page_count, author_id, owner)
+        from .saved_ai_metadata import record_observation
+        record_observation(owner, work_id, digest, record.ai_type)
         return SavedViewerPage(work_id, page_no, page_count, relative, digest,
             f'viewer-pages/{name}/{filename}', False)

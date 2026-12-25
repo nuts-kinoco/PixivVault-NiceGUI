@@ -2265,6 +2265,8 @@ class ManagedPixivDownloads:
                 except JobRequestPaused:
                     # The nonparking check runs before any publication write.
                     continue
+            from .saved_ai_metadata import record_observation
+            record_observation(self, record.remote_id, digest, record.ai_type)
             self._cleanup_job_partials(job_id,record.remote_id)
             return relative
         except ManagedDownloadError as error:

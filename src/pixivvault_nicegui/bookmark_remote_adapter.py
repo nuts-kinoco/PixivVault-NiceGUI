@@ -8,7 +8,7 @@ be replaced; one failed route invalidates the entire candidate snapshot.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, InitVar
 from typing import Iterable, Protocol
 from urllib.parse import urlsplit
 import re
@@ -62,8 +62,20 @@ def _pximg_url(value: object, allowed_hosts: tuple[str, ...]) -> str:
     return value
 
 
+class _ObservedScalars:
+    __slots__ = ('_observed_ai',)
+
+
+class _ObservedAI:
+    # A local hint, not a member of legacy dataclass/asdict wire schemas.
+    # Using an InitVar with a readable descriptor also preserves the hint
+    # when dataclasses.replace constructs another in-memory selection.
+    def __get__(self, instance, owner=None):
+        return None if instance is None else instance._observed_ai
+
+
 @dataclass(frozen=True, slots=True)
-class RemoteBookmark:
+class RemoteBookmark(_ObservedScalars):
     remote_id: str
     kind: str
     visibility: str
@@ -80,6 +92,10 @@ class RemoteBookmark:
     viewed: bool | None = None
     bookmark_count: int | None = None
     first_view_url: str | None = None
+    ai_type: InitVar[int | None] = _ObservedAI()
+
+    def __post_init__(self, ai_type):
+        object.__setattr__(self, '_observed_ai', ai_type if type(ai_type) is int and ai_type in (0, 1, 2) else None)
 
     @property
     def work_id(self) -> str:
@@ -91,7 +107,7 @@ class RemoteBookmark:
         # novel kind and access restrictions remain in RemoteBookmark.
         return Artwork(self.work_id, self.title, self.author_name,
                        page_count=self.page_count, tags=self.tags, author_id=self.author_id,
-                       create_date=self.created_at, x_restrict=self.x_restrict, viewed=self.viewed,
+                       create_date=self.created_at, x_restrict=self.x_restrict, ai_type=self.ai_type, viewed=self.viewed,
                        bookmark_count=self.bookmark_count, thumbnail_url=self.thumbnail or None)
 
     @property
@@ -187,10 +203,12 @@ def parse_bookmark(source: object, *, kind: str, visibility: str, legacy_mask: b
     raw_restriction = source.get("x_restrict", 0)
     if type(raw_restriction) is not int or raw_restriction not in (0, 1, 2):
         raise ValueError("invalid content restriction")
+    from .saved_ai_metadata import known
     return RemoteBookmark(remote_id, kind, visibility, title, str(author_id),
                           name, tuple(raw_tags), preview, created, int(count),
                           raw_type, raw_restriction,
-                          bookmark_count=optional_bookmark_count(source.get("bookmark_count")))
+                          bookmark_count=optional_bookmark_count(source.get("bookmark_count")),
+                          ai_type=known(source.get("ai_type", source.get("aiType"))))
 
 
 def fetch_all_bookmarks(
