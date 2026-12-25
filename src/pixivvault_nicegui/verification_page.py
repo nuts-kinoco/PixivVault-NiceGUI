@@ -55,6 +55,7 @@ def is_html(data, headers, *, expect_json):
 class _VerificationPage(HTMLParser):
     challenge = False
     widget = False
+    placeholder = False
     javascript = False
 
     def handle_starttag(self, tag, attrs):
@@ -68,6 +69,8 @@ class _VerificationPage(HTMLParser):
         # A verification submission or challenge frame is stronger evidence
         # than a library, checkbox/anchor or widget on the login page.
         if (fields.get('id') in ('cf-challenge-running', 'cf-challenge-error')
+                or tag == 'script' and _platform_challenge(path)
+                and re.search(r'/orchestrate/chl_page(?:/|$)', path)
                 or tag == 'form' and (
                     _verification_path(path) or fields.get('id') == 'challenge-form'
                     or re.search(r'[?&]__cf_chl_[a-z_]+=', target))
@@ -77,9 +80,15 @@ class _VerificationPage(HTMLParser):
                         '/recaptcha/api2/bframe', '/recaptcha/enterprise/bframe')
                     or hcaptcha and re.search(r'[#?&]frame=challenge(?:&|$)', target))):
             self.challenge = True
+        # An error template may contain an empty mount or an input without
+        # ever loading a widget. Keep that evidence separate from its loader,
+        # frame or generated controls.
         if ({'g-recaptcha', 'h-captcha', 'cf-turnstile'} & set(fields.get('class', '').split())
+                or tag in ('input', 'form') and 'captcha' in (fields.get('id'), fields.get('name'))):
+            self.placeholder = True
+        if (fields.get('id', '').startswith('cf-chl-widget-')
                 or (tag in ('input', 'form') and
-                    any(fields.get(key) in ('captcha', 'g-recaptcha-response', 'h-captcha-response',
+                    any(fields.get(key) in ('g-recaptcha-response', 'h-captcha-response',
                                             'cf-turnstile-response') for key in ('id', 'name')))
                 or (tag in ('script', 'iframe') and (
                     _platform_challenge(path)
@@ -108,7 +117,7 @@ def verification_markers(prefix):
         parser.close()
     except (AssertionError, ValueError):
         pass
-    return parser.challenge, parser.widget
+    return parser.challenge, parser.widget, parser.placeholder
 
 
 def decode_prefix(data, encoding):

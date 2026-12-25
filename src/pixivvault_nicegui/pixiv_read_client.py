@@ -704,7 +704,12 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
             raise ResponseRejected()
         length = int(length)
     oversized = length is not None and length > limit
-    gzip_ok = encoding == "gzip" and request is not None and request.get_header("Accept-encoding") == "gzip"
+    # Some home responses arrive compressed even with the CSRF request's
+    # identity preference. Apply the same wire and expansion limits as JSON.
+    home_html = (expected == 'home' and headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+                 in ('text/html', 'application/xhtml+xml'))
+    gzip_ok = (encoding == "gzip" and request is not None
+               and (home_html or request.get_header("Accept-encoding") == "gzip"))
     unsupported = encoding not in ("", "identity") and not gzip_ok
     probe = error_only or oversized or unsupported
     if probe and not inspect:
@@ -724,9 +729,10 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     cap = PREFIX_LIMIT if probe else limit + 1
     checked = not inspect
     expect_json = expected in ('json', 'shaft')
+    home_widget = False
 
     def inspect_prefix():
-        nonlocal checked
+        nonlocal checked, home_widget
         checked = True
         if probe:
             prefix = decode_prefix(data.getvalue(), encoding)
@@ -737,20 +743,21 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
             if not is_html(data.getbuffer(), headers, expect_json=expect_json):
                 return False
             prefix = data.getvalue()[:PREFIX_LIMIT]
-        strong, widget = verification_markers(prefix)
+        strong, widget, placeholder = verification_markers(prefix)
         if expected == 'home':
-            # Home is HTML and can embed login widgets and JS Detections.
-            # Require verification-specific evidence even on an error page.
             if strong:
                 challenge()
-            if widget and status != 200:
-                # An error page with only an embedded widget is ambiguous.
-                # Preserve the actual refusal and do not retry this probe.
+            if error_only and (widget or placeholder):
+                if widget and not _recognized_home(prefix):
+                    challenge()
+                # A bare placeholder or a recognizable home still suppresses
+                # retries, but preserves the original HTTP refusal.
                 rejected = HTTPStatusRejected(status)
                 rejected.verification_pending = True
                 raise rejected
+            home_widget = widget or placeholder
             return False
-        if strong or widget or status == 200:
+        if strong or widget or placeholder or status == 200:
             # A 200 HTML page where JSON, an image or an archive was expected.
             challenge()
         return True
@@ -815,6 +822,10 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         raise IncompleteRead(b'')
     if getattr(response, "length", None) not in (None, 0):
         raise ResponseRejected()
+    # Identity can follow the widget beyond the inspected prefix. A broken
+    # read is not proof that the page lacks an identity or login link.
+    if home_widget and not _recognized_home(data.getvalue()):
+        challenge()
     return data.getvalue()
 
 
@@ -1098,6 +1109,10 @@ class _OwnedReadTransport(OwnedHTTPSPool):
 
 
 
+_LOGIN_TARGET = re.compile(
+    r'(?:(?:https:)?//(?:www|accounts)\.pixiv\.net)?/login(?:\.php)?/?(?:[?#].*)?', re.I)
+
+
 class _UserDataParser(HTMLParser):
     """Only the logged-in global user record is valid identity evidence."""
 
@@ -1108,6 +1123,7 @@ class _UserDataParser(HTMLParser):
         self._capture = False
         self._script_chunks: list[str] = []
         self.malformed = False
+        self.login_link = False
 
     def _identity_attributes(self, attrs, expected_id):
         ids = [value for key, value in attrs if key == "id"]
@@ -1122,7 +1138,11 @@ class _UserDataParser(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if self._capture:
             self.malformed = True
-        if tag == "meta":
+        if tag in ("a", "form"):
+            target = dict(attrs).get("href" if tag == "a" else "action")
+            if target and _LOGIN_TARGET.fullmatch(target.strip()):
+                self.login_link = True
+        elif tag == "meta":
             attributes = self._identity_attributes(attrs, "meta-global-data")
             if attributes is not None:
                 self.matches.append(attributes.get("content", ""))
@@ -1184,13 +1204,32 @@ def _next_identity(content: str) -> str:
     return _identifier(candidates[0])
 
 
-def _identity_from_home(data: bytes) -> str:
+def _parse_home(data: bytes) -> _UserDataParser:
     try:
         if type(data) is not bytes or len(data) > HTML_LIMIT:
             raise AuthenticationMissing()
         parser = _UserDataParser()
         parser.feed(data.decode("utf-8"))
         parser.close()
+        return parser
+    except (ValueError, TypeError, UnicodeError, RecursionError, AssertionError):
+        raise AuthenticationMissing() from None
+
+
+def _recognized_home(data: bytes) -> bool:
+    try:
+        parser = _parse_home(data)
+        return parser.login_link or bool(_parsed_identity(parser))
+    except AuthenticationMissing:
+        return False
+
+
+def _identity_from_home(data: bytes) -> str:
+    return _parsed_identity(_parse_home(data))
+
+
+def _parsed_identity(parser: _UserDataParser) -> str:
+    try:
         if (parser.malformed or parser._capture or
                 len(parser.matches) > MAX_IDENTITY_META or
                 len(parser.scripts) > MAX_IDENTITY_SCRIPTS or
