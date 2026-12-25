@@ -12,7 +12,7 @@ from .managed_network_stop_gate import (
 from .managed_network_stop_shared_scope import _file_identity_directory
 from .managed_stop_migration import (
     MigrationItemResult, MigrationPlan, MigrationRejected, MigrationResult, StopMigrationService,
-    _GATE, _bytes, _collect, _fingerprint, _hash, _now, _write_new,
+    _GATE, _bytes, _collect, _fingerprint, _hash, _now, _rename_new, _write_new,
 )
 
 
@@ -59,7 +59,16 @@ def _read(path):
 @_gate_storage_io('legacy STOP receipt not committed')
 def _append(path, data):
     if not path_entry_exists(path):
-        _write_new(path, data)
+        # Publish only a complete record: a cut-off write must not block every later retry.
+        temporary = path.with_name(path.name + '-' + uuid4().hex)
+        try:
+            _write_new(temporary, data)
+            try:
+                _rename_new(temporary, path)  # never replaces an existing record
+            except FileExistsError:
+                pass  # published by another writer; checked below
+        finally:
+            temporary.unlink(missing_ok=True)
     if _read(path) != data:
         raise ManagedNetworkGateStorageError('legacy STOP receipt mismatch')
 
