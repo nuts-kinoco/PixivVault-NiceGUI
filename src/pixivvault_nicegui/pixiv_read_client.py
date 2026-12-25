@@ -34,7 +34,7 @@ from .media_parity_policy import (
     MediaPayloadRejected, NovelDocument, parse_novel_detail,
 )
 from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, _EarlyObservedHTTPResponse, status_line_unverified
-from .verification_page import PREFIX_LIMIT, challenge_headers, decode_prefix, inspect_page, is_html
+from .verification_page import PREFIX_LIMIT, challenge_headers, decode_prefix, is_html, verification_markers
 from .retry_after import observe_retry_after
 from . import home_verification
 
@@ -790,10 +790,9 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     expect_json = expected in ('json', 'shaft')
     gzip_failure = None
     home_widget = False
-    ordinary_error = True
 
     def inspect_prefix():
-        nonlocal checked, home_widget, gzip_failure, ordinary_error
+        nonlocal checked, home_widget, gzip_failure
         checked = True
         if probe:
             if expected == 'home' and encoding == 'gzip':
@@ -807,14 +806,13 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
             if not is_html(data.getbuffer(), headers, expect_json=expect_json):
                 return False
             prefix = data.getvalue()[:PREFIX_LIMIT]
-        page = inspect_page(prefix, home_error=expected == 'home' and error_only)
+        strong, widget, placeholder = verification_markers(prefix)
         if expected == 'home':
-            if page.challenge:
+            if strong:
                 home_decide('strong')
-            home_widget = page.widget or page.placeholder
-            ordinary_error = page.ordinary_error
+            home_widget = widget or placeholder
             return False
-        if page.challenge or page.widget or page.placeholder or status == 200:
+        if strong or widget or placeholder or status == 200:
             # A 200 HTML page where JSON, an image or an archive was expected.
             challenge()
         return True
@@ -881,8 +879,7 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         if error_only:
             # Only a complete read (or a deliberate prefix cut) can establish
             # ambiguity. An interrupted error body retains its HTTP failure.
-            kind = 'widget' if home_widget else 'other' if ordinary_error else 'unreadable'
-            home_decide(gzip_failure or kind)
+            home_decide(gzip_failure or ('widget' if home_widget else 'other'))
             if 300 <= status < 400 and _LOGIN_TARGET.fullmatch(headers.get('Location', '').strip()):
                 raise AuthenticationMissing()
         elif length is not None and wire_bytes != length:

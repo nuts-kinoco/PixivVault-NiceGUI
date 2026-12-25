@@ -150,12 +150,12 @@ def test_selected_wait_keeps_longer_local_deadline_and_rechecks_replacement(nati
         pytest.fail('a new broken record reused the old deadline')
 
 
+# A written orchestration script is a certain challenge: see test_duet3_review2.
+# A script whose target cannot be read is an ordinary error, not a hold (M1).
 @pytest.mark.parametrize('code', [
-    rb'document.write("<script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"><\/script>")',
     b"s.setAttribute('src','https://challenges.cloudflare.com/turnstile/v0/api.js')",
     b's.src=`https://js.hcaptcha.com/1/api.js`',
     b"""document.writeln('<script src="https://www.google.com/recaptcha/api.js"><\\/script>')""",
-    b'const u=makeUrl(); load(u);',
 ])
 @pytest.mark.parametrize('status', [500, 503])
 def test_unknown_active_home_error_holds_followup_sends(tmp_path, monkeypatch, code, status):
@@ -176,6 +176,7 @@ def test_unknown_active_home_error_holds_followup_sends(tmp_path, monkeypatch, c
     b"""const help="widget.src='/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1'";""",
     b'var s=document.createElement("script");s.src="https://s.pximg.net/error.js";document.head.appendChild(s);',
     b"const help='example';window.ready=true;",
+    b'const u=makeUrl(); load(u);',
     b"a.src='/cdn-cgi/challenge-platform/h/b/scripts/jsd/main.js';",
     JSD.removeprefix(b'<script>').removesuffix(b'</script>').replace(b'c()', b'inject()'),
 ])

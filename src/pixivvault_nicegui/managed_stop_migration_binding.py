@@ -1,4 +1,6 @@
 """Read-only consumption of an atomically published migration association."""
+import os
+from .fs_paths import logical_path
 import json,hashlib
 from pathlib import Path
 from .managed_network_stop_gate import (
@@ -38,7 +40,11 @@ def verified_media(scope,root):
     root=Path(root)
     found=_association(scope,root.parent,strict=True)
     owner = getattr(scope, 'shared_owner', None)
-    selected = dict(getattr(owner, '_startup_histories', ())).get(str(root.absolute()))
+    # Services may pass the long-path form; histories are keyed by the profile's.
+    root = logical_path(root)
+    wanted = os.path.normcase(str(root.resolve()))
+    selected = next((value for key, value in getattr(owner, '_startup_histories', ())
+                     if os.path.normcase(str(logical_path(Path(key).resolve()))) == wanted), None)
     records = []
     if found is not None:
         owner,proof,association=found
