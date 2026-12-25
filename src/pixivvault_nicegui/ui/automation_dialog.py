@@ -48,6 +48,7 @@ def summaries(services):
     unknown_stop = any(record.get('stop_cause') == 'gate_unverified'
                        for record in records if record['phase'] == 'stopped')
     blocked = confirmed_stop or unknown_stop
+    deferred = getattr(getattr(services, 'native_profile', None), 'automatic_requests_deferred', False)
     blocked_state = '取得停止中' if confirmed_stop else '状態を確認できません'
     scheduler = services.managed_schedule_runner
     schedule = getattr(scheduler, 'display_state', None)
@@ -68,6 +69,8 @@ def summaries(services):
         periodic = Summary('未起動' if services.managed_downloads is not None else
                            '認証前に設定できます' if getattr(services, 'profile_root', None) is not None
                            and getattr(services, 'preferences', None) is not None else '利用不可')
+    elif deferred and not blocked:
+        periodic = Summary('次回起動まで自動取得を休止')
     elif schedule is None or getattr(services, '_scheduler_waiting_for_auth', False):
         periodic = Summary('認証・フォロー情報の確認待ち')
     else:
@@ -102,6 +105,8 @@ def summaries(services):
             state = '停止要求中（通信完了待ち）'
         elif running:
             state = '実行中'
+        elif deferred and not blocked:
+            state = '次回起動まで自動取得を休止'
         elif enabled is False:
             state = '停止（設定 OFF）'
         elif enabled is None:
@@ -114,7 +119,7 @@ def summaries(services):
             state = '停止しました'
         else:
             state = '要確認' if failure else '予定待ち'
-        next_display = None if enabled is False or auto_rate_stopped else getattr(auto, 'next_run_display', None)
+        next_display = None if deferred or enabled is False or auto_rate_stopped else getattr(auto, 'next_run_display', None)
         metadata = Summary(state, last, next_display, failure,
                            (blocked or auto_rate_stopped) and enabled is True, running)
     return {'scheduler': periodic, 'metadata': metadata}

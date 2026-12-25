@@ -20,7 +20,8 @@ async def test_selected_recovery_event_does_not_reinspect(recovery, monkeypatch,
     shared.gate.trip(status)
     if outcome == 'recovered':
         binding._cookie_expiry_coordinator = SimpleNamespace(
-            lock=Lock(), prepare_verified_recovery=lambda *a: nullcontext(lambda: None), close=lambda: None)
+            lock=Lock(), recovery_accounts=lambda: ('55',),
+            prepare_verified_recovery=lambda *a: nullcontext(lambda: None), close=lambda: None)
     if outcome == 'failed':
         responses[IDENTITY] = HTTPStatusRejected(401)
     client = Client(ui.page('/_401_event'))
@@ -256,8 +257,8 @@ async def test_new_stop_before_recovery_notification_is_preserved(recovery, monk
     shared.gate.trip(401)
     finished, release = Event(), Event()
     original = auth_recovery.recover_draft_auth
-    def delayed(*args):
-        uid = original(*args)
+    def delayed(*args, **kwargs):
+        uid = original(*args, **kwargs)
         finished.set()
         assert release.wait(10)
         return uid

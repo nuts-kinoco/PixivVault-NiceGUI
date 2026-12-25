@@ -464,6 +464,15 @@ def _author_unavailable_record(row):
 
 
 def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
+    return _parse_cookie_source(path, include_expired=False)
+
+
+def saved_cookie_account(path: Path) -> str | None:
+    """An expired selection can still identify its owner, but cannot be sent."""
+    return _parse_cookie_source(path, include_expired=True)[1]
+
+
+def _parse_cookie_source(path, *, include_expired):
     try:
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise CookieSourceRejected()
@@ -481,7 +490,7 @@ def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
             warnings.simplefilter("ignore")
             source._really_load(
                 io.StringIO(raw.decode("utf-8-sig"), newline=None),
-                "<memory>", ignore_discard=True, ignore_expires=False,
+                "<memory>", ignore_discard=True, ignore_expires=include_expired,
             )
         cookies = CookieJar(policy=_FrozenCookiePolicy())
         claimed_id: str | None = None
@@ -490,7 +499,7 @@ def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
             domain = cookie.domain.lower().lstrip(".")
             if domain not in {"pixiv.net", "www.pixiv.net"}:
                 continue
-            if cookie.is_expired(now):
+            if not include_expired and cookie.is_expired(now):
                 continue
             if not cookie.name or not cookie.value:
                 continue
@@ -1311,13 +1320,16 @@ class LivePixivReadClient:
 
     def _get_once(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
+        from .managed_network_stop_gate import _account_tag, _stop_account
         from .native_get_drain import owns_shared_get
         transport = self._transport if display_transport is None else display_transport
         gates = getattr(transport, '_notice_gates', None)
         # The returned transport can still own a deferred 403 intent. Keep
         # the Native close lease through its settlement and STOP transfer.
         lifetime = owns_shared_get() if gates is not None and gates[1] is not None else nullcontext()
-        with lifetime:
+        uid = (getattr(self, '_verified_identity', None) or getattr(self, '_identity_owner', None)
+               or getattr(self, '_cookie_user_id', None))
+        with lifetime, (_stop_account(_account_tag(uid)) if uid is not None else nullcontext()):
             return self._get_once_impl(kind, url, deadline=deadline, capture_cookies=capture_cookies,
                                        csrf_home=csrf_home, display_cdn=display_cdn,
                                        display_transport=display_transport)
@@ -1679,8 +1691,12 @@ class LivePixivReadClient:
                     self._invalidate_identity_locked()
                     raise AuthenticationMissing()
         pending_expiry = []
-        body = self._json("identity", API_ORIGIN + "/ajax/user/extra", deadline=deadline,
-                          _deferred=pending_expiry)
+        # Even an opaque session has a known principal by the second GET.
+        # This is only a constraint on recovery, not proof of authentication.
+        from .managed_network_stop_gate import _account_tag, _stop_account
+        with _stop_account(_account_tag(actual)):
+            body = self._json("identity", API_ORIGIN + "/ajax/user/extra", deadline=deadline,
+                              _deferred=pending_expiry)
         if not isinstance(body, dict):
             raise AuthenticationMissing()
         # Some API variants expose a user ID; the legacy endpoint is also

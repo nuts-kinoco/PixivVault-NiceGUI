@@ -21,6 +21,8 @@ from .managed_network_stop_gate import (
     _http_gate_rejection,
     _run_gate_cleanup,
     _serial_stop_turn,
+    _STOP_ACCOUNT,
+    _stop_account,
     _report_stop_authority,
     _trip_before_admission,
 )
@@ -119,7 +121,7 @@ def transfer_current_local_stop(local_gate, shared_gate, *, expected_revision=No
         state = local_gate._snapshot_locked()
         if not state.blocked or (expected_revision is not None and state.revision != expected_revision):
             return False
-        with _report_stop_authority('shared'):
+        with _report_stop_authority('shared'), _stop_account(state.account_tag):
             shared_gate.trip(state.status_code)
         return True
 
@@ -139,9 +141,14 @@ def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
             else:
                 with local_gate._exclusive(), shared_gate._exclusive():
                     state = shared_gate._snapshot_locked()
+                    # The shared refusal still blocks this request. Copying
+                    # another account's denial would strand the observing
+                    # profile after the original owner cleared the shared gate.
+                    if state.account_tag is not None and _STOP_ACCOUNT.get() not in (None, state.account_tag):
+                        return
                     copied = state.status_code == stopped.status_code and state.revision == stopped.gate_revision
                     if copied:
-                        with _report_stop_authority('local'):
+                        with _report_stop_authority('local'), _stop_account(state.account_tag):
                             local_gate._trip_locked(stopped.status_code)
         except ManagedNetworkGateStorageError as error:
             _attach_gate_cleanup(stopped, error)

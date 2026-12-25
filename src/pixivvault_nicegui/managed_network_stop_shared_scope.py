@@ -197,7 +197,7 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
     _prioritize_terminal_stop = True
 
     def __init__(self, path: Path):
-        super().__init__(path)
+        super().__init__(path, bind_account=True)
         self.inflight_path = self.path.with_name(_INFLIGHT_FILE)
 
     def _has_inflight(self) -> bool:

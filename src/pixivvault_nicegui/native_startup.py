@@ -285,6 +285,8 @@ class NativeProfileBinding:
                                 and callable(getattr(store, 'snapshot', None)) else launch_snapshot)
         self._auth_profile_revision = None if self.launch_snapshot is None else self.launch_snapshot.revision
         self._recovery_restart_required = False
+        self.automatic_requests_deferred = False
+        self._legacy_confirmation = None
         self._header_cookie_saved_not_applied = False
         self._closed = False
         self._closing = Event()
@@ -485,6 +487,17 @@ class NativeProfileBinding:
         return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) is not None
                    for scope in (local, shared))
 
+    def defer_cookie_import(self):
+        """Keep a denial recovery selection out of the ordinary save/reload path."""
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError
+        if not (self.auth_stop_required and self.auth_shared_stop_required):
+            return False
+        try:
+            return any(scope is not None and scope.gate.snapshot().status_code in (403, 429)
+                       for scope in (self.managed_network_stop_scope, self.shared_network_stop_scope))
+        except ManagedNetworkGateStorageError:
+            return True
+
     def can_check_auth_recovery(self):
         """Inspect both STOP authorities without authorizing a request."""
         local = self.managed_network_stop_scope
@@ -513,6 +526,7 @@ class NativeProfileBinding:
                                  pick_folder=self.pick_folder,
                                  pick_model=self.pick_model,
                                  verify_auth=self.check_selected_authentication if allow_auth else None)
+        view.defer_cookie_import = self.defer_cookie_import
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
@@ -595,6 +609,8 @@ class NativeProfileBinding:
                     and not self._header_cookie_saved_not_applied
                     and not self.cookie_replaced_since_launch())):
             self._publish_auth(result, False, identity=identity)
+        if self.automatic_requests_deferred:
+            return result
         if result.code in ('recovered', 'recovered_restart'):
             if result.code == 'recovered' or self.apply_profile_settings is None:
                 self._spawn(self.followup.after_confirmed(
@@ -622,7 +638,8 @@ class NativeProfileBinding:
     async def _check_authentication_with_identity(self, cookie_file, *, imported=False, publish=True, manual=False,
                                                    ordinary_startup=False, startup_followup=None):
         async with self._auth_lock:
-            if self._closed or self._applying_profile:
+            if (self._closed or self._applying_profile
+                    or (startup_followup is not None and self.automatic_requests_deferred)):
                 from .native_auth_result import NativeAuthResult
                 return NativeAuthResult('closed'), None
             stopped = Event()
@@ -959,7 +976,7 @@ class NativeProfileBinding:
         self._refresh_running = True
         try:
             while True:
-                if self._closed or self._applying_profile:
+                if self._closed or self._applying_profile or self.automatic_requests_deferred:
                     return
                 cookie = self._configured_cookie()
                 if cookie is None:
@@ -983,6 +1000,8 @@ class NativeProfileBinding:
                         result, identity = await self._check_authentication_with_identity(
                         cookie, imported=imported, ordinary_startup=startup and not imported,
                         startup_followup=startup_followup)
+                    if self.automatic_requests_deferred:
+                        return
                     if (startup and not imported and not self._applying_profile and not self._startup_extract_done
                             and self._extraction_wanted(result, cookie, identity)):
                         # Original: only the startup check tries the browser, once.
@@ -1039,11 +1058,11 @@ class NativeProfileBinding:
 
     def request_cookie_check(self, *, imported=True):
         """Schedule a header check from any thread; never blocks or connects inline."""
-        if self._closed:
+        if self._closed or self.automatic_requests_deferred:
             return
 
         def schedule():
-            if self._closed:
+            if self._closed or self.automatic_requests_deferred:
                 return
             if (imported and self.apply_profile_settings is not None
                     and self.launch_snapshot.cookie_file is None):
@@ -1081,7 +1100,7 @@ class NativeProfileBinding:
         """Once per process, only for a STOP-fenced native profile."""
         if self.startup_auth_task is not None:
             return self.startup_auth_task
-        if (self._closed or self._applying_profile or not self.auth_stop_required
+        if (self._closed or self._applying_profile or self.automatic_requests_deferred or not self.auth_stop_required
                 or self.auth_startup_result is not None):
             return None
         try:
@@ -1126,15 +1145,57 @@ class NativeProfileBinding:
         return result.ok
 
     def _recover_selected_auth(self, scope, shared_owner, cookie_file, stopped, committing):
-        from .managed_network_stop_auth_recovery import recover_draft_auth
-        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkGateStorageError
+        from .managed_network_stop_auth_recovery import (
+            LegacyAccountConfirmationRequired, RecoveryAccountMismatch, recover_draft_auth,
+        )
+        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkGateStorageError, _account_tag
         from .native_auth_result import NativeAuthResult
-        from .pixiv_read_client import ClientClosed
+        from .pixiv_read_client import ClientClosed, CookieSourceRejected, saved_cookie_account
         from .auth_status import cookie_days_left
 
         previous = self.store.snapshot()
         coordinator = self._cookie_expiry_coordinator
         installed, days, cleared_shared_revision = False, None, None
+        denial = False
+        prior_confirmation, self._legacy_confirmation = self._legacy_confirmation, None
+
+        def denial_owner(local, shared, proof):
+            nonlocal denial
+            denial = True
+            tags = {local.account_tag, shared.account_tag, _account_tag(self.auth_status.status.user_id)}
+            if previous.cookie_file is not None:
+                try:
+                    tags.add(_account_tag(saved_cookie_account(previous.cookie_file)))
+                except CookieSourceRejected:
+                    pass  # Missing/obsolete files alone cannot prove ownership.
+            if coordinator is not None:
+                tags.update(_account_tag(uid) for uid in coordinator.recovery_accounts())
+            active = getattr(getattr(self, '_shared_event_services', None), 'live_client', None)
+            if active is not None and not getattr(active, '_closed', False):
+                tags.update(_account_tag(getattr(active, key, None))
+                            for key in ('_verified_identity', '_identity_owner', '_cookie_user_id'))
+            provider = self.followup.store_provider
+            following = provider() if provider is not None else None
+            if following is not None:
+                from .following_sync import FollowingSyncStore
+                if isinstance(following, FollowingSyncStore):
+                    # Do not wait on a sync holding its lock across a gate check.
+                    if not following._lock.acquire(blocking=False):
+                        raise ManagedNetworkGateBusy('following owner busy')
+                    locks.callback(following._lock.release)
+                tags.add(_account_tag(following.last_synced_account()))
+            tags.discard(None)
+            if len(tags) > 1:
+                raise RecoveryAccountMismatch()
+            if tags:
+                return tags.pop()
+            # No owner exists in the old record or profile. Require a second
+            # explicit press for this exact selection and unchanged revisions.
+            confirmation = (scope, shared_owner, local, shared, previous.revision, proof)
+            if prior_confirmation != confirmation:
+                self._legacy_confirmation = confirmation
+                raise LegacyAccountConfirmationRequired()
+            return None
 
         def checkpoint():
             if (self._closing.is_set() or stopped.is_set()
@@ -1159,6 +1220,10 @@ class NativeProfileBinding:
                     raise ManagedNetworkGateStorageError('verified credential selection changed')
                 install = (readers.enter_context(coordinator.prepare_verified_recovery(
                     observed, uid, local_revision, shared_revision)) if coordinator is not None else None)
+                if denial:
+                    # Set this before opening either gate, including for timers
+                    # already running when the denial was received.
+                    self.automatic_requests_deferred = True
                 yield
                 if install is not None:
                     install()
@@ -1181,13 +1246,20 @@ class NativeProfileBinding:
                 if not coordinator.lock.acquire(blocking=False):
                     raise ManagedNetworkGateBusy('credential readers busy')
                 locks.callback(coordinator.lock.release)
-            uid = recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, committing)
+            try:
+                uid = recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, committing,
+                                         denial_owner=denial_owner)
+            except RecoveryAccountMismatch:
+                return NativeAuthResult('recovery_account_mismatch'), None
+            except LegacyAccountConfirmationRequired:
+                return NativeAuthResult('confirm_legacy_account'), None
         if uid is not None:
             try:
                 self.recovered_401.publish(cleared_shared_revision)
             except Exception:
                 pass
-            return NativeAuthResult('recovered' if installed else 'recovered_restart'), (uid, days)
+            return NativeAuthResult('recovered' if installed else 'recovered_restart',
+                                    automatic_deferred=self.automatic_requests_deferred), (uid, days)
         return None
 
     def _ordinary_startup_owner(self, cookie):
@@ -1369,7 +1441,8 @@ class NativeProfileBinding:
                 needs_restart = (committing is not None and self._recovery_restart_required
                                  and self._configured_cookie() == cookie_file)
                 code = 'recovered_restart' if needs_restart else 'verified'
-                return NativeAuthResult(code), (uid, cookie_days_left(cookie_file))
+                return NativeAuthResult(code, automatic_deferred=self.automatic_requests_deferred), (
+                    uid, cookie_days_left(cookie_file))
         except ClientClosed:
             return NativeAuthResult('closed'), None
         except NativeProfileConflict:

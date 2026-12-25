@@ -60,6 +60,8 @@ class NativeProfileView:
         self.move_profile_storage = None
         self.consume_profile_notice = None
         self.import_cookie = None
+        self.defer_cookie_import = None
+        self._recovery_draft = False
         self.apply_profile_settings = None
         self.move_dialog = None
         self.move_storage_button = None
@@ -209,6 +211,7 @@ class NativeProfileView:
         except NativeProfileError:
             self.snapshot = None
         self.draft_cookie = self.snapshot.cookie_file if self.snapshot else None
+        self._recovery_draft = False
         self.draft_parent = self.snapshot.save_parent if self.snapshot else None
         self.draft_model = self.snapshot.similarity_model_file if self.snapshot else None
         self.model_value = self.model_button = self.provider_select = self.auto_switch = None
@@ -480,7 +483,13 @@ class NativeProfileView:
         value = await self._choose(self.pick_file)
         if value is None:
             return
-        if self.import_cookie is not None:
+        epoch = self._epoch
+        defer = (self.defer_cookie_import is not None
+                 and await asyncio.to_thread(self.defer_cookie_import))
+        if epoch != self._epoch or not self._can_edit() or self.editing_busy:
+            return
+        self._recovery_draft = defer
+        if self.import_cookie is not None and not defer:
             def saved(snapshot):
                 self._set_snapshot(snapshot)
                 self.draft_cookie = snapshot.cookie_file
@@ -495,6 +504,9 @@ class NativeProfileView:
         self.draft_cookie = value
         self._auth_revision += 1
         self._sync_values()
+        if defer:
+            self.status.set_text('停止時と同じアカウントのCookieを選び、「選択したCookieの認証を確認」を押してください。')
+            await self.refresh_recovery_button()
 
     async def choose_folder(self) -> None:
         value = await self._choose(self.pick_folder)
@@ -768,6 +780,8 @@ class NativeProfileView:
         values = dict(cookie_file=self.draft_cookie, save_parent=self.draft_parent,
                       similarity_model_file=self.draft_model,
                       similarity_provider=self.provider_select.value)
+        if self._recovery_draft:
+            values.pop('cookie_file')
         return {key: value for key, value in values.items() if value != getattr(self.snapshot, key)}
 
     def capture_draft(self):
@@ -956,13 +970,15 @@ class NativeProfileView:
                                 and replace(current, revision=self.snapshot.revision,
                                             cookie_file=self.snapshot.cookie_file) == self.snapshot):
                             self._set_snapshot(current)
+                            self._recovery_draft = False
                 self.status.set_text(result.message if type(result) is NativeAuthResult else
                     '認証を確認できました。' if ok else '認証を確認できませんでした。')
                 self._sync_values()
                 if self.recovery_available is not None:
                     await self.refresh_recovery_button()
         if (self.apply_profile_settings is not None and type(result) is NativeAuthResult
-                and result.code == 'recovered_restart' and self._active and self._epoch == epoch
+                and result.code == 'recovered_restart' and not result.automatic_deferred
+                and self._active and self._epoch == epoch
                 and self.snapshot.cookie_file == chosen):
             await self._apply_settings(lambda: self.apply_profile_settings(self.snapshot))
         return ok

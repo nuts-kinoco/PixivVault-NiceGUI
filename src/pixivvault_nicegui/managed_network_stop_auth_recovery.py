@@ -6,7 +6,7 @@ from urllib.error import HTTPError
 
 from .managed_network_stop_gate import (
     ManagedNetworkGateStorageError, _http_gate_rejection,
-    _report_stop_authority, _attach_gate_cleanup,
+    _report_stop_authority, _attach_gate_cleanup, _account_tag, _stop_account,
 )
 from .frozen_source_pin import FrozenSourceError, _open_held
 from .managed_network_stop_profile_scope import _require_native_stop_owner
@@ -16,6 +16,14 @@ from .pixiv_read_client import (
     API_ORIGIN, ClientClosed, CookieSourceRejected, HTTPStatusRejected, PixivReadError,
 )
 from .request_policy import request_scope
+
+
+class RecoveryAccountMismatch(Exception):
+    """The selected account cannot clear this denial."""
+
+
+class LegacyAccountConfirmationRequired(Exception):
+    """No historical account is available for comparison."""
 
 
 @contextmanager
@@ -39,12 +47,13 @@ def _pin_cookie(path):
                 raise CookieSourceRejected() from None
 
         check()
-        yield check
+        yield check, (path, pinned.st_dev, pinned.st_ino, pinned.st_size, pinned.st_mtime_ns)
     finally:
         os.close(descriptor)
 
 
-def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commit_started):
+def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commit_started, *,
+                       denial_owner=None):
     """Return the verified ID, or None when ordinary authentication applies."""
     from .managed_network_stop_reader import create_exact_managed_read_client
 
@@ -64,18 +73,35 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
 
         with _report_stop_authority('shared'):
             previous = shared_owner._inspect_inflight_locked(shared_state, for_auth=True)
-        # Fence other profiles before attempting confirmation. If interrupted
-        # after clearing local, shared still fences every guarded route.
-        if not shared_state.blocked:
-            shared_state = shared._trip_locked(local_state.status_code)
-        if not local_state.blocked:
-            local_state = local._trip_locked(shared_state.status_code)
-
-        check_cookie = pins.enter_context(_pin_cookie(cookie_file))
+        denial = any(state.status_code in (403, 429) for state in (local_state, shared_state))
+        if not denial:
+            # Preserve the existing 401 fence even for a malformed draft.
+            if not local_state.blocked:
+                local_state = local._trip_locked(401)
+            if not shared_state.blocked:
+                shared_state = shared._trip_locked(401)
+        check_cookie, proof = pins.enter_context(_pin_cookie(cookie_file))
         urls = iter((API_ORIGIN + '/', API_ORIGIN + '/ajax/user/extra'))
         with create_exact_managed_read_client(cookie_file, local) as reader:
             if not any(cookie.name == 'PHPSESSID' for cookie in reader._cookies):
                 raise CookieSourceRejected()
+            expected = None
+            if denial:
+                if denial_owner is None:
+                    raise RecoveryAccountMismatch()
+                expected = denial_owner(local_state, shared_state, proof)
+                if (expected is not None and reader._cookie_user_id is not None
+                        and _account_tag(reader._cookie_user_id) != expected):
+                    raise RecoveryAccountMismatch()
+
+            # Fence both owners before the first GET. A copied STOP belongs
+            # to the original request, never to the draft being tried.
+            if not shared_state.blocked:
+                with _stop_account(local_state.account_tag):
+                    shared_state = shared._trip_locked(local_state.status_code)
+            if not local_state.blocked:
+                with _stop_account(shared_state.account_tag):
+                    local_state = local._trip_locked(shared_state.status_code)
             raw_transport = reader._transport.transport
             if previous is not None:
                 # Make room for a new intent without losing the old response.
@@ -133,6 +159,8 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
             reader._transport = confirm
             with request_scope(checkpoint=checkpoint, allow_retry=False):
                 uid = reader.require_identity()
+            if expected is not None and _account_tag(uid) != expected:
+                raise RecoveryAccountMismatch()
 
         if reader.shutdown_unverified:
             raise ManagedNetworkGateStorageError('authentication HTTPS cleanup unverified', authority='shared')

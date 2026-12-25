@@ -256,7 +256,10 @@ def test_settings_button_applies_saved_cookie_to_same_account_readers(recovery, 
             assert await view.check_auth()
             await asyncio.gather(*binding._background_tasks)
             assert view.snapshot.cookie_file == chosen
-            assert '取得を再開できます' in view.status.text
+            if status == 401:
+                assert '取得を再開できます' in view.status.text
+            else:
+                assert '次回起動' in view.status.text and view.status.text.count('。') == 1
             view.close()
 
     try:
@@ -268,7 +271,8 @@ def test_settings_button_applies_saved_cookie_to_same_account_readers(recovery, 
             shared.gate.trip(status)
             asyncio.run(confirm())
             assert sends == [HOME, IDENTITY]
-            assert ready == [('55', store)]
+            # Only 401 may release the timer. A manual GET must still work below.
+            assert ready == ([('55', store)] if status == 401 else [])
             assert reader.require_identity() == '55'
             assert reader._transport.cookie_path == chosen
             reader._get('identity', IDENTITY, deadline=time.monotonic() + 2)

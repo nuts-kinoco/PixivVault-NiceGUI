@@ -212,7 +212,7 @@ class ManagedProfileNetworkStopScope(ManagedNetworkStopIntegration):
         # blocked on the next start; never auto-delete or reinitialize it.
         self.root = root
         self.profile_identity = profile_identity
-        self.gate = ManagedNetworkStopGate(gate_path)
+        self.gate = ManagedNetworkStopGate(gate_path, bind_account=True)
         self.shared_owner = None
 
     def require_allowed(self) -> None:
