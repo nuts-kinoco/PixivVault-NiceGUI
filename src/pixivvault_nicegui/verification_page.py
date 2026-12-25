@@ -15,6 +15,53 @@ _RECAPTCHA_HOSTS = ('www.google.com', 'www.recaptcha.net', 'www.gstatic.com', 'r
 _CF_PLATFORM = '/cdn-cgi/challenge-platform/'
 
 
+# Look only for literal script loads; never evaluate JavaScript or fetch a URL.
+_JS_TOKEN = re.compile(
+    r"""(?P<skip>\s+|//[^\r\n\u2028\u2029]*|/\*.*?(?:\*/|\Z))"""
+    r"""|(?P<string>"(?:[^"\\]|\\.)*(?:"|\Z)|'(?:[^'\\]|\\.)*(?:'|\Z))"""
+    r"""|(?P<template>\x60(?:[^\x60\\]|\\.)*(?:\x60|\Z))|[\w$]+|.""", re.DOTALL)
+_INLINE_HINT = re.compile('challenge|captcha|turnstile', re.IGNORECASE)
+
+
+class _WrittenScripts(HTMLParser):
+    """Inspect static script src attributes inside a literal document.write."""
+    def __init__(self):
+        super().__init__()
+        self.sources = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == 'script':
+            self.sources.extend(value for key, value in attrs if key == 'src' and value)
+
+
+def _inline_script_sources(data):
+    # Tokens in comments or nested in another string cannot be a load operation.
+    # Keep at most four operator/identifier tokens; string content is opaque
+    # except for an actual src assignment, literal import or literal markup sink.
+    tail = ()
+    for match in _JS_TOKEN.finditer(data):
+        kind, token = match.lastgroup, match[0]
+        if kind == 'skip':
+            continue
+        if kind == 'string':
+            if len(token) > 1 and token[-1] == token[0]:
+                value = token[1:-1].replace(r'\/', '/')
+                if tail[-3:] == ('.', 'src', '=') or tail[-2:] == ('import', '('):
+                    yield value
+                elif tail == ('document', '.', 'write', '('):
+                    markup = _WrittenScripts()
+                    try:
+                        markup.feed(value)
+                        markup.close()
+                    except (AssertionError, ValueError):
+                        pass
+                    yield from markup.sources
+            token = ''  # never turn the contents into executable tokens
+        elif kind == 'template':
+            token = ''
+        tail = (*tail[-3:], token)
+
+
 def _target(value):
     try:
         target = urlsplit(value)
@@ -99,8 +146,18 @@ class _VerificationPage(HTMLParser):
             self.widget = True
 
     def handle_data(self, data):
-        if self.cdata_elem == 'script' and self.javascript and _CF_SCRIPT.search(data):
+        if self.cdata_elem != 'script' or not self.javascript:
+            return
+        if _CF_SCRIPT.search(data):
             self.challenge = True
+        if _INLINE_HINT.search(data):
+            # Reuse precisely the existing static script rules: orchestration
+            # is strong evidence, a widget loader alone retains widget semantics.
+            sources = _VerificationPage()
+            for src in _inline_script_sources(data):
+                sources.handle_starttag('script', [('src', src)])
+            self.challenge |= sources.challenge
+            self.widget |= sources.widget
 
     def close(self):
         # HTMLParser keeps an unfinished script buffered even after close().
