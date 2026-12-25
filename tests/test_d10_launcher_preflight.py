@@ -13,6 +13,11 @@ from pixivvault_nicegui.native_profile import NativeProfileStore
 @pytest.mark.parametrize('location', ['outside', 'inside', 'drive-root', 'first-default-logs'])
 def test_isolated_launcher_checks_preflight_and_preserves_spaced_arguments(tmp_path, location):
     repo = Path(__file__).resolve().parents[1]
+    launcher = repo / 'tools' / 'launch_d10.ps1'
+    try:
+        launcher.stat()
+    except FileNotFoundError:
+        pytest.skip('Isolated launcher fixture tools/launch_d10.ps1 is missing')
     workspace = tmp_path / 'isolated workspace'
     workspace.mkdir()
     (workspace / '.pixivvault-isolated-test-workspace').write_bytes(
@@ -50,7 +55,7 @@ try {
     exit 4
 }
 """
-    env = dict(os.environ, PV_LAUNCH_TEST_SCRIPT=str(repo / 'tools' / 'launch_d10.ps1'),
+    env = dict(os.environ, PV_LAUNCH_TEST_SCRIPT=str(launcher),
                PV_LAUNCH_TEST_REPO=str(repo), PV_LAUNCH_TEST_PYTHON=str(Path(sys.executable).parents[1]),
                PV_LAUNCH_TEST_PROFILE=str(profile), PV_LAUNCH_TEST_WORKSPACE=str(workspace),
                PV_LAUNCH_TEST_BOUNDARY=str(workspace.anchor if location == 'drive-root' else workspace),

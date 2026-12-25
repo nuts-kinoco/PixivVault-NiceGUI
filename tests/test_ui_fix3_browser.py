@@ -134,18 +134,31 @@ def test_dialog_focus_ring_tab_cycle_and_escape(browser_page, tmp_path):
     expect(page.get_by_test_id('job-delete').first).to_be_focused()
 
 
-@pytest.mark.parametrize('application', ['delete'], indirect=True, scope='module')
+@pytest.mark.parametrize('application', ['delete'], indirect=True, scope='function')
 def test_queue_delete_moves_focus_after_row_is_removed(browser_page):
     page, expect, _ = browser_page
-    opener = page.get_by_test_id('job-delete').first
-    job = opener.get_attribute('data-job-id')
-    opener.press('Enter')
-    confirm = page.get_by_test_id('job-delete-confirm')
-    expect(confirm).to_be_visible()
-    page.keyboard.press('Tab')
-    expect(confirm).to_be_focused()
-    page.keyboard.press('Enter')
-    expect(page.locator(f'[data-testid=job-delete][data-job-id={json.dumps(job)}]')).to_have_count(0)
+    # Each theme starts with both rows. A surviving neighbor takes priority.
+    buttons = page.get_by_test_id('job-delete')
+    expect(buttons).to_have_count(2)
+    first, second = (buttons.nth(i).get_attribute('data-job-id') for i in range(2))
+    assert first and second and first != second
+
+    def delete(job):
+        button = page.locator(f'[data-testid=job-delete][data-job-id={json.dumps(job)}]')
+        button.press('Enter')
+        confirm = page.get_by_test_id('job-delete-confirm')
+        expect(confirm).to_be_visible()
+        page.keyboard.press('Tab')
+        expect(confirm).to_be_focused()
+        page.keyboard.press('Enter')
+        expect(button).to_have_count(0)
+
+    delete(first)
+    expect(buttons).to_have_count(1)
+    expect(buttons).to_have_attribute('data-job-id', second)
+    expect(buttons).to_be_focused()
+    delete(second)
+    expect(buttons).to_have_count(0)
     expect(page.get_by_test_id('queue-select-mode')).to_be_focused()
 
 

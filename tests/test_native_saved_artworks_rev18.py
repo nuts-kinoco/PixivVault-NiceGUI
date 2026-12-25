@@ -160,7 +160,9 @@ def test_unknown_and_corrupt_old_locations_never_become_valid_proofs(tmp_path):
     snapshot, gallery, _ = history.build(None)
     try:
         assert snapshot.works == ()
-        assert history.unavailable_count == 2
+        assert history.unavailable_count == 1  # Only c is an unavailable location.
+        assert [(item.work_id, item.reason) for item in gallery.unreadable_works] == [
+            ('123', 'ページ破損')]
         assert history.reusable(record()) is None
     finally:
         gallery.close()

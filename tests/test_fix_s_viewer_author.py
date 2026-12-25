@@ -45,14 +45,16 @@ async def test_library_viewer_author_from_legacy_database(tmp_path, author_id):
             view.open_page('demo-0001', 0)
             assert view._viewer_state.viewer_open
             handler = next(x.handler for x in view.viewer.author_button._event_listeners.values() if x.type == 'click')
-            assert view.viewer.author_button.enabled
-            await handler(None)
+            assert view.viewer.author_button.enabled is bool(author_id)
+            assert view.viewer.context_items['author'].enabled is bool(author_id)
             if author_id:
-                assert view._author_browser is not None and view._author_browser.visible
-                assert reader.authors == [('91', 'interactive')]
+                await handler(None)
+                assert not view._viewer_state.viewer_open
+                assert view.state.selected_author_id == '91'
             else:
-                assert '作者IDが不明' in view.viewer.action_status.text
-                assert view.viewer.action_status.visible
+                assert view._viewer_state.viewer_open
+            assert view._author_browser is None
+            assert reader.authors == []
             view.close()
     finally:
         client.delete()
@@ -79,8 +81,10 @@ async def test_library_viewer_opens_saved_author_without_public_reader(tmp_path)
             assert view.viewer.author_button.enabled
             handler = next(x.handler for x in view.viewer.author_button._event_listeners.values() if x.type == 'click')
             await handler(None)
-            assert view._author_browser is not None and view._author_browser.visible
-            assert view._author_browser._shelf_mode == 'saved'
+            assert not view._viewer_state.viewer_open
+            assert view.state.selected_author_id == '91'
+            assert 'Author の作品 1 件' in view.detail_title.text
+            assert view._author_browser is None
             view.close()
     finally:
         client.delete()
@@ -126,10 +130,15 @@ def test_library_author_click_in_edge(tmp_path):
                             raise
                         time.sleep(.2)
                 page.get_by_test_id('library-author-open').first.click(timeout=10000)
-                page.locator('.pv-library-page-card').first.click(timeout=10000)
+                card = page.locator('.pv-library-page-card').first
+                card.click(timeout=10000)
+                viewer = page.locator('.pv-viewer-overlay')
+                viewer.wait_for(state='visible', timeout=10000)
                 page.get_by_test_id('viewer-author-open').click(timeout=10000)
-                page.get_by_test_id('author-browse-overlay').wait_for(state='visible', timeout=10000)
-                assert page.get_by_test_id('author-tab-saved').get_attribute('aria-pressed') == 'true'
+                viewer.wait_for(state='hidden', timeout=10000)
+                card.wait_for(state='visible', timeout=10000)
+                assert 'Author の作品 1 件' in page.get_by_test_id('library-detail-heading').inner_text()
+                assert not page.get_by_test_id('author-browse-overlay').is_visible()
             finally:
                 browser.close()
     finally:

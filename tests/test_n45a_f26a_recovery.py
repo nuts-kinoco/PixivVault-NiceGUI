@@ -72,6 +72,7 @@ async def test_failed_then_correct_authentication_discards_old_input(tmp_path,mo
         cleared=failed_input.value=='' and dialog.password.value==''
         assert cleared and failed_input.is_deleted
         assert 'パスワードが違います' in dialog.dialog_error.text and not gate.status()['enabled']
+        assert not transport.calls
         now[0]+=10
         empty=dialog.password.value==''
         assert empty and dialog.password.id!=failed_input.id
@@ -79,7 +80,9 @@ async def test_failed_then_correct_authentication_discards_old_input(tmp_path,mo
         dialog.password_dialog.submit(True)
         await asyncio.wait_for(task,5)
         assert dialog.password.value==''
-        assert gate.status()['enabled'] and not transport.calls
+        assert gate.status()['enabled']
+        assert [call[0] for call in transport.calls] == ['refresh', 'search']
+        assert transport.calls[1][2]['bookmark_num_min'] == 1000
     finally:
         dialog.close()
         if task and not task.done():task.cancel();await asyncio.gather(task,return_exceptions=True)

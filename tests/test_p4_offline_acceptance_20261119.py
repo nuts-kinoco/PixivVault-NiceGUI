@@ -129,7 +129,7 @@ async def test_settings_429_wait_reaches_guarded_ranking_get(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('code', 'expected'), [('busy', '準備中'),
                                                   ('pixiv-network-stopped', '通信の停止状態'),
-                                                  ('transport-failed', '理由: transport-failed')])
+                                                  ('transport-failed', '検索を完了できませんでした。外部連携の状態を確認し、再試行してください。')])
 async def test_personal_search_distinguishes_failure_and_keeps_last_result(tmp_path, monkeypatch, code, expected):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     services, vault, transport, pins = setup(tmp_path)
@@ -151,6 +151,9 @@ async def test_personal_search_distinguishes_failure_and_keeps_last_result(tmp_p
             monkeypatch.setattr(view.source, 'fetch', fail)
             await view.load()
             assert expected in view.notice.text
+            if code == 'transport-failed':
+                assert code not in view.notice.text
+                assert '直前の検索結果を表示しています。' in view.notice.text
             assert view.page is result and '123' in view.gallery.cards
     finally:
         try:

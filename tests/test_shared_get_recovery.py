@@ -77,11 +77,26 @@ def test_recovery_never_clears_a_latched_http_stop(tmp_path,status):
     scope.gate.inflight_path.write_bytes(_INFLIGHT_BYTES)
     plan = scope.preview_uncertain_get_recovery()
     state = scope.gate.trip(status)
-    with pytest.raises(ManagedNetworkStopped):
-        scope.recover_uncertain_get(plan, confirmed=True)
-    with pytest.raises(ManagedNetworkStopped):
-        scope.preview_uncertain_get_recovery()
-    assert scope.gate.inflight_path.exists() and scope.gate.snapshot() == state
+    if status == 401:
+        with pytest.raises(ManagedNetworkGateStorageError, match='preview changed'):
+            scope.recover_uncertain_get(plan, confirmed=True)
+        assert scope.gate.inflight_path.exists() and scope.gate.snapshot() == state
+        assert not list(scope.root.glob('acknowledged-get-*.v1'))
+        fresh_plan = scope.preview_uncertain_get_recovery()
+        assert fresh_plan.stop_status == 401
+        scope.recover_uncertain_get(fresh_plan, confirmed=True)
+        assert not scope.gate.inflight_path.exists()
+        archive, = scope.root.glob('acknowledged-get-*.v1')
+        assert archive.read_bytes() == _INFLIGHT_BYTES
+        assert scope.gate.snapshot().status_code == 401
+        with pytest.raises(ManagedNetworkStopped):
+            scope.gate.require_allowed()
+    else:
+        with pytest.raises(ManagedNetworkStopped):
+            scope.recover_uncertain_get(plan, confirmed=True)
+        with pytest.raises(ManagedNetworkStopped):
+            scope.preview_uncertain_get_recovery()
+        assert scope.gate.inflight_path.exists() and scope.gate.snapshot() == state
 
 
 @pytest.mark.parametrize('change',['in_place','replace'])
