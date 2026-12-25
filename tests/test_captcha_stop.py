@@ -383,8 +383,7 @@ def test_unexpected_html_pauses_queue_until_resume(tmp_path, monkeypatch):
     ('gzip', gzip.compress(CHALLENGE)),
     ('deflate', zlib.compress(CHALLENGE)),
     ('deflate', zlib.compress(CHALLENGE, wbits=-15)),
-    ('br', bytes.fromhex('1f2c00f8c56d6c2e711cdf350aec99939ca24edbe04b3311196d3faa41a05e7c1422')),
-], ids=['gzip', 'zlib', 'raw-deflate', 'brotli'])
+], ids=['gzip', 'zlib', 'raw-deflate'])
 def test_encoded_challenge(tmp_path, monkeypatch, route, status, encoding, body):
     from test_shared_get_faults import borrowed_request, owned_post
     header = f'Content-Encoding: {encoding}\r\n'
@@ -645,11 +644,10 @@ def test_large_ordinary_error_reads_only_prefix(tmp_path, monkeypatch):
         shared.require_allowed()
 
 
-@pytest.mark.parametrize('encoding', ['gzip', 'br'])
+@pytest.mark.parametrize('encoding', ['gzip'])
 def test_late_widget_in_compressed_prefix(tmp_path, monkeypatch, encoding):
-    import brotli
     page = b'<html>' + b' ' * 150000 + CHALLENGE + b' ' * 3000000
-    packed = (gzip if encoding == 'gzip' else brotli).compress(page)
+    packed = gzip.compress(page)
 
     def reply(path):
         return 200, 'text/html', packed, {'headers': f'Content-Encoding: {encoding}\r\n'}

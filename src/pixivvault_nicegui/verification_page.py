@@ -96,21 +96,6 @@ def decode_prefix(data, encoding):
     """Inspection only. Never admit an unnegotiated encoding as product data."""
     if encoding in ('', 'identity'):
         return data
-    if encoding == 'br':
-        import brotli
-        decoder = brotli.Decompressor()
-        output = bytearray()
-        try:
-            while len(output) < PREFIX_LIMIT:
-                chunk = decoder.process(data, 32768)
-                output.extend(chunk[:PREFIX_LIMIT - len(output)])
-                # A decoder may accept new input while still holding output.
-                if not chunk or decoder.is_finished():
-                    break
-                data = b''
-        except brotli.error:
-            pass
-        return bytes(output)
     if encoding in ('gzip', 'deflate'):
         for bits in ((16 + MAX_WBITS,) if encoding == 'gzip' else (MAX_WBITS, -MAX_WBITS)):
             try:
