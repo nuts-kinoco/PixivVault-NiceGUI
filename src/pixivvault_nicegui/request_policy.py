@@ -1519,7 +1519,9 @@ class RequestRetryPolicy:
                     status=None
                 if status == 429 and not getattr(error, 'gate_cleanup_errors', ()):
                     remaining = self._rate_wait_remaining()
-                    if remaining and (attempt+1 >= count or self.clock() + remaining >= _deadline_value(deadline)):
+                    # Only a wait beyond this operation's budget supersedes the
+                    # retry limit. Exhausting ordinary short retries still stops peers.
+                    if remaining and self.clock() + remaining >= _deadline_value(deadline):
                         from .managed_network_stop_gate import RetryAfterPending
                         self._publish(token, 'stopped', attempt+1, count, status=429,
                                       stop_cause='retry_after')

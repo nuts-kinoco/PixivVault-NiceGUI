@@ -568,7 +568,7 @@ def test_real_response_reader_preserves_repeated_headers_without_repr_leak():
     headers.add_header('Set-Cookie', 'first=fake_private_one; Path=/')
     headers.add_header('Set-Cookie', 'second=fake_private_two; Path=/')
     class Response:
-        def __init__(self): self.headers = headers; self.body = BytesIO(b'{}')
+        def __init__(self): self.headers = headers; self.body = BytesIO(_home())
         def getcode(self): return 200
         def read1(self, size): return self.body.read(size)
         def __enter__(self): return self
@@ -577,7 +577,7 @@ def test_real_response_reader_preserves_repeated_headers_without_repr_leak():
         def open(self, request, timeout): return Response()
     result = _read_response(Opener(), Request('https://www.pixiv.net/'), 1, 1024,
                             time.monotonic()+5, capture_cookies=True)
-    assert len(result.set_cookie) == 2 and result.body == b'{}'
+    assert result.set_cookie == tuple(headers.get_all('Set-Cookie')) and result.body == _home()
     assert 'fake_private' not in repr(result)
 
 
