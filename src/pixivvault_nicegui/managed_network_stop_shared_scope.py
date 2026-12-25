@@ -197,7 +197,7 @@ class ManagedUserNetworkStopGate(ManagedNetworkStopGate):
     _prioritize_terminal_stop = True
 
     def __init__(self, path: Path):
-        super().__init__(path)
+        super().__init__(path, bind_account=True)
         self.inflight_path = self.path.with_name(_INFLIGHT_FILE)
 
     def _has_inflight(self) -> bool:
@@ -666,14 +666,18 @@ class ManagedUserNetworkStopScope:
                 return None
             if state.status_code in (403, 429):
                 raise stopped()
+        plan = self._inspect_inflight_locked(state, require_presend=require_presend)
+        if plan is None and state.blocked:
+            raise stopped()
+        return plan
+
+    def _inspect_inflight_locked(self, state, *, require_presend=False, for_auth=False):
         path = self.gate.inflight_path
         _reject_links(path)
         with _gate_storage_io('shared GET intent unavailable'):
             try:
                 path.lstat()
             except FileNotFoundError:
-                if state.blocked:
-                    raise stopped()
                 return None
         try:
             identity = _file_identity(path)
@@ -692,7 +696,12 @@ class ManagedUserNetworkStopScope:
                     raise ManagedNetworkGateStorageError('shared GET intent changed')
                 observed = _OBSERVED_STOP_RECORDS.get(marker)
                 producer = None
-                if require_presend:
+                if for_auth:
+                    # Only a complete response matching the committed STOP is
+                    # known. Pending, deferred and failed commits stay fenced.
+                    if observed not in (403, 429) or observed != state.status_code:
+                        raise SharedGetOutcomeUncertain()
+                elif require_presend:
                     nonce = _presend_nonce(marker)
                     if nonce is None:
                         return None
@@ -741,6 +750,14 @@ class ManagedUserNetworkStopScope:
         with self.gate._exclusive(wait_for_cdn=False):
             return self._recovery_plan_locked()
 
+    def auth_stop_available(self):
+        """Read-only settings hint. Confirmation repeats this check under both locks."""
+        with self.gate._exclusive(wait_for_cdn=False):
+            self._check_owner()
+            state = self.gate._snapshot_locked()
+            self._inspect_inflight_locked(state, for_auth=True)
+            return state.blocked
+
     def recover_uncertain_get(self, plan, *, confirmed=False):
         if type(plan) is not SharedGetRecoveryPlan or confirmed is not True:
             raise ValueError('explicit shared GET recovery confirmation required')
@@ -752,18 +769,20 @@ class ManagedUserNetworkStopScope:
                 # The marker can be the only durable evidence of a failed 401
                 # commit. Restore that STOP before allowing its H2 workflow.
                 self.gate._trip_locked(401)
-            # Retain the no-secret evidence rather than deleting history.
-            # No sends and no clearing STOP here.
-            archive = self.root / ('acknowledged-get-' + uuid4().hex + '.v1')
-            _reject_links(archive)
-            with _gate_storage_io('shared GET recovery destination unavailable'):
-                if archive.exists():
-                    raise ManagedNetworkGateStorageError('shared GET recovery destination exists')
-            try:
-                os.rename(self.gate.inflight_path, archive)
-            except OSError:
-                raise ManagedNetworkGateStorageError('shared GET recovery not completed') from None
-            self.gate._no_inflight()
+            self._archive_get_locked()
+
+    def _archive_get_locked(self):
+        # Retain the no-secret evidence. No sends and no clearing STOP here.
+        archive = self.root / ('acknowledged-get-' + uuid4().hex + '.v1')
+        _reject_links(archive)
+        with _gate_storage_io('shared GET recovery destination unavailable'):
+            if archive.exists():
+                raise ManagedNetworkGateStorageError('shared GET recovery destination exists')
+        try:
+            os.rename(self.gate.inflight_path, archive)
+        except OSError:
+            raise ManagedNetworkGateStorageError('shared GET recovery not completed') from None
+        self.gate._no_inflight()
 
     def admit_job(self, job) -> bool:
         from .job_service import JobAdmissionDeferred

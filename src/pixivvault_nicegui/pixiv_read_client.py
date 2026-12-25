@@ -1386,13 +1386,16 @@ class LivePixivReadClient:
 
     def _get_once(self, kind: str, url: str, *, deadline: float | Callable[[], float], capture_cookies=False,
                   csrf_home=False, display_cdn=False, display_transport=None):
+        from .managed_network_stop_gate import _account_tag, _stop_account
         from .native_get_drain import owns_shared_get
         transport = self._transport if display_transport is None else display_transport
         gates = getattr(transport, '_notice_gates', None)
         # The returned transport can still own a deferred 403 intent. Keep
         # the Native close lease through its settlement and STOP transfer.
         lifetime = owns_shared_get() if gates is not None and gates[1] is not None else nullcontext()
-        with lifetime:
+        uid = (getattr(self, '_verified_identity', None) or getattr(self, '_identity_owner', None)
+               or getattr(self, '_cookie_user_id', None))
+        with lifetime, (_stop_account(_account_tag(uid)) if uid is not None else nullcontext()):
             return self._get_once_impl(kind, url, deadline=deadline, capture_cookies=capture_cookies,
                                        csrf_home=csrf_home, display_cdn=display_cdn,
                                        display_transport=display_transport)
@@ -1754,8 +1757,12 @@ class LivePixivReadClient:
                     self._invalidate_identity_locked()
                     raise AuthenticationMissing()
         pending_expiry = []
-        body = self._json("identity", API_ORIGIN + "/ajax/user/extra", deadline=deadline,
-                          _deferred=pending_expiry)
+        # Even an opaque session has a known principal by the second GET.
+        # This is only a constraint on recovery, not proof of authentication.
+        from .managed_network_stop_gate import _account_tag, _stop_account
+        with _stop_account(_account_tag(actual)):
+            body = self._json("identity", API_ORIGIN + "/ajax/user/extra", deadline=deadline,
+                              _deferred=pending_expiry)
         if not isinstance(body, dict):
             raise AuthenticationMissing()
         # Some API variants expose a user ID; the legacy endpoint is also

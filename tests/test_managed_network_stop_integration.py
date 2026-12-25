@@ -90,6 +90,10 @@ def test_owned_root_exact_reader_public_get_and_persistent_job_scheduler_stop(tm
     reopened = ManagedNetworkStopIntegration(root)
     assert reopened.gate.snapshot().status_code == 429
     assert reopened.admit_job(SimpleNamespace(kind="pixiv-illust")) is False
+    # Media-root history is still read by the strict v1 migration reader.
+    from pixivvault_nicegui.managed_network_stop_history_readonly import read_existing_stop_history_readonly
+    history = read_existing_stop_history_readonly(root, owner_kind='images')
+    assert (history.state, history.status_code) == ('observed_stopped', 429)
 
     executed = []
     jobs = JobService(

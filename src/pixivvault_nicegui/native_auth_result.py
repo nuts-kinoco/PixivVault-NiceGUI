@@ -7,6 +7,7 @@ class NativeAuthResult:
     code: str
     status_code: int | None = None
     response_origin: str | None = None
+    automatic_deferred: bool = False
 
     @property
     def ok(self):
@@ -14,6 +15,10 @@ class NativeAuthResult:
 
     @property
     def message(self):
+        if self.automatic_deferred and self.code == 'recovered':
+            return '取得停止を解除しましたが、自動取得は次回起動まで行いません。'
+        if self.automatic_deferred and self.code == 'recovered_restart':
+            return '取得停止を解除し、保存したCookieでの取得は次回起動から再開できます。'
         if self.code == 'stopped' and self.status_code == 401:
             return '認証エラーで取得を停止しています。有効なCookieを選び、「選択したCookieの認証を確認」を押してください。'
         if self.code == 'rate_limited':
@@ -23,6 +28,7 @@ class NativeAuthResult:
                 'process': 'この起動でのアクセス制限に達したため、通信を停止しています。今回の操作では通信していません。',
             }.get(self.response_origin, 'アクセス制限により取得を停止しています。今回の応答は未確認です。')
         return {
+            'recovery_account_mismatch': '停止は解除されていないため、停止時と同じアカウントのCookieを選んでください。',
             'recovered': '認証を確認し、Cookieを保存しました。取得を再開できます。',
             'recovered_restart': '認証を確認し、Cookieを保存しました。取得を再開するにはアプリを起動し直してください。',
             'verified': '認証を確認できました。変更した設定を保存してください。',

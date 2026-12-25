@@ -962,7 +962,8 @@ class NativeProfileView:
                 if self.recovery_available is not None:
                     await self.refresh_recovery_button()
         if (self.apply_profile_settings is not None and type(result) is NativeAuthResult
-                and result.code == 'recovered_restart' and self._active and self._epoch == epoch
+                and result.code == 'recovered_restart' and not result.automatic_deferred
+                and self._active and self._epoch == epoch
                 and self.snapshot.cookie_file == chosen):
             await self._apply_settings(lambda: self.apply_profile_settings(self.snapshot))
         return ok

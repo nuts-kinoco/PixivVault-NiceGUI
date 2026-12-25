@@ -60,7 +60,7 @@ async def test_durable_refusal_latches_until_tab_reopens(monkeypatch, kind, alre
             if not already_stopped:
                 assert view.fetch_button.enabled
                 await view.refresh()
-            expected_message = {"403": "解除できません", "429": "アクセス制限",
+            expected_message = {"403": "選択したCookieの認証を確認", "429": "アクセス制限",
                                 "unknown": "記録を確認できません"}[kind]
             assert expected_message in view.notice.text
             assert view.page is previous

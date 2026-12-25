@@ -117,9 +117,12 @@ class AccountFollowup:
 
     # -- entry point ---------------------------------------------------------
 
+    def _can_auto_sync(self):
+        return not getattr(self.binding, 'automatic_requests_deferred', False) and self.auto_sync_enabled()
+
     async def after_confirmed(self, account, *, sync=True, reader_ready=False, startup_pin=None):
         """Called with the verified account ID after a startup/saved/received check."""
-        if self.binding._closed:
+        if self.binding._closed or getattr(self.binding, 'automatic_requests_deferred', False):
             return
         store = self._store()
         if store is None:
@@ -151,7 +154,7 @@ class AccountFollowup:
                 snapshot = await asyncio.to_thread(store.snapshot, account)
             except Exception:
                 return
-            if not self.binding._closed and self.auto_sync_enabled() and sync_is_due(snapshot.last_synced_at):
+            if not self.binding._closed and self._can_auto_sync() and sync_is_due(snapshot.last_synced_at):
                 from .shared_events import emit_shared
                 emit_shared(getattr(self, '_shared_event_services', None), '起動時フォローリスト自動同期を開始します...', level='info')
                 await self._sync(account, store, automatic=True, startup_pin=startup_pin)
@@ -161,7 +164,7 @@ class AccountFollowup:
 
     async def _signal_following_ready(self, account, store):
         callback = self.on_following_ready
-        if callback is None or self.binding._closed:
+        if callback is None or self.binding._closed or getattr(self.binding, 'automatic_requests_deferred', False):
             return
         if await asyncio.to_thread(callback, account, store):
             self.on_following_ready = None
@@ -237,7 +240,7 @@ class AccountFollowup:
         from .managed_network_stop_gate import ManagedNetworkGateBusy
         try:
             for attempt in range(self.busy_retries + 1):
-                if automatic and not self.auto_sync_enabled():
+                if automatic and not self._can_auto_sync():
                     return
                 try:
                     reader, first_reader = first_reader, None
@@ -282,7 +285,7 @@ class AccountFollowup:
         services, reader = owner[:2]
 
         def cancelled():
-            return self.binding._closed or not self.auto_sync_enabled()
+            return self.binding._closed or not self._can_auto_sync()
 
         def checkpoint():
             if cancelled():
@@ -311,7 +314,7 @@ class AccountFollowup:
                 from .request_policy import request_scope
 
                 def check_current():
-                    if self.binding._closed or (automatic and not self.auto_sync_enabled()):
+                    if self.binding._closed or (automatic and not self._can_auto_sync()):
                         raise FollowingSyncCancelled()
 
                 def open_reader():
@@ -326,7 +329,7 @@ class AccountFollowup:
                 self.binding._requests[key] = reader
             result = await asyncio.to_thread(
                 store.sync, _PinnedReader(reader, account),
-                cancelled=lambda: self.binding._closed or (automatic and not self.auto_sync_enabled()),
+                cancelled=lambda: self.binding._closed or (automatic and not self._can_auto_sync()),
                 timeout=120)
             return len(result.following)
         finally:

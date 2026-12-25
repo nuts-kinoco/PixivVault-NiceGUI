@@ -78,7 +78,7 @@ class ExtensionCookieAdoption:
         reader = self.services.live_client
         coordinator = profile._cookie_expiry_coordinator
         if (self.services.closing or profile._closed or profile._applying_profile
-                or profile._recovery_restart_required
+                or profile._recovery_restart_required or getattr(profile, 'automatic_requests_deferred', False)
                 or not profile.auth_stop_required or not profile.auth_shared_stop_required
                 or local is None or shared is None or reader is None or coordinator is None
                 or coordinator._profile is not profile.store

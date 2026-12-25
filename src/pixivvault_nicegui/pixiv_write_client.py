@@ -729,7 +729,8 @@ class PixivWriteClient:
                     if coordinator is not None and coordinator.generation_token(self._reader) != generation:
                         raise WriteValidationError()
                     admission = self._post_admission() if self._post_admission is not None else nullcontext()
-                    with admission:
+                    from .managed_network_stop_gate import _account_tag, _stop_account
+                    with _stop_account(_account_tag(account)), admission:
                         with self._lock:
                             if self._closed or self._epoch != epoch:
                                 raise WriteValidationError()

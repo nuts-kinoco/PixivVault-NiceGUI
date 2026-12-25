@@ -871,9 +871,7 @@ def check_failure_message(error):
         return '定期チェックの同期先または台帳が別のアカウントです。既存データを保持して停止しました。画面を再読込してください。'
     if isinstance(error, ManagedNetworkStopped):
         if error.status_code == 403:
-            return ('HTTP 403による取得停止が記録されています（アクセス拒否）。' + FORBIDDEN_SCOPE
-                    + 'この停止はアプリから解除できません。'
-                      '画面上部の「取得停止の確認・回復」が使えるときは、状態を確認できます。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
+            return 'HTTP 403による取得停止が記録されています（アクセス拒否）。' + FORBIDDEN_SCOPE
         return f'HTTP {error.status_code}による取得停止が記録されています。取得停止の確認・回復で状態を確認してください。'
     if isinstance(error, ManagedNetworkGateBusy):
         return '別の取得処理が通信記録を使用中です。完了を待って再確認してください。'

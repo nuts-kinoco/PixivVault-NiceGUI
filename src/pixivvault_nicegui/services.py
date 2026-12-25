@@ -128,6 +128,10 @@ class _SaveRefreshFailure(str):
         return True
 
 
+def _automatic_requests_deferred(services):
+    return getattr(getattr(services, 'native_profile', None), 'automatic_requests_deferred', False)
+
+
 class ApplicationServices:
     def __init__(self, *args, **kwargs):
         self._legacy_copy_owner = None
@@ -2288,13 +2292,15 @@ class ApplicationServices:
 
     def start_discovery_initial_load(self):
         """Start once on the application loop, without delaying HTTP startup."""
-        if self.closing or self.discovery is None or self._startup_discovery_task is not None:
+        if (self.closing or self.discovery is None or self._startup_discovery_task is not None
+                or _automatic_requests_deferred(self)):
             return
         async def initialize():
             try:
                 await asyncio.to_thread(self.sync_visual_preference)
                 await self.discovery.initialize_once(self.refresh_discovery_context,
-                    is_current=lambda: not self.closing and not self._startup_discovery_stop.is_set())
+                    is_current=lambda: not self.closing and not self._startup_discovery_stop.is_set()
+                    and not _automatic_requests_deferred(self))
             except Exception:
                 # Discovery retains its typed failure/status for the existing UI.
                 return
@@ -4818,7 +4824,7 @@ class ApplicationServices:
             self._bookmark_display_worker.submit(write_page)
 
     def bookmark_auto_refresh_enabled(self):
-        if self.preferences is None:
+        if self.preferences is None or _automatic_requests_deferred(self):
             return False
         try:
             return self.preferences.get_setting('bookmark_auto_refresh', '1') == '1'
@@ -5639,7 +5645,8 @@ class ApplicationServices:
                                     if first_busy is not None:
                                         raise first_busy
                                     return
-                                if ApplicationServices.scheduler_cookie_restart_required(self):
+                                if (_automatic_requests_deferred(self)
+                                        or ApplicationServices.scheduler_cookie_restart_required(self)):
                                     raise ScheduleRestartRequired()
                                 owner = None
                                 try:
@@ -5702,11 +5709,11 @@ class ApplicationServices:
 
                 waiting = getattr(self, '_scheduler_waiting_for_auth', False)
                 native = waiting or getattr(self, 'native_profile', None) is not None
-                if ApplicationServices.scheduler_cookie_restart_required(self):
+                if _automatic_requests_deferred(self) or ApplicationServices.scheduler_cookie_restart_required(self):
                     self._scheduler_waiting_for_auth = waiting = True
                 admission = {'can_dispatch': lambda: not (
                     self.closing or getattr(self, '_save_drain_admission', None) is not None
-                    or self.scheduler_cookie_restart_required())} if native else {}
+                    or _automatic_requests_deferred(self) or self.scheduler_cookie_restart_required())} if native else {}
                 runner = ManagedScheduleRunner(ledger, dispatch, reconcile=self.reconcile_managed_scheduler, **admission)
                 self.managed_scheduler = ledger
                 try:
@@ -5728,7 +5735,8 @@ class ApplicationServices:
         """Release the native timer after authentication and a committed follow owner."""
         with self._managed_scheduler_lock:
             profile = getattr(self, 'native_profile', None)
-            if (self.closing or not self._scheduler_waiting_for_auth or self.following_sync is not following
+            if (self.closing or _automatic_requests_deferred(self)
+                    or not self._scheduler_waiting_for_auth or self.following_sync is not following
                     or getattr(profile, '_closed', False) or self.scheduler_cookie_restart_required()):
                 return False
             with following._lock:
@@ -5763,7 +5771,10 @@ class ApplicationServices:
             return 'unavailable', None
         if account is None:
             return 'unsynced', None
-        if self._scheduler_waiting_for_auth:
+        # Recovery leaves the timer parked. The editor's explicit check is
+        # still available to a verified reader for this same following owner.
+        if self._scheduler_waiting_for_auth and not (
+                _automatic_requests_deferred(self) and self.live_client._verified_identity == account):
             return 'waiting', None
         return None, account
 
@@ -6375,7 +6386,7 @@ class ApplicationServices:
     def metadata_auto_enabled(self) -> bool:
         """設定 meta_backfill_enabled（既定 ON）。設定の保存先が無い起動では自動で動かさない。"""
         store = self.preferences
-        if store is None:
+        if store is None or _automatic_requests_deferred(self):
             return False
         try:
             return store.get_setting('meta_backfill_enabled', '1') == '1'

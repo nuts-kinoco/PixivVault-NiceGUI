@@ -21,7 +21,7 @@ from pixivvault_nicegui.ui.novel_save_view import NovelDownloadView
     ("403", "123", "456", "HTTP 403"),
     ("429", "123", "456", "HTTP 429"),
     ("stopped", "123", "456", "取得停止中です"),
-    ("stopped_403", "123", "456", "アプリから解除できません"),
+    ("stopped_403", "123", "456", "選択したCookieの認証を確認"),
     ("stopped_429", "123", "456", "取得停止中です"),
     ("policy_429", "123", "456", "取得停止中です（HTTP 429）"),
     ("gate_unavailable", "123", "456", "取得停止の記録を確認できない"),
@@ -82,7 +82,7 @@ async def test_novel_lookup_distinguishes_actual_failure_paths(monkeypatch, case
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error, expected", [
-    (ManagedNetworkStopped(403), "アプリから解除できません"),
+    (ManagedNetworkStopped(403), "選択したCookieの認証を確認"),
     (ManagedNetworkGateStorageError(), "確認できません"),
 ])
 async def test_catalog_reports_stopped_or_unknown_without_retry(monkeypatch, error, expected):
