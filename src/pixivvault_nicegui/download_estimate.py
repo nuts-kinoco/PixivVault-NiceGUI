@@ -38,8 +38,9 @@ class DownloadEstimate:
     unknown: int
     new: int
     complete_selection: bool
-    list_requests: int | None
-    minimum_wait: float | None
+    new_pages: int
+    estimated_bytes: int | None
+    pages_incomplete: bool
 
 
 def _record_kind(record):
@@ -70,6 +71,8 @@ class DownloadEstimator:
 
     def _index(self, sources):
         self._saved, self._uncertain, self._authors, self._visibility = set(), set(), {}, {}
+        self._pages = {}
+        sample_bytes = sample_count = 0
 
         def remember(wid, author, kind):
             self._authors.setdefault(author, {})[wid] = kind
@@ -79,6 +82,14 @@ class DownloadEstimator:
                 wid = receipt['work_id']
                 remember(wid, receipt['author_id'], 'illustration')
                 pages = sources.catalog.source_pages.get(wid, ())
+                if receipt.get('illustration_type') in (0, 1):
+                    for page in pages:
+                        files = receipt.get('files', ())
+                        if 0 <= page < len(files):
+                            size = files[page].get('bytes')
+                            if type(size) is int and size > 0:
+                                sample_bytes += size
+                                sample_count += 1
                 (self._saved if len(pages) == receipt['page_count'] and pages else self._uncertain).add(wid)
             self._uncertain.update(item.work_id for item in sources.catalog.unreadable)
         if sources.library is not None:
@@ -88,10 +99,19 @@ class DownloadEstimator:
                     self._uncertain.add(work.work_id)
         for record in sources.bookmarks:
             kind = _record_kind(record)
+            if kind == 'illustration' and record.page_count_known and type(record.page_count) is int and record.page_count > 0:
+                self._pages[record.work_id] = record.page_count
             remember(record.work_id, record.author_id, kind)
             self._visibility.setdefault(record.visibility, {})[record.work_id] = kind
+        self._sample_bytes, self._sample_count = sample_bytes, sample_count
 
     def _calculate(self, selection, sources):
+        pages = {}
+        for record in selection.works:
+            if _record_kind(record) == 'illustration' and record.page_count_known and type(record.page_count) is int and record.page_count > 0:
+                pages[record.work_id] = record.page_count
+            else:
+                pages[record.work_id] = None
         authors = frozenset(selection.authors)
         works = {record.work_id: _record_kind(record) for record in selection.works}
         for author in authors:
@@ -107,7 +127,13 @@ class DownloadEstimator:
             # other formats and legacy entries uncertain without a full ledger.
             new = sum(kind == 'illustration' and wid not in self._saved and wid not in self._uncertain
                       for wid, kind in works.items())
-        listings = len(authors) * (2 if selection.target_type == 'both' else 1) + len(frozenset(selection.visibility))
-        wait = (listings - 1) * sources.minimum_gap if listings > 1 and sources.minimum_gap is not None else None
+        new_ids = {wid for wid, kind in works.items() if sources.complete_artworks
+                   and kind == 'illustration' and wid not in self._saved and wid not in self._uncertain}
+        counts = {wid: pages.get(wid, self._pages.get(wid)) for wid in new_ids}
+        new_pages = sum(count or 0 for count in counts.values())
+        incomplete = bool(authors or selection.visibility or len(works) - verified - new
+                          or any(count is None for count in counts.values()))
+        size = (round(new_pages * self._sample_bytes / self._sample_count)
+                if self._sample_count else None)
         return DownloadEstimate(len(authors), len(works), verified, len(works) - verified - new,
-                                new, not authors and not selection.visibility, listings or None, wait)
+                                new, not authors and not selection.visibility, new_pages, size, incomplete)
