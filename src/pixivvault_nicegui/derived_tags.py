@@ -36,10 +36,15 @@ class DerivedTagStore:
     """Never opens the library database; callers supply a dedicated owned root."""
 
     def __init__(self, root):
-        from .managed_downloads import _safe_path
         root = Path(root)
         if not root.is_absolute():
             raise ValueError('derived store root must be absolute')
+        # Learning can see the directory before SQLite has committed its identity.
+        with DERIVED_TAGS.bootstrap_lock:
+            self._open(root)
+
+    def _open(self, root):
+        from .managed_downloads import _safe_path
         _safe_path(root)
         root.mkdir(parents=True, exist_ok=True)
         _safe_path(root)

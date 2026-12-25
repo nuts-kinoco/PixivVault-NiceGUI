@@ -21,7 +21,7 @@ from pixivvault_nicegui.visual_preference_store import VisualPreferenceStore
 from pixivvault_nicegui.visual_preference_worker import VisualPreferenceWorker, _PREPROCESSING_VERSION
 from test_gpuarb_remote_media import png
 from test_x_ctx_ranking_20261118 import click
-from test_x_ctx_recommend_20261118 import make, open_view
+from test_x_ctx_recommend_20261118 import click as click_card, item, make, open_view
 
 
 SHA = 'a' * 64
@@ -369,8 +369,11 @@ def test_ready_image_supersedes_author_and_wrong_model_bypasses_correction(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('protected', ['viewer', 'save', 'hide'])
-async def test_on_miss_keeps_only_the_active_operation_in_position(tmp_path, monkeypatch, protected):
+@pytest.mark.parametrize('protected,miss', [
+    ('viewer', 'evict'), ('save', 'evict'), ('viewer', 'remove'), ('save', 'remove'),
+    ('hide', 'remove'), ('confirm', 'remove'), ('detail', 'remove'),
+])
+async def test_on_miss_defers_reorder_until_card_operation_finishes(tmp_path, monkeypatch, protected, miss):
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())
     visual, worker, _ = _visual(tmp_path / 'visual', lambda: True)
     services = make(tmp_path)
@@ -384,31 +387,83 @@ async def test_on_miss_keeps_only_the_active_operation_in_position(tmp_path, mon
                   ('superlike', (RecommendationGroup('favorites', 'favorites', (_work(7),)),))), unavailable=())
     services.recommendations.source.load = lambda: base
     client = Client(ui.page('/_gpu_recommend_active_operation'))
+    entered, release = Event(), Event()
+    operation = None
+
+    def detail(work_id):
+        entered.set()
+        assert release.wait(5)
+        return _work(int(work_id))
+
+    async def enqueue(work_id, operation, *, is_current):
+        entered.set()
+        assert await asyncio.to_thread(release.wait, 5)
+        return work_id if is_current() else None
+
     try:
         with client:
-            view = await open_view(services)
+            view = await open_view(services, on_enqueue=enqueue)
             _load_rendered(services.images, _rendered(view))
             await view.refresh()
             assert [_suffix(node) for node in _rendered(view)] == list('234561')
+            binding = view._action_bindings['certain'][0]
             if protected == 'viewer':
-                await view.open_work('2', generation=view._render_generation)
+                await view.open_work('2', generation=binding.generation)
                 assert view._recommend_viewer.selection.artwork.work_id == '2'
             elif protected == 'save':
-                view._saving.add('2')
+                operation = asyncio.create_task(view.save_work(
+                    '2', card_current=binding.card_current, wait_for_save=False))
+            elif protected == 'detail':
+                monkeypatch.setattr(view._media, 'needs_detail', lambda wid: True)
+                monkeypatch.setattr(view._media, 'read_detail', detail)
+                operation = asyncio.create_task(view.open_work('2', generation=binding.generation))
             else:
-                view.ask_hide_reason('2')
+                await click_card(item(view, 'certain', '2', '出さない（理由をつける）'))
                 assert view._pending_hide[0] == '2'
-            if protected == 'hide':
-                services.recommendations.source.load = lambda: replace(base, sections=base.sections[:1])
-            else:
+            if operation is not None:
+                assert await asyncio.to_thread(entered.wait, 5)
+            if miss == 'evict':
                 cache.configure(len(png()) * 2)
+            else:
+                services.recommendations.source.load = lambda: replace(base, sections=base.sections[:1])
             await view.refresh(preserve_viewer=protected == 'viewer')
-            assert [_suffix(node) for node in _rendered(view)] == list('213456')
+            assert binding.card_current() and not binding.grid.is_deleted
+            assert [_suffix(node) for node in _rendered(view)] == list('234561')
+            if protected == 'detail':
+                release.set()
+                await operation
+                assert view._recommend_viewer.selection.artwork.work_id == '2'
+            else:
+                # The projection still anchors just the active work. Publishing
+                # it now would destroy the grid that owns the pending action.
+                unit = next(u for u in view._visual_display[2] if u.kind == 'certain')
+                assert [slot.work.work_id for slot in unit.slots] == list('213456')
+                if miss == 'remove':
+                    assert not view._action_bindings['superlike']
             worker.store.invalidate('undo')
-            await view.refresh(preserve_viewer=protected == 'viewer')
-            assert [_suffix(node) for node in _rendered(view)] == list('123456')
+            if protected not in ('hide', 'detail'):
+                await view.refresh(preserve_viewer=True)
+            assert binding.card_current()
+            if protected == 'confirm':
+                await view.choose_hide_reason('style')
+                assert '2' in services.recommendations.snapshot()['hidden_works']
+            elif protected == 'hide':
+                view.hide_dialog.set_value(False)
+            elif protected == 'save':
+                release.set()
+                assert await operation
+            else:
+                view._recommend_viewer.close_viewer()
+            async with asyncio.timeout(5):
+                while binding.card_current() or view.busy:
+                    await asyncio.sleep(.01)
+            expected = '13456' if protected == 'confirm' else '123456'
+            assert [_suffix(node) for node in _rendered(view)] == list(expected)
             await asyncio.to_thread(worker.flush_events)
     finally:
+        release.set()
+        if operation is not None:
+            await operation
         client.delete()
         services.close()
         worker.flush_events()

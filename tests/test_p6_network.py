@@ -100,11 +100,7 @@ def add_link(item, target):
 
 def test_candidate_network_routes():
     root = Path(__file__).resolve().parents[1]
-    review_path = root / 'tools' / 'p6_network_review.json'
-    try:
-        review = json.loads(review_path.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        pytest.skip('Network inventory baseline tools/p6_network_review.json is missing')
+    review = json.loads((root / 'tools' / 'p6_network_review.json').read_text(encoding='utf-8'))
     issues = p6_network.check(p6_network.inventory(root / 'src'), review)
     assert not issues, '\n'.join(issues)
 

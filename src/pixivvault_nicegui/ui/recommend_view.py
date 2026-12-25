@@ -231,6 +231,7 @@ class RecommendView:
         self._save_operations={};self._saving=set();self._busy_buttons=[];self._refresh_pending=None
         self._action_bindings={};self._render_generation=0
         self._shelf_boxes={};self._shelf_media={};self._shelf_generations={}
+        self._reorder_pending = False
         self._order_controls_key=None
         self._viewer_lists = {}
         self._media=None;self._selection_media=None;self._open_generation=0;self._opening=None
@@ -391,6 +392,23 @@ class RecommendView:
         else:
             background_tasks.create(self.refresh(preserve_viewer=preserve_viewer))
 
+    def _protected_works(self):
+        protected = set(self._saving)
+        if self._opening is not None:
+            protected.add(self._opening[0])
+        if self.hide_dialog.value and self._pending_hide is not None:
+            protected.add(self._pending_hide[0])
+        selection = self._recommend_viewer.selection
+        if selection is not None and not selection.closed:
+            protected.add(selection.artwork.work_id)
+        return protected
+
+    def _resume_reorder(self):
+        # Read current scores and media again, never replay a stale projection.
+        if self._reorder_pending and not self._protected_works():
+            self._reorder_pending = False
+            self._queue_refresh(preserve_viewer=True)
+
     def set_active(self,active):
         active=bool(active) and not self.closed
         if active==self.active:return
@@ -404,6 +422,7 @@ class RecommendView:
             self._set_notice('')
         self._recommend_viewer.set_viewer_active(active)
         if not active:
+            self._reorder_pending = False
             self._management_menu.close()
             self._management_dialog.close()
             self._cancel_shelf_prefetch(self._shelf_media)
@@ -424,6 +443,14 @@ class RecommendView:
             self._set_busy(True, text='保存済み結果を読み込んでいます…')
             data, preparation = await self._read_publication(self.controller.refresh)
             if self.active and self.epoch==epoch:
+                if self._opening is not None:
+                    # Even an unrelated shelf can replace the media snapshot
+                    # checked by open_work. Keep its identity fence intact.
+                    changed = self._changed_shelves(data)
+                    generation = self._opening[1]
+                    if changed is not None and (not isinstance(generation, tuple) or generation[0] not in changed):
+                        self._reorder_pending = True
+                        return
                 if not self._publish(data,epoch,preparation,preserve_viewer=preserve_viewer):return
                 unavailable=data.get('unavailable', ())
                 if unavailable:
@@ -563,13 +590,18 @@ class RecommendView:
         self.hide_dialog.open()
     def _hide_reason_visibility_changed(self,event):
         # Quasar updates the same value for Escape, the backdrop and close().
-        if not event.value:self._pending_hide=None
+        if not event.value and self._pending_hide is not None:
+            self._pending_hide = None
+            self._resume_reorder()
     async def choose_hide_reason(self,reason):
         pending=self._pending_hide;self._pending_hide=None
         self.hide_dialog.close()
-        if pending is None or not self.active or self.closed or self.epoch!=pending[1]:return
-        if pending[2] is not None and not pending[2]():return
-        await self.hide('work',pending[0],True,reason=reason,is_current=pending[2])
+        try:
+            if pending is None or not self.active or self.closed or self.epoch!=pending[1]:return
+            if pending[2] is not None and not pending[2]():return
+            await self.hide('work',pending[0],True,reason=reason,is_current=pending[2])
+        finally:
+            self._resume_reorder()
     async def hide(self,kind,target,hidden=True,*,reason=None,is_current=None):
         if self.data is None:return
         revision=self.data['revision']
@@ -681,6 +713,9 @@ class RecommendView:
 
     def _viewer_closed(self):
         self._invalidate_open()
+        if self._reorder_pending:
+            # The viewer clears its selection after this callback returns.
+            asyncio.get_running_loop().call_soon(self._resume_reorder)
         media=self._selection_media
         self._selection_media=None
         if media is not None and media is not self._media and media not in self._shelf_media.values():
@@ -760,7 +795,7 @@ class RecommendView:
         self._sync_undo(data, undo_predecessor)
         self.data=data
         render_options = {'preserve_viewer': preserve_viewer}
-        if shelves:
+        if shelves or (shelves is not None and self._protected_works()):
             render_options['shelves'] = shelves
         if (prepared is not None and prepared[0] == self._render_generation
                 and prepared[1][0] is visual and prepared[1][1] is media):
@@ -998,7 +1033,9 @@ class RecommendView:
                 self._open_actions.set_visibility(True)
         finally:
             if selection is not None:selection.close()
-            if self._opening==opening and request==self._open_generation:self._opening=None
+            if self._opening==opening and request==self._open_generation:
+                self._opening=None
+                self._resume_reorder()
 
     @staticmethod
     def _has_material(data):
@@ -1093,12 +1130,7 @@ class RecommendView:
         if self.data is None or self.closed:return
         self._render_management_count()
         if not preserve_viewer:self._recommend_viewer.close_viewer(restore_focus=False)
-        protected=set(self._saving)
-        if self._opening is not None:protected.add(self._opening[0])
-        if self.hide_dialog.value and self._pending_hide is not None:
-            protected.add(self._pending_hide[0])
-        selection=self._recommend_viewer.selection
-        if selection is not None and not selection.closed:protected.add(selection.artwork.work_id)
+        protected = self._protected_works()
         old_media=self._media
         groups=self._visible_groups(self.data)
         if shelves is not None and any(kind not in self._shelf_boxes for kind in shelves):
@@ -1128,10 +1160,19 @@ class RecommendView:
         if old_media is not self._media:
             self._resolved_details.clear()
         self._render_generation += 1
-        slots,slate=self._visual_slots(visual,groups,old_media,protected,visual_preparation,stamp)
+        slots,slate=self._visual_slots(visual,groups,old_media,protected.copy(),visual_preparation,stamp)
         data=self.data
         if shelves is not None:
-            shelves = tuple(dict.fromkeys((*shelves, *self._reordered_shelves(groups, slots))))
+            # A real source change must invalidate stale cards. A change in
+            # projected order alone can wait for the card's action to finish.
+            for kind in self._reordered_shelves(groups, slots):
+                if kind in shelves:
+                    continue
+                if any(work.work_id in protected for binding in self._action_bindings.get(kind, ())
+                       for work, _menu in binding.records.values()):
+                    self._reorder_pending = True
+                    continue
+                shelves = (*shelves, kind)
             for kind in shelves:
                 self._shelf_boxes[kind].clear()
                 self._render_shelf(kind, slots)
@@ -1143,6 +1184,7 @@ class RecommendView:
                 self._lock_rendered_buttons()
             self._record_visual(visual, tuple(unit for unit in slate if unit.kind in shelves), stamp)
             return
+        self._reorder_pending = False
         has_material = self._has_material(data)
         self._cancel_shelf_prefetch(kind for kind in self._shelf_media if kind not in data['order'] or not has_material)
         self._shelf_media.clear()
@@ -1683,7 +1725,9 @@ class RecommendView:
         except Exception:
             if current():
                 self._set_notice('保存またはライブラリの更新を確認できません。キューとライブラリを確認してください。')
-        finally:self._saving.discard(work_id)
+        finally:
+            self._saving.discard(work_id)
+            self._resume_reorder()
         return False
     def change_card_size(self,size):
         if self.closed or not self.active:return

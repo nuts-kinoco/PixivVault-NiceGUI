@@ -8,6 +8,7 @@ from threading import Event
 from nicegui import Client, core, ui
 import pytest
 
+from pixivvault_nicegui import derived_tags, unread_ledger
 from pixivvault_nicegui.derived_tags import DerivedTagStore
 from pixivvault_nicegui.discovery_learning import DiscoveryLearningService
 from pixivvault_nicegui.learning_service import LearningService
@@ -42,12 +43,11 @@ async def _open(root, *, reset=False):
         await asyncio.to_thread(service.close)
 
 
-async def test_learning_during_first_unread_bootstrap(tmp_path, monkeypatch):
-    from pixivvault_nicegui import unread_ledger
-
+@pytest.mark.parametrize('spec,module', [(UNREAD, unread_ledger), (TAGS, derived_tags)], ids=['unread', 'tags'])
+async def test_learning_during_first_sidecar_bootstrap(tmp_path, monkeypatch, spec, module):
     root = tmp_path / 'discovery'
     connected, validating, validated = Event(), Event(), Event()
-    bootstrap = unread_ledger.require_main_bootstrap
+    bootstrap = module.require_main_bootstrap
     validate = DiscoveryLearningService._validate_sidecar
 
     def pause_before_schema(conn):
@@ -59,7 +59,7 @@ async def test_learning_during_first_unread_bootstrap(tmp_path, monkeypatch):
         validated.wait(.5)
 
     def observe_validation(service, entry):
-        if entry.name != UNREAD[0]:
+        if entry.name != spec[0]:
             return validate(service, entry)
         validating.set()
         try:
@@ -67,9 +67,9 @@ async def test_learning_during_first_unread_bootstrap(tmp_path, monkeypatch):
         finally:
             validated.set()
 
-    monkeypatch.setattr(unread_ledger, 'require_main_bootstrap', pause_before_schema)
+    monkeypatch.setattr(module, 'require_main_bootstrap', pause_before_schema)
     monkeypatch.setattr(DiscoveryLearningService, '_validate_sidecar', observe_validation)
-    writer = asyncio.create_task(asyncio.to_thread(_make_store, root, UNREAD))
+    writer = asyncio.create_task(asyncio.to_thread(_make_store, root, spec))
     try:
         assert await asyncio.to_thread(connected.wait, 5)
         await _open(root)
@@ -78,19 +78,19 @@ async def test_learning_during_first_unread_bootstrap(tmp_path, monkeypatch):
         await writer
 
 
-async def test_learning_rejects_failed_unread_bootstrap(tmp_path, monkeypatch):
-    from pixivvault_nicegui import unread_ledger
-
+@pytest.mark.parametrize('spec,module', [(UNREAD, unread_ledger), (TAGS, derived_tags)], ids=['unread', 'tags'])
+async def test_learning_rejects_failed_sidecar_bootstrap(tmp_path, monkeypatch, spec, module):
     def fail_before_schema(conn):
         raise sqlite3.OperationalError('bootstrap interrupted')
 
     root = tmp_path / 'discovery'
-    monkeypatch.setattr(unread_ledger, 'require_main_bootstrap', fail_before_schema)
-    with pytest.raises(ValueError, match='not an unread store'):
-        UnreadLedger(root / UNREAD[0])
+    monkeypatch.setattr(module, 'require_main_bootstrap', fail_before_schema)
+    expected = 'not an unread store' if spec is UNREAD else 'not a derived tag store'
+    with pytest.raises(ValueError, match=expected):
+        _make_store(root, spec)
     with pytest.raises(ValueError, match='discovery sidecar identity or schema mismatch'):
         await _open(root)
-    assert (root / UNREAD[0] / UNREAD[1]).read_bytes() == b''
+    assert (root / spec[0] / spec[1]).read_bytes() == b''
 
 
 @pytest.mark.parametrize('specs', [(UNREAD,), (TAGS,), (UNREAD, TAGS)], ids=['unread', 'tags', 'both'])
