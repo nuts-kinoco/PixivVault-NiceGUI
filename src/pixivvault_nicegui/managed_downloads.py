@@ -1812,8 +1812,6 @@ class ManagedPixivDownloads:
             current = lookup(record.remote_id, record.author_id)
         except (ApiRejected, InvalidPayload, ReadDeadlineExceeded, ResponseLimitExceeded,
                 ResponseRejected, TransportFailed) as error:
-            from .acquisition_stop import propagate_stop
-            propagate_stop(error)
             # A rate stop is not a missing witness. Propagate it before a
             # subsequent page request or publication of already staged pages.
             if ((isinstance(error, HTTPStatusRejected) and error.status_code == 429)

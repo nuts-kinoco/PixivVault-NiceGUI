@@ -33,7 +33,10 @@ from test_t_dl_engine_20261117 import FakePort, engine_for, env, wait_for
 from test_uc050_single_work_403 import WireFile, get, session, wait_jobs
 
 
-CHALLENGE = b'<html><div class="cf-turnstile"></div></html>'
+# A Cloudflare page: the only kind that also stops the HTML home page.
+CHALLENGE = b'<html><script>window._cf_chl_opt={};</script><div class="cf-turnstile"></div></html>'
+PLAIN = b'<html><body>temporary maintenance</body></html>'
+RECAPTCHA = b'<script src="https://www.google.com/recaptcha/api.js"></script><div class="g-recaptcha"></div>'
 PROMPTS = [
     b'<html><title>CAPTCHA</title></html>',
     b'\xef\xbb\xbf   <!DOCTYPE html><body>Are you human?</body>',
@@ -196,9 +199,8 @@ def test_vault_routes(tmp_path, monkeypatch, limit, status, route):
     post = route == vault.OAUTH or shaft
     with transport.session_guard(lambda: True):
         if shaft:
-            for _ in range(2):
-                with pytest.raises(vault.VaultError, match='shaft-verification'):
-                    transport._request('POST', route, {}, body=b'{}')
+            with pytest.raises(vault.VaultError, match='shaft-verification'):
+                transport._request('POST', route, {}, body=b'{}')
             assert sum(p.startswith(b'POST ') for p in state.sends) == 1
             shared.require_allowed()
             generated_shared_scope(tmp_path).require_allowed()
@@ -248,8 +250,6 @@ def test_retryable_429_with_verification_page_stops_before_wait(tmp_path, monkey
                               b'"content":"<title>CAPTCHA</title> Verify you are human"}}'),
     (200, 'image/png', b'\x89PNG\r\n\x1a\n' + CHALLENGE),
     (200, 'application/zip', b'PK\x03\x04' + CHALLENGE),
-    (200, 'text/html', b'<html><article>captcha</article><a href="/tags/captcha">captcha</a>'
-                       b'<script>const prompt = "Verify you are human"</script></html>'),
     (503, 'text/html', b'<html><title>Maintenance</title><p>Service unavailable</p></html>'),
 ])
 def test_non_challenges(tmp_path, monkeypatch, status, content_type, body):
@@ -265,9 +265,6 @@ def test_non_challenges(tmp_path, monkeypatch, status, content_type, body):
             assert len(paths) == 3
         elif content_type == 'application/json':
             assert get(reader)['tags'] == ['captcha']
-        elif content_type == 'text/html':
-            with pytest.raises(InvalidPayload):
-                get(reader)
         else:
             assert reader.get_image_bytes(IMAGE) == body
         local.require_allowed()
@@ -318,63 +315,20 @@ def test_normal_home_and_csrf(tmp_path, monkeypatch, markup):
 
 
 @pytest.mark.parametrize('page', PROMPTS)
-@pytest.mark.parametrize('status', [200, 503])
-def test_no_permanent_stop_for_words(tmp_path, monkeypatch, status, page):
-    from pixivvault_nicegui.ui.request_status_view import retry_status_text
-
+def test_no_permanent_stop_for_words(tmp_path, monkeypatch, page):
     def reply(path):
         if path.endswith('/125/pages'):
             return 200, 'application/json', b'{"error":false,"body":{}}', {}
-        return status, 'text/html', gzip.compress(page), {'headers': 'Content-Encoding: gzip\r\n'}
+        return 503, 'text/html', gzip.compress(page), {'headers': 'Content-Encoding: gzip\r\n'}
 
     with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
         reader.set_retry_policy(retry_policy(3))
-        if status == 503:
-            with pytest.raises(HTTPStatusRejected) as failed:
-                get(reader)
-            assert failed.value.status_code == 503 and len(paths) == 3
-        else:
-            with request_scope():
-                for _ in range(10):
-                    with pytest.raises(InvalidPayload):
-                        get(reader)
-            assert len(paths) == 1
-            assert 'HTML' in retry_status_text(reader._retry_policy.progress_snapshot())
+        with pytest.raises(HTTPStatusRejected) as failed:
+            get(reader)
+        assert failed.value.status_code == 503 and len(paths) == 3
         local.require_allowed()
         shared.require_allowed()
         assert get(reader, path='/ajax/illust/125/pages') == {}
-
-
-def test_unexpected_html_pauses_queue_until_resume(tmp_path, monkeypatch):
-    from pixivvault_nicegui.job_failure import job_failure_text
-    from pixivvault_nicegui.job_service import JobService
-
-    def reply(path):
-        if path.endswith('/123/pages'):
-            return 200, 'text/html', b'<html>maintenance</html>', {}
-        return 200, 'application/json', b'{"error":false,"body":{}}', {}
-
-    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        reader.set_retry_policy(retry_policy(3))
-
-        def fetch(job, context):
-            get(reader, path=f'/ajax/illust/{job.target_id}/pages')
-            return 'ok'
-
-        scope = generated_shared_scope(tmp_path)
-        with closing(JobService(fetch, dispatch_admission=scope.admit_job)) as queue:
-            with queue._condition:
-                for wid in ('123', '124'):
-                    queue.enqueue('pixiv-illust', wid, 'Work', operation_id=wid)
-            jobs = wait_jobs(queue, {'123': 'error', '124': 'paused'})
-            assert 'HTML' in job_failure_text(jobs['123'].error_code)
-            assert 'HTML' in job_failure_text(jobs['124'].error_code)
-            assert len(paths) == 1
-            local.require_allowed()
-            shared.require_allowed()
-            assert queue.control(jobs['124'].job_id, 'resume')
-            wait_jobs(queue, {'123': 'error', '124': 'done'})
-            assert len(paths) == 2
 
 
 @pytest.mark.parametrize('route', ['home', 'json', 'image', 'zip', 'write', 'vault'])
@@ -467,130 +421,6 @@ def test_large_post_response(tmp_path, monkeypatch, status):
     assert generated_shared_scope(tmp_path).gate.snapshot().status_code == 403
 
 
-@pytest.mark.usefixtures('synthetic_vault_device_settings')
-def test_shaft_challenge_allows_explicit_own_route(tmp_path, monkeypatch):
-    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch
-    from test_premium_borrow_routes import OwnReader
-    from test_premium_rotation import pool
-
-    service, _, _, _, _ = pool(tmp_path, [])
-    with closing(service):
-        scope = generated_shared_scope(tmp_path)
-        service.transport.request = vault.UrlopenVaultRequest()
-        service.transport.bind_shared_pixiv_stop(scope)
-        state = wire(monkeypatch, 503, b'', 'cf-mitigated: challenge\r\n')
-        own = OwnReader()
-        search = PremiumSearch(service, own)
-        with pytest.raises(BorrowedReadUnavailable, match='shaft-verification') as unavailable:
-            search.search('sample')
-        assert unavailable.value.may_use_own and not own.calls
-        assert search.search('sample', own_once=True)['_read_route'] == 'own'
-        assert own.calls and sum(p.startswith(b'POST ') for p in state.sends) == 1
-        scope.require_allowed()
-
-
-def test_shaft_challenge_discards_pending_reports_and_does_not_retry(tmp_path, monkeypatch):
-    scope = generated_shared_scope(tmp_path)
-    transport = vault.ShaftTransport(vault.UrlopenVaultRequest(), oauth_profiles=[profile()])
-    transport.bind_shared_pixiv_stop(scope)
-    transport.bind_premium_authorization(lambda: None)
-    state = wire(monkeypatch, 503, gzip.compress(CHALLENGE), 'Content-Encoding: gzip\r\n')
-    with transport.session_guard(lambda: True):
-        for uid in (55, 56):
-            transport.queue_online('fixture', uid, dict(access_token='a', refresh_token='r'), 1000)
-        assert transport.online_tick(1000) == 900
-        assert not transport._online
-        transport.queue_online('fixture', 57, dict(access_token='a', refresh_token='r'), 1001)
-        assert transport.online_tick(2000) == 900
-        assert not transport._online
-        with pytest.raises(vault.VaultError, match='shaft-verification'):
-            transport.fetch_account(55, 'fixture', {}, 2000)
-    assert sum(p.startswith(b'POST ') for p in state.sends) == 1
-    scope.require_allowed()
-
-
-def test_already_waiting_reader_must_not_send_after_html(tmp_path, monkeypatch):
-    waiting, resume = Event(), Event()
-    def admission(deadline):
-        if not waiting.is_set():
-            waiting.set()
-            assert resume.wait(5)
-
-    def reply(path):
-        return 200, 'text/html', b'<html>maintenance</html>', {}
-
-    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        reader.set_request_admission(admission)
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            peer = executor.submit(get, reader)
-            try:
-                assert waiting.wait(5)
-                with pytest.raises(InvalidPayload):
-                    get(reader)
-            finally:
-                resume.set()
-            with pytest.raises(InvalidPayload):
-                peer.result(timeout=5)
-        assert len(paths) == 1
-        local.require_allowed()
-        shared.require_allowed()
-
-
-def test_optional_revision_html_aborts_before_pages(tmp_path, monkeypatch):
-    from pixivvault_nicegui.managed_downloads import ManagedDownloadError, ManagedPixivDownloads
-    from test_managed_downloads import Context, Job, record
-
-    def reply(path):
-        if path == '/':
-            return 200, 'text/html', HOME, {}
-        if path == '/ajax/user/extra':
-            return 200, 'application/json', b'{"error":false,"body":{"id":"55"}}', {}
-        return 200, 'text/html', b'<html>maintenance</html>', {}
-
-    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        with closing(ManagedPixivDownloads(tmp_path / 'managed', reader, resolve_record=lambda _: record())) as writer:
-            with pytest.raises(ManagedDownloadError) as failed:
-                writer.run(Job(), Context())
-        assert failed.value.reason_code == 'unexpected_html'
-        assert paths[-1].endswith('/profile/illusts')
-        assert len(paths) == 3
-        local.require_allowed()
-        shared.require_allowed()
-
-
-def test_author_batch_stops_until_manual_resume(tmp_path, monkeypatch, env):
-    from pixivvault_nicegui.unified_download_state import status_text
-
-    ready = False
-    def reply(path):
-        if ready:
-            return 200, 'application/json', b'{"error":false,"body":{}}', {}
-        return 200, 'text/html', b'<html>maintenance</html>', {}
-
-    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        class Port(FakePort):
-            def list_author(self, aid, target, *, expected_account):
-                get(reader)
-                return super().list_author(aid, target, expected_account=expected_account)
-
-        ledger, _ = env
-        engine = engine_for(Port({'41': (), '42': ()}), env)
-        handle = engine.start(('41', '42'))
-        try:
-            assert wait_for(lambda: ledger.run(handle.run_id).state == 'paused')
-            assert 'HTML' in status_text('paused', pause_reason=ledger.run(handle.run_id).error_code)
-            assert len(paths) == 1
-            local.require_allowed()
-            shared.require_allowed()
-            ready = True
-            assert engine.resume(handle) and engine.join(5)
-            assert ledger.run(handle.run_id).state == 'done' and len(paths) == 3
-        finally:
-            if engine.active:
-                engine.stop(handle)
-            assert engine.join(5)
-
-
 @pytest.mark.parametrize('route', ['write', 'vault'])
 @pytest.mark.parametrize('status,header', [
     (302, 'Location: /cdn-cgi/challenge-platform/h/g/abc\r\n'),
@@ -603,21 +433,6 @@ def test_post_and_vault_challenge_headers(tmp_path, monkeypatch, route, status, 
     with pytest.raises((vault.VaultError, HTTPStatusRejected)):
         (owned_post if route == 'write' else borrowed_request)(scope)
     assert generated_shared_scope(tmp_path).gate.snapshot().status_code == 403
-    assert sum(p.startswith((b'POST ', b'GET ')) for p in state.sends) == 1
-
-
-@pytest.mark.parametrize('route', ['write', 'vault', 'oauth'])
-def test_unknown_html_does_not_latch_mutation_or_vault(tmp_path, monkeypatch, route):
-    from test_shared_get_faults import borrowed_request, owned_post
-    scope = generated_shared_scope(tmp_path)
-    state = wire(monkeypatch, 200, b'<html>temporary maintenance</html>')
-    if route == 'write':
-        with pytest.raises(InvalidPayload):
-            owned_post(scope)
-    else:
-        with pytest.raises(vault.VaultError, match='unexpected-html'):
-            borrowed_request(scope, vault.OAUTH if route == 'oauth' else vault.RANKING)
-    scope.require_allowed()
     assert sum(p.startswith((b'POST ', b'GET ')) for p in state.sends) == 1
 
 
@@ -659,33 +474,308 @@ def test_late_widget_in_compressed_prefix(tmp_path, monkeypatch, encoding):
         assert len(paths) == 1
 
 
-def test_html_stops_waiting_media_in_other_queues_only(tmp_path, monkeypatch):
-    from pixivvault_nicegui.job_service import JobService
+@pytest.mark.parametrize('limit', [1, 3])
+@pytest.mark.parametrize('route', [
+    'cookie-extra', 'show', 'hide', 'novel', 'ugoira-meta', 'zip', 'image', 'display',
+    'public-image', 'public-display', 'public-zip', 'bookmark_add', 'bookmark_delete', 'follow', 'unfollow',
+])
+def test_plain_html_200_stops_routes_expecting_data(tmp_path, monkeypatch, limit, route):
+    """Design 2c: a 200 HTML page where JSON, an image or an archive was expected."""
+    local, _, _, cookie = generated_owners(tmp_path)
+    shared = generated_shared_scope(tmp_path)
+    state = wire(monkeypatch, 200, PLAIN)
+    if route.startswith('public-'):
+        reader = PublicImageReadClient()
+        bind_public_cdn_shared_stop(reader, shared)
+    else:
+        reader = create_shared_profile_reader(local, cookie, shared.gate, shared_owner_check=shared._check_owner)
+        reader._verified_identity = '55'
+    reader.set_retry_policy(retry_policy(limit))
+    with closing(reader):
+        if route in ('bookmark_add', 'bookmark_delete', 'follow', 'unfollow'):
+            with closing(PixivWriteClient(reader)) as writer:
+                writer._post_admission = lambda: write_admission(reader, local, shared)
+                monkeypatch.setattr(writer, '_csrf_token', lambda _: 'x' * 32)
+                if route == 'bookmark_delete':
+                    monkeypatch.setattr(writer, '_bookmark_receipt', lambda _: '1234')
+                result = writer.execute(WriteIntent('test', '55', '123', route, author_id='99'))
+                assert result.status == 'indeterminate'
+        else:
+            with pytest.raises(ManagedNetworkStopped) as denied:
+                read(reader, route)
+            assert denied.value.status_code == 403
+    if not route.startswith('public-'):
+        assert local.gate.snapshot().status_code == 403
+    assert_stopped(tmp_path, cookie, state)
+
+
+@pytest.mark.parametrize('route', ['write', 'vault', 'oauth'])
+def test_plain_html_200_stops_mutation_and_vault(tmp_path, monkeypatch, route):
+    from test_shared_get_faults import borrowed_request, owned_post
+    scope = generated_shared_scope(tmp_path)
+    state = wire(monkeypatch, 200, PLAIN)
+    if route == 'write':
+        with pytest.raises(HTTPStatusRejected) as stopped:
+            owned_post(scope)
+        assert stopped.value.status_code == 403
+    else:
+        with pytest.raises(vault.VaultError, match='pixiv-network-stopped'):
+            borrowed_request(scope, vault.OAUTH if route == 'oauth' else vault.RANKING)
+    assert generated_shared_scope(tmp_path).gate.snapshot().status_code == 403
+    assert sum(part.startswith((b'POST ', b'GET ')) for part in state.sends) == 1
+
+
+# Finding 1: GET / keeps its own outcome unless the page is a Cloudflare page.
+@pytest.mark.parametrize('case', ['logged-out', 'interrupted', 'truncated', 'deadline', 'error-503'])
+def test_home_recaptcha_never_latches_stop(tmp_path, monkeypatch, case):
+    from pixivvault_nicegui.pixiv_read_client import AuthenticationMissing
+
+    anonymous = b'<html><head><title>pixiv</title></head><body>' + RECAPTCHA + b'<a href="/login">login</a></body></html>'
+    logged_in = b'<html>' + RECAPTCHA + b' ' * 300000 + HOME + b'</html>'
 
     def reply(path):
-        return 200, 'text/html', b'<html>maintenance</html>', {}
+        assert path == '/'
+        if case == 'logged-out':
+            return 200, 'text/html', anonymous, {}
+        if case == 'interrupted':
+            return 200, 'text/html', logged_in, {'interrupt': True}
+        if case == 'truncated':
+            return 200, 'text/html', logged_in[:200000], {'length': len(logged_in)}
+        if case == 'deadline':
+            return 200, 'text/html', logged_in, {}
+        return 503, 'text/html', anonymous, {}
+
+    if case == 'deadline':
+        from pixivvault_nicegui import pixiv_read_client as client
+        real = client._check_time
+        calls = 0
+
+        def expire(deadline):
+            nonlocal calls
+            calls += 1
+            if calls > 3:
+                raise client.ReadDeadlineExceeded()
+            return real(deadline)
+        monkeypatch.setattr(client, '_check_time', expire)
+
+    with session(tmp_path, monkeypatch, reply, verified=False) as (reader, local, shared, paths, _):
+        with pytest.raises(PixivReadError) as failed:
+            reader.require_identity()
+        assert not isinstance(failed.value, ManagedNetworkStopped)
+        assert getattr(failed.value, 'status_code', None) != 403
+        if case == 'logged-out':
+            assert isinstance(failed.value, AuthenticationMissing)
+        if case == 'error-503':
+            assert failed.value.status_code == 503
+        assert paths == ['/']
+        local.require_allowed()
+        shared.require_allowed()
+
+
+@pytest.mark.parametrize('status', [200, 503])
+def test_home_cloudflare_page_stops(tmp_path, monkeypatch, status):
+    def reply(path):
+        return status, 'text/html', b'<html><title>Just a moment...</title>' + CHALLENGE, {}
+
+    with session(tmp_path, monkeypatch, reply, verified=False) as (reader, local, shared, paths, _):
+        with pytest.raises(ManagedNetworkStopped):
+            reader.require_identity()
+        assert local.snapshot().status_code == shared.snapshot().status_code == 403
+        assert paths == ['/']
+
+
+# Findings 2 and 3: the waiting queue and a bulk add use the existing 403 stop and its text.
+@pytest.mark.parametrize('status,body', [(200, PLAIN), (200, CHALLENGE), (503, CHALLENGE)])
+def test_waiting_queue_not_sent_after_stop_and_reason_shown(tmp_path, monkeypatch, status, body):
+    import io
+    from PIL import Image
+    from pixivvault_nicegui.bookmark_remote_adapter import RemoteBookmark
+    from pixivvault_nicegui.job_failure import job_failure_text
+    from pixivvault_nicegui.job_service import JobService
+    from pixivvault_nicegui.managed_downloads import ManagedPixivDownloads
+    from test_uc050_single_work_403 import PAGE, assert_blocked
+
+    png = io.BytesIO()
+    Image.new('RGB', (16, 16), (12, 24, 36)).save(png, 'PNG')
+
+    def reply(path):
+        if path == '/':
+            return 200, 'text/html', HOME, {}
+        if path == '/ajax/user/extra':
+            return 200, 'application/json', b'{"error":false,"body":{"id":"55"}}', {}
+        if path == '/ajax/user/24/profile/illusts':
+            return 200, 'application/json', b'{"error":false,"body":{"works":{}}}', {}
+        if path == '/ajax/illust/123/pages':
+            return status, 'text/html', body, {}
+        if path == '/ajax/illust/124/pages':
+            return 200, 'application/json', PAGE, {}
+        return 200, 'image/png', png.getvalue(), {}
+
+    with session(tmp_path, monkeypatch, reply, verified=False) as (reader, local, shared, paths, _):
+        reader.set_retry_policy(retry_policy(3))
+        records = {wid: RemoteBookmark(wid, 'illustration', 'show', 'Generated', '24',
+                                       'Generated Author', (), '', '2026-12-11', 1, 0, 0)
+                   for wid in ('123', '124')}
+        writer = ManagedPixivDownloads(tmp_path / 'managed', reader, resolve_record=records.get)
+        scope = generated_shared_scope(tmp_path)
+        queue = JobService(writer.run, storage=tmp_path / 'jobs.sqlite', dispatch_admission=scope.admit_job)
+        try:
+            queue.enqueue('pixiv-illust', '123', 'First', operation_id='first')
+            queue.enqueue('pixiv-illust', '124', 'Second', operation_id='second')
+            states = {'123': 'error', '124': 'paused'}
+            jobs = wait_jobs(queue, states)
+            assert jobs['123'].error_code == 'network_stopped'
+            assert '取得停止' in job_failure_text(jobs['123'].error_code)
+            assert jobs['124'].error_code == 'admission_blocked'
+            # Resume does not lift the stop: the row pauses again without a send.
+            assert queue.control(jobs['124'].job_id, 'resume', jobs['124'].revision)
+            assert wait_jobs(queue, states)['124'].error_code == 'admission_blocked'
+            assert_blocked(local, shared)
+            assert paths == ['/', '/ajax/user/extra', '/ajax/user/24/profile/illusts', '/ajax/illust/123/pages']
+        finally:
+            queue.close()
+            writer.close()
+
+
+@pytest.mark.parametrize('status,body', [(200, PLAIN), (503, CHALLENGE)])
+def test_bulk_add_stops_after_first_refusal_with_reason(tmp_path, monkeypatch, status, body):
+    from pixivvault_nicegui.ui.queue_feedback import queue_failure
+
+    def reply(path):
+        return status, 'text/html', body, {}
 
     with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        started = []
-        def run(job, context):
-            started.append(job.target_id)
-            return 'ok'
+        reader.set_retry_policy(retry_policy(3))
+        reasons = []
+        for wid in range(123, 133):  # the bookmark selection loop: stop on the first stop
+            try:
+                get(reader, path=f'/ajax/illust/{wid}/pages')
+            except PixivReadError as error:
+                reason, stop = queue_failure(error)
+                reasons.append(reason)
+                if stop:
+                    break
+        assert len(reasons) == 1 and '取得停止' in reasons[0] and '403' in reasons[0]
+        assert len(paths) == 1
+        # A later attempt is refused by the gate with the same reason and no send.
+        with pytest.raises(ManagedNetworkStopped) as again:
+            get(reader, path='/ajax/illust/200/pages')
+        assert queue_failure(again.value)[1] and len(paths) == 1
 
-        with closing(JobService(run)) as images, closing(JobService(run)) as novels:
-            reader._retry_policy.bind_media_queues((images, novels))
-            with images._condition, novels._condition:
-                images.enqueue('pixiv-illust', '123')
-                novels.enqueue('pixiv-novel', '124')
-                with pytest.raises(InvalidPayload):
+
+def test_already_waiting_reader_must_not_send_after_stop(tmp_path, monkeypatch):
+    waiting, resume = Event(), Event()
+
+    def admission(deadline):
+        if not waiting.is_set():
+            waiting.set()
+            assert resume.wait(5)
+
+    def reply(path):
+        return 200, 'text/html', PLAIN, {}
+
+    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
+        reader.set_request_admission(admission)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            peer = executor.submit(get, reader)
+            try:
+                assert waiting.wait(5)
+                with pytest.raises(ManagedNetworkStopped):
                     get(reader)
-                images.enqueue('pixiv-illust', '125')
-                first = next(job for job in images.snapshot() if job.target_id == '123')
-                assert not images.control(first.job_id, 'move_down')
-            wait_jobs(images, {'123': 'paused', '125': 'done'})
-            paused = wait_jobs(novels, {'124': 'paused'})['124']
-            assert started == ['125']
-            assert novels.control(paused.job_id, 'resume')
-            wait_jobs(novels, {'124': 'done'})
-            assert started == ['125', '124']
-            local.require_allowed()
-            shared.require_allowed()
+            finally:
+                resume.set()
+            with pytest.raises(ManagedNetworkStopped):
+                peer.result(timeout=5)
+        assert len(paths) == 1
+        assert local.snapshot().status_code == shared.snapshot().status_code == 403
+
+
+def test_author_batch_pauses_on_stop_and_resume_does_not_send(tmp_path, monkeypatch, env):
+    from pixivvault_nicegui.unified_download_state import status_text
+
+    def reply(path):
+        return 200, 'text/html', PLAIN, {}
+
+    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
+        class Port(FakePort):
+            def list_author(self, aid, target, *, expected_account):
+                get(reader)
+                return super().list_author(aid, target, expected_account=expected_account)
+
+        ledger, _ = env
+        engine = engine_for(Port({'41': (), '42': ()}), env)
+        handle = engine.start(('41', '42'))
+        try:
+            assert wait_for(lambda: ledger.run(handle.run_id).state == 'paused')
+            reason = ledger.run(handle.run_id).error_code
+            assert reason == 'network_stopped'
+            assert '停止' in status_text('paused', pause_reason=reason)
+            assert len(paths) == 1
+            engine.resume(handle)
+            time.sleep(.2)
+            assert len(paths) == 1
+            assert local.snapshot().status_code == shared.snapshot().status_code == 403
+        finally:
+            if engine.active:
+                engine.stop(handle)
+            assert engine.join(5)
+
+
+def test_optional_revision_html_stops_before_pages(tmp_path, monkeypatch):
+    from pixivvault_nicegui.managed_downloads import ManagedPixivDownloads
+    from test_managed_downloads import Context, Job, record
+
+    def reply(path):
+        if path == '/':
+            return 200, 'text/html', HOME, {}
+        if path == '/ajax/user/extra':
+            return 200, 'application/json', b'{"error":false,"body":{"id":"55"}}', {}
+        return 200, 'text/html', PLAIN, {}
+
+    with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
+        with closing(ManagedPixivDownloads(tmp_path / 'managed', reader, resolve_record=lambda _: record())) as writer:
+            with pytest.raises(Exception):
+                writer.run(Job(), Context())
+        assert paths[-1].endswith('/profile/illusts') and len(paths) == 3
+        assert local.snapshot().status_code == shared.snapshot().status_code == 403
+
+
+# Finding 4: a borrowed-service page is an ordinary borrowed failure, never a latch.
+@pytest.mark.usefixtures('synthetic_vault_device_settings')
+def test_shaft_challenge_is_ordinary_borrow_failure(tmp_path, monkeypatch):
+    from pixivvault_nicegui.premium_read import BorrowedReadUnavailable, PremiumSearch, unavailable_message
+    from test_premium_borrow_routes import OwnReader
+    from test_premium_rotation import pool
+
+    service, _, _, _, _ = pool(tmp_path, [])
+    with closing(service):
+        scope = generated_shared_scope(tmp_path)
+        service.transport.request = vault.UrlopenVaultRequest()
+        service.transport.bind_shared_pixiv_stop(scope)
+        state = wire(monkeypatch, 503, b'', 'cf-mitigated: challenge\r\n')
+        own = OwnReader()
+        search = PremiumSearch(service, own)
+        for attempt in (1, 2):
+            with pytest.raises(BorrowedReadUnavailable, match='shaft-verification') as unavailable:
+                search.search('sample')
+            assert unavailable.value.may_use_own and not own.calls
+            # Not latched: the next borrowed attempt is sent again.
+            assert sum(p.startswith(b'POST ') for p in state.sends) == attempt
+        assert unavailable_message('shaft-verification')
+        assert search.search('sample', own_once=True)['_read_route'] == 'own'
+        scope.require_allowed()
+
+
+def test_shaft_challenge_does_not_disable_later_requests(tmp_path, monkeypatch):
+    scope = generated_shared_scope(tmp_path)
+    transport = vault.ShaftTransport(vault.UrlopenVaultRequest(), oauth_profiles=[profile()])
+    transport.bind_shared_pixiv_stop(scope)
+    transport.bind_premium_authorization(lambda: None)
+    state = wire(monkeypatch, 503, gzip.compress(CHALLENGE), 'Content-Encoding: gzip\r\n')
+    with transport.session_guard(lambda: True):
+        with pytest.raises(vault.VaultError, match='shaft-verification'):
+            transport.fetch_account(55, 'fixture', {}, 2000)
+        with pytest.raises(vault.VaultError, match='shaft-verification'):
+            transport.fetch_account(55, 'fixture', {}, 2001)
+    assert sum(p.startswith(b'POST ') for p in state.sends) == 2
+    scope.require_allowed()

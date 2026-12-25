@@ -33,7 +33,6 @@ def unavailable_message(code, *, reason=None):
         return '利用できる借用アカウントがありません。候補に非プレミアムのアカウントが含まれています。'
     return {
         'shaft-verification':'借用サービスから確認画面が返ったため、借用を中断しました。',
-        'unexpected-html':'PixivからJSONの代わりにHTMLが返ったため、今回の取得を中断しました。',
         'not-premium':'返された借用アカウントは非プレミアムです。',
         'payout-auth-rejected':'署名キーまたは登録 UID が使えません。内容を確認してください。',
         'expired-payout':'Shaft から届いた借用アカウントは失効しています。',

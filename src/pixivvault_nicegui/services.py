@@ -1046,7 +1046,6 @@ class ApplicationServices:
                 self.images.bind_shared_cache(self.shared_image_cache)
             self._configure_request_preferences(previous=_previous_services,
                                                 auth_retry_policy=_auth_retry_policy)
-            self._request_retry.bind_media_queues(owners)
             # The legacy Cookie CLI remains GET-only. Normal native startup
             # follows pixiv_actions_enabled without replacing an existing owner
             # that may hold pending/indeterminate operations.
@@ -1112,8 +1111,6 @@ class ApplicationServices:
                     if callable(bind_process_send):bind_process_send(self._request_retry.require_new_send_open)
                     bind_app_stop=getattr(self.external_vault.transport, 'bind_borrowed_app_rate_stop', None)
                     if callable(bind_app_stop):bind_app_stop(self._request_retry.observe_borrowed_app_rate_stop)
-                    bind_html_stop = getattr(self.external_vault.transport, 'bind_html_stop', None)
-                    if callable(bind_html_stop):bind_html_stop(self._request_retry.observe_unexpected_html)
                     from .premium_gate import PremiumAuthorization
                     self.premium_authorization=PremiumAuthorization(self.external_vault, local_constants=local_constants,
                                                                     diagnostic_root=profile_root)

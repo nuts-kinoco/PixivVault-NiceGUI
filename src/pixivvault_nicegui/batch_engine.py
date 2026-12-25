@@ -35,7 +35,6 @@ RETIRE_EVERY = 500                    # finished jobs after which the capped led
 RETIRE_WAIT_SECONDS = 60.0            # how long to hold back new work for that, at most
 SETTLE_EVERY = 16                     # finished jobs between proof-binding passes (job window is 50)
 _ADMISSION_PAUSES = {'admission_blocked': 'network_stopped',
-                     'unexpected_html': 'unexpected_html',
                      'admission_unavailable': 'network_gate_unavailable'}
 POLL_SECONDS = 0.25
 _TERMINAL_JOBS = ('done', 'error', 'stopped')
@@ -641,12 +640,12 @@ class BatchRunEngine:
         if self._paused:
             raise JobRequestPaused()
 
-    def _requests(self):
-        # Explicit resume retries the paused row under a fresh request scope.
-        return request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
-                             wait_for_save_gate=True)
-
     def _execute(self, handle, authors, preflight=None, on_finish=None, bookmarks=None):
+        with request_scope(checkpoint=self._request_checkpoint, wait_checkpoint=self._request_wait_checkpoint,
+                           wait_for_save_gate=True):
+            self._execute_run(handle, authors, preflight, on_finish, bookmarks)
+
+    def _execute_run(self, handle, authors, preflight, on_finish, bookmarks):
         from .job_service import JobCancelled
         run_id = handle.run_id
         total = len(authors)
@@ -658,13 +657,12 @@ class BatchRunEngine:
                 while True:
                     self._check_state()
                     try:
-                        with self._requests():
-                            self._wait_for_gate()
-                            try:
-                                bookmarks = preflight()
-                            except Exception as error:
-                                self._check_stop(error)
-                                raise
+                        self._wait_for_gate()
+                        try:
+                            bookmarks = preflight()
+                        except Exception as error:
+                            self._check_stop(error)
+                            raise
                         break
                     except GateClosed as closed:
                         self._pause_run(handle, closed.code)
@@ -678,18 +676,17 @@ class BatchRunEngine:
                     self._check_state()
                     self._current = author_id
                     try:
-                        with self._requests():
-                            if self.kind == 'bookmarks':
-                                self._process_bookmarks(handle, index, total, author_id, bookmarks)
-                            else:
-                                if author_account is None:
-                                    self._wait_for_gate()
-                                    try:
-                                        author_account = self.port.verified_author_account()
-                                    except Exception as error:
-                                        self._check_stop(error)
-                                        raise
-                                self._process_author(handle, index, total, author_id, author_account)
+                        if self.kind == 'bookmarks':
+                            self._process_bookmarks(handle, index, total, author_id, bookmarks)
+                        else:
+                            if author_account is None:
+                                self._wait_for_gate()
+                                try:
+                                    author_account = self.port.verified_author_account()
+                                except Exception as error:
+                                    self._check_stop(error)
+                                    raise
+                            self._process_author(handle, index, total, author_id, author_account)
                         break
                     except GateClosed as closed:
                         self._reset_author(handle, author_id)
@@ -1086,8 +1083,7 @@ class BatchRunEngine:
                                 self._gate()  # shared admission code; recover the actual reason
                             raise GateClosed(_ADMISSION_PAUSES[error_code])
                         if state == 'error' and error_code in (
-                                'unexpected_html', 'process_rate_stopped', 'network_stopped',
-                                'network_gate_unavailable', 'network_gate_busy'):
+                                'process_rate_stopped', 'network_stopped', 'network_gate_unavailable', 'network_gate_busy'):
                             raise GateClosed(error_code)
                         if state == 'error' and error_code == 'storage_capacity':
                             raise RunFailed('saved_works_limit')  # the store is full: never a per-work failure

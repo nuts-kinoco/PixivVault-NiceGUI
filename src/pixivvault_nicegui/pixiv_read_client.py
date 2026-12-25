@@ -281,10 +281,6 @@ class InvalidPayload(PixivReadError):
     message = "Pixiv payload invalid"
 
 
-class UnexpectedHTML(InvalidPayload):
-    message = "Pixiv returned HTML instead of JSON"
-
-
 class ArtworkUnavailable(InvalidPayload):
     """A known per-artwork restriction/type, never a malformed API envelope."""
     message = "Pixiv artwork unavailable for this operation"
@@ -673,19 +669,6 @@ class _ReadResponse:
     auth_epoch: int | None = field(default=None, repr=False)
 
 
-def _valid_home(data):
-    try:
-        _identity_from_home(data)
-        return True
-    except AuthenticationMissing:
-        from .pixiv_write_client import CsrfFormatChanged, _csrf_from_home
-        try:
-            _csrf_from_home(data)
-            return True
-        except CsrfFormatChanged:
-            return False
-
-
 def _read_bounded_body(response, headers, request, limit, deadline, owner, *, verify_framing=False,
                        status=200, expected='json', observe_status=None, error_only=False):
     """Read once under the caller's fence. Inspect rejected responses only up to PREFIX_LIMIT."""
@@ -739,11 +722,10 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     wire_bytes = 0
     cap = PREFIX_LIMIT if probe else limit + 1
     checked = not inspect
-    home_widget = False
     expect_json = expected in ('json', 'shaft')
 
     def inspect_prefix():
-        nonlocal checked, home_widget
+        nonlocal checked
         checked = True
         if probe:
             prefix = decode_prefix(data.getvalue(), encoding)
@@ -755,20 +737,15 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
                 return False
             prefix = data.getvalue()[:PREFIX_LIMIT]
         strong, widget = verification_markers(prefix)
-        home = expected == 'home' and status == 200
-        if strong or (widget and not home):
-            challenge()
-        if home:
-            if probe and widget and not _valid_home(prefix):
+        if expected == 'home':
+            # The home page is HTML. Only a Cloudflare page stops it; login,
+            # reCAPTCHA and an interrupted body keep their own outcome.
+            if strong:
                 challenge()
-            home_widget = widget and not probe
-            return False  # Identity/CSRF may come after the inspected prefix.
-        if status == 200 and expected == 'shaft':
+            return False
+        if strong or widget or status == 200:
+            # A 200 HTML page where JSON, an image or an archive was expected.
             challenge()
-        if status == 200 and expected == 'json':
-            from .request_policy import stop_html_batch
-            stop_html_batch()
-            raise UnexpectedHTML()
         return True
 
     try:
@@ -821,8 +798,6 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     finally:
         if not checked:
             inspect_prefix()
-        if home_widget and not _valid_home(data.getvalue()):
-            challenge()
     if error_only:
         return b''
     if oversized or data.tell() > limit or wire_bytes > limit:
@@ -861,6 +836,9 @@ def _read_response(opener, request: Request, timeout: float,
                    limit: int, deadline: float, *, owner=None,
                    observe_status=None, capture_cookies=False):
     """Read a bounded response without redirects, retries or proxies."""
+    expected = ('home' if request.full_url == API_ORIGIN + '/' else
+                'media' if urlsplit(request.full_url).hostname == CDN_HOST else 'json')
+
     def check_error_page(status, stream, headers):
         from .request_policy import durable_stop_status
         if (type(status) is not int or not 300 <= status <= 599
@@ -868,7 +846,7 @@ def _read_response(opener, request: Request, timeout: float,
             return
         try:
             _read_bounded_body(stream, headers, request, limit, deadline, owner, status=status,
-                               observe_status=observe_status, error_only=True)
+                               expected=expected, observe_status=observe_status, error_only=True)
         except HTTPStatusRejected:
             raise
         except (ResponseRejected, ResponseLimitExceeded, OSError, IncompleteRead, zlib.error):
@@ -899,8 +877,6 @@ def _read_response(opener, request: Request, timeout: float,
                 owner.check()
                 owner.note_progress()
             headers = response.headers
-            expected = ('home' if request.full_url == API_ORIGIN + '/' else
-                        'media' if urlsplit(request.full_url).hostname == CDN_HOST else 'json')
             data = _read_bounded_body(response, headers, request, limit, deadline, owner,
                                       expected=expected, observe_status=observe_status)
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():

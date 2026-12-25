@@ -33,13 +33,11 @@ from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
 from .vault_socket_fence import SocketFence, SocketFenceError
-from .owned_https import (
-    OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified,
-)
+from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
-    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home, _read_bounded_body, UnexpectedHTML,
+    InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home, _read_bounded_body,
 )
 
 
@@ -239,8 +237,6 @@ def pixiv_failure_reason(error, default):
         return 'pixiv_action_account_changed'
     if isinstance(error, CsrfFormatChanged):
         return 'csrf_format_changed'
-    if isinstance(error, UnexpectedHTML):
-        return 'unexpected_html'
     if isinstance(error, (InvalidPayload, ResponseRejected)):
         return 'response_format_changed'
     if isinstance(error, TransportFailed):
@@ -331,7 +327,7 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     raise
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
-        except (_PeerRateStopped, UnexpectedHTML) as error:
+        except _PeerRateStopped as error:
             if self.revocation_unverified:
                 error.cleanup_failed = True
             raise
@@ -434,8 +430,6 @@ class PixivWriteClient:
         self._epoch=0
 
     def _require_process_send_open(self):
-        from .request_policy import require_batch_open
-        require_batch_open()
         # The owning services register the current process-wide policy on
         # this exact shared GET reader before creating its writer.
         policy = self._reader._retry_policy
@@ -762,12 +756,7 @@ class PixivWriteClient:
                                 self._require_process_send_open()
                                 deadline=time.monotonic()+MAX_MUTATION_SECONDS
                                 dispatched = True
-                                try:
-                                    response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
-                                except UnexpectedHTML:
-                                    if self._reader._retry_policy is not None:
-                                        self._reader._retry_policy.observe_unexpected_html()
-                                    raise
+                                response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
                                 if (self._post_admission is not None and isinstance(response, WriteHTTPResponse)
                                         and response.status in (401,403,429)):
                                     raise HTTPStatusRejected(response.status)
@@ -775,8 +764,6 @@ class PixivWriteClient:
                                 if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
                                         or type(response.status) is not int):
                                     raise TimeoutError()
-            except UnexpectedHTML:
-                return self._finish(intent,target_key,'indeterminate','unexpected_html',None,epoch)
             except _PeerRateStopped as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
