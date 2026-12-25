@@ -15,6 +15,9 @@ class NativeAuthResult:
 
     @property
     def message(self):
+        if self.code == 'verification_pending':
+            from .job_failure import job_failure_text
+            return job_failure_text(self.code)
         if self.automatic_deferred and self.code == 'recovered':
             return '取得停止を解除しましたが、自動取得は次回起動まで行いません。'
         if self.automatic_deferred and self.code == 'recovered_restart':

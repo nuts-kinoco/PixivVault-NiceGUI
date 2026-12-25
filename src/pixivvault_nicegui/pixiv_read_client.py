@@ -36,6 +36,7 @@ from .media_parity_policy import (
 from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, _EarlyObservedHTTPResponse, status_line_unverified
 from .verification_page import PREFIX_LIMIT, challenge_headers, decode_prefix, is_html, verification_markers
 from .retry_after import observe_retry_after
+from . import home_verification
 
 
 COOKIE_LIMIT = 1024 * 1024
@@ -236,6 +237,10 @@ def read_deadline_scope(deadline):
 
 class ResponseRejected(PixivReadError):
     message = "HTTP response rejected"
+
+
+class HomeVerificationPending(ResponseRejected):
+    message = "Pixiv home verification pending"
 
 
 class HTTPStatusRejected(ResponseRejected):
@@ -685,10 +690,14 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     inspect = expected is not None and not verify_framing
     if inspect and challenge_headers(status, headers):
         challenge()
+    if expected == 'home' and 300 <= status < 400 and _LOGIN_TARGET.fullmatch(headers.get('Location', '').strip()):
+        raise AuthenticationMissing()
     if sum(len(str(k)) + len(str(v)) for k, v in headers.items()) > MAX_HEADER_BYTES:
         raise ResponseLimitExceeded()
     encoding = headers.get("Content-Encoding", "").strip().lower()
     if len(getattr(headers, "get_all", lambda *_: [])("Content-Encoding", [])) > 1:
+        if expected == 'home':
+            home_verification.hold(status if error_only else None)
         raise ResponseRejected()
     length = headers.get("Content-Length")
     if verify_framing:
@@ -729,10 +738,11 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     cap = PREFIX_LIMIT if probe else limit + 1
     checked = not inspect
     expect_json = expected in ('json', 'shaft')
+    home_prefix = None
     home_widget = False
 
     def inspect_prefix():
-        nonlocal checked, home_widget
+        nonlocal checked, home_widget, home_prefix
         checked = True
         if probe:
             prefix = decode_prefix(data.getvalue(), encoding)
@@ -747,14 +757,7 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         if expected == 'home':
             if strong:
                 challenge()
-            if error_only and (widget or placeholder):
-                if widget and not _recognized_home(prefix):
-                    challenge()
-                # A bare placeholder or a recognizable home still suppresses
-                # retries, but preserves the original HTTP refusal.
-                rejected = HTTPStatusRejected(status)
-                rejected.verification_pending = True
-                raise rejected
+            home_prefix = prefix
             home_widget = widget or placeholder
             return False
         if strong or widget or placeholder or status == 200:
@@ -808,10 +811,28 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
                 else:
                     raise ResponseLimitExceeded()
             if decoder is not None and decoder.unused_data:
+                if expected == 'home':
+                    raise zlib.error('unexpected trailing data')
                 raise ResponseRejected()
     finally:
         if not checked:
             inspect_prefix()
+    if expected == 'home':
+        if oversized or unsupported or data.tell() > limit or wire_bytes > limit:
+            home_verification.hold(status if error_only else None)
+        if error_only:
+            # Only a complete read (or a deliberate prefix cut) can establish
+            # ambiguity. An interrupted error body retains its HTTP failure.
+            if length is not None and wire_bytes < min(length, cap):
+                return b''
+            if encoding == 'gzip' and not decode_prefix(data.getvalue(), encoding):
+                home_verification.hold(status)
+            if home_widget and not _recognized_home(home_prefix, prefix=True):
+                home_verification.hold(status)
+        elif length is not None and wire_bytes != length:
+            raise IncompleteRead(b'')
+        elif decoder is not None and (not decoder.eof or decoder.unused_data):
+            home_verification.hold()
     if error_only:
         return b''
     if oversized or data.tell() > limit or wire_bytes > limit:
@@ -822,10 +843,9 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         raise IncompleteRead(b'')
     if getattr(response, "length", None) not in (None, 0):
         raise ResponseRejected()
-    # Identity can follow the widget beyond the inspected prefix. A broken
-    # read is not proof that the page lacks an identity or login link.
-    if home_widget and not _recognized_home(data.getvalue()):
-        challenge()
+    # The logged-in record can follow a widget beyond the inspected prefix.
+    if expected == 'home' and (home_html or home_prefix is not None) and not _recognized_home(data.getvalue()):
+        home_verification.hold()
     return data.getvalue()
 
 
@@ -897,8 +917,13 @@ def _read_response(opener, request: Request, timeout: float,
                 owner.check()
                 owner.note_progress()
             headers = response.headers
-            data = _read_bounded_body(response, headers, request, limit, deadline, owner,
-                                      expected=expected, observe_status=observe_status)
+            try:
+                data = _read_bounded_body(response, headers, request, limit, deadline, owner,
+                                          expected=expected, observe_status=observe_status)
+            except (ResponseLimitExceeded, zlib.error):
+                if expected == 'home':
+                    home_verification.hold()
+                raise
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():
                 return data
             get_all = getattr(headers, 'get_all', None)
@@ -1110,7 +1135,9 @@ class _OwnedReadTransport(OwnedHTTPSPool):
 
 
 _LOGIN_TARGET = re.compile(
-    r'(?:(?:https:)?//(?:www|accounts)\.pixiv\.net)?/login(?:\.php)?/?(?:[?#].*)?', re.I)
+    r'(?:(?:https:)?//(?:www|accounts)\.pixiv\.net)?/(?:[a-z]{2}(?:-[a-z]{2})?/)?login(?:\.php)?/?(?:[?#].*)?', re.I)
+_LOGIN_SCRIPT = re.compile(
+    r"""\blocation\s*(?:(?:\.\s*href\s*)?=|\.\s*(?:replace|assign)\s*\()\s*(['"])([^'"]+)\1""", re.I)
 
 
 class _UserDataParser(HTMLParser):
@@ -1163,6 +1190,9 @@ class _UserDataParser(HTMLParser):
     def handle_data(self, data):
         if self._capture:
             self._script_chunks.append(data)
+        elif self.cdata_elem == 'script':
+            if any(_LOGIN_TARGET.fullmatch(m[2]) for m in _LOGIN_SCRIPT.finditer(data)):
+                self.login_link = True
 
     def handle_endtag(self, tag):
         if self._capture and tag == "script":
@@ -1204,23 +1234,39 @@ def _next_identity(content: str) -> str:
     return _identifier(candidates[0])
 
 
-def _parse_home(data: bytes) -> _UserDataParser:
+def _parse_home(data: bytes, *, prefix=False) -> _UserDataParser:
     try:
         if type(data) is not bytes or len(data) > HTML_LIMIT:
             raise AuthenticationMissing()
         parser = _UserDataParser()
-        parser.feed(data.decode("utf-8"))
+        parser.feed(data.decode("utf-8", errors="replace" if prefix else "strict"))
         parser.close()
         return parser
     except (ValueError, TypeError, UnicodeError, RecursionError, AssertionError):
         raise AuthenticationMissing() from None
 
 
-def _recognized_home(data: bytes) -> bool:
+def _recognized_home(data: bytes, *, prefix=False) -> bool:
     try:
-        parser = _parse_home(data)
-        return parser.login_link or bool(_parsed_identity(parser))
-    except AuthenticationMissing:
+        parser = _parse_home(data, prefix=prefix)
+        if parser.login_link:
+            return True
+        try:
+            return bool(_parsed_identity(parser))
+        except AuthenticationMissing:
+            pass
+        if not parser.malformed and len(parser.matches) == 1 and not parser.scripts:
+            record = _identity_json(parser.matches[0])
+            if type(record) is dict and record.get('userData', False) is None:
+                return True
+        if not parser.malformed and len(parser.scripts) == 1 and not parser.matches:
+            record = _identity_json(parser.scripts[0])
+            props = record.get('props') if type(record) is dict else None
+            page = props.get('pageProps') if type(props) is dict else None
+            if type(page) is dict and page.get('isLoggedIn') is False:
+                return True
+        return False
+    except (AuthenticationMissing, ValueError, RecursionError):
         return False
 
 
@@ -1443,7 +1489,8 @@ class LivePixivReadClient:
         lifetime = owns_shared_get() if gates is not None and gates[1] is not None else nullcontext()
         uid = (getattr(self, '_verified_identity', None) or getattr(self, '_identity_owner', None)
                or getattr(self, '_cookie_user_id', None))
-        with lifetime, (_stop_account(_account_tag(uid)) if uid is not None else nullcontext()):
+        with (home_verification.read_attempt(self, kind, csrf_home=csrf_home), lifetime,
+              _stop_account(_account_tag(uid)) if uid is not None else nullcontext()):
             return self._get_once_impl(kind, url, deadline=deadline, capture_cookies=capture_cookies,
                                        csrf_home=csrf_home, display_cdn=display_cdn,
                                        display_transport=display_transport)

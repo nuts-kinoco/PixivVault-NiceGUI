@@ -234,7 +234,7 @@ def open_or_initialize_windows_user_stop(*, selected_roots=(), profile_scope=Non
             if state.blocked:
                 statuses.append(state.status_code)
         with ExitStack() as histories:
-            retry_lock(lambda: histories.enter_context(selected_history_guard(history)))
+            retry_lock(lambda: histories.enter_context(selected_history_guard(history, setup=True)))
             check_startup_cancel(cancel)
             stage = parent / ('.pv-stop-' + uuid4().hex)
             stage.mkdir()
@@ -312,7 +312,7 @@ def attach_selected_histories(scope, roots):
             except Exception as error:
                 raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError('selected STOP ownership unavailable')) from None
         scope._startup_histories = tuple(sorted(selected.items()))
-        with selected_history_guard(scope):
+        with selected_history_guard(scope, setup=True):
             pass
 
 
@@ -337,9 +337,11 @@ def _verify_selected_history(root, kind, root_id, database, database_id, lock, l
 
 
 @contextmanager
-def selected_history_guard(scope, *, transfer_stop=True):
-    """Lock selected old writers until this GET completes; never write to them."""
+def selected_history_guard(scope, *, transfer_stop=True, setup=False):
+    """Lock selected old writers until this GET completes. Keep legacy DBs immutable."""
+    from .managed_network_stop_gate import RetryAfterPending, _retry_clocks
     from .managed_network_stop_history_readonly import _read_gate_immutable
+    from .retry_after import _SHAFT, retry_remaining
     from .request_policy import durable_stop_status
     from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
 
@@ -369,6 +371,11 @@ def selected_history_guard(scope, *, transfer_stop=True):
                     record_gate_refusal('shared')
                     raise _carry_gate_cleanup(error, ManagedNetworkGateStorageError(
                         'selected STOP state unavailable')) from None
+                if not setup:
+                    with _gate_storage_io('selected Retry-After record unavailable'):
+                        left = retry_remaining(database, _SHAFT.get(), _retry_clocks())
+                    if left:
+                        raise RetryAfterPending(left)
         if histories and not durable_stop_status(429):
             # Use the live gates' existing process exclusion through the old
             # history cleanup. The order remains history before live gates.

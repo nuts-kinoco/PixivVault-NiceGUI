@@ -4,6 +4,7 @@ import math
 import time
 
 from .external_vault import VAULT_INTEGRITY_ERRORS, VaultError
+from .job_failure import job_failure_text
 
 _LOCKED_VAULT_GUIDANCE = '上のトグルを ON にしてパスワードを入力してください。'
 BORROW_STATE_ERROR = '借用プレミアムを利用できないため、OFF にしました。'
@@ -68,6 +69,7 @@ def unavailable_message(code, *, reason=None):
         'oauth-failed':'借用アカウントの認証に失敗しました。接続状態を確認してください。',
         'token-unavailable':'いま使える借用アカウントがありません。',
         'restart-borrowed-read':'現在の一覧は本人の経路で取得しました。先頭から取得する経路を選んでください。',
+        'verification-pending':job_failure_text('verification_pending'),
         'pixiv-network-stopped':'通信の停止状態を確認しました。「取得停止の確認・回復」で状態を確認してください。自動で再送しません。',
         'pixiv-outcome-uncertain':'前回の通信結果を確認できないため、借用を止めました。',
     }.get(code)

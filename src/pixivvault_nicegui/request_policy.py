@@ -26,6 +26,7 @@ from .gate_refusal_state import (
     gate_request_route, record_gate_refusal, refusal_changed, refusal_snapshot,
 )
 from .preferences import valid_download_interval_seconds
+from . import home_verification
 from .request_notice_gates import GateNoticeState, GateObservationSnapshot, check_request_notice_gates
 
 
@@ -80,7 +81,7 @@ def observe_metadata_auto_rate_stop(status):
 
 
 def is_pinned_notice(record):
-    return record.get('stop_cause') in _GATE_NOTICE_CAUSES
+    return record.get('stop_cause') in _GATE_NOTICE_CAUSES or record.get('stop_cause') == 'verification_pending'
 
 
 def is_rate_stop_notice(record):
@@ -496,18 +497,19 @@ class _SendAttempt:
 @contextmanager
 def request_gate_preflight(policy, gates, *, checks_selection=False):
     """Record the same admission denial before a reader has been registered."""
-    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending
 
     with gate_request_route(gates):
         try:
             yield
-        except (ManagedNetworkGateStorageError, ManagedNetworkStopped) as error:
+        except (ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending) as error:
             policy.report_preflight_refusal(error, gates, checks_selection)
             raise
 
 
 def request_send_checkpoint():
     """Authorize this attempt against the current stop generation."""
+    home_verification.require_open(confirmation=True)
     active = _SEND_ATTEMPT.get()
     if active is not None:
         active.policy._require_rate_open(active.generation)
@@ -935,6 +937,7 @@ class RequestRetryPolicy:
         """Refuse a new exchange locally, without reporting an HTTP response."""
         from .pixiv_read_client import _PeerRateStopped
 
+        home_verification.require_open()
         with self._status_lock:
             if self._rate_stopped or self._rate_wait_remaining():
                 raise _PeerRateStopped()
@@ -1114,7 +1117,7 @@ class RequestRetryPolicy:
             return True
 
     def _remember_confirmation_failure(self, route, error, plan):
-        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
+        from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending
 
         for failure in (error, *getattr(error, 'gate_cleanup_errors', ())):
             if getattr(failure, 'cleanup_unrecheckable', False):
@@ -1124,7 +1127,7 @@ class RequestRetryPolicy:
                         self._records[key] = {**self._records[key], 'cleanup_unrecheckable': True}
             if getattr(failure, 'gate_cleanup_failure', False):
                 self._publish_cleanup_notice(failure, 1, 1, notice_route=route)
-            elif isinstance(failure, (ManagedNetworkGateStorageError, ManagedNetworkStopped)):
+            elif isinstance(failure, (ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending)):
                 self._serial += 1
                 self._publish_gate_failure(self._serial, failure, 1, 1, notice_route=route)
             elif isinstance(failure, OSError):
@@ -1142,15 +1145,22 @@ class RequestRetryPolicy:
                 key: record for key, record in self._records.items()
                 if not self._is_transient_notice(record) or now < record['until'] + NOTICE_LIFETIME_SECONDS
             }
-            return tuple({**{field: value for field, value in record.items()
+            records = tuple({**{field: value for field, value in record.items()
                              if field not in ('cleanup_unrecheckable', 'notice_route', 'observed_files')},
                           'notice_id': key,
                           'remaining_seconds': max(0, math.ceil(record['until'] - now))}
                          for key, record in self._records.items())
+            # This process-wide reason belongs to every policy. Never retire
+            # it on a successful local gate recheck, a timer or dismissal.
+            if home_verification.pending():
+                records += (dict(phase='stopped', attempt=1, limit=1, status=None, wait_seconds=0,
+                                 remaining_seconds=0, notice_id='verification_pending',
+                                 stop_cause='verification_pending'),)
+            return records
 
     def has_gate_notices(self):
         with self._status_lock:
-            return any(is_pinned_notice(record) for record in self._records.values())
+            return home_verification.pending() or any(is_pinned_notice(record) for record in self._records.values())
 
     def should_watch_gate(self):
         """Keep an activated watch running through the lifetime of its view."""
@@ -1363,7 +1373,7 @@ class RequestRetryPolicy:
 
     def _execute(self,operation,*,deadline,notice_gates,checks_selection):
         from .managed_network_stop_gate import _carry_gate_cleanup
-        from .pixiv_read_client import HTTPStatusRejected, _PeerRateStopped
+        from .pixiv_read_client import HomeVerificationPending, HTTPStatusRejected, _PeerRateStopped
         if not callable(operation):raise TypeError('operation must be callable')
         request_checkpoint();_check_deadline(deadline,self.clock)
         count,rate_wait=self._settings() if _SCOPE.get().allow_retry else (1,0)
@@ -1382,6 +1392,10 @@ class RequestRetryPolicy:
                 attempt = value['attempt'] if value else 1
                 if isinstance(error, _PeerRateStopped):
                     self._publish_peer_rate_stop(token, attempt, count)
+                elif isinstance(error, HomeVerificationPending) or (
+                        isinstance(error, HTTPStatusRejected) and error.status_code != 429
+                        and getattr(error, 'verification_pending', False)):
+                    self._records.pop(token, None)  # The shared reason outlives this attempt.
                 elif getattr(error, '_serial_get_unsent', False):
                     self._records.pop(token, None)
                 elif value and value['phase'] in ('requesting','waiting'):

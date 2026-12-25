@@ -8,6 +8,7 @@ import os
 
 from .extension_cookie_store import COOKIE_LIMIT, CookieCommit, _identity, _read_stable
 from .pixiv_read_client import CookieSourceRejected
+from . import home_verification
 
 
 class ExtensionCookieAdoption:
@@ -25,7 +26,7 @@ class ExtensionCookieAdoption:
         self._task = None
 
     def submit(self, receipt):
-        if (type(receipt) is not CookieCommit or not receipt.changed or
+        if (home_verification.pending() or type(receipt) is not CookieCommit or not receipt.changed or
                 self.services.closing or self.profile._closed):
             return
         loop = self.profile._loop
@@ -33,7 +34,7 @@ class ExtensionCookieAdoption:
             return
 
         def enqueue():
-            if (self.services.closing or self.profile._closed or
+            if (home_verification.pending() or self.services.closing or self.profile._closed or
                     receipt.profile_revision <= self._highest):
                 return
             self._highest = receipt.profile_revision
@@ -110,6 +111,7 @@ class ExtensionCookieAdoption:
                        revision=receipt.profile_revision), identity, epoch
 
     def _rate_open(self):
+        home_verification.require_open()
         self.profile.auth_retry_policy.require_rate_open()
         policy = self.services._request_retry
         if policy is not None:

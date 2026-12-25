@@ -947,6 +947,10 @@ class JobService:
                             return False  # keep the durable recovery receipt
                     except (JobAdmissionDeferred, JobStorageError):
                         return False
+                    except Exception as error:
+                        if job_failure_code(error) in ('verification_pending', 'retry_pending'):
+                            return False
+                        raise
                 self._replace(job, state=job.paused_from or "queued", paused_from=None,
                               error_code="" if job.error_code == FOLDER_RESTORED else job.error_code)
                 if (job.paused_from or 'queued') == 'queued':
@@ -1021,7 +1025,12 @@ class JobService:
                                 continue
                             self._condition.wait(timeout=0.1)
                             continue
-                        except Exception:
+                        except Exception as error:
+                            reason = job_failure_code(error)
+                            if reason in ('verification_pending', 'retry_pending'):
+                                self._replace(next_job, state="paused", paused_from="queued", error_code=reason)
+                                deferred_job_id, deferred_since = None, None
+                                continue
                             # A broken/indeterminate safety policy cannot
                             # authorize execution. Leave the last committed
                             # queued state untouched; no runner is invoked.

@@ -6397,6 +6397,10 @@ class ApplicationServices:
         """「取得・更新」と同じ取得停止ゲート。読めないときは止まっている側に倒す。"""
         from .managed_network_stop_gate import ManagedNetworkStopped
         from .request_policy import observe_metadata_auto_rate_stop
+        from .home_verification import pending
+
+        if pending():
+            return True
 
         integration = getattr(self, 'managed_network_stop', None)
         if integration is None:

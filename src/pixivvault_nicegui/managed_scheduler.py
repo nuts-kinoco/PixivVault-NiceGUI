@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from .account_scope import AccountMismatch, AccountScope, BoundSchedulerLedger, OwnedListing, require_same_account
 from .retained_save import RetainedAlreadySaved, retained_save
+from . import home_verification
 
 
 VALID_INTERVALS = frozenset({0, 6, 12, 24, 48})
@@ -985,6 +986,7 @@ def _require_managed_network_allowed(services, *, wait_for_contention=False):
     Never treat missing/indeterminate state as permission. Synthetic services
     without the owned remote stop retain their existing injected behavior.
     """
+    home_verification.require_open()
     integration = getattr(services, 'managed_network_stop', None)
     if integration is not None:
         if wait_for_contention:
@@ -1443,7 +1445,7 @@ class ManagedScheduleRunner:
 
     def _claim_reserved(self, now: datetime, *, startup: bool = False) -> str | None:
         with self._state_lock:
-            if self.stop_event.is_set() or not self.can_dispatch():
+            if self.stop_event.is_set() or home_verification.pending() or not self.can_dispatch():
                 return None
             self._claim_active = True
             try:
@@ -1466,6 +1468,7 @@ class ManagedScheduleRunner:
             return True
 
     def _dispatch_slot(self, slot: str, *, claimed: bool = True, startup: bool = False) -> bool:
+        from .acquisition_stop import stop_code
         from .managed_network_stop_gate import ManagedNetworkStopped
 
         succeeded = False
@@ -1481,9 +1484,11 @@ class ManagedScheduleRunner:
             cancellation = self._dispatch_cancel = Event()
             self.display_phase = 'running'
         try:
+            home_verification.require_open()
             self.dispatch(slot, cancellation)
         except Exception as error:
             outcome = ('blocked' if isinstance(error, ManagedNetworkStopped)
+                       or stop_code(error) in ('verification_pending', 'retry_pending')
                        or getattr(error, 'process_rate_stopped', False) else 'failed')
             if claimed:
                 try:
@@ -1581,7 +1586,8 @@ class ManagedScheduleRunner:
                         and capacity_available and self.ledger.has_deferred()
                         and not self.stop_event.is_set()):
                     with self._state_lock:
-                        if not self._claim_active and not self.stop_event.is_set() and self.can_dispatch():
+                        if (not self._claim_active and not self.stop_event.is_set()
+                                and not home_verification.pending() and self.can_dispatch()):
                             self._claim_active = True
                             backlog_slot = f'backlog-{uuid4().hex}'
                         else:

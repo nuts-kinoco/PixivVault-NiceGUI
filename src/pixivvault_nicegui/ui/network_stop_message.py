@@ -18,7 +18,7 @@ FORBIDDEN_NOTICE = '取得停止中です（HTTP 403・アクセス拒否）。'
 
 
 def is_network_stop(error):
-    return stop_code(error) in ('network_stopped', 'process_rate_stopped')
+    return stop_code(error) in ('network_stopped', 'process_rate_stopped', 'verification_pending', 'retry_pending')
 
 
 def network_stop_message(error=None):
@@ -30,7 +30,7 @@ def network_stop_message(error=None):
 def stop_message(code, status=None):
     if code == 'process_rate_stopped':
         return PROCESS_RATE_STOP_MESSAGE
-    if code == 'network_gate_busy':
+    if code in ('network_gate_busy', 'verification_pending', 'retry_pending'):
         return job_failure_text(code)
     if code == 'network_gate_unavailable':
         return '取得停止の記録を確認できません。' + VIEWING_SCOPE + _CHECK_STOP
@@ -47,7 +47,7 @@ def stop_message(code, status=None):
 
 # Borrowed reads report the shared stop as vault codes. These are the codes the
 # personal search already treats as a stop (personal_ranking_view); keep them in step.
-_VAULT_STOPPED = frozenset(('pixiv-network-stopped',))
+_VAULT_STOPPED = frozenset(('pixiv-network-stopped', 'verification-pending'))
 _VAULT_UNKNOWN = frozenset(('borrow-stop-unverified', 'pixiv-outcome-uncertain',
                             'shared-get-outcome-uncertain', 'shared-stop-migration-required'))
 _VAULT_BUSY = frozenset(('pixiv-network-busy',))
@@ -62,7 +62,7 @@ def refusal_kind(error):
     None:      an ordinary failure; the screen keeps its usual retry.
     """
     code = stop_code(error)
-    if code in ('network_stopped', 'process_rate_stopped'):
+    if code in ('network_stopped', 'process_rate_stopped', 'verification_pending', 'retry_pending'):
         return 'stopped'
     if code == 'network_gate_busy':
         return 'busy'

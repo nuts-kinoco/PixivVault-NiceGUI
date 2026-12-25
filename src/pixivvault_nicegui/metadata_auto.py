@@ -19,6 +19,7 @@ from time import monotonic
 from typing import Callable
 
 from .managed_network_stop_gate import ManagedNetworkStopped
+from . import home_verification
 from .metadata_runner import MetadataRunSummary
 from .pixiv_read_client import HTTPStatusRejected
 from .request_policy import observe_metadata_auto_rate_stop, request_checkpoint
@@ -165,7 +166,7 @@ class MetadataAutoRunner:
             while not self._stop.is_set() and not self._halted():
                 remaining = due - self._clock()
                 try:
-                    if not self._enabled():
+                    if home_verification.pending() or not self._enabled():
                         self.next_run_display = None
                         self._wait(remaining if remaining > 0 else 60.0)
                         continue

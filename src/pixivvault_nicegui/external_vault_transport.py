@@ -22,8 +22,9 @@ from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSen
 from .external_public_profiles import configured_profiles, _USER_AGENT
 from .local_constants import LocalConstants
 from .retry_after import observe_retry_after, retry_after_seconds, shaft_request
+from . import home_verification
 from .pixiv_read_client import (
-    HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, ResponseLimitExceeded,
+    HomeVerificationPending, HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, ResponseLimitExceeded,
     _read_bounded_body, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
 )
 from .request_policy import (
@@ -300,6 +301,10 @@ class ShaftTransport:
         self._borrowed_app_rate_stopped.set()
         observe_metadata_auto_rate_stop(429)
     def _check_process_send_admission(self):
+        try:
+            home_verification.require_open()
+        except HomeVerificationPending:
+            raise _ScopedReadNotSent('verification-pending') from None
         if self._borrowed_app_rate_stopped.is_set():
             raise _ScopedReadNotSent('pixiv-network-stopped')
         if self._process_send_admission is not None:
@@ -572,6 +577,8 @@ class ShaftTransport:
             if isinstance(refusal.error, ReadDeadlineExceeded):
                 raise VaultError('read-deadline') from None
             raise refusal.error from None
+        except HomeVerificationPending:
+            raise _ScopedReadNotSent('verification-pending') from None
         except RetryAfterPending:
             raise _ScopedReadNotSent('rate-limited') from None
         except ManagedNetworkGateBusy:

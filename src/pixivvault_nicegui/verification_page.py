@@ -9,7 +9,7 @@ PREFIX_LIMIT = 256 * 1024
 HTML_START = re.compile(rb'(?:\xef\xbb\xbf)?\s*<')
 _JSON_START = re.compile(rb'(?:\xef\xbb\xbf)?\s*[\[{]')
 _CF_SCRIPT = re.compile(
-    r"""(?:^|[;{])\s*(?:(?:(?:var|let|const)\s+|window\s*\.\s*)?_cf_chl_opt"""
+    r"""(?:^|[;{,(])\s*(?:(?:(?:var|let|const)\s+|window\s*\.\s*)?_cf_chl_opt"""
     r"""|window\s*\[\s*['"]_cf_chl_opt['"]\s*\])\s*=(?!=)""")
 _RECAPTCHA_HOSTS = ('www.google.com', 'www.recaptcha.net', 'www.gstatic.com', 'recaptcha.net')
 _CF_PLATFORM = '/cdn-cgi/challenge-platform/'
@@ -40,7 +40,7 @@ def challenge_headers(status, headers):
         return True
     if 300 <= status < 400:
         host, path = _target(headers.get('Location', ''))
-        return _verification_path(path) or host == 'challenges.cloudflare.com'
+        return _verification_path(path) or (host == 'challenges.cloudflare.com' and '/scripts/jsd/' not in path)
     return False
 
 
@@ -68,8 +68,7 @@ class _VerificationPage(HTMLParser):
         hcaptcha = host == 'hcaptcha.com' or (host and host.endswith('.hcaptcha.com'))
         # A verification submission or challenge frame is stronger evidence
         # than a library, checkbox/anchor or widget on the login page.
-        if (fields.get('id') in ('cf-challenge-running', 'cf-challenge-error')
-                or tag == 'script' and _platform_challenge(path)
+        if (tag == 'script' and _platform_challenge(path)
                 and re.search(r'/orchestrate/chl_page(?:/|$)', path)
                 or tag == 'form' and (
                     _verification_path(path) or fields.get('id') == 'challenge-form'
@@ -86,7 +85,8 @@ class _VerificationPage(HTMLParser):
         if ({'g-recaptcha', 'h-captcha', 'cf-turnstile'} & set(fields.get('class', '').split())
                 or tag in ('input', 'form') and 'captcha' in (fields.get('id'), fields.get('name'))):
             self.placeholder = True
-        if (fields.get('id', '').startswith('cf-chl-widget-')
+        if (fields.get('id') in ('cf-challenge-running', 'cf-challenge-error')
+                or fields.get('id', '').startswith('cf-chl-widget-')
                 or (tag in ('input', 'form') and
                     any(fields.get(key) in ('g-recaptcha-response', 'h-captcha-response',
                                             'cf-turnstile-response') for key in ('id', 'name')))

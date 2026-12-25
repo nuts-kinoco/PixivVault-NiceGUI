@@ -15,6 +15,8 @@ def _displayed_records(records, acknowledged):
                 if record['phase'] != 'requesting' or record['attempt'] > 1]
 
     def priority(record):
+        if record.get('stop_cause') == 'verification_pending':
+            return 5
         if is_pinned_notice(record):
             return 3 if record.get('notice_id') in acknowledged else 4
         if is_rate_stop_notice(record):
@@ -66,6 +68,9 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
     cancelled = sum(record['phase'] == 'cancelled' and not _important(record) for record in records)
     cancelled_added = False
     for record in records:
+        if record.get('stop_cause') == 'verification_pending':
+            messages.append(job_failure_text('verification_pending'))
+            continue
         if is_pinned_notice(record) and record.get('notice_id') in acknowledged:
             if record.get('stop_cause') == 'durable_gate':
                 messages.append(f'確認済み　通信停止中（HTTP {record["status"]}）')
@@ -104,7 +109,7 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             messages.append(f'{subject}を確認できないため、取得を止めています。'
                             + VIEWING_SCOPE + '取得停止の理由を確認してください。' + _storage_authority_text(record))
         elif phase == 'stopped' and record.get('stop_cause') == 'retry_pending':
-            messages.append('HTTP 429 の指定待機時間（Retry-After）が残っているため、送信を見送りました。')
+            messages.append(job_failure_text('retry_pending'))
         elif phase == 'stopped' and record.get('stop_cause') == 'verification_429':
             messages.append('HTTP 429 の応答で認証が必要な可能性があるため、再試行を中止しました。'
                             '時間を置き、アプリを再起動してから手動で確認してください。')
@@ -136,6 +141,8 @@ def _storage_authority_text(record):
 def _stop_heading(record):
     # The header has only one line; keep codes, scope and counters in the disclosure.
     cause = record.get('stop_cause')
+    if cause == 'verification_pending':
+        return '通信保留中。設定で認証を確認'
     if cause == 'gate_busy':
         return '通信記録を使用中。お待ちください'
     if cause == 'gate_unverified':
@@ -153,6 +160,8 @@ def _stop_heading(record):
 def _stop_details_heading(record):
     scope = _storage_authority_text(record)
     cause = record.get('stop_cause')
+    if cause == 'verification_pending':
+        return '通信保留中'
     if cause == 'gate_unverified':
         state = '前の通信結果が不明' if record.get('gate_problem') == 'uncertain' else '通信の状態を確認できません'
         return state + scope
@@ -281,6 +290,7 @@ class RequestStatusView:
         visible = displayed + (overflow if self._expanded else [])
         important = [record for record in visible if _important(record)]
         shown_important = {record['notice_id'] for record in important
+                           if record.get('stop_cause') != 'verification_pending'
                            if 'notice_id' in record and record['notice_id'] not in self._acknowledged}
         shown_pinned = {record['notice_id']: owners[record['notice_id']] for record in important
                         if 'notice_id' in record and is_pinned_notice(record)}
@@ -319,7 +329,8 @@ class RequestStatusView:
         if not can_confirm:
             self.confirm_status.set_visibility(False)
         self.unrecheckable_status.set_visibility(
-            not can_confirm and any(is_pinned_notice(record) or is_rate_stop_notice(record) for record in records))
+            not can_confirm and any((is_pinned_notice(record) or is_rate_stop_notice(record))
+                                    and record.get('stop_cause') != 'verification_pending' for record in records))
         self.root.set_visibility(bool(displayed))
 
     def _render_stop_details(self, displayed, can_confirm):

@@ -786,6 +786,8 @@ class ManagedUserNetworkStopScope:
 
     def admit_job(self, job) -> bool:
         from .job_service import JobAdmissionDeferred
+        from .home_verification import require_open
+        require_open()
         try:
             self.require_allowed()
             return True

@@ -50,8 +50,9 @@ def subprocess_candidate_imports(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolated_metadata_process_latch(monkeypatch):
     # Tests are isolated process simulations; production never clears the latch.
-    from pixivvault_nicegui import request_policy
+    from pixivvault_nicegui import home_verification, request_policy
     monkeypatch.setattr(request_policy, '_METADATA_AUTO_RATE_OBSERVED', Event())
+    monkeypatch.setattr(home_verification, '_pending', None)
 
 
 class RealLocalAppDataAccessError(BaseException):

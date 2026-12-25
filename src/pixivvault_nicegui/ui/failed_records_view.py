@@ -25,7 +25,7 @@ from ..pixiv_read_client import ArtworkDetailUnconfirmed, HTTPStatusRejected, Pi
 from ..request_policy import request_scope
 from ..legacy_retry_batch import retry_batch_scope, RETRY_CAPACITY_WAIT_SECONDS
 from ..managed_network_stop_gate import ManagedNetworkStopped
-from .network_stop_message import is_network_stop, network_stop_message
+from .network_stop_message import is_network_stop, network_stop_message, stop_message
 from .job_views import _accepted_call
 from .action_controls import control_tooltip, danger_button, retry_button, page_navigation
 from .management_dialog import bind_menu_open_focus, focus_after_dialog, managed_dialog
@@ -406,7 +406,7 @@ class FailedRecordsView:
         failed = batch['failed']; done = pending = 0
         retained = batch.get('retained', 0)
         stopped = batch.get('blocked', 0)
-        admission_blocked = False
+        admission_reason = ''
         for job_id in batch['jobs']:
             job = jobs.get(job_id) or self._retry_results.get(job_id)
             if job is not None:self._retry_results[job_id] = job
@@ -414,9 +414,11 @@ class FailedRecordsView:
             if state == 'error': failed += 1
             elif state == 'done': done += 1
             elif state == 'stopped': stopped += 1
-            elif state == 'paused' and getattr(job, 'error_code', None) == 'admission_blocked':
+            elif state == 'paused' and getattr(job, 'error_code', None) in (
+                    'admission_blocked', 'verification_pending', 'retry_pending'):
                 stopped += 1
-                admission_blocked = True
+                admission_reason = (network_stop_message() if job.error_code == 'admission_blocked'
+                                    else stop_message(job.error_code))
             else: pending += 1
         unprocessed = batch['total'] - batch['failed'] - retained - len(batch['jobs']) - batch.get('blocked', 0)
         if batch['total'] == retained == 1:
@@ -432,8 +434,8 @@ class FailedRecordsView:
             + f"{len(batch['jobs'])} 件を管理キューへ追加・照合しました。元失敗DBは変更していません"
             + (f"。未追加 {batch['total']-len(batch['jobs'])-retained} 件"
                if len(batch['jobs']) + retained != batch['total'] else '')
-            + ('。' + (batch.get('stop_reason') or network_stop_message())
-               if batch.get('stop_reason') or admission_blocked else
+            + ('。' + (batch.get('stop_reason') or admission_reason)
+               if batch.get('stop_reason') or admission_reason else
                '。中断しました。接続・保存先・キュー状態を確認してください' if batch['interrupted'] else '')
             + (' ' + DETAIL_UNCONFIRMED if batch.get('detail_unconfirmed') else ''))
 

@@ -17,6 +17,7 @@ from .pixiv_read_client import (
 )
 from .request_policy import request_scope
 from .retry_after import retry_owner
+from . import home_verification
 
 
 class RecoveryAccountMismatch(Exception):
@@ -66,8 +67,7 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
         # Manual confirmation may cross a STOP, never a server wait. Check
         # before archiving the previous evidence or changing either owner.
         for gate in (local, shared):
-            with gate._connection_locked() as conn:
-                gate._require_retry_elapsed(conn)
+            gate._require_retry_elapsed()
         if not local_state.blocked and not shared_state.blocked:
             with _report_stop_authority('shared'):
                 shared._no_inflight()
@@ -160,7 +160,7 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
 
             reader._transport = confirm
             with request_scope(checkpoint=checkpoint, allow_retry=False):
-                uid = reader.require_identity()
+                uid = home_verification.verify_draft(reader)
             if expected and _account_tag(uid) not in expected:
                 raise RecoveryAccountMismatch()
 

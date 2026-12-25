@@ -34,7 +34,8 @@ MAX_IN_FLIGHT = 16                    # unfinished jobs the engine itself keeps 
 RETIRE_EVERY = 500                    # finished jobs after which the capped ledgers are freed
 RETIRE_WAIT_SECONDS = 60.0            # how long to hold back new work for that, at most
 SETTLE_EVERY = 16                     # finished jobs between proof-binding passes (job window is 50)
-_ADMISSION_PAUSES = {'admission_blocked': 'network_stopped',
+_ADMISSION_PAUSES = {'verification_pending': 'verification_pending', 'retry_pending': 'retry_pending',
+                     'admission_blocked': 'network_stopped',
                      'admission_unavailable': 'network_gate_unavailable'}
 POLL_SECONDS = 0.25
 _TERMINAL_JOBS = ('done', 'error', 'stopped')
@@ -126,6 +127,8 @@ class ServicesPort:
         return bool(getattr(self.s, 'closing', False))
 
     def require_allowed(self):
+        from .home_verification import require_open
+        require_open()
         integration = getattr(self.s, 'managed_network_stop', None)
         if integration is not None:
             integration.require_allowed()
@@ -1083,6 +1086,7 @@ class BatchRunEngine:
                                 self._gate()  # shared admission code; recover the actual reason
                             raise GateClosed(_ADMISSION_PAUSES[error_code])
                         if state == 'error' and error_code in (
+                                'verification_pending', 'retry_pending',
                                 'process_rate_stopped', 'network_stopped', 'network_gate_unavailable', 'network_gate_busy'):
                             raise GateClosed(error_code)
                         if state == 'error' and error_code == 'storage_capacity':

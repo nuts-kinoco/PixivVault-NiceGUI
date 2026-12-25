@@ -28,9 +28,14 @@ def stop_code(error):
     Do not parse messages or follow causes. An individual denial (403/404)
     or a retryable 429 is not a signal to stop other work.
     """
-    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
-    from .pixiv_read_client import HTTPStatusRejected
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending
+    from .pixiv_read_client import HTTPStatusRejected, HomeVerificationPending
 
+    if isinstance(error, RetryAfterPending):
+        return 'retry_pending'
+    if isinstance(error, HomeVerificationPending) or (
+            isinstance(error, HTTPStatusRejected) and getattr(error, 'verification_pending', False)):
+        return 'verification_pending'
     if isinstance(error, RemoteRateStopped) or (
         isinstance(error, HTTPStatusRejected) and error.status_code == 429
         and getattr(error, 'process_rate_stopped', False) is True

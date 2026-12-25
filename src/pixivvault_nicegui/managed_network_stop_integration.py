@@ -79,6 +79,8 @@ class ManagedNetworkStopIntegration:
         unknown jobs as safe merely because they are not pixiv-illust: novels
         and ugoira can issue remote reads under other kind names.
         """
+        from .home_verification import require_open
+        require_open()
         try:
             self.gate.require_allowed()
             return True

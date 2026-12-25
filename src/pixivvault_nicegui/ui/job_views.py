@@ -1137,6 +1137,7 @@ class QueueView:
                     and callable(getattr(owner, 'fallback_message', None))):
                 fallback_message = owner.fallback_message(job)
             row["result"].set_text(
+                tooltip_text if job.state == "paused" and job.error_code in ('verification_pending', 'retry_pending') else
                 (tooltip_text or "処理に失敗しました。状態を確認してから再試行してください。")
                 if job.state == "error" else
                 (tooltip_text or "停止しました。保存結果を確認してください。")

@@ -5,6 +5,8 @@ from .acquisition_stop import stop_code
 
 
 _MESSAGES = {
+    "verification_pending": "Pixivのホームを確認できず、通信を保留しています。設定で「選択したCookieの認証を確認」を押してください。",
+    "retry_pending": "HTTP 429 の指定待機時間（Retry-After）が残っているため、送信を見送りました。",
     "read_deadline": "制限時間内に取得できませんでした。通信状態を確認してください。",
     "read_response_rejected": "応答を確認できず、取得に失敗しました。",
     "network_stopped": "取得停止中です。「取得停止の確認・回復」が使える場合は、状態を確認してください。",

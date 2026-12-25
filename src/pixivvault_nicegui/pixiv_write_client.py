@@ -32,11 +32,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
+from . import home_verification
 from .vault_socket_fence import SocketFence, SocketFenceError
 from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
-    ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
+    ApiRejected, AuthenticationMissing, CookieSourceRejected, HomeVerificationPending, HTTPStatusRejected,
     InvalidPayload, ResponseRejected, TransportFailed, _PeerRateStopped, _identity_from_home, _read_bounded_body,
 )
 
@@ -212,9 +213,12 @@ class WriteAccountChanged(WriteValidationError):
 
 def pixiv_failure_reason(error, default):
     """Return only fixed codes. Exceptions can contain private request details."""
+    from .acquisition_stop import stop_code
     from .managed_network_stop_gate import ManagedNetworkGateStorageError, ManagedNetworkStopped
     from .managed_network_stop_transport import StaleCredentialReader
 
+    if (reason := stop_code(error)) in ('verification_pending', 'retry_pending'):
+        return reason
     if isinstance(error, ManagedNetworkStopped):
         return 'network_stopped'
     if isinstance(error, _PeerRateStopped):
@@ -305,11 +309,12 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     timeout=min(timeout, MAX_MUTATION_SECONDS),
                     deadline=min(deadline, time.monotonic() + MAX_MUTATION_SECONDS),
                     host=parsed.hostname, port=parsed.port or 443) as owner:
-                if self._admit_send is not None:
-                    def check_first_write():
-                        if not owner.send_started:
+                def check_first_write():
+                    if not owner.send_started:
+                        home_verification.require_open()
+                        if self._admit_send is not None:
                             self._admit_send()
-                    owner._before_send = check_first_write
+                owner._before_send = check_first_write
                 opener = build_opener(ProxyHandler({}), _NoRedirects(), _OwnedHTTPSHandler(owner))
                 try:
                     response = opener.open(request, timeout=owner.remaining())
@@ -327,7 +332,7 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                     raise
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
-        except _PeerRateStopped as error:
+        except (_PeerRateStopped, HomeVerificationPending) as error:
             if self.revocation_unverified:
                 error.cleanup_failed = True
             raise
@@ -435,6 +440,8 @@ class PixivWriteClient:
         policy = self._reader._retry_policy
         if policy is not None:
             policy.require_new_send_open()
+        else:
+            home_verification.require_open()
 
     def _csrf_token(self, expected_account_id):
         # A single bounded GET, explicitly avoiding the reader's optional GET
@@ -765,10 +772,10 @@ class PixivWriteClient:
                                 if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
                                         or type(response.status) is not int):
                                     raise TimeoutError()
-            except _PeerRateStopped as error:
+            except (_PeerRateStopped, HomeVerificationPending) as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
-                return self._finish(intent,target_key,'rejected','rate_limited',None,epoch)
+                return self._finish(intent,target_key,'rejected',pixiv_failure_reason(error, 'rate_limited'),None,epoch)
             except HTTPStatusRejected as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)

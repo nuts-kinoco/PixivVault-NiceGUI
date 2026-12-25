@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from .gate_refusal_state import gate_refusal_scope
 from .image_concurrency import CDN_PREPARATION_SLOTS, DisplayImageConcurrency
 from .managed_network_stop_gate import (
-    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+    ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending,
     STOP_STATUSES, _attach_gate_cleanup, _carry_gate_cleanup, _http_gate_rejection,
     _display_stop_turn, _report_stop_authority, _run_gate_cleanup, _serial_stop_pending,
 )
@@ -140,7 +140,9 @@ class _Batch:
     def require_storage(self):
         if self.failure is not None:
             error = self.failure
-            if isinstance(error, (ManagedNetworkGateBusy, ManagedNetworkStopped)):
+            if isinstance(error, RetryAfterPending):
+                failure = RetryAfterPending(error.remaining)
+            elif isinstance(error, (ManagedNetworkGateBusy, ManagedNetworkStopped)):
                 failure = (ManagedNetworkStopped(error.status_code, authority=error.authority)
                            if isinstance(error, ManagedNetworkStopped) else
                            ManagedNetworkGateBusy(str(error), authority=error.authority))

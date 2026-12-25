@@ -47,9 +47,10 @@ def summaries(services):
         for record in records if record['phase'] == 'stopped')
     unknown_stop = any(record.get('stop_cause') == 'gate_unverified'
                        for record in records if record['phase'] == 'stopped')
-    blocked = confirmed_stop or unknown_stop
+    held = any(record.get('stop_cause') == 'verification_pending' for record in records)
+    blocked = confirmed_stop or unknown_stop or held
     deferred = getattr(getattr(services, 'native_profile', None), 'automatic_requests_deferred', False)
-    blocked_state = '取得停止中' if confirmed_stop else '状態を確認できません'
+    blocked_state = '通信保留中。設定で認証を確認' if held else '取得停止中' if confirmed_stop else '状態を確認できません'
     scheduler = services.managed_schedule_runner
     schedule = getattr(scheduler, 'display_state', None)
     ledger = services.managed_scheduler

@@ -585,7 +585,8 @@ class NativeProfileBinding:
 
     async def check_selected_authentication(self, cookie_file, *, _publish=True):
         """Only this settings action can verify a selected Cookie under a durable stop."""
-        manual = self.auth_stop_required and self.auth_shared_stop_required
+        from .home_verification import pending
+        manual = (self.auth_stop_required and self.auth_shared_stop_required) or pending()
         # A draft verifies the selected file, not the application's reader.
         result, identity = await self._check_authentication_with_identity(
             cookie_file, manual=manual, publish=False)
@@ -1305,10 +1306,28 @@ class NativeProfileBinding:
 
     def _verify_auth_result(self, cookie_file, stopped, *, committing=None,
                             startup_owner=None, startup_witness=None):
+        from . import home_verification
+        from .native_auth_result import NativeAuthResult
+        from .pixiv_read_client import HomeVerificationPending
+
+        if home_verification.pending():
+            if committing is None:
+                return NativeAuthResult('verification_pending'), None
+            try:
+                return home_verification.settings_confirmation(
+                    lambda: self._verify_auth_attempt(cookie_file, stopped, committing=committing))
+            except HomeVerificationPending:
+                return NativeAuthResult('verification_pending'), None
+        return self._verify_auth_attempt(cookie_file, stopped, committing=committing,
+                                         startup_owner=startup_owner, startup_witness=startup_witness)
+
+    def _verify_auth_attempt(self, cookie_file, stopped, *, committing=None,
+                             startup_owner=None, startup_witness=None):
+        from . import home_verification
         from .test_owner_runtime import require_inside
         require_inside(cookie_file)
         from .pixiv_read_client import (LivePixivReadClient, CookieSourceRejected,
-            HTTPStatusRejected, AuthenticationMissing, ApiRejected, ClientClosed)
+            HTTPStatusRejected, AuthenticationMissing, ApiRejected, ClientClosed, HomeVerificationPending)
         from .managed_network_stop_gate import (
             ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError, RetryAfterPending,
             _gate_storage_io)
@@ -1335,7 +1354,8 @@ class NativeProfileBinding:
                                 record_gate_refusal('local')
                                 return NativeAuthResult('profile_changed'), None
                     scope, shared = self.managed_network_stop_scope, self.shared_network_stop_scope
-                if committing is not None and scope is not None and shared is not None:
+                if (committing is not None and self.auth_stop_required and self.auth_shared_stop_required
+                        and scope is not None and shared is not None):
                     recovered = self._recover_selected_auth(scope, shared, cookie_file, stopped, committing)
                     if recovered is not None:
                         return recovered
@@ -1380,7 +1400,7 @@ class NativeProfileBinding:
                     raise ClientClosed()
 
             with request_scope(checkpoint=checkpoint):
-                uid = reader.require_identity()
+                uid = home_verification.verify_draft(reader)
             with self._reader_lock:
                 if self._closed or stopped.is_set():
                     return NativeAuthResult('closed'), None
@@ -1404,6 +1424,8 @@ class NativeProfileBinding:
             return NativeAuthResult('owner_absent'), None
         except SharedGetOutcomeUncertain:
             return NativeAuthResult('uncertain'), None
+        except HomeVerificationPending:
+            return NativeAuthResult('verification_pending'), None
         except RetryAfterPending:
             return NativeAuthResult('rate_limited', 429, 'retry_after'), None
         except ManagedNetworkGateBusy:
@@ -1417,6 +1439,8 @@ class NativeProfileBinding:
             code = ('rate_limited' if error.status_code == 429 else 'remote_denied') if observed else 'stopped'
             return NativeAuthResult(code, error.status_code, 'received' if observed else 'persisted'), None
         except HTTPStatusRejected as error:
+            if getattr(error, 'verification_pending', False):
+                return NativeAuthResult('verification_pending'), None
             if getattr(error, 'process_rate_stopped', False):
                 return NativeAuthResult('process_rate_stopped', error.status_code), None
             return NativeAuthResult('rate_limited' if error.status_code == 429 else
