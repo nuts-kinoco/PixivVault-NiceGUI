@@ -462,14 +462,18 @@ def test_c5_in_process_due_then_released(tmp_path, monkeypatch, form):
     reply = lambda _: (200, 'application/json', OK_JSON, {})
     if form in ('none', 'negative'):
         # No usable server deadline: the app's single policy refuses every worker until restart,
-        # and a restart is released at once (finite, no durable wait).
+        # and the default wait still applies after a restart (finite).
         with reader_for(profile, monkeypatch, reply, clock, policy=shared_policy) as (reader, sends):
             for _ in range(3):
                 clock.sleep(1)
                 with pytest.raises(PixivReadError):
                     get_json(reader)
             assert sends == []
+        # Duet third review (M3): an unspecified wait also survives a restart,
+        # and stays finite (never longer than the 24 hour cap).
         out = restart_sends(tmp_path, clock.wall() + 1)
+        assert out['sends'] == 0, out
+        out = restart_sends(tmp_path, clock.wall() + 24 * 3600 + 1)
         assert out['ok'] and out['sends'] == 1, out
         return
     with reader_for(profile, monkeypatch, reply, clock) as (reader, sends):

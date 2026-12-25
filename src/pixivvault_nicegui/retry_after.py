@@ -165,6 +165,26 @@ def record_retry(database, shaft, delay, clocks):
 
 _OWNER = ContextVar('retry_after_owner', default=None)
 _SHAFT = ContextVar('shaft_request', default=False)
+_NATIVE_WAIT = ContextVar('native_rate_wait', default=0.)
+
+
+@contextmanager
+def native_retry_floor(preferences):
+    """Carry only the selected wait into a native check, including sends without a GET policy."""
+    # Read before acquiring the STOP/gate locks. Do not import retry counts, grant
+    # a send or change auth recovery/selection. Keep the ordinary default if this
+    # binding has no settings store; a failed/invalid read uses the supported max.
+    try:
+        wait = float(preferences.get_setting('api_retry_wait', '5.0')) if preferences is not None else 5.
+    except Exception:
+        wait = 30.
+    if wait not in (3., 5., 10., 30.):
+        wait = 30.
+    token = _NATIVE_WAIT.set(max(_NATIVE_WAIT.get(), wait))
+    try:
+        yield
+    finally:
+        _NATIVE_WAIT.reset(token)
 
 
 @contextmanager
@@ -193,10 +213,27 @@ def observe_retry_after(headers):
     owner = _OWNER.get()
     clocks = _retry_clocks()
     delay = retry_after_seconds(headers, clocks[0])
-    if not delay:
-        return
     active = _SEND_ATTEMPT.get()
-    if active is not None and not _SHAFT.get():
+    if delay is None:
+        if _SHAFT.get() or (active is None and owner is None):
+            return  # Other services retain their own rate policy.
+        # Native manual confirmation does not necessarily own a GET attempt.
+        delay = 5.0
+        if active is not None:
+            delay = active.rate_wait
+            if not delay:  # a no-retry operation did not need to read settings on entry
+                try:
+                    _, delay = active.policy._settings()
+                except Exception:
+                    # Losing the settings store while parsing a real 429 must
+                    # not lose its durable wait. 30s covers every configured choice.
+                    delay = 30.
+        delay = max(delay, _NATIVE_WAIT.get())
+        if active is not None:
+            active.policy._defer_fallback(delay)
+    elif not delay:
+        return  # A valid explicit zero is not a missing header.
+    elif active is not None and not _SHAFT.get():
         active.policy._defer_rate_limit(delay)
     if owner is not None:
         gate, lock = owner

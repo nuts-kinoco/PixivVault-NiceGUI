@@ -493,6 +493,7 @@ class _SendAttempt:
     attempt: int
     limit: int
     generation: int
+    rate_wait: float
 
 
 @contextmanager
@@ -888,6 +889,7 @@ class _ProcessRateStop:
         self.lock = RLock()
         self.clock = clock
         self.not_before = 0.
+        self.fallback_not_before = 0.
         self.classifying = set()
         self.generation = 0
         self.stopped = False
@@ -946,13 +948,25 @@ class RequestRetryPolicy:
 
         home_verification.require_open()
         with self._status_lock:
-            if self._rate_stopped or self._rate_wait_remaining():
+            if self._rate_stopped or self._admission_wait_remaining():
                 raise _PeerRateStopped()
 
     def _defer_rate_limit(self, delay):
         with self._status_lock:
             state = self._rate_stop
             state.not_before = max(state.not_before, state.clock() + delay)
+
+    def _defer_fallback(self, delay):
+        # This is an additional lower bound, not a server deadline that may
+        # supersede the normal terminal 429 stop after exhausting attempts.
+        with self._status_lock:
+            state = self._rate_stop
+            state.fallback_not_before = max(state.fallback_not_before, state.clock() + delay)
+
+    def _admission_wait_remaining(self):
+        with self._status_lock:
+            state = self._rate_stop
+            return max(self._rate_wait_remaining(), state.fallback_not_before - state.clock())
 
     def _rate_wait_remaining(self):
         with self._status_lock:
@@ -1347,7 +1361,7 @@ class RequestRetryPolicy:
         with self._status_lock:
             if self._rate_stopped or generation != self._rate_stop.generation:
                 raise _PeerRateStopped()
-            remaining = self._rate_wait_remaining()
+            remaining = self._admission_wait_remaining()
             if remaining:
                 raise RetryAfterPending(remaining)
 
@@ -1358,8 +1372,8 @@ class RequestRetryPolicy:
                 self._rate_stop.generation += 1
                 self._rate_stop.stopped = True
 
-    def _call_attempt(self, operation, *, attempt, limit, generation):
-        active = _SendAttempt(self, attempt, limit, generation)
+    def _call_attempt(self, operation, *, attempt, limit, generation, rate_wait):
+        active = _SendAttempt(self, attempt, limit, generation, rate_wait)
         token = _SEND_ATTEMPT.set(active)
         try:
             return operation()
@@ -1460,11 +1474,12 @@ class RequestRetryPolicy:
                 generation = self._rate_stop.generation
                 self._publish(token,'requesting',attempt+1,count)
             try:
-                remaining = self._rate_wait_remaining()
+                remaining = self._admission_wait_remaining()
                 if remaining:
                     from .managed_network_stop_gate import RetryAfterPending
                     raise RetryAfterPending(remaining)
-                result = self._call_attempt(operation, attempt=attempt+1, limit=count, generation=generation)
+                result = self._call_attempt(operation, attempt=attempt+1, limit=count, generation=generation,
+                                            rate_wait=rate_wait)
                 self._finish_success(token)
                 return result
             except _PooledConnectionLost as error:
@@ -1482,7 +1497,7 @@ class RequestRetryPolicy:
                 try:
                     result = self._call_attempt(
                         lambda: _recover_on_fresh_connection(operation, deadline, clock=self.clock),
-                        attempt=attempt+2, limit=count, generation=generation,
+                        attempt=attempt+2, limit=count, generation=generation, rate_wait=rate_wait,
                     )
                 except HTTPStatusRejected as error:
                     if error.status_code == 429 and getattr(error, 'gate_cleanup_errors', ()):

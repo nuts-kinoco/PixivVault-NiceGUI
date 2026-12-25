@@ -1315,17 +1315,20 @@ class NativeProfileBinding:
         from . import home_verification
         from .native_auth_result import NativeAuthResult
         from .pixiv_read_client import HomeVerificationPending
+        from .retry_after import native_retry_floor
 
-        if home_verification.pending():
-            if committing is None:
-                return NativeAuthResult('verification_pending'), None
-            try:
-                return home_verification.settings_confirmation(
-                    lambda: self._verify_auth_attempt(cookie_file, stopped, committing=committing))
-            except HomeVerificationPending:
-                return NativeAuthResult('verification_pending'), None
-        return self._verify_auth_attempt(cookie_file, stopped, committing=committing,
-                                         startup_owner=startup_owner, startup_witness=startup_witness)
+        prefs = getattr(getattr(self, '_shared_event_services', None), 'preferences', None)
+        with native_retry_floor(prefs):
+            if home_verification.pending():
+                if committing is None:
+                    return NativeAuthResult('verification_pending'), None
+                try:
+                    return home_verification.settings_confirmation(
+                        lambda: self._verify_auth_attempt(cookie_file, stopped, committing=committing))
+                except HomeVerificationPending:
+                    return NativeAuthResult('verification_pending'), None
+            return self._verify_auth_attempt(cookie_file, stopped, committing=committing,
+                                             startup_owner=startup_owner, startup_witness=startup_witness)
 
     def _verify_auth_attempt(self, cookie_file, stopped, *, committing=None,
                              startup_owner=None, startup_witness=None):
