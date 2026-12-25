@@ -66,6 +66,9 @@ _WINDOWS_STORAGE_CHILDREN = (
     (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-managed-metadata.sqlite3-journal'),
     (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-managed-scheduler.sqlite3-journal'),
     (STORAGE_FOLDER, ROOT_NAMES['pixiv_download_root'], '.pixivvault-legacy-author-sync.sqlite3-journal'),
+    # The two longest fixed names: a thumbnail cache entry and a vault file.
+    (STORAGE_FOLDER, ROOT_NAMES['image_cache_root'], 'f' * 64 + '.cache'),
+    (STORAGE_FOLDER, ROOT_NAMES['external_vault_root'], 'generations', 'f' * 32, 'known-result-origin.enc'),
 )
 
 
@@ -637,7 +640,8 @@ class NativeProfileStore:
                similarity_model_file=_UNSET, similarity_provider=_UNSET,
                similarity_auto=_UNSET, previous_save_parents=_UNSET, previous_save_writer=_UNSET,
                queued_save_handoff=_UNSET, save_drain=_UNSET,
-               _restore_save_generation=_UNSET, _cookie_adoptions=()) -> NativeProfileSnapshot:
+               _restore_save_generation=_UNSET, _cookie_adoptions=(),
+               _returning_to_source=False) -> NativeProfileSnapshot:
         if type(expected_revision) is not int or expected_revision < 0:
             raise NativeProfileError('profileの世代が不正です。')
         with self._lock:
@@ -661,7 +665,8 @@ class NativeProfileStore:
                     previous.previous_save_parents if previous_save_parents is _UNSET else previous_save_parents,
                     candidate.save_parent))
                 if candidate.save_parent != previous.save_parent:
-                    if _restore_save_generation is _UNSET:
+                    # Going back to the folder a switch started from must not be refused.
+                    if _restore_save_generation is _UNSET and not _returning_to_source:
                         validate_new_save_parent_length(candidate.save_parent)
                     self.assert_save_destination_available(candidate.save_parent)
                 writer = previous.previous_save_writer if previous_save_writer is _UNSET else previous_save_writer

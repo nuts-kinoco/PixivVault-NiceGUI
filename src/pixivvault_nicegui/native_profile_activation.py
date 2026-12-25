@@ -534,7 +534,7 @@ class NativeProfileActivation:
                             check_stable()
                             return binding.store.update(expected_revision=snapshot.revision, save_parent=source,
                                 previous_save_parents=previous_save_parents_after_change(snapshot, source),
-                                queued_save_handoff=token)
+                                queued_save_handoff=token, _returning_to_source=True)
                     with queue_plan.new_queue_has_no_claims(destination, scope, rows):
                         check_stable()
                         services.restore_native_folder_queue(rows, account=status.user_id, on_restored=record_restored)
