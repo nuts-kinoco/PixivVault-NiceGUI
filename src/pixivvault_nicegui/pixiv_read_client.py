@@ -33,7 +33,7 @@ from urllib.request import (
 from .media_parity_policy import (
     MediaPayloadRejected, NovelDocument, parse_novel_detail,
 )
-from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, status_line_unverified
+from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, reject_verification_page, status_line_unverified
 
 
 COOKIE_LIMIT = 1024 * 1024
@@ -764,6 +764,19 @@ def _read_response(opener, request: Request, timeout: float,
                    limit: int, deadline: float, *, owner=None,
                    observe_status=None, capture_cookies=False):
     """Read a bounded response without redirects, retries or proxies."""
+    def check_error_page(status, stream, headers):
+        # urllib normally raises HTTPError for a 503. Inspect it under the
+        # same gate and deadline, before the retry policy sees the status.
+        from .request_policy import durable_stop_status
+        if (type(status) is not int or not 400 <= status <= 599
+                or durable_stop_status(status) or stream is None or headers is None):
+            return
+        try:
+            data = _read_bounded_body(stream, headers, request, min(limit, JSON_LIMIT), deadline, owner)
+        except (ResponseRejected, ResponseLimitExceeded, OSError, IncompleteRead, zlib.error):
+            return  # Preserve the original HTTP error for unreadable bodies.
+        reject_verification_page(data, observe_status=observe_status)
+
     try:
         response = opener.open(request, timeout=timeout)
         # Capture the status BEFORE owner registration, deadline validation or
@@ -782,6 +795,7 @@ def _read_response(opener, request: Request, timeout: float,
             _check_time(deadline)
             if response_status != 200:
                 status=response_status
+                check_error_page(status, response, getattr(response, 'headers', None))
                 if type(status) is int and 100<=status<=599:raise HTTPStatusRejected(status)
                 raise ResponseRejected()
             if owner is not None:
@@ -789,6 +803,7 @@ def _read_response(opener, request: Request, timeout: float,
                 owner.note_progress()
             headers = response.headers
             data = _read_bounded_body(response, headers, request, limit, deadline, owner)
+            reject_verification_page(data, observe_status=observe_status)
             if not capture_cookies and not _CAPTURE_COOKIE_RESPONSE.get():
                 return data
             get_all = getattr(headers, 'get_all', None)
@@ -813,6 +828,7 @@ def _read_response(opener, request: Request, timeout: float,
         from .request_policy import _SINGLE_WORK_403
         denied = incomplete = False
         try:
+            check_error_page(status, exc.fp, exc.headers)
             if (status == 403 and _SINGLE_WORK_403.get() and exc.fp is not None
                     and (owner is None or owner.status_line_complete)):
                 denied = _verify_single_work_403(exc.fp, exc.headers, request, limit, deadline, owner)

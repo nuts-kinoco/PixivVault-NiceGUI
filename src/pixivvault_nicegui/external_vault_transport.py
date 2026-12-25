@@ -392,8 +392,8 @@ class ShaftTransport:
     def _request(self,method,url,headers,body=None,*,reserve=None,oauth_digest=None):
         """Admit Pixiv and Shaft requests through the sealed shared STOP.
 
-        Only direct Pixiv responses can latch Pixiv STOP. Shaft responses
-        still drive the existing payout and report retry/quotas.
+        Only Pixiv status codes latch STOP. A human verification page
+        on either service stops the shared route before any retry.
         """
         from .premium_diagnostic import stage
         route_for_diagnostic = url.split("?", 1)[0]
@@ -961,7 +961,9 @@ class UrlopenVaultRequest:
                        observe_status=None,observe_send=None):
         import socket, ssl
         from .managed_network_stop_gate import STOP_STATUSES
-        from .owned_https import ObservedHTTPSConnection, connect_candidates, status_line_unverified
+        from .owned_https import (
+            ObservedHTTPSConnection, connect_candidates, reject_verification_page, status_line_unverified,
+        )
         from .vault_socket_fence import SocketFenceError
         parsed=urlsplit(url)
         route=url.split('?',1)[0]
@@ -1055,9 +1057,10 @@ class UrlopenVaultRequest:
                         observe_header(status, complete=complete)
                 owner._before_stop_evidence = before_evidence
             deferred_stop = 403 if route == OAUTH else None
+            connection_is_pixiv = public_get or route in (OAUTH, *APP_READ_ROUTES)
             connection = ObservedHTTPSConnection(
                 host, 443, timeout=remaining(), context=tls, owner=owner,
-                pixiv_stop=public_get or route in (OAUTH, *APP_READ_ROUTES), deferred_stop=deferred_stop)
+                pixiv_stop=connection_is_pixiv, deferred_stop=deferred_stop)
             # Restore the normal TLS timeout even without a scoped read deadline.
             raw.settimeout(remaining())
             connection.sock=tls.wrap_socket(raw,server_hostname=host)
@@ -1079,6 +1082,8 @@ class UrlopenVaultRequest:
                 raise VaultError('pixiv-outcome-uncertain')
             payload=response.read(2*1024*1024+1)
             if len(payload)>2*1024*1024:raise VaultError('response-too-large')
+            if response.status not in STOP_STATUSES or response.status == deferred_stop or not connection_is_pixiv:
+                reject_verification_page(payload)
             decoded=json.loads(payload.decode('utf-8'))
             if type(decoded) is not dict:raise VaultError('invalid-response')
             if response.status == deferred_stop:

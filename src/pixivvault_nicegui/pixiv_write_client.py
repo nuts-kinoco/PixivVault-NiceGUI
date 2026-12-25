@@ -33,7 +33,9 @@ from pathlib import Path
 
 from .bookmark_write_evidence import inspect_add_response, positive_id, successful_api_response
 from .vault_socket_fence import SocketFence, SocketFenceError
-from .owned_https import OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, status_line_unverified
+from .owned_https import (
+    OwnedHTTPSPool, OwnedHTTPSHandler as _OwnedHTTPSHandler, reject_verification_page, status_line_unverified,
+)
 from .pixiv_read_client import (
     API_ORIGIN, LivePixivReadClient, _NoRedirects, _JSON_HEADERS, MAX_HEADER_BYTES,
     ApiRejected, AuthenticationMissing, CookieSourceRejected, HTTPStatusRejected,
@@ -356,6 +358,12 @@ class _OwnedWriteTransport(OwnedHTTPSPool):
                 owner.response(response)
                 owner.check()
                 body = _write_response_body(response, owner, limit)
+                if observed_status not in (401, 403, 429):
+                    try:
+                        reject_verification_page(body)
+                    except HTTPStatusRejected:
+                        observed_status = 403
+                        raise
                 owner.check()
                 return WriteHTTPResponse(observed_status, body)
         except _PeerRateStopped as error:
