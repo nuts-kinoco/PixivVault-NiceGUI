@@ -55,6 +55,7 @@ class DuplicateView:
         self.group_move_buttons={};self._confirmation=None;self._last_result=None
         self.group_low_buttons={}
         self.selection_boxes={};self._updating_selection_boxes=False
+        self._planning_selection=False
         self._confirm_opener=None;self._restore_opener=None
         self._confirm_focus_target=None;self._restore_focus_target=None
         self._pending_restore_focus=None;self._pending_confirm_focus=None
@@ -298,6 +299,11 @@ class DuplicateView:
         for gid,button in self.group_move_buttons.items():
             button.set_enabled(enabled and self.mode=='near' and bool(self.selections.get(gid)))
         for button in self.group_low_buttons.values():button.set_enabled(enabled and self.mode=='near')
+        # The read-only planner does not own the selection. Other busy
+        # operations (scan / accepted move) must not accept checkbox events.
+        for box in self.selection_boxes.values():
+            box.set_enabled(self.active and not self.closed and self.mode=='near'
+                            and (not self.busy or self._planning_selection))
         if 'confirm_dialog' in self.__dict__:
             self.confirm_button.set_enabled(enabled and self._confirmation is not None)
         if 'restore_dialog' in self.__dict__:
@@ -1087,7 +1093,11 @@ class DuplicateView:
         finally:self.busy=False;self.sync()
     def toggle(self,gid,key,value,revision):
         if self._updating_selection_boxes:return
-        if self.closed or not self.active or self.busy or revision!=self.selection_revision or self.scan_result is None:return
+        if self.closed or not self.active or revision!=self.selection_revision or self.scan_result is None:return
+        if self.busy and not self._planning_selection:
+            # A client event may already be queued when the controls disable.
+            self._refresh_selection_boxes()
+            return
         changed={g:set(v) for g,v in self.selections.items()};chosen=changed.setdefault(gid,set())
         chosen.add(key) if value else chosen.discard(key)
         try:validate_selection(self.scan_result,changed,self.query)
@@ -1112,15 +1122,19 @@ class DuplicateView:
         self.update_summary()
     async def plan(self):
         if self.closed or not self.active or self.busy or self.scan_result is None:return
-        self.busy=True;generation=self.generation;revision=self.selection_revision;self.sync()
+        selected=self._selected()
+        self._planning_selection=True;self.busy=True;generation=self.generation;revision=self.selection_revision;self.sync()
         try:
-            plan=await asyncio.to_thread(self.source.plan,self.scan_result,{g:set(v) for g,v in self.selections.items()},self.query)
+            plan=await asyncio.to_thread(self.source.plan,self.scan_result,selected,self.query)
             if self.closed or not self.active or generation!=self.generation or revision!=self.selection_revision:return
+            if self._selected()!=selected:
+                self.notice.set_text('選択が変わりました。移動する対象をもう一度確認してください。')
+                return
             self.summary.set_text(f'{len(plan.remaining)}組・{len(plan.items)}枚・{format_trash_size(plan.bytes_count)} の隔離候補。ファイルは移動していません。')
             self.notice.set_text(f'移動対象 {len(plan.items)}枚・ファイルは移動していません。')
         except Exception:
             if not self.closed and self.active and generation==self.generation:self.notice.set_text('選択または保存結果が変わりました。再スキャンしてください。')
-        finally:self.busy=False;self.sync()
+        finally:self._planning_selection=False;self.busy=False;self.sync()
 
     def _selected(self,group_id=None):
         return {gid:frozenset(keys) for gid,keys in self.selections.items()
@@ -1181,11 +1195,13 @@ class DuplicateView:
         selected=self._selected(group_id)
         if not selected:return
         generation=self.generation;revision=self.selection_revision;scan=self.scan_result
-        self.busy=True;self.sync()
+        self._planning_selection=True;self.busy=True;self.sync()
         try:
             plan=await asyncio.to_thread(self.source.plan,scan,selected,self.query)
-            if (self.closed or not self.active or generation!=self.generation
-                    or revision!=self.selection_revision or self._selected(group_id)!=selected):return
+            if self.closed or not self.active or generation!=self.generation or revision!=self.selection_revision:return
+            if self._selected(group_id)!=selected:
+                self.notice.set_text('選択が変わりました。移動する対象をもう一度確認してください。')
+                return
             if not plan.mutation_allowed:
                 self.notice.set_text(plan.blocked_reason)
                 return
@@ -1227,7 +1243,7 @@ class DuplicateView:
             if not self.closed and self.active and generation==self.generation:
                 self.notice.set_text('選択や保存世代が変わりました。再スキャンして確認してください。')
         finally:
-            self.busy=False
+            self._planning_selection=False;self.busy=False
             if not self.closed:self.sync()
 
     async def _execute_accepted(self,plan,operation_id,physical_move=False):

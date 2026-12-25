@@ -6154,6 +6154,9 @@ class ApplicationServices:
             raise RuntimeError('preferences are not configured')
         if hierarchical is not None:
             prefs.set_setting('bookmark_download_mode', 'link' if hierarchical else 'direct')
+            # The original hierarchy button also governs single-work saves.
+            # An explicitly supplied work-folder option below still wins.
+            prefs.set_setting('use_work_folder', '1' if hierarchical else '0')
         if work_folder is not None:
             prefs.set_setting('use_work_folder', '1' if work_folder else '0')
 

@@ -24,6 +24,16 @@ _FAILURE_MESSAGES = {
 }
 
 
+def observed_state_message(kind, outcome):
+    """Describe the read-back, not an unproven remote mutation."""
+    state = getattr(outcome, 'remote_state', None)
+    if kind != 'follow' or type(state) is not bool:
+        return 'Pixivの現在の状態を確認しました。'
+    label = 'フォロー中' if state else '未フォロー'
+    when = '操作後の状態' if getattr(outcome, 'reason', None) == 'post_state_verified' else '現在の状態'
+    return f'Pixivで{when}が「{label}」であることを確認しました。'
+
+
 def pixiv_action_failure_message(result, default):
     write = getattr(result, 'write_result', None)
     reason = getattr(result, 'reason', None) or getattr(result, 'code', None)

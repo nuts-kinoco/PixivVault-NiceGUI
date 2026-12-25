@@ -81,6 +81,14 @@ class LibraryView(ViewerController):
             self.viewer.author_button.set_enabled(available)
             self.viewer.context_items['author'].set_enabled(available)
 
+    def _sync_page_navigation(self):
+        super()._sync_page_navigation()
+        art = self._viewer_state.selected_artwork
+        if self.subview == 'downloaded' and art is not None and art.page_count == 1:
+            pages, current = self._author_viewer_position()
+            if current is not None and len(pages) > 1:
+                self.viewer.set_navigation_labels('前の作品', '次の作品')
+
     def _author_viewer_position(self):
         if (self.subview != 'downloaded' or self._viewer_focus_page is None
                 or self.state.selected_author_id is None or not self._viewer_state.viewer_open):
@@ -268,6 +276,7 @@ class LibraryView(ViewerController):
         self._unread_tour = None
         self._unread_tour_owner = None
         self._unread_tour_epoch = 0
+        self._retain_unread_origin_for = None
         self._ai_tags_epoch = None
         self._ai_tags_request = 0
         self._remote_retired = False
@@ -433,6 +442,9 @@ class LibraryView(ViewerController):
                     self.new_unread_filter.disable()
                     self.new_unread_button = ui.button('新着未読を巡回', on_click=self.start_new_unread_tour).classes('pv-hit28').props('flat dense no-caps data-testid=library-new-unread-tour')
                     self.new_unread_button.disable()
+                    self.new_unread_button.props('data-pv-return-probe')
+                    self.new_unread_button.on('blur', self._release_unread_tour_focus)
+                    self.new_unread_button.on('pv-return-missed', self._release_unread_tour_focus)
                     with self.new_unread_button:
                         self.new_unread_tooltip = ui.tooltip('新しい未読保存作品はありません')
                         self.new_unread_tooltip.set_visibility(False)
@@ -1157,6 +1169,7 @@ class LibraryView(ViewerController):
                 owner != self.services._unread_account()):
             return
         if values is None:
+            self._retain_unread_origin_for = None
             self._new_unread_ids = self._new_unread_owner = None
             self._new_unread_enabled = False
             self.new_unread_filter.set_value(False)
@@ -1174,11 +1187,24 @@ class LibraryView(ViewerController):
         count = len(values)
         self.new_unread_filter.set_text(f'新着未読（{count}件）')
         self.new_unread_filter.enable()
-        self.new_unread_button.set_enabled(count > 0)
+        # The last viewed work can exhaust the unread list while its viewer is
+        # still open. A natively disabled button cannot receive Esc return focus.
+        if getattr(self, '_retain_unread_origin_for', None) != owner:
+            self._retain_unread_origin_for = None
+        if not count and self._unread_tour is not None and self._unread_tour_owner == owner:
+            self._retain_unread_origin_for = owner
+        self.new_unread_button.set_enabled(count > 0 or (
+            owner is not None and getattr(self, '_retain_unread_origin_for', None) == owner))
         self.new_unread_tooltip.set_visibility(count == 0)
         if self._new_unread_enabled and not self._viewer_state.viewer_open:
             if self.state.set_new_unread(values, enabled=True):
                 self.render_authors()
+
+    def _release_unread_tour_focus(self):
+        if self._unread_tour is None and getattr(self, '_retain_unread_origin_for', None) is not None:
+            self._retain_unread_origin_for = None
+            if not self._new_unread_ids:
+                self.new_unread_button.disable()
 
     async def start_new_unread_tour(self):
         if self.closed or not self.active or self.subview != 'downloaded':
@@ -1308,6 +1334,10 @@ class LibraryView(ViewerController):
         if similar_current and self._similar_origin_epoch is not None:
             self._similar_origin_epoch[0] = self._bookmark_open_epoch
         unread_tour = self._unread_tour is not None
+        if unread_tour:
+            # A pending mark-read can publish count=0 *after* this close.
+            self._retain_unread_origin_for = self._unread_tour_owner if (
+                restore_focus and self.active and not self.closed) else None
         self._unread_tour = None
         self._unread_tour_owner = None
         self._unread_tour_epoch += 1

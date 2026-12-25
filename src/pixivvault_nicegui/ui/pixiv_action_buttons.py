@@ -16,7 +16,7 @@ from nicegui import ui
 from .view_lifetime import register_view_cleanup
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
-from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message, pixiv_action_services
+from .pixiv_action_request import PixivActionRequest, observed_state_message, pixiv_action_failure_message, pixiv_action_services
 
 _HUBS = WeakKeyDictionary()
 _UNKNOWN = object()
@@ -484,7 +484,7 @@ class PixivActionButtons:
                 messages = {
                     'confirmed': 'Pixivへの変更を確認しました。',
                     'already': 'Pixivでは既にこの状態でした。',
-                    'observed': 'Pixivの現在の状態を確認しました。',
+                    'observed': observed_state_message(kind, outcome),
                     'indeterminate': '送信結果を確認できません。',
                     'rejected': '変更できませんでした。状態や接続を確認してから再操作できます。',
                     'cancelled': '送信前に操作を取り消しました。',

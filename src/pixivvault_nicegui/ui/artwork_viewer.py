@@ -109,7 +109,8 @@ class ArtworkViewer:
                     self.previous_page = PageButton(
                         icon="chevron_left", on_click=on_previous, color=None
                     ).props("flat round aria-label=前のページ").classes("pv-viewer-page-prev pv-hit28")
-                    self.previous_page.tooltip("前のページ（←）")
+                    with self.previous_page:
+                        self.previous_nav_tip = ui.tooltip("前のページ（←）")
                     with ui.element("div").classes("pv-viewer-viewport").props(
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
@@ -121,7 +122,8 @@ class ArtworkViewer:
                     self.next_page = PageButton(
                         icon="chevron_right", on_click=on_next, color=None
                     ).props("flat round aria-label=次のページ").classes("pv-viewer-page-next pv-hit28")
-                    self.next_page.tooltip("次のページ（→）")
+                    with self.next_page:
+                        self.next_nav_tip = ui.tooltip("次のページ（→）")
                     with ui.row().classes("pv-viewer-zoom-tools items-center").props(
                         "role=group aria-label=画像の拡大縮小"
                     ) as self.zoom_tools:
@@ -232,8 +234,14 @@ class ArtworkViewer:
         self.target_item.set_visibility(target is not None)
         self.spread_status.set_text(reason)
         self.spread_target.set_text(f'操作対象：ページ {target}' if target is not None else '')
-        self.previous_page.props['aria-label'] = '前の見開き' if pair else '前のページ'
-        self.next_page.props['aria-label'] = '次の見開き' if pair else '次のページ'
+        self.set_navigation_labels('前の見開き' if pair else '前のページ',
+                                   '次の見開き' if pair else '次のページ')
+
+    def set_navigation_labels(self, previous, following):
+        self.previous_page.props['aria-label'] = previous
+        self.next_page.props['aria-label'] = following
+        self.previous_nav_tip.set_text(previous + '（←）')
+        self.next_nav_tip.set_text(following + '（→）')
 
     def _build_context_menu(self, with_hide: bool) -> None:
         """画集ビューアの右クリックメニュー。"""
@@ -594,9 +602,12 @@ class ArtworkViewer:
                 const opener = {lookup};
                 const fallback = document.getElementById('{target.html_id}');
                 if (viewer.isConnected && viewer.__pvFocusGeneration === generation &&
-                    viewer.getAttribute('aria-hidden') === 'true')
+                    viewer.getAttribute('aria-hidden') === 'true') {{
                     window.pvFocus.restore({{origin: opener, excluded: viewer, alternatives: [fallback],
                                             replaceFallback: viewer, atViewport}});
+                    if (fallback?.hasAttribute('data-pv-return-probe') && document.activeElement !== fallback)
+                        fallback.dispatchEvent(new Event('pv-return-missed'));
+                }}
             }});
         }})()""")
 

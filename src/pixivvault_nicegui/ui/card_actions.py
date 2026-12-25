@@ -18,7 +18,7 @@ from ..explicit_queue import (BUSY, CHANGED, NEW, REUSED, TERMINAL, UNAVAILABLE,
 from ..pixiv_read_client import ArtworkDetailUnconfirmed
 from ..pixiv_actions import ActionBusy, ActionError, ActionNeedsReconciliation
 from ..pixiv_write_client import WriteIntent
-from .pixiv_action_request import PixivActionRequest, pixiv_action_failure_message
+from .pixiv_action_request import PixivActionRequest, observed_state_message, pixiv_action_failure_message
 
 
 def _id(value) -> bool:
@@ -111,7 +111,7 @@ class CardActions:
             messages = {
                 'confirmed': f'{noun}しました。',
                 'already': f'Pixivでは既に{noun}済みです。',
-                'observed': 'Pixivの現在の状態を確認しました。',
+                'observed': observed_state_message(kind, outcome),
                 'indeterminate': '送信結果を確認できません。結果を確認してから次の操作を行ってください。',
                 'rejected': f'{noun}に失敗しました。',
                 'cancelled': '送信前に操作を取り消しました。',
