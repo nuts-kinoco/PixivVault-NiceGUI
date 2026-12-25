@@ -29,7 +29,6 @@ class NativeAuthResult:
             }.get(self.response_origin, 'アクセス制限により取得を停止しています。今回の応答は未確認です。')
         return {
             'recovery_account_mismatch': '停止は解除されていないため、停止時と同じアカウントのCookieを選んでください。',
-            'confirm_legacy_account': '停止時のアカウントが記録されていないため、同じアカウントのCookieであることを確認してもう一度押してください。',
             'recovered': '認証を確認し、Cookieを保存しました。取得を再開できます。',
             'recovered_restart': '認証を確認し、Cookieを保存しました。取得を再開するにはアプリを起動し直してください。',
             'verified': '認証を確認できました。変更した設定を保存してください。',

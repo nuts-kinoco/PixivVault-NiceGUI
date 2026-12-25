@@ -464,15 +464,6 @@ def _author_unavailable_record(row):
 
 
 def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
-    return _parse_cookie_source(path, include_expired=False)
-
-
-def saved_cookie_account(path: Path) -> str | None:
-    """An expired selection can still identify its owner, but cannot be sent."""
-    return _parse_cookie_source(path, include_expired=True)[1]
-
-
-def _parse_cookie_source(path, *, include_expired):
     try:
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise CookieSourceRejected()
@@ -490,7 +481,7 @@ def _parse_cookie_source(path, *, include_expired):
             warnings.simplefilter("ignore")
             source._really_load(
                 io.StringIO(raw.decode("utf-8-sig"), newline=None),
-                "<memory>", ignore_discard=True, ignore_expires=include_expired,
+                "<memory>", ignore_discard=True, ignore_expires=False,
             )
         cookies = CookieJar(policy=_FrozenCookiePolicy())
         claimed_id: str | None = None
@@ -499,7 +490,7 @@ def _parse_cookie_source(path, *, include_expired):
             domain = cookie.domain.lower().lstrip(".")
             if domain not in {"pixiv.net", "www.pixiv.net"}:
                 continue
-            if not include_expired and cookie.is_expired(now):
+            if cookie.is_expired(now):
                 continue
             if not cookie.name or not cookie.value:
                 continue

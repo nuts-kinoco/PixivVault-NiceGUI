@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from pixivvault_nicegui import managed_network_stop_reader
-from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped
+from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped, _account_tag, _stop_account
 from pixivvault_nicegui.managed_network_stop_reader import create_exact_managed_read_client
 from pixivvault_nicegui.managed_network_stop_shared_scope import _PENDING_GET_BYTES
 from pixivvault_nicegui.managed_network_stop_shared_transport import create_shared_profile_reader
@@ -172,54 +172,62 @@ async def test_existing_runner_blocks_due_and_backlog_but_manual_check_works(rec
             services.close()
 
 
+def tagged_trip(gate, status, uid='55'):
+    """A real reader binds a durable denial to its account digest."""
+    with _stop_account(_account_tag(uid)):
+        gate.trip(status)
+
+
 @pytest.mark.parametrize('status', [403, 429])
-async def test_picker_never_commits_wrong_account_even_on_cancel_or_close(recovery, status):
+async def test_picker_uses_ordinary_import_and_only_stopped_account_clears(recovery, status):
     from nicegui import Client, ui
 
     binding, local, shared, saved, chosen, sends, responses, _ = recovery
-    before = binding.store.snapshot()
     other_account(chosen, responses)
     imports = []
 
     async def import_cookie(path, snapshot, *, on_saved, **kwargs):
+        # The ordinary import converts the file without any request.
         imports.append(path)
         on_saved(binding.store.update(cookie_file=path, expected_revision=snapshot.revision))
         return 'unchanged'
 
     binding.import_cookie = import_cookie
-    binding.pick_file = lambda: chosen
-    binding.followup.store_provider = lambda: SimpleNamespace(last_synced_account=lambda: '55')
-    shared.gate.trip(status)
+    picks = iter((chosen, saved))
+    binding.pick_file = lambda: next(picks)
+    tagged_trip(local.gate, status)
+    tagged_trip(shared.gate, status)
     client = Client(ui.page('/_denial_account'))
     try:
         with client:
             view = binding.create_view()
             view.build(embedded=True)
             await view.choose_cookie()
-            assert view.draft_cookie == chosen and imports == [] and sends == []
-            assert binding.store.snapshot() == before
+            assert imports == [chosen] and sends == []
             assert not await view.check_auth()
-            await asyncio.gather(*binding._background_tasks)
-            binding.followup.cancel_account_switch()
             assert 'アカウント' in view.status.text
-            assert 'cookie_file' not in view.pending_changes()
-            await view.finish_editing()
+            assert sends == []  # A known other account is refused before GET.
+            assert local.gate.snapshot().status_code == shared.gate.snapshot().status_code == status
+            # The overwritten selection cannot lock out the stopped account.
+            responses.clear()
+            await view.choose_cookie()
+            assert imports == [chosen, saved]
+            assert await view.check_auth()
             view.close()
-        assert NativeProfileStore.peek(binding.store.root) == before
-        assert shared.gate.snapshot().status_code == status
-        assert binding.followup.pending is None
-        assert sends in ([], [HOME, IDENTITY])
+        assert sends == [HOME, IDENTITY]
+        assert not local.gate.snapshot().blocked and not shared.gate.snapshot().blocked
     finally:
         client.delete()
 
 
 @pytest.mark.parametrize('status', [403, 429])
 @pytest.mark.parametrize('source', ['saved', 'following', 'reader', 'active'])
-async def test_must_match_every_known_profile_owner(recovery, status, source):
+async def test_only_the_stop_record_account_decides(recovery, status, source):
     from pixivvault_nicegui.cookie_expiry_refresh import CookieExpiryCoordinator
 
     binding, local, shared, saved, chosen, sends, responses, transport = recovery
     other_account(chosen, responses)
+    # Every profile source names account 55; the stop record names 56.
     with create_shared_profile_reader(local, saved, shared.gate, transport=transport,
                                       shared_owner_check=shared._check_owner) as reader:
         if source == 'reader':
@@ -230,33 +238,44 @@ async def test_must_match_every_known_profile_owner(recovery, status, source):
             binding.followup.store_provider = lambda: SimpleNamespace(last_synced_account=lambda: '55')
         if source == 'active':
             binding._shared_event_services = SimpleNamespace(live_client=reader)
-        if source != 'saved':
-            generated_cookie(saved, account='56')  # Same filename, replaced contents.
-        before = binding.store.snapshot()
-        local.gate.trip(status)
-        shared.gate.trip(status)
-        result = await binding.check_selected_authentication(chosen)
-        assert not result.ok
-        assert binding.store.snapshot() == before
-        assert local.gate.snapshot().status_code == shared.gate.snapshot().status_code == status
-        assert sends == []
+        tagged_trip(local.gate, status, '56')
+        tagged_trip(shared.gate, status, '56')
+        # Other evidence about the profile never blocks the stopped account.
+        assert (await binding.check_selected_authentication(chosen)).ok
+        assert sends == [HOME, IDENTITY]
+        assert not local.gate.snapshot().blocked and not shared.gate.snapshot().blocked
 
 
 @pytest.mark.parametrize('status', [403, 429])
-@pytest.mark.parametrize('denied_url', [HOME, IDENTITY])
-async def test_shared_stop_remembers_original_reader_across_profiles_and_reopen(
-        recovery, status, tmp_path, denied_url):
+async def test_other_account_cannot_clear_attributed_stop(recovery, status):
+    binding, local, shared, saved, chosen, sends, responses, _ = recovery
+    other_account(chosen, responses)
+    tagged_trip(shared.gate, status)
+    before = binding.store.snapshot()
+    result = await binding.check_selected_authentication(chosen)
+    assert not result.ok and 'アカウント' in result.message
+    assert binding.store.snapshot() == before
+    assert shared.gate.snapshot().status_code == status
+    assert sends == []
+
+
+@pytest.mark.parametrize('status', [403, 429])
+@pytest.mark.parametrize('observer', ['opaque', 'other', 'same'])
+async def test_shared_stop_copied_to_another_profile_never_strands_it(recovery, status, tmp_path, observer):
     binding, local, shared, saved, chosen, sends, responses, transport = recovery
-    if denied_url == IDENTITY:
-        saved.write_text(saved.read_text().replace('55_first', 'opaque'))
-    responses[denied_url] = HTTPStatusRejected(status)
+    responses[HOME] = HTTPStatusRejected(status)
     with create_shared_profile_reader(local, saved, shared.gate, transport=transport,
                                       shared_owner_check=shared._check_owner) as reader:
         with pytest.raises(ManagedNetworkStopped):
             reader.require_identity()
+    del responses[HOME]
     record = shared.gate.snapshot()
+    assert record.account_tag == _account_tag('55')
     original_sends = sends.copy()
-    other_account(chosen, responses)
+    if observer == 'opaque':
+        chosen.write_text(chosen.read_text().replace('55_second', 'opaque'))
+    elif observer == 'other':
+        other_account(chosen, responses)
     store = NativeProfileStore(tmp_path / 'second-profile')
     second_local = type(local)(store.root)
     store.update(cookie_file=chosen, expected_revision=0)
@@ -265,17 +284,23 @@ async def test_shared_stop_remembers_original_reader_across_profiles_and_reopen(
         other.auth_stop_required = other.auth_shared_stop_required = True
         other.managed_network_stop_scope = second_local
         other.shared_network_stop_scope = type(shared)(shared.root)
-        # A blocked attempt by the other profile cannot make that profile
-        # the owner of a local STOP it could never clear after recovery.
         with create_shared_profile_reader(second_local, chosen, shared.gate, transport=transport,
                                           shared_owner_check=shared._check_owner) as reader:
             with pytest.raises(ManagedNetworkStopped):
                 reader.require_identity()
-        assert not (await other.check_selected_authentication(chosen)).ok
         assert shared.gate.snapshot() == record
-        assert not second_local.gate.snapshot().blocked
-        assert store.snapshot().revision == 1
         assert sends == original_sends
+        if observer == 'same':
+            # The same account owns the copy and clears both stops here.
+            assert second_local.gate.snapshot().account_tag == record.account_tag
+            assert (await other.check_selected_authentication(chosen)).ok
+            assert not shared.gate.snapshot().blocked and not second_local.gate.snapshot().blocked
+            return
+        # An unknown or other observer never takes over the stop.
+        assert not second_local.gate.snapshot().blocked
+        if observer == 'other':
+            assert not (await other.check_selected_authentication(chosen)).ok
+            assert shared.gate.snapshot() == record and sends == original_sends
     finally:
         other.close()
     responses.clear()
@@ -285,12 +310,11 @@ async def test_shared_stop_remembers_original_reader_across_profiles_and_reopen(
 
 
 @pytest.mark.parametrize('status', [403, 429])
-async def test_opaque_session_checked_against_expired_saved_account_after_get(recovery, status):
+async def test_opaque_session_checked_against_stop_account_after_get(recovery, status):
     binding, local, shared, saved, chosen, sends, responses, _ = recovery
     other_account(chosen, responses)
-    saved.write_text('# Netscape HTTP Cookie File\n.pixiv.net\tTRUE\t/\tTRUE\t1\tPHPSESSID\t55_expired\n')
     chosen.write_text(chosen.read_text().replace('56_first', 'opaque'))
-    shared.gate.trip(status)
+    tagged_trip(shared.gate, status)
     before = binding.store.snapshot()
     assert not (await binding.check_selected_authentication(chosen)).ok
     assert sends == [HOME, IDENTITY]
@@ -302,23 +326,44 @@ async def test_opaque_session_checked_against_expired_saved_account_after_get(re
 
 
 @pytest.mark.parametrize('status', [403, 429])
-async def test_unattributed_legacy_stop_requires_explicit_same_selection(recovery, status):
-    binding, local, shared, saved, chosen, sends, _, _ = recovery
+async def test_unattributed_legacy_stop_clears_on_one_successful_check(recovery, status):
+    binding, local, shared, saved, chosen, sends, responses, _ = recovery
     binding.store.update(cookie_file=None, expected_revision=binding.store.snapshot().revision)
+    binding.followup.store_provider = lambda: SimpleNamespace(last_synced_account=lambda: '55')
+    other_account(chosen, responses)
     shared.gate.trip(status)
-    first = await binding.check_selected_authentication(chosen)
-    assert not first.ok and 'もう一度' in first.message
-    assert not sends and shared.gate.snapshot().status_code == status
-    assert binding.store.snapshot().cookie_file is None
-    assert not (await binding.check_selected_authentication(saved)).ok
-    assert not sends
-    generated_cookie(saved, generation='replaced-after-prompt')
-    assert not (await binding.check_selected_authentication(saved)).ok
-    assert not sends
-    assert (await binding.check_selected_authentication(saved)).ok
+    assert (await binding.check_selected_authentication(chosen)).ok
     assert sends == [HOME, IDENTITY]
-    assert binding.store.snapshot().cookie_file == saved
+    assert binding.store.snapshot().cookie_file == chosen
     assert not local.gate.snapshot().blocked and not shared.gate.snapshot().blocked
+
+
+@pytest.mark.parametrize('status', [403, 429])
+async def test_recovered_session_keeps_learning_and_extension_adoption_quiet(recovery, status, tmp_path, monkeypatch):
+    from pixivvault_nicegui.ui.learning_view import LearningView
+    from test_rev40_extension_existing_adoption import make, submit, forbid_network
+
+    binding, local, shared, saved, chosen, sends, _, _ = recovery
+    shared.gate.trip(status)
+    assert (await binding.check_selected_authentication(chosen)).ok
+    assert binding.automatic_requests_deferred
+    # Learning tab first display.
+    view = SimpleNamespace(discovery=object(), _initial_done=False, active=True, _discovery_open_requested=True,
+                           state=SimpleNamespace(closed=False), _storage_busy=False, _storage_ready=True,
+                           services=SimpleNamespace(closing=False, native_profile=binding),
+                           _initial_task=None)
+    view._current_discovery_open = lambda: pytest.fail('learning initial load started')
+    LearningView._start_initial_load(view)
+    assert view._initial_task is None
+    # Extension Cookie adoption.
+    adoption = tmp_path / 'adoption'
+    adoption.mkdir()
+    forbid_network(monkeypatch)
+    services, profile, adopter, receipt, _ = make(adoption, monkeypatch)
+    profile.automatic_requests_deferred = True
+    await submit(services, adopter, receipt)
+    assert profile.probes == 0 and profile.header_checks == 0
+    assert sends == [HOME, IDENTITY]
 
 
 @pytest.mark.parametrize('status', [403, 429])

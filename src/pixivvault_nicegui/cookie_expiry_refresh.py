@@ -373,15 +373,6 @@ class CookieExpiryCoordinator:
         """Compare the published selection without acquiring the commit lock."""
         return not self._closed and token == (self._snapshot, self._proof)
 
-    def recovery_accounts(self):
-        """Read under the coordinator lock, before changing the profile."""
-        yield self._identity
-        for reader in self._readers:
-            if not reader._closed:
-                yield reader._verified_identity
-                yield reader._identity_owner
-                yield reader._cookie_user_id
-
     @contextmanager
     def prepare_verified_recovery(self, snapshot, identity, local_revision, shared_revision):
         """Prepare idle readers under their locks and defer installation until commit."""

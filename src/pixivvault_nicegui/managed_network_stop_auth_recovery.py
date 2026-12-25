@@ -22,10 +22,6 @@ class RecoveryAccountMismatch(Exception):
     """The selected account cannot clear this denial."""
 
 
-class LegacyAccountConfirmationRequired(Exception):
-    """No historical account is available for comparison."""
-
-
 @contextmanager
 def _pin_cookie(path):
     try:
@@ -47,13 +43,13 @@ def _pin_cookie(path):
                 raise CookieSourceRejected() from None
 
         check()
-        yield check, (path, pinned.st_dev, pinned.st_ino, pinned.st_size, pinned.st_mtime_ns)
+        yield check
     finally:
         os.close(descriptor)
 
 
 def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commit_started, *,
-                       denial_owner=None):
+                       on_denial=None):
     """Return the verified ID, or None when ordinary authentication applies."""
     from .managed_network_stop_reader import create_exact_managed_read_client
 
@@ -80,19 +76,19 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
                 local_state = local._trip_locked(401)
             if not shared_state.blocked:
                 shared_state = shared._trip_locked(401)
-        check_cookie, proof = pins.enter_context(_pin_cookie(cookie_file))
+        check_cookie = pins.enter_context(_pin_cookie(cookie_file))
         urls = iter((API_ORIGIN + '/', API_ORIGIN + '/ajax/user/extra'))
         with create_exact_managed_read_client(cookie_file, local) as reader:
             if not any(cookie.name == 'PHPSESSID' for cookie in reader._cookies):
                 raise CookieSourceRejected()
-            expected = None
-            if denial:
-                if denial_owner is None:
-                    raise RecoveryAccountMismatch()
-                expected = denial_owner(local_state, shared_state, proof)
-                if (expected is not None and reader._cookie_user_id is not None
-                        and _account_tag(reader._cookie_user_id) != expected):
-                    raise RecoveryAccountMismatch()
+            # Only the stop records name the stopped account. A record
+            # without one (older format) clears on any successful check.
+            expected = {state.account_tag for state in (local_state, shared_state)} - {None}
+            if denial and on_denial is not None:
+                on_denial()
+            if (expected and reader._cookie_user_id is not None
+                    and _account_tag(reader._cookie_user_id) not in expected):
+                raise RecoveryAccountMismatch()
 
             # Fence both owners before the first GET. A copied STOP belongs
             # to the original request, never to the draft being tried.
@@ -159,7 +155,7 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
             reader._transport = confirm
             with request_scope(checkpoint=checkpoint, allow_retry=False):
                 uid = reader.require_identity()
-            if expected is not None and _account_tag(uid) != expected:
+            if expected and _account_tag(uid) not in expected:
                 raise RecoveryAccountMismatch()
 
         if reader.shutdown_unverified:

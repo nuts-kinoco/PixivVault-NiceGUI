@@ -286,7 +286,6 @@ class NativeProfileBinding:
         self._auth_profile_revision = None if self.launch_snapshot is None else self.launch_snapshot.revision
         self._recovery_restart_required = False
         self.automatic_requests_deferred = False
-        self._legacy_confirmation = None
         self._header_cookie_saved_not_applied = False
         self._closed = False
         self._closing = Event()
@@ -487,17 +486,6 @@ class NativeProfileBinding:
         return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) is not None
                    for scope in (local, shared))
 
-    def defer_cookie_import(self):
-        """Keep a denial recovery selection out of the ordinary save/reload path."""
-        from .managed_network_stop_gate import ManagedNetworkGateStorageError
-        if not (self.auth_stop_required and self.auth_shared_stop_required):
-            return False
-        try:
-            return any(scope is not None and scope.gate.snapshot().status_code in (403, 429)
-                       for scope in (self.managed_network_stop_scope, self.shared_network_stop_scope))
-        except ManagedNetworkGateStorageError:
-            return True
-
     def can_check_auth_recovery(self):
         """Inspect both STOP authorities without authorizing a request."""
         local = self.managed_network_stop_scope
@@ -526,7 +514,6 @@ class NativeProfileBinding:
                                  pick_folder=self.pick_folder,
                                  pick_model=self.pick_model,
                                  verify_auth=self.check_selected_authentication if allow_auth else None)
-        view.defer_cookie_import = self.defer_cookie_import
         # Offline recovery saves the profile without scheduling authentication.
         if allow_auth:
             view.save_profile_settings = self.save_profile_settings
@@ -1145,57 +1132,20 @@ class NativeProfileBinding:
         return result.ok
 
     def _recover_selected_auth(self, scope, shared_owner, cookie_file, stopped, committing):
-        from .managed_network_stop_auth_recovery import (
-            LegacyAccountConfirmationRequired, RecoveryAccountMismatch, recover_draft_auth,
-        )
-        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkGateStorageError, _account_tag
+        from .managed_network_stop_auth_recovery import RecoveryAccountMismatch, recover_draft_auth
+        from .managed_network_stop_gate import ManagedNetworkGateBusy, ManagedNetworkGateStorageError
         from .native_auth_result import NativeAuthResult
-        from .pixiv_read_client import ClientClosed, CookieSourceRejected, saved_cookie_account
+        from .pixiv_read_client import ClientClosed
         from .auth_status import cookie_days_left
 
         previous = self.store.snapshot()
         coordinator = self._cookie_expiry_coordinator
         installed, days, cleared_shared_revision = False, None, None
         denial = False
-        prior_confirmation, self._legacy_confirmation = self._legacy_confirmation, None
 
-        def denial_owner(local, shared, proof):
+        def mark_denial():
             nonlocal denial
             denial = True
-            tags = {local.account_tag, shared.account_tag, _account_tag(self.auth_status.status.user_id)}
-            if previous.cookie_file is not None:
-                try:
-                    tags.add(_account_tag(saved_cookie_account(previous.cookie_file)))
-                except CookieSourceRejected:
-                    pass  # Missing/obsolete files alone cannot prove ownership.
-            if coordinator is not None:
-                tags.update(_account_tag(uid) for uid in coordinator.recovery_accounts())
-            active = getattr(getattr(self, '_shared_event_services', None), 'live_client', None)
-            if active is not None and not getattr(active, '_closed', False):
-                tags.update(_account_tag(getattr(active, key, None))
-                            for key in ('_verified_identity', '_identity_owner', '_cookie_user_id'))
-            provider = self.followup.store_provider
-            following = provider() if provider is not None else None
-            if following is not None:
-                from .following_sync import FollowingSyncStore
-                if isinstance(following, FollowingSyncStore):
-                    # Do not wait on a sync holding its lock across a gate check.
-                    if not following._lock.acquire(blocking=False):
-                        raise ManagedNetworkGateBusy('following owner busy')
-                    locks.callback(following._lock.release)
-                tags.add(_account_tag(following.last_synced_account()))
-            tags.discard(None)
-            if len(tags) > 1:
-                raise RecoveryAccountMismatch()
-            if tags:
-                return tags.pop()
-            # No owner exists in the old record or profile. Require a second
-            # explicit press for this exact selection and unchanged revisions.
-            confirmation = (scope, shared_owner, local, shared, previous.revision, proof)
-            if prior_confirmation != confirmation:
-                self._legacy_confirmation = confirmation
-                raise LegacyAccountConfirmationRequired()
-            return None
 
         def checkpoint():
             if (self._closing.is_set() or stopped.is_set()
@@ -1248,11 +1198,9 @@ class NativeProfileBinding:
                 locks.callback(coordinator.lock.release)
             try:
                 uid = recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, committing,
-                                         denial_owner=denial_owner)
+                                         on_denial=mark_denial)
             except RecoveryAccountMismatch:
                 return NativeAuthResult('recovery_account_mismatch'), None
-            except LegacyAccountConfirmationRequired:
-                return NativeAuthResult('confirm_legacy_account'), None
         if uid is not None:
             try:
                 self.recovered_401.publish(cleared_shared_revision)

@@ -141,10 +141,10 @@ def _transfer_known_stop_guarded(local_gate, shared_gate, stopped):
             else:
                 with local_gate._exclusive(), shared_gate._exclusive():
                     state = shared_gate._snapshot_locked()
-                    # The shared refusal still blocks this request. Copying
-                    # another account's denial would strand the observing
-                    # profile after the original owner cleared the shared gate.
-                    if state.account_tag is not None and _STOP_ACCOUNT.get() not in (None, state.account_tag):
+                    # The shared refusal still blocks this request. Copy an
+                    # attributed denial only to the same known account, or
+                    # this profile could not clear it after the owner did.
+                    if state.account_tag is not None and _STOP_ACCOUNT.get() != state.account_tag:
                         return
                     copied = state.status_code == stopped.status_code and state.revision == stopped.gate_revision
                     if copied:

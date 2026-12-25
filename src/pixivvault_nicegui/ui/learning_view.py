@@ -2687,7 +2687,8 @@ class LearningView:
 
     def _start_initial_load(self):
         if (self.discovery is None or self._initial_done or not self.active or not self._discovery_open_requested
-                or self.state.closed or self.services.closing or self._storage_busy or not self._storage_ready):
+                or self.state.closed or self.services.closing or self._storage_busy or not self._storage_ready
+                or getattr(getattr(self.services, 'native_profile', None), 'automatic_requests_deferred', False)):
             return
         if self._initial_task is not None and not self._initial_task.done():return
         scope = self._current_discovery_open()
