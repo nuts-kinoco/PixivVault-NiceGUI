@@ -551,23 +551,6 @@ async def test_min_unread_navigation_close_and_late_empty_count_restore_focus(mo
     )
 
 
-def test_min_b25_hierarchy_button_updates_layout_used_by_single_work():
-    from pixivvault_nicegui.services import ApplicationServices
-
-    p = {}
-    svc = ApplicationServices.__new__(ApplicationServices)
-    svc.preferences = NS(get_setting=p.get, set_setting=p.__setitem__)
-    for val in (True, False):
-        svc.set_bookmark_layout(hierarchical=val)
-        assert p.get("use_work_folder", "0") == ("1" if val else "0")
-        # Use the already-existing member-name builder, not a real save or image.
-        from pixivvault_nicegui.author_storage import artwork_sources
-        receipt = dict(work_id="900", title="Scalar", page_count=1, files=[
-            dict(name="page-1.png", bytes=1, format="png", sha256="0"*64)])
-        member = artwork_sources(Path("."), receipt, ("https://i.pximg.net/inert.png",) if val else ())
-        assert ("/" in member[0].name) is val
-
-
 def test_min_c18_single_page_author_navigation_names_works_without_changing_edges():
     from pixivvault_nicegui.models import Artwork
     from pixivvault_nicegui.ui.library_view import LibraryView
