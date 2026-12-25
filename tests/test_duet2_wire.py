@@ -157,6 +157,11 @@ except RetryAfterPending as error:
     b'<input name="captcha">',
 ])
 def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch, status, widget):
+    from pixivvault_nicegui import managed_network_stop_gate as gate
+
+    now = [1000., 100.]
+    monkeypatch.setattr(gate, '_retry_clocks', lambda: tuple(now))
+
     def reply(path):
         return status, 'text/html', b'<html>' + widget + b'</html>', {}
 
@@ -171,7 +176,20 @@ def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch
             policy.require_new_send_open()
         assert paths == ['/']
         local.require_allowed()
+        if status == 429:
+            # M3: no persistent 403, but the configured five-second floor
+            # still fences the shared owner independently of the home hold.
+            assert not shared.snapshot().blocked
+            for elapsed in (0, 4):
+                now[:] = [1000. + elapsed, 100. + elapsed]
+                with pytest.raises(RetryAfterPending) as pending:
+                    shared.require_allowed()
+                assert pending.value.remaining == 5 - elapsed
+            now[:] = [1005., 105.]
         shared.require_allowed()
+        with pytest.raises(HomeVerificationPending):
+            policy.require_new_send_open()
+        assert paths == ['/']
 
 
 @pytest.mark.parametrize('route', ['home', 'api', 'image'])

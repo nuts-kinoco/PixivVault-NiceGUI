@@ -4,6 +4,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 import json
 import math
 import os
@@ -38,6 +39,9 @@ class _LiveWait:
 
 
 _targets: dict[Path, _LiveWait] = {}
+# Legacy media is immutable. Keep the equivalent of a repaired deadline
+# for this process only, scoped to the exact sidecar generation observed.
+_readonly_waits: dict[Path, tuple[tuple, float]] = {}
 
 
 def _date(value):
@@ -94,6 +98,7 @@ def _write(path, clocks, delay, *, rebase=False):
         _reject_links(path)
         _reject_links(temporary)
         os.replace(temporary, path)
+        _readonly_waits.pop(path, None)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
@@ -105,15 +110,23 @@ def _write(path, clocks, delay, *, rebase=False):
         _targets[path] = _LiveWait(tick, tick + delay, wall + delay)
 
 
-def _read(path):
+def _read(path, *, identify):
     from .managed_network_stop_gate import _reject_links
 
     _reject_links(path)
     try:
         with path.open('rb') as stream:
             data = stream.read(1025)
+            version = None
+            if identify:
+                info = os.fstat(stream.fileno())
+                version = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, sha256(data).digest())
     except FileNotFoundError:
-        return None
+        return None, None
+    return data, version
+
+
+def _parse_record(data):
     if len(data) > 1024:
         raise ValueError
     record = json.loads(data)
@@ -132,27 +145,36 @@ def retry_remaining(database, shaft, clocks, *, readonly=False):
     wall, tick = clocks
     local = _targets.get(path)
     live = local.remaining(wall, tick) if local is not None else 0.
-    try:
-        record = _read(path)
-    except (ValueError, OverflowError, RecursionError):
-        # Replace a bad record once. A peer's untrusted bytes must neither
-        # shorten this launch's known wait nor renew it on each admission.
-        left = max(live, _CORRUPT_DELAY)
-        if not readonly:
-            _write(path, clocks, left)
-        return left
-    if not record:
+    observed = _readonly_waits.get(path)
+    data, version = _read(path, identify=readonly or observed is not None)
+    if observed is not None:
+        if version == observed[0]:
+            left = max(live, observed[1] - tick)
+            if not readonly:
+                _write(path, clocks, left)
+            return left
+        _readonly_waits.pop(path, None)
+    if data is None:
         return live
-    written, due, delay = record
-    if delay and wall < written:
-        left = max(delay, live)
-        if not readonly:
-            _write(path, clocks, left, rebase=True)
-        return left
-    left = max(live, due - wall if delay else 0.)
-    if not readonly and not left and delay:
-        # A later rollback must not resurrect a completed wait.
-        _write(path, clocks, 0.)
+    try:
+        written, due, delay = _parse_record(data)
+    except (ValueError, OverflowError, RecursionError):
+        delay, rebase = _CORRUPT_DELAY, False
+    else:
+        if not delay or wall >= written:
+            left = max(live, due - wall if delay else 0.)
+            if not readonly and not left and delay:
+                # A later rollback must not resurrect a completed wait.
+                _write(path, clocks, 0.)
+            return left
+        rebase = True
+    # Neither corrupt data nor a clock rollback should restart the wait
+    # on every poll. A longer local deadline always wins.
+    left = max(delay, live)
+    if readonly:
+        _readonly_waits[path] = version, tick + left
+    else:
+        _write(path, clocks, left, rebase=rebase)
     return left
 
 

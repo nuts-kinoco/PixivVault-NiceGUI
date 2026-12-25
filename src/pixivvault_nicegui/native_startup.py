@@ -1594,22 +1594,41 @@ class NativeProfileBinding:
 
 def _offline_folder_locked(binding):
     owner = binding.shared_network_stop_scope
-    if owner is not None:
-        return bool(getattr(owner, '_startup_histories', ()))
-    if getattr(binding.launch_snapshot, 'save_parent', None) is None:
+    histories = dict(getattr(owner, '_startup_histories', ()))
+    if owner is not None and not histories:
         return False
+    parent = getattr(binding.launch_snapshot, 'save_parent', None)
+    if parent is None:
+        return bool(histories)
     # A missing Cookie or reference can bring up offline settings before
     # either authority is opened. Do not detach an unexamined media STOP.
-    from .managed_network_stop_startup import require_ungated_history
+    from .fs_paths import path_entry_exists
+    from .managed_network_stop_history_readonly import read_existing_stop_history_readonly
+    from .managed_network_stop_startup import _LOCAL_GATE, require_ungated_history
     from .managed_network_stop_gate import ManagedNetworkGateStorageError
-    from .native_profile import NativeProfileError
+    from .native_profile import NativeProfileError, NativeProfileReferenceUnavailable
     try:
-        for kind, root in binding.create_migration_service().configured_sources():
-            if kind != 'native':
+        try:
+            sources = binding.create_migration_service().configured_sources()
+        except NativeProfileReferenceUnavailable:
+            # Only the missing save parent is editable. A known history or
+            # another inaccessible reference must not be silently detached.
+            return bool(histories) or path_entry_exists(parent)
+        for kind, root in sources:
+            if kind == 'native':
+                continue
+            selected = histories.pop(str(root.absolute()), None)
+            if selected is None and not path_entry_exists(root / _LOCAL_GATE):
                 require_ungated_history(root)
+                continue
+            observation = read_existing_stop_history_readonly(root, owner_kind=kind)
+            if observation.state != 'observed_unblocked':
+                return True
+            if selected and selected[2:] != (observation.database_identity, observation.lock_identity):
+                return True
     except (OSError, NativeProfileError, ManagedNetworkGateStorageError):
         return True
-    return False
+    return bool(histories)
 
 
 def register_profile_recovery(binding, *, cookie_rejected=False,
