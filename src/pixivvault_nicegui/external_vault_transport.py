@@ -21,6 +21,7 @@ from .external_vault import (VaultError, _FirstPayoutGateBusy, _ScopedReadNotSen
     VAULT_HTTP_TIMEOUT, _check_scoped_read_before_send, remaining, validate_token_fields)
 from .external_public_profiles import configured_profiles, _USER_AGENT
 from .local_constants import LocalConstants
+from .retry_after import observe_retry_after, retry_after_seconds, shaft_request
 from .pixiv_read_client import (
     HTTPStatusRejected, PixivReadError, ReadDeadlineExceeded, ResponseLimitExceeded,
     _read_bounded_body, _JSON_HEADERS, _PeerRateStopped, _READ_DEADLINE,
@@ -404,7 +405,7 @@ class ShaftTransport:
         elif type(self.request) is UrlopenVaultRequest:raise VaultError('premium-disabled')
         from .managed_network_stop_gate import (
             ManagedNetworkGateBusy, ManagedNetworkGateStorageError,
-            ManagedNetworkStopped, STOP_STATUSES,
+            ManagedNetworkStopped, RetryAfterPending, STOP_STATUSES,
         )
         self._check_session()
         route=url.split('?',1)[0]
@@ -486,7 +487,7 @@ class ShaftTransport:
 
         admission = serial_get_wait(deadline, self._check_borrowed_send) if paced_get else nullcontext()
         pacing = _BORROWED_GET_ADMISSION.turn(deadline) if paced_get else nullcontext()
-        terminal_429 = borrowed_app_terminal_429() if borrowed_app else nullcontext()
+        terminal_429 = borrowed_app_terminal_429() if direct_pixiv else nullcontext()
         try:
             if not self._pixiv_stop_bound:
                 # Standalone fakes still exercise the same borrow pacing.
@@ -505,7 +506,8 @@ class ShaftTransport:
                 guarded_request = (gate._plain_read_request if paced_get
                                    and method == 'GET' and body is None
                                    and type(gate) is ManagedUserNetworkStopGate else gate.request)
-                with guarded_request():
+                # Shaft quotas must never latch or delay unrelated Pixiv requests.
+                with (nullcontext() if direct_pixiv else shaft_request()), guarded_request():
                     try:
                         if reserve is not None:reserve()
                         result=self._request_unfenced(method,url,headers,body,
@@ -570,6 +572,8 @@ class ShaftTransport:
             if isinstance(refusal.error, ReadDeadlineExceeded):
                 raise VaultError('read-deadline') from None
             raise refusal.error from None
+        except RetryAfterPending:
+            raise _ScopedReadNotSent('rate-limited') from None
         except ManagedNetworkGateBusy:
             # A different reader owns the short-lived process/thread GET lock.
             # This is not a latched 401/403/429 and must not be reported as one.
@@ -614,6 +618,8 @@ class ShaftTransport:
             # fallback covers a bounded in-process transport result.
             if observe_status is not None and response.status == 429:
                 observe_status(429)
+                if not isinstance(self.request, UrlopenVaultRequest):
+                    observe_retry_after(response.headers)
             return response
         except (VaultError, HTTPStatusRejected, _SerialGetNotSent):raise
         except Exception:raise VaultError('transport-failed') from None
@@ -709,7 +715,9 @@ class ShaftTransport:
                 if attempt==0:
                     raise _FirstPayoutGateBusy() from None
                 raise
-            if response.status==429:raise RateLimited(quota_retry_at(response.body,now))
+            if response.status == 429:
+                delay = retry_after_seconds(response.headers, now) or 0
+                raise RateLimited(max(quota_retry_at(response.body, now), now + delay))
             if response.status in (400,401,403):raise VaultError('payout-auth-rejected')
             if not 200<=response.status<300:raise VaultError('payout-failed')
             body=response.body;account=body.get('account',{});token=token_fields(account)
@@ -869,9 +877,9 @@ class ShaftTransport:
                     exhausted=[q for q in quotas if type(q) is dict and (q.get('remaining')==0 or (type(q.get('used')) in (int,float) and type(q.get('max')) in (int,float) and q['used']>=q['max']))]
                     if any(q.get('scope') in ('uid_5h','uid_weekly') for q in exhausted):continue
                     seconds=[]
-                    header=response.headers.get('Retry-After',response.headers.get('retry-after'))
-                    try:seconds.append(float(int(str(header).strip())))
-                    except (ValueError,TypeError):pass
+                    header = retry_after_seconds(response.headers, now)
+                    if header is not None:
+                        seconds.append(header)
                     server=response.body.get('serverTime');base=server/1000 if type(server) in (int,float) and math.isfinite(server) and server>0 else now
                     resets=[q['resetsAt']/1000-base for q in exhausted if type(q.get('resetsAt')) in (int,float) and math.isfinite(q['resetsAt'])]
                     if resets:seconds.append(min(resets))
@@ -881,6 +889,7 @@ class ShaftTransport:
                 else:retry=status in (408,425) or status>=500
             except VaultError as error:
                 if error.code=='vault-closing':return 900
+                if error.code=='shaft-verification':continue
                 cancelled = isinstance(error, _ScopedReadNotSent)
                 if cancelled or error.code in ('pixiv-network-busy','pixiv-network-stopped','shared-stop-migration-required'):
                     # No HTTP attempt took place. Keep the pending report and

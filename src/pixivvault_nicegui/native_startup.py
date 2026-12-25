@@ -1310,7 +1310,8 @@ class NativeProfileBinding:
         from .pixiv_read_client import (LivePixivReadClient, CookieSourceRejected,
             HTTPStatusRejected, AuthenticationMissing, ApiRejected, ClientClosed)
         from .managed_network_stop_gate import (
-            ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError, _gate_storage_io)
+            ManagedNetworkStopped, ManagedNetworkGateBusy, ManagedNetworkGateStorageError, RetryAfterPending,
+            _gate_storage_io)
         from .managed_network_stop_shared_scope import SharedStopOwnerAbsent, SharedGetOutcomeUncertain
         from .native_auth_result import NativeAuthResult
         from .native_profile import NativeProfileConflict, NativeProfileError
@@ -1403,6 +1404,8 @@ class NativeProfileBinding:
             return NativeAuthResult('owner_absent'), None
         except SharedGetOutcomeUncertain:
             return NativeAuthResult('uncertain'), None
+        except RetryAfterPending:
+            return NativeAuthResult('rate_limited', 429, 'retry_after'), None
         except ManagedNetworkGateBusy:
             return NativeAuthResult('busy'), None
         except ManagedNetworkGateStorageError:

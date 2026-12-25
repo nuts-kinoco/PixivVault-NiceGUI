@@ -35,6 +35,7 @@ from .media_parity_policy import (
 )
 from .owned_https import OwnedHTTPSHandler, OwnedHTTPSPool, _EarlyObservedHTTPResponse, status_line_unverified
 from .verification_page import PREFIX_LIMIT, challenge_headers, decode_prefix, is_html, verification_markers
+from .retry_after import observe_retry_after
 
 
 COOKIE_LIMIT = 1024 * 1024
@@ -738,10 +739,16 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
             prefix = data.getvalue()[:PREFIX_LIMIT]
         strong, widget = verification_markers(prefix)
         if expected == 'home':
-            # The home page is HTML. Only a Cloudflare page stops it; login,
-            # reCAPTCHA and an interrupted body keep their own outcome.
+            # Home is HTML and can embed login widgets and JS Detections.
+            # Require verification-specific evidence even on an error page.
             if strong:
                 challenge()
+            if widget and status != 200:
+                # An error page with only an embedded widget is ambiguous.
+                # Preserve the actual refusal and do not retry this probe.
+                rejected = HTTPStatusRejected(status)
+                rejected.verification_pending = True
+                raise rejected
             return False
         if strong or widget or status == 200:
             # A 200 HTML page where JSON, an image or an archive was expected.
@@ -813,7 +820,7 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
 
 def _verify_single_work_403(response, headers, request, limit, deadline, owner):
     """Keep only the structured error proof, never the Pixiv message or body."""
-    if headers is None:
+    if headers is None or challenge_headers(403, headers):
         return False
     media_types = headers.get_all('Content-Type', [])
     if len(media_types) != 1:
@@ -841,6 +848,8 @@ def _read_response(opener, request: Request, timeout: float,
 
     def check_error_page(status, stream, headers):
         from .request_policy import durable_stop_status
+        if status == 429 and owner is None:
+            observe_retry_after(headers)
         if (type(status) is not int or not 300 <= status <= 599
                 or durable_stop_status(status) or stream is None or headers is None):
             return
@@ -1582,6 +1591,8 @@ class LivePixivReadClient:
             raise
         except HTTPError as error:
             status=error.code
+            if status == 429:
+                observe_retry_after(error.headers)
             try:error.close()
             except Exception:pass
             if type(status) is int and 100 <= status <= 599:

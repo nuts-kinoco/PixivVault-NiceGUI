@@ -320,6 +320,9 @@ class _EarlyObservedHTTPResponse(http.client.HTTPResponse):
         finally:
             if self._strict_403_framing:
                 self.fp = stream
+        if self.status == 429:
+            from .retry_after import observe_retry_after
+            observe_retry_after(self.headers)
         if (self._strict_403_framing and not self.chunked
                 and self.headers.get('Transfer-Encoding', '').strip().lower() == 'chunked'):
             # Use the same optional whitespace as the 403 framing check.

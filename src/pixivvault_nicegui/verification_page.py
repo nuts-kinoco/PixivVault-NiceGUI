@@ -9,8 +9,10 @@ PREFIX_LIMIT = 256 * 1024
 HTML_START = re.compile(rb'(?:\xef\xbb\xbf)?\s*<')
 _JSON_START = re.compile(rb'(?:\xef\xbb\xbf)?\s*[\[{]')
 _CF_SCRIPT = re.compile(
-    r"""(?:^|[;{])\s*(?:(?:var|let|const)\s+|window\.)?_cf_chl_opt\s*="""
-    r"""|\.src\s*=\s*['"]/cdn-cgi/challenge-platform/""")
+    r"""(?:^|[;{])\s*(?:(?:(?:var|let|const)\s+|window\s*\.\s*)?_cf_chl_opt"""
+    r"""|window\s*\[\s*['"]_cf_chl_opt['"]\s*\])\s*=(?!=)""")
+_RECAPTCHA_HOSTS = ('www.google.com', 'www.recaptcha.net', 'www.gstatic.com', 'recaptcha.net')
+_CF_PLATFORM = '/cdn-cgi/challenge-platform/'
 
 
 def _target(value):
@@ -21,13 +23,20 @@ def _target(value):
         return None, ''
 
 
+def _platform_challenge(path):
+    # JS Detections are also injected into ordinary pages (including /h/*/scripts/jsd/).
+    return path.startswith(_CF_PLATFORM) and '/scripts/jsd/' not in path
+
+
 def _verification_path(path):
-    return path.startswith(('/cdn-cgi/challenge-platform/', '/captcha/')) or (
-        path.rstrip('/') in ('/cdn-cgi/l/chk_captcha', '/captcha', '/recaptcha', '/hcaptcha'))
+    return _platform_challenge(path) or path.startswith('/captcha/') or (
+        path.rstrip('/') in ('/cdn-cgi/l/chk_captcha', '/cdn-cgi/l/chk_jschl',
+                            '/captcha', '/recaptcha', '/hcaptcha'))
 
 
 def challenge_headers(status, headers):
-    if headers.get('cf-mitigated', '').strip().lower() == 'challenge':
+    if any(k.lower() == 'cf-mitigated' and v.strip().lower() == 'challenge'
+           for k, v in headers.items()):
         return True
     if 300 <= status < 400:
         host, path = _target(headers.get('Location', ''))
@@ -44,7 +53,7 @@ def is_html(data, headers, *, expect_json):
 
 
 class _VerificationPage(HTMLParser):
-    cloudflare = False
+    challenge = False
     widget = False
     javascript = False
 
@@ -53,26 +62,36 @@ class _VerificationPage(HTMLParser):
         if tag == 'script':
             self.javascript = fields.get('type', '').split(';', 1)[0].strip() in (
                 '', 'text/javascript', 'application/javascript', 'module')
-        host, path = _target(fields.get('action' if tag == 'form' else 'src', ''))
-        if ((tag in ('script', 'form', 'iframe') and path.startswith('/cdn-cgi/challenge-platform/'))
-                or fields.get('id') == 'cf-challenge-running'):
-            self.cloudflare = True
+        target = fields.get('action' if tag == 'form' else 'src', '')
+        host, path = _target(target)
+        hcaptcha = host == 'hcaptcha.com' or (host and host.endswith('.hcaptcha.com'))
+        # A verification submission or challenge frame is stronger evidence
+        # than a library, checkbox/anchor or widget on the login page.
+        if (fields.get('id') in ('cf-challenge-running', 'cf-challenge-error')
+                or tag == 'form' and (
+                    _verification_path(path) or fields.get('id') == 'challenge-form'
+                    or re.search(r'[?&]__cf_chl_[a-z_]+=', target))
+                or tag == 'iframe' and (
+                    _platform_challenge(path)
+                    or host in _RECAPTCHA_HOSTS and path in (
+                        '/recaptcha/api2/bframe', '/recaptcha/enterprise/bframe')
+                    or hcaptcha and re.search(r'[#?&]frame=challenge(?:&|$)', target))):
+            self.challenge = True
         if ({'g-recaptcha', 'h-captcha', 'cf-turnstile'} & set(fields.get('class', '').split())
-                or (tag == 'form' and _verification_path(path))
                 or (tag in ('input', 'form') and
                     any(fields.get(key) in ('captcha', 'g-recaptcha-response', 'h-captcha-response',
                                             'cf-turnstile-response') for key in ('id', 'name')))
                 or (tag in ('script', 'iframe') and (
-                    (host == 'challenges.cloudflare.com' and
+                    _platform_challenge(path)
+                    or (host == 'challenges.cloudflare.com' and
                      (path == '/turnstile' or path.startswith('/turnstile/')))
-                    or (host in ('www.google.com', 'www.recaptcha.net', 'www.gstatic.com')
-                        and path.startswith('/recaptcha/'))
-                    or host == 'hcaptcha.com' or (host and host.endswith('.hcaptcha.com'))))):
+                    or (host in _RECAPTCHA_HOSTS and path.startswith('/recaptcha/'))
+                    or hcaptcha))):
             self.widget = True
 
     def handle_data(self, data):
         if self.cdata_elem == 'script' and self.javascript and _CF_SCRIPT.search(data):
-            self.cloudflare = True
+            self.challenge = True
 
     def close(self):
         # HTMLParser keeps an unfinished script buffered even after close().
@@ -89,7 +108,7 @@ def verification_markers(prefix):
         parser.close()
     except (AssertionError, ValueError):
         pass
-    return parser.cloudflare, parser.widget
+    return parser.challenge, parser.widget
 
 
 def decode_prefix(data, encoding):

@@ -23,6 +23,7 @@ class NativeAuthResult:
             return '認証エラーで取得を停止しています。有効なCookieを選び、「選択したCookieの認証を確認」を押してください。'
         if self.code == 'rate_limited':
             return {
+                'retry_after': 'HTTP 429 の指定待機時間（Retry-After）が残っています。今回は通信していません。',
                 'received': 'Pixivから429が返されました。通信を止めて待機しています。時間を置いて状態を確認してください。',
                 'persisted': '以前のアクセス制限（HTTP 429）の記録があります。取得停止の確認・回復で状態を確認してください。',
                 'process': 'この起動でのアクセス制限に達したため、通信を停止しています。今回の操作では通信していません。',

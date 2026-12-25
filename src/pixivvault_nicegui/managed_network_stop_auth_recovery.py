@@ -16,6 +16,7 @@ from .pixiv_read_client import (
     API_ORIGIN, ClientClosed, CookieSourceRejected, HTTPStatusRejected, PixivReadError,
 )
 from .request_policy import request_scope
+from .retry_after import retry_owner
 
 
 class RecoveryAccountMismatch(Exception):
@@ -57,11 +58,16 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
     _require_native_stop_owner(scope.root, scope.profile_identity)
     shared_owner._check_owner()
     with (selected_history_guard(shared_owner, transfer_stop=False), local._exclusive(),
-          shared._exclusive(), ExitStack() as pins):
+          shared._exclusive(), retry_owner(shared), ExitStack() as pins):
         checkpoint()
         _require_native_stop_owner(scope.root, scope.profile_identity)
         shared_owner._check_owner()
         local_state, shared_state = local._snapshot_locked(), shared._snapshot_locked()
+        # Manual confirmation may cross a STOP, never a server wait. Check
+        # before archiving the previous evidence or changing either owner.
+        for gate in (local, shared):
+            with gate._connection_locked() as conn:
+                gate._require_retry_elapsed(conn)
         if not local_state.blocked and not shared_state.blocked:
             with _report_stop_authority('shared'):
                 shared._no_inflight()

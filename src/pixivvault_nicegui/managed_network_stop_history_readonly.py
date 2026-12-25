@@ -21,6 +21,7 @@ import stat
 
 from .managed_network_stop_gate import (
     STOP_STATUSES, ManagedNetworkGateStorageError, _APP_ID, _VERSION,
+    _RETRY_VERSION, _PIXIV_WAIT, _SHAFT_WAIT, _retry_remaining, _verify_gate_schema,
     ManagedNetworkStopped, _attach_gate_cleanup, _carry_gate_cleanup, _file_identity, _gate_cleanup, _reject_links,
 )
 
@@ -153,8 +154,9 @@ def _read_gate_immutable(path: Path, *, deny_stopped=False) -> tuple[bool, int |
                 raise _Unverified("unknown_or_wal_sqlite_header")
             conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
             cleanup.enter_context(_gate_cleanup(conn.close, 'historical STOP database close failed'))
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
             if (conn.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
-                    or conn.execute("PRAGMA user_version").fetchone()[0] != _VERSION):
+                    or version not in (_VERSION, _RETRY_VERSION)):
                 raise _Unverified("unrecognized_gate_schema")
             tables = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
@@ -163,7 +165,11 @@ def _read_gate_immutable(path: Path, *, deny_stopped=False) -> tuple[bool, int |
                 raise _Unverified("unrecognized_gate_schema")
             columns = [(row[1], row[2], row[3], row[5]) for row in
                        conn.execute("PRAGMA table_info(gate)")]
-            if columns != [
+            if version == _RETRY_VERSION:
+                # An old media owner can have a timed wait. Never migrate
+                # past an active wait or treat account-bound history as v1.
+                _verify_gate_schema(conn)
+            elif columns != [
                 ("id", "INTEGER", 0, 1),
                 ("blocked", "INTEGER", 1, 0),
                 ("status", "INTEGER", 0, 0),
@@ -188,6 +194,11 @@ def _read_gate_immutable(path: Path, *, deny_stopped=False) -> tuple[bool, int |
             # such a row as unblocked/stopped: that would launder a past 401/403/429.
             if (blocked == 0 and revision != 0) or (blocked == 1 and revision != 1):
                 raise _Unverified("ambiguous_stop_revision")
+            if version == _RETRY_VERSION:
+                if conn.execute('SELECT account_tag FROM gate').fetchone() != (None,):
+                    raise _Unverified("unrecognized_gate_schema")
+                if _retry_remaining(conn, _PIXIV_WAIT) or _retry_remaining(conn, _SHAFT_WAIT):
+                    raise _Unverified("retry_after_pending")
             if blocked and deny_stopped:
                 raise ManagedNetworkStopped(status)
             return bool(blocked), status, revision

@@ -17,19 +17,24 @@ from pathlib import Path
 import sqlite3
 import stat
 from threading import Condition, RLock, local
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.error import HTTPError
 from weakref import WeakValueDictionary
 
 from .gate_refusal_state import gate_refusal_scope, pending_refusal_check, record_gate_refusal
 from .owned_https import STOP_STATUSES
 from .pixiv_read_client import HTTPStatusRejected, PixivReadError, ResponseRejected
+from .retry_after import _SHAFT, observe_retry_after, retry_owner
 
 
 _APP_ID = 0x50564E53
 _VERSION = 1
 _RECOVERABLE_VERSION = 2
 _ACCOUNT_VERSION = 3
+_RETRY_VERSION = 4
+_PIXIV_WAIT = ('retry_wall', 'retry_tick', 'retry_delay')
+_SHAFT_WAIT = ('shaft_wall', 'shaft_tick', 'shaft_delay')
+_RETRY_COLUMNS = _PIXIV_WAIT + _SHAFT_WAIT
 _GATE_SCHEMA = (
     "CREATE TABLE gate (id INTEGER PRIMARY KEY CHECK(id=1),"
     " blocked INTEGER NOT NULL CHECK(blocked IN (0,1)),"
@@ -286,6 +291,34 @@ class ManagedNetworkGateBusy(ManagedNetworkGateStorageError):
         self._lock_contended = lock_contended
 
 
+class RetryAfterPending(ManagedNetworkGateBusy):
+    """A timed refusal before dispatch, independent of the durable STOP."""
+
+    def __init__(self, remaining):
+        super().__init__('HTTP 429 Retry-After pending')
+        self.remaining = remaining
+
+
+def _retry_clocks():
+    return time(), monotonic()
+
+
+def _retry_remaining(conn, columns):
+    """Called only after checking the v4 schema and single gate row."""
+    due, target, delay = conn.execute(f'SELECT {",".join(columns)} FROM gate WHERE id=1').fetchone()
+    if (any(type(value) is not float or value < 0 for value in (due, target, delay))
+            or bool(due) != bool(target) or bool(target) != bool(delay) or target < delay):
+        raise ManagedNetworkGateStorageError('invalid Retry-After state')
+    if not delay:
+        return None
+    wall, tick = _retry_clocks()
+    # Both clocks survive an application restart. If uptime reset, count
+    # only time since boot. A wall-clock jump alone cannot expire a wait.
+    if tick < target - delay:
+        target = delay
+    return max(0., due - wall, target - tick)
+
+
 @contextmanager
 def _gate_storage_io(message="managed gate state unavailable"):
     """Classify local gate operations before they reach a transport boundary."""
@@ -371,7 +404,13 @@ def _http_gate_rejection(error: HTTPError):
     status = error.code
     primary = HTTPStatusRejected(status) if type(status) is int and 100 <= status <= 599 else ResponseRejected()
     _carry_gate_cleanup(error, primary)
-    _run_gate_cleanup(error.close, 'managed GET response close failed', primary=primary, recheckable=False)
+    try:
+        if status == 429:
+            observe_retry_after(error.headers)
+    except ManagedNetworkGateStorageError as failure:
+        _attach_gate_cleanup(primary, failure)
+    finally:
+        _run_gate_cleanup(error.close, 'managed GET response close failed', primary=primary, recheckable=False)
     return primary
 
 
@@ -592,9 +631,13 @@ def _configure_gate_connection(conn):
 def _verify_gate_schema(conn):
     objects = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master LIMIT 2").fetchall()
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    schema = _GATE_SCHEMA if version != _ACCOUNT_VERSION else _GATE_SCHEMA[:-1] + ', account_tag BLOB)'
+    schema = _GATE_SCHEMA
+    if version in (_ACCOUNT_VERSION, _RETRY_VERSION):
+        schema = schema[:-1] + ', account_tag BLOB)'
+    if version == _RETRY_VERSION:
+        schema = schema[:-1] + ''.join(f', {name} REAL NOT NULL DEFAULT 0' for name in _RETRY_COLUMNS) + ')'
     if (conn.execute("PRAGMA application_id").fetchone()[0] != _APP_ID
-            or version not in (_VERSION, _RECOVERABLE_VERSION, _ACCOUNT_VERSION)
+            or version not in (_VERSION, _RECOVERABLE_VERSION, _ACCOUNT_VERSION, _RETRY_VERSION)
             or objects != [("table", "gate", "gate", schema)]):
         raise ManagedNetworkGateStorageError("unmanaged gate database")
 
@@ -764,18 +807,19 @@ class ManagedNetworkStopGate:
         # the ordinary id=1 row still gives safe permission for another GET.
         # LIMIT 2 bounds work even if someone injected millions of rows.
         version = conn.execute('PRAGMA user_version').fetchone()[0]
-        column = 'account_tag' if version == _ACCOUNT_VERSION else 'NULL'
+        column = 'account_tag' if version in (_ACCOUNT_VERSION, _RETRY_VERSION) else 'NULL'
         rows = conn.execute(f"SELECT id,blocked,status,revision,{column} FROM gate LIMIT 2").fetchall()
         if len(rows) != 1 or type(rows[0][0]) is not int or rows[0][0] != 1:
             raise ManagedNetworkGateStorageError("invalid managed gate state")
         _, blocked, status, revision, tag = rows[0]
-        recoverable = version in (_RECOVERABLE_VERSION, _ACCOUNT_VERSION)
+        recoverable = version in (_RECOVERABLE_VERSION, _ACCOUNT_VERSION, _RETRY_VERSION)
         if (type(blocked) is not int or blocked not in (0, 1)
                 or type(revision) is not int or revision < 0
                 or (blocked == 0 and status is not None)
                 or (blocked == 1 and status not in STOP_STATUSES)
-                or (recoverable and (revision < (1 if version == _ACCOUNT_VERSION else 2)
-                                     or revision % 2 != blocked))
+                or (recoverable and revision % 2 != blocked)
+                or (version == _RECOVERABLE_VERSION and revision < 2)
+                or (version == _ACCOUNT_VERSION and revision < 1)
                 or (version == _ACCOUNT_VERSION and revision == 1 and tag is None)
                 or (tag is not None and (status not in (403, 429) or type(tag) is not bytes or len(tag) != 32))
                 or (revision == observed_revision and tag != self._observed_account_tag)
@@ -786,6 +830,34 @@ class ManagedNetworkStopGate:
                 and not (recoverable and revision > observed_revision)):
             raise ManagedNetworkGateStorageError("observed managed stop state changed")
         return NetworkStopState(bool(blocked), status, revision, tag)
+
+    def _record_retry_locked(self, delay, clocks):
+        wall, tick = clocks
+        first, second, duration = _SHAFT_WAIT if _SHAFT.get() else _PIXIV_WAIT
+        with self._connection_locked() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            self._read_locked(conn)
+            version = conn.execute('PRAGMA user_version').fetchone()[0]
+            if version != _RETRY_VERSION:
+                if version != _ACCOUNT_VERSION:
+                    conn.execute('ALTER TABLE gate ADD COLUMN account_tag BLOB')
+                for name in _RETRY_COLUMNS:
+                    conn.execute(f'ALTER TABLE gate ADD COLUMN {name} REAL NOT NULL DEFAULT 0')
+                conn.execute(f'PRAGMA user_version={_RETRY_VERSION}')
+            conn.execute(f'UPDATE gate SET {first}=max({first},?), {second}=max({second},?), '
+                         f'{duration}=max({duration},?) WHERE id=1', (wall + delay, tick + delay, delay))
+            conn.commit()
+
+    def _require_retry_elapsed(self, conn):
+        if conn.execute('PRAGMA user_version').fetchone()[0] != _RETRY_VERSION:
+            return
+        columns = _SHAFT_WAIT if _SHAFT.get() else _PIXIV_WAIT
+        left = _retry_remaining(conn, columns)
+        if left:
+            raise RetryAfterPending(left)
+        if left == 0:
+            conn.execute('UPDATE gate SET ' + ','.join(f'{name}=0' for name in columns) + ' WHERE id=1')
+            conn.commit()
 
     def _read_locked(self, conn) -> NetworkStopState:
         with self._acquisition_sql_check(_AcquisitionSqlCheck.STATE):
@@ -803,6 +875,7 @@ class ManagedNetworkStopGate:
                 stopped.gate_revision = state.revision
                 stopped.account_tag = state.account_tag
                 raise stopped
+            self._require_retry_elapsed(conn)
         # Recover an actual acquisition refusal only after the same R/W SQL
         # path completed, closed its connection and admitted the request.
         generation, failed_check = self._acquisition_sql.stamp
@@ -853,11 +926,11 @@ class ManagedNetworkStopGate:
             tag = state.account_tag if state.status_code in (403, 429) else _STOP_ACCOUNT.get()
         conn.execute("BEGIN IMMEDIATE")
         version = conn.execute('PRAGMA user_version').fetchone()[0]
-        if tag is not None and version != _ACCOUNT_VERSION:
+        if tag is not None and version not in (_ACCOUNT_VERSION, _RETRY_VERSION):
             conn.execute('ALTER TABLE gate ADD COLUMN account_tag BLOB')
             conn.execute(f"PRAGMA user_version={_ACCOUNT_VERSION}")
             version = _ACCOUNT_VERSION
-        if version == _ACCOUNT_VERSION:
+        if version in (_ACCOUNT_VERSION, _RETRY_VERSION):
             conn.execute('UPDATE gate SET account_tag=? WHERE id=1', (tag,))
         elif state.blocked:
             conn.execute(f"PRAGMA user_version={_RECOVERABLE_VERSION}")
@@ -893,7 +966,7 @@ class ManagedNetworkStopGate:
     @contextmanager
     def request(self, *, after_stop=None):
         """Fence a synchronous GET, persisting fatal HTTP status before release."""
-        with self._exclusive():
+        with self._exclusive(), retry_owner(self):
             self._require_open_locked()
             try:
                 yield

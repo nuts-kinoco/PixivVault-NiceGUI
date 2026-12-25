@@ -63,7 +63,8 @@ _SAVE_GATE_POLL_SECONDS = 0.05
 MAX_BACKGROUND_DEFER_SECONDS=2.0
 NOTICE_LIFETIME_SECONDS = 10 * 60
 _GATE_NOTICE_CAUSES = {'gate_busy', 'gate_unverified', 'durable_gate'}
-_RATE_STOP_CAUSES = {'own_limit', 'shared_limit', 'cleanup_429', 'shared_cleanup_429'}
+_RATE_STOP_CAUSES = {'own_limit', 'shared_limit', 'cleanup_429', 'shared_cleanup_429',
+                     'retry_after', 'verification_429'}
 # Any observed 429 disables only automatic metadata for this process. This
 # observer does not authorize, reset, retry, or replace the shared STOP owners.
 _METADATA_AUTO_RATE_OBSERVED = Event()
@@ -706,14 +707,16 @@ def record_request_rate_stop(status, *, cleanup_failed=False, error=None):
     """Record confirmed stops at the protected response or cleanup boundary."""
     observe_metadata_auto_rate_stop(status)
     active = _SEND_ATTEMPT.get()
+    ambiguous = getattr(error, 'verification_pending', False)
     terminal_rate = (status == 429 and active is not None and _BOUNDED_GET_RETRY.get()
-                     and (active.attempt >= active.limit or cleanup_failed))
+                     and (active.attempt >= active.limit or cleanup_failed or ambiguous))
     if durable_stop_status(status, error=error) or terminal_rate:
         record_gate_refusal(stop=True)
     # The single fresh recovery already commits a durable STOP. Keep that
     # path owned by its gate so peers continue to see its durable authority.
     if terminal_rate:
-        active.policy._latch_rate_stop(by_cleanup=cleanup_failed and active.attempt < active.limit)
+        active.policy._latch_rate_stop(by_cleanup=cleanup_failed and active.attempt < active.limit,
+                                       reason='verification_429' if ambiguous else None)
 
 
 def _deadline_value(deadline):
@@ -872,8 +875,11 @@ def execute_single_get(operation, *, deadline):
 
 
 class _ProcessRateStop:
-    def __init__(self):
+    def __init__(self, clock):
         self.lock = RLock()
+        self.clock = clock
+        self.not_before = 0.
+        self.reason = None
         self.generation = 0
         self.stopped = False
         self.by_cleanup = False
@@ -897,7 +903,7 @@ class RequestRetryPolicy:
         self.settings=settings;self.clock=clock;self.sleep=sleep;self.jitter=jitter
         # Native auth and service readers have separate settings and notices,
         # but a terminal GET 429 stops both until process restart.
-        self._rate_stop = (_ProcessRateStop() if share_rate_stop_with is None
+        self._rate_stop = (_ProcessRateStop(clock) if share_rate_stop_with is None
                            else share_rate_stop_with._rate_stop)
         self._status_lock = self._rate_stop.lock
         self._serial = 0
@@ -930,8 +936,18 @@ class RequestRetryPolicy:
         from .pixiv_read_client import _PeerRateStopped
 
         with self._status_lock:
-            if self._rate_stopped:
+            if self._rate_stopped or self._rate_wait_remaining():
                 raise _PeerRateStopped()
+
+    def _defer_rate_limit(self, delay):
+        with self._status_lock:
+            state = self._rate_stop
+            state.not_before = max(state.not_before, state.clock() + delay)
+
+    def _rate_wait_remaining(self):
+        with self._status_lock:
+            state = self._rate_stop
+            return max(0., state.not_before - state.clock()) if state.not_before else 0.
 
     def observe_borrowed_app_rate_stop(self):
         """Close process-wide new-send admission on a parsed borrowed App 429."""
@@ -1276,12 +1292,14 @@ class RequestRetryPolicy:
     def _publish_gate_failure(self, token, failure, attempt, limit, *, notice_gates=None,
                               checks_selection=False, notice_route=None):
         from .managed_network_stop_gate import (
-            ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped,
+            ManagedNetworkGateBusy, ManagedNetworkGateStorageError, ManagedNetworkStopped, RetryAfterPending,
         )
         from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
 
         owners, status, problem = _reported_owners(failure), None, None
-        if isinstance(failure, ManagedNetworkStopped):
+        if isinstance(failure, RetryAfterPending):
+            phase, status, cause = 'stopped', 429, 'retry_pending'
+        elif isinstance(failure, ManagedNetworkStopped):
             phase, status, cause = 'stopped', failure.status_code, 'durable_gate'
         elif isinstance(failure, ManagedNetworkGateBusy):
             phase, cause = 'cancelled', 'gate_busy'
@@ -1310,10 +1328,11 @@ class RequestRetryPolicy:
             if self._rate_stopped or generation != self._rate_stop.generation:
                 raise _PeerRateStopped()
 
-    def _latch_rate_stop(self, *, by_cleanup):
+    def _latch_rate_stop(self, *, by_cleanup, reason=None):
         with self._status_lock:
             if not self._rate_stopped:
                 self._rate_stop.by_cleanup = by_cleanup
+                self._rate_stop.reason = reason
                 self._rate_stop.generation += 1
                 self._rate_stop.stopped = True
 
@@ -1394,7 +1413,8 @@ class RequestRetryPolicy:
 
     def _publish_peer_rate_stop(self, token, attempt, count):
         self._publish(token, 'stopped', attempt, count, status=429,
-                      stop_cause='shared_cleanup_429' if self._rate_stop.by_cleanup else 'shared_limit')
+                      stop_cause=self._rate_stop.reason or (
+                          'shared_cleanup_429' if self._rate_stop.by_cleanup else 'shared_limit'))
 
     def _attempts(self, operation, deadline, token, count, rate_wait):
         from .pixiv_read_client import HTTPStatusRejected,TransportFailed,_PooledConnectionLost
@@ -1407,6 +1427,10 @@ class RequestRetryPolicy:
                 generation = self._rate_stop.generation
                 self._publish(token,'requesting',attempt+1,count)
             try:
+                remaining = self._rate_wait_remaining()
+                if remaining:
+                    from .managed_network_stop_gate import RetryAfterPending
+                    raise RetryAfterPending(remaining)
                 result = self._call_attempt(operation, attempt=attempt+1, limit=count, generation=generation)
                 self._finish_success(token)
                 return result
@@ -1445,6 +1469,14 @@ class RequestRetryPolicy:
                     raise
                 if isinstance(error,HTTPStatusRejected):
                     status=error.status_code
+                    if getattr(error, 'verification_pending', False):
+                        if status == 429:
+                            self._latch_rate_stop(by_cleanup=False, reason='verification_429')
+                            self._publish(token, 'stopped', attempt+1, count, status=429,
+                                          stop_cause='verification_429')
+                        else:
+                            self._publish(token, 'failed', attempt+1, count, status=status)
+                        raise
                     if status not in (408,425,429) and status<500:
                         if status == 404 or is_single_work_denial(error):
                             with self._status_lock:
@@ -1465,7 +1497,14 @@ class RequestRetryPolicy:
                     raise
                 read_attempt_pending(deadline)
                 request_checkpoint();_check_deadline(deadline,self.clock)
-                if status==429:delay=rate_wait
+                if status == 429:
+                    remaining = self._rate_wait_remaining()
+                    if remaining and self.clock() + remaining >= _deadline_value(deadline):
+                        self._latch_rate_stop(by_cleanup=False, reason='retry_after')
+                        self._publish(token, 'stopped', attempt+1, count, status=429,
+                                      stop_cause='retry_after')
+                        raise
+                    delay = max(rate_wait, remaining)
                 else:
                     noise=self.jitter(0,1)
                     if type(noise) not in (int,float) or not math.isfinite(noise) or not 0<=noise<=1:raise ValueError('invalid retry jitter')

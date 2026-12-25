@@ -56,15 +56,20 @@ class RevisionWire:
 
 
 @pytest.mark.parametrize('probe', ['before', 'staged'])
-def test_real_gate_stops_publication_and_requires_manual_resume(tmp_path, probe):
+def test_real_gate_stops_publication_and_requires_manual_resume(tmp_path, probe, monkeypatch):
+    from pixivvault_nicegui import managed_network_stop_gate as gate
+
     root, cookie = _owned_root(tmp_path), _cookie(tmp_path)
     wire = RevisionWire(probe)
     job = SimpleNamespace(job_id='a' * 32, kind=Job.kind, target_id=Job.target_id)
+    # The durable gate and the in-memory retry policy must see the same
+    # elapsed time, even when the simulated process is replaced.
+    clock = Clock()
+    monkeypatch.setattr(gate, '_retry_clocks', lambda: (clock.now, clock.now))
 
     def start():
         guard = ManagedNetworkStopIntegration(root)
         reader = guard.create_reader(cookie, transport=wire)
-        clock = Clock()
         policy = clock.policy(count=3, wait=3)
         reader.set_retry_policy(policy)
         return guard, reader, clock, policy, ManagedPixivDownloads(root, reader, resolve_record=lambda _: record())
@@ -96,6 +101,9 @@ def test_real_gate_stops_publication_and_requires_manual_resume(tmp_path, probe)
 
     guard, reader, _, policy, writer = start()
     try:
+        with pytest.raises(gate.RetryAfterPending):
+            guard.require_allowed()
+        clock.sleep(3)  # The final 429 also carried Retry-After: 3.
         assert tuple(wire.calls) == sent and not writer.saved_receipts()
         assert all(page.read_bytes() == wire.payload for page in parts)
         writer.run(job, Context())  # explicit action on the same job after restart

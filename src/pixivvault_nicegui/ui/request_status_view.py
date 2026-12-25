@@ -36,7 +36,8 @@ def _important(record):
 _RATE_STOP_SCOPE = ('同じ通信の仕組みを使う取得は、この起動中は停止しています。'
                     '今回の停止は再起動後に残る停止として記録しません。')
 _RATE_STOP_NEXT = 'アプリを起動し直した後、必要な取得を手動でやり直してください。'
-_RATE_STOP_PAST = '再起動後も、過去に記録した通信停止は残ります。自動再送は行いません。'
+_RATE_STOP_PAST = ('再起動後も、過去に記録した通信停止は残ります。'
+                   'サーバー指定の待機期限も有効です。自動再送は行いません。')
 
 
 def _rate_stop_reason(record):
@@ -82,7 +83,8 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             message = (f'{reason}のため再試行待機中: 試行 {attempt}/{attempt_limit}{remaining}'
                        f'（待機設定 {record["wait_seconds"]:g}秒）')
             if status==429:
-                message += '。今回の429は、初回を含む設定回数まで再試行します。再起動後に残る停止として記録しません。'
+                message += ('。今回の429は、初回を含む設定回数まで再試行します。再起動後に残る停止として記録しません。'
+                            'サーバー指定の待機期限は再起動後も有効です。')
             messages.append(message)
         elif phase=='requesting' and attempt>1:
             messages.append(f'取得を再試行中: 試行 {attempt}/{attempt_limit}')
@@ -101,6 +103,14 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
             subject = '前の通信結果' if record.get('gate_problem') == 'uncertain' else '通信の状態'
             messages.append(f'{subject}を確認できないため、取得を止めています。'
                             + VIEWING_SCOPE + '取得停止の理由を確認してください。' + _storage_authority_text(record))
+        elif phase == 'stopped' and record.get('stop_cause') == 'retry_pending':
+            messages.append('HTTP 429 の指定待機時間（Retry-After）が残っているため、送信を見送りました。')
+        elif phase == 'stopped' and record.get('stop_cause') == 'verification_429':
+            messages.append('HTTP 429 の応答で認証が必要な可能性があるため、再試行を中止しました。'
+                            '時間を置き、アプリを再起動してから手動で確認してください。')
+        elif phase == 'stopped' and record.get('stop_cause') == 'retry_after':
+            messages.append('HTTP 429 の指定待機時間（Retry-After）が処理期限を超えるため、通信を停止しました。'
+                            '再起動しても指定時刻までは送信できません。時間を置いて手動で再開してください。')
         elif phase=='stopped' and status==429:
             messages.append(_rate_stop_reason(record) + VIEWING_SCOPE + (_RATE_STOP_NEXT if compact else
                             _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST))

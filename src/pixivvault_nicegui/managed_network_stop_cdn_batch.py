@@ -378,6 +378,7 @@ class ParallelCdnRequests:
                 # keep the current batch open ahead of a waiting serial GET.
 
     def _dispatch(self, request, timeout, limit, deadline):
+        from .retry_after import retry_owner
         exchange = self._join(deadline)
         batch = exchange.batch
         primary = None
@@ -392,7 +393,8 @@ class ParallelCdnRequests:
             observe_token = _HTTP_STOP_OBSERVER.set(exchange.observe)
             exchange_token = _ACTIVE_CDN_EXCHANGE.set(exchange)
             try:
-                return self._read(exchange, request, timeout, limit, deadline)
+                with retry_owner(self.shared, lock=batch.changed):
+                    return self._read(exchange, request, timeout, limit, deadline)
             finally:
                 _ACTIVE_CDN_EXCHANGE.reset(exchange_token)
                 _HTTP_STOP_OBSERVER.reset(observe_token)
