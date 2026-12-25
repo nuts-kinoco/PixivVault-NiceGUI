@@ -63,7 +63,7 @@ async def test_d3_estimate_tracks_latest_selection_without_fetching():
                         [element.text for element in section.descendants()
                          if isinstance(element, ui.label) and element.visible])
 
-            assert '実行前の見積り（通信なし）' in labels()
+            assert '実行前の見積り' in labels()
             calculate = view.estimate.estimator.calculate
 
             def delayed(selection, sources):
@@ -82,7 +82,9 @@ async def test_d3_estimate_tracks_latest_selection_without_fetching():
             async with asyncio.timeout(2):
                 while '保存状態未確認 1 件' not in labels():
                     await asyncio.sleep(0.01)
-            assert '新規の目安 約 0 件（確認中 1 件を含めると最大 1 件）' in labels()
+            assert '新規の目安 約 0 件・約 0 枚（残りは実行時に確定）' in labels()
+            assert '必要な容量の目安 不明' in labels()
+            assert not any('通信回数' in label for label in labels())
             assert not services.accepted
             view.close()
     finally:
