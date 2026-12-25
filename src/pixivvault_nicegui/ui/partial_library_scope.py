@@ -21,6 +21,26 @@ class PartialLibraryScope:
         self.pending = None
         self.task = None
         self.recheck = False
+        self.return_detail = None
+        self.return_busy = False
+
+    def _detail_owner(self):
+        v, s = self.view, self.view.services
+        return (id(s.managed_downloads), id(getattr(s, "_native_saved_artworks", None)),
+                v.state.selected_author_id)
+
+    def _set_return_busy(self, value):
+        if self.return_busy != value:
+            self.return_busy = value
+            if not self.view.closed:
+                if value:
+                    self.view.root.props("inert aria-busy=true")
+                else:
+                    self.view.root.props(remove="inert aria-busy")
+
+    def _finish_return(self):
+        self.return_detail = None
+        self._set_return_busy(False)
 
     def available(self):
         v = self.view
@@ -59,8 +79,20 @@ class PartialLibraryScope:
                 v._rendered_source = None
 
     def enable(self, active):
+        v = self.view
+        if not active and not v.active and self.adopted and not save_generation_retired(v.services):
+            selected = v.state.selected_author
+            # Keep navigation only, never the old private reader. The active
+            # shared snapshot cannot answer whether a partial-only author survives.
+            if selected is not None and not any(
+                v.services.library.work_for_id(w.work_id) for w in selected.works
+            ):
+                self.return_detail = self._detail_owner()
         self.enabled = bool(active)
         if not self.available():
+            self._set_return_busy(False)
+            if v.active or v.closed or save_generation_retired(v.services):
+                self.return_detail = None
             self.recheck = False
             self.discard()
             if getattr(self.view.services, "closing", False) or save_generation_retired(
@@ -69,7 +101,14 @@ class PartialLibraryScope:
                 self.index = None
             self.drop_pin()
             return
+        if self.return_detail is not None and self.return_detail != self._detail_owner():
+            self._finish_return()
         self.refresh()
+        if self.return_detail is not None:
+            if self.task is not None and not self.task.done() and (self.signal is not None or self.recheck):
+                self._set_return_busy(True)
+            else:
+                self._finish_return()
 
     def displayed_snapshot(self):
         if self.adopted and self.raw_snapshot is not None:
@@ -119,6 +158,7 @@ class PartialLibraryScope:
         except (OSError, RuntimeError, ValueError):
             if base is not None:
                 base.close()
+            self._finish_return()
             return
         key = self._key(base, snapshot)
         if key == self.key:
@@ -193,7 +233,7 @@ class PartialLibraryScope:
                 self.refresh()
                 return
             self.index = index
-            if projection is None and self.adopted:
+            if projection is None and (self.adopted or self.return_busy):
                 projection = snapshot, s.acquire_library_images()
             if projection is not None:
                 self.pending = (key, projection, snapshot)
@@ -201,8 +241,18 @@ class PartialLibraryScope:
                 self.resume()
         except (OSError, ValueError, RuntimeError):
             # Shared full-work library remains usable if a root or pin retired.
-            # Retry on the next owner/revision or explicit re-entry, not once per polling tick.
-            pass
+            # Resolve a returning tab even when its source vanished. Use the
+            # same current-generation and viewer gates as a successful scan.
+            if self.return_busy and self.signal is stop and not stop.is_set() and self.available():
+                try:
+                    fallback = s.acquire_library_images()
+                except (OSError, RuntimeError, ValueError):
+                    # A retired generation may no longer offer even a shared pin.
+                    self._finish_return()
+                    self.view.reload(preserve=True, after_viewer=True, refresh_bookmark_view=False)
+                else:
+                    self.pending = (key, (snapshot, fallback), snapshot)
+                    self.resume()
         finally:
             if projection is not None:
                 projection[1].close()
@@ -238,6 +288,7 @@ class PartialLibraryScope:
             # reload takes its filters/selection/scroll from the live view now,
             # never from the older worker request.
             # Never add current history to a previously decorated snapshot.
+            self._finish_return()
             private_history = []
             displayed = s.library_snapshot(base=snapshot, history_cache=private_history)
             v.reload(
@@ -254,6 +305,7 @@ class PartialLibraryScope:
                 pin.close()
 
     def close(self):
+        self._finish_return()
         self.enabled = False
         self.recheck = False
         self.discard()

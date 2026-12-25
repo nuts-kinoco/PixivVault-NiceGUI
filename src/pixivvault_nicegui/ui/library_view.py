@@ -1645,11 +1645,17 @@ class LibraryView(ViewerController):
                 not self._reload_after_viewer or self._history_only_after_viewer)
             self._reload_after_viewer = True
             return
+        scope = getattr(self, '_partial_scope', None)
+        if _projection is None and preserve and scope is not None and scope.return_busy and scope.available():
+            # On tab return the current full shelf cannot decide whether the
+            # remembered author still exists. Resolve once with a fresh local pin.
+            if scope.changed():
+                scope.refresh()
+            return
         if history_only and preserve and self.search_scope == 'library' and not self.load_error:
             self._reload_after_viewer = self._history_only_after_viewer = False
             self._queue_history_refresh()
             return
-        scope = getattr(self, '_partial_scope', None)
         if _projection is None and scope is not None and scope.adopted and scope.available():
             # Keep the private rows/reader together until the replacement
             # arrives. A past/ongoing global reload is not a new display.
@@ -2060,7 +2066,9 @@ class LibraryView(ViewerController):
                 pin.prefetch_thumbnails(owner, work_ids, bookmark=True)
 
     def _sync_card_grids_active(self):
-        active = self.active and not self.closed and self.subview == 'downloaded' and not self.load_error
+        scope = getattr(self, '_partial_scope', None)
+        active = (self.active and not self.closed and self.subview == 'downloaded' and not self.load_error
+                  and not (scope is not None and scope.return_busy))
         has_author = self.state.selected_author_id is not None
         for grid, enabled in ((self.author_grid, active and not has_author),
                               (self.page_grid, active and has_author)):
@@ -2836,6 +2844,9 @@ class LibraryView(ViewerController):
 
         try:
             while not self.closed and self.active and self.subview == 'downloaded':
+                scope = getattr(self, '_partial_scope', None)
+                if scope is not None and scope.return_busy:
+                    return  # the returning pin will project the latest history
                 if self._viewer_state.viewer_open:
                     self.reload(preserve=True, after_viewer=True, history_only=True)
                     return

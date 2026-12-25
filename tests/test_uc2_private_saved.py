@@ -184,7 +184,7 @@ def test_payload_changes_invalidate_listing_and_media_responses_without_500(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["history_and_stop", "save_only"])
+@pytest.mark.parametrize("scenario", ["history_and_stop", "save_only", "tab_return", "tab_missing", "tab_fails"])
 async def test_standard_illustration_view_history_then_other_save_reloads_atomically_under_rate_stop(
     monkeypatch, scenario
 ):
@@ -256,6 +256,10 @@ async def test_standard_illustration_view_history_then_other_save_reloads_atomic
             assert release.wait(9)
         if cancelled():
             raise MediaUnavailable("old result")
+        if len(scans) == 2 and scenario == "tab_missing":
+            return None
+        if len(scans) == 2 and scenario == "tab_fails":
+            raise MediaUnavailable("retired local source")
         joined = LibrarySnapshot(base.works + tuple(scalar(str(200 + i), "2") for i in range(27)))
         source = ScalarSource(joined, svc.images.projection_base(pin))
         source.source_active = lambda: not svc.closing and svc.managed_downloads is not None
@@ -300,6 +304,31 @@ async def test_standard_illustration_view_history_then_other_save_reloads_atomic
             v._restore_scroll = lambda target: (restored.append(target), scroll(target))[-1]
             pin = v._image_provider
             assert pin.token != shared
+            if scenario.startswith("tab_"):
+                # The inactive view must release its private pin immediately;
+                # never reuse a stale tab's media to restore its selection.
+                media.select("novel")
+                assert pin.closed and pin.token not in svc.images._versions
+                media.select("illustration")
+                assert await asyncio.to_thread(started.wait, 5)
+                assert v.state.selected_author_id == "2" and not cleared
+                assert v._partial_scope.return_busy and "inert" in v.root.props
+                # Even the ordinary shared/history refresh cannot erase the
+                # pending author while this generation has no private pin.
+                media.refresh_view_history()
+                v.reload(preserve=True)
+                assert v.state.selected_author_id == "2" and not cleared
+                release.set()
+                await asyncio.wait_for(v._partial_scope.task, 6)
+                assert not v._partial_scope.return_busy and "inert" not in v.root.props
+                if scenario == "tab_return":
+                    assert v.state.selected_author_id == "2" and not cleared
+                    assert len(v.state.visible_pages) == 27 and v.filters.exclude_ai
+                    assert not v._image_provider.closed and v._image_provider.token != pin.token
+                else:
+                    assert v.state.selected_author_id is None and not v.state.snapshot.work_for_id("200")
+                    assert v._image_provider.token == shared
+                return
             # A signal of a pre-existing stop, not an operation on a STOP gate.
             from pixivvault_nicegui.request_policy import RequestRetryPolicy
             from pixivvault_nicegui.pixiv_read_client import _PeerRateStopped
