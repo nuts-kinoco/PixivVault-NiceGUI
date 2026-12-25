@@ -169,7 +169,7 @@ async def test_embedded_settings_releases_hold(tmp_path, monkeypatch):
         binding.close()
 
 
-def test_release_startup_hold_by_settings_button(tmp_path, monkeypatch):
+def test_release_startup_hold_by_settings_button(tmp_path, monkeypatch, nicegui_unit_client):
     profile = Profile(tmp_path)
     with reader_for(profile, monkeypatch, lambda _: (200, 'text/html', b'<html>' + TURNSTILE + b'</html>', {}),
                     Clock(), verified=False) as (reader, _):
@@ -186,7 +186,7 @@ def test_release_startup_hold_by_settings_button(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('limit', [1, 3])
-def test_release_429_hold_waits_then_settings_button(tmp_path, monkeypatch, limit):
+def test_release_429_hold_waits_then_settings_button(tmp_path, monkeypatch, limit, nicegui_unit_client):
     clock = Clock()
     patch_clocks(monkeypatch, clock)
     profile = Profile(tmp_path)
@@ -254,7 +254,7 @@ def test_compact_details_name_retry_after_and_verification_429():
         assert '特定できません' not in text and 'Retry-After' in text
 
 
-def test_release_permanent_403_by_settings_button(tmp_path, monkeypatch):
+def test_release_permanent_403_by_settings_button(tmp_path, monkeypatch, nicegui_unit_client):
     profile = Profile(tmp_path)
     with reader_for(profile, monkeypatch, lambda _: (200, 'text/html', b'<html>' + CHALLENGE + b'</html>', {}),
                     Clock(), verified=False) as (reader, _):

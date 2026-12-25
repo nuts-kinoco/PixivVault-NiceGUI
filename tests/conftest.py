@@ -293,6 +293,24 @@ def suppress_native_progress_window(monkeypatch):
     return launch
 
 
+@pytest.fixture
+def nicegui_unit_client():
+    """Give a synchronous component test its own slot; do not rely on script-mode fallback.
+
+    NiceGUI does not create its implicit client if another client is registered.
+    A direct unit test has no request context, so explicitly enter its test client
+    and release it even when a widget assertion fails. No app or browser starts.
+    """
+    from nicegui import Client, ui
+
+    client = Client(ui.page('/_offline_component'))
+    try:
+        with client:
+            yield client
+    finally:
+        client.delete()
+
+
 @pytest.fixture(autouse=True)
 def preserve_nicegui_script_state():
     """Restore NiceGUI script state after each test."""

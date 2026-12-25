@@ -16,7 +16,7 @@ from pixivvault_nicegui.ui.preferences_view import PreferencesView
     (True, True, 'AIタグ補完：一時停止中'),
     (True, False, 'AIタグ補完：2／5件'),
 ])
-def test_saved_tag_status_in_both_views(enabled, paused, expected):
+def test_saved_tag_status_in_both_views(enabled, paused, expected, nicegui_unit_client):
     services = SimpleNamespace(
         preferences=SimpleNamespace(get_setting=lambda key, default: '1' if enabled else '0'),
         _saved_tag_error=False,

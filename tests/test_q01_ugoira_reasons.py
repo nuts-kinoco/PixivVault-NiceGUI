@@ -49,7 +49,7 @@ def archive(width=3):
     ("unknown", "runner_failed"),
     ("cancel", ""),
 ])
-def test_actual_ugoira_run_keeps_safe_reason(tmp_path, monkeypatch, case, expected):
+def test_actual_ugoira_run_keeps_safe_reason(tmp_path, monkeypatch, case, expected, nicegui_unit_client):
     root = tmp_path / "generated-ugoira"
     owner = ManagedUgoiraJobs(root, codec_python=sys.executable)
     original_mkdir = Path.mkdir
