@@ -170,8 +170,9 @@ async def test_replacement_startup_pins_similarity_and_preload_to_its_own_receip
         return answer
 
     search.source.search = corrupt_during_ranking
-    with pytest.raises(SimilaritySourceError):
-        search.search(work, 1, LibraryFilters())
+    # A work damaged mid-search is dropped on retry, never admitted again.
+    assert not search.search(work, 1, LibraryFilters())['query_verified']
+    assert checked_pages[-1] == set()
     assert not catalog.preload_permitted(work, 0)
     assert not search.page_available(work, 1)
     assert startup.settings_generation(active) is startup.media_verification

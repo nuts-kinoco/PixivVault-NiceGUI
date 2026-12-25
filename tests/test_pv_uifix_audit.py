@@ -33,7 +33,10 @@ def test_shared_focus_and_disabled_controls(width, theme):
         assert '2px' in focus['shadow'] or focus['outline'] == '2px'
         disabled = page.locator('button').nth(1).evaluate('(e) => {let s=getComputedStyle(e); return [s.color,s.opacity]}')
         enabled = page.locator('button').nth(2).evaluate('(e) => getComputedStyle(e).color')
-        muted = page.locator('body').evaluate('(e) => getComputedStyle(e).getPropertyValue("--pv-muted").trim()')
+        muted = page.locator('button').nth(1).evaluate('(e) => getComputedStyle(e).getPropertyValue("--pv-muted").trim()')
+        body_muted = page.locator('body').evaluate('(e) => getComputedStyle(e).getPropertyValue("--pv-muted").trim()')
+        # The light theme pales disabled controls below ordinary secondary text.
+        assert (muted != body_muted) == (theme == 'body--light')
         assert disabled[1] == '1' and disabled[0] != enabled
         assert disabled[0] == page.evaluate('(c) => {let e=document.createElement("span"); e.style.color=c; document.body.append(e); return getComputedStyle(e).color}', muted)
         contrasts = page.evaluate('''() => {
