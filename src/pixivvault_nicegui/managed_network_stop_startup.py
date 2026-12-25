@@ -20,7 +20,7 @@ from .managed_network_stop_gate import (
     _trip_before_admission,
 )
 from . import managed_network_stop_shared_scope as shared
-from .fs_paths import path_entry_exists
+from .fs_paths import logical_path, path_entry_exists, stop_history_path_key
 
 _ANCHOR = '.pixivvault-user-stop-startup.v1.json'
 _PROVENANCE = 'startup-record.json'
@@ -304,7 +304,9 @@ def attach_selected_histories(scope, roots, *, review_profile=None):
                 raise ManagedNetworkGateStorageError('selected STOP history incomplete')
             try:
                 _check_marker(root, kind)
-                key = str(root.absolute())
+                name = str(logical_path(root.absolute()))
+                wanted = stop_history_path_key(name)
+                key = next((key for key in selected if stop_history_path_key(key) == wanted), name)
                 value = (kind, shared._file_identity_directory(root),
                          _file_identity(database), _file_identity(lock))
                 if key in selected and selected[key] != value:

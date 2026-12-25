@@ -1,6 +1,5 @@
 """Read-only consumption of an atomically published migration association."""
-import os
-from .fs_paths import logical_path
+from .fs_paths import logical_path, stop_history_path_key
 import json,hashlib
 from pathlib import Path
 from .managed_network_stop_gate import (
@@ -20,10 +19,14 @@ def _association(scope,base,*,strict=False):
         seal=json.loads((owner.root/_OWNER_FILE).read_text())
         from .managed_stop_migration import StopMigrationService
         proof=StopMigrationService._verify_archive(owner.root,seal['history_proof'])
+        profile_key = stop_history_path_key(scope.root.resolve())
+        base_key = stop_history_path_key(Path(base).resolve())
         for value in proof.get('storage_bindings',[]):
-            if (value['profile']==str(scope.root.resolve()) and tuple(value['profile_identity'])==_file_identity_directory(scope.root)
+            if (stop_history_path_key(value['profile']) == profile_key
+                and tuple(value['profile_identity'])==_file_identity_directory(scope.root)
                 and tuple(value['gate_identity'])==scope.gate._database_identity
-                and value['base']==str(Path(base).resolve()) and tuple(value['base_identity'])==_file_identity_directory(Path(base))):
+                and stop_history_path_key(value['base']) == base_key
+                and tuple(value['base_identity'])==_file_identity_directory(Path(base))):
                 _owned_marker(Path(base),STORAGE_MARKER,STORAGE_IDENTITY)
                 return owner,proof,value
     except ManagedNetworkGateBusy:
@@ -37,18 +40,17 @@ def verified_storage(scope,base):
     return _association(scope,base) is not None
 
 def verified_media(scope,root):
-    root=Path(root)
+    # Services may pass the extended Windows spelling of the profile's root.
+    root = logical_path(root)
     found=_association(scope,root.parent,strict=True)
     owner = getattr(scope, 'shared_owner', None)
-    # Services may pass the long-path form; histories are keyed by the profile's.
-    root = logical_path(root)
-    wanted = os.path.normcase(str(root.resolve()))
+    wanted = stop_history_path_key(root.resolve())
     selected = next((value for key, value in getattr(owner, '_startup_histories', ())
-                     if os.path.normcase(str(logical_path(Path(key).resolve()))) == wanted), None)
+                     if stop_history_path_key(Path(key).resolve()) == wanted), None)
     records = []
     if found is not None:
         owner,proof,association=found
-        records=[x for x in association['roots'] if x['root']==str(root.resolve())]
+        records=[x for x in association['roots'] if stop_history_path_key(x['root']) == wanted]
     if len(records) == 1:
         record = records[0]
     elif not records and selected is not None:
@@ -76,7 +78,7 @@ def verified_media(scope,root):
             if selected[2:] != (gate_identity, lock_identity):
                 raise ValueError()
         elif not record['absent']:
-            source=next(x for x in proof['sources'] if x['root']==str(root.resolve()))
+            source=next(x for x in proof['sources'] if stop_history_path_key(x['root']) == wanted)
             for f in source['files']:
                 if f['name'] in (gate.name,gate.name+'.lock') and _file_identity(root/f['name'])!=tuple(f['identity']):raise ValueError()
         ticket=_FileLock(lock)

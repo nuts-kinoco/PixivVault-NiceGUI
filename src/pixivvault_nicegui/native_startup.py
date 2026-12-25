@@ -1613,6 +1613,8 @@ def _save_folder_wait_pending(binding):
 
 
 def _offline_folder_locked(binding):
+    from .fs_paths import logical_path, path_entry_exists, stop_history_path_key
+    from .managed_network_stop_shared_scope import _file_identity_directory
     owner = binding.shared_network_stop_scope
     histories = dict(getattr(owner, '_startup_histories', ()))
     if owner is not None and not histories:
@@ -1622,7 +1624,6 @@ def _offline_folder_locked(binding):
         return bool(histories)
     # A missing Cookie or reference can bring up offline settings before
     # either authority is opened. Do not detach an unexamined media STOP.
-    from .fs_paths import path_entry_exists
     from .managed_network_stop_history_readonly import read_existing_stop_history_readonly
     from .managed_network_stop_startup import _LOCAL_GATE, require_ungated_history
     from .managed_network_stop_gate import ManagedNetworkGateStorageError
@@ -1637,14 +1638,17 @@ def _offline_folder_locked(binding):
         for kind, root in sources:
             if kind == 'native':
                 continue
-            selected = histories.pop(str(root.absolute()), None)
+            wanted = stop_history_path_key(root.absolute())
+            name = next((key for key in histories if stop_history_path_key(key) == wanted), None)
+            selected = histories.pop(name, None)
             if selected is None and not path_entry_exists(root / _LOCAL_GATE):
                 require_ungated_history(root)
                 continue
-            observation = read_existing_stop_history_readonly(root, owner_kind=kind)
+            observation = read_existing_stop_history_readonly(logical_path(root), owner_kind=kind)
             if observation.state != 'observed_unblocked':
                 return True
-            if selected and selected[2:] != (observation.database_identity, observation.lock_identity):
+            if selected and selected != (kind, _file_identity_directory(root),
+                                         observation.database_identity, observation.lock_identity):
                 return True
     except (OSError, NativeProfileError, ManagedNetworkGateStorageError):
         return True
