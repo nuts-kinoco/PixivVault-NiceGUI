@@ -157,11 +157,14 @@ except RetryAfterPending as error:
     b'<input name="captcha">',
 ])
 def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch, status, widget):
+    from pixivvault_nicegui import managed_network_stop_gate as gate
+
     def reply(path):
         return status, 'text/html', b'<html>' + widget + b'</html>', {}
 
     with session(tmp_path, monkeypatch, reply, verified=False) as (reader, local, shared, paths, _):
         policy = retry_policy(3)
+        monkeypatch.setattr(gate, '_retry_clocks', lambda: (policy.clock(), policy.clock()))
         reader.set_retry_policy(policy)
         with pytest.raises(HTTPStatusRejected) as failed:
             reader.require_identity()
@@ -171,6 +174,15 @@ def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch
             policy.require_new_send_open()
         assert paths == ['/']
         local.require_allowed()
+        if status == 429:
+            # Only the temporary wait expires. The ambiguous home still needs verification.
+            with pytest.raises(RetryAfterPending) as pending:
+                shared.require_allowed()
+            assert pending.value.remaining == pytest.approx(5)
+            policy.sleep(5)
+            with pytest.raises(HomeVerificationPending):
+                policy.require_new_send_open()
+            assert paths == ['/']
         shared.require_allowed()
 
 

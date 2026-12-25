@@ -43,13 +43,20 @@ def test_migration_retains_source_exclusions_and_preservation_note(client):
     assert view.run_button.props['data-testid'] == 'migration-execute'
 
 
-def test_interrupted_get_explicitly_rules_out_automatic_resend(client):
-    view = SharedGetRecoveryView(object())
-    text = '\n'.join(labels(view.dialog))
-    assert '自動再送は行いません。' in text
-    assert '記録済みのHTTP 401・403・429によるSTOPは解除しません。' in text
+@pytest.mark.asyncio
+async def test_interrupted_get_explicitly_rules_out_automatic_resend(client):
+    pending = SimpleNamespace(deferred_status=None)
+    with client:
+        view = SharedGetRecoveryView(SimpleNamespace(preview_uncertain_get_recovery=lambda: pending))
     assert not view.confirm_button.enabled
-    view.close()
+    try:
+        await view.open()
+        assert view.instructions.visible and '自動再送は行いません。' in view.instructions.text
+        assert view.constraints.visible
+        assert '記録済みのHTTP 401・403・429によるSTOPは解除しません。' in '\n'.join(labels(view.constraints))
+        assert not view.confirm_button.enabled
+    finally:
+        view.close()
 
 
 def test_image_quality_and_database_export_guidance_is_visible(client, tmp_path):
