@@ -1,8 +1,9 @@
 """Registered local stores co-located with managed discovery, not learning files."""
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import sqlite3
+from threading import Lock
 
 from .fs_paths import sqlite_readonly_uri
 
@@ -24,9 +25,26 @@ class DiscoverySidecar:
     identity_table: str
     identity: str
     payload_tables: tuple[str, ...]
+    # Immutable readers cannot see SQLite's writer lock during first creation.
+    bootstrap_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def validate(self, directory: Path) -> None:
         """Recognize existing stores without adopting, initializing, or editing them."""
+        with self.bootstrap_lock:
+            database = self._checked_database(directory)
+            try:
+                with closing(sqlite3.connect(sqlite_readonly_uri(database, immutable=True), uri=True)) as conn:
+                    tables = {name for name, in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")}
+                    if (self.identity_table not in tables
+                            or not set(self.payload_tables) <= tables
+                            or conn.execute(f'SELECT kind FROM {self.identity_table} LIMIT 2').fetchall()
+                            != [(self.identity,)]):
+                        raise ValueError('discovery sidecar identity or schema mismatch')
+            except sqlite3.DatabaseError as exc:
+                raise ValueError('invalid discovery sidecar database') from exc
+
+    def _checked_database(self, directory: Path) -> Path:
         from .managed_downloads import _safe_path
 
         _safe_path(directory)
@@ -41,17 +59,7 @@ class DiscoverySidecar:
         # not change after bootstrap. Never touch source journal/WAL/SHM here.
         # A foreign WAL-only bootstrap is not treated as a verified store.
         _safe_path(database, file=True)
-        try:
-            with closing(sqlite3.connect(sqlite_readonly_uri(database, immutable=True), uri=True)) as conn:
-                tables = {name for name, in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'")}
-                if (self.identity_table not in tables
-                        or not set(self.payload_tables) <= tables
-                        or conn.execute(f'SELECT kind FROM {self.identity_table} LIMIT 2').fetchall()
-                        != [(self.identity,)]):
-                    raise ValueError('discovery sidecar identity or schema mismatch')
-        except sqlite3.DatabaseError as exc:
-            raise ValueError('invalid discovery sidecar database') from exc
+        return database
 
 
 UNREAD = DiscoverySidecar('d2-new-unread', 'd2-new-unread-v1.sqlite3',

@@ -1051,6 +1051,23 @@ class RecommendView:
                 changed.append(kind)
         return tuple(changed)
 
+    def _reordered_shelves(self, groups, slots):
+        # A projection can change even when the source section is unchanged.
+        # Compare with the cards still on screen, including disabled cards.
+        projected = {}
+        for group in groups:
+            unit = slots.get((group.kind, group.key, group.works))
+            works = projected.setdefault(group.kind, [])
+            if unit is None:
+                works.extend(group.works)
+            else:
+                works.extend(slot.work for slot in unit)
+        for kind, works in projected.items():
+            rendered = [work for binding in self._action_bindings.get(kind, ())
+                        for work, _menu in binding.records.values()]
+            if works != rendered:
+                yield kind
+
     def _cancel_shelf_prefetch(self, shelves):
         cancel = getattr(getattr(self.services, 'images', None), 'cancel_thumbnail_prefetch', None)
         if cancel is not None:
@@ -1114,6 +1131,7 @@ class RecommendView:
         slots,slate=self._visual_slots(visual,groups,old_media,protected,visual_preparation,stamp)
         data=self.data
         if shelves is not None:
+            shelves = tuple(dict.fromkeys((*shelves, *self._reordered_shelves(groups, slots))))
             for kind in shelves:
                 self._shelf_boxes[kind].clear()
                 self._render_shelf(kind, slots)

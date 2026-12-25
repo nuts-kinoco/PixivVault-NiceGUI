@@ -57,10 +57,15 @@ class UnreadLedger:
     """A dedicated versioned store; no writes to history or saved media."""
 
     def __init__(self, root):
-        from .managed_downloads import _safe_path
         root = Path(root)
         if not root.is_absolute():
             raise ValueError('unread store root must be absolute')
+        # Learning may discover the directory as soon as mkdir succeeds.
+        with UNREAD.bootstrap_lock:
+            self._open(root)
+
+    def _open(self, root):
+        from .managed_downloads import _safe_path
         _safe_path(root)
         root.mkdir(parents=True, exist_ok=True)
         _safe_path(root)
