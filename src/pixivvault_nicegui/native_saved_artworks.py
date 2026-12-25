@@ -54,6 +54,7 @@ class _RetainedArtworks:
     # author destinations, or generation state through a historical route.
     author_binding = ManagedPixivDownloads.author_binding
     assert_page_visible = ManagedPixivDownloads.assert_page_visible
+    partial_listing_visibility = ManagedPixivDownloads.partial_listing_visibility
     catalog_snapshot_tolerant = ManagedPixivDownloads.catalog_snapshot_tolerant
     catalog_snapshot_priority = ManagedPixivDownloads.catalog_snapshot_priority
     _catalog_snapshot_tolerant = ManagedPixivDownloads._catalog_snapshot_tolerant
@@ -200,6 +201,14 @@ class NativeSavedArtworks:
         head = (self.active_parent,) if not has_writer and self.active_parent is not None else ()
         return (*head, *(parent for parent in self.previous_parents
                          if parent != self._draining_parent and parent not in self._startup_unavailable))
+
+    def viewer_page_readers(self, *, has_writer):
+        """Reuse only read-only owners already admitted for this publication."""
+        with self._lock:
+            admitted = {p for p, snapshot in self._past_snapshots.items() if snapshot is not None}
+            admitted.update(getattr(reader, 'parent', None) for reader, _ in self._startup_sources or ())
+            return tuple(self._readers[p] for p in self.readonly_parents(has_writer=has_writer)
+                         if p in admitted and p in self._readers)
 
     def set_draining_parent(self, parent):
         with self._lock:

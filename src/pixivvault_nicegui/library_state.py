@@ -213,9 +213,11 @@ class LibraryState:
         self._invalidate()
         return True
 
-    def open_author(self, author_id: str) -> bool:
-        if (self.closed or self.selected_author_id is not None or not any(author.author_id == author_id
-                                   for author in self.visible_authors)):
+    def open_author(self, author_id: str, *, restore=False) -> bool:
+        # A retained detail can move behind the first page after sorting.
+        eligible = self._matched_authors if restore else self.visible_authors
+        if (self.closed or self.selected_author_id is not None or not any(
+                author.author_id == author_id for author in eligible)):
             return False
         author = self._by_author[author_id]
         # 代表と作者数は検索前の全作品。詳細も検索条件を引き継がない。

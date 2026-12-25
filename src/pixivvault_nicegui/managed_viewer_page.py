@@ -78,8 +78,8 @@ def _prepare(owner):
     return pages, staging
 
 
-def _read(folder, work_id, page_no, page_count, author_id, owner=None):
-    """Validate all page proof/bytes; unknown extras and links fail closed."""
+def _manifest(folder, work_id, page_no, page_count, author_id, owner):
+    """Validate one isolated page manifest without opening the payload."""
     _safe_path(folder)
     raw = _read_bounded(folder / 'receipt.json', MAX_RECEIPT_BYTES)
     value = json.loads(raw, object_pairs_hook=_json_unique)
@@ -93,7 +93,8 @@ def _read(folder, work_id, page_no, page_count, author_id, owner=None):
     if value['version'] == 2:
         original_name(value['original_name'])
     spec = _decode(json.dumps(value['record']).encode('utf-8'))
-    if (spec.get('remote_id') != work_id or spec.get('page_count') != page_count
+    selection(work_id, page_no, spec.get('page_count'), spec.get('author_id'))
+    if (spec.get('remote_id') != work_id or page_count is not None and spec['page_count'] != page_count
             or author_id is not None and spec.get('author_id') != author_id):
         raise ManagedDownloadError('viewer page identity changed')
     if (type(value['saved_at']) is not str or len(value['saved_at']) > 64
@@ -119,11 +120,33 @@ def _read(folder, work_id, page_no, page_count, author_id, owner=None):
     names = {item.name for item in folder.iterdir()}
     if names != {'receipt.json', entry['name']} and not (binding and names == {'receipt.json'}):
         raise ManagedDownloadError('viewer page contents rejected')
-    data = storage.read(binding, 0, entry) if binding else _read_bounded(folder / entry['name'], MAX_PAGE_BYTES)
+    from .image_budget import dimensions_ok
+    if not dimensions_ok(entry['width'], entry['height']):
+        raise ManagedDownloadError('viewer page dimensions rejected')
+    if binding is None:
+        path = folder / entry['name']
+        _safe_path(path, file=True)
+        info = path.stat()
+        if info.st_nlink != 1 or info.st_size != entry['bytes']:
+            raise ManagedDownloadError('viewer page size changed')
+    return value, hashlib.sha256(raw).hexdigest(), binding
+
+
+def _verified_page(folder, work_id, page_no, page_count, author_id, owner, *, manifest=None):
+    value, digest, binding = manifest or _manifest(folder, work_id, page_no, page_count, author_id, owner)
+    entry = value['file']
+    data = (owner.author_storage.read(binding, 0, entry) if binding else
+            _read_bounded(folder / entry['name'], MAX_PAGE_BYTES))
     if (len(data) != entry['bytes'] or hashlib.sha256(data).hexdigest() != entry['sha256']
             or _image(data)[1:] != (entry['format'], entry['width'], entry['height'])):
         raise ManagedDownloadError('viewer page bytes changed')
-    return value, hashlib.sha256(raw).hexdigest()
+    return value, digest, data
+
+
+def _read(folder, work_id, page_no, page_count, author_id, owner=None):
+    """Existing full-byte verification for mutation, export and reuse."""
+    value, digest, _ = _verified_page(folder, work_id, page_no, page_count, author_id, owner)
+    return value, digest
 
 
 def save_page(owner, work_id, page_no, page_count, author_id, load_record):

@@ -26,6 +26,7 @@ class _Version:
     thumbnail_mode: str | None = None
     thumbnail_tokens: dict[tuple[str, str], str] = field(default_factory=dict)
     reading_proof: tuple | None = None
+    parent: str | None = None  # a private local listing borrows one shared version
 
     def close(self) -> None:
         if self.local is not None:
@@ -232,6 +233,11 @@ class LibraryImageRegistry:
             return self._versions[self._current].local
 
     def _prune(self) -> None:
+        for key, scope in tuple(self._versions.items()):
+            if scope.parent is not None and scope.refs == 0:
+                self._versions.pop(key)
+                self._versions[scope.parent].refs -= 1
+                scope.close()  # its local facade never closes the borrowed provider
         retired = [key for key, value in self._versions.items()
                    if key != self._current and value.refs == 0]
         for key in retired:
@@ -258,6 +264,28 @@ class LibraryImageRegistry:
         with self._lock:
             preview = self._version(self._current).preview
             return None if preview is None else preview.clone(reader)
+
+    def projection_base(self, pin):
+        with self._lock:
+            if self._closed or pin.closed or pin.registry is not self or pin.token != self._current:
+                raise MediaUnavailable('saved listing retired')
+            return self._version(pin.token).local
+
+    def acquire_local_projection(self, base, local) -> PinnedLibraryImages:
+        """A read-only local listing, not a remote catalog or a new shared current."""
+        with self._lock:
+            if self._closed or base.closed or base.registry is not self or base.token != self._current:
+                raise MediaUnavailable("saved listing retired")
+            self._prune()
+            if len(self._versions) >= self._max_versions:
+                raise MediaUnavailable("saved listing capacity exhausted")
+            parent = self._versions[base.token]
+            if local.complete_catalog is not parent.local:
+                raise MediaUnavailable("saved listing source changed")
+            token = uuid4().hex
+            self._versions[token] = _Version(local, None, refs=1, pins=1, parent=base.token)
+            parent.refs += 1
+            return PinnedLibraryImages(self, token)
 
     def acquire_catalog(self, remote) -> PinnedLibraryImages:
         """Own a non-current catalog; ranking refresh never replaces library media."""
@@ -501,7 +529,9 @@ class LibraryImageRegistry:
     def can_open_external(self,token,work_id):
         with self._lock:
             provider=self._provider(self._version(token),work_id)
-            return callable(getattr(provider,'external_target',None)) and work_id in getattr(provider,'works',{})
+            allowed = getattr(provider, 'allows_external_target', None)
+            return (callable(getattr(provider,'external_target',None)) and work_id in getattr(provider,'works',{})
+                    and (not callable(allowed) or allowed(work_id)))
 
     def external_target(self,token,work_id,page_no=0):
         with self._lock:
@@ -549,7 +579,24 @@ class LibraryImageRegistry:
     def shelf_is_current(self, token):
         # Identity is atomically replaced when the local registry publishes a
         # snapshot. This path also runs while the image cache owns its lock.
-        return not self._closed and token == self._current
+        projection = self._versions.get(token)
+        if self._closed:
+            return False
+        if token == self._current:
+            return True
+        if projection is None or projection.parent is None:
+            return False
+        # A still-open private reader survives unrelated publications, but not
+        # the retirement of its actual storage owner. No network policy changes.
+        guard = getattr(projection.local, 'source_active', None)
+        return guard() if guard is not None else projection.parent == self._current
+
+    @staticmethod
+    def _shelf_source_name(source, work_id):
+        # Adding separately saved pages must not invalidate existing reading
+        # positions for works still supplied by the very same base catalog.
+        name_for = getattr(source, "shelf_source_name", None)
+        return name_for(work_id) if name_for is not None else type(source).__name__
 
     def shelf_saved_image(self, token, work_id, page_no, *, warm=None, cached_only=False):
         """Use only this pin's local catalog; speculative reads cannot go online."""
@@ -587,7 +634,7 @@ class LibraryImageRegistry:
                 return (blob is not None and self._cached_source_current(source, work_id, page_no, blob)
                         and warm())
             identity = shelf_identity(
-                type(source).__name__, source.image_token(work_id, page_no, 'view'))
+                self._shelf_source_name(source, work_id), source.image_token(work_id, page_no, 'view'))
             return (pages[page_no], identity) if identity is not None else None
         finally:
             self.release(token)
@@ -620,7 +667,7 @@ class LibraryImageRegistry:
                 # The media receipt and cached blob describe the bytes actually
                 # displayed. Recording them requires no new filesystem access.
                 if (blob is None or blob.source_token is None
-                        or expected != (source_page, shelf_identity(type(source).__name__,
+                        or expected != (source_page, shelf_identity(self._shelf_source_name(source, work_id),
                                                                     blob.source_token))):
                     return None
             elif load:
@@ -669,7 +716,7 @@ class LibraryImageRegistry:
         try:
             def checked_token():
                 raw = source.image_token(work_id, page_no, variant)
-                if (shelf_identity(type(source).__name__, raw) != identity
+                if (shelf_identity(self._shelf_source_name(source, work_id), raw) != identity
                         or not self.shelf_is_current(token)):
                     raise ValueError('saved media source changed')
                 return raw

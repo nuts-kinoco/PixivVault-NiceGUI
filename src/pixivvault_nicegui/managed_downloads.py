@@ -1599,6 +1599,19 @@ class ManagedPixivDownloads:
                 and page_no in self.legacy_quarantine.excluded_pages(work_id, recover=False)):
             raise ManagedPageQuarantined('managed page is quarantined')
 
+    def partial_listing_visibility(self):
+        """Read-only projection guard, NOT permission to serve a page."""
+        state = self._generations.state_snapshot(recover=False)
+        if self.legacy_quarantine is not None or state['operations'] or state['exclusions']:
+            # These stores can have independent physical watches; keep their
+            # ordinary per-page checks instead of treating a cache as authority.
+            return self.assert_page_visible
+
+        def check(work_id, page_no):
+            if self.closed or work_id in state['entries']:
+                self.assert_page_visible(work_id, page_no)
+        return check
+
     def assert_page_visible(self, work_id: str, page_no: int) -> None:
         if self.closed:
             raise ManagedDownloadError('managed download is closed')

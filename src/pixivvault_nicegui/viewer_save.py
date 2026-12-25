@@ -26,6 +26,15 @@ class ViewerSave:
         try:
             extra={}
             if source_identity is not None:
+                from .viewer_page_catalog import ViewerPagePin
+                if isinstance(source_identity, ViewerPagePin):
+                    if (source_identity.work_id != work_id or
+                            author_id is not None and source_identity.author_id != author_id):
+                        raise ValueError('visible saved-page identity changed')
+                    # Already stored. Return only the private local proof, never
+                    # pass this view-only source to export or a remote reader.
+                    import asyncio
+                    return await asyncio.to_thread(source_identity.saved)
                 from .managed_downloads import ManagedPageIdentity
                 if (not isinstance(source_identity,ManagedPageIdentity)
                         or source_identity.work_id!=work_id

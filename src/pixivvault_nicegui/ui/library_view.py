@@ -251,6 +251,8 @@ class LibraryView(ViewerController):
             services._explicit_save_views.add(self)
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
+        from .partial_library_scope import PartialLibraryScope
+        self._partial_scope = PartialLibraryScope(self)
         if isinstance(self._image_provider, PinnedLibraryImages):
             self._image_provider.reuse_list_thumbnails()
         self.active = True
@@ -1279,6 +1281,12 @@ class LibraryView(ViewerController):
         self._bookmark_open_epoch += 1
         self._invalidate_capacity()
         self.subview = subview
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None:
+            had = scope.adopted
+            scope.enable(self.active and subview == 'downloaded')
+            if had and subview != 'downloaded':
+                self.reload(preserve=True)
         if subview == 'downloaded':self._legacy_auto_attempted=set()
         self._sync_panels()
         self._schedule_legacy_capacity_restore()
@@ -1373,6 +1381,9 @@ class LibraryView(ViewerController):
             )
         elif returns_to_redraw:
             self._focus_rebuilt_opener(page_key, author, bookmark_id)
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None:
+            scope.resume()
 
     def _focus_rebuilt_opener(self, page_key, author, bookmark_id):
         if self.closed or not self.active:
@@ -1626,7 +1637,7 @@ class LibraryView(ViewerController):
                 if self.search_scope == 'pixiv' else ())
 
     def reload(self, *, preserve: bool = False, after_viewer: bool = False,
-               refresh_bookmark_view: bool = True, history_only: bool = False) -> None:
+               refresh_bookmark_view: bool = True, history_only: bool = False, _projection=None) -> None:
         if self.closed or not self.active:
             return
         if after_viewer and self._viewer_state.viewer_open:
@@ -1638,7 +1649,20 @@ class LibraryView(ViewerController):
             self._reload_after_viewer = self._history_only_after_viewer = False
             self._queue_history_refresh()
             return
-        if preserve and self._rendered_source is not None and not self.load_error:
+        scope = getattr(self, '_partial_scope', None)
+        if _projection is None and scope is not None and scope.adopted and scope.available():
+            # Keep the private rows/reader together until the replacement
+            # arrives. A past/ongoing global reload is not a new display.
+            if scope.changed():
+                scope.refresh()
+            if scope.displayed_snapshot() is not self.state.snapshot:
+                self._queue_history_refresh()
+            if refresh_bookmark_view:
+                if self._sync_managed_bookmarks() and self.bookmarks is not None:
+                    self.bookmarks.refresh(reset_controls=not after_viewer)
+                self._acknowledge_managed_save()
+            return
+        if _projection is None and preserve and self._rendered_source is not None and not self.load_error:
             try:
                 current = self.services.acquire_library_images()
                 try:
@@ -1670,7 +1694,10 @@ class LibraryView(ViewerController):
         saved_author_limit = previous_state.shown_author_count
         saved_page_limit = previous_state.shown_page_count
         try:
-            base_snapshot = snapshot = self.services.library_snapshot()
+            if _projection is None:
+                base_snapshot = snapshot = self.services.library_snapshot()
+            else:
+                base_snapshot, snapshot = _projection[:2]
             if self.search_scope == 'pixiv' and self._pixiv_works:
                 existing = {work.work_id for work in snapshot.works} | self._excluded_search_ids()
                 snapshot = LibrarySnapshot(snapshot.works + tuple(
@@ -1686,7 +1713,7 @@ class LibraryView(ViewerController):
                 state._refresh_matches()
                 while state.shown_author_count < saved_author_limit and state.has_more_authors:
                     state.load_more_authors()
-                if saved_author is not None and state.open_author(saved_author):
+                if saved_author is not None and state.open_author(saved_author, restore=True):
                     while state.shown_page_count < saved_page_limit and state.has_more_pages:
                         state.load_more_pages()
             viewer_state = (GalleryState(()) if self.navigation_view == 'bookmarks'
@@ -1700,7 +1727,7 @@ class LibraryView(ViewerController):
             load_failed = False
             local = None
             try:
-                local = self.services.acquire_library_images()
+                local = _projection[2] if _projection is not None else self.services.acquire_library_images()
                 provider = local
                 if self.search_scope == 'pixiv' and self._pixiv_records:
                     local_ids = {w.work_id for w in base_snapshot.works} | self._excluded_search_ids()
@@ -1745,11 +1772,13 @@ class LibraryView(ViewerController):
         if isinstance(provider, _SearchImages) and isinstance(provider.remote, PinnedLibraryImages):
             provider.remote.reuse_list_thumbnails(previous.remote if isinstance(previous, _SearchImages) else None)
         self._image_provider = provider
-        self._rendered_source = self._reload_source(base_snapshot, local.token)
+        self._rendered_source = self._reload_source(base_snapshot, _projection[3] if _projection is not None else local.token)
         # A history refresh can update counts while leaving every page action
         # unchanged. Let CardGrid compare the new cards before retiring clicks.
-        if (not history_only or not preserve or saved_author is None or state.selected_author_id != saved_author
-                or previous.token != local.token):
+        retained_detail = (_projection is not None and preserve and saved_author is not None
+                           and state.selected_author_id == saved_author)
+        if not retained_detail and (not history_only or not preserve or saved_author is None
+                or state.selected_author_id != saved_author or previous.token != local.token):
             self._clear_pages()
         previous.close()
         if refresh_bookmark_view:
@@ -1771,6 +1800,11 @@ class LibraryView(ViewerController):
             self._restore_scroll(self.pages_scroll if state.selected_author is not None else self.authors_scroll)
         if refresh_bookmark_view:
             self._acknowledge_managed_save()
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None and _projection is None:
+            scope.adopted = False
+            scope.discard()
+            scope.refresh()
 
     def _sync_managed_bookmarks(self):
         if self.bookmark_state is None or self._managed_save_seen == self.services.managed_library_revision:
@@ -1795,6 +1829,14 @@ class LibraryView(ViewerController):
         return True
 
     async def _refresh_after_managed_save(self):
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None and scope.enabled:
+            if not scope.available():
+                scope.enable(False)
+            elif scope.pending:
+                scope.resume()
+            elif scope.changed():
+                scope.refresh()
         if self.closed or self._stop_retired_refresh() or not self.active or self._refreshing:
             return
         try:
@@ -2505,6 +2547,9 @@ class LibraryView(ViewerController):
         self.pixiv_loading = False
         self.pixiv_error_row.set_visibility(False)
         self.reload(preserve=True)
+        listing = getattr(self, '_partial_scope', None)
+        if listing is not None:
+            listing.enable(self.active and scope == 'library')
         if scope == 'pixiv' and self.navigation_view is None:
             self._schedule_pixiv_search()
 
@@ -2778,13 +2823,16 @@ class LibraryView(ViewerController):
                 tuple(state.sort_directions.items()), state.selected_author_id,
                 state.shown_author_count, state.shown_page_count)
 
+    def _displayed_history_snapshot(self):
+        scope = getattr(self, '_partial_scope', None)
+        return scope.displayed_snapshot() if scope is not None and scope.adopted else self.services.library_snapshot()
+
     def _queue_history_refresh(self):
         if self._history_refresh_task is None:
             self._history_refresh_task = asyncio.create_task(self._refresh_history_projection())
 
     async def _refresh_history_projection(self):
         from copy import copy
-        from ..library_models import PageRef
 
         try:
             while not self.closed and self.active and self.subview == 'downloaded':
@@ -2793,7 +2841,7 @@ class LibraryView(ViewerController):
                     return
                 previous = self.state
                 controls = self._history_controls()
-                snapshot = self.services.library_snapshot()
+                snapshot = self._displayed_history_snapshot()
                 if snapshot is previous.snapshot:
                     return
                 captured = copy(previous)
@@ -2807,13 +2855,10 @@ class LibraryView(ViewerController):
                     captured._refresh_matches()
                     selected = captured.selected_author_id
                     if selected is not None:
-                        if not any(a.author_id == selected for a in captured.visible_authors):
-                            captured._leave_detail()
-                        else:
-                            author = captured.selected_author
-                            works = sorted(author.works, key=lambda w: w.last_backup or '', reverse=True)
-                            captured._pages = tuple(PageRef(w, page) for w in works
-                                                    for page in range(w.page_count))
+                        limit = captured._page_limit
+                        captured._leave_detail()
+                        if captured.open_author(selected, restore=True):
+                            captured._page_limit = limit
                     changed = {a.author_id for a in captured.visible_authors
                                if previous._by_author.get(a.author_id) != a}
                     return captured, changed
@@ -2833,11 +2878,13 @@ class LibraryView(ViewerController):
                     self.reload(preserve=True, after_viewer=True, history_only=True)
                     return
                 if (self.state is not previous or self._history_controls() != controls
-                        or self.services.library_snapshot() is not snapshot):
+                        or self._displayed_history_snapshot() is not snapshot):
                     continue
                 with self.client:
                     self.state = updated
-                    self._rendered_source = self._reload_source(snapshot, token)
+                    scope = getattr(self, '_partial_scope', None)
+                    if scope is None or not scope.adopted:
+                        self._rendered_source = self._reload_source(snapshot, token)
                     if previous.selected_author_id != updated.selected_author_id:
                         self._clear_pages()
                     self.render_authors(changed_author_ids=changed)
@@ -2878,6 +2925,9 @@ class LibraryView(ViewerController):
                 self.db_refresh_button.enable()
         if bool(active) and not self.active:self._legacy_auto_attempted=set()
         self.active = bool(active)
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None:
+            scope.enable(self.active)
         if self.bookmarks is not None:
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
         self._sync_card_grids_active()
@@ -2920,6 +2970,9 @@ class LibraryView(ViewerController):
             return
         self._invalidate_capacity()
         self.closed = True
+        scope = getattr(self, '_partial_scope', None)
+        if scope is not None:
+            scope.close()
         if self._managed_refresh_timer is not None:
             self._managed_refresh_timer.cancel()
         self._pixiv_epoch += 1

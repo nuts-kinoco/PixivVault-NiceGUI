@@ -2531,7 +2531,10 @@ class ApplicationServices:
                        if source_identity is not None else
                        owner.save_viewer_page(
                            work_id, page_no, page_count, author_id, record))
-                return self._export_viewer_saved(saved)
+                result = self._export_viewer_saved(saved)
+                if not saved.reused:
+                    self._partial_page_revision = getattr(self, '_partial_page_revision', 0) + 1
+                return result
         accepted = asyncio.create_task(self._run_save_read(reader, save))
         try:return await asyncio.shield(accepted)
         except asyncio.CancelledError:
@@ -3999,11 +4002,12 @@ class ApplicationServices:
         from .legacy_capacity import LegacyCapacityService
         self.legacy_capacity=LegacyCapacityService(reader,cache)
 
-    def library_snapshot(self) -> LibrarySnapshot:
+    def library_snapshot(self, *, base=None, history_cache=None) -> LibrarySnapshot:
         """Return the last successful immutable snapshot; never read SQLite on the UI loop."""
         require_verified_startup(self)
         if self.closing:
             raise RuntimeError("application services are closed")
+        base = self.library if base is None else base
         history = getattr(self, 'discovery', None) or getattr(self, 'learning', None)
         state = getattr(history, 'library_history_state', None)
         if state is None:
@@ -4011,24 +4015,28 @@ class ApplicationServices:
         else:
             counts, prepared = state
         if counts is None:
-            return self.library
+            return base
         mode = history.view_history_includes_legacy
-        for cached in (prepared, getattr(self, '_library_with_history', None)):
-            if (cached is not None and cached[0] is self.library and cached[1] is counts
+        saved = (history_cache[0] if history_cache else None) if history_cache is not None else getattr(self, '_library_with_history', None)
+        for cached in (prepared, saved):
+            if (cached is not None and cached[0] is base and cached[1] is counts
                     and cached[2] == mode):
                 return cached[3]
-        projection = self._project_library_history(history, counts)
-        self._library_with_history = projection
+        projection = self._project_library_history(history, counts, base=base, previous_projection=saved)
+        if history_cache is not None:
+            history_cache[:] = [projection]
+        elif base is self.library:
+            self._library_with_history = projection
         return projection[3]
 
-    def _project_library_history(self, history, counts, changed_work=None):
+    def _project_library_history(self, history, counts, changed_work=None, *, base=None, previous_projection=None):
         from dataclasses import replace
 
-        base = self.library
+        base = self.library if base is None else base
         mode = history.view_history_includes_legacy
         previous, cached = getattr(history, 'library_history_state', (None, None))
         if cached is None or cached[0] is not base:
-            cached = getattr(self, '_library_with_history', None)
+            cached = previous_projection if previous_projection is not None else getattr(self, '_library_with_history', None)
         if cached is None or cached[0] is not base or cached[2] != mode:
             projected = base
             changed_ids = counts.keys()
@@ -4399,6 +4407,43 @@ class ApplicationServices:
             return self.images.acquire_catalog(remote)
         except BaseException:
             remote.close()
+            raise
+
+    def read_partial_library(self, snapshot, base_pin, index, cancelled):
+        """Worker-only local projection: never publish into the shared registry."""
+        from .viewer_page_catalog import apply_overlay, discover
+        from .local_media_adapter import MediaUnavailable
+        registry = self.images
+        base = registry.projection_base(base_pin)
+        if base is None or self.closing or cancelled():
+            return None
+        retained = getattr(self, '_native_saved_artworks', None)
+        owners = (self.managed_downloads,)
+        if retained is not None:
+            owners += retained.viewer_page_readers(has_writer=self.managed_downloads is not None)
+        reserved = set(getattr(base, 'source_pages', ())) | set(getattr(base, 'works', ()))
+        managed = getattr(self, '_managed_catalog_snapshot', None)
+        reserved.update(x.work_id for x in getattr(managed, 'unreadable', ()))
+        startup = getattr(self, 'media_startup', None)
+        if startup is not None and not startup.background_done:
+            reserved.update(startup.deferred_work_ids)
+        rows = discover(owners, reserved, index=index, cancelled=cancelled)
+        if cancelled() or self.closing:
+            raise MediaUnavailable('saved listing retired')
+        decorate = getattr(self, 'saved_page_metadata_rows', None)
+        if callable(decorate):
+            rows = decorate(rows, cancelled)
+        view, projected, _ = apply_overlay(rows, base, snapshot, (), reserved)
+        if view is base:
+            return None
+        from .ui.view_lifetime import save_generation_retired
+        writer = owners[0]
+        view.source_active = lambda: (not save_generation_retired(self) and self.managed_downloads is writer and
+                                      getattr(self, '_native_saved_artworks', None) is retained)
+        try:
+            return projected, registry.acquire_local_projection(base_pin, view)
+        except BaseException:
+            view.close()
             raise
 
     def acquire_library_images(self):
