@@ -24,6 +24,9 @@ def wire(request, monkeypatch):
                         sends=state.sends, addresses=[V6, V6B, V4, V4B],
                         unreachable={V6, V6B}, fail_at=None)
     monkeypatch.setattr(vault, 'monotonic', lambda: w.now)
+    # The vault body is read by pixiv_read_client, which checks the same deadline.
+    from pixivvault_nicegui import pixiv_read_client
+    monkeypatch.setattr(pixiv_read_client, 'time', SimpleNamespace(monotonic=lambda: w.now))
     monkeypatch.setattr(owned_https, 'time', SimpleNamespace(monotonic=lambda: w.now))
 
     def resolve(host, port, *args):
