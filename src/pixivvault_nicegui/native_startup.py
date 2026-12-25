@@ -481,10 +481,13 @@ class NativeProfileBinding:
 
     def auth_recovery_observed(self):
         """A lock-free hint; the actual recovery still verifies both gates."""
+        from . import home_verification
         local = self.managed_network_stop_scope
         shared = self.shared_network_stop_scope
-        return any(getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) is not None
-                   for scope in (local, shared))
+        # The in-process home hold is released only by this settings check.
+        return home_verification.pending() or any(
+            getattr(getattr(scope, 'gate', None), '_observed_stop_status', None) is not None
+            for scope in (local, shared))
 
     def can_check_auth_recovery(self):
         """Inspect both STOP authorities without authorizing a request."""
@@ -493,6 +496,9 @@ class NativeProfileBinding:
         if (self._closed or not self.auth_stop_required or not self.auth_shared_stop_required
                 or local is None or shared is None):
             return False
+        from . import home_verification
+        if home_verification.pending():
+            return True
         try:
             local_state = local.gate.snapshot()
             return shared.auth_stop_available() or local_state.blocked

@@ -512,7 +512,10 @@ class ShaftTransport:
                                    and method == 'GET' and body is None
                                    and type(gate) is ManagedUserNetworkStopGate else gate.request)
                 # Shaft quotas must never latch or delay unrelated Pixiv requests.
-                with (nullcontext() if direct_pixiv else shaft_request()), guarded_request():
+                # The selected old save-folder gates (STOP / Retry-After) apply as on every entry.
+                from .managed_network_stop_startup import selected_history_guard
+                with (nullcontext() if direct_pixiv else shaft_request(),
+                      selected_history_guard(scope), guarded_request()):
                     try:
                         if reserve is not None:reserve()
                         result=self._request_unfenced(method,url,headers,body,

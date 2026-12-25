@@ -279,6 +279,10 @@ class ResponseLimitExceeded(PixivReadError):
     message = "Response limit exceeded"
 
 
+class _HeaderLimitExceeded(ResponseLimitExceeded):
+    """The header budget was exhausted before any body was read."""
+
+
 class UgoiraResponseLimitExceeded(ResponseLimitExceeded):
     """The bounded ugoira archive response was too large."""
 
@@ -666,6 +670,49 @@ def _validate_destination(url: str, kind: str) -> None:
         raise DestinationRejected() from None
 
 
+HOME_BODY_KINDS = ('logged_in', 'logged_in_widget', 'logged_out', 'strong', 'widget', 'widget_login',
+                   'jsd', 'unreadable', 'oversized', 'truncated', 'empty', 'other')
+_HOME_WIDGET_KINDS = frozenset(('widget', 'widget_login', 'logged_in_widget'))
+
+
+def classify_home(status, body, *, durable=False):
+    """The single decision for a Pixiv home (/) response.
+
+    Returns 'permanent' (durable STOP), 'hold' (this process only), 'fail' (the
+    ordinary HTTP/transport failure), 'unauth' (logged out) or 'ok'. A status
+    other than 200 with any verification widget is never ok, fail or unauth.
+    """
+    if body not in HOME_BODY_KINDS:
+        raise ValueError('unknown home body kind')
+    if body == 'strong' or durable or status in (401, 403):
+        return 'permanent'
+    if status == 200:
+        if body in ('logged_in', 'logged_in_widget'):
+            return 'ok'
+        if body in ('logged_out', 'widget_login'):
+            return 'unauth'
+        if body == 'truncated':
+            return 'fail'
+        return 'hold'
+    if body in _HOME_WIDGET_KINDS or body in ('unreadable', 'oversized'):
+        return 'hold'
+    return 'fail'
+
+
+def _home_gzip_prefix(data, *, cut):
+    """Distinguish an interrupted error response from a deliberate prefix cut."""
+    if not data:
+        return b'', 'empty'
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        output = decoder.decompress(data, PREFIX_LIMIT)
+    except zlib.error:
+        return b'', 'unreadable'
+    if not decoder.eof and not cut and len(output) < PREFIX_LIMIT:
+        return output, 'truncated'
+    return output, None if output else 'empty'
+
+
 @dataclass(frozen=True)
 class _ReadResponse:
     body: bytes = field(repr=False)
@@ -687,17 +734,22 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         _EarlyObservedHTTPResponse._observe_stop(403)
         raise HTTPStatusRejected(403)
 
+    def home_decide(body):
+        outcome = classify_home(status, body)
+        if outcome == 'permanent':
+            challenge()
+        if outcome == 'hold':
+            home_verification.hold(status if error_only else None)
+
     inspect = expected is not None and not verify_framing
     if inspect and challenge_headers(status, headers):
         challenge()
-    if expected == 'home' and 300 <= status < 400 and _LOGIN_TARGET.fullmatch(headers.get('Location', '').strip()):
-        raise AuthenticationMissing()
     if sum(len(str(k)) + len(str(v)) for k, v in headers.items()) > MAX_HEADER_BYTES:
-        raise ResponseLimitExceeded()
+        raise _HeaderLimitExceeded()
     encoding = headers.get("Content-Encoding", "").strip().lower()
     if len(getattr(headers, "get_all", lambda *_: [])("Content-Encoding", [])) > 1:
         if expected == 'home':
-            home_verification.hold(status if error_only else None)
+            home_decide('unreadable')
         raise ResponseRejected()
     length = headers.get("Content-Length")
     if verify_framing:
@@ -715,10 +767,8 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     oversized = length is not None and length > limit
     # Some home responses arrive compressed even with the CSRF request's
     # identity preference. Apply the same wire and expansion limits as JSON.
-    home_html = (expected == 'home' and headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
-                 in ('text/html', 'application/xhtml+xml'))
     gzip_ok = (encoding == "gzip" and request is not None
-               and (home_html or request.get_header("Accept-encoding") == "gzip"))
+               and (expected == 'home' or request.get_header("Accept-encoding") == "gzip"))
     unsupported = encoding not in ("", "identity") and not gzip_ok
     probe = error_only or oversized or unsupported
     if probe and not inspect:
@@ -738,14 +788,17 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     cap = PREFIX_LIMIT if probe else limit + 1
     checked = not inspect
     expect_json = expected in ('json', 'shaft')
-    home_prefix = None
+    gzip_failure = None
     home_widget = False
 
     def inspect_prefix():
-        nonlocal checked, home_widget, home_prefix
+        nonlocal checked, home_widget, gzip_failure
         checked = True
         if probe:
-            prefix = decode_prefix(data.getvalue(), encoding)
+            if expected == 'home' and encoding == 'gzip':
+                prefix, gzip_failure = _home_gzip_prefix(data.getvalue(), cut=wire_bytes >= cap)
+            else:
+                prefix = decode_prefix(data.getvalue(), encoding)
             if not is_html(prefix, headers, expect_json=expect_json):
                 return False
         else:
@@ -756,8 +809,7 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         strong, widget, placeholder = verification_markers(prefix)
         if expected == 'home':
             if strong:
-                challenge()
-            home_prefix = prefix
+                home_decide('strong')
             home_widget = widget or placeholder
             return False
         if strong or widget or placeholder or status == 200:
@@ -818,21 +870,22 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
         if not checked:
             inspect_prefix()
     if expected == 'home':
-        if oversized or unsupported or data.tell() > limit or wire_bytes > limit:
-            home_verification.hold(status if error_only else None)
+        if error_only and length is not None and wire_bytes < min(length, cap):
+            return b''
+        if oversized or data.tell() > limit or wire_bytes > limit:
+            home_decide('oversized')
+        if unsupported:
+            home_decide('unreadable')
         if error_only:
             # Only a complete read (or a deliberate prefix cut) can establish
             # ambiguity. An interrupted error body retains its HTTP failure.
-            if length is not None and wire_bytes < min(length, cap):
-                return b''
-            if encoding == 'gzip' and not decode_prefix(data.getvalue(), encoding):
-                home_verification.hold(status)
-            if home_widget and not _recognized_home(home_prefix, prefix=True):
-                home_verification.hold(status)
+            home_decide(gzip_failure or ('widget' if home_widget else 'other'))
+            if 300 <= status < 400 and _LOGIN_TARGET.fullmatch(headers.get('Location', '').strip()):
+                raise AuthenticationMissing()
         elif length is not None and wire_bytes != length:
             raise IncompleteRead(b'')
-        elif decoder is not None and (not decoder.eof or decoder.unused_data):
-            home_verification.hold()
+        elif decoder is not None and (not decoder.eof or not data.tell()):
+            raise IncompleteRead(b'')
     if error_only:
         return b''
     if oversized or data.tell() > limit or wire_bytes > limit:
@@ -844,8 +897,9 @@ def _read_bounded_body(response, headers, request, limit, deadline, owner, *, ve
     if getattr(response, "length", None) not in (None, 0):
         raise ResponseRejected()
     # The logged-in record can follow a widget beyond the inspected prefix.
-    if expected == 'home' and (home_html or home_prefix is not None) and not _recognized_home(data.getvalue()):
-        home_verification.hold()
+    if expected == 'home':
+        # Every 200 home, HTML or not, must be a recognized home (or it is held).
+        home_decide(_home_body_kind(data.getvalue(), widget=home_widget))
     return data.getvalue()
 
 
@@ -881,7 +935,8 @@ def _read_response(opener, request: Request, timeout: float,
         from .request_policy import durable_stop_status
         if status == 429 and owner is None:
             observe_retry_after(headers)
-        if (type(status) is not int or not 300 <= status <= 599
+        minimum = 201 if expected == 'home' else 300
+        if (type(status) is not int or not minimum <= status <= 599
                 or durable_stop_status(status) or stream is None or headers is None):
             return
         try:
@@ -920,6 +975,8 @@ def _read_response(opener, request: Request, timeout: float,
             try:
                 data = _read_bounded_body(response, headers, request, limit, deadline, owner,
                                           expected=expected, observe_status=observe_status)
+            except _HeaderLimitExceeded:
+                raise
             except (ResponseLimitExceeded, zlib.error):
                 if expected == 'home':
                     home_verification.hold()
@@ -1246,28 +1303,31 @@ def _parse_home(data: bytes, *, prefix=False) -> _UserDataParser:
         raise AuthenticationMissing() from None
 
 
-def _recognized_home(data: bytes, *, prefix=False) -> bool:
+def _home_body_kind(data: bytes, *, widget):
+    if not data.strip():
+        return 'empty'
     try:
-        parser = _parse_home(data, prefix=prefix)
-        if parser.login_link:
-            return True
+        parser = _parse_home(data)
         try:
-            return bool(_parsed_identity(parser))
+            _parsed_identity(parser)
+            return 'logged_in_widget' if widget else 'logged_in'
         except AuthenticationMissing:
             pass
+        if parser.login_link:
+            return 'widget_login' if widget else 'logged_out'
         if not parser.malformed and len(parser.matches) == 1 and not parser.scripts:
             record = _identity_json(parser.matches[0])
             if type(record) is dict and record.get('userData', False) is None:
-                return True
+                return 'logged_out'
         if not parser.malformed and len(parser.scripts) == 1 and not parser.matches:
             record = _identity_json(parser.scripts[0])
             props = record.get('props') if type(record) is dict else None
             page = props.get('pageProps') if type(props) is dict else None
             if type(page) is dict and page.get('isLoggedIn') is False:
-                return True
-        return False
+                return 'logged_out'
     except (AuthenticationMissing, ValueError, RecursionError):
-        return False
+        pass
+    return 'widget' if widget else 'other'
 
 
 def _identity_from_home(data: bytes) -> str:

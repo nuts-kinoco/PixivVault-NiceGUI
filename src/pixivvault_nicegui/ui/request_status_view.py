@@ -42,9 +42,19 @@ _RATE_STOP_PAST = ('再起動後も、過去に記録した通信停止は残り
                    'サーバー指定の待機期限も有効です。自動再送は行いません。')
 
 
+_VERIFICATION_429 = ('HTTP 429 の応答で認証が必要な可能性があるため、通信を保留しています。'
+                     '指定待機時間（Retry-After）が過ぎてから、設定で認証を確認してください。')
+_RETRY_AFTER = ('HTTP 429 の指定待機時間（Retry-After）があるため、今回の操作を中止しました。'
+                '指定時刻を過ぎれば、再起動せずに手動で再開できます。')
+
+
 def _rate_stop_reason(record):
     attempt, limit = record['attempt'], record['limit']
     cause = record.get('stop_cause')
+    if cause == 'retry_after':
+        return _RETRY_AFTER
+    if cause == 'verification_429':
+        return _VERIFICATION_429
     if cause == 'shared_limit' or cause is None and attempt < limit:
         return (f'今回のHTTP 429: この操作の試行 {attempt}/{limit}（この回は送信前に停止）。'
                 '別の取得処理が429の試行上限に達したため、通信を止めています。'
@@ -69,7 +79,8 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
     cancelled_added = False
     for record in records:
         if record.get('stop_cause') == 'verification_pending':
-            messages.append(job_failure_text('verification_pending'))
+            messages.append(_VERIFICATION_429 if record.get('remaining_seconds', 0) > 0
+                            else job_failure_text('verification_pending'))
             continue
         if is_pinned_notice(record) and record.get('notice_id') in acknowledged:
             if record.get('stop_cause') == 'durable_gate':
@@ -111,11 +122,9 @@ def retry_status_text(records, *, acknowledged=(), limit=3, countdown=True, comp
         elif phase == 'stopped' and record.get('stop_cause') == 'retry_pending':
             messages.append(job_failure_text('retry_pending'))
         elif phase == 'stopped' and record.get('stop_cause') == 'verification_429':
-            messages.append('HTTP 429 の応答で認証が必要な可能性があるため、再試行を中止しました。'
-                            '時間を置き、アプリを再起動してから手動で確認してください。')
+            messages.append(_VERIFICATION_429)
         elif phase == 'stopped' and record.get('stop_cause') == 'retry_after':
-            messages.append('HTTP 429 の指定待機時間（Retry-After）が処理期限を超えるため、通信を停止しました。'
-                            '再起動しても指定時刻までは送信できません。時間を置いて手動で再開してください。')
+            messages.append(_RETRY_AFTER)
         elif phase=='stopped' and status==429:
             messages.append(_rate_stop_reason(record) + VIEWING_SCOPE + (_RATE_STOP_NEXT if compact else
                             _RATE_STOP_SCOPE + _RATE_STOP_NEXT + _RATE_STOP_PAST))
@@ -142,7 +151,8 @@ def _stop_heading(record):
     # The header has only one line; keep codes, scope and counters in the disclosure.
     cause = record.get('stop_cause')
     if cause == 'verification_pending':
-        return '通信保留中。設定で認証を確認'
+        return ('通信保留中。待機後に設定で認証を確認' if record.get('remaining_seconds', 0) > 0
+                else '通信保留中。設定で認証を確認')
     if cause == 'gate_busy':
         return '通信記録を使用中。お待ちください'
     if cause == 'gate_unverified':

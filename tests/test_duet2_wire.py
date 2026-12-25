@@ -12,7 +12,7 @@ import pytest
 
 from pixivvault_nicegui import external_vault_transport as vault
 from pixivvault_nicegui.managed_network_stop_gate import ManagedNetworkStopped, RetryAfterPending
-from pixivvault_nicegui.pixiv_read_client import HTTPStatusRejected, PixivReadError
+from pixivvault_nicegui.pixiv_read_client import HomeVerificationPending, HTTPStatusRejected, PixivReadError
 from pixivvault_nicegui.pixiv_write_client import PixivWriteClient
 from pixivvault_nicegui.ui.request_status_view import retry_status_text
 from stage5_generated_shared_owner import generated_shared_scope
@@ -129,8 +129,9 @@ def test_bounded_429_survives_new_process_without_making_stop_permanent(tmp_path
 
     with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
         reader.set_retry_policy(retry_policy(3))
-        with pytest.raises(HTTPStatusRejected):
+        with pytest.raises(RetryAfterPending) as refusal:
             reader._get(*READS['api'], deadline=time.monotonic() + 30)
+        assert 0 < refusal.value.remaining <= 600
         assert len(paths) == 1 and not shared.snapshot().blocked
         root = shared.path.parent
     script = """
@@ -165,7 +166,10 @@ def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch
         with pytest.raises(HTTPStatusRejected) as failed:
             reader.require_identity()
         assert failed.value.status_code == status and paths == ['/']
-        assert policy._rate_stopped == (status == 429)
+        assert not policy._rate_stopped
+        with pytest.raises(HomeVerificationPending):
+            policy.require_new_send_open()
+        assert paths == ['/']
         local.require_allowed()
         shared.require_allowed()
 
@@ -352,11 +356,14 @@ def test_get_next_send(tmp_path, monkeypatch, route, header, minimum):
         if len(sends) == 1:
             headers = f'Date: {formatdate(1000, usegmt=True)}\r\nrEtRy-AfTeR: {header}\r\n'
             return 429, 'application/json', b'{}', {'headers': headers}
+        if route == 'home':
+            return 200, 'text/html', HOME, {}
         return 200, 'application/octet-stream', b'{}', {}
 
     with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
         reader.set_retry_policy(policy)
-        assert reader._get(*READS[route], deadline=time.monotonic() + 120) == b'{}'
+        expected = HOME if route == 'home' else b'{}'
+        assert reader._get(*READS[route], deadline=time.monotonic() + 120) == expected
         assert len(sends) == 2 and sends[1] - sends[0] == pytest.approx(minimum)
         local.require_allowed()
         shared.require_allowed()
@@ -373,7 +380,8 @@ def test_server_wait_exceeds_operation(tmp_path, monkeypatch, header):
         for _ in range(2):
             with pytest.raises(PixivReadError):
                 reader._get(*READS['api'], deadline=time.monotonic() + 120)
-        assert len(paths) == 1 and policy._rate_stopped
+        assert len(paths) == 1 and not policy._rate_stopped
+        assert policy._rate_wait_remaining() == (3600 if header == '3600' else 86400)
         assert 'Retry-After' in retry_status_text(policy.progress_snapshot())
 
 

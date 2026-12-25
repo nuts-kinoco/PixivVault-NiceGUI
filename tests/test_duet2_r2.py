@@ -50,7 +50,7 @@ BOUNDARY = HOME + WIDGET + b' ' * (PREFIX_LIMIT - len(HOME + WIDGET) - 1) + '絵
     (200, WIDGET + b'<script>location.replace("https://accounts.pixiv.net/login");</script>',
      {}, AuthenticationMissing),
     (302, b'', {'headers': 'Location: /en/login\r\n'}, AuthenticationMissing),
-    (503, BOUNDARY, {}, HTTPStatusRejected),
+    (503, BOUNDARY.replace(WIDGET, b' ' * len(WIDGET)), {}, HTTPStatusRejected),
     (500, JSD, {}, HTTPStatusRejected),
     (503, b'<html>unavailable</html>', {}, HTTPStatusRejected),
     (200, WIDGET, {'interrupt': True}, PixivReadError),

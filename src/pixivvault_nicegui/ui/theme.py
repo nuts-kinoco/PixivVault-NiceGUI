@@ -907,6 +907,10 @@ CSS += """
   order:1; flex-basis:100%;
 }
 .pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] .pv-learning-judgment-controls { grid-row:5; }
+@media (max-height:755px) {
+  /* Leave all four judgments visible below the wrapped stop notice. */
+  .pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] { row-gap:3px; }
+}
 .pv-learning.pv-tone-learning .pv-trend-layout[data-mode=rail][data-stage=art] .pv-learning-art-stage {
   grid-column:1 / 2; grid-row:1 / 6; position:absolute; inset:0 auto auto 0;
   width:100%; height:var(--pv-learning-stage-height,100%); max-height:none;
