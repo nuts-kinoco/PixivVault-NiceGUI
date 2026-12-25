@@ -134,6 +134,6 @@ class DownloadEstimator:
         incomplete = bool(authors or selection.visibility or len(works) - verified - new
                           or any(count is None for count in counts.values()))
         size = (round(new_pages * self._sample_bytes / self._sample_count)
-                if self._sample_count else None)
+                if self._sample_count and (new_pages or not incomplete) else None)
         return DownloadEstimate(len(authors), len(works), verified, len(works) - verified - new,
                                 new, not authors and not selection.visibility, new_pages, size, incomplete)
