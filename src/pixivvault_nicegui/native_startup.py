@@ -1605,8 +1605,9 @@ def _offline_folder_locked(binding):
     from .fs_paths import path_entry_exists
     from .managed_network_stop_history_readonly import read_existing_stop_history_readonly
     from .managed_network_stop_startup import _LOCAL_GATE, require_ungated_history
-    from .managed_network_stop_gate import ManagedNetworkGateStorageError
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError, _retry_clocks
     from .native_profile import NativeProfileError, NativeProfileReferenceUnavailable
+    from .retry_after import retry_remaining
     try:
         try:
             sources = binding.create_migration_service().configured_sources()
@@ -1621,6 +1622,11 @@ def _offline_folder_locked(binding):
             if selected is None and not path_entry_exists(root / _LOCAL_GATE):
                 require_ungated_history(root)
                 continue
+            # An unblocked history can still hold a wait that has not expired.
+            # Leaving this folder would drop that deadline.
+            if any(retry_remaining(root / _LOCAL_GATE, shaft, _retry_clocks(), readonly=True) > 0
+                   for shaft in (False, True)):
+                return True
             observation = read_existing_stop_history_readonly(root, owner_kind=kind)
             if observation.state != 'observed_unblocked':
                 return True
