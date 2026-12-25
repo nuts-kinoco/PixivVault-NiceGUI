@@ -89,6 +89,8 @@ class DownloadEstimatePanel:
         new = (f'約 {result.new} 件・不明（実行時に確定）' if result.pages_incomplete and not result.new_pages else f'約 {result.new} 件・約 {result.new_pages} 枚')
         if result.pages_incomplete and result.new_pages:
             new += '（残りは実行時に確定）'
+        if result.pages_incomplete and not result.new and not result.new_pages:
+            new = '不明（実行時に確定）'  # nothing is known yet; do not show it as zero
         size = '不明（実行時に確定）' if result.pages_incomplete and not result.new_pages else '不明'
         if result.estimated_bytes is not None:
             value = result.estimated_bytes
