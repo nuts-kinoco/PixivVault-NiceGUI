@@ -83,7 +83,7 @@ async def test_d3_estimate_tracks_latest_selection_without_fetching():
                 while '保存状態未確認 1 件' not in labels():
                     await asyncio.sleep(0.01)
             assert '新規の目安 不明（実行時に確定）' in labels()
-            assert '必要な容量の目安 不明' in labels()
+            assert '必要な容量の目安 不明（実行時に確定）' in labels()
             assert not any('通信回数' in label for label in labels())
             assert not services.accepted
             view.close()
