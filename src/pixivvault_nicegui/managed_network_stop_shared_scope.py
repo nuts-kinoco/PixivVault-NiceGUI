@@ -178,6 +178,10 @@ class SharedGetRecoveryPlan:
     def deferred_status(self):
         return _DEFERRED_STOP_RECORDS.get(self.marker)
 
+    @property
+    def observed_status(self):
+        return _OBSERVED_STOP_RECORDS.get(self.marker)
+
 
 def _cleanup_unverified(error):
     return bool(getattr(error, 'gate_cleanup_errors', ()) or getattr(error, 'cleanup_failed', False))
@@ -653,7 +657,7 @@ class ManagedUserNetworkStopScope:
             self._check_owner()
             self.gate.require_allowed()
 
-    def _recovery_plan_locked(self, *, require_presend=False):
+    def _recovery_plan_locked(self, *, require_presend=False, include_stopped=False):
         """Inspect an abandoned intent only while holding the ordinary GET lock."""
         self._check_owner()
         with self.gate._connection_locked() as conn:
@@ -664,14 +668,16 @@ class ManagedUserNetworkStopScope:
                 return error
             if require_presend and state.blocked:
                 return None
-            if state.status_code in (403, 429):
+            if not include_stopped and state.status_code in (403, 429):
                 raise stopped()
-        plan = self._inspect_inflight_locked(state, require_presend=require_presend)
+        plan = self._inspect_inflight_locked(state, require_presend=require_presend,
+                                             include_stopped=include_stopped)
         if plan is None and state.blocked:
             raise stopped()
         return plan
 
-    def _inspect_inflight_locked(self, state, *, require_presend=False, for_auth=False):
+    def _inspect_inflight_locked(self, state, *, require_presend=False, for_auth=False,
+                                 include_stopped=False):
         path = self.gate.inflight_path
         _reject_links(path)
         with _gate_storage_io('shared GET intent unavailable'):
@@ -710,13 +716,16 @@ class ManagedUserNetworkStopScope:
                         return None
                 else:
                     if observed in (403, 429):
-                        raise ManagedNetworkStopped(observed, authority='shared')
-                    if marker not in _ACKNOWLEDGEABLE_GET_RECORDS:
+                        # Matching committed responses already have an auth path.
+                        if not include_stopped or observed == state.status_code:
+                            raise ManagedNetworkStopped(observed, authority='shared')
+                    elif marker not in _ACKNOWLEDGEABLE_GET_RECORDS:
                         raise ManagedNetworkGateStorageError('shared GET outcome was not classified')
             if (_file_identity(path) != identity or path.stat().st_mtime_ns != info.st_mtime_ns):
                 raise ManagedNetworkGateStorageError('shared GET intent changed')
+            status = state.status_code if state.status_code in (403, 429) else observed or state.status_code
             return SharedGetRecoveryPlan(identity, info.st_mtime_ns, state.revision,
-                                         state.status_code or observed, marker, producer)
+                                         status, marker, producer)
         except OSError:
             raise ManagedNetworkGateStorageError('shared GET intent unavailable') from None
 
@@ -744,11 +753,11 @@ class ManagedUserNetworkStopScope:
                 self.gate.inflight_path.unlink()
             return True
 
-    def preview_uncertain_get_recovery(self):
+    def preview_uncertain_get_recovery(self, *, include_stopped=False):
         # An active GET holds this same cross-process lock: it cannot be
         # mistaken for an abandoned intent, even by a second app instance.
         with self.gate._exclusive(wait_for_cdn=False):
-            return self._recovery_plan_locked()
+            return self._recovery_plan_locked(include_stopped=include_stopped)
 
     def auth_stop_available(self):
         """Read-only settings hint. Confirmation repeats this check under both locks."""
@@ -762,13 +771,13 @@ class ManagedUserNetworkStopScope:
         if type(plan) is not SharedGetRecoveryPlan or confirmed is not True:
             raise ValueError('explicit shared GET recovery confirmation required')
         with self.gate._exclusive(wait_for_cdn=False):
-            if self._recovery_plan_locked() != plan:
+            if self._recovery_plan_locked(include_stopped=plan.stop_status in (403, 429)) != plan:
                 raise ManagedNetworkGateStorageError('shared GET recovery preview changed')
             self._check_owner()
-            if plan.stop_status == 401:
-                # The marker can be the only durable evidence of a failed 401
-                # commit. Restore that STOP before allowing its H2 workflow.
-                self.gate._trip_locked(401)
+            if plan.observed_status is not None:
+                # Commit only a recorded response. A pending/deferred marker
+                # says nothing about the outcome and cannot change the latch.
+                self.gate._trip_locked(plan.observed_status)
             self._archive_get_locked()
 
     def _archive_get_locked(self):

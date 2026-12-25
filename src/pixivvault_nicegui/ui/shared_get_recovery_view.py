@@ -76,16 +76,14 @@ class SharedGetRecoveryView:
                     'w-full pv-settings-expansion').props(
                     'dense header-class=pv-focus-ring data-testid=shared-get-recovery-failure-details')
                 self.failure_details.set_visibility(False)
-                self.instructions = ui.label(
-                    '前の送信結果は不明なままです。記録を退避しても、取得停止の解除や自動再送は行いません。'
-                ).classes('pv-subtitle')
+                self.instructions = ui.label('').classes('pv-subtitle')
                 with ui.expansion('詳しい説明', value=False).classes('w-full pv-settings-expansion').props(
                         'dense header-class=pv-focus-ring data-testid=shared-get-recovery-constraints') as self.constraints:
                     ui.label('他のPixivVaultで取得が動いていないことを確認してください。'
                              '記録済みのHTTP 401・403・429によるSTOPは解除しません。'
                              '今回の429の設定待機・再試行や、試行上限による起動中の停止も解除しません。'
                              ).classes('pv-field-hint')
-                self.acknowledge = ui.checkbox('他の取得処理が動いていないことと、前の結果が不明なままであることを確認しました',
+                self.acknowledge = ui.checkbox('他の取得処理が動いていないことと、退避する記録の内容を確認しました',
                     on_change=lambda _: self.sync()).props('dense data-testid=shared-get-recovery-ack').classes('pv-hit28')
                 with dialog_actions():
                     self.cancel_button = secondary_button('閉じる', self.cancel, testid='shared-get-recovery-cancel')
@@ -197,6 +195,8 @@ class SharedGetRecoveryView:
                 message += (FORBIDDEN_REASON + viewing + '「取得停止の確認・回復」は状態の確認用です。停止履歴を消さず、ログイン情報とアクセス権の確認を依頼してください。')
             elif error.status_code == 401:
                 message += viewing
+            if error.status_code in (403, 429) and self.can_check_auth and not can_check_auth:
+                message += '「取得停止の確認・回復」で中断した記録の退避が表示されたら、内容を確認して退避してください。'
             if can_check_auth:
                 message += AUTH_RECOVERY
             return message
@@ -245,11 +245,16 @@ class SharedGetRecoveryView:
         self.sync()
         try:
             try:
-                plan = await asyncio.to_thread(self.scope.preview_uncertain_get_recovery)
+                # Only an explicit opening with a settings confirmation route
+                # can offer this step. A standalone STOP inspector stays read-only.
+                options = {'include_stopped': True} if self.can_check_auth else {}
+                plan = await asyncio.to_thread(self.scope.preview_uncertain_get_recovery, **options)
                 message = '中断された取得の記録はありません。回復操作は不要です。'
                 if plan is not None:
                     message = (_UNCLASSIFIED_MESSAGE if plan.deferred_status else
                                '他のPixivVaultで取得が動いていないことを確認してください。')
+                    if getattr(plan, 'stop_status', None) in (403, 429):
+                        message = '記録を退避しても通信停止は続きます。退避後、待機時間が過ぎてから設定で認証を確認してください。'
                 if getattr(self.request_policy, '_rate_stopped', False):
                     message += ' ' + PROCESS_RATE_STOP_MESSAGE
             except Exception as error:
@@ -258,6 +263,10 @@ class SharedGetRecoveryView:
                 plan, message = None, self.failure_message(error, can_check_auth=can_check)
             if not self.closed:
                 self.plan = plan
+                if plan is not None:
+                    observed = getattr(plan, 'observed_status', None)
+                    outcome = f'HTTP {observed} の応答が記録されています。' if observed else '前の送信結果は不明なままです。'
+                    self.instructions.set_text(outcome + '記録を退避しても、取得停止の解除や自動再送は行いません。')
                 self._show_notice(message, stop_code, can_check_auth=can_check)
         finally:
             self.busy = False
@@ -276,8 +285,10 @@ class SharedGetRecoveryView:
         try:
             await asyncio.to_thread(self.scope.recover_uncertain_get, plan, confirmed=True)
             recovered = True
-            if getattr(plan, 'stop_status', None) == 401:
-                message = '送信中の記録を退避しました。認証エラーによる停止は続いています。'
+            if getattr(plan, 'stop_status', None) in (401, 403, 429):
+                message = ('送信中の記録を退避しました。認証エラーによる停止は続いています。'
+                           if plan.stop_status == 401 else
+                           '送信中の記録を退避しました。通信停止は続いています。待機時間が過ぎてから、')
                 if await self._check_auth_availability():
                     message += '設定で「選択したCookieの認証を確認」を押してください。'
                 else:

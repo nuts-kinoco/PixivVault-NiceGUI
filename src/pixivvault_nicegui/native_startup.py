@@ -546,6 +546,10 @@ class NativeProfileBinding:
         return view
 
     def create_migration_service(self):
+        owner = getattr(self, 'legacy_migration_owner', None)
+        if owner is not None:
+            from .managed_stop_legacy import LegacyStopEnrollment
+            return LegacyStopEnrollment(self.store, self.managed_network_stop_scope, owner)
         from .managed_stop_migration import StopMigrationService
         return StopMigrationService(self.store)
 
@@ -1585,6 +1589,26 @@ class NativeProfileBinding:
         self.store.close()
 
 
+def _offline_folder_locked(binding):
+    owner = binding.shared_network_stop_scope
+    if owner is not None:
+        return bool(getattr(owner, '_startup_histories', ()))
+    if getattr(binding.launch_snapshot, 'save_parent', None) is None:
+        return False
+    # A missing Cookie or reference can bring up offline settings before
+    # either authority is opened. Do not detach an unexamined media STOP.
+    from .managed_network_stop_startup import require_ungated_history
+    from .managed_network_stop_gate import ManagedNetworkGateStorageError
+    from .native_profile import NativeProfileError
+    try:
+        for kind, root in binding.create_migration_service().configured_sources():
+            if kind != 'native':
+                require_ungated_history(root)
+    except (OSError, NativeProfileError, ManagedNetworkGateStorageError):
+        return True
+    return False
+
+
 def register_profile_recovery(binding, *, cookie_rejected=False,
                               stop_migration_required=False, stop_gate_busy=False,
                               stop_get_uncertain=False, legacy_v5_uncertain=False,
@@ -1642,6 +1666,8 @@ def register_profile_recovery(binding, *, cookie_rejected=False,
                     can_check_auth=allow_manual_auth, can_browse=False)
                 ui.context.client.on_delete(recovery.close)
             view = binding.create_view(allow_auth=allow_manual_auth)
+            if stop_migration_required or stop_gate_busy or _offline_folder_locked(binding):
+                view.lock_save_parent = True
             # Saving a Cookie here must not start an automatic authentication GET.
             view.on_saved = None
             for callback in ('save_profile_settings', 'change_save_folder', 'recover_folder_queue',

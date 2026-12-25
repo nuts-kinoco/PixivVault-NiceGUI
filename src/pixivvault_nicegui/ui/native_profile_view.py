@@ -46,6 +46,7 @@ class NativeProfileView:
         self.auto_switch = None
         self.verify_auth = verify_auth
         self.reserve_auth_button = False
+        self.lock_save_parent = False
         self.recovery_available = None
         self.recovery_observed = None
         self.auth_actions = None
@@ -267,12 +268,13 @@ class NativeProfileView:
                         with ui.row().classes('pv-toolbar pv-compact-toolbar'):
                             self.folder_button = secondary_button('保存先を変更', choose_folder, icon='folder_open',
                                 outline=True, testid='native-profile-pick-folder')
-                            self.folder_button.set_enabled(self.pick_folder is not None and self.snapshot is not None)
+                            self.folder_button.set_enabled(not self.lock_save_parent and self.pick_folder is not None and self.snapshot is not None)
                             async def clear_folder():
                                 if self._epoch == epoch:
                                     await self.clear_folder()
                             secondary_button('選択解除', clear_folder,
-                                outline=True, testid='native-profile-clear-folder').set_enabled(self.snapshot is not None)
+                                outline=True, testid='native-profile-clear-folder').set_enabled(
+                                    not self.lock_save_parent and self.snapshot is not None)
                         if self.move_profile_storage is not None:
                             self.move_storage_button = secondary_button(
                                 '保存済みの作品をまとめて移す…', choose_storage_move, icon='drive_file_move',
@@ -435,7 +437,8 @@ class NativeProfileView:
         if self.cookie_button is not None:
             self.cookie_button.set_enabled(self.snapshot is not None and self.pick_file is not None and not self._picking and not self._busy and self._active)
         if self.folder_button is not None:
-            self.folder_button.set_enabled(self.snapshot is not None and self.pick_folder is not None and not self._picking and not self._busy and self._active)
+            self.folder_button.set_enabled(not self.lock_save_parent and self.snapshot is not None
+                                           and self.pick_folder is not None and not self._picking and not self._busy and self._active)
         if self.move_storage_button is not None:
             self.move_storage_button.set_enabled(
                 self.snapshot is not None and self.snapshot.save_parent is not None
@@ -497,6 +500,8 @@ class NativeProfileView:
         self._sync_values()
 
     async def choose_folder(self) -> None:
+        if self.lock_save_parent:
+            return
         value = await self._choose(self.pick_folder)
         if value is None or self.snapshot is None or not self._active:
             return
@@ -754,7 +759,7 @@ class NativeProfileView:
             self._sync_values()
 
     async def clear_folder(self) -> None:
-        if self.snapshot is not None and self._active and not self.editing_busy:
+        if not self.lock_save_parent and self.snapshot is not None and self._active and not self.editing_busy:
             self.draft_parent = None
             await self._save_folder()
 
@@ -800,6 +805,9 @@ class NativeProfileView:
 
     def _persist(self, changes):
         if self.snapshot is None or not self._can_edit():
+            return None
+        if self.lock_save_parent and changes.get('save_parent', self.snapshot.save_parent) != self.snapshot.save_parent:
+            self.status.set_text('停止履歴を確認するまで保存先を変更できません。')
             return None
         if changes.get('similarity_model_file', self.snapshot.similarity_model_file) is None:
             # The setting controlling automatic analysis lives in preferences.

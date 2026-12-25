@@ -150,6 +150,7 @@ class _Target:
     read_owner: Callable[[], bytes | None] | None = None
     verify_sidecars: Callable[[], None] | None = None
     source_gate: object = None
+    resolved_history: Callable[[int], bool] | None = None
 
     def fingerprint(self):
         try:
@@ -256,6 +257,8 @@ class _Target:
         except gate_files.ManagedNetworkStopped as stopped:
             status = stopped.status_code
             cleanup_unverified = cleanup_unverified or bool(getattr(stopped, 'gate_cleanup_errors', ()))
+            if not cleanup_unverified and self.resolved_history is not None and self.resolved_history(status):
+                status = None
         except _FAILURES:
             if status is None and not inflight and not fingerprint.admission_refused:
                 raise
@@ -316,8 +319,14 @@ def _targets(scope, authority):
             _admission_check(_verify_selected_history, root, kind, root_id, database, db_id, lock, lock_id)
             return owner_stamp
 
+        def resolved_history(status, root=root, item=(kind, root_id, db_id, lock_id)):
+            from .managed_stop_legacy import evidence, resolved
+            return resolved(scope, evidence(scope, root, item, status),
+                            observed_revision=gate._observed_revision)
+
         yield _Target(authority, database, lock, db_id, lock_id, verify_history,
-                      verify_sidecars=lambda root=root: _reject_pending_history(root), source_gate=gate)
+                      verify_sidecars=lambda root=root: _reject_pending_history(root), source_gate=gate,
+                      resolved_history=resolved_history)
 
 
 @gate_observation()
