@@ -461,7 +461,9 @@ class NativeProfileActivation:
             if original.save_parent is not None and destination != original.save_parent:
                 # A folder change cannot create a new admission path around a
                 # STOP or an unconfirmed shared request.
-                binding.managed_network_stop_scope.require_allowed()
+                from .managed_network_stop_startup import selected_history_guard
+                with selected_history_guard(binding.shared_network_stop_scope):
+                    binding.managed_network_stop_scope.require_allowed()
             if destination is not None:
                 retry_startup_lock(lambda: prepare_native_storage_binding(
                     binding.managed_network_stop_scope, destination),

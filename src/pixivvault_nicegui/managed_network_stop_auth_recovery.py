@@ -58,7 +58,8 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
     local, shared = scope.gate, shared_owner.gate
     _require_native_stop_owner(scope.root, scope.profile_identity)
     shared_owner._check_owner()
-    with (selected_history_guard(shared_owner, transfer_stop=False), local._exclusive(),
+    with (selected_history_guard(shared_owner, transfer_stop=False, auth_profile=scope) as histories,
+          local._exclusive(),
           shared._exclusive(), retry_owner(shared), ExitStack() as pins):
         checkpoint()
         _require_native_stop_owner(scope.root, scope.profile_identity)
@@ -68,6 +69,8 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
         # before archiving the previous evidence or changing either owner.
         for gate in (local, shared):
             gate._require_retry_elapsed()
+        for _, _, record in histories:
+            shared_state = shared._trip_locked(record['status'])
         if not local_state.blocked and not shared_state.blocked:
             with _report_stop_authority('shared'):
                 shared._no_inflight()
@@ -177,6 +180,12 @@ def recover_draft_auth(scope, shared_owner, cookie_file, save, checkpoint, commi
             _require_native_stop_owner(scope.root, scope.profile_identity)
             shared_owner._check_owner()
             shared._no_inflight()
+            if histories:
+                from .managed_stop_legacy import recheck_histories, record_resolution
+                recheck_histories(shared_owner, histories)
+                # Publish while both fences are still closed. A receipt only
+                # takes effect once the matching clear revision is durable.
+                record_resolution(shared_owner, histories, shared_state.revision + 1)
             local._advance_stop_locked(None)
             shared._advance_stop_locked(None)
         return uid

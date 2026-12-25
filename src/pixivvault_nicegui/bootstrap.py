@@ -1199,12 +1199,17 @@ def _run(config, argv, progress, owner_cleanup):
             nonlocal observed_shared_stop
             observed_shared_stop = scope
 
+        media = (config.pixiv_download_root, config.novel_download_root, config.ugoira_root)
+        if config.native and profile_scope is not None and snapshot.save_parent is not None:
+            # Removing the selected Cookie must not hide the old media gates.
+            from .native_profile import plan_storage
+            paths = plan_storage(snapshot, profile_scope.root)
+            media = tuple(paths[key] for key in ('pixiv_download_root', 'novel_download_root', 'ugoira_root'))
         return open_or_initialize_windows_user_stop(
-            selected_roots=(('images', config.pixiv_download_root),
-                            ('novel', config.novel_download_root),
-                            ('ugoira', config.ugoira_root)),
+            selected_roots=tuple(zip(('images', 'novel', 'ugoira'), media)),
             profile_scope=profile_scope, deadline=deadline, cancel=cancel,
-            previous_scope=observed_shared_stop, on_open=remember, validate_profile=validate_profile)
+            previous_scope=observed_shared_stop, on_open=remember, validate_profile=validate_profile,
+            review_legacy=config.native and profile_scope is not None)
 
     if config.profile_root is not None:
         from .native_profile import (NativeProfileStore, NativeProfileError, NativeProfileReferenceUnavailable,
@@ -1458,7 +1463,9 @@ def _run(config, argv, progress, owner_cleanup):
                 # Keep the offline settings page, with the bounded local cause.
                 from .native_auth_result import NativeAuthResult
                 from .managed_network_stop_shared_scope import SharedGetOutcomeUncertain
+                from .managed_stop_legacy import LegacyStopMigrationRequired
                 code = ('busy' if isinstance(gate_error, ManagedNetworkGateBusy) else
+                        'legacy_stop_migration' if isinstance(gate_error, LegacyStopMigrationRequired) else
                         'uncertain' if isinstance(gate_error, SharedGetOutcomeUncertain) else
                         'owner_absent' if isinstance(gate_error, SharedStopOwnerAbsent) else
                         'local_unavailable')
@@ -1466,6 +1473,8 @@ def _run(config, argv, progress, owner_cleanup):
                     print(NativeAuthResult(code).message, file=sys.stderr)
                     return 2
                 native_profile.auth_startup_result = NativeAuthResult(code)
+                if code == 'legacy_stop_migration':
+                    native_profile.legacy_migration_owner = observed_shared_stop
                 if code == 'busy':
                     native_profile.recheck_startup_stop = startup_stop_recheck
                 stop_recovery_required = True

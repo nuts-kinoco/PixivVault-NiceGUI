@@ -37,11 +37,18 @@ def verified_storage(scope,base):
 def verified_media(scope,root):
     root=Path(root)
     found=_association(scope,root.parent,strict=True)
-    if found is None:return False
-    owner,proof,association=found
-    records=[x for x in association['roots'] if x['root']==str(root.resolve())]
-    if len(records)!=1:return False
-    record=records[0]
+    owner = getattr(scope, 'shared_owner', None)
+    selected = dict(getattr(owner, '_startup_histories', ())).get(str(root.absolute()))
+    records = []
+    if found is not None:
+        owner,proof,association=found
+        records=[x for x in association['roots'] if x['root']==str(root.resolve())]
+    if len(records) == 1:
+        record = records[0]
+    elif not records and selected is not None:
+        record = dict(kind=selected[0], identity=selected[1], absent=False)
+    else:
+        return False
     from .managed_stop_migration import _FileLock, _FileLockBusy, _fingerprint
     try:
         _reject_links(root)
@@ -51,7 +58,7 @@ def verified_media(scope,root):
         gate=root/'.pixivvault-network-stop.sqlite3'
         sidecars=[gate.with_name(gate.name+s) for s in ('-journal','-wal','-shm')]
         if not gate.exists():
-            if (record['absent'] and not gate.with_name(gate.name+'.lock').exists()
+            if ((record['absent'] or record.get('ungated')) and not gate.with_name(gate.name+'.lock').exists()
                     and not any(p.exists() or p.is_symlink() for p in sidecars)):
                 return True
             raise ValueError()
@@ -59,7 +66,10 @@ def verified_media(scope,root):
         root_identity=_file_identity_directory(root)
         gate_identity=_file_identity(gate)
         lock_identity=_file_identity(lock)
-        if not record['absent']:
+        if not records:
+            if selected[2:] != (gate_identity, lock_identity):
+                raise ValueError()
+        elif not record['absent']:
             source=next(x for x in proof['sources'] if x['root']==str(root.resolve()))
             for f in source['files']:
                 if f['name'] in (gate.name,gate.name+'.lock') and _file_identity(root/f['name'])!=tuple(f['identity']):raise ValueError()
@@ -82,9 +92,14 @@ def verified_media(scope,root):
             after=(_fingerprint(gate),_fingerprint(lock,ticket))
             check_identity()
             if before!=after:raise ValueError()
+            from .managed_stop_legacy import enrolled, evidence, resolved
+            history = (record['kind'], root_identity, gate_identity, lock_identity)
+            item = evidence(owner, root, history, state[1])
+            if not records and not enrolled(owner, scope, root, item):
+                return False
             # A later local fatal STOP is never ignored, even for a root first
             # created after migration. Persist it monotonically in both fences.
-            if state[0]:
+            if state[0] and not resolved(owner, item):
                 scope.gate.trip(state[1]);owner.gate.trip(state[1])
             return True
         finally:ticket.close()
