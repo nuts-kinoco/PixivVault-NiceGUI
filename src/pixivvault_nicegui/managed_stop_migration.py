@@ -17,6 +17,7 @@ import sqlite3
 from threading import Event, Lock
 import uuid
 
+from .fs_paths import stop_history_path_key
 from .gate_refusal_state import record_gate_refusal
 from .managed_network_stop_gate import (
     ManagedNetworkGateStorageError, ManagedNetworkStopGate,
@@ -271,18 +272,23 @@ class StopMigrationService:
             self._require_no_pending()
             configured = self.configured_sources()
             inputs = configured + list(additional)
+            configured_keys = {(kind, stop_history_path_key(root)) for kind, root in configured}
+            included = {(kind, stop_history_path_key(root)) for kind, root in inputs}
             for _, old in self._records():
                 for value in old.get('inventory',[]):
-                    if (value['kind'],Path(value['root'])) not in inputs:
+                    item = value['kind'], stop_history_path_key(value['root'])
+                    if item not in included:
                         inputs.append((value['kind'],Path(value['root'])))
+                        included.add(item)
             unique = {}
             for kind, root in inputs:
                 from .test_owner_runtime import require_inside
                 require_inside(root)
-                media = kind != 'native' and (kind, root) in configured
+                media = kind != 'native' and (kind, stop_history_path_key(root)) in configured_keys
                 source = _collect(kind, root, absent=media and not Path(root).exists(), allow_ungated=media)
-                key = os.path.normcase(str(source.root))
-                if key in unique and unique[key].kind != kind: raise MigrationRejected('source_unverified')
+                key = stop_history_path_key(source.root)
+                if key in unique and (unique[key].kind != kind or unique[key].identity != source.identity):
+                    raise MigrationRejected('source_unverified')
                 unique[key] = source
             sources = tuple(unique.values())
             plan = MigrationPlan(sources, uuid.uuid4().hex, _now())
@@ -431,8 +437,8 @@ class StopMigrationService:
                 records_before=self._records()
                 if not fresh and not records_before:raise MigrationRejected('history_unverified')
                 self._require_no_pending()
-                covered={(x.kind,os.path.normcase(str(x.root))) for x in plan.sources}
-                if any((x['kind'],os.path.normcase(x['root'])) not in covered
+                covered={(x.kind,stop_history_path_key(x.root)) for x in plan.sources}
+                if any((x['kind'],stop_history_path_key(x['root'])) not in covered
                        for _,r in records_before for x in r.get('inventory',[])):
                     raise MigrationRejected('source_changed')
                 base=self.target_root.parent/'.pixivvault-stop-migrations'
@@ -508,13 +514,17 @@ class StopMigrationService:
                     from .native_profile import STORAGE_FOLDER,STORAGE_MARKER,STORAGE_IDENTITY,_owned_marker
                     base=snapshot.save_parent/STORAGE_FOLDER
                     _owned_marker(base,STORAGE_MARKER,STORAGE_IDENTITY)
-                    gate_id=next((m['identity'] for m in journal['native_moves'] if m['root']==str(self.store.root.resolve()) and Path(m['destination']).name==_GATE),None)
+                    profile_key = stop_history_path_key(self.store.root.resolve())
+                    gate_id=next((m['identity'] for m in journal['native_moves']
+                                  if stop_history_path_key(m['root']) == profile_key
+                                  and Path(m['destination']).name==_GATE),None)
                     if gate_id is None:gate_id=_file_identity(self.store.root/_GATE)
                     storage=[{'profile':str(self.store.root.resolve()),'profile_identity':_file_identity_directory(self.store.root),
                               'gate_identity':gate_id,'base':str(base.resolve()),'base_identity':_file_identity_directory(base),
                               'roots':[{ 'kind':x.kind,'root':str(x.root),'identity':x.identity,'absent':x.absent,
                                         **({'ungated': True} if x.ungated else {})}
-                                       for x in plan.sources if x.kind!='native' and x.root.parent==base]}]
+                                       for x in plan.sources if x.kind!='native'
+                                       and stop_history_path_key(x.root.parent) == stop_history_path_key(base)]}]
                 proof = {'schema':'pixivvault-stop-migration-v1','operation_id':result.operation_id,
                          'preview_token':plan.token,'preview_utc':plan.created_utc,
                          'confirmed_utc':_now(),'user_confirmed_complete':True,'sources':records,
@@ -593,7 +603,8 @@ class StopMigrationService:
             with self._exclusive():
                 for folder,journal in self._records():
                     path=folder/'journal.json';stage=folder/'owner'
-                    if journal.get('profile_root')!=str(self.store.root.resolve()):continue
+                    if stop_history_path_key(journal['profile_root']) != stop_history_path_key(self.store.root.resolve()):
+                        continue
                     if journal.get('profile_identity')!=list(_file_identity_directory(self.store.root)):
                         raise MigrationRejected('recovery_conflict')
                     if self.target_root.exists():

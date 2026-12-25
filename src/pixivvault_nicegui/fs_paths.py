@@ -18,6 +18,11 @@ def logical_path(path):
     return Path(value)
 
 
+def stop_history_path_key(path):
+    """Compare absolute STOP paths only. Ownership still requires identity checks."""
+    return os.path.normcase(str(logical_path(Path(path))))
+
+
 def path_entry_exists(path: Path) -> bool:
     """Treat only an actual missing directory entry as absence."""
     try:

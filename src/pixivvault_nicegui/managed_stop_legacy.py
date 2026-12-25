@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from uuid import uuid4
 
-from .fs_paths import path_entry_exists
+from .fs_paths import path_entry_exists, stop_history_path_key
 from .managed_network_stop_gate import (
     ManagedNetworkGateStorageError, RetryAfterPending, _file_identity, _gate_cleanup,
     _gate_storage_io, _reject_links,
@@ -77,8 +77,9 @@ def reviewed(owner, profile, root, record):
     found = _association(profile, root.parent, strict=True)
     if not found or found[0]._root_identity != owner._root_identity:
         return False
+    wanted = stop_history_path_key(root.resolve())
     for source in found[1]['sources']:
-        if (source['root'] == str(root.resolve()) and source['kind'] == record['kind']
+        if (stop_history_path_key(source['root']) == wanted and source['kind'] == record['kind']
                 and tuple(source['root_identity']) == record['root']):
             files = {item['name']: item for item in source['files']}
             return (_GATE in files and _GATE + '.lock' in files
@@ -157,7 +158,7 @@ class LegacyStopEnrollment(StopMigrationService):
         for kind, root in self.configured_sources():
             if kind != 'native':
                 if path_entry_exists(root / _GATE) or path_entry_exists(root / (_GATE + '.lock')):
-                    configured[str(root.absolute())] = kind
+                    configured[stop_history_path_key(root.absolute())] = kind, _file_identity_directory(root)
                 else:
                     require_ungated_history(root)
         if len(configured) != len(self.histories):
@@ -165,7 +166,7 @@ class LegacyStopEnrollment(StopMigrationService):
         sources = []
         for name, (kind, root_id, db_id, lock_id) in self.histories:
             root = Path(name)
-            if configured.get(name) != kind:
+            if configured.get(stop_history_path_key(name)) != (kind, root_id):
                 raise MigrationRejected('source_changed')
             require_native_storage_binding(self.profile, root)
             lock = root / (_GATE + '.lock')
@@ -215,7 +216,9 @@ class LegacyStopEnrollment(StopMigrationService):
                 if sources != plan.sources:
                     raise MigrationRejected('source_changed')
                 with self.store.pinned_snapshot() as snapshot:
-                    if any(s.root.parent.parent != snapshot.save_parent for s in sources):
+                    if any(snapshot.save_parent is None or
+                           stop_history_path_key(s.root.parent.parent) != stop_history_path_key(snapshot.save_parent)
+                           for s in sources):
                         raise MigrationRejected('source_changed')
                     additions = []
                     for source, (_, history) in zip(sources, self.histories, strict=True):
