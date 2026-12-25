@@ -62,31 +62,42 @@ def test_known_stop_pre_admission_is_transferred_despite_interruption(tmp_path, 
 
 
 def test_known_stop_transfer_outlives_interruption_while_gate_contended(tmp_path, monkeypatch):
-    from pixivvault_nicegui import managed_network_stop_gate
+    from pixivvault_nicegui import managed_network_stop_gate, request_policy
+    from pixivvault_nicegui import managed_network_stop_shared_transport as dual
+
     local, shared, _, cookie = generated_owners(tmp_path)
-    detected, held, release, done = Event(), Event(), Event(), Event()
+    detected, held, polled, done = Event(), Event(), Event(), Event()
     sends, outcome = [], []
     reader = create_shared_profile_reader(local, cookie, shared, transport=lambda *_: sends.append(True))
     reader._verified_identity = '55'
-    local.gate.trip(429)
+    revision = local.gate.trip(429).revision
     original_check = local.gate._require_open_locked
+    transfer = dual._transfer_known_stop
+    poll = request_policy.serial_get_checkpoint
+
     def detect():
         try:
             return original_check()
         except ManagedNetworkStopped:
             detected.set()
             raise
-    monkeypatch.setattr(local.gate, '_require_open_locked', detect)
-    original_trip = shared.trip
-    def trip(status):
+
+    def before_transfer(local_gate, shared_gate, stopped):
+        # The original request has unwound. Waiting in shared.trip would
+        # already hold the local lock for the revision check.
+        assert stopped.status_code == 429 and stopped.gate_revision == revision
         assert held.wait(3)
-        return original_trip(status)
-    monkeypatch.setattr(shared, 'trip', trip)
-    def holder():
-        assert detected.wait(3)
-        with managed_network_stop_gate._THREAD_LOCK:
-            held.set()
-            assert release.wait(4)
+        return transfer(local_gate, shared_gate, stopped)
+
+    def observe_poll(deadline=None):
+        poll(deadline)
+        if held.is_set():
+            polled.set()
+
+    monkeypatch.setattr(local.gate, '_require_open_locked', detect)
+    monkeypatch.setattr(dual, '_transfer_known_stop', before_transfer)
+    monkeypatch.setattr(request_policy, 'serial_get_checkpoint', observe_poll)
+
     def fetch():
         def checkpoint():
             if detected.is_set():
@@ -98,19 +109,20 @@ def test_known_stop_transfer_outlives_interruption_while_gate_contended(tmp_path
             outcome.append(type(error))
         finally:
             done.set()
-    first, second = Thread(target=holder), Thread(target=fetch)
-    first.start()
-    second.start()
+
+    worker = Thread(target=fetch)
+    worker.start()
     try:
-        assert held.wait(3)
-        assert not done.wait(.2)
-        release.set()
+        assert detected.wait(3)
+        with managed_network_stop_gate._THREAD_LOCK:
+            held.set()
+            assert polled.wait(3)  # A real lock wait reached its cancellation checkpoint.
+            assert not done.is_set()
         assert done.wait(3)
         assert outcome == [ManagedNetworkStopped] and not sends
         assert shared.snapshot().status_code == 429
     finally:
-        release.set()
-        first.join(5)
-        second.join(5)
+        held.set()
+        worker.join(5)
         reader.close()
-    assert not first.is_alive() and not second.is_alive()
+    assert not worker.is_alive()
