@@ -88,10 +88,15 @@ def verified_media(scope,root):
             # itself as well, since a separate process can rename that path.
             check_identity()
             before=(_fingerprint(gate),_fingerprint(lock,ticket))
-            state=_read_gate_immutable(gate)
+            # Selected gates stay attached. Their waits guard each send and
+            # folder change, so they need not prevent opening the settings UI.
+            state = (_read_gate_immutable(gate, check_wait=False) if not records
+                     else _read_gate_immutable(gate))
             after=(_fingerprint(gate),_fingerprint(lock,ticket))
             check_identity()
             if before!=after:raise ValueError()
+            if not state[0]:
+                return True
             from .managed_stop_legacy import enrolled, evidence, resolved
             history = (record['kind'], root_identity, gate_identity, lock_identity)
             item = evidence(owner, root, history, state[1])
@@ -99,7 +104,7 @@ def verified_media(scope,root):
                 return False
             # A later local fatal STOP is never ignored, even for a root first
             # created after migration. Persist it monotonically in both fences.
-            if state[0] and not resolved(owner, item):
+            if not resolved(owner, item):
                 scope.gate.trip(state[1]);owner.gate.trip(state[1])
             return True
         finally:ticket.close()

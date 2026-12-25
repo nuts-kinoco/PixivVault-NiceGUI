@@ -176,6 +176,7 @@ def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch
         local.require_allowed()
         if status == 429:
             # Only the temporary wait expires. The ambiguous home still needs verification.
+            assert not shared.snapshot().blocked
             with pytest.raises(RetryAfterPending) as pending:
                 shared.require_allowed()
             assert pending.value.remaining == pytest.approx(5)
@@ -184,6 +185,9 @@ def test_ambiguous_home_errors_do_not_retry_or_persist_403(tmp_path, monkeypatch
                 policy.require_new_send_open()
             assert paths == ['/']
         shared.require_allowed()
+        with pytest.raises(HomeVerificationPending):
+            policy.require_new_send_open()
+        assert paths == ['/']
 
 
 @pytest.mark.parametrize('route', ['home', 'api', 'image'])
