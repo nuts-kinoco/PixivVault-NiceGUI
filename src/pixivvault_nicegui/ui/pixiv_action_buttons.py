@@ -490,6 +490,9 @@ class PixivActionButtons:
                     'cancelled': '送信前に操作を取り消しました。',
                 }
                 message = messages.get(outcome.status, '結果を確認できませんでした。')
+                if (kind == 'follow' and outcome.status in ('confirmed', 'already')
+                        and type(getattr(outcome, 'remote_state', None)) is bool):
+                    message += ' ' + observed_state_message(kind, outcome)
                 if (outcome.status == 'indeterminate' and kind == 'follow'
                         and type(outcome.remote_state) is bool):
                     current = 'フォロー中' if outcome.remote_state else '未フォロー'
