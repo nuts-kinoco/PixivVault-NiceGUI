@@ -27,9 +27,10 @@ class NativeTrayBridge:
         self._exit_lock=RLock()
         self.exit_unconfirmed=False
         self._from_window=False
-        self._window_dispatch_offer = None
-        self._window_close_serial = None
+        self._window_offer = None
         self._last_window_serial = 0
+        self._close_generation = 0
+        self._tray_unavailable = False
         self._network_fence=None
         self.restore_unconfirmed=False
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
@@ -44,17 +45,17 @@ class NativeTrayBridge:
 
     @property
     def available(self):
-        return not self.closed and self.controller.icon is not None
+        return not self.closed and not self._tray_unavailable and self.controller.icon is not None
 
     def _tray_failed(self):
-        self.failed = True
+        self._tray_unavailable = True
 
     def shown(self,*_):
-        if self.closed or self.failed:return
+        if self.closed or self.failed or self._tray_unavailable:return
         _tray_event('shown')
         try:self.controller.start()
         except Exception as error:
-            self.failed=True
+            self._tray_failed()
             _tray_failure('factory', error)
 
     def minimized(self,*_):
@@ -227,11 +228,15 @@ class NativeTrayBridge:
                 if self._from_window:
                     state = 'idle' if self._idle_lease else self._window_activity()
                     accepted=send_owned_window_exit(
-                        self.app, self._exit_token, state, window_serial=self._window_dispatch_offer, **options
+                        self.app, self._exit_token, state, window_serial=self._window_offer,
+                        close_generation=self._close_generation, **options
                     ) is True
                 else:
                     state = False if self._idle_lease else ('active' if self._window_activity() == 'active' else True)
-                    accepted=send_owned_tray_exit(self.app,self._exit_token,state,**options) is True
+                    accepted=send_owned_tray_exit(
+                        self.app, self._exit_token, state,
+                        **({'close_generation': self._close_generation} if self._close_generation else {}), **options
+                    ) is True
             except Exception:
                 accepted=False
             if not accepted:
@@ -279,32 +284,32 @@ class NativeTrayBridge:
                 finally:
                     send_owned_vault_close_ready(self.app,self._exit_token)
                 continue
-            if (type(result) is tuple and len(result) == 2
-                    and result[0] in ('close_request', 'window_close_expired')
-                    and type(result[1]) is int and result[1] > 0):
-                kind, serial = result
+            if type(result) is tuple and len(result) == 3:
+                kind, second, third = result
                 with self._exit_lock:
                     if self.closed:
                         return
-                    if kind == 'close_request' and serial > self._last_window_serial:
-                        self._last_window_serial = serial
+                    if (kind == 'close_request' and type(second) is int and second > self._last_window_serial
+                            and type(third) is int and third == self._close_generation):
+                        self._last_window_serial = second
                         self._from_window = True
-                        self._window_dispatch_offer = serial
+                        self._window_offer = second
                         try:
-                            if self.controller.exit_from_tray():
-                                self._window_close_serial = serial
+                            self.controller.exit_from_tray()
                         finally:
+                            self._window_offer = None
                             self._from_window = False
-                            self._window_dispatch_offer = None
-                    elif kind == 'window_close_expired' and serial == self._window_close_serial:
-                        # The owned child confirmed dispatch never started.
-                        # No confirmation or drain can have begun for this request.
-                        self._window_close_serial = None
-                        self.last_exit_result = 'dispatch_expired'
-                        self.exit_unconfirmed = True
-                        self._release_idle_lease(self._idle_lease)
-                        self._idle_lease = ()
-                        self.controller.exit_request_unconfirmed()
+                    elif (kind == 'window_fallback_result' and type(second) is int
+                          and second > self._close_generation and third in ('cancelled', 'failed', 'closed')):
+                        self._close_generation = second
+                        self.last_exit_result = third
+                        self.exit_unconfirmed = third != 'cancelled'
+                        if third != 'closed':
+                            # The child invalidated the queued generation before
+                            # confirming. A live drain cannot have owned its gate.
+                            self._release_idle_lease(self._idle_lease)
+                            self._idle_lease = ()
+                            self.controller.exit_request_unconfirmed()
                 continue
             if result not in ('ready','cancelled','failed','network_busy','closed'):continue
             with self._exit_lock:
@@ -315,7 +320,6 @@ class NativeTrayBridge:
                     # EOF reveal child/channel loss instead of waiting forever.
                     self._sender.close()
                     continue
-                self._window_close_serial = None
                 self.last_exit_result=result
                 if result in ('cancelled','failed','network_busy'):
                     from .native_get_drain import release

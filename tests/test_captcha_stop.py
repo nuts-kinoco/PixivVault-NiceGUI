@@ -52,8 +52,8 @@ HOME = (b'<html><meta id="meta-global-data" content=\'{"userData":{"id":"55"},'
 ZIP = 'https://i.pximg.net/img-zip-ugoira/offline/123_ugoira.zip'
 
 
-def retry_policy(limit):
-    now = time.monotonic()
+def retry_policy(limit, *, initial_clock=None):
+    now = time.monotonic() if initial_clock is None else initial_clock
 
     def advance(seconds):
         nonlocal now

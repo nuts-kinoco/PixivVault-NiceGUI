@@ -362,7 +362,7 @@ def test_reader_fence_covers_post_transport_403_settlement(monkeypatch, tmp_path
 
 
 
-def test_lost_parent_pipe_leaves_window_with_an_explanation(monkeypatch):
+def test_lost_parent_pipe_confirms_owned_close_without_queue(monkeypatch):
     class Closing:
         handler = None
         def __iadd__(self, handler):
@@ -376,7 +376,7 @@ def test_lost_parent_pipe_leaves_window_with_an_explanation(monkeypatch):
         events = SimpleNamespace(closed=Event(), closing=Closing())
 
         def set_title(self, title): self.title = title
-        def destroy(self): pytest.fail("cannot close through an unverified channel")
+        def destroy(self): self.events.closed.set()
 
     class Sender:
         def send(self, notice):
@@ -384,10 +384,12 @@ def test_lost_parent_pipe_leaves_window_with_an_explanation(monkeypatch):
                 raise BrokenPipeError()
 
     window = Window()
+    confirmations = []
     monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(windows=[window]))
+    monkeypatch.setattr(close, "_confirm_exit", lambda _window, *, active: confirmations.append(active) or True)
     close.install_owned_tray_exit("b" * 64, Sender())
     assert window.events.closing.handler() is False
-    assert "終了処理に接続できませんでした" in window.title
+    assert window.events.closed.wait(1) and confirmations == [None]
 
 
 def test_result_from_an_older_close_does_not_authorize_destruction(monkeypatch):

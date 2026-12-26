@@ -391,7 +391,8 @@ def test_server_wait_exceeds_operation(tmp_path, monkeypatch, header):
         return 429, 'text/plain', b'', {'headers': f'Retry-After: {header}\r\n'}
 
     with session(tmp_path, monkeypatch, reply) as (reader, local, shared, paths, _):
-        policy = retry_policy(3)
+        # Start at a whole monotonic second so subtraction remains exact.
+        policy = retry_policy(3, initial_clock=float(int(time.monotonic())))
         reader.set_retry_policy(policy)
         for _ in range(2):
             with pytest.raises(PixivReadError):

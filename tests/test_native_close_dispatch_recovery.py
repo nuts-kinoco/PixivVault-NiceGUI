@@ -1,17 +1,11 @@
-from queue import Empty, Queue
-from threading import Event, RLock
+from threading import Event
 from types import SimpleNamespace
 import sys
+from hashlib import sha256
 
 import pytest
 
 from pixivvault_nicegui import native_tray_exit as child
-from pixivvault_nicegui.desktop_integration import TrayController
-from pixivvault_nicegui.native_lifecycle import NativeTrayBridge
-
-
-class _Drained(Exception):
-    pass
 
 
 class _Closing:
@@ -20,143 +14,73 @@ class _Closing:
         return self
 
 
-@pytest.mark.parametrize("first_rejected", (True, False), ids=("queue-refused", "executor-stalled"))
-def test_window_close_recovers_after_dispatch_loss(monkeypatch, first_rejected):
-    from nicegui import core
-    from nicegui.native import native
-
-    timers = []
-    shown = []
-    commands = Queue()
-    notices = Queue()
+def _fake_window(monkeypatch, failed_destroy=False):
     events = SimpleNamespace(closed=Event(), closing=_Closing())
-    window = SimpleNamespace(uid="master", title="PixivVault", events=events, confirm_close=True)
-    window.set_title = lambda title: setattr(window, "title", title)
-    window.destroy = events.closed.set
+    window = SimpleNamespace(uid='master', title='PixivVault', events=events, confirm_close=True)
+    window.set_title = lambda title: setattr(window, 'title', title)
+    def destroy():
+        if failed_destroy:
+            raise OSError('mock owned form destruction failed')
+        events.closed.set()
+    window.destroy = destroy
+    monkeypatch.setitem(sys.modules, 'webview', SimpleNamespace(windows=[window]))
+    return window
 
-    class Timer:
-        def __init__(self, timeout, callback, args=()):
-            assert 0 < timeout <= 5
-            self.callback, self.args = callback, args
-            self.cancelled = False
-        def start(self):
-            timers.append(self)
-        def cancel(self):
-            self.cancelled = True
-        def expire(self):
-            if not self.cancelled:
-                self.callback(*self.args)
 
-    def recv():
-        try:
-            return notices.get_nowait()
-        except Empty:
-            raise _Drained from None
-
-    bridge = NativeTrayBridge.__new__(NativeTrayBridge)
-    bridge.app = SimpleNamespace(native=SimpleNamespace(start_args={}, main_window=None if first_rejected else object()))
-    bridge._exit_token = "b" * 64
-    bridge._exit_lock = RLock()
-    bridge.closed = bridge.failed = bridge._from_window = bridge.exit_unconfirmed = False
-    bridge._child_ready = False
-    bridge._window_close_serial = None
-    bridge._last_window_serial = 0
-    bridge._idle_lease = ()
-    bridge._network_fence = None
-    bridge.services = None
-    bridge._receiver = SimpleNamespace(recv=recv)
-    bridge._sender = SimpleNamespace(close=lambda: None)
-    bridge.controller = TrayController(
-        SimpleNamespace(), show=lambda: None, hide=lambda: None,
-        request_shutdown=bridge.request_exit, factory=lambda *_: None,
+@pytest.mark.parametrize('approved', (False, True), ids=('cancel', 'approve'))
+def test_no_parent_response_uses_existing_confirmation_and_preserves_records(tmp_path, monkeypatch, approved):
+    from pixivvault_nicegui.managed_network_stop_shared_scope import (
+        ManagedUserNetworkStopGate, _LIVE_GET_LEASES, _file_identity,
     )
-    assert child.configure_owned_tray_exit(bridge.app.native, bridge._exit_token)
-    monkeypatch.setattr(core, "app", bridge.app)
-    monkeypatch.setattr(native, "method_queue", commands)
-    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(windows=[window]))
-    monkeypatch.setattr(child, "Timer", Timer, raising=False)
-    monkeypatch.setattr(child, "_confirm_exit", lambda *_a, **_kw: shown.append(1) or True)
-    child.install_owned_tray_exit(bridge._exit_token, SimpleNamespace(send=notices.put))
 
-    def drain_notices():
-        with pytest.raises(_Drained):
-            bridge._receive_results()
+    gate = ManagedUserNetworkStopGate(tmp_path / 'stop.sqlite3')
+    window = _fake_window(monkeypatch)
+    confirmation_done = Event()
+    seen = []
+    finished = Event()
 
-    def execute(command):
-        method, args, kwargs = command
-        getattr(window, method)(*args, **kwargs)
+    def confirm(owned, *, active):
+        assert owned is window
+        seen.append(active)
+        confirmation_done.set()
+        return approved
 
-    drain_notices()
-    assert events.closing.handler() is False
-    drain_notices()
-    old_command = None if first_rejected else commands.get_nowait()
-    assert bridge.controller.exit_pending is not first_rejected
-    # In either failure the listener is alive, but the window receives no dispatch.
-    assert len(timers) == 1
-    timers[0].expire()
-    drain_notices()
-    assert "もう一度" in window.title and not shown and not events.closed.is_set()
-    assert not bridge.controller.exit_pending
+    def parent_that_never_replies(message):
+        if type(message) is tuple and message[0] == 'window_fallback_result':
+            finished.set()
 
-    bridge.app.native.main_window = object()
-    assert events.closing.handler() is False
-    drain_notices()
-    assert bridge.controller.exit_pending
-    new_command = commands.get_nowait()
-    assert events.closing.handler() is False  # Coalesce a second click before dispatch.
-    notices.put(('window_close_expired', 1))  # Replay an old expiry on the parent side.
-    notices.put(('close_request', 1))
-    drain_notices()
-    assert commands.empty() and bridge.controller.exit_pending
-    if old_command is not None:
-        execute(old_command)
-        drain_notices()
-        assert bridge.controller.exit_pending and not shown and not events.closed.is_set()
-    execute(new_command)
-    drain_notices()
-    assert shown == [1] and events.closed.is_set()
-    assert timers[-1].cancelled
+    monkeypatch.setattr(child, '_WINDOW_DISPATCH_TIMEOUT', 0.02)
+    monkeypatch.setattr(child, '_confirm_exit', confirm)
+    child.install_owned_tray_exit('b' * 64, SimpleNamespace(send=parent_that_never_replies))
+    with gate.request():
+        assert gate.inflight_path.exists()
+        identity = _file_identity(gate.inflight_path)
+        stream = _LIVE_GET_LEASES[(gate.inflight_path, identity)].stream
+        def bytes_at_same_position():
+            previous = stream.tell()
+            try:
+                stream.seek(0)
+                return stream.read()
+            finally:
+                stream.seek(previous)
+        marker = bytes_at_same_position()
+        stop_paths = {p: sha256(p.read_bytes()).hexdigest()
+                      for p in tmp_path.iterdir() if p.is_file() and p.name in ('stop.sqlite3', 'stop.sqlite3-wal', 'stop.sqlite3-shm')}
+        assert gate.path in stop_paths
+        assert window.events.closing.handler() is False
+        assert confirmation_done.wait(1) and finished.wait(1)
+        assert seen == [None] and window.events.closed.is_set() == approved
+        assert _file_identity(gate.inflight_path) == identity
+        assert bytes_at_same_position() == marker
+        assert {p: sha256(p.read_bytes()).hexdigest() for p in stop_paths} == stop_paths
 
 
-
-
-@pytest.mark.parametrize("published_before_retry", (True, False), ids=("clear-old-hint", "drop-late-hint"))
-def test_expiry_hint_cannot_outlive_an_accepted_cancelled_retry(monkeypatch, published_before_retry):
-    timers, callbacks, notices = [], [], []
-    events = SimpleNamespace(closed=Event(), closing=_Closing())
-    window = SimpleNamespace(uid="master", title="PixivVault", events=events, confirm_close=True)
-    window.set_title = lambda title: setattr(window, "title", title)
-
-    class Timer:
-        def __init__(self, timeout, callback, args=()):
-            self.fire = lambda: callback(*args)
-        def start(self):
-            timers.append(self)
-        def cancel(self):
-            pass
-
-    def ui_call(_window, fn):
-        if not callbacks and not published_before_retry:
-            callbacks.append(fn)
-        else:
-            fn()
-
-    def confirm(*_args, **_kwargs):
-        if callbacks:
-            callbacks.pop(0)()
-        assert window.title == "PixivVault"
-        return False
-
-    monkeypatch.setattr(child, "Timer", Timer)
-    monkeypatch.setattr(child, "_run_owned_ui", ui_call, raising=False)
-    monkeypatch.setattr(child, "_confirm_exit", confirm)
-    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(windows=[window]))
-    token = "b" * 64
-    child.install_owned_tray_exit(token, SimpleNamespace(send=notices.append))
-    assert not events.closing.handler()
-    timers[0].fire()
-    assert window.title == ("PixivVault" if not published_before_retry else 'PixivVault（終了操作に応答がありません。もう一度×を押してください）')
-    assert not events.closing.handler()
-    getattr(window, child._METHOD)(token, "idle", True, window_serial=2)
-    assert notices[-1] == "cancelled" and not events.closed.is_set()
-    assert window.title == "PixivVault"
+def test_owned_native_self_exit_is_only_after_approved_failed_destroy(monkeypatch):
+    window = _fake_window(monkeypatch, failed_destroy=True)
+    called = Event()
+    monkeypatch.setattr(child, '_WINDOW_DISPATCH_TIMEOUT', 0.02)
+    monkeypatch.setattr(child, '_confirm_exit', lambda owned, *, active: active is None and owned is window)
+    monkeypatch.setattr(child, '_exit_owned_native_child', called.set)
+    child.install_owned_tray_exit('b' * 64, SimpleNamespace(send=lambda _: None))
+    assert window.events.closing.handler() is False
+    assert called.wait(1)
