@@ -10,6 +10,9 @@ from ..author_media import AuthorMediaCandidate, AuthorTargetChanged, AuthorZipS
 from .job_views import _accepted_call, _browser_event
 from .action_controls import label_compact_select
 
+LABELS={'new':'新規','updated':'更新','restored':'復帰','missing':'実物欠損','unknown':'判定保留','skipped':'保存済み'}
+PREVIEWING='差分を確認しています…'
+
 
 class AuthorMediaView:
     def __init__(self, parent):
@@ -221,7 +224,11 @@ class AuthorMediaView:
         generation=self.generation
         snapshot=self._snapshot()
         self.rows=(); self.selected.clear(); self.selection_snapshot=None
+        self.status.set_text(PREVIEWING)
         self.render()
+        def is_current():
+            # Leaving this author stops the remaining reads as well.
+            return self._valid() and self.generation==generation and self._snapshot()==snapshot
         try:
             rows=[]
             setting_source=getattr(getattr(self.services,'author_media',None),'author_target',None)
@@ -236,7 +243,7 @@ class AuthorMediaView:
                 if save_read is None:
                     found = await asyncio.to_thread(preview, author.user_id, **options)
                 else:
-                    found = await save_read(reader, preview, author.user_id, **options)
+                    found = await save_read(reader, preview, author.user_id, is_current=is_current, **options)
                 if not self._valid() or self.generation!=generation or self._snapshot()!=snapshot:
                     return False
                 if setting_before is not None:
@@ -254,17 +261,26 @@ class AuthorMediaView:
             self.rows=tuple(rows); self.shown=50
             self.selected={c.key for c in rows if c.eligible}
             self.selection_snapshot=snapshot
-            self.status.set_text(('作者別設定で' if snapshot[2]=='author' else '今回指定した共通対象で')
+            counts={value:0 for value in LABELS}
+            for c in rows:
+                counts[c.difference.value]+=1
+            self.status.set_text('・'.join(f'{LABELS[value]} {counts[value]} 件' for value in ('new','updated','restored','missing'))
+                +f"（保存済み {counts['skipped']} 件・判定保留 {counts['unknown']} 件）。"
+                +('作者別設定で' if snapshot[2]=='author' else '今回指定した共通対象で')
                 +f'差分 {len(rows)} 件・選択 {len(self.selected)} 件。表示は50件ずつ、受付は全選択分を対象にします')
             return True
         except Exception as error:
-            from ..comm_diagnostics import record_ui_failure
-            record_ui_failure('media_preview', error, self.services)
-            if self._valid(): self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
+            if is_current() and self._snapshot()==snapshot:
+                from ..comm_diagnostics import record_ui_failure
+                record_ui_failure('media_preview', error, self.services)
+                self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
             return False
         finally:
             self.busy=False
-            if not self.closed: self.render()
+            if not self.closed:
+                if is_current() and self.status.text==PREVIEWING:
+                    self.status.set_text('')
+                self.render()
 
     def _select(self,key,value,generation):
         if not self._valid() or self.busy or generation!=self.generation or self.selection_snapshot!=self._snapshot(): return
@@ -299,7 +315,6 @@ class AuthorMediaView:
         self._sync_author_settings()
         self.setting_author.set_enabled(self._valid() and not self.busy and bool(choices))
         self.list.clear()
-        labels={'new':'新規','updated':'更新','restored':'復帰','missing':'実物欠損','unknown':'判定保留','skipped':'保存済み'}
         kinds={'illustration':'イラスト','ugoira':'うごイラ','novel':'小説'}
         with self.list:
             for c in self.rows[:self.shown]:
@@ -307,7 +322,7 @@ class AuthorMediaView:
                     choice=ui.checkbox(f'{kinds[c.kind]} · {c.title} · {c.work_id}',value=c.key in self.selected)
                     choice.on_value_change(lambda e,key=c.key,gen=self.generation:self._select(key,e.value,gen))
                     choice.set_enabled(self._valid() and not self.busy and c.eligible and self.selection_snapshot==self._snapshot())
-                    ui.label(labels[c.difference.value]).classes('pv-counter')
+                    ui.label(LABELS[c.difference.value]).classes('pv-counter')
             if len(self.rows)>self.shown:
                 ui.button('差分をもっと見る',on_click=lambda gen=self.generation:self._more(gen)).props('flat no-caps')
         self._render_setting_controls()

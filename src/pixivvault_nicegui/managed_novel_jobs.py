@@ -79,6 +79,12 @@ def _hash(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def novel_source_pin(body):
+    """Pin what is saved. Views, bookmarks and other counters change between reads."""
+    ignored = frozenset(('viewCount', 'bookmarkCount', 'likeCount'))
+    return _hash(_canonical({key: value for key, value in body.items() if key not in ignored}))
+
+
 @dataclass(frozen=True, slots=True)
 class NovelJobIntent:
     work_id: str = field(repr=False)
@@ -634,7 +640,8 @@ class ManagedNovelJobs:
             else:
                 body = self._source.fetch(intent.work_id)
             if intent.expected_source_sha256 is not None:
-                _require(_hash(_canonical(body)) == intent.expected_source_sha256)
+                # The complete-body form keeps requests accepted by older builds valid.
+                _require(intent.expected_source_sha256 in (novel_source_pin(body), _hash(_canonical(body))))
             document = parse_novel_detail(body, work_id=intent.work_id,
                                           expected_author_id=intent.author_id)
             _require(type(self._source) is PinnedNovelSource or not body.get("textEmbeddedImages"))

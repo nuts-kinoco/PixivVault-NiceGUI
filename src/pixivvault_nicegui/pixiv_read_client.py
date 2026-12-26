@@ -466,12 +466,23 @@ def _author_unavailable_record(row):
     masked, deleted = row.get('isMasked', False), row.get('isDeleted', False)
     if type(masked) is not bool or type(deleted) is not bool or not (masked or deleted):
         raise InvalidPayload()
-    candidate = dict(row, isMasked=False)
+    # The placeholder picture is on another host and is never requested.
+    candidate = dict(row, isMasked=False, url='')
+    candidate.pop('urls', None)
     candidate.setdefault('title', '')
     candidate.setdefault('userName', '')
     result = _discovery_record(candidate)
     result.update(is_masked=True, is_deleted=deleted, thumbnail_url='')
     return result
+
+
+def _unavailable_inventory_record(row, wid, uid):
+    """Presence of an inaccessible work; no placeholder text or revision is kept."""
+    kind, count = row.get('illustType'), row.get('pageCount')
+    return {'id': wid, 'user_id': uid, 'title': '', 'user_name': '',
+            'type': kind if type(kind) is int and kind in (0, 1, 2) else 0,
+            'page_count': count if type(count) is int and 1 <= count <= MAX_ARTWORK_PAGES else 1,
+            'update_date': '', 'create_date': '', 'is_masked': True}
 
 
 def _read_cookies(path: str | Path) -> tuple[CookieJar, str | None]:
@@ -2256,7 +2267,15 @@ class LivePixivReadClient:
             raise ValueError('invalid author batch callback')
         return self.get_user_works(user_id, lane=lane, _on_batch=on_batch)
 
-    def _get_author_artworks(self, user_id: str, *, require_complete: bool,
+    def get_author_artworks_with_unavailable(self, user_id: str) -> tuple[dict, ...]:
+        """Complete inventory for the save diff; inaccessible works stay as marked rows.
+
+        `get_author_artworks_complete` keeps rejecting such an inventory for its
+        other callers.
+        """
+        return self._get_author_artworks(user_id, require_complete=True, keep_unavailable=True)
+
+    def _get_author_artworks(self, user_id: str, *, require_complete: bool, keep_unavailable=False,
                             discovery=False, early_exit_checker=None, on_batch=None) -> tuple[dict, ...]:
         self._ensure_open()
         try:
@@ -2326,11 +2345,19 @@ class LivePixivReadClient:
                 entry = works[wid]
                 if type(entry) is not dict or _identifier(entry.get('id')) != wid:
                     raise InvalidPayload()
-                if require_complete and (entry.get('isMasked', False) is not False
-                                         or entry.get('isDeleted', False) is not False):
-                    raise InvalidPayload()
+                if keep_unavailable and (entry.get('isMasked') is True or entry.get('isDeleted') is True):
+                    # The requested author inventory proves ownership. Pixiv can
+                    # replace the owner of an inaccessible row with a zero marker.
+                    if entry.get('userId') in (None, 0, '0', ''):
+                        entry = dict(entry, userId=uid)
                 if _identifier(entry.get('userId')) != uid:
                     raise InvalidPayload()
+                if require_complete and (entry.get('isMasked', False) is not False
+                                         or entry.get('isDeleted', False) is not False):
+                    if not keep_unavailable or not (entry.get('isMasked') is True or entry.get('isDeleted') is True):
+                        raise InvalidPayload()
+                    records.append(_unavailable_inventory_record(entry, wid, uid))
+                    continue
                 if discovery and (entry.get('isMasked', False) is not False
                                   or entry.get('isDeleted', False) is not False):
                     normalized = _author_unavailable_record(entry)
@@ -2694,7 +2721,7 @@ class LivePixivReadClient:
         if novels == []:
             return ()
         if type(novels) is not dict or len(novels) > 256:
-            raise ResponseLimitExceeded()
+            raise InvalidPayload()
         return tuple(_identifier(wid) for wid in novels)
 
     def get_user_novels(self, user_id, early_exit_checker=None):
@@ -2716,11 +2743,20 @@ class LivePixivReadClient:
                 raise InvalidPayload()
             for wid in chunk:
                 row = body['works'][wid]
+                if (type(row) is dict and _identifier(row.get('id')) == wid
+                        and (row.get('isMasked') is True or row.get('isDeleted') is True)
+                        and row.get('userId') in (None, 0, '0', '', uid)):
+                    output.append(dict(id=wid,user_id=uid,type='novel',title='',update_date='',is_masked=True))
+                    continue
                 if (type(row) is not dict or _identifier(row.get('id')) != wid
                         or row.get('isMasked', False) is not False
                         or ('userId' in row and _identifier(row['userId']) != uid)):
                     raise InvalidPayload()
-                title,date = row.get('title'),row.get('updateDate')
+                # One odd label or a missing revision must not lose the inventory.
+                # Without a revision the item stays undecided.
+                title, date = row.get('title'), row.get('updateDate', '')
+                if date is None:
+                    date = ''
                 if any(type(v) is not str or len(v)>512 or any(ord(c)<32 for c in v) for v in (title,date)):
                     raise InvalidPayload()
                 record = dict(id=wid,user_id=uid,type='novel',title=title,update_date=date)

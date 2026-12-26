@@ -3091,7 +3091,9 @@ class ApplicationServices:
             if not accepted:
                 gate = getattr(self, 'managed_network_stop', None)
                 if gate is not None:
-                    gate.require_allowed()
+                    # Another save's GET can hold the gate for a moment. Wait within the
+                    # save limit; a real STOP is still raised at once.
+                    check_read_gate(gate.require_allowed, ensure_open=self._save_read_checkpoint)
                 if getattr(self, 'process_rate_stopped', False):
                     from .acquisition_stop import RemoteRateStopped
                     raise RemoteRateStopped()

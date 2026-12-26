@@ -932,6 +932,9 @@ class BatchRunEngine:
             check = 'skipped_novel_only'
         elif not illust:
             check = 'skipped_no_illustration_list'
+        elif any(getattr(c, 'unavailable', False) for c in illust):
+            # A masked work must never advance a remote deletion streak.
+            check = 'skipped_unavailable_work'
         else:
             scan_id = uuid4().hex
             remote = tuple(dict(id=c.work_id, user_id=c.author_id, type=c.work_type,
