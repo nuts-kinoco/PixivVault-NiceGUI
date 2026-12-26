@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hmac
 import re
-from threading import Event, Lock, RLock
+from threading import Event, Lock, RLock, Timer
 
 from .external_vault import VAULT_SHUTDOWN_TIMEOUT
 from .native_get_drain import NETWORK_DRAIN_TIMEOUT
@@ -18,6 +18,8 @@ _METHOD = "_pixivvault_request_tray_exit"
 _RESTORE_METHOD = "_pixivvault_request_tray_restore"
 _VAULT_CLOSE_READY = "_pixivvault_vault_close_ready"
 _NETWORK_CLOSE_READY = "_pixivvault_network_close_ready"
+_WINDOW_DISPATCH_TIMEOUT = 3.0
+_DISPATCH_RETRY_TITLE = 'PixivVault（終了操作に応答がありません。もう一度×を押してください）'
 
 
 def _confirm_exit(window, *, active):
@@ -33,6 +35,16 @@ def _confirm_exit(window, *, active):
                                       MessageBoxButtons.YesNo, MessageBoxIcon.Question))
     window.native.Invoke(Action(show))
     return bool(result and result[0] == DialogResult.Yes)
+
+
+def _run_owned_ui(window, callback):
+    """Run a title update on the owned WinForms thread."""
+    form = getattr(window, 'native', None)
+    if form is not None and form.InvokeRequired:
+        from System import Action
+        form.Invoke(Action(callback))
+    else:
+        callback()
 
 
 def _valid_token(value):
@@ -85,6 +97,11 @@ def install_owned_tray_exit(token, sender=None):
     network_result_lock = Lock()
     network_result = [None, None]
     next_serial = 0
+    next_window_serial = 0
+    dispatch_lock = Lock()
+    dispatch = [None, None]
+    retry_notice_serial = None
+    retry_restore_title = None
 
     def _network_ready(supplied_token, serial, ready):
         if (not _valid_token(supplied_token) or not hmac.compare_digest(supplied_token, token)
@@ -114,9 +131,49 @@ def install_owned_tray_exit(token, sender=None):
     from .native_restore_size import install_window_restore_size
     install_window_restore_size(window)
 
+    def _dispatch_expired(serial):
+        nonlocal retry_notice_serial
+        # Only unclaimed window requests can expire. Once the child starts
+        # confirmation, the existing drain / vault shutdown protocol owns it.
+        with dispatch_lock:
+            if dispatch[0] != serial:
+                return
+            dispatch[:] = [None, None]
+            retry_notice_serial = serial
+            # Order expiry before any newer click on the same pipe.
+            send(('window_close_expired', serial))
+
+        def publish():
+            nonlocal retry_restore_title
+            # This callback already owns the UI thread, so set_title does
+            # not marshal again. The generation check and write are one step.
+            with dispatch_lock:
+                if (retry_notice_serial == serial and not gate.locked()
+                        and not window.events.closed.is_set()):
+                    if getattr(window, 'title', None) != _DISPATCH_RETRY_TITLE:
+                        retry_restore_title = getattr(window, 'title', None)
+                    window.set_title(_DISPATCH_RETRY_TITLE)
+
+        try:
+            _run_owned_ui(window, publish)
+        except Exception:
+            pass
+
+    def _clear_retry_hint():
+        if getattr(window, 'title', None) != _DISPATCH_RETRY_TITLE:
+            return
+
+        def clear():
+            if window.title == _DISPATCH_RETRY_TITLE and not window.events.closed.is_set():
+                window.set_title(retry_restore_title or 'PixivVault')
+        try:
+            _run_owned_ui(window, clear)
+        except Exception:
+            pass
+
     def _close_owned_for_tray(supplied_token, needs_confirmation=True, window_request=False, *,
-                             prepare_vault=False, prepare_network=False):
-        nonlocal next_serial
+                             prepare_vault=False, prepare_network=False, window_serial=None):
+        nonlocal next_serial, retry_notice_serial
         # The native executor puts a response only when a method returns a
         # non-None value, or "dialog" occurs in its __name__. Keep BOTH parts
         # of this contract: this name contains no "dialog", and every path
@@ -124,13 +181,33 @@ def install_owned_tray_exit(token, sender=None):
         if (not _valid_token(supplied_token)
                 or not hmac.compare_digest(supplied_token, token)):
             return None
-        if not gate.acquire(blocking=False):
-            # The parent may hold an idle admission fence for this request.
-            # Explicit failure lets it release the fence and allow a retry.
-            send('failed')
-            return None
+        if window_serial is not None:
+            if not window_request or type(window_serial) is not int or window_serial <= 0:
+                return None
+            with dispatch_lock:
+                if dispatch[0] != window_serial:
+                    # A timed-out command may still be delivered; it cannot
+                    # display a prompt, perform a drain, or report against a newer close.
+                    return None
+                if not gate.acquire(blocking=False):
+                    return None  # The watchdog will release this request.
+                dispatch[1].cancel()
+                dispatch[:] = [None, None]
+                retry_notice_serial = None
+        else:
+            with dispatch_lock:
+                obtained = gate.acquire(blocking=False)
+                if obtained:
+                    retry_notice_serial = None
+            if not obtained:
+                # Unnumbered tray calls keep their existing result contract.
+                send('failed')
+                return None
         outcome = 'failed'
         try:
+            # Clear the previous hint before confirmation or drain sets a
+            # newer title. No ownership lock spans the WinForms invoke.
+            _clear_retry_hint()
             if window.events.closed.is_set():
                 outcome = 'closed'
             elif any(candidate is window for candidate in webview.windows):
@@ -228,13 +305,25 @@ def install_owned_tray_exit(token, sender=None):
     closing = getattr(window.events, 'closing', None)
     if sender is not None and closing is not None:
         def on_closing():
+            nonlocal next_window_serial, retry_notice_serial
             if allow_close[0]:
                 return True
-            if not send('close_request'):
-                try:
-                    window.set_title('PixivVault（終了処理に接続できませんでした）')
-                except Exception:
-                    pass
+            with dispatch_lock:
+                if dispatch[0] is not None or gate.locked():
+                    return False
+                retry_notice_serial = None
+                next_window_serial += 1
+                serial = next_window_serial
+                if send(('close_request', serial)):
+                    timer = Timer(_WINDOW_DISPATCH_TIMEOUT, _dispatch_expired, args=(serial,))
+                    timer.daemon = True
+                    dispatch[:] = [serial, timer]
+                    timer.start()
+                    return False
+            try:
+                window.set_title('PixivVault（終了処理に接続できませんでした）')
+            except Exception:
+                pass
             return False
         window.events.closing += on_closing
     send('ready')
@@ -250,9 +339,11 @@ def send_owned_tray_restore(app, token):
     return _send_owned_tray_method(app, token, _RESTORE_METHOD)
 
 
-def send_owned_window_exit(app, token, needs_confirmation, *, prepare_vault=False, prepare_network=False):
+def send_owned_window_exit(app, token, needs_confirmation, *, prepare_vault=False, prepare_network=False,
+                           window_serial=None):
     return _send_owned_tray_method(app, token, _METHOD, needs_confirmation,
-                                   window_request=True, prepare_vault=prepare_vault, prepare_network=prepare_network)
+                                   window_request=True, prepare_vault=prepare_vault, prepare_network=prepare_network,
+                                   window_serial=window_serial)
 
 
 def send_owned_vault_close_ready(app, token):
@@ -264,7 +355,7 @@ def send_owned_network_close_ready(app, token, serial, ready):
 
 
 def _send_owned_tray_method(app, token, method, needs_confirmation=None, *,
-                            window_request=False, prepare_vault=False, prepare_network=False, network_result=()):
+                            window_request=False, prepare_vault=False, prepare_network=False, network_result=(), window_serial=None):
     """Queue one allowlisted method to this app's existing native owner."""
     if not _valid_token(token) or method not in (_METHOD, _RESTORE_METHOD, _VAULT_CLOSE_READY, _NETWORK_CLOSE_READY):
         return False
@@ -290,6 +381,8 @@ def _send_owned_tray_method(app, token, method, needs_confirmation=None, *,
         kwargs = {'prepare_vault': True} if prepare_vault else {}
         if prepare_network:
             kwargs['prepare_network'] = True
+        if window_serial is not None:
+            kwargs['window_serial'] = window_serial
         command_queue.put_nowait((method, args, kwargs))
     except Exception:
         return False

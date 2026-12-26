@@ -27,6 +27,9 @@ class NativeTrayBridge:
         self._exit_lock=RLock()
         self.exit_unconfirmed=False
         self._from_window=False
+        self._window_dispatch_offer = None
+        self._window_close_serial = None
+        self._last_window_serial = 0
         self._network_fence=None
         self.restore_unconfirmed=False
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
@@ -223,7 +226,9 @@ class NativeTrayBridge:
                     options['prepare_network'] = True
                 if self._from_window:
                     state = 'idle' if self._idle_lease else self._window_activity()
-                    accepted=send_owned_window_exit(self.app,self._exit_token,state,**options) is True
+                    accepted=send_owned_window_exit(
+                        self.app, self._exit_token, state, window_serial=self._window_dispatch_offer, **options
+                    ) is True
                 else:
                     state = False if self._idle_lease else ('active' if self._window_activity() == 'active' else True)
                     accepted=send_owned_tray_exit(self.app,self._exit_token,state,**options) is True
@@ -274,7 +279,34 @@ class NativeTrayBridge:
                 finally:
                     send_owned_vault_close_ready(self.app,self._exit_token)
                 continue
-            if result not in ('ready','cancelled','failed','network_busy','closed','close_request'):continue
+            if (type(result) is tuple and len(result) == 2
+                    and result[0] in ('close_request', 'window_close_expired')
+                    and type(result[1]) is int and result[1] > 0):
+                kind, serial = result
+                with self._exit_lock:
+                    if self.closed:
+                        return
+                    if kind == 'close_request' and serial > self._last_window_serial:
+                        self._last_window_serial = serial
+                        self._from_window = True
+                        self._window_dispatch_offer = serial
+                        try:
+                            if self.controller.exit_from_tray():
+                                self._window_close_serial = serial
+                        finally:
+                            self._from_window = False
+                            self._window_dispatch_offer = None
+                    elif kind == 'window_close_expired' and serial == self._window_close_serial:
+                        # The owned child confirmed dispatch never started.
+                        # No confirmation or drain can have begun for this request.
+                        self._window_close_serial = None
+                        self.last_exit_result = 'dispatch_expired'
+                        self.exit_unconfirmed = True
+                        self._release_idle_lease(self._idle_lease)
+                        self._idle_lease = ()
+                        self.controller.exit_request_unconfirmed()
+                continue
+            if result not in ('ready','cancelled','failed','network_busy','closed'):continue
             with self._exit_lock:
                 if self.closed:return
                 if result=='ready':
@@ -283,11 +315,7 @@ class NativeTrayBridge:
                     # EOF reveal child/channel loss instead of waiting forever.
                     self._sender.close()
                     continue
-                if result=='close_request':
-                    self._from_window=True
-                    try:self.controller.exit_from_tray()
-                    finally:self._from_window=False
-                    continue
+                self._window_close_serial = None
                 self.last_exit_result=result
                 if result in ('cancelled','failed','network_busy'):
                     from .native_get_drain import release
