@@ -371,8 +371,14 @@
     const scrollKeys = new Set(['PageUp','PageDown','Home','End','ArrowUp','ArrowDown']);
     document.addEventListener('keydown', event => {
         if (event.isTrusted && event.key === 'Tab') provisionalFocus = null;
-        if (scrollKeys.has(event.key) && !event.target?.closest?.('input,textarea,select,[contenteditable]'))
-            claimViewport(event);
+        if (!scrollKeys.has(event.key) || event.target?.closest?.('input,textarea,select,[contenteditable]')) return;
+        // The open viewer consumes these keys for work navigation, not scrolling.
+        // Capture runs before that handler can prevent the default action.
+        if ((event.key === 'PageUp' || event.key === 'PageDown') &&
+            !event.ctrlKey && !event.altKey && !event.metaKey &&
+            !event.repeat && !event.isComposing && event.keyCode !== 229 &&
+            event.target?.closest?.('[data-pv-viewer-shortcuts="true"][aria-hidden="false"]')) return;
+        claimViewport(event);
     }, true);
     document.addEventListener('pointerdown', event => {
         // Explicitly choosing the stand-in itself also claims it.
