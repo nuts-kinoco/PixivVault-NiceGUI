@@ -343,6 +343,7 @@ class ViewerPageCatalog:
                 author_name=rec["author_name"],
                 capacity_bytes=sum(r["file"]["bytes"] for _, r in rows),
                 work_type="manga" if rec["illustration_type"] == 1 else "illust",
+                saved_source_pages=self.source_pages[wid],
             )
 
     def source_page_identity(self, wid, page=0):

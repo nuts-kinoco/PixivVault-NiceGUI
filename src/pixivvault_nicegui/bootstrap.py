@@ -83,7 +83,8 @@ def _validate_managed_paths(root: Path, cookie: Path) -> None:
         raise ValueError("managed storage must be outside the Cookie source directory")
 
 
-def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) -> RunConfig:
+def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False,
+               native_profile_dialog=False) -> RunConfig:
     parser = argparse.ArgumentParser(description="PixivVault-NiceGUI 独立デモ")
     parser.add_argument("--host", choices=["127.0.0.1", "::1"], default="127.0.0.1")
     parser.add_argument("--port", type=_port, default=8089)
@@ -163,6 +164,7 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
             'similarity_model_file', 'similarity_provider', 'similarity_auto')
         if any(getattr(args, key) is not None for key in source_options):
             parser.error('起動設定と個別の保存先・入力元オプションは併用できません。')
+        from .native_startup import NativeProfileLocationError
         try:
             from .native_profile import (NativeProfileStore, NativeProfileError, NativeProfileReferenceUnavailable,
                                          NativeProfileSourceUnavailable, native_kwargs, _owned_marker,
@@ -194,6 +196,14 @@ def parse_args(argv: Sequence[str] | None = None, *, defer_default_model=False) 
                     raise ValueError('起動設定に未知の項目があります。')
                 setattr(args, key, value)
         except Exception:
+            if native_profile_dialog and not args.check:
+                # argparse writes to stderr; a windowed executable has no console.
+                # Never expose paths or details from a lower-level exception.
+                raise NativeProfileLocationError(
+                    '起動設定のフォルダーを使用できません。'
+                    'PixivVault専用のフォルダーが指定されているか、'
+                    'フォルダーと保存先のアクセス権限を確認してください。'
+                ) from None
             parser.error('起動設定を読み込めません。設定フォルダーと保存先を確認してください。')
     elif args.library_readonly_db is not None and args.library_image_root is None:
         import sqlite3
@@ -989,11 +999,14 @@ def native_window_options(layout):
 
 
 def _launch_config(argv: Sequence[str] | None) -> RunConfig:
+    profile_dialog = sys.platform == 'win32' and getattr(sys, 'frozen', False)
     if argv is None and sys.platform == 'win32' and not sys.argv[1:]:
         from .native_startup import native_entry_arguments
 
-        return replace(parse_args(native_entry_arguments([]), defer_default_model=True), implicit_profile=True)
-    return parse_args(argv)
+        config = parse_args(native_entry_arguments([]), defer_default_model=True,
+                            native_profile_dialog=profile_dialog)
+        return replace(config, implicit_profile=True)
+    return parse_args(argv, native_profile_dialog=profile_dialog)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

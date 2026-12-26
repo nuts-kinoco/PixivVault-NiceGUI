@@ -164,7 +164,7 @@ export default {
                              :saved="card.saved_thumb" :missing_label="card.missing_label"
                              :active="grid_active" :eager="index < columns * 3" :placeholder="library_placeholder" :retry="retry_epoch" />
           <div class="pv-library-card-title" :title="card.title">{{ card.title }}</div>
-          <div class="pv-library-card-info" :title="card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }} ／ {{ card.downloaded ? '保存済み' : '未保存' }}</div>
+          <div class="pv-library-card-info" :title="card.partial_saved ? card.info : card.info + ' ／ ' + (card.downloaded ? '保存済み' : '未保存')">{{ card.info }}<template v-if="!card.partial_saved"> ／ {{ card.downloaded ? '保存済み' : '未保存' }}</template></div>
           <div v-if="card.count !== null" class="pv-library-card-info" :title="card.count" data-testid="library-page-bookmark-count">
             {{ card.count }}
           </div>

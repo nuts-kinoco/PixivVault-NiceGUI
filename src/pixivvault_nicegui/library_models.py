@@ -22,6 +22,9 @@ class LibraryWork:
     work_type: str = "illustration"
     author_name: str | None = None
     has_thumbnail_url: bool = False
+    # View-local receipts: map a visible page position to its zero-based
+    # source page. Empty for normal/legacy works; never use this for media routing.
+    saved_source_pages: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.artwork, Artwork):

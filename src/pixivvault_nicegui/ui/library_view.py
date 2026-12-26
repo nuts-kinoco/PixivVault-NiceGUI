@@ -2199,6 +2199,9 @@ class LibraryView(ViewerController):
         if saved == '不明':
             saved = '保存日 不明'
         count = work.artwork.bookmark_count
+        partial_saved = bool(work.saved_source_pages)
+        page_label = (work.saved_source_pages[page.page_no] + 1
+                      if partial_saved else page.legacy_page_no)
         source = self._image_provider.url(work.work_id, page.page_no, variant)
         saved_thumb = bool(source) and variant == 'thumb' and self._saved_thumbnail(work.work_id)
         can_external = (bool(source) and getattr(self.services, 'desktop', None) is not None
@@ -2221,7 +2224,8 @@ class LibraryView(ViewerController):
                     saved_thumb=saved_thumb,
                     missing_label="この枚の画像は見つかりませんでした" if saved_thumb and page.page_no > 0 else None,
                     disabled=not source or not self._image_provider.can_open(work.work_id),
-                    info=f'p.{page.page_no + 1} ／ {saved}',
+                    info=f'p.{page_label} ／ {"部分保存 ／ " if partial_saved else ""}{saved}',
+                    partial_saved=partial_saved,
                     downloaded=work.work_id not in getattr(self._image_provider, 'remote_ids', ()),
                     count=f'★ {count:,}' if count is not None else None,
                     external=can_external,
