@@ -540,8 +540,8 @@ class AuthorBrowseView:
                 self.gallery.more_button.set_enabled(self._more_allowed(epoch))
 
     def _show_failure(self, error, *, borrowed):
-        from ..comm_diagnostics import record_failure
-        record_failure('author_list', error)
+        from ..comm_diagnostics import diagnostic_root, record_failure
+        record_failure('author_list', error, root=diagnostic_root(self.services))
         from .network_stop_message import refusal_kind, refusal_message
         if refusal_kind(error) in ('stopped', 'unknown'):
             self._refused_epoch = self.epoch

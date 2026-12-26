@@ -1659,9 +1659,8 @@ class ApplicationServices:
                 return None
             from .pixiv_actions import PixivActions
             from .managed_network_stop_write import write_admission
-            log_root = self.preferences_root
-            if log_root is None and self.managed_downloads is not None:
-                log_root = self.managed_downloads.root
+            from .comm_diagnostics import diagnostic_root
+            log_root = diagnostic_root(self)
             managed_scope, shared_scope = self._pixiv_actions_stop_scopes
             owner = PixivActions(self.live_client, following_store=self.following_sync,
                                  response_log_root=log_root)
@@ -5926,8 +5925,8 @@ class ApplicationServices:
         return self.batch_runs
 
     def _fan_out_batch_event(self, event):
-        from .comm_diagnostics import record_batch_event
-        record_batch_event(event)
+        from .comm_diagnostics import diagnostic_root, record_batch_event
+        record_batch_event(event, root=diagnostic_root(self))
         with self._batch_listener_lock:
             listeners = tuple(self._batch_listeners)
         for listener in listeners:

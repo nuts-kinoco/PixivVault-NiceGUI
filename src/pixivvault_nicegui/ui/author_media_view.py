@@ -258,8 +258,8 @@ class AuthorMediaView:
                 +f'差分 {len(rows)} 件・選択 {len(self.selected)} 件。表示は50件ずつ、受付は全選択分を対象にします')
             return True
         except Exception as error:
-            from ..comm_diagnostics import record_failure
-            record_failure('media_preview', error)
+            from ..comm_diagnostics import diagnostic_root, record_failure
+            record_failure('media_preview', error, root=diagnostic_root(self.services))
             if self._valid(): self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
             return False
         finally:
