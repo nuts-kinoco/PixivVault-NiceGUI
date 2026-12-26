@@ -256,3 +256,38 @@ def test_queued_classification_never_crosses_changed_operation_or_request_metada
     assert sm.read_intent_ai(o, "first", a, "101") == 2
     assert sm.read_intent_ai(o, "second", a, "101") is None
     assert sm.read_intent_ai(o, "first", dict(a, page_count=6), "101") is None
+
+def test_initial_marker_failure_does_not_block_later_observations(tmp_path, monkeypatch):
+    from pixivvault_nicegui import saved_ai_metadata as sm, managed_downloads as md
+
+    owner = native_owner(tmp_path)
+    key = ("101", "a" * 64)
+    write = md._write
+    def fail_marker(path, data):
+        if path.name == "id":
+            raise OSError("disk full")
+        return write(path, data)
+    monkeypatch.setattr(md, "_write", fail_marker)
+    sm.record_observation(owner, *key, 2)
+    monkeypatch.setattr(md, "_write", write)
+    sm.record_observation(owner, *key, 2)
+    assert sm._read_owner(owner, [key]) == {key: 2}
+
+def test_committed_ai_remains_visible_during_other_metadata_write(tmp_path):
+    import sqlite3
+    from pixivvault_nicegui import saved_ai_metadata as sm
+    from pixivvault_nicegui.library_filters import LibraryFilters
+
+    owner = native_owner(tmp_path)
+    key = ("101", "a" * 64)
+    db_value(owner, key, 2)
+    writer = sqlite3.connect(owner.root / ".pixivvault-managed-metadata.sqlite3")
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE metadata SET state='pending' WHERE work_id=?", (key[0],))
+        found = sm._read_owner(owner, [key])
+        assert found[key] == 2
+        assert not LibraryFilters(exclude_ai=True).matches_artwork(Artwork(key[0], "", "", ai_type=found[key]))
+    finally:
+        writer.rollback()
+        writer.close()

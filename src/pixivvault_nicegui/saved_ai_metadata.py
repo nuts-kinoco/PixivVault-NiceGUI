@@ -83,12 +83,15 @@ def _observation_store(owner, digest, *, create=False):
     _safe_path(folder)
     if create:
         with _CREATE_LOCK:
-            try:
-                folder.mkdir()
-            except FileExistsError:
-                pass
-            else:
-                _write(marker, _PRIVATE_OWNER + uuid4().hex.encode("ascii"))
+            if not folder.exists():
+                token = uuid4().hex
+                staging = _bounded(area / (".ai-facts-" + token))
+                staging.mkdir()
+                _write(_bounded(staging / "id"), _PRIVATE_OWNER + token.encode("ascii"))
+                try:
+                    staging.rename(folder)
+                except FileExistsError:
+                    pass  # Another process published its own complete store.
     raw = _read_bounded(marker, 100)
     if (
         not raw.startswith(_PRIVATE_OWNER)
@@ -172,7 +175,7 @@ def _safe_db_path(root):
     for suffix in ("-journal", "-wal", "-shm"):
         aux = _bounded(path.with_name(path.name + suffix))
         _safe_path(aux, file=True)
-        if suffix != "-shm" and aux.exists() and aux.stat().st_size:
+        if suffix == "-wal" and aux.exists() and aux.stat().st_size:
             raise ValueError("metadata writer not settled")
     return path
 
@@ -187,11 +190,12 @@ def _db_classifications(root, refs, cancelled):
 
         def stamp(p):
             info = p.stat(follow_symlinks=False)
-            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+            return info.st_dev, info.st_ino
 
         before = stamp(path)
-        with closing(sqlite3.connect(sqlite_readonly_uri(path), uri=True, timeout=0.1)) as db:
+        with closing(sqlite3.connect(sqlite_readonly_uri(path, immutable=False), uri=True, timeout=0.1)) as db:
             db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 return {}
             for wid, digest in refs:
