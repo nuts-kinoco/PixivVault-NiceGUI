@@ -213,6 +213,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         'reconcile': {
             'author_media.py': 'self self', 'batch_engine.py': 'media',
             'managed_novel_jobs.py': 'self.store self.store self.store', 'managed_scheduler.py': 'self self self self',
+            # Both calls reconcile local author admissions and verified receipts.
             'managed_ugoira.py': 'self.frames', 'services.py': 'self.author_media self.author_media',
             'native_saved_novels.py': 'NovelExportStore self.store owner.store',
             'ui/pixiv_action_request.py': 'self.actions',
@@ -221,14 +222,22 @@ def test_only_shared_action_request_can_call_pixiv_execute():
     }
     backup_calls = []
     sidecar_calls = []
+    ai_sql_calls = []
     raw_calls = []
     for path in root.rglob('*.py'):
         relative = path.relative_to(root).as_posix()
         tree = ast.parse(path.read_bytes(), filename=str(path))
         backup_sql = _backup_sql_references(tree, relative)
         sidecar_sql = _sidecar_sql_references(tree, relative)
+        ai_sql = {node.func: ast.unparse(node) for node in ast.walk(tree)
+                  if relative == 'saved_ai_metadata.py' and isinstance(node, ast.Call)
+                  and isinstance(node.func, ast.Attribute) and node.func.attr == 'execute'
+                  and ast.unparse(node.func.value) == 'db'}
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute) and node.attr in expected:
+                if node in ai_sql:
+                    ai_sql_calls.append(ai_sql[node])
+                    continue
                 if node in sidecar_sql:
                     sidecar_calls.append(sidecar_sql[node])
                     continue
@@ -258,6 +267,12 @@ def test_only_shared_action_request_can_call_pixiv_execute():
         ('require_main_bootstrap', "connection.execute('PRAGMA journal_mode')"),
         ('validate', "conn.execute(\"SELECT name FROM sqlite_master WHERE type='table'\")"),
         ('validate', "conn.execute(f'SELECT kind FROM {self.identity_table} LIMIT 2')"),
+    ])
+    # The database is opened read-only; enumerate each permitted statement.
+    assert sorted(ai_sql_calls) == sorted([
+        "db.execute('PRAGMA query_only=ON')",
+        "db.execute('PRAGMA user_version')",
+        "db.execute(\"SELECT json_body,json_sha FROM metadata WHERE work_id=? AND base_sha=? AND state='done' AND length(json_body)<=?\", (wid, digest, MAX_METADATA_BYTES))",
     ])
     assert sorted(raw_calls) == sorted((method, path, receiver)
         for method, owners in expected.items() for path, receivers in owners.items()

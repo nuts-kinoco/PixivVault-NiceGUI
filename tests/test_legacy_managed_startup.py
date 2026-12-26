@@ -54,6 +54,7 @@ _ROOT_CONSUMERS = {
     'require_native_storage_binding',  # Read-only ownership validation before folder handoff.
     'source.is_relative_to',  # viewer_folders: a read-only check against the managed root.
     'lightweight_backup.py:protect(managed_root)',  # Disallow backups in the artwork tree.
+    'saved_ai_metadata.py:_bounded(owner.root)',  # Path length check and native spelling only.
 }
 _SQLITE_TRANSIENTS = {
     '.pixivvault-legacy-author-sync.sqlite3-journal',
@@ -84,8 +85,8 @@ def _source_artwork_layout():
                 args = [*node.args, *(kw.value for kw in node.keywords)]
                 if any(ast.unparse(arg) in _ARTWORK_ROOTS for arg in args):
                     consumer = ast.unparse(node.func)
-                    # Do not allow any other helper merely because it is also called protect.
-                    if consumer == 'protect':
+                    # Bind these helpers to their specific file and call.
+                    if consumer == 'protect' or (path.name == 'saved_ai_metadata.py' and consumer == '_bounded'):
                         consumer = f'{path.name}:{ast.unparse(node)}'
                     consumers[consumer] = f'{path.name}:{node.lineno}'
             if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Div):
