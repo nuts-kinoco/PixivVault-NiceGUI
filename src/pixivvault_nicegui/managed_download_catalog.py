@@ -142,7 +142,8 @@ class ManagedDownloadCatalog:
                           page_count=len(visible), tags=tuple(receipt["tags"]),
                           aspect_ratio=first["width"] / first["height"],
                           author_id=receipt["author_id"], bookmark_count=receipt.get("bookmark_count"),
-                          create_date=receipt["created_at"] or None, x_restrict=receipt["x_restrict"],
+                          create_date=receipt["created_at"] or None,
+                          x_restrict=None if relative.startswith('author-zip/') else receipt["x_restrict"],
                           ai_type=(ai_types or {}).get((work_id, digest)))
             works[work_id] = LibraryWork(
                 art, receipt["author_id"], last_backup=receipt["saved_at"],

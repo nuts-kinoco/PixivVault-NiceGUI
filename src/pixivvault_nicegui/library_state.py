@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import count
+from dataclasses import replace
 from .library_filters import LibraryFilters
 
 from .library_models import AuthorSummary, LibrarySnapshot, PageRef
@@ -102,6 +103,8 @@ class LibraryState:
         if needle and type(author.name) is str:
             author_match = needle in author.name.casefold()
             for work in author.works:
+                if not self.filters.include_r18 and work.artwork.x_restrict != 0:
+                    continue
                 if self._new_unread_only and work.work_id not in self._new_unread_ids:
                     continue
                 artwork = work.artwork
@@ -123,6 +126,7 @@ class LibraryState:
             return False
         return any(
             (not self._new_unread_only or work.work_id in self._new_unread_ids) and
+            (self.filters.include_r18 or work.artwork.x_restrict == 0) and
             self.filters.matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False,
                 ai_tags=tuple(name for name, _ in self._ai_tags.get(work.work_id, ()))) and (
                 not needle or needle in author.name.casefold() or
@@ -162,6 +166,10 @@ class LibraryState:
         needle = self.query.strip().casefold()
         matching = (author for author in self._all_authors
                     if self._matches(author, needle))
+        if not self.filters.include_r18:
+            matching = (replace(author, representative=max(
+                (work for work in author.works if work.artwork.x_restrict == 0),
+                key=lambda work: work.last_backup or '')) for author in matching)
         # Preserve original Flet capacity tuple ordering, including unknowns.
         key = {"view_count": lambda author: author.view_count,
                "last_backup": lambda author: author.last_backup or "",
@@ -219,9 +227,11 @@ class LibraryState:
         if (self.closed or self.selected_author_id is not None or not any(
                 author.author_id == author_id for author in eligible)):
             return False
-        author = self._by_author[author_id]
+        author = next(author for author in eligible if author.author_id == author_id)
         # 代表と作者数は検索前の全作品。詳細も検索条件を引き継がない。
         ordered = sorted(author.works, key=lambda work: work.last_backup or "", reverse=True)
+        if not self.filters.include_r18:
+            ordered = [work for work in ordered if work.artwork.x_restrict == 0]
         if self._new_unread_only:
             ordered = [work for work in ordered if work.work_id in self._new_unread_ids]
         self.selected_author_id = author_id
