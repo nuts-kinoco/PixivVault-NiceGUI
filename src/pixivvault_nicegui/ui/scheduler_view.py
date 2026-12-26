@@ -273,25 +273,13 @@ class SchedulerView:
     def _load(self, ledger):
         guarded = getattr(ledger, '_account_guard', False)
         account_id = self._settings_account
-        if not self._settings_dirty or (guarded and account_id is None and self._hidden_star_draft is None):
+        if not self._settings_dirty:
             try:
                 account_id = ledger.favourite_account()
             except (OSError, RuntimeError, sqlite3.Error):
                 account_id = None
         editor = self._editor(ledger, account_id) if guarded else None
         state = editor.state if editor is not None else ledger.snapshot()
-        if (self._settings_dirty and self._settings_account is None and editor is not None
-                and self._hidden_star_draft is None):
-            # Only the global controls were editable before an account was known.
-            # Adopt its verified stars without replacing those pending edits or CAS revision.
-            self._settings_account = account_id
-            self._loading_settings = True
-            try:
-                self.authors.set_value(','.join(editor.authors))
-                self._loaded_authors = self.authors.value or ''
-                self._stars_unknown_in_form = False
-            finally:
-                self._loading_settings = False
         if guarded and editor is None and not self._settings_dirty:
             # A new unverified editor has only global controls, including OFF.
             account_id = None
