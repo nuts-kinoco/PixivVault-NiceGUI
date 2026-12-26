@@ -491,7 +491,7 @@ class PixivActionButtons:
                 }
                 message = messages.get(outcome.status, '結果を確認できませんでした。')
                 if (kind == 'follow' and outcome.status in ('confirmed', 'already')
-                        and type(outcome.remote_state) is bool):
+                        and type(getattr(outcome, 'remote_state', None)) is bool):
                     message += ' ' + observed_state_message(kind, outcome)
                 if (outcome.status == 'indeterminate' and kind == 'follow'
                         and type(outcome.remote_state) is bool):
