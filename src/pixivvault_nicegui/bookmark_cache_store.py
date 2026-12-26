@@ -1,5 +1,5 @@
 """Application-owned durable bookmark snapshot, never the original DB."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
@@ -252,6 +252,12 @@ class BookmarkCacheStore:
         "work_id TEXT NOT NULL, payload TEXT NOT NULL,"
         "PRIMARY KEY (account,source_stamp,position), UNIQUE(account,source_stamp,work_id))"
     )
+    _DISPLAY_AI_TABLE = (
+        "CREATE TABLE IF NOT EXISTS bookmark_display_ai_v1 ("
+        "account TEXT NOT NULL, source_stamp TEXT NOT NULL, position INTEGER NOT NULL,"
+        "work_id TEXT NOT NULL, payload TEXT NOT NULL, ai_type INTEGER NOT NULL,"
+        "PRIMARY KEY(account,source_stamp,position))"
+    )
 
     def has_displayed(self, account):
         """Metadata for a known owner only; no global cache discovery/auth request."""
@@ -296,6 +302,15 @@ class BookmarkCacheStore:
                 "WHERE account=? AND source_stamp=? ORDER BY position LIMIT 200001",
                 (account, stamp),
             ).fetchall()
+            has_ai = self._db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bookmark_display_ai_v1'"
+            ).fetchone()
+            ai_rows = self._db.execute(
+                "SELECT position,work_id,payload,ai_type FROM bookmark_display_ai_v1 "
+                "WHERE account=? AND source_stamp=? LIMIT 200001", (account, stamp)
+            ).fetchall() if has_ai else ()
+        ai_values = {(pos, wid, payload): flag for pos, wid, payload, flag in ai_rows
+                     if type(flag) is int and flag in (0, 1, 2)}
         datetime.fromisoformat(stamp)
         if not values or len(values) > 200000:
             raise ValueError('invalid displayed bookmark row count')
@@ -313,6 +328,9 @@ class BookmarkCacheStore:
                     or envelope['account'] != account or envelope['position'] != position):
                 raise ValueError('displayed bookmark owner or position changed')
             record = _decode_row(envelope['record'])
+            ai_type = ai_values.get((position, work_id, payload))
+            if ai_type is not None:
+                record = replace(record, ai_type=ai_type)
             wid = record.work_id
             if wid in seen:
                 raise ValueError('duplicate bookmark row')
@@ -328,20 +346,21 @@ class BookmarkCacheStore:
             raise ValueError('invalid displayed bookmark account')
         datetime.fromisoformat(stamp)
         rows = []
+        ai_rows = []
         dumps = json.dumps
         for position, record in indexed_records:
             if type(position) is not int or not 0 <= position < 200000:
                 raise ValueError('invalid displayed bookmark position')
             row = _record_to_dict(record)
-            # Append-only displayed pages compare row bytes for the same
-            # generation/ordinal. Unknown must replay exactly as in old rows.
-            if row.get('ai_type') is None:
-                row.pop('ai_type', None)
+            # The v1 page payload must remain byte-compatible with 1588c53e.
+            ai_type = row.pop('ai_type', None)
             payload = dumps({'account': account, 'position': position, 'record': row},
                             ensure_ascii=False, separators=(',', ':'))
             if len(payload) > 1024 * 1024:
                 raise ValueError('displayed bookmark payload exceeds limit')
             rows.append((account, stamp, position, record.work_id, payload))
+            if type(ai_type) is int and ai_type in (0, 1, 2):
+                ai_rows.append((account, stamp, position, record.work_id, payload, ai_type))
         if not rows or not current():
             return False
         unique_rows = []
@@ -387,6 +406,10 @@ class BookmarkCacheStore:
                     for _, _, position_, work_id, payload in unique_rows:
                         if existing.get(position_) != (work_id, payload):
                             raise ValueError('displayed bookmark position already belongs to another record')
+                if ai_rows:
+                    self._db.execute(self._DISPLAY_AI_TABLE)
+                    self._db.executemany(
+                        "INSERT OR REPLACE INTO bookmark_display_ai_v1 VALUES (?,?,?,?,?,?)", ai_rows)
                 if not current():
                     self._db.execute('ROLLBACK')
                     return False

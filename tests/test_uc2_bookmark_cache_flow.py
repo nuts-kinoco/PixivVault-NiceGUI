@@ -177,3 +177,27 @@ def test_queued_save_after_cache_reopen_excludes_only_known_ai(tmp_path, monkeyp
     cache.mkdir()
     write_cache(cache)
     assert save_restored_cache(cache, tmp_path / "native", monkeypatch) == [2, 1, 0, None]
+
+def test_displayed_cache_can_be_replayed_and_appended_by_1588c53e(tmp_path):
+    import subprocess
+    from pixivvault_nicegui.bookmark_cache_store import BookmarkCacheStore
+
+    source = subprocess.check_output(["git", "show", "1588c53e:src/pixivvault_nicegui/bookmark_cache_store.py"], text=True, encoding="utf-8")
+    namespace = {"__name__": "pixivvault_nicegui._legacy_bookmark_cache", "__package__": "pixivvault_nicegui"}
+    exec(compile(source, "1588c53e:bookmark_cache_store.py", "exec"), namespace)
+    current = BookmarkCacheStore(tmp_path)
+    try:
+        assert current.write_displayed("11", STAMP, [(0, rows()[0])], current=lambda: True)
+    finally:
+        current.close()
+    old = namespace["BookmarkCacheStore"](tmp_path)
+    try:
+        assert old.write_displayed("11", STAMP, [(0, rows()[0]), (1, rows()[1])], current=lambda: True)
+        assert len(old.read_displayed("11")[0]) == 2
+    finally:
+        old.close()
+    current = BookmarkCacheStore(tmp_path)
+    try:
+        assert [record.ai_type for _, record in current.read_displayed("11")[0]] == [2, None]
+    finally:
+        current.close()
