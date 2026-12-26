@@ -248,7 +248,7 @@ class NativeProfileView:
                 if after_cookie is not None:
                     after_cookie()
                 with ui.column().classes('pv-settings-field'):
-                    ui.label('今後の保存先' if self.active_save_parent is not None else '作品の保存先').classes(
+                    ui.label('保存フォルダーの設定').classes(
                         'pv-section-heading pv-serif-heading')
                     if self.active_save_parent is not None:
                         self.active_folder = ui.label().classes('break-all').props(

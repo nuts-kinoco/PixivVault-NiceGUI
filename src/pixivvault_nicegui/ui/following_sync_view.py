@@ -196,7 +196,7 @@ class FollowingSyncView:
         snapshot = self.snapshot
         authors = snapshot.following if snapshot is not None else ()
         if self._store is None:
-            summary = 'この起動ではフォロー一覧を保存できません。「設定」の「作品の保存先フォルダ」を確認してください。'
+            summary = 'この起動ではフォロー一覧を保存できません。「設定」の「保存フォルダーの設定」を確認してください。'
         elif self._reader is None or getattr(self._reader, '_closed', False):
             summary = 'Pixivへの接続が未設定です。Cookieの設定を確認してください。'
         elif self.account_id is None:
