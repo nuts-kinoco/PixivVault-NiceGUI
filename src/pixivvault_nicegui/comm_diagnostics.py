@@ -5,7 +5,7 @@ import logging
 import os
 from pathlib import Path
 import stat
-from threading import RLock
+from threading import Lock, Thread
 
 _STAGES = frozenset(("author_list", "media_preview", "media_preview_state",
                      "batch_author", "batch_pause", "batch_end"))
@@ -21,17 +21,14 @@ _BATCH_CODES = {
     "selection_changed": "selection_changed",
 }
 _LOG = logging.getLogger(__name__)
-_LOG_LOCK = RLock()
+_LOG_LOCK = Lock()
+_UI_LOG_SLOT = Lock()
 _FORMAT = "pixivvault-comm-failure-v1"
 _LIMIT = 1024 * 1024
 
 
 def diagnostic_root(services):
-    # Same preference-first location as the write-response log.
-    root = getattr(services, "preferences_root", None)
-    if root is not None:
-        return root
-    return getattr(getattr(services, "managed_downloads", None), "root", None)
+    return getattr(services, "preferences_root", None)
 
 
 def _append(root, stage, category):
@@ -44,7 +41,9 @@ def _append(root, stage, category):
     line = (json.dumps(dict(format=_FORMAT, time_utc=datetime.now(timezone.utc).isoformat(),
                            stage=stage, category=category), ensure_ascii=True) + "\n").encode("ascii")
     flags = os.O_RDWR | os.O_APPEND | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with _LOG_LOCK:
+    if not _LOG_LOCK.acquire(blocking=False):
+        return
+    try:
         _reject_links(path)
         try:
             fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -69,9 +68,10 @@ def _append(root, stage, category):
                     raise ValueError("diagnostic log is not owned")
             if os.write(fd, line) != len(line):
                 raise OSError("diagnostic log append was incomplete")
-            os.fsync(fd)
         finally:
             os.close(fd)
+    finally:
+        _LOG_LOCK.release()
 
 
 def _category(reason):
@@ -98,15 +98,33 @@ def _category(reason):
 
 
 def record_failure(stage, reason, *, root=None):
-    if type(stage) is str and stage in _STAGES:
-        category = _category(reason)
-        _LOG.info("pv_comm_failure stage=%s category=%s", stage, category)
-        if root is not None:
-            try:
+    try:
+        if type(stage) is str and stage in _STAGES:
+            category = _category(reason)
+            _LOG.info("pv_comm_failure stage=%s category=%s", stage, category)
+            if root is not None:
                 _append(root, stage, category)
-            except (OSError, ValueError, TypeError):
-                # Never let a diagnostic path error alter the operation's result.
-                _LOG.debug("pv_comm_failure_file_unavailable")
+    except Exception:
+        # Optional evidence must never interrupt user-facing failure handling.
+        pass
+
+
+def record_ui_failure(stage, reason, services):
+    # At most one in-flight UI diagnostic; never queue behind slow disk.
+    if not _UI_LOG_SLOT.acquire(blocking=False):
+        return
+
+    def write():
+        try:
+            record_failure(stage, reason, root=diagnostic_root(services))
+        except Exception:
+            pass
+        finally:
+            _UI_LOG_SLOT.release()
+    try:
+        Thread(target=write, name="pv-comm-diagnostic", daemon=True).start()
+    except Exception:
+        _UI_LOG_SLOT.release()
 
 
 def record_batch_event(event, *, root=None):
