@@ -271,6 +271,7 @@ def test_only_shared_action_request_can_call_pixiv_execute():
     # The database is opened read-only; enumerate each permitted statement.
     assert sorted(ai_sql_calls) == sorted([
         "db.execute('PRAGMA query_only=ON')",
+        "db.execute('BEGIN')",  # read transaction on the query_only connection
         "db.execute('PRAGMA user_version')",
         "db.execute(\"SELECT json_body,json_sha FROM metadata WHERE work_id=? AND base_sha=? AND state='done' AND length(json_body)<=?\", (wid, digest, MAX_METADATA_BYTES))",
     ])
