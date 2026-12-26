@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from itertools import count
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from .library_filters import LibraryFilters
 
 from .library_models import AuthorSummary, LibrarySnapshot, PageRef
@@ -11,6 +12,7 @@ from .library_models import AuthorSummary, LibrarySnapshot, PageRef
 
 _generations = count(1)  # 状態インスタンスを作り直しても古いUI callbackを再利用させない。
 _SORT_KEYS = frozenset({"view_count", "last_backup", "capacity"})
+_JST = timezone(timedelta(hours=9))
 
 
 class LibraryState:
@@ -97,6 +99,17 @@ class LibraryState:
     def _invalidate(self) -> None:
         self.generation = next(_generations)
 
+    def _matches_artwork(self, artwork, **kwargs):
+        created = artwork.create_date
+        if (self.filters.date_from or self.filters.date_to) and created:
+            try:
+                parsed = datetime.fromisoformat(created.replace('Z', '+00:00'))
+                if parsed.tzinfo is not None:
+                    artwork = replace(artwork, create_date=parsed.astimezone(_JST).date().isoformat())
+            except (ValueError, TypeError, OverflowError):
+                pass
+        return self.filters.matches_artwork(artwork, **kwargs)
+
     def _matches(self, author: AuthorSummary, needle: str) -> bool:
         if self.filters.unread_only and author.representative.artwork.viewed is True:
             return False
@@ -118,16 +131,16 @@ class LibraryState:
                         all(type(tag) is str for tag in tags)):
                     if not author_match and not any(needle in value.casefold() for value in (*values, *tags)):
                         continue
-                    if self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags):
+                    if self._matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags):
                         return True
-                elif self.filters.matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags) and (
+                elif self._matches_artwork(artwork, author_id=work.author_id, apply_unread=False, ai_tags=ai_tags) and (
                         author_match or any(needle in value.casefold() for value in (*values, *tags))):
                     return True
             return False
         return any(
             (not self._new_unread_only or work.work_id in self._new_unread_ids) and
             (self.filters.include_r18 or work.artwork.x_restrict == 0) and
-            self.filters.matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False,
+            self._matches_artwork(work.artwork, author_id=work.author_id, apply_unread=False,
                 ai_tags=tuple(name for name, _ in self._ai_tags.get(work.work_id, ()))) and (
                 not needle or needle in author.name.casefold() or
                 any(needle in value.casefold() for value in (
