@@ -233,3 +233,76 @@ async def test_inactive_stale_undecidable_read_cannot_repaint_new_visit():
     finally:
         release.set()
         client.delete()
+
+
+@pytest.mark.asyncio
+async def test_changed_selection_during_confirm_cannot_move_stale_items():
+    from threading import Event
+    from types import SimpleNamespace
+
+    source = StubSource()
+    entered_plan, release_plan = Event(), Event()
+    planned, moved = [], []
+    excluded_group, kept_group = source.near.groups
+    excluded, kept = excluded_group.items[0], kept_group.items[0]
+
+    def plan(scan, selected, query):
+        planned.append(selected)
+        if len(planned) == 1:
+            entered_plan.set()
+            if not release_plan.wait(15):
+                raise TimeoutError('test did not release the first plan')
+        groups = tuple(g for g in scan.groups if g.group_id in selected)
+        items = tuple(item for g in groups for item in g.items
+                      if item.key in selected[g.group_id])
+        return SimpleNamespace(mutation_allowed=True, groups=groups, items=items,
+                               remaining=groups, bytes_count=1, backup_bytes=0,
+                               scan_id=scan.scan_id)
+
+    source.plan = plan
+    source.execute = lambda *args, **kwargs: moved.append((args, kwargs))
+    client = Client(ui.page('/_d5_inflight_selection'))
+    task = None
+    try:
+        with client:
+            view = DuplicateView(source)
+            view.set_active(True)
+            await loaded(view)
+            await view.scan()
+            view.set_mode('near')
+            rev = view.selection_revision
+            view.toggle(excluded_group.group_id, excluded.key, True, rev)
+            view.toggle(kept_group.group_id, kept.key, True, rev)
+            task = asyncio.create_task(view.confirm())
+            assert await asyncio.to_thread(entered_plan.wait, 10)
+            assert not task.done() and view.busy
+            view.toggle(excluded_group.group_id, excluded.key, False, rev)
+            release_plan.set()
+            await asyncio.wait_for(task, 10)
+
+            before = {excluded_group.group_id: frozenset({excluded.key}),
+                      kept_group.group_id: frozenset({kept.key})}
+            after = {kept_group.group_id: frozenset({kept.key})}
+            assert planned == [before]
+            assert not view.busy and not view._planning_selection
+            assert view._selected() == after
+            assert view._confirmation is None
+            assert not view.confirm_dialog.value
+            assert view.notice.text.startswith('選択が変わりました。')
+            await view.execute_confirmation()
+            assert moved == []
+
+            # The guarded path must still allow an explicit fresh confirmation.
+            await view.confirm()
+            assert planned == [before, after]
+            assert view._confirmation is not None
+            assert view._confirmation[0].items == (kept,)
+            assert view.confirm_dialog.value
+            view.cancel_confirmation()
+            assert moved == []
+            view.close()
+    finally:
+        release_plan.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        client.delete()

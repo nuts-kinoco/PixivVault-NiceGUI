@@ -79,7 +79,7 @@ def archive():
 
 
 @pytest.mark.parametrize("boundary", ["stage", "log"])
-def test_real_owner_preserves_render_permission_after_restart(tmp_path, monkeypatch, boundary):
+def test_real_owner_preserves_render_permission_after_restart(tmp_path, monkeypatch, boundary, nicegui_unit_client):
     root = tmp_path / "generated-ugoira"
     owner = ManagedUgoiraJobs(root, codec_python=sys.executable)
     codec_root = owner.codec_incomplete
