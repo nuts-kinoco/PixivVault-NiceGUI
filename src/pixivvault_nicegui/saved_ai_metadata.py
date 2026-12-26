@@ -83,12 +83,15 @@ def _observation_store(owner, digest, *, create=False):
     _safe_path(folder)
     if create:
         with _CREATE_LOCK:
-            try:
-                folder.mkdir()
-            except FileExistsError:
-                pass
-            else:
-                _write(marker, _PRIVATE_OWNER + uuid4().hex.encode("ascii"))
+            if not folder.exists():
+                token = uuid4().hex
+                staging = _bounded(area / (".ai-facts-" + token))
+                staging.mkdir()
+                _write(_bounded(staging / "id"), _PRIVATE_OWNER + token.encode("ascii"))
+                try:
+                    staging.rename(folder)
+                except FileExistsError:
+                    pass  # Another process published its own complete store.
     raw = _read_bounded(marker, 100)
     if (
         not raw.startswith(_PRIVATE_OWNER)
