@@ -62,6 +62,8 @@ class SchedulerView:
         self._stop_owner = None
         self._completion_notification = None
         self._hidden_star_draft = None
+        self._preauth_base = None
+        self._preauth_conflict = False
         self._busy = False
         self._confirming = False
         self._settings_dirty = False
@@ -273,19 +275,51 @@ class SchedulerView:
     def _load(self, ledger):
         guarded = getattr(ledger, '_account_guard', False)
         account_id = self._settings_account
-        if not self._settings_dirty:
+        account_read_failed = False
+        if not self._settings_dirty or (self._preauth_base is not None and account_id is None):
             try:
                 account_id = ledger.favourite_account()
             except (OSError, RuntimeError, sqlite3.Error):
                 account_id = None
+                account_read_failed = True
         editor = self._editor(ledger, account_id) if guarded else None
         state = editor.state if editor is not None else ledger.snapshot()
+        lookup_account = account_id
+        if self._settings_dirty and self._preauth_base is not None and editor is not None:
+            if (state.interval_hours, state.startup_check) != self._preauth_base:
+                self._preauth_conflict = True
+            if self._settings_account is None and self._hidden_star_draft is None:
+                # Only global fields were available before identity verification.
+                self._settings_account = account_id
+                self._loading_settings = True
+                try:
+                    self.authors.set_value(','.join(editor.authors))
+                    self._loaded_authors = self.authors.value or ''
+                    self._stars_unknown_in_form = False
+                finally:
+                    self._loading_settings = False
+            if (not self._preauth_conflict and self._settings_account == account_id
+                    and not self._stars_unknown_in_form
+                    and ','.join(editor.authors) == self._loaded_authors):
+                self.revision = state.revision
         if guarded and editor is None and not self._settings_dirty:
             # A new unverified editor has only global controls, including OFF.
             account_id = None
         if not self._settings_dirty:
             # The revision belongs to the editable form, even during a poll.
             self.revision = state.revision
+            reader = getattr(self.services, 'live_client', None)
+            book = getattr(ledger, '_favourites_source', None)
+            preauth = (guarded and editor is None and reader is not None and not account_read_failed
+                       and getattr(reader, '_verified_identity', None) is None
+                       and getattr(book, 'following', None) is not None)
+            if preauth and lookup_account is not None:
+                try:
+                    ledger.favourites(lookup_account)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    preauth = False
+            self._preauth_base = (state.interval_hours, state.startup_check) if preauth else None
+            self._preauth_conflict = False
             self._stop_owner = editor.owner if editor is not None else None
             self._hidden_star_draft = None
             self._loading_settings = True
