@@ -69,6 +69,26 @@ async def test_disconnected_viewer_changes_share_the_replayable_update_stream(li
 
 
 @pytest.mark.asyncio
+async def test_navigation_labels_are_replayed_together(library):
+    view, _, client = library
+    client._response_built = True
+    viewer = view.viewer
+    client.outbox.updates.clear()
+    client.outbox.messages.clear()
+
+    viewer.set_navigation_labels('前の作品', '次の作品')
+    await asyncio.sleep(0)
+
+    assert not client.outbox.updates
+    [(_, kind, patch)] = client.outbox.messages
+    assert kind == 'update'
+    assert patch[str(viewer.previous_page.id)]['props']['aria-label'] == '前の作品'
+    assert patch[str(viewer.next_page.id)]['props']['aria-label'] == '次の作品'
+    assert patch[str(viewer.previous_nav_tip.id)]['text'] == '前の作品（←）'
+    assert patch[str(viewer.next_nav_tip.id)]['text'] == '次の作品（→）'
+
+
+@pytest.mark.asyncio
 async def test_delete_cancels_pending_viewer_update_and_dom_actions(library, monkeypatch):
     view, _, client = library
     monkeypatch.setattr(core, 'loop', asyncio.get_running_loop())

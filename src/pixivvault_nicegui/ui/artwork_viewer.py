@@ -12,7 +12,7 @@ from .display_time import format_local_date_or_time
 from ..models import Artwork
 from .card_context_menu import MenuEntry, build_context_menu, open_from_keyboard
 from .artwork_page import (
-    ArtworkPage, PageButton, PageColumn, PageImage, PageLabel, PageLink, PageMenuItem, PageRow, PageTags,
+    ArtworkPage, PageButton, PageColumn, PageImage, PageLabel, PageLink, PageMenuItem, PageRow, PageTags, PageTooltip,
 )
 
 
@@ -110,7 +110,7 @@ class ArtworkViewer:
                         icon="chevron_left", on_click=on_previous, color=None
                     ).props("flat round aria-label=前のページ").classes("pv-viewer-page-prev pv-hit28")
                     with self.previous_page:
-                        self.previous_nav_tip = ui.tooltip("前のページ（←）")
+                        self.previous_nav_tip = PageTooltip("前のページ（←）")
                     with ui.element("div").classes("pv-viewer-viewport").props(
                         "data-testid=viewer-zoom-viewport role=region aria-label=作品画像の拡大と移動"
                     ) as self.viewport:
@@ -123,7 +123,7 @@ class ArtworkViewer:
                         icon="chevron_right", on_click=on_next, color=None
                     ).props("flat round aria-label=次のページ").classes("pv-viewer-page-next pv-hit28")
                     with self.next_page:
-                        self.next_nav_tip = ui.tooltip("次のページ（→）")
+                        self.next_nav_tip = PageTooltip("次のページ（→）")
                     with ui.row().classes("pv-viewer-zoom-tools items-center").props(
                         "role=group aria-label=画像の拡大縮小"
                     ) as self.zoom_tools:
@@ -215,7 +215,8 @@ class ArtworkViewer:
         self.page.bind(
             self.root, self.counter, self.work_position, self.quality_button, self.download_button,
             self.bookmark_button, self.follow_button, self.image, self.image_status,
-            self.retry_button, self.previous_page, self.next_page, self.previous_work, self.next_work, self.zoom_out,
+            self.retry_button, self.previous_page, self.next_page, self.previous_nav_tip, self.next_nav_tip,
+            self.previous_work, self.next_work, self.zoom_out,
             self.zoom_in, self.zoom_reset, self.action_status, self.details_panel,
             self.description_skeleton, self.description, self.tags_skeleton, self.tags_heading, self.tags,
             self.ai_tags_heading, self.ai_tags,
@@ -240,6 +241,8 @@ class ArtworkViewer:
     def set_navigation_labels(self, previous, following):
         self.previous_page.props['aria-label'] = previous
         self.next_page.props['aria-label'] = following
+        self.previous_page.update()
+        self.next_page.update()
         self.previous_nav_tip.set_text(previous + '（←）')
         self.next_nav_tip.set_text(following + '（→）')
 
