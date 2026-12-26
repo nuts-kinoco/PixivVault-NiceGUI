@@ -53,6 +53,12 @@ class PinnedUgoiraSource:
         if type(revision) is str and revision:
             packet["update_date"] = revision
         return packet,manifest
+    def current_listing_revision(self,wid,aid):
+        revision = self.reader.get_artwork_update_revision(wid,aid,ugoira=True)
+        if revision['author_id'] != aid or revision['illustration_type'] != 2:
+            raise ManagedUgoiraError()
+        return revision['update_date']
+
     def archive(self,manifest): return self.reader.get_ugoira_archive(manifest)
     def close(self): self.reader.close()
 
@@ -82,9 +88,11 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
         if obj['output'] not in FORMATS: raise ManagedUgoiraError()
         parse_ugoira_manifest(dict(originalSrc=f"https://i.pximg.net/img-zip-ugoira/offline/{obj['work_id']}_ugoira.zip",frames=obj['frames']),work_id=obj['work_id'])
         return obj
-    def preview(self,wid,aid,output):
+    def preview(self,wid,aid,output,*,listing_revision=None):
         if output not in FORMATS: raise ManagedUgoiraError()
         packet,_=self.source.describe(wid,aid)
+        if listing_revision and not packet.get('update_date'):
+            packet = dict(packet, update_date=listing_revision)
         saved=self.current(wid,output)
         spec=dict(version=2,**packet,output=output,predecessor=None if saved is None else saved['proof'])
         if saved is None and self.retained_lookup is not None:
@@ -139,12 +147,19 @@ class PracticalUgoiraJobs(ManagedUgoiraJobs):
             packet,manifest=self.source.describe(spec['work_id'],spec['author_id'])
             keys=('work_id','author_id','title','author','frames')
             if {k:packet[k] for k in keys}!={k:spec[k] for k in keys}: raise ManagedUgoiraError()
-            if 'update_date' in spec and packet.get('update_date')!=spec['update_date']: raise ManagedUgoiraError()
+            def verified_revision(value):
+                direct = value.get('update_date')
+                if direct:
+                    return direct
+                lookup = getattr(self.source, 'current_listing_revision', None)
+                if lookup is None: raise ManagedUgoiraError()
+                return lookup(spec['work_id'],spec['author_id'])
+            if 'update_date' in spec and verified_revision(packet)!=spec['update_date']: raise ManagedUgoiraError()
             checkpoint()
             raw=self.source.archive(manifest)
             if "update_date" in spec:
                 after,_=self.source.describe(spec["work_id"],spec["author_id"])
-                if after!=packet: raise ManagedUgoiraError()
+                if after!=packet or verified_revision(after)!=spec['update_date']: raise ManagedUgoiraError()
             checkpoint()
             inspection=inspect_ugoira_archive(raw,manifest)
             with self._artifact:

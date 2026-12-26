@@ -3075,33 +3075,48 @@ class ApplicationServices:
 
         return await asyncio.to_thread(enqueue)
 
-    def enqueue_novel_export(self, intent, operation_id, *, queue_current=None):
-        """Queue clicks reuse existing jobs. Preview exports retain their exact intent."""
+    def _check_novel_admission_outside_lock(self, operation_id):
+        """A save gate can wait or pause; this must never own an admission lock."""
+        from .retained_save import has_accepted_operation
         self._require_save_admission()
         if self.closing or self.novel_jobs is None:
             raise RuntimeError("managed novel fixture mode is unavailable")
-        from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
+        if has_accepted_operation(self.novel_jobs.jobs, operation_id):
+            return False
+        gate = getattr(self, 'managed_network_stop', None)
+        if gate is not None:
+            check_read_gate(gate.require_allowed, ensure_open=self._save_read_checkpoint)
+        return True
+
+    def enqueue_novel_export(self, intent, operation_id, *, queue_current=None):
+        """Queue clicks reuse existing jobs. Preview exports retain their exact intent."""
+        checked = ApplicationServices._check_novel_admission_outside_lock(self, operation_id)
         with self._media_admission_lock:
-            accepted = has_accepted_operation(self.novel_jobs.jobs, operation_id)
-            if (intent.expected_relative_receipt is None and not accepted and retained_save(
+            return ApplicationServices._enqueue_novel_export_locked(self, intent, operation_id, checked, queue_current=queue_current)
+
+    def _enqueue_novel_export_locked(self, intent, operation_id, checked, *, queue_current=None):
+        from .retained_save import RetainedAlreadySaved, has_accepted_operation, retained_save
+        self._require_save_admission()
+        if self.closing or self.novel_jobs is None:
+            raise RuntimeError("managed novel fixture mode is unavailable")
+        accepted = has_accepted_operation(self.novel_jobs.jobs, operation_id)
+        if not accepted:
+            if not checked:
+                raise RuntimeError("novel operation retired during admission")
+            if getattr(self, 'process_rate_stopped', False):
+                from .acquisition_stop import RemoteRateStopped
+                raise RemoteRateStopped()
+            if (intent.expected_relative_receipt is None and retained_save(
                     self, 'novel', intent.work_id, intent.author_id,
                     output_format=intent.output_format, chapter_ids=intent.chapter_ids) is not None):
                 raise RetainedAlreadySaved()
-            self._assert_media_capacity(self.novel_jobs.jobs, operation_id, 'novel-export', intent.target)
-            if not accepted:
-                gate = getattr(self, 'managed_network_stop', None)
-                if gate is not None:
-                    # Another save's GET can hold the gate for a moment. Wait within the
-                    # save limit; a real STOP is still raised at once.
-                    check_read_gate(gate.require_allowed, ensure_open=self._save_read_checkpoint)
-                if getattr(self, 'process_rate_stopped', False):
-                    from .acquisition_stop import RemoteRateStopped
-                    raise RemoteRateStopped()
-            if queue_current is not None:
-                if not queue_current():
-                    return None
-                return self.novel_jobs.enqueue_if_needed(intent, operation_id)
-            return self.novel_jobs.enqueue(intent, operation_id)
+        self._assert_media_capacity(self.novel_jobs.jobs, operation_id, 'novel-export', intent.target)
+        # Wire dispatch checks STOP and request ownership independently.
+        if queue_current is not None:
+            if not queue_current():
+                return None
+            return self.novel_jobs.enqueue_if_needed(intent, operation_id)
+        return self.novel_jobs.enqueue(intent, operation_id)
 
     MAX_ACTIVE_MEDIA_JOBS = 50
 

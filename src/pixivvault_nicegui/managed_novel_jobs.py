@@ -79,10 +79,26 @@ def _hash(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def novel_source_pin(body):
-    """Pin what is saved. Views, bookmarks and other counters change between reads."""
+def _rev20_novel_source_pin(body):
     ignored = frozenset(('viewCount', 'bookmarkCount', 'likeCount'))
     return _hash(_canonical({key: value for key, value in body.items() if key not in ignored}))
+
+
+def novel_source_pin(body):
+    """Pin validated saved fields, not evolving presentation or counter data."""
+    series = body.get('seriesNavData')
+    embedded = body.get('textEmbeddedImages') or {}
+    pins = {
+        'id': body.get('id'), 'userId': body.get('userId'), 'userName': body.get('userName'),
+        'title': body.get('title'), 'content': body.get('content'), 'coverUrl': body.get('coverUrl') or '',
+        'seriesId': series.get('seriesId') if isinstance(series, dict) else series,
+        'textEmbeddedImages': {
+            key: value.get('urls', {}).get('original')
+            if isinstance(value, dict) and isinstance(value.get('urls'), dict) else value
+            for key, value in embedded.items()
+        } if isinstance(embedded, dict) else embedded,
+    }
+    return _hash(_canonical(pins))
 
 
 @dataclass(frozen=True, slots=True)
@@ -641,7 +657,8 @@ class ManagedNovelJobs:
                 body = self._source.fetch(intent.work_id)
             if intent.expected_source_sha256 is not None:
                 # The complete-body form keeps requests accepted by older builds valid.
-                _require(intent.expected_source_sha256 in (novel_source_pin(body), _hash(_canonical(body))))
+                _require(intent.expected_source_sha256 in (novel_source_pin(body), _rev20_novel_source_pin(body),
+                                                           _hash(_canonical(body))))
             document = parse_novel_detail(body, work_id=intent.work_id,
                                           expected_author_id=intent.author_id)
             _require(type(self._source) is PinnedNovelSource or not body.get("textEmbeddedImages"))

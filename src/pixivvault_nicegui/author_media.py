@@ -338,7 +338,7 @@ class AuthorMediaService:
                     prior = canonical(proof) if proof else None
                     difference = decide_difference(saved=proof is not None, remote_update_date=date,
                         saved_update_date=self._date(media_key(kind,wid),proof), files_present=True if proof else None)
-                    if proof is None and retained_save(s, kind, wid, author_id,
+                    if date and proof is None and retained_save(s, kind, wid, author_id,
                                                          output_format=fmt, update_date=date) is not None:
                         difference = Difference.SKIPPED
                 else:
@@ -372,7 +372,7 @@ class AuthorMediaService:
                     saved_update_date=self._date(media_key('novel',wid),proof),files_present=True if proof else None)
                 if not date:
                     difference = Difference.UNKNOWN
-                if proof is None and retained_save(s, 'novel', wid, author_id,
+                elif proof is None and retained_save(s, 'novel', wid, author_id,
                                                    output_format=novel_format) is not None:
                     difference = Difference.SKIPPED
                 output.append(AuthorMediaCandidate('novel',wid,author_id,date,1,row.get('title') or wid,difference,novel_format,
@@ -402,18 +402,12 @@ class AuthorMediaService:
         proof=self._proof(kind,wid,candidate.output_format)
         prior=canonical(proof) if proof else None
         if kind=='ugoira':
-            selection=s.ugoira.preview(wid,aid,candidate.output_format)
+            selection=s.ugoira.preview(wid,aid,candidate.output_format, listing_revision=candidate.update_date)
             return replace(candidate,payload=selection,prior_token=prior,
                            update_date=selection.spec.get('update_date') or candidate.update_date)
-        from .novel_save_presentation import NovelSavePresentation, _fingerprint
-        from .managed_novel_jobs import novel_source_pin
-        from .media_parity_policy import parse_novel_detail
-        s.novel_fixture_source.select(wid,aid)
-        body=s.novel_fixture_source.fetch(wid)
-        selection=NovelSavePresentation(s).preview(wid,candidate.output_format)
-        if selection.fingerprint!=_fingerprint(parse_novel_detail(body,work_id=wid,expected_author_id=aid),body['userName']):
-            raise ValueError('novel changed during admission')
-        selection=replace(selection,intent=replace(selection.intent,expected_source_sha256=novel_source_pin(body)))
+        from .novel_save_presentation import NovelSavePresentation
+        body=s.novel_fixture_source.fetch_selected(wid,aid)
+        selection=NovelSavePresentation(s).preview_author_body(wid,aid,candidate.output_format,body)
         return replace(candidate,payload=selection,prior_token=prior,
                        update_date=body.get('updateDate') or candidate.update_date)
 
@@ -477,6 +471,8 @@ class AuthorMediaService:
             if (record.author_id != candidate.author_id or record.illustration_type != candidate.work_type
                     or record.page_count != candidate.page_count or not record.page_count_known):
                 raise ValueError('author detail changed')
+        novel_gate_checked = (s._check_novel_admission_outside_lock(operation_id)
+                              if candidate.kind == 'novel' else False)
         request_checkpoint()
         with getattr(s, '_media_admission_lock', nullcontext()), self.lock:
             self._open()
@@ -491,9 +487,11 @@ class AuthorMediaService:
             self._check_admission_setting(candidate)
             if sum(j.state in UNFINISHED for j in s.jobs.snapshot()) >= max_items:
                 raise RuntimeError('managed aggregate queue capacity reached')
-            return self._commit_admission(candidate, operation_id, spec, jobs, match, record, scope, origin)
+            return self._commit_admission(candidate, operation_id, spec, jobs, match, record, scope, origin,
+                                          novel_gate_checked=novel_gate_checked)
 
-    def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin):
+    def _commit_admission(self, candidate, operation_id, spec, jobs, match, record, scope, origin,
+                          *, novel_gate_checked=False):
         from .managed_download_requests import ManagedAuthorIntent
         s = self.services
         if match.prior_token is None and retained_save(s, match.kind, match.work_id, match.author_id,
@@ -522,7 +520,7 @@ class AuthorMediaService:
                 finally:
                     s.release_managed_owner(owner)
         elif candidate.kind == 'novel':
-            job = s.enqueue_novel_export(match.payload.intent, operation_id)
+            job = s._enqueue_novel_export_locked(match.payload.intent, operation_id, novel_gate_checked)
         else:
             job = s.ugoira.enqueue_selection(match.payload, operation_id)
         return job, job.job_id not in before, self._bind(candidate, operation_id, job)

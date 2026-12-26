@@ -2345,7 +2345,9 @@ class LivePixivReadClient:
                 entry = works[wid]
                 if type(entry) is not dict or _identifier(entry.get('id')) != wid:
                     raise InvalidPayload()
-                if keep_unavailable and (entry.get('isMasked') is True or entry.get('isDeleted') is True):
+                if any(type(entry.get(key, False)) is not bool for key in ('isMasked', 'isDeleted')):
+                    raise InvalidPayload()
+                if (keep_unavailable or discovery) and (entry.get('isMasked') is True or entry.get('isDeleted') is True):
                     # The requested author inventory proves ownership. Pixiv can
                     # replace the owner of an inaccessible row with a zero marker.
                     if entry.get('userId') in (None, 0, '0', ''):
@@ -2361,6 +2363,7 @@ class LivePixivReadClient:
                 if discovery and (entry.get('isMasked', False) is not False
                                   or entry.get('isDeleted', False) is not False):
                     normalized = _author_unavailable_record(entry)
+                    normalized['update_date'] = ''
                     if early_exit_checker is not None and early_exit_checker(normalized):
                         return tuple(records)
                     records.append(normalized)
@@ -2743,14 +2746,17 @@ class LivePixivReadClient:
                 raise InvalidPayload()
             for wid in chunk:
                 row = body['works'][wid]
-                if (type(row) is dict and _identifier(row.get('id')) == wid
-                        and (row.get('isMasked') is True or row.get('isDeleted') is True)
-                        and row.get('userId') in (None, 0, '0', '', uid)):
+                if (type(row) is not dict or _identifier(row.get('id')) != wid
+                        or any(type(row.get(key, False)) is not bool for key in ('isMasked', 'isDeleted'))):
+                    raise InvalidPayload()
+                owner = row.get('userId')
+                if row.get('isMasked', False) or row.get('isDeleted', False):
+                    missing_owner = owner is None or (type(owner) in (int, str) and str(owner) in ('0', ''))
+                    if not missing_owner and _identifier(owner) != uid:
+                        raise InvalidPayload()
                     output.append(dict(id=wid,user_id=uid,type='novel',title='',update_date='',is_masked=True))
                     continue
-                if (type(row) is not dict or _identifier(row.get('id')) != wid
-                        or row.get('isMasked', False) is not False
-                        or ('userId' in row and _identifier(row['userId']) != uid)):
+                if 'userId' in row and _identifier(owner) != uid:
                     raise InvalidPayload()
                 # One odd label or a missing revision must not lose the inventory.
                 # Without a revision the item stays undecided.
@@ -2815,7 +2821,7 @@ class LivePixivReadClient:
         return parse_novel_detail(self.get_novel_payload(work_id, expected_author_id),
                                   work_id=work_id, expected_author_id=expected_author_id)
 
-    def get_artwork_update_revision(self, work_id: str, author_id: str) -> dict:
+    def get_artwork_update_revision(self, work_id: str, author_id: str, *, ugoira=False) -> dict:
         """Reconfirm author, page/type and remote generation before v2 saving.
 
         Use the legacy author's `profile/illusts` detail endpoint, which
@@ -2851,7 +2857,7 @@ class LivePixivReadClient:
         kind = entry.get('illustType')
         count = entry.get('pageCount')
         update = entry.get('updateDate', '')
-        if (type(kind) is not int or kind not in (0, 1)
+        if (type(kind) is not int or kind not in ((2,) if ugoira else (0, 1))
                 or type(count) not in (str, int) or not str(count).isascii()
                 or not str(count).isdecimal() or not 1 <= int(count) <= MAX_ARTWORK_PAGES
                 or type(update) is not str or len(update) > 128

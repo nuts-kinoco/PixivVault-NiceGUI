@@ -100,6 +100,9 @@ class NovelSavePresentation:
         if author_id is None:
             raise NovelPresentationError()
         body = self.services.novel_fixture_source.fetch(work_id)
+        return self._validate_document(body, work_id, author_id)
+
+    def _validate_document(self, body, work_id, author_id):
         document = parse_novel_detail(body, work_id=work_id, expected_author_id=author_id)
         author = body.get("userName")
         if (type(author) is not str or not 0 < len(author) <= 256
@@ -107,6 +110,17 @@ class NovelSavePresentation:
                 or (not self.practical and body.get("textEmbeddedImages"))):
             raise NovelPresentationError()
         return document, author
+
+    def preview_author_body(self, work_id, author_id, output_format, body):
+        """Use the one admitted author read without registering a UI selection."""
+        from dataclasses import replace
+        from .managed_novel_jobs import novel_source_pin
+        if (not self.practical or self.services.closing or type(output_format) is not str
+                or output_format not in FORMATS):
+            raise NovelPresentationError()
+        document, author = self._validate_document(body, _identifier(work_id), _identifier(author_id))
+        selection = self._present(document, author, output_format, (), None)
+        return replace(selection, intent=replace(selection.intent, expected_source_sha256=novel_source_pin(body)))
 
     def preview(self, work_id, output_format, chapter_ids=(), series_title=None):
         if self.services.closing or type(output_format) is not str or output_format not in FORMATS:
@@ -120,6 +134,10 @@ class NovelSavePresentation:
             docs = [self._document(wid)[0] for wid in chapter_ids]
             from .novel_series_export import render_novel_series_epub
             render_novel_series_epub(docs, author_name=author, series_title=series_title)
+        return self._present(document, author, output_format, chapter_ids, series_title)
+
+    def _present(self, document, author, output_format, chapter_ids, series_title):
+        work_id = document.work_id
         saved = self.services.novel_jobs.current(work_id, output_format, chapter_ids=chapter_ids)
         intent = NovelJobIntent(work_id, document.author_id, output_format,
                                 saved.relative_receipt if saved else None,
