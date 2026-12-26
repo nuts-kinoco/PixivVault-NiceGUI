@@ -175,7 +175,7 @@ def _safe_db_path(root):
     for suffix in ("-journal", "-wal", "-shm"):
         aux = _bounded(path.with_name(path.name + suffix))
         _safe_path(aux, file=True)
-        if suffix == "-wal" and aux.exists() and aux.stat().st_size:
+        if suffix != "-shm" and aux.exists() and aux.stat().st_size:
             raise ValueError("metadata writer not settled")
     return path
 
@@ -190,12 +190,11 @@ def _db_classifications(root, refs, cancelled):
 
         def stamp(p):
             info = p.stat(follow_symlinks=False)
-            return info.st_dev, info.st_ino
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
         before = stamp(path)
-        with closing(sqlite3.connect(sqlite_readonly_uri(path, immutable=False), uri=True, timeout=0.1)) as db:
+        with closing(sqlite3.connect(sqlite_readonly_uri(path), uri=True, timeout=0.1)) as db:
             db.execute("PRAGMA query_only=ON")
-            db.execute("BEGIN")
             if db.execute("PRAGMA user_version").fetchone()[0] not in (0, 1):
                 return {}
             for wid, digest in refs:

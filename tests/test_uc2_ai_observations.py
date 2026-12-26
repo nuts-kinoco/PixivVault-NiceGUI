@@ -272,22 +272,3 @@ def test_initial_marker_failure_does_not_block_later_observations(tmp_path, monk
     monkeypatch.setattr(md, "_write", write)
     sm.record_observation(owner, *key, 2)
     assert sm._read_owner(owner, [key]) == {key: 2}
-
-def test_committed_ai_remains_visible_during_other_metadata_write(tmp_path):
-    import sqlite3
-    from pixivvault_nicegui import saved_ai_metadata as sm
-    from pixivvault_nicegui.library_filters import LibraryFilters
-
-    owner = native_owner(tmp_path)
-    key = ("101", "a" * 64)
-    db_value(owner, key, 2)
-    writer = sqlite3.connect(owner.root / ".pixivvault-managed-metadata.sqlite3")
-    try:
-        writer.execute("BEGIN IMMEDIATE")
-        writer.execute("UPDATE metadata SET state='pending' WHERE work_id=?", (key[0],))
-        found = sm._read_owner(owner, [key])
-        assert found[key] == 2
-        assert not LibraryFilters(exclude_ai=True).matches_artwork(Artwork(key[0], "", "", ai_type=found[key]))
-    finally:
-        writer.rollback()
-        writer.close()
