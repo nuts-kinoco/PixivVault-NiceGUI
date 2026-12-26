@@ -46,7 +46,7 @@ async def test_legacy_follow_roundtrip_is_automatically_observed(action_stack,no
         posts.append(action)
         if action=='follow':stack.http.following['91']=0
         else:stack.http.following.pop('91',None)
-        return WriteHTTPResponse(200,b'[]' if action=='follow' else b'{}')
+        return WriteHTTPResponse(200,b'[null]' if action=='follow' else b'{}')
     stack.actions._writer._transport=post
     # A second full snapshot is unnecessary and can exceed the live deadline.
     stack.actions._writer.reconcile_from_reader=lambda *a,**k:pytest.fail('duplicate following fetch')
@@ -66,7 +66,7 @@ async def test_failed_automatic_reconciliation_keeps_follow_fenced(action_stack,
     stack=action_stack;posts=[]
     def post(request,*_):
         posts.append('post');stack.http.following['91']=0
-        return WriteHTTPResponse(200,b'[]')
+        return WriteHTTPResponse(200,b'[null]')
     stack.actions._writer._transport=post
     stack.actions._writer._reconcile_observed=lambda *args,**kwargs:False
     outcome=await stack.actions.execute(WriteIntent(uuid4().hex,'7','91','follow'))

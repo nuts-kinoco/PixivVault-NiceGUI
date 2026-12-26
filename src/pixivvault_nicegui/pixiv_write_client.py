@@ -790,9 +790,15 @@ class PixivWriteClient:
                     'indeterminate' if dispatched else 'rejected',reason,None,epoch)
             payload=_json_packet(response.body)
             readback_allowed = False
+            empty_follow_ack = False
             if intent.action in ('follow', 'unfollow'):
                 safe_body, valid_json = _follow_response_summary(response.body)
-                readback_allowed = response.status == 200 and valid_json
+                # The legacy follow endpoints acknowledge a successful write
+                # with a literal empty JSON array. No other response shape is
+                # granted this exception, and the POST is never retried.
+                empty_follow_ack = (response.status == 200 and valid_json and
+                                    safe_body.get('type') == 'array' and safe_body.get('length') == 0)
+                readback_allowed = response.status == 200 and valid_json and not empty_follow_ack
                 logging.getLogger(__name__).warning(
                     'pixiv_follow_response action=%s http_status=%s body=%s',
                     intent.action, response.status, json.dumps(safe_body, ensure_ascii=True, sort_keys=True))
@@ -809,6 +815,8 @@ class PixivWriteClient:
                 status,reason='rejected','api_rejected'
             elif response.status in (400,401,403,404,422) and payload is not None and payload.get('error') is True:
                 status,reason='rejected','api_rejected'
+            elif empty_follow_ack:
+                status,reason='confirmed','legacy_empty_follow_ack'
             elif successful_api_response(response.status,payload):
                 if intent.action=='bookmark_add':
                     proof=inspect_add_response(response.status,payload)

@@ -257,7 +257,9 @@ class AuthorMediaView:
             self.status.set_text(('作者別設定で' if snapshot[2]=='author' else '今回指定した共通対象で')
                 +f'差分 {len(rows)} 件・選択 {len(self.selected)} 件。表示は50件ずつ、受付は全選択分を対象にします')
             return True
-        except Exception:
+        except Exception as error:
+            from ..comm_diagnostics import record_failure
+            record_failure('media_preview', error)
             if self._valid(): self.status.set_text('全件確認に失敗しました。受付はしていません。再確認できます')
             return False
         finally:

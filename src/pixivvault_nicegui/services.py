@@ -5926,6 +5926,8 @@ class ApplicationServices:
         return self.batch_runs
 
     def _fan_out_batch_event(self, event):
+        from .comm_diagnostics import record_batch_event
+        record_batch_event(event)
         with self._batch_listener_lock:
             listeners = tuple(self._batch_listeners)
         for listener in listeners:
