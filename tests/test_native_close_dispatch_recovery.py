@@ -80,6 +80,8 @@ def test_owned_native_self_exit_is_only_after_approved_failed_destroy(monkeypatc
     called = Event()
     monkeypatch.setattr(child, '_WINDOW_DISPATCH_TIMEOUT', 0.02)
     monkeypatch.setattr(child, '_confirm_exit', lambda owned, *, active: active is None and owned is window)
+    monkeypatch.setattr(child, '_owned_spawn_identity', lambda: (123, 1))
+    monkeypatch.setattr(child, '_OWNED_CHILD_EXIT_GRACE', 0.04)
     monkeypatch.setattr(child, '_exit_owned_native_child', called.set)
     child.install_owned_tray_exit('b' * 64, SimpleNamespace(send=lambda _: None))
     assert window.events.closing.handler() is False

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hmac
 import re
-from threading import Event, Lock, RLock, Thread
+from threading import Event, Lock, RLock, Thread, Timer
 
 from .external_vault import VAULT_SHUTDOWN_TIMEOUT
 from .native_get_drain import NETWORK_DRAIN_TIMEOUT
@@ -19,6 +19,7 @@ _RESTORE_METHOD = "_pixivvault_request_tray_restore"
 _VAULT_CLOSE_READY = "_pixivvault_vault_close_ready"
 _NETWORK_CLOSE_READY = "_pixivvault_network_close_ready"
 _WINDOW_DISPATCH_TIMEOUT = 3.0
+_OWNED_CHILD_EXIT_GRACE = 1.0
 
 
 def _confirm_exit(window, *, active):
@@ -36,14 +37,57 @@ def _confirm_exit(window, *, active):
     return bool(result and result[0] == DialogResult.Yes)
 
 
-def _exit_owned_native_child():
-    """Last resort after explicit approval, in our spawned native process only."""
+def _owned_spawn_identity():
     import multiprocessing
     import os
 
     parent = multiprocessing.parent_process()
-    if parent is not None and multiprocessing.current_process().name != 'MainProcess':
+    process = multiprocessing.current_process()
+    if parent is None or process.name == 'MainProcess' or process.pid != os.getpid():
+        return None
+    return (process.pid, parent.pid)
+
+
+def _exit_owned_native_child():
+    """Exit only this spawned child; never address another process by PID."""
+    import os
+
+    if _owned_spawn_identity() is not None:
         os._exit(0)
+
+
+def _owned_child_exit_watchdog(closed_event):
+    """One self-exit timer, armed after closure or approved fallback only."""
+    owned_identity = _owned_spawn_identity()
+    armed = False
+    lock = Lock()
+
+    def expire():
+        if _owned_spawn_identity() == owned_identity:
+            _exit_owned_native_child()
+
+    def arm():
+        nonlocal armed
+        if owned_identity is None:
+            return
+        with lock:
+            if armed:
+                return
+            armed = True
+            # A healthy child exits normally before this daemon can run.
+            timer = Timer(_OWNED_CHILD_EXIT_GRACE, expire)
+            timer.daemon = True
+            timer.start()
+
+    if owned_identity is not None:
+        def wait_for_closed():
+            # Watching the exact owned event avoids handler-order races on
+            # pywebview's callback thread, and also accepts threading.Event.
+            closed_event.wait()
+            if closed_event.is_set():
+                arm()
+        Thread(target=wait_for_closed, daemon=True).start()
+    return arm
 
 
 def _valid_token(value):
@@ -100,6 +144,7 @@ def install_owned_tray_exit(token, sender=None):
     generation = 0
     dispatch_lock = Lock()
     window_offer = None
+    arm_owned_child_exit = _owned_child_exit_watchdog(window.events.closed)
 
     def _network_ready(supplied_token, serial, ready):
         if (not _valid_token(supplied_token) or not hmac.compare_digest(supplied_token, token)
@@ -205,17 +250,15 @@ def install_owned_tray_exit(token, sender=None):
                             # Give the parent's 12-second wait time to report
                             # over the native command queue before closing.
                             vault_close_ready.wait(VAULT_SHUTDOWN_TIMEOUT + 1)
+                    if fallback_generation is not None:
+                        # The user's existing confirmation already accepted
+                        # the unknown-state exit. A wedged destroy must not
+                        # prevent this owned child from ending.
+                        arm_owned_child_exit()
                     window.confirm_close = False
                     allow_close[0] = True
                     try:
-                        try:
-                            window.destroy()
-                        except Exception:
-                            if fallback_generation is None:
-                                raise
-                        if (fallback_generation is not None and not window.events.closed.is_set()
-                                and any(candidate is window for candidate in webview.windows)):
-                            _exit_owned_native_child()
+                        window.destroy()
                     finally:
                         allow_close[0] = False
                     outcome = 'closed' if window.events.closed.is_set() else 'failed'

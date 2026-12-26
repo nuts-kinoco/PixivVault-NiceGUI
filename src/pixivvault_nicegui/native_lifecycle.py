@@ -30,7 +30,6 @@ class NativeTrayBridge:
         self._window_offer = None
         self._last_window_serial = 0
         self._close_generation = 0
-        self._tray_unavailable = False
         self._network_fence=None
         self.restore_unconfirmed=False
         self.failed=not configure_owned_tray_exit(app.native,self._exit_token,self._sender)
@@ -45,13 +44,13 @@ class NativeTrayBridge:
 
     @property
     def available(self):
-        return not self.closed and not self._tray_unavailable and self.controller.icon is not None
+        return not self.closed and not self.failed and self.controller.icon is not None
 
     def _tray_failed(self):
-        self._tray_unavailable = True
+        self.failed = True
 
     def shown(self,*_):
-        if self.closed or self.failed or self._tray_unavailable:return
+        if self.closed or self.failed:return
         _tray_event('shown')
         try:self.controller.start()
         except Exception as error:
@@ -214,7 +213,9 @@ class NativeTrayBridge:
 
     def request_exit(self):
         with self._exit_lock:
-            if self.closed or self.failed:return False
+            # A tray factory/thread failure must not suppress the owned
+            # window's ordinary confirmation and drain round-trip.
+            if self.closed or (self.failed and not self._from_window):return False
             if not self._child_ready:
                 self.exit_unconfirmed=True
                 return False

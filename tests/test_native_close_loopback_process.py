@@ -35,7 +35,14 @@ def _owned_window_child(args, published, click_now, force_exit):
                              events=SimpleNamespace(closed=ended, closing=_Closing()))
     window.set_title = lambda title: setattr(window, 'title', title)
     def destroy():
-        if force_exit:
+        if force_exit == 'blocked-destroy':
+            assert ended.wait(10), 'child watchdog must end a blocked destroy first'
+        elif force_exit:
+            if force_exit == 'removed-before-closed':
+                # pywebview can have unregistered the only owned form without
+                # having published closed yet. No later membership check may
+                # disable the already authorized child watchdog.
+                sys.modules['webview'].windows.clear()
             raise OSError('injected own window destroy failure')
         ended.set()
     window.destroy = destroy
@@ -95,7 +102,9 @@ def _local_probe(port):
 
 
 @pytest.mark.skipif(sys.platform != 'win32', reason='NativeInstance is a Windows lock')
-@pytest.mark.parametrize('force_exit', (False, True), ids=('owned-destroy', 'owned-child-self-exit'))
+@pytest.mark.parametrize('force_exit', (
+    False, True, 'removed-before-closed', 'blocked-destroy',
+), ids=('owned-destroy', 'owned-child-self-exit', 'removed-before-closed', 'blocked-destroy'))
 def test_child_owner_listeners_exit_and_same_profile_can_reopen(tmp_path, force_exit):
     from pixivvault_nicegui.native_instance import NativeInstance
     from pixivvault_nicegui.native_profile import PROFILE_IDENTITY, PROFILE_MARKER
