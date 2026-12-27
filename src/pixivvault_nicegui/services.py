@@ -5985,8 +5985,8 @@ class ApplicationServices:
     def unified_download_authors(self):
         """The rows of the download screen's author table, from the local following ledger only.
 
-        No network and no identity check: the newest completed follow sync's authors, as dicts shaped
-        like the original `following_users` rows. () until a sync has completed.
+        No network and no identity check: the newest completed follow sync's authors,
+        with local completion dates for verified direct-ID runs. () until a sync has completed.
         """
         return ApplicationServices.unified_download_author_snapshot(self)[1]
 
@@ -6000,9 +6000,13 @@ class ApplicationServices:
             return None, ()
         snapshot = store.snapshot(account)
         require_same_account(account, snapshot.account_id)
+        ledger = getattr(self, 'batch_run_ledger', None)
+        lookup = getattr(ledger, 'completed_direct_author_dates', None)
+        direct_dates = lookup(account) if snapshot.following and callable(lookup) else {}
         return account, tuple(dict(account_id=account, user_id=row.user_id, name=row.name, follow_order=row.follow_order,
                                    is_favorite=row.is_favorite, is_zipped=row.is_zipped,
-                                   last_downloaded=row.last_downloaded)
+                                   last_downloaded=max(row.last_downloaded or '',
+                                                       direct_dates.get(row.user_id, '')) or None)
                               for row in snapshot.following)
 
     def saved_author_counts(self):

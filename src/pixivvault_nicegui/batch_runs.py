@@ -488,6 +488,17 @@ class BatchRunLedger:
             RUN_ACTIVE).fetchone())
         return None if row is None else self._run_row(row)
 
+    def completed_direct_author_dates(self, account_id):
+        """Read verified ID-run completions without modifying the follow list."""
+        _identifier(account_id)
+        return dict(self._read(lambda c: c.execute(
+            "SELECT a.author_id, MAX(a.finished_utc) FROM runs r "
+            "JOIN run_flags f ON f.run_id=r.run_id "
+            "JOIN run_authors a ON a.run_id=r.run_id "
+            "WHERE r.account_id=? AND r.kind='authors' AND f.stamp_following=0 "
+            "AND a.state='done' AND a.n_failed=0 AND a.finished_utc IS NOT NULL "
+            "GROUP BY a.author_id", (account_id,)).fetchall()))
+
     @staticmethod
     def _require_run_owner(connection, run_id, account_id):
         row = connection.execute('SELECT account_id FROM runs WHERE run_id=?', (run_id,)).fetchone()
