@@ -120,39 +120,80 @@ def test_persistent_fault_closes_owned_native_session(monkeypatch, fault):
 
 
 def test_tray_claim_cancels_old_window_timeout_before_confirmation(monkeypatch):
-    sent, confirmations = [], []
+    from threading import Thread
+
+    sent, confirmations, timeout_threads = [], [], []
     entered, release = Event(), Event()
+    expire_old, expire_new = Event(), Event()
     window = SimpleNamespace(uid='master', title='PixivVault', confirm_close=True,
                              events=SimpleNamespace(closed=Event(), closing=Closing()))
     window.show = lambda: None
     window.restore = lambda: None
     window.set_title = lambda title: setattr(window, 'title', title)
     monkeypatch.setitem(sys.modules, 'webview', SimpleNamespace(windows=[window]))
-    monkeypatch.setattr(child, '_WINDOW_DISPATCH_TIMEOUT', 0.12)
 
     def confirm(*_a, **_kw):
         confirmations.append(1)
         entered.set()
-        assert release.wait(1)
+        assert release.wait(5)
         return False
 
     monkeypatch.setattr(child, '_confirm_exit', confirm)
-    from threading import Thread
     token = 'b' * 64
     child.install_owned_tray_exit(token, SimpleNamespace(send=sent.append))
-    assert window.events.closing.callback() is False
+
+    # Drive the two timeout wakes explicitly. The old timeout must run after
+    # the tray claims the offer, while its confirmation is still open.
+    timeouts = iter((expire_old, expire_new))
+
+    def close_offer_event():
+        expiry = next(timeouts)
+        settled = Event()
+
+        def wait_for_expiry(_timeout):
+            assert expiry.wait(5)
+            return settled.is_set()
+
+        settled.wait = wait_for_expiry
+        return settled
+
+    def record_thread(*args, **kwargs):
+        thread = Thread(*args, **kwargs)
+        if kwargs['target'].__name__ == '_recover_if_unclaimed':
+            timeout_threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(child, 'Event', close_offer_event)
+    monkeypatch.setattr(child, 'Thread', record_thread)
     original_tray = Thread(target=getattr(window, child._METHOD), args=(token, True))
-    original_tray.start()
     try:
-        assert entered.wait(0.6)
-        # Leave the original confirmation open across the old timeout budget.
-        sleep(0.2)
+        assert window.events.closing.callback() is False
+        assert wait_until(lambda: ('close_request', 1, 0) in sent, 3)
+        original_tray.start()
+        assert entered.wait(3)
+        expire_old.set()
+        timeout_threads[0].join(3)
+        assert not timeout_threads[0].is_alive()
         assert confirmations == [1] and not window.events.closed.is_set()
-    finally:
+
         release.set()
-        original_tray.join(1)
-    assert sent[-1] == 'cancelled' and window.title == 'PixivVault'
-    assert window.events.closing.callback() is False
-    assert wait_until(lambda: confirmations == [1, 1])
-    assert wait_until(lambda: sent[-1] == ('window_fallback_result', 1, 'cancelled'))
-    assert not window.events.closed.is_set()
+        original_tray.join(3)
+        assert not original_tray.is_alive()
+        assert sent[-1] == 'cancelled' and window.title == 'PixivVault'
+
+        assert window.events.closing.callback() is False
+        assert wait_until(lambda: ('close_request', 2, 0) in sent, 3)
+        expire_new.set()
+        timeout_threads[1].join(3)
+        assert not timeout_threads[1].is_alive()
+        assert confirmations == [1, 1]
+        assert sent[-1] == ('window_fallback_result', 1, 'cancelled')
+        assert not window.events.closed.is_set()
+    finally:
+        expire_old.set()
+        expire_new.set()
+        release.set()
+        if original_tray.ident is not None:
+            original_tray.join(3)
+        for thread in timeout_threads:
+            thread.join(3)
