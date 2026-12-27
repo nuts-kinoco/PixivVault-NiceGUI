@@ -123,7 +123,14 @@ def publish(ex,saved,*,use_work_folder,original_loader=None):
         return _publish_identity(ex,root,identity)
 
 
-def _page_projection(storage, aid, identity):
+def _author_member(aid, relative):
+    member = PurePosixPath(relative)
+    if len(member.parts) > 1 and member.parts[0].endswith(f'({aid})'):
+        return PurePosixPath(*member.parts[1:]).as_posix()
+    return member.as_posix()
+
+
+def _page_projection(storage, aid, identity, relative):
     # Full-work receipts are shared by all pages. A legacy page export can
     # only bind its own page, not that receipt's whole page list.
     projected = storage.binding(aid, digest(identity))
@@ -132,7 +139,12 @@ def _page_projection(storage, aid, identity):
     complete_binding = storage.binding(aid, identity['sha256'])
     if complete_binding is not None:
         separate = identity['receipt'].startswith('viewer-pages/')
-        return complete_binding, 0 if separate else identity['page_no']
+        page = 0 if separate else identity['page_no']
+        # A verified prior save can supply the bytes, but a flat save is not
+        # proof that an explicit work-folder export was published.
+        if (not identity['use_work_folder'] or
+                complete_binding[1][page] == _author_member(aid, relative)):
+            return complete_binding, page
     return None, 0
 
 
@@ -147,7 +159,7 @@ def _publish_identity(ex,root,identity):
         if old['identity']!=identity:raise ValueError('viewer export changed')
         if not storage:
             ex._owned_bytes(root/old['output']['relative'],body_sha)
-        elif _page_projection(storage, meta['author_id'], identity)[0] is None:
+        elif _page_projection(storage, meta['author_id'], identity, old['output']['relative'])[0] is None:
             _publish_legacy_page(ex, storage, identity, meta, data, old['output']['relative'], body_sha)
         return manifest.name
     folder_name=author_folder(ex,meta,root)
@@ -155,7 +167,7 @@ def _publish_identity(ex,root,identity):
     output=dict(relative=target,sha256=body_sha,bytes=len(data))
     if not storage:
         publish_bytes(root/target,data,lambda p:ex._owned_bytes(p,body_sha))
-    elif _page_projection(storage, meta['author_id'], identity)[0] is None:
+    elif _page_projection(storage, meta['author_id'], identity, target)[0] is None:
         _publish_legacy_page(ex, storage, identity, meta, data, target, body_sha)
     value=dict(version=1,identity=identity,author_folder=folder_name,output=output,saved_at=datetime.now(timezone.utc).isoformat())
     encoded=packet(value)
@@ -172,9 +184,7 @@ def _publish_identity(ex,root,identity):
 
 def _publish_legacy_page(ex, storage, identity, meta, data, relative, body_sha):
     aid = meta['author_id']
-    member = PurePosixPath(relative)
-    if len(member.parts) > 1 and member.parts[0].endswith(f'({aid})'):
-        member = PurePosixPath(*member.parts[1:])
+    member = _author_member(aid, relative)
 
     def check():
         _owned(ex)
@@ -183,9 +193,9 @@ def _publish_legacy_page(ex, storage, identity, meta, data, relative, body_sha):
             raise ValueError('viewer publication source changed')
 
     # No caller-controlled conversion flag: use the ordinary ZIP setting.
-    storage.publish_viewer_page(aid, meta['author_name'], digest(identity), member.as_posix(),
+    storage.publish_viewer_page(aid, meta['author_name'], digest(identity), member,
                                 data, body_sha, check)
-    binding, index = _page_projection(storage, aid, identity)
+    binding, index = _page_projection(storage, aid, identity, relative)
     if binding is None:
         raise ValueError('viewer publication unavailable')
     storage.read(binding, index, dict(bytes=len(data), sha256=body_sha))
@@ -262,7 +272,7 @@ def saved_folder(ex,manifest):
     storage = getattr(owner, 'author_storage', None)
     if storage:
         meta, _, _, _ = source(owner, value['identity'])
-        binding, page = _page_projection(storage, meta['author_id'], value['identity'])
+        binding, page = _page_projection(storage, meta['author_id'], value['identity'], relative)
         if binding:
             return logical_path(storage.checked_location(binding, page).parent)
     # Current user-editable projection may differ from source; do not overwrite,
