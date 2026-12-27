@@ -1869,8 +1869,13 @@ def run_author_check(services, author_ids, *, cancellation: Event, ledger: Manag
                                           account_id=account, on_finish=finished, **dispatch)
     except Exception as error:
         if ledger is not None:
+            from .job_service import JobCancelled
+            # A manual stop can cancel the admission checkpoint before the
+            # engine creates a handle, so its finish callback never runs.
+            stopped = isinstance(error, JobCancelled) and cancellation.is_set()
             code = AccountMismatch.code if isinstance(error, AccountMismatch) else type(error).__name__
-            ledger.finish_dispatch(slot, status='failed', accepted=0, deferred=0, error_code=code, account_id=bound)
+            ledger.finish_dispatch(slot, status='interrupted' if stopped else 'failed',
+                                   accepted=0, deferred=0, error_code=code, account_id=bound)
         raise
     if not wait:
         # 「今すぐチェック」: the run goes on in the background; progress is on the download screen.

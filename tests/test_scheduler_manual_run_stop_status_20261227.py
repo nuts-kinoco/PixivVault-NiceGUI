@@ -522,3 +522,58 @@ async def test_scheduler_view_run_once_does_not_retry_dispatch_on_type_error(tmp
         batch_ledger.close()
         ledger.close()
         following.close()
+
+@pytest.mark.asyncio
+async def test_manual_check_stopped_during_admission_records_interrupted(tmp_path):
+    from pixivvault_nicegui.request_policy import request_checkpoint
+
+    entered = Event()
+    release = Event()
+    previews = []
+    svc, ledger, runner, engine, batch_ledger, following = _build_scheduler_harness(
+        tmp_path, preview_fn=lambda author: previews.append(author) or (),
+    )
+
+    def transport_admission():
+        entered.set()
+        assert release.wait(5), 'admission timed out'
+        request_checkpoint()
+
+    # Keep the real UI, runner, scheduler, dispatch ledger and batch engine.
+    # Only the external admission boundary is faked; no request is made.
+    svc.managed_network_stop = NS(require_allowed=transport_admission)
+    client = Client(ui.page('/_manual_sched_stop_during_admission'))
+    view = None
+    task = None
+    try:
+        with client:
+            view = SchedulerView(svc, hosted=True)
+            view.set_detail_active(True)
+            view._load(ledger)
+        task = asyncio.create_task(view.run_once())
+        assert await asyncio.to_thread(entered.wait, 5)
+        view.request_dispatch_stop()
+        release.set()
+        await task
+        assert not previews and not batch_ledger.runs()
+        assert ledger.snapshot().last_status == 'stopped'
+        assert summaries(svc)['scheduler'].state == '停止しました'
+        dispatch = ledger.history()[0]
+        assert dispatch['status'] == 'interrupted', dispatch
+        assert dispatch['accepted'] == dispatch['deferred'] == 0
+        await view.refresh(ensure_after_current=True)
+        while view._background_refresh_tasks:
+            await asyncio.gather(*tuple(view._background_refresh_tasks))
+        assert '最終実行: 中断' in view.history_label.text
+    finally:
+        release.set()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        if view is not None:
+            view.close()
+        client.delete()
+        engine._shutdown(0)
+        engine.join(5)
+        batch_ledger.close()
+        ledger.close()
+        following.close()
