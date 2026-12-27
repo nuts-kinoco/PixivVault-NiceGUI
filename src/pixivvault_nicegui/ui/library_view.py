@@ -247,8 +247,6 @@ class LibraryView(ViewerController):
                  on_size_change=None, on_premium_search=None, navigation_view=None,
                  opening_bookmarks=False, on_open_preferences=None) -> None:
         self.services = services
-        if hasattr(services, '_explicit_save_views'):
-            services._explicit_save_views.add(self)
         self.client = ui.context.client
         self._image_provider = services.acquire_library_images()
         from .partial_library_scope import PartialLibraryScope
@@ -616,6 +614,8 @@ class LibraryView(ViewerController):
                 resume_analysis=services.resume_similarity_analysis if services.similarity_analysis_enabled else None,
                 reset_analysis=services.reset_similarity_analysis if services.similarity_analysis_enabled else None,
                 rescan_analysis=services.rescan_similarity_analysis if services.similarity_analysis_enabled else None)
+        if hasattr(services, '_explicit_save_views'):
+            services._explicit_save_views.add(self)
         register_view_cleanup(self.client, self.close)
         self.apply_card_size(card_size)
         if navigation_view == 'bookmarks':
@@ -1066,7 +1066,8 @@ class LibraryView(ViewerController):
         snapshot = self._projected_library_snapshot()
         authors=dict(snapshot.author_names)
         for author in snapshot.authors:authors.setdefault(author.author_id,author.name)
-        for card in self.bookmark_state.items if self.bookmark_state is not None else ():
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        for card in bookmark_state.items if bookmark_state is not None else ():
             if card.artwork.author_id:
                 authors.setdefault(card.artwork.author_id,card.artwork.author)
         return authors
@@ -1254,8 +1255,9 @@ class LibraryView(ViewerController):
             if self.subview == 'downloaded' and (
                     self.navigation_view is None or self.state.query.strip() == self._requested_pixiv_query):
                 self._schedule_pixiv_search()
-        if self.bookmark_state is not None:
-            self.bookmark_state.set_filters(filters)
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        if bookmark_state is not None:
+            bookmark_state.set_filters(filters)
         self.close_viewer(restore_focus=False)
         self._clear_pages()
         self.render_authors()
@@ -1297,13 +1299,14 @@ class LibraryView(ViewerController):
             self._schedule_pixiv_search()
 
     def _sync_bookmark_view_history(self) -> bool:
-        if self.bookmark_state is None:
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        if bookmark_state is None:
             return False
         viewed_fn = getattr(self.services, 'viewed_work_ids', None)
         if viewed_fn is None:
             return False
         viewed_ids, authoritative = viewed_fn()
-        return self.bookmark_state.set_view_history(viewed_ids, authoritative=authoritative)
+        return bookmark_state.set_view_history(viewed_ids, authoritative=authoritative)
 
     def _show_saved_bookmarks(self):
         self._sync_bookmark_view_history()
@@ -1373,7 +1376,7 @@ class LibraryView(ViewerController):
         # Let only one queued restore claim focus, including the exact result card.
         super().close_viewer(restore_focus=restore_focus and not (
             returns_to_redraw or focus_unread_origin or suspended))
-        if self.bookmark_state is not None and self._sync_bookmark_view_history() and self.subview == 'bookmarks':
+        if getattr(self, 'bookmark_state', None) is not None and self._sync_bookmark_view_history() and self.subview == 'bookmarks':
             self._bookmark_projection_pending = True
         if self._bookmark_projection_pending and not self.closed and self.active:
             self._bookmark_projection_pending = False
@@ -1577,7 +1580,8 @@ class LibraryView(ViewerController):
         # Local data wins for downloaded works; remote-only entries must also
         # exist in the viewer instead of being silently ignored on click.
         snapshot = self._projected_library_snapshot()
-        bookmark_items = self.bookmark_state.items if self.bookmark_state is not None else ()
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        bookmark_items = bookmark_state.items if bookmark_state is not None else ()
         resolved_key = tuple(sorted(self._resolved_bookmark_artwork.items()))
         provider = self._image_provider
         cached = self._viewer_state_key
@@ -1783,8 +1787,9 @@ class LibraryView(ViewerController):
             self.load_error = True
             self._sync_panels()
             return
-        if self.bookmark_state is not None:
-            self.bookmark_state.replace_known(work.artwork for work in snapshot.works)
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        if bookmark_state is not None:
+            bookmark_state.replace_known(work.artwork for work in snapshot.works)
         self._sync_recovery_notice()
         previous = self._image_provider
         if isinstance(local, PinnedLibraryImages):
@@ -1827,9 +1832,10 @@ class LibraryView(ViewerController):
             scope.refresh()
 
     def _sync_managed_bookmarks(self):
-        if self.bookmark_state is None or self._managed_save_seen == self.services.managed_library_revision:
+        bookmark_state = getattr(self, 'bookmark_state', None)
+        if bookmark_state is None or self._managed_save_seen == self.services.managed_library_revision:
             return False
-        self.bookmark_state.replace_local(self.services.bookmark_local_snapshot())
+        bookmark_state.replace_local(self.services.bookmark_local_snapshot())
         return True
 
     def _acknowledge_managed_save(self):
@@ -1926,7 +1932,7 @@ class LibraryView(ViewerController):
                 published = self.services.managed_library_revision
                 if managed_revision is not None and published < managed_revision:
                     return
-                if self.bookmark_state is not None:
+                if getattr(self, 'bookmark_state', None) is not None:
                     self._refresh_bookmark_projection(refresh_local=True)
                 else:
                     self.reload(preserve=True, after_viewer=True)
@@ -2929,12 +2935,12 @@ class LibraryView(ViewerController):
     def refresh_view_history(self):
         if self.closed:
             return
-        if self.bookmark_state is not None:
+        if getattr(self, 'bookmark_state', None) is not None:
             changed = self._sync_bookmark_view_history()
             if changed and self.active and self.subview == 'bookmarks':
                 if self._viewer_state.viewer_open:
                     self._bookmark_projection_pending = True
-                elif self.bookmarks is not None:
+                elif getattr(self, 'bookmarks', None) is not None:
                     self.bookmarks.refresh()
         if self.active and self.subview == 'downloaded':
             self.reload(preserve=True, after_viewer=True, history_only=True)
@@ -2942,7 +2948,7 @@ class LibraryView(ViewerController):
     def explicit_save_refreshed(self):
         if not self.closed and self.active:
             with self.client:
-                if self.bookmark_state is not None:
+                if getattr(self, 'bookmark_state', None) is not None:
                     self._refresh_bookmark_projection(refresh_local=True)
                 else:
                     self.reload(preserve=True, after_viewer=True)
@@ -2966,7 +2972,7 @@ class LibraryView(ViewerController):
         scope = getattr(self, '_partial_scope', None)
         if scope is not None:
             scope.enable(self.active)
-        if self.bookmarks is not None:
+        if getattr(self, 'bookmarks', None) is not None:
             history_changed = self._sync_bookmark_view_history() if self.active and self.subview == "bookmarks" else False
             self.bookmarks.set_active(self.active and self.subview == "bookmarks")
             if history_changed and not changed:
@@ -3024,8 +3030,10 @@ class LibraryView(ViewerController):
         self.active = False
         self._sync_card_grids_active()
         self.state.close()
-        if self.bookmarks is not None:
-            self.bookmark_state.close()
+        if getattr(self, 'bookmarks', None) is not None:
+            bookmark_state = getattr(self, 'bookmark_state', None)
+            if bookmark_state is not None:
+                bookmark_state.close()
             self.bookmarks.close()
         self._close_viewer_controller()
         self._viewer_state_key = None
