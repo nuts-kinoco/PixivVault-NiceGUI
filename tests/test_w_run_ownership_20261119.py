@@ -19,6 +19,7 @@ def listing_reader(account):
     reader = Reader(account)
     reader.get_author_artworks_complete = lambda _: ()
     reader.get_author_novel_ids = lambda _: ()
+    reader.get_user_novels = lambda _aid, early_exit_checker=None: ()
     return reader
 
 

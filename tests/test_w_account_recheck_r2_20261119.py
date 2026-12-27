@@ -33,7 +33,7 @@ def use_media_dispatch(root, reader, svc, *, switch_at="verify"):
             reader._verified_identity = B
         return ()
 
-    def novels(aid):
+    def novels(aid, early_exit_checker=None):
         calls.append(("novel", reader._verified_identity, aid))
         if switch_at == "novel":
             reader._verified_identity = B
@@ -52,6 +52,7 @@ def use_media_dispatch(root, reader, svc, *, switch_at="verify"):
     count = 0
     reader.get_author_artworks_complete = illustrations
     reader.get_author_novel_ids = novels
+    reader.get_user_novels = novels
     reader.verify_identity = change_on_second_verification
     return calls
 

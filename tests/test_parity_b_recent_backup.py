@@ -81,6 +81,9 @@ class ScheduledSource(Source):
     def get_author_novel_ids(self, aid):
         return ()
 
+    def get_user_novels(self, aid, early_exit_checker=None):
+        return ()
+
     def get_artwork_update_revision(self, wid, aid):
         return dict(work_id=wid, author_id=aid, illustration_type=0, page_count=1, update_date='2026-11-27')
 
