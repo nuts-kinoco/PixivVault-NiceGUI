@@ -28,3 +28,10 @@ def test_ruby_without_a_reading_separator_is_left_as_written():
 
     assert html == '[[rb:漢字]]'
     assert plain == '[[rb:漢字]]'
+
+
+def test_broken_markup_does_not_swallow_the_following_ruby():
+    plain, html = _content('[[rb:漢字]] と [[rb:a>b]]', {})
+
+    assert html == '[[rb:漢字]] と <ruby>a<rt>b</rt></ruby>'
+    assert plain == '[[rb:漢字]] と a《b》'
