@@ -764,8 +764,19 @@ class ManagedPixivDownloads:
                     source = self.author_storage.checked_location(binding, index-1)
                     stage = 'page_read'
                     reason = 'ページ破損'
-                    if not source.is_file():
-                        raise FileNotFoundError()
+                    try:
+                        source.lstat()
+                    except FileNotFoundError:
+                        # The committed receipt still proves ownership when
+                        # its ordinary author ZIP/folder output has been moved.
+                        # A linked bookmark's two-sided proof is different and
+                        # must not be treated as a repairable missing page.
+                        if not allow_missing_pages or len(binding) != 2:
+                            raise
+                        missing_pages.add(index - 1)
+                        if progress is not None:
+                            progress(index, len(entries))
+                        continue
                     if verify_pages:
                         data = self.author_storage.read(binding, index-1, entry)
                         if _image(data)[1:] != (entry["format"], entry["width"], entry["height"]):
