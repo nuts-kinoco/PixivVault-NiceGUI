@@ -531,8 +531,7 @@ class PixivActions:
             self._checkpoint(control)
             result = self._writer.execute(
                 intent, before_dispatch=lambda: self._before_dispatch(control, intent),
-                mark_dispatch=lambda: self._mark_dispatch(control),
-                post_wait_checkpoint=lambda: self._checkpoint(control))
+                mark_dispatch=lambda: self._mark_dispatch(control))
         except WriteBusy:
             raise ActionBusy() from None
         except WriteOperationConflict:
@@ -673,8 +672,7 @@ class PixivActions:
                 if mode in ('execute', 'reconcile'):
                     self._capture_local_revision(intent, control)
                 with (
-                    request_scope(checkpoint=lambda: self._checkpoint(control), allow_retry=False,
-                                  wait_for_local_read_gate=mode in ('execute', 'verify')),
+                    request_scope(checkpoint=lambda: self._checkpoint(control), allow_retry=False),
                     read_deadline_scope(control.deadline),
                 ):
                     if mode == 'verify':

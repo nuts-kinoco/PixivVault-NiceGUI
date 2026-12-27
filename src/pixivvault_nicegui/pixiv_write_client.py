@@ -16,7 +16,7 @@ import http.client
 import inspect
 import json
 import math
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import nullcontext
 import os
 import re
 import socket
@@ -209,40 +209,6 @@ class CsrfFormatChanged(WriteValidationError):
 
 class WriteAccountChanged(WriteValidationError):
     pass
-
-
-@contextmanager
-def _post_gate_turn(open_admission, checkpoint):
-    """Wait only to enter admission; never re-enter it after reaching the body."""
-    from .acquisition_stop import is_gate_lock_contention
-    from .managed_network_stop_gate import ManagedNetworkGateBusy
-    from .request_policy import SAVE_GATE_WAIT_SECONDS
-
-    end = time.monotonic() + SAVE_GATE_WAIT_SECONDS
-    while True:
-        if checkpoint is not None:
-            checkpoint()
-        if checkpoint is not None and time.monotonic() >= end:
-            raise ManagedNetworkGateBusy('managed write gate wait expired', lock_contended=True)
-        admitted = False
-        try:
-            with ExitStack() as stack:
-                open_admission(stack)
-                admitted = True
-                if checkpoint is not None:
-                    checkpoint()
-                    if time.monotonic() >= end:
-                        raise ManagedNetworkGateBusy('managed write gate wait expired', lock_contended=True)
-                yield
-                return
-        except ManagedNetworkGateBusy as error:
-            if admitted or checkpoint is None or not is_gate_lock_contention(error):
-                raise
-        # The failed entry and all earlier locks have unwound. Wait without
-        # excluding a STOP publisher or an account/reader selection change.
-        remaining = end - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(.05, remaining))
 
 
 def pixiv_failure_reason(error, default):
@@ -685,11 +651,9 @@ class PixivWriteClient:
         return self._reconcile_observed(account_id,kind,target_id,read_state=observe)
 
     def execute(self,intent:WriteIntent, *, before_dispatch:Callable[[],None]|None=None,
-                mark_dispatch:Callable[[],None]|None=None,
-                post_wait_checkpoint:Callable[[],None]|None=None)->WriteResult:
+                mark_dispatch:Callable[[],None]|None=None)->WriteResult:
         _validate(intent)
-        if (before_dispatch is not None and not callable(before_dispatch)
-                or post_wait_checkpoint is not None and not callable(post_wait_checkpoint)):
+        if before_dispatch is not None and not callable(before_dispatch):
             raise WriteValidationError()
         kind='user' if intent.action in ('follow','unfollow') else intent.work_kind
         target_key=(intent.account_id,kind,intent.target_id)
@@ -770,51 +734,46 @@ class PixivWriteClient:
             response = None
             try:
                 from .pixiv_read_client import HTTPStatusRejected
-                from .managed_network_stop_gate import _account_tag, _stop_account
-
-                def open_admission(stack):
-                    stack.enter_context(coordinator.lock if coordinator is not None else nullcontext())
+                with (coordinator.lock if coordinator is not None else nullcontext()):
                     if coordinator is not None and coordinator.generation_token(self._reader) != generation:
                         raise WriteValidationError()
-                    stack.enter_context(_stop_account(_account_tag(account)))
-                    if self._post_admission is not None:
-                        stack.enter_context(self._post_admission())
-
-                with _post_gate_turn(open_admission, post_wait_checkpoint):
-                    with self._lock:
-                        if self._closed or self._epoch != epoch:
+                    admission = self._post_admission() if self._post_admission is not None else nullcontext()
+                    from .managed_network_stop_gate import _account_tag, _stop_account
+                    with _stop_account(_account_tag(account)), admission:
+                        with self._lock:
+                            if self._closed or self._epoch != epoch:
+                                raise WriteValidationError()
+                        if coordinator is not None and coordinator.generation_token(self._reader) != generation:
                             raise WriteValidationError()
-                    if coordinator is not None and coordinator.generation_token(self._reader) != generation:
-                        raise WriteValidationError()
-                    with (coordinator.post_fence(self._reader, generation) if coordinator is not None else nullcontext()):
-                        with (getattr(self._reader, '_expiry_cancel_lock', None) or nullcontext()):
-                            self._reader._ensure_open()
-                            self._require_process_send_open()
-                            if mark_dispatch is not None:
-                                try:
-                                    mark_dispatch()
-                                except Exception as error:
-                                    # Admission may already own a GET intent. This callback
-                                    # rejected the POST before the wire was entered.
-                                    from .managed_network_stop_gate import _carry_gate_cleanup
-                                    raise _carry_gate_cleanup(error, WriteValidationError()) from None
-                            self._reader._ensure_open()
-                            if coordinator is not None:
-                                coordinator.ensure_post_owner(self._reader)
-                            with self._lock:
-                                if self._closed or self._epoch != epoch:
-                                    raise WriteValidationError()
-                            self._require_process_send_open()
-                            deadline=time.monotonic()+MAX_MUTATION_SECONDS
-                            dispatched = True
-                            response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
-                            if (self._post_admission is not None and isinstance(response, WriteHTTPResponse)
-                                    and response.status in (401,403,429)):
-                                raise HTTPStatusRejected(response.status)
-                            self._reader._ensure_open()
-                            if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
-                                    or type(response.status) is not int):
-                                raise TimeoutError()
+                        with (coordinator.post_fence(self._reader, generation) if coordinator is not None else nullcontext()):
+                            with (getattr(self._reader, '_expiry_cancel_lock', None) or nullcontext()):
+                                self._reader._ensure_open()
+                                self._require_process_send_open()
+                                if mark_dispatch is not None:
+                                    try:
+                                        mark_dispatch()
+                                    except Exception as error:
+                                        # Admission may already own a GET intent. This callback
+                                        # rejected the POST before the wire was entered.
+                                        from .managed_network_stop_gate import _carry_gate_cleanup
+                                        raise _carry_gate_cleanup(error, WriteValidationError()) from None
+                                self._reader._ensure_open()
+                                if coordinator is not None:
+                                    coordinator.ensure_post_owner(self._reader)
+                                with self._lock:
+                                    if self._closed or self._epoch != epoch:
+                                        raise WriteValidationError()
+                                self._require_process_send_open()
+                                deadline=time.monotonic()+MAX_MUTATION_SECONDS
+                                dispatched = True
+                                response=self._transport(request,MAX_MUTATION_SECONDS,MAX_POST_BYTES,deadline)
+                                if (self._post_admission is not None and isinstance(response, WriteHTTPResponse)
+                                        and response.status in (401,403,429)):
+                                    raise HTTPStatusRejected(response.status)
+                                self._reader._ensure_open()
+                                if (time.monotonic()>deadline or not isinstance(response,WriteHTTPResponse)
+                                        or type(response.status) is not int):
+                                    raise TimeoutError()
             except (_PeerRateStopped, HomeVerificationPending) as error:
                 if getattr(error, 'cleanup_failed', False) or getattr(error, 'gate_cleanup_errors', ()):
                     return self._finish(intent,target_key,'indeterminate','transport_unknown',None,epoch)
